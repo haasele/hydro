@@ -7,12 +7,17 @@ via `uv`, standard library only. All state lives in `.hydro/orch/` (ignored).
 ## Commands
 
 ```bash
-uv run --python 3.14.9 tools/orch/orch.py run <task-file> [--merge] [--dry-run]
-uv run --python 3.14.9 tools/orch/orch.py gate [--task <task-file>] [--base <rev>]
-uv run --python 3.14.9 tools/orch/orch.py guards --base <rev> --task <task-file>
-uv run --python 3.14.9 tools/orch/orch.py ledger [--last N]
+uv run --python 3.14.9 tools/orch/orch.py run <task-file> [--merge] [--dry-run] [--repo PATH]
+uv run --python 3.14.9 tools/orch/orch.py gate [--task <task-file>] [--base <rev>] [--repo PATH]
+uv run --python 3.14.9 tools/orch/orch.py guards --base <rev> --task <task-file> [--repo PATH]
+uv run --python 3.14.9 tools/orch/orch.py ledger [--last N] [--repo PATH]
 ```
 
+- `--repo PATH` makes every git, gate and harness action happen in that
+  repository or linked worktree instead of the current directory; the
+  harness starts with `cwd = PATH` and all state lives in
+  `<PATH>/.hydro/orch`. Use it to run tasks in separate worktrees in
+  parallel.
 - `run` creates `orch/<id>` from a clean HEAD, invokes the harness, applies
   the diff guards, runs the gate, and either commits
   `orch(<id>): <title>` or leaves a `wip(<id>): …` commit on the branch.
@@ -20,11 +25,18 @@ uv run --python 3.14.9 tools/orch/orch.py ledger [--last N]
   `--dry-run` prints the harness command and prompt without creating a
   branch or starting anything.
 - `gate` runs the selected stages (`fmt`, `clippy`, `nextest`, `build`,
-  `official`, `regress`, `compat`) on the current tree.
+  `tea`, `official`, `regress`, `compat`) on the current tree.
 - `guards` prints `rule`, `path`, `detail` for every diff violation.
 - `ledger` shows recent JSONL entries from `.hydro/orch/ledger.jsonl`.
 
 Exit codes: `0` green/clean, `1` red/rejected/violations, `2` error.
+
+### Run lock
+
+`run` creates `.hydro/orch/LOCK` (content: `pid: …` / `task: …`) before it
+touches the tree and removes it on exit, including on exceptions. A second
+`run` in the same worktree is refused with a clear message while the lock's
+pid is alive; a stale lock (dead pid, or unreadable contents) is replaced.
 
 ## Task files
 
@@ -62,6 +74,40 @@ stdout/stderr (`<harness>.out.jsonl`, `<harness>.err.log`), and
 (`green|red|rejected|error`), base/head, rounds, stage results, guard
 violations, duration, harness exit code, and cost/token numbers when the
 harness JSON provides them.
+
+Cost accounting reads the harness stream after the run:
+
+- `omp --mode json` emits one assistant message in `message_end` and again
+  in `turn_end` (and every message once more inside `agent_end`). The
+  assistant messages, keyed by `message.responseId` (falling back to the
+  timestamp), are counted once; their `message.usage` cost and token fields
+  are summed.
+- `cmd` reports token counts on its final `{"type": "result", …}` line.
+  It does not report a monetary cost, so `cost_usd` stays `null`.
+
+Unknown numbers are always `null`, never `0`.
+
+## Monitor
+
+`monitor/monitor.py` is a read-only live view of dispatcher runs (HTTP
+dashboard by default, `--tui`, or `--once` for a text snapshot). It reads
+`.hydro/orch/*/result.json`, the harness streams, `ledger.jsonl`,
+`tests/orch/baseline.json` and `tests/orch/relevant.json`.
+
+```bash
+uv run --python 3.14.9 tools/orch/monitor/monitor.py --once --stream .hydro/orch/T010/omp.out.jsonl
+```
+
+Live activity aggregates whole streams, not a byte window: harness files grow
+to tens of megabytes and end in single events larger than any fixed tail, so
+each refresh reads only the bytes appended since the last poll. Streaming
+deltas collapse into one line per thinking block, one per assistant text
+block and one per tool call with its status; `task` calls show their
+subagent count, `edit`/`write` calls count the files they touch, and `bash`
+output is never inlined (the command line, first 120 characters, is).
+The page header shows `relevant tests: <passes>/<total>` from
+`tests/orch/relevant.json`; excluded tests are dimmed in the full test table
+and left out of the counts.
 
 ## Baseline
 
@@ -106,6 +152,14 @@ checkpoint. The pure helpers live in `scripts/triage_cache.py`.
 
 ## Gate stages
 
+- `build` builds the runtime: `cargo build --release -p hydro-runtime`.
+- `tea` builds the sibling Tea checkout
+  (`cargo build --release --manifest-path ../tea/Cargo.toml`). Tea's manifest
+  depends on `../hydro`, so the stage only runs when the repository under
+  test is the canonical `<tea>/../hydro` checkout. In a git worktree (or
+  when `../tea` is missing) it is skipped with the note
+  `tea builds against ../hydro` and the log records why; the `build` stage
+  still runs.
 - `official` runs triage with `--relevant` on the task's `tests`. Each test's
   status is compared with `tests/orch/baseline.json`: it must not rank worse
   (`hydro_pass` > `hydro_fail` > `timeout`/`zero_tests`), and when both sides
@@ -115,11 +169,21 @@ checkpoint. The pure helpers live in `scripts/triage_cache.py`.
   first 12 sorted `hydro_pass` names in the baseline) and requires all of them
   to stay `hydro_pass`.
 
+## Guards
+
+- `deleted_tests` compares test-marker totals over the whole diff: a
+  violation is reported only when the diff removes more `#[test]` / `def
+  test_` markers than it adds anywhere. Moving or splitting tests across
+  files is therefore allowed; the detail lists the files with net removals.
+
 ## Tests
 
 ```bash
 uv run --python 3.14.9 -m unittest discover tools/orch/tests
+uv run --python 3.14.9 -m unittest discover tools/orch/monitor/tests
 ```
 
-The suite builds throwaway git repositories, uses fake `omp` scripts on
-`PATH`, and never runs cargo or a real harness.
+The suites build throwaway git repositories, use fake `omp` scripts on
+`PATH`, and never run cargo or a real harness. The monitor tests include a
+trimmed excerpt of a real omp stream
+(`monitor/tests/fixtures/omp_excerpt.jsonl`).

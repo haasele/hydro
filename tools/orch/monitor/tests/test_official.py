@@ -185,6 +185,75 @@ class OnceAllTests(unittest.TestCase):
         self.assertNotIn("test_case_200.py", proc.stdout)
 
 
+class RelevanceManifestTests(unittest.TestCase):
+    """relevant.json drives the header counts and dims excluded tests."""
+
+    def setUp(self) -> None:
+        self.repo = monhelpers.make_repo(self)
+        monhelpers.write_ndjson(
+            self.repo / ".hydro" / "official" / "results.jsonl",
+            [
+                {"name": "test_pass.py", "status": "hydro_pass"},
+                {"name": "test_fail.py", "status": "hydro_fail", "error": "boom"},
+                {"name": "test_android.py", "status": "expected_fail", "error": "skipped"},
+                {"name": "test_cpython.py", "status": "cpython_fail", "error": "oracle"},
+            ],
+        )
+        monhelpers.write_json(
+            self.repo / "tests" / "orch" / "relevant.json",
+            {
+                "python_target": "3.14.9",
+                "relevant": ["test_pass.py", "test_fail.py"],
+                "excluded": {
+                    "test_android.py": {"reason": "expected_fail"},
+                    "test_cpython.py": {"reason": "cpython_fail"},
+                },
+            },
+        )
+
+    def test_state_carries_counts_and_flags(self) -> None:
+        official = sources.collect_official(self.repo)
+        relevance = official["relevance"]
+        self.assertTrue(relevance["present"])
+        self.assertEqual(relevance["relevant_total"], 2)
+        self.assertEqual(relevance["passes"], 1)
+        self.assertEqual(relevance["excluded_count"], 2)
+        flags = {test["name"]: test["excluded"] for test in official["tests"]}
+        self.assertTrue(flags["test_android.py"])
+        self.assertTrue(flags["test_cpython.py"])
+        self.assertFalse(flags["test_pass.py"])
+        self.assertNotIn("expected_fail", official["statuses"])
+        self.assertNotIn("cpython_fail", official["statuses"])
+
+    def test_header_banner_shows_passes_over_total(self) -> None:
+        page = render.render_page(sources.collect(self.repo, []))
+        self.assertIn('id="relevant"', page)
+        self.assertIn("relevant tests: 1/2", page)
+        self.assertIn("excluded (dimmed)", page)
+
+    def test_excluded_rows_are_dimmed(self) -> None:
+        page = render.render_page(sources.collect(self.repo, []))
+        rows = [block for block in page.split("<tr") if "</tr>" in block]
+        excluded = [row for row in rows if 'class="excluded"' in row]
+        self.assertEqual(len(excluded), 2)
+        self.assertTrue(any("test_android.py" in row for row in excluded))
+        self.assertFalse(any("test_pass.py" in row for row in excluded))
+
+    def test_text_view_shows_counts(self) -> None:
+        text = render.render_text(sources.collect(self.repo, []))
+        self.assertIn("relevant tests: 1/2", text)
+        self.assertIn("excluded 2 dimmed", text)
+
+    def test_missing_manifest_is_n_a(self) -> None:
+        empty = monhelpers.make_repo(self)
+        monhelpers.write_official_records(empty, 3)
+        official = sources.collect_official(empty)
+        self.assertFalse(official["relevance"]["present"])
+        page = render.render_page(sources.collect(empty, []))
+        self.assertIn("relevant tests: n/a", page)
+        self.assertIn("tests/orch/relevant.json missing", page)
+
+
 class LocalTimeTests(unittest.TestCase):
     """Headers carry local time with an explicit offset instead of UTC Z."""
 

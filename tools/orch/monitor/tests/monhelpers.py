@@ -181,6 +181,24 @@ def build_fake_tree(repo: Path) -> Path:
                     "type": "tool_completed",
                     "toolCallId": "c1",
                     "toolName": "bash",
+                    "result": "formatted 3 files",
+                },
+            },
+            {
+                "type": "event",
+                "event": {
+                    "type": "tool_queued",
+                    "toolCallId": "c2",
+                    "toolName": "read_file",
+                    "input": {"file_path": "notes.txt"},
+                },
+            },
+            {
+                "type": "event",
+                "event": {
+                    "type": "tool_completed",
+                    "toolCallId": "c2",
+                    "toolName": "read_file",
                     "result": MALICIOUS,
                 },
             },

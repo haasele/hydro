@@ -13,6 +13,7 @@ sys.path.insert(0, str(TESTS_DIR.parent))
 sys.path.insert(0, str(TESTS_DIR))
 
 from orchlib.gate import (
+    TEA_SKIP_NOTE,
     check_relevance,
     evaluate_official,
     load_baseline,
@@ -25,6 +26,7 @@ from orchlib.gate import (
     run_gate,
     run_stage,
     stage_commands,
+    tea_skip_reason,
     triage_command,
 )
 from orchlib.task import Task
@@ -87,16 +89,65 @@ class StageCommandTests(unittest.TestCase):
             [["cargo", "nextest", "run", "-p", "a", "-p", "b"]],
         )
 
-    def test_build_with_and_without_tea(self):
-        """Test build with and without tea."""
+    def test_build_stage_only_builds_the_runtime(self):
+        """Test build never chains the Tea build: it is a separate stage."""
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             repo.mkdir()
-            self.assertEqual(len(stage_commands("build", make_task(), repo)), 1)
+            self.assertEqual(
+                stage_commands("build", make_task(), repo),
+                [["cargo", "build", "--release", "-p", "hydro-runtime"]],
+            )
             (Path(tmp) / "tea").mkdir()
-            commands = stage_commands("build", make_task(), repo)
-            self.assertEqual(len(commands), 2)
-            self.assertEqual(commands[1][-1], "../tea/Cargo.toml")
+            self.assertEqual(
+                stage_commands("build", make_task(), repo),
+                [["cargo", "build", "--release", "-p", "hydro-runtime"]],
+            )
+
+    def test_tea_stage_command(self):
+        """Test the tea stage builds the sibling checkout by manifest path."""
+        self.assertEqual(
+            stage_commands("tea", make_task(), Path("/tmp")),
+            [["cargo", "build", "--release", "--manifest-path", "../tea/Cargo.toml"]],
+        )
+
+    def test_tea_is_skipped_in_a_worktree_or_without_checkout(self):
+        """Test tea only builds in the canonical <tea>/../hydro checkout."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tea = root / "tea"
+            tea.mkdir()
+            canonical = root / "hydro"
+            canonical.mkdir()
+            self.assertIsNone(tea_skip_reason(canonical))
+            worktree = root / "hydro-wt"
+            worktree.mkdir()
+            self.assertEqual(tea_skip_reason(worktree), TEA_SKIP_NOTE)
+            self.assertIn("tea builds against ../hydro", TEA_SKIP_NOTE)
+        with tempfile.TemporaryDirectory() as tmp:
+            lone = Path(tmp) / "solo"
+            lone.mkdir()
+            self.assertIn("no Tea checkout", tea_skip_reason(lone))
+
+    def test_tea_stage_skips_in_a_worktree(self):
+        """Test run_stage skips the tea build outside the canonical checkout."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tea").mkdir()
+            (root / "hydro").mkdir()
+            worktree = root / "hydro-wt"
+            worktree.mkdir()
+            result = run_stage(
+                "tea",
+                make_task(gate=["tea"]),
+                worktree,
+                worktree / "state",
+                env={"PATH": "/nonexistent"},
+            )
+            self.assertEqual(result.status, "skipped")
+            self.assertEqual(result.note, TEA_SKIP_NOTE)
+            log = Path(result.log).read_text(encoding="utf-8")
+            self.assertIn("tea builds against ../hydro", log)
 
     def test_official_command(self):
         """Test official command."""
@@ -211,6 +262,21 @@ class StageCommandTests(unittest.TestCase):
         self.assertEqual(task.gate, ["regress"])
         with self.assertRaises(TaskError):
             parse_task_text(text.replace('"regress"', '"lint"'))
+
+    def test_tea_stage_is_selectable_in_task_files(self):
+        """Test the tea stage is part of the task-file allowlist."""
+        from orchlib.task import parse_task_text
+
+        text = (
+            "+++\n"
+            'id = "T201"\n'
+            'title = "x"\n'
+            'harness = "cmd"\n'
+            "allowed_paths = []\n"
+            'gate = ["build", "tea"]\n'
+            "+++\n"
+        )
+        self.assertEqual(parse_task_text(text).gate, ["build", "tea"])
 
 
 class OfficialEvaluationTests(unittest.TestCase):

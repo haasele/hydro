@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -183,6 +184,115 @@ class HarnessOutputTests(unittest.TestCase):
             self.assertEqual(numbers["input_tokens"], 10)
             self.assertEqual(numbers["output_tokens"], 5)
             self.assertEqual(numbers["total_tokens"], 15)
+
+    def test_omp_sums_assistant_usage_once_per_message(self):
+        """omp totals come from message_end/turn_end/agent_end, de-duplicated."""
+        usage_a = {
+            "input": 100,
+            "output": 10,
+            "cacheRead": 40,
+            "cacheWrite": 5,
+            "totalTokens": 110,
+            "cost": {
+                "input": 0.01,
+                "output": 0.02,
+                "cacheRead": 0.003,
+                "cacheWrite": 0.004,
+                "total": 0.033,
+            },
+        }
+        usage_b = {
+            "input": 20,
+            "output": 5,
+            "cacheRead": 10,
+            "cacheWrite": 0,
+            "totalTokens": 25,
+            "cost": {"input": 0.001, "output": 0.002, "cacheRead": 0, "cacheWrite": 0, "total": 0.003},
+        }
+        message_a = {"role": "assistant", "responseId": "gw-a", "usage": usage_a}
+        message_b = {"role": "assistant", "responseId": "gw-b", "usage": usage_b}
+        events = [
+            {"type": "session", "id": "s"},
+            {"type": "message_end", "message": message_a},
+            {"type": "turn_end", "message": message_a},
+            {"type": "message_end", "message": {"role": "toolResult", "content": "x"}},
+            {"type": "message_end", "message": message_b},
+            {"type": "turn_end", "message": message_b},
+            {"type": "agent_end", "messages": [message_a, message_b]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "omp.out.jsonl"
+            path.write_text(
+                "\n".join(json.dumps(event) for event in events) + "\n", encoding="utf-8"
+            )
+            numbers = parse_harness_output(path)
+        self.assertAlmostEqual(numbers["cost_usd"], 0.036)
+        self.assertEqual(numbers["input_tokens"], 120)
+        self.assertEqual(numbers["output_tokens"], 15)
+        self.assertEqual(numbers["total_tokens"], 135)
+        self.assertEqual(numbers["cache_read_tokens"], 50)
+        self.assertEqual(numbers["cache_write_tokens"], 5)
+
+    def test_omp_messages_without_ids_are_still_summed(self):
+        """A repeated id-less message is counted once, distinct ones add up."""
+        first = {
+            "role": "assistant",
+            "usage": {"input": 1, "output": 1, "totalTokens": 2, "cost": {"total": 0.5}},
+        }
+        second = {
+            "role": "assistant",
+            "usage": {"input": 2, "output": 2, "totalTokens": 4, "cost": {"total": 1.5}},
+        }
+        events = [
+            {"type": "message_end", "message": first},
+            {"type": "message_end", "message": first},
+            {"type": "message_end", "message": second},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "omp.out.jsonl"
+            path.write_text(
+                "\n".join(json.dumps(event) for event in events) + "\n", encoding="utf-8"
+            )
+            numbers = parse_harness_output(path)
+        self.assertAlmostEqual(numbers["cost_usd"], 2.0)
+        self.assertEqual(numbers["total_tokens"], 6)
+
+    def test_cmd_records_tokens_and_leaves_cost_unknown(self):
+        """cmd's result line has tokens but no cost: None, never zero."""
+        events = [
+            {"type": "event", "event": {"type": "turn_start", "turnNumber": 1}},
+            {
+                "type": "result",
+                "subtype": "success",
+                "usage": {
+                    "inputTokens": 1000,
+                    "outputTokens": 200,
+                    "cacheReadTokens": 300,
+                    "cacheWriteTokens": 0,
+                },
+                "finalText": "done",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cmd.out.jsonl"
+            path.write_text(
+                "\n".join(json.dumps(event) for event in events) + "\n", encoding="utf-8"
+            )
+            numbers = parse_harness_output(path)
+        self.assertIsNone(numbers["cost_usd"])
+        self.assertEqual(numbers["input_tokens"], 1000)
+        self.assertEqual(numbers["output_tokens"], 200)
+        self.assertEqual(numbers["total_tokens"], 1200)
+        self.assertEqual(numbers["cache_read_tokens"], 300)
+        self.assertEqual(numbers["cache_write_tokens"], 0)
+
+    def test_unknown_output_keeps_every_field_none(self):
+        """An unrecognized stream reports unknown numbers, not zeros."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "odd.out.jsonl"
+            path.write_text('{"type": "turn_start"}\n', encoding="utf-8")
+            numbers = parse_harness_output(path)
+        self.assertTrue(all(value is None for value in numbers.values()))
 
     def test_missing_file_returns_nones(self):
         """Test missing file returns nones."""

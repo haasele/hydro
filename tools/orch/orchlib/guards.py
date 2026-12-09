@@ -129,20 +129,36 @@ def check_skip_markers(changes: dict[str, dict[str, list[str]]]) -> list[dict]:
 
 
 def check_deleted_tests(changes: dict[str, dict[str, list[str]]]) -> list[dict]:
-    """Report files that remove test markers without adding replacements."""
-    violations: list[dict] = []
+    """Report a net loss of test markers over the whole diff.
+
+    Counting per file falsely rejects refactors that move tests between files
+    (delete a 58-test file, re-add the tests across many new files), so the
+    totals are compared over the entire diff.  A violation lists only the
+    files that end with fewer markers than they started with.
+    """
+    total_removed = 0
+    total_added = 0
+    net_removals: list[str] = []
     for path, lines in changes.items():
         removed = sum(1 for line in lines["removed"] if _is_test_marker(line))
         added = sum(1 for line in lines["added"] if _is_test_marker(line))
+        total_removed += removed
+        total_added += added
         if removed > added:
-            violations.append(
-                {
-                    "rule": RULE_DELETED_TESTS,
-                    "path": path,
-                    "detail": f"{removed} test marker(s) removed, {added} added",
-                }
-            )
-    return violations
+            net_removals.append(f"{path} ({removed} removed, {added} added)")
+    if total_removed <= total_added:
+        return []
+    detail = (
+        f"{total_removed} test marker(s) removed, {total_added} added overall; "
+        "net removals: " + ", ".join(net_removals)
+    )
+    return [
+        {
+            "rule": RULE_DELETED_TESTS,
+            "path": "",
+            "detail": detail,
+        }
+    ]
 
 
 def _is_test_marker(line: str) -> bool:

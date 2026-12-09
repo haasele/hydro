@@ -26,6 +26,9 @@ THINK_LIMIT = 120
 ARGS_LIMIT = 120
 RESULT_LIMIT = 100
 SUBAGENT_LIMIT = 200
+# Tool output of these tools is command output, not a result worth showing;
+# only the (already truncated) command itself belongs in the activity list.
+NO_RESULT_PREVIEW = {"bash", "shell", "wait"}
 
 EDIT_TOOLS = {"edit", "write", "edit_file", "write_file", "apply_patch", "multiedit"}
 PATH_KEYS = ("file_path", "path", "filePath", "target_path", "targetPath")
@@ -144,6 +147,39 @@ def result_preview(result: object) -> str:
     return one_line(flatten_text(result), RESULT_LIMIT)
 
 
+def tool_result_preview(name: str, result: object) -> str:
+    """Return the result preview to show for one tool call.
+
+    ``bash`` output is arbitrarily long and noisy (the T010 stream carries
+    tens of megabytes of tool output), so its command line is already the
+    whole story: no result text is shown for it.
+    """
+    if name in NO_RESULT_PREVIEW:
+        return ""
+    if name == "task":
+        return _task_result_preview(result)
+    return result_preview(result)
+
+
+def _task_result_preview(result: object) -> str:
+    """Summarize a ``task`` tool result by its per-subagent outcome lines."""
+    text = ""
+    if isinstance(result, dict):
+        text = flatten_text(result.get("content")) or flatten_text(result.get("text"))
+    else:
+        text = flatten_text(result)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    interesting = [
+        line
+        for line in lines
+        if line.startswith(("Subagent", "subagent", "agent ", "done", "error", "failed"))
+    ]
+    chosen = interesting[:3] or lines[:2]
+    return one_line(" | ".join(chosen), RESULT_LIMIT)
+
+
 def edited_paths(name: str, args: object) -> list[str]:
     """Return file paths mentioned by an edit/write tool invocation."""
     if name not in EDIT_TOOLS or not isinstance(args, dict):
@@ -230,6 +266,7 @@ class StreamAggregator:
         self.event_count = 0
         self.final = False
         self.duration_ms: float | None = None
+        self.sample: list[dict] = []
         self._text: list[str] = []
         self._thinking: list[str] = []
         self._message_has_text = False
@@ -270,6 +307,8 @@ class StreamAggregator:
         if not isinstance(event, dict):
             return
         self.event_count += 1
+        if len(self.sample) < 20:
+            self.sample.append(event)
         etype = event.get("type")
         if not isinstance(etype, str):
             return
@@ -287,6 +326,11 @@ class StreamAggregator:
 
     def _on_agent_start(self, event: dict) -> None:
         self.emit("agent", "agent started")
+
+    def _on_agent_end(self, event: dict) -> None:
+        self.final = True
+        statement = one_line(event.get("stopReason") or "", 60)
+        self.emit("agent", f"agent finished{': ' + statement if statement else ''}")
 
     def _on_run_start(self, event: dict) -> None:
         session = str(event.get("sessionId") or "")[:8]
@@ -502,7 +546,7 @@ class StreamAggregator:
             line["status"] = "error" if failed else "ok"
             if entry["subagents"]:
                 self.subagents_finished += entry["subagents"]
-        preview = result_preview(result)
+        preview = tool_result_preview(entry["tool"], result)
         if preview and not line.get("result"):
             line["result"] = preview
 
@@ -575,6 +619,46 @@ class StreamAggregator:
         if isinstance(name, str) and name:
             self._start_tool(str(call_id or ""), name, event.get("args") or event.get("input"))
 
+    def result(self) -> dict:
+        """Return the counters and the rendered activity lines.
+
+        The method is non-destructive: an incremental reader calls it after
+        every poll, so pending streaming text is rendered as a preview but
+        stays buffered until the stream's own end event flushes it.
+        """
+        rendered = [render_line(line) for line in self.lines]
+        pending_blocks: list[str] = []
+        if self._thinking:
+            text = one_line("".join(self._thinking), THINK_LIMIT)
+            if text:
+                rendered.append(f"#{len(rendered) + 1} {THINK_RENDER_PREFIX}{text}")
+        if self._text:
+            text = " ".join("".join(self._text).split())
+            if text:
+                rendered.append(f"#{len(rendered) + 1} {SAY_RENDER_PREFIX}{one_line(text, TEXT_LIMIT)}")
+                pending_blocks.append(text)
+        tools = [
+            {"name": name, "count": count}
+            for name, count in self.tool_counts.most_common()
+        ]
+        blocks = (self.assistant_blocks + pending_blocks)[-3:]
+        return {
+            "turns": max(self.turns, self.turn),
+            "tool_calls": sum(self.tool_counts.values()),
+            "tools_by_name": tools,
+            "subagents_started": self.subagents_started,
+            "subagents_finished": self.subagents_finished,
+            "files_edited": len(self.files),
+            "events": rendered,
+            "line_count": len(rendered),
+            "assistant_blocks": blocks,
+            "event_count": self.event_count,
+            "duration_ms": self.duration_ms,
+            "last_line": rendered[-1] if rendered else None,
+            "final": self.final,
+            "sample": self.sample,
+        }
+
 
 def render_line(line: dict) -> str:
     """Render one aggregated line dict as '#' index plus plain text."""
@@ -600,23 +684,4 @@ def aggregate(events: list[dict]) -> dict:
         folder.feed(event)
     folder.flush_text()
     folder.flush_thinking()
-    rendered = [render_line(line) for line in folder.lines]
-    tools = [
-        {"name": name, "count": count}
-        for name, count in folder.tool_counts.most_common(4)
-    ]
-    return {
-        "turns": max(folder.turns, folder.turn),
-        "tool_calls": sum(folder.tool_counts.values()),
-        "tools_by_name": tools,
-        "subagents_started": folder.subagents_started,
-        "subagents_finished": folder.subagents_finished,
-        "files_edited": len(folder.files),
-        "events": rendered,
-        "line_count": len(rendered),
-        "assistant_blocks": folder.assistant_blocks[-3:],
-        "event_count": folder.event_count,
-        "duration_ms": folder.duration_ms,
-        "last_line": rendered[-1] if rendered else None,
-        "final": folder.final,
-    }
+    return folder.result()

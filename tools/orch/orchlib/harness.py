@@ -18,11 +18,22 @@ PROMPT_FILE_LIMIT = 100 * 1024
 PROBE_CACHE = Path(".hydro/orch/probe.json")
 
 ACCOUNTING_KEYS = {
-    "cost_usd": ("total_cost_usd", "cost_usd", "total_cost", "cost"),
+    "cost_usd": ("total_cost_usd", "cost_usd", "total_cost"),
     "input_tokens": ("input_tokens", "prompt_tokens"),
     "output_tokens": ("output_tokens", "completion_tokens"),
     "total_tokens": ("total_tokens", "tokens"),
 }
+CMD_USAGE_KEYS = {
+    "input_tokens": "inputTokens",
+    "output_tokens": "outputTokens",
+    "total_tokens": "totalTokens",
+}
+OMP_USAGE_KEYS = {
+    "input_tokens": "input",
+    "output_tokens": "output",
+    "total_tokens": "totalTokens",
+}
+ASSISTANT_MESSAGE_EVENTS = ("message_end", "turn_end")
 
 
 @dataclass
@@ -39,6 +50,8 @@ class HarnessRun:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
     error: str | None = None
 
     def to_dict(self) -> dict:
@@ -209,13 +222,178 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _int_value(value: object) -> int | None:
+    """Return an integer for a non-boolean numeric value, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def empty_accounting() -> dict[str, float | int | None]:
+    """Return the accounting record with every field unknown."""
+    return {
+        "cost_usd": None,
+        "input_tokens": None,
+        "output_tokens": None,
+        "total_tokens": None,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
+    }
+
+
+def omp_message_key(message: dict) -> str | None:
+    """Return the de-duplication key of one assistant message."""
+    for field_name in ("responseId", "timestamp", "id"):
+        value = message.get(field_name)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            return f"{field_name}:{value}"
+    return None
+
+
+def omp_usage_totals(message: dict, totals: dict[str, float | int]) -> None:
+    """Add one assistant message's usage onto the running totals."""
+    usage = message.get("usage")
+    if not isinstance(usage, dict):
+        return
+    for target, key in OMP_USAGE_KEYS.items():
+        value = _int_value(usage.get(key))
+        if value is not None:
+            totals[target] = int(totals.get(target) or 0) + value
+    cost = usage.get("cost")
+    total_cost = cost.get("total") if isinstance(cost, dict) else None
+    if _is_number(total_cost):
+        totals["cost_usd"] = float(totals.get("cost_usd") or 0.0) + float(total_cost)
+    for target, key in (
+        ("cache_read_tokens", "cacheRead"),
+        ("cache_write_tokens", "cacheWrite"),
+    ):
+        value = _int_value(usage.get(key))
+        if value is not None:
+            totals[target] = int(totals.get(target) or 0) + value
+
+
+def parse_omp_accounting(lines: list[str]) -> dict[str, float | int | None] | None:
+    """Sum usage of every assistant message an omp JSON stream reports.
+
+    omp emits ``message_end`` and ``turn_end`` for the same assistant message
+    and also repeats every message inside ``agent_end``, so messages are keyed
+    by ``responseId`` (falling back to the timestamp) and counted once.  The
+    cache fields that appear only in ``cost`` are summed from the token keys.
+    """
+    totals: dict[str, float | int] = {}
+    seen: set[str] = set()
+    found = False
+    anonymous: list[dict] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("type") == "agent_end" and isinstance(data.get("messages"), list):
+            candidates = [item for item in data["messages"] if isinstance(item, dict)]
+        elif data.get("type") in ASSISTANT_MESSAGE_EVENTS and isinstance(
+            data.get("message"), dict
+        ):
+            candidates = [data["message"]]
+        else:
+            continue
+        for message in candidates:
+            if message.get("role") != "assistant":
+                continue
+            key = omp_message_key(message)
+            if key is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
+            elif message in anonymous:
+                continue
+            else:
+                anonymous.append(message)
+            if isinstance(message.get("usage"), dict):
+                found = True
+            omp_usage_totals(message, totals)
+    if not found:
+        return None
+    result = empty_accounting()
+    result.update(totals)
+    input_tokens = result["input_tokens"]
+    output_tokens = result["output_tokens"]
+    if result["total_tokens"] is None and input_tokens is not None and output_tokens is not None:
+        result["total_tokens"] = int(input_tokens) + int(output_tokens)
+    return result
+
+
+def parse_cmd_accounting(lines: list[str]) -> dict[str, float | int | None] | None:
+    """Read the token usage of the final cmd ``result`` line.
+
+    cmd reports token counts only; the monetary cost is not in its output, so
+    ``cost_usd`` stays None rather than pretending a zero cost is known.
+    """
+    for line in reversed(lines):
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(data, dict) or data.get("type") != "result":
+            continue
+        result = empty_accounting()
+        generic = collect_numbers(data, 0)
+        cost = generic.get("cost_usd")
+        if cost is not None:
+            result["cost_usd"] = cost
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            for target, key in CMD_USAGE_KEYS.items():
+                value = _int_value(usage.get(key))
+                if value is not None:
+                    result[target] = value
+            for target in ("cache_read_tokens", "cache_write_tokens"):
+                result[target] = _int_value(usage.get(target))
+            cache_read = _int_value(usage.get("cacheReadTokens"))
+            cache_write = _int_value(usage.get("cacheWriteTokens"))
+            if cache_read is not None or cache_write is not None:
+                result["cache_read_tokens"] = cache_read
+                result["cache_write_tokens"] = cache_write
+        for target in ("cost_usd", "input_tokens", "output_tokens", "total_tokens"):
+            if result[target] is None and target in generic:
+                result[target] = generic[target]
+        input_tokens = result["input_tokens"]
+        output_tokens = result["output_tokens"]
+        if (
+            result["total_tokens"] is None
+            and input_tokens is not None
+            and output_tokens is not None
+        ):
+            result["total_tokens"] = int(input_tokens) + int(output_tokens)
+        return result
+    return None
+
+
 def parse_harness_output(path: Path) -> dict[str, float | int | None]:
-    """Extract cost and token numbers from JSON lines, best effort."""
-    result: dict[str, float | int | None] = {key: None for key in ACCOUNTING_KEYS}
+    """Extract cost and token numbers from a harness JSON-lines file."""
     try:
         lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return result
+        return empty_accounting()
+    omp = parse_omp_accounting(lines)
+    if omp is not None:
+        return omp
+    cmd = parse_cmd_accounting(lines)
+    if cmd is not None:
+        return cmd
+    result = empty_accounting()
     for line in reversed(lines[-200:]):
         stripped = line.strip()
         if not stripped.startswith("{"):
@@ -227,7 +405,7 @@ def parse_harness_output(path: Path) -> dict[str, float | int | None]:
         for key, value in collect_numbers(data, 0).items():
             if result[key] is None:
                 result[key] = value
-        if all(result[key] is not None for key in result):
+        if all(result[key] is not None for key in ACCOUNTING_KEYS):
             break
     input_tokens = result["input_tokens"]
     output_tokens = result["output_tokens"]
@@ -309,5 +487,7 @@ def run_harness(
         input_tokens=numbers["input_tokens"],
         output_tokens=numbers["output_tokens"],
         total_tokens=numbers["total_tokens"],
+        cache_read_tokens=numbers["cache_read_tokens"],
+        cache_write_tokens=numbers["cache_write_tokens"],
         error=error,
     )

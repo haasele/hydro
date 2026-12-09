@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import streams
@@ -16,6 +17,7 @@ import streams
 ORCH_REL = Path(".hydro/orch")
 OFFICIAL_REL = Path(".hydro/official/results.jsonl")
 BASELINE_REL = Path("tests/orch/baseline.json")
+RELEVANT_REL = Path("tests/orch/relevant.json")
 COMMANDCODE_HOME = Path("~/.commandcode").expanduser()
 COMMANDCODE_PROJECTS = Path(
     os.environ.get("HYDRO_ORCH_COMMANDCODE_PROJECTS")
@@ -42,6 +44,11 @@ STATUS_RANK = {
 }
 
 TAIL_BYTES = 1024 * 1024
+TAIL_CHUNK_BYTES = 64 * 1024
+TAIL_SCAN_BYTES = 24 * 1024 * 1024
+TAIL_LINE_BYTES = 256 * 1024
+STREAM_CHUNK_BYTES = 1024 * 1024
+STREAM_LINE_BYTES = 4 * 1024 * 1024
 LAST_EVENTS = 80
 LEDGER_LINES = 20
 RECENT_OFFICIAL = 5
@@ -54,6 +61,9 @@ TRANSCRIPT_TAIL_BYTES = 512 * 1024
 
 _GIT_CACHE: dict[str, tuple[float, dict]] = {}
 _GIT_LOCK = threading.Lock()
+_STREAM_CACHE: "OrderedDict[str, dict]" = OrderedDict()
+_STREAM_CACHE_LIMIT = 8
+_STREAM_LOCK = threading.Lock()
 
 
 def find_repo_root(override: str | None = None) -> Path | None:
@@ -159,18 +169,65 @@ def read_jsonl(path: Path) -> list[dict]:
     return read_jsonl_text(text)
 
 
-def tail_text(path: Path, limit: int = TAIL_BYTES) -> str:
-    """Return the last limit bytes of a file, dropping a partial first line."""
+def tail_text(
+    path: Path,
+    limit: int = TAIL_BYTES,
+    line_limit: int = TAIL_LINE_BYTES,
+    scan_limit: int = TAIL_SCAN_BYTES,
+) -> str:
+    """Return the last complete lines of a file, up to limit bytes.
+
+    Harness streams contain single events larger than the window (the T010
+    omp stream ends with a 2.7 MB ``agent_end``), so a plain byte tail can
+    hold no complete line at all.  Scan backwards instead and skip any line
+    longer than line_limit; stop after scan_limit bytes so one huge file
+    still costs nothing.  The partial first line of the window is dropped.
+    """
     target = Path(path)
     size = target.stat().st_size
+    chunks: list[bytes] = []
+    total = 0
+    scanned = 0
+    current = bytearray()
+    oversized = False
     with target.open("rb") as handle:
-        if size <= limit:
-            return handle.read().decode("utf-8", "replace")
-        handle.seek(size - limit)
-        data = handle.read(limit)
-    text = data.decode("utf-8", "replace")
-    newline = text.find("\n")
-    return text[newline + 1 :] if newline >= 0 else ""
+        pos = size
+        while pos > 0 and total < limit and scanned < scan_limit:
+            step = min(TAIL_CHUNK_BYTES, pos)
+            pos -= step
+            handle.seek(pos)
+            data = handle.read(step)
+            scanned += step
+            index = len(data)
+            while index > 0:
+                newline = data.rfind(b"\n", 0, index)
+                piece = data[:index] if newline < 0 else data[newline + 1 : index]
+                if oversized or len(current) + len(piece) > line_limit:
+                    oversized = True
+                    current = bytearray()
+                else:
+                    current[:0] = piece
+                if newline < 0:
+                    break
+                line = bytes(current)
+                current = bytearray()
+                oversized = False
+                if line:
+                    if total + len(line) + 1 > limit:
+                        total = limit
+                        break
+                    chunks.append(line)
+                    total += len(line) + 1
+                index = newline
+        if (
+            pos == 0
+            and current
+            and not oversized
+            and total + len(current) + 1 <= limit
+        ):
+            chunks.append(bytes(current))
+    chunks.reverse()
+    return b"\n".join(chunks).decode("utf-8", "replace")
 
 
 def _mtime(path: Path) -> float:
@@ -908,13 +965,96 @@ def _first_timestamp(path: Path, events: list[dict]) -> float | None:
     return start or None
 
 
+def _stream_start(path: Path, sample: list[dict]) -> float | None:
+    """Return the stream start time from the first event or the file head."""
+    return _first_timestamp(Path(path), sample)
+
+
 def _round_from_name(name: str) -> int | None:
     """Return the fix round encoded in a harness output file name."""
     return streams.fix_round(name)
 
 
+def _feed_line(aggregator: "streams.StreamAggregator", line: bytes) -> None:
+    """Feed one complete NDJSON line into the aggregator, tolerating junk."""
+    if len(line) > STREAM_LINE_BYTES:
+        return
+    stripped = line.strip()
+    if not stripped:
+        return
+    try:
+        event = json.loads(stripped)
+    except ValueError:
+        return
+    if isinstance(event, dict):
+        aggregator.feed(normalize_event(event))
+
+
+def _feed_new_events(target: Path, state: dict) -> None:
+    """Feed every complete line appended since the cached offset.
+
+    Harness streams grow to tens of megabytes while the monitor polls them,
+    so the aggregation state persists per file: each refresh parses only the
+    new bytes, in chunks, so a huge tool result is never held twice.  A
+    shrunk or replaced file restarts from the beginning, and a trailing
+    partial line is left for the next refresh.
+    """
+    offset = int(state.get("offset") or 0)
+    identity = state.get("identity")
+    aggregator = state["aggregator"]
+    with target.open("rb") as handle:
+        stat = os.fstat(handle.fileno())
+        current = (stat.st_dev, stat.st_ino)
+        size = stat.st_size
+        if (identity is not None and identity != current) or size < offset:
+            aggregator = streams.StreamAggregator()
+            state["aggregator"] = aggregator
+            offset = 0
+        state["identity"] = current
+        handle.seek(offset)
+        remaining = size - offset
+        carry = b""
+        dropping = False
+        consumed = 0
+        while remaining > 0:
+            chunk = handle.read(min(STREAM_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            data = carry + chunk
+            carry = b""
+            lines = data.split(b"\n")
+            carry = lines.pop()
+            for line in lines:
+                consumed += len(line) + 1
+                if dropping:
+                    dropping = False
+                    continue
+                _feed_line(aggregator, line)
+            if len(carry) > STREAM_LINE_BYTES:
+                consumed += len(carry)
+                carry = b""
+                dropping = True
+    state["offset"] = offset + consumed
+
+
+def aggregate_stream(target: Path) -> dict:
+    """Aggregate a whole stream file, keeping incremental state across polls."""
+    key = str(target.resolve())
+    with _STREAM_LOCK:
+        state = _STREAM_CACHE.get(key)
+        if state is None:
+            state = {"offset": 0, "aggregator": streams.StreamAggregator()}
+            _STREAM_CACHE[key] = state
+        _STREAM_CACHE.move_to_end(key)
+        while len(_STREAM_CACHE) > _STREAM_CACHE_LIMIT:
+            _STREAM_CACHE.popitem(last=False)
+        _feed_new_events(target, state)
+        return state["aggregator"].result()
+
+
 def analyze_stream(name: str, path: Path) -> dict:
-    """Tail one harness output file and aggregate it into readable lines."""
+    """Aggregate one whole harness output file into readable lines."""
     info = {
         "name": name,
         "task": name,
@@ -949,16 +1089,14 @@ def analyze_stream(name: str, path: Path) -> dict:
         return info
     age = max(0.0, time.time() - stat.st_mtime)
     try:
-        text = tail_text(target)
+        aggregate = aggregate_stream(target)
     except OSError as exc:
         info["error"] = str(exc)
         return info
-    events = [normalize_event(event) for event in read_jsonl_text(text)]
-    aggregate = streams.aggregate(events)
     info["silent_seconds"] = round(age, 1)
     info["silent_text"] = fmt_duration(age)
     info["stale"] = age > SILENCE_SECONDS and not aggregate["final"]
-    info["harness"] = streams.detect_harness(target, events)
+    info["harness"] = streams.detect_harness(target, aggregate["sample"])
     round_no = _round_from_name(target.name)
     info["round"] = round_no
     info["round_text"] = f"round {round_no + 1}" if round_no is not None else "n/a"
@@ -974,7 +1112,7 @@ def analyze_stream(name: str, path: Path) -> dict:
     info["assistant_blocks"] = aggregate["assistant_blocks"]
     info["last_line"] = aggregate["last_line"]
     info["final"] = aggregate["final"]
-    start = _first_timestamp(target, events)
+    start = _stream_start(target, aggregate["sample"])
     duration = aggregate.get("duration_ms")
     if isinstance(duration, (int, float)) and not isinstance(duration, bool):
         elapsed = max(0.0, float(duration) / 1000.0)
@@ -1088,9 +1226,45 @@ def _collect_baseline(tests: list[dict]) -> dict:
     }
 
 
+def collect_relevance(repo: Path) -> dict:
+    """Read tests/orch/relevant.json: which tests still say something.
+
+    ``expected_fail`` and ``cpython_fail`` records are excluded because the
+    oracle fails them in this environment; they are dimmed in the test table
+    and never counted in the relevance totals.
+    """
+    path = Path(repo) / RELEVANT_REL
+    data: dict = {
+        "present": False,
+        "path": str(path),
+        "relevant": [],
+        "excluded": {},
+    }
+    manifest = read_json(path)
+    if manifest is None:
+        return data
+    names = manifest.get("relevant")
+    if not isinstance(names, list):
+        return data
+    data["present"] = True
+    data["relevant"] = sorted(name for name in names if isinstance(name, str))
+    excluded = manifest.get("excluded")
+    if isinstance(excluded, dict):
+        data["excluded"] = {
+            str(name): entry
+            for name, entry in excluded.items()
+            if isinstance(entry, dict)
+        }
+    data["python_target"] = manifest.get("python_target")
+    return data
+
+
 def collect_official(repo: Path) -> dict:
     """Collect every official triage record and the baseline comparison."""
     path = Path(repo) / OFFICIAL_REL
+    relevance = collect_relevance(repo)
+    relevant = set(relevance["relevant"])
+    excluded = relevance["excluded"]
     data = {
         "available": False,
         "path": str(path),
@@ -1099,6 +1273,13 @@ def collect_official(repo: Path) -> dict:
         "recent": [],
         "tests": [],
         "baseline": {"present": False},
+        "relevance": {
+            "present": relevance["present"],
+            "path": relevance["path"],
+            "relevant_total": len(relevant),
+            "passes": 0,
+            "excluded_count": len(excluded),
+        },
     }
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -1109,27 +1290,31 @@ def collect_official(repo: Path) -> dict:
     data["records"] = len(records)
     statuses: dict[str, int] = {}
     tests: list[dict] = []
+    latest: dict[str, dict] = {}
     baseline = _baseline_entries(repo)
     for record in records:
         status = str(record.get("status") or "unknown")
-        statuses[status] = statuses.get(status, 0) + 1
         name = str(record.get("name") or "?")
+        is_excluded = name in excluded
+        if not is_excluded:
+            statuses[status] = statuses.get(status, 0) + 1
         error = record.get("error")
         relation = None
         if baseline is not None:
             entry = baseline.get(name)
             if entry is not None:
                 relation = _baseline_relation(status, entry.get("status"))
-        tests.append(
-            {
-                "name": name,
-                "status": status,
-                "error": " ".join(str(error).split()) if error else "",
-                "ran": _count(record.get("ran")),
-                "failed": _count(record.get("failed")),
-                "vs_baseline": relation,
-            }
-        )
+        test = {
+            "name": name,
+            "status": status,
+            "error": " ".join(str(error).split()) if error else "",
+            "ran": _count(record.get("ran")),
+            "failed": _count(record.get("failed")),
+            "vs_baseline": relation,
+            "excluded": is_excluded,
+        }
+        tests.append(test)
+        latest[name] = test
     data["statuses"] = dict(sorted(statuses.items()))
     recent = []
     for record in records[-RECENT_OFFICIAL:]:
@@ -1146,7 +1331,29 @@ def collect_official(repo: Path) -> dict:
     data["baseline"] = (
         _collect_baseline(tests) if baseline is not None else {"present": False}
     )
+    if relevance["present"]:
+        data["relevance"]["passes"] = _relevant_passes(relevant, latest, baseline)
     return data
+
+
+def _relevant_passes(
+    relevant: set[str],
+    latest: dict[str, dict],
+    baseline: dict[str, dict] | None,
+) -> int:
+    """Count relevant tests whose latest status is hydro_pass.
+
+    A test only present in the baseline (not yet re-run) is judged by its
+    baseline status; excluded tests are never in ``relevant`` at all.
+    """
+    passes = 0
+    for name in relevant:
+        status = latest.get(name, {}).get("status")
+        if status is None and baseline is not None:
+            status = baseline.get(name, {}).get("status")
+        if status == "hydro_pass":
+            passes += 1
+    return passes
 
 
 def collect_system(repo: Path) -> dict:
@@ -1244,6 +1451,13 @@ def collect(repo: Path | None, extra_streams: list[Path] | None = None) -> dict:
             "recent": [],
             "tests": [],
             "baseline": {"present": False},
+            "relevance": {
+                "present": False,
+                "path": None,
+                "relevant_total": 0,
+                "passes": 0,
+                "excluded_count": 0,
+            },
         },
         "system": {
             "load": None,

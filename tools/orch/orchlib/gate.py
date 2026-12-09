@@ -30,6 +30,7 @@ OFFICIAL_RESULTS = Path(".hydro/official/results.jsonl")
 BASELINE_PATH = Path("tests/orch/baseline.json")
 RELEVANT_PATH = Path("tests/orch/relevant.json")
 REGRESS_SAMPLE_SIZE = 12
+TEA_SKIP_NOTE = "tea builds against ../hydro"
 # Higher is worse.  ``expected_fail``/``cpython_fail`` are absent on purpose:
 # those tests are excluded from triage and never compared.  ``error`` and
 # ``memkill`` are harness/host failures and never trusted, in the record or in
@@ -102,6 +103,27 @@ def triage_command(only: list[str], *, timeout: str) -> list[str]:
     return argv
 
 
+def tea_repo(repo_root: Path) -> Path:
+    """Return the sibling Tea checkout path for a Hydro repo."""
+    return Path(repo_root).parent / "tea"
+
+
+def tea_skip_reason(repo_root: Path) -> str | None:
+    """Return why the Tea build must be skipped here, or None to build it.
+
+    Tea's Cargo.toml depends on ``../hydro``.  In a git worktree that path
+    points at the canonical Hydro checkout, not the worktree under test, so
+    building Tea there would silently validate the wrong tree.
+    """
+    tea = tea_repo(repo_root)
+    if not tea.is_dir():
+        return f"no Tea checkout at {tea}"
+    canonical = (tea.parent / "hydro").resolve()
+    if Path(repo_root).resolve() != canonical:
+        return TEA_SKIP_NOTE
+    return None
+
+
 def stage_commands(stage: str, task: Task, repo_root: Path) -> list[list[str]]:
     """Return the command lines for one gate stage."""
     if stage == "fmt":
@@ -113,12 +135,9 @@ def stage_commands(stage: str, task: Task, repo_root: Path) -> list[list[str]]:
     if stage == "nextest":
         return [["cargo", "nextest", "run", *scope_args(task)]]
     if stage == "build":
-        commands = [["cargo", "build", "--release", "-p", "hydro-runtime"]]
-        if (Path(repo_root).parent / "tea").is_dir():
-            commands.append(
-                ["cargo", "build", "--release", "--manifest-path", "../tea/Cargo.toml"]
-            )
-        return commands
+        return [["cargo", "build", "--release", "-p", "hydro-runtime"]]
+    if stage == "tea":
+        return [["cargo", "build", "--release", "--manifest-path", "../tea/Cargo.toml"]]
     if stage == "official":
         return [triage_command(list(task.tests), timeout="120")]
     if stage == "regress":
@@ -144,6 +163,16 @@ def render_gate_commands(task: Task, repo_root: Path | None = None) -> str:
         if stage == "build" and repo_root is None:
             rendered.append("cargo build --release -p hydro-runtime")
             continue
+        if stage == "tea":
+            if repo_root is None:
+                rendered.append("cargo build --release --manifest-path ../tea/Cargo.toml")
+                continue
+            reason = tea_skip_reason(repo_root)
+            if reason is not None:
+                rendered.append(f"tea skipped ({reason})")
+                continue
+            rendered.append("cargo build --release --manifest-path ../tea/Cargo.toml")
+            continue
         if stage == "regress":
             if repo_root is None:
                 rendered.append(
@@ -167,6 +196,8 @@ def _skip_note(stage: str, task: Task, repo_root: Path) -> str | None:
         return "scripts/verify.sh not present"
     if stage == "official" and not task.tests:
         return "no official tests listed"
+    if stage == "tea":
+        return tea_skip_reason(repo_root)
     if stage == "regress":
         sample = regress_sample(load_baseline(repo_root), load_relevant_names(repo_root))
         if not sample:

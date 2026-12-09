@@ -78,6 +78,13 @@ def gather(repo: Path | None, streams: list[Path]) -> dict:
                 "recent": [],
                 "tests": [],
                 "baseline": {"present": False},
+                "relevance": {
+                    "present": False,
+                    "path": None,
+                    "relevant_total": 0,
+                    "passes": 0,
+                    "excluded_count": 0,
+                },
             },
             "system": {},
             "alerts": [{"level": "warn", "text": f"state collection failed: {exc}"}],

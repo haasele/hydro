@@ -826,7 +826,7 @@ class StateCollectionTests(unittest.TestCase):
         stream = state["streams"][0]
         self.assertIn("tool bash [ok]", "\n".join(stream["events"]))
         self.assertEqual(stream["turns"], 1)
-        self.assertEqual(stream["tool_calls"], 1)
+        self.assertEqual(stream["tool_calls"], 2)
 
 
 if __name__ == "__main__":

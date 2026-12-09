@@ -11,7 +11,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR.parent))
 sys.path.insert(0, str(TESTS_DIR))
 
-from helpers import init_repo
+from helpers import git, init_repo
 
 from orchlib.guards import (
     RULE_DELETED_TESTS,
@@ -122,6 +122,10 @@ class GuardTests(unittest.TestCase):
             )
             violations = run_guards(root, base, make_task())
             self.assertIn(RULE_DELETED_TESTS, rule_names(violations))
+            deleted = [v for v in violations if v["rule"] == RULE_DELETED_TESTS]
+            self.assertEqual(len(deleted), 1)
+            self.assertIn("1 test marker(s) removed", deleted[0]["detail"])
+            self.assertIn(str(LIB_RS), deleted[0]["detail"])
             lib.write_text(
                 "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n"
                 "#[test]\nfn adds_again() {\n    assert_eq!(add(2, 2), 4);\n}\n",
@@ -129,6 +133,68 @@ class GuardTests(unittest.TestCase):
             )
             replaced = run_guards(root, base, make_task())
             self.assertNotIn(RULE_DELETED_TESTS, rule_names(replaced))
+
+    def test_moved_tests_between_files_are_not_a_violation(self):
+        """A refactor that splits tests across files keeps the total count."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = init_repo(root)
+            old = root / "crates" / "app" / "src" / "specs.rs"
+            old.write_text(
+                "".join(
+                    f"#[test]\nfn t{index}() {{\n    assert!(true);\n}}\n"
+                    for index in range(6)
+                ),
+                encoding="utf-8",
+            )
+            lib = root / LIB_RS
+            lib.write_text(
+                "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n", encoding="utf-8"
+            )
+            git(root, "add", "-A")
+            git(root, "commit", "-m", "add specs")
+            move_base = git(root, "rev-parse", "HEAD")
+            old.unlink()
+            for index in range(3):
+                parts = root / "crates" / "app" / "src" / "specs"
+                parts.mkdir(parents=True, exist_ok=True)
+                (parts / f"part{index}.rs").write_text(
+                    "".join(
+                        f"#[test]\nfn t{index * 2 + offset}() {{\n    assert!(true);\n}}\n"
+                        for offset in range(2)
+                    ),
+                    encoding="utf-8",
+                )
+            violations = run_guards(root, move_base, make_task())
+            self.assertNotIn(RULE_DELETED_TESTS, rule_names(violations))
+
+    def test_net_removal_reports_totals_and_net_files(self):
+        """Fewer markers overall is a violation even when a file gains some."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = init_repo(root)
+            old = root / "crates" / "app" / "src" / "specs.rs"
+            old.write_text(
+                "".join(
+                    f"#[test]\nfn t{index}() {{\n    assert!(true);\n}}\n"
+                    for index in range(4)
+                ),
+                encoding="utf-8",
+            )
+            git(root, "add", "-A")
+            git(root, "commit", "-m", "add specs")
+            loss_base = git(root, "rev-parse", "HEAD")
+            old.unlink()
+            (root / "crates" / "app" / "src" / "kept.rs").write_text(
+                "#[test]\nfn only_one() {\n    assert!(true);\n}\n", encoding="utf-8"
+            )
+            violations = run_guards(root, loss_base, make_task())
+            deleted = [v for v in violations if v["rule"] == RULE_DELETED_TESTS]
+            self.assertEqual(len(deleted), 1)
+            detail = deleted[0]["detail"]
+            self.assertIn("4 test marker(s) removed, 1 added overall", detail)
+            self.assertIn(str(old.relative_to(root)), detail)
+            self.assertNotIn("kept.rs", detail)
 
     def test_too_many_files(self):
         """Test too many files."""

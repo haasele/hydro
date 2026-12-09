@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import gate, git, guards, harness, ledger
+from . import gate, git, guards, harness, ledger, lock
 from .task import Task, TaskError, load_task
 
 EXIT_CODES = {"green": 0, "red": 1, "rejected": 1, "error": 2}
@@ -18,6 +18,14 @@ EXIT_CODES = {"green": 0, "red": 1, "rejected": 1, "error": 2}
 
 class OrchError(RuntimeError):
     """Raised for dispatcher preconditions and harness failures."""
+
+
+def resolve_repo(override: str | None) -> Path | None:
+    """Return the repository root for a --repo override or the current directory."""
+    start = Path(override).expanduser() if override else Path.cwd()
+    if not start.is_dir():
+        return None
+    return git.repo_root(start.resolve())
 
 
 @dataclass
@@ -42,9 +50,11 @@ class RunContext:
     started: float = field(default_factory=time.monotonic)
 
 
-def cmd_run(task_file: str, merge: bool, dry_run: bool) -> int:
+def cmd_run(
+    task_file: str, merge: bool, dry_run: bool, repo: str | None = None
+) -> int:
     """Run one task through the dispatcher."""
-    root = git.repo_root(Path.cwd())
+    root = resolve_repo(repo)
     if root is None:
         print("orch: error: not inside a git repository", file=sys.stderr)
         return 2
@@ -62,9 +72,11 @@ def cmd_run(task_file: str, merge: bool, dry_run: bool) -> int:
         return 2
 
 
-def cmd_gate(task_file: str | None, base: str | None) -> int:
+def cmd_gate(
+    task_file: str | None, base: str | None, repo: str | None = None
+) -> int:
     """Run the gate stages against the current tree."""
-    root = git.repo_root(Path.cwd())
+    root = resolve_repo(repo)
     if root is None:
         print("orch: error: not inside a git repository", file=sys.stderr)
         return 2
@@ -97,9 +109,9 @@ def cmd_gate(task_file: str | None, base: str | None) -> int:
     return 0 if ok else 1
 
 
-def cmd_guards(task_file: str, base: str) -> int:
+def cmd_guards(task_file: str, base: str, repo: str | None = None) -> int:
     """Print guard violations for the current diff."""
-    root = git.repo_root(Path.cwd())
+    root = resolve_repo(repo)
     if root is None:
         print("orch: error: not inside a git repository", file=sys.stderr)
         return 2
@@ -122,9 +134,9 @@ def cmd_guards(task_file: str, base: str) -> int:
     return 1
 
 
-def cmd_ledger(last: int) -> int:
+def cmd_ledger(last: int, repo: str | None = None) -> int:
     """Print the most recent ledger entries."""
-    root = git.repo_root(Path.cwd())
+    root = resolve_repo(repo)
     if root is None:
         print("orch: error: not inside a git repository", file=sys.stderr)
         return 2
@@ -165,6 +177,16 @@ def _dry_run(task: Task, repo_root: Path) -> int:
 
 
 def _execute_run(task: Task, repo_root: Path, merge: bool) -> int:
+    """Execute the full run algorithm under the run lock and record a result."""
+    try:
+        with lock.RunLock(repo_root, task.id):
+            return _execute_locked(task, repo_root, merge)
+    except lock.LockError as exc:
+        print(f"orch: error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _execute_locked(task: Task, repo_root: Path, merge: bool) -> int:
     """Execute the full run algorithm and always record a result."""
     try:
         base = git.head_rev(repo_root)

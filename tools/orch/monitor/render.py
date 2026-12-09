@@ -234,7 +234,8 @@ def _official_test_line(test: dict) -> str:
     if test.get("vs_baseline"):
         extras.append(f"vs baseline={test['vs_baseline']}")
     error = " ".join(str(test.get("error") or "").split())[:140]
-    line = f"    {test.get('name', '?')}  [{test.get('status', '?')}]"
+    marker = "  (excluded)" if test.get("excluded") else ""
+    line = f"    {test.get('name', '?')}  [{test.get('status', '?')}]{marker}"
     if extras:
         line += "  " + " ".join(extras)
     if error:
@@ -250,6 +251,16 @@ def _official_text(state: dict, show_all: bool = False) -> list[str]:
         lines.append("  n/a (.hydro/official/results.jsonl missing)")
         return lines
     lines.append(f"  records={official.get('records', 0)}")
+    relevance_line = _relevance_text(official)
+    if relevance_line:
+        relevance = official.get("relevance") or {}
+        lines.append(
+            "  "
+            + relevance_line
+            + f"  (excluded {relevance.get('excluded_count', 0)} dimmed)"
+        )
+    else:
+        lines.append("  relevant tests: n/a (tests/orch/relevant.json missing)")
     statuses = official.get("statuses") or {}
     if statuses:
         lines.append(
@@ -586,12 +597,21 @@ def _official_columns(tests: list[dict], baseline_present: bool) -> list[str]:
 
 
 def _official_status_counts(official: dict, tests: list[dict]) -> dict:
-    """Return status counts, falling back to counting the test list."""
+    """Return status counts of the relevant tests, falling back to counting.
+
+    Excluded tests (oracle failures in this environment) are dimmed in the
+    table and do not contribute to the filter chip totals.
+    """
     statuses = official.get("statuses")
     if isinstance(statuses, dict) and statuses:
-        return {str(key): value for key, value in statuses.items()}
+        return {
+            str(key): value
+            for key, value in statuses.items()
+        }
     counts: dict[str, int] = {}
     for test in tests:
+        if test.get("excluded"):
+            continue
         status = str(test.get("status") or "unknown")
         counts[status] = counts.get(status, 0) + 1
     return counts
@@ -600,6 +620,7 @@ def _official_status_counts(official: dict, tests: list[dict]) -> dict:
 def _official_row(test: dict, columns: list[str]) -> str:
     """Render one server-side official test table row."""
     error = " ".join(str(test.get("error") or "").split())
+    row_class = ' class="excluded"' if test.get("excluded") else ""
     cells = [
         f"<td>{_esc(test.get('name'))}</td>",
         f"<td>{_chip(test.get('status'))}</td>",
@@ -616,7 +637,7 @@ def _official_row(test: dict, columns: list[str]) -> str:
             if relation
             else "<td>–</td>"
         )
-    return "<tr>" + "".join(cells) + "</tr>"
+    return f"<tr{row_class}>" + "".join(cells) + "</tr>"
 
 
 def _html_official(state: dict) -> str:
@@ -628,6 +649,7 @@ def _html_official(state: dict) -> str:
     baseline_present = bool(baseline.get("present"))
     statuses = _official_status_counts(official, tests)
     columns = _official_columns(tests, baseline_present)
+    relevance = official.get("relevance") or {}
     parts = [
         f'<p id="official-na" class="muted"{" hidden" if available else ""}>'
         "n/a (.hydro/official/results.jsonl missing)</p>",
@@ -636,6 +658,18 @@ def _html_official(state: dict) -> str:
         f'<p>records <b>{_esc(official.get("records", 0))}</b>'
         f'<span class="muted"> · {len(tests)} tests recorded</span></p>',
     ]
+    if relevance.get("present"):
+        parts.append(
+            f'<p class="muted" id="official-relevant">relevant tests: '
+            f'<b>{_esc(relevance.get("passes", 0))}</b>/'
+            f'{_esc(relevance.get("relevant_total", 0))}'
+            f' · {_esc(relevance.get("excluded_count", 0))} excluded (dimmed)</p>'
+        )
+    else:
+        parts.append(
+            '<p class="muted" id="official-relevant">relevant tests: n/a '
+            "(tests/orch/relevant.json missing)</p>"
+        )
     if baseline_present:
         parts.append(
             f'<p class="muted">baseline: better {_esc(baseline.get("better", 0))} · '
@@ -744,6 +778,12 @@ function chip(parent, status) {
 function value(v, fallback) {
   if (v === undefined || v === null || v === '') return fallback === undefined ? 'n/a' : fallback;
   return String(v);
+}
+
+function relevanceText(official) {
+  const relevance = official.relevance || {};
+  if (!relevance.present) return '';
+  return 'relevant tests: ' + value(relevance.passes, '0') + '/' + value(relevance.relevant_total, '0');
 }
 
 function renderAlerts(root, state) {
@@ -1020,6 +1060,18 @@ function renderOfficialSummary(official, tests, shown) {
   add(total, 'span', null, 'records ');
   add(total, 'b', null, value(official.records, '0'));
   add(total, 'span', 'muted', ' · ' + shown + ' of ' + tests.length + ' tests shown');
+  const relevance = official.relevance || {};
+  if (relevance.present) {
+    const line = add(box, 'p', 'muted');
+    line.id = 'official-relevant';
+    add(line, 'span', null, 'relevant tests: ');
+    add(line, 'b', null, value(relevance.passes, '0'));
+    add(line, 'span', null, '/' + value(relevance.relevant_total, '0'));
+    add(line, 'span', 'muted', ' · ' + value(relevance.excluded_count, '0') + ' excluded (dimmed)');
+  } else {
+    const line = add(box, 'p', 'muted', 'relevant tests: n/a (tests/orch/relevant.json missing)');
+    line.id = 'official-relevant';
+  }
   const baseline = official.baseline || {};
   if (baseline.present) {
     add(box, 'p', 'muted', 'baseline: better ' + value(baseline.better, '0') + ' · worse ' + value(baseline.worse, '0') + ' · same ' + value(baseline.same, '0'));
@@ -1035,6 +1087,7 @@ function renderOfficialRows(tests, baselinePresent) {
   const columns = officialColumns(tests, baselinePresent);
   for (const test of tests) {
     const tr = document.createElement('tr');
+    if (test.excluded) tr.className = 'excluded';
     add(tr, 'td', null, value(test.name));
     const statusCell = add(tr, 'td');
     chip(statusCell, test.status);
@@ -1224,6 +1277,8 @@ function apply(state) {
     SECTIONS[key](root, state);
   }
   updateOfficial(state);
+  const relevant = document.getElementById('relevant');
+  if (relevant) relevant.textContent = relevanceText(state.official || {});
   window.scrollTo(0, y);
   const updated = document.getElementById('updated');
   updated.textContent = 'last updated ' + localStamp(new Date()) + ' (data ' + (state.generated || '?') + ')';
@@ -1308,6 +1363,10 @@ th[data-key] { cursor: pointer; user-select: none; }
 th.sorted { color: var(--text); }
 td.error-cell { max-width: 560px; word-break: break-word; }
 td.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.excluded td { opacity: .4; }
+tr.excluded td:first-child { text-decoration: line-through; }
+#relevant:empty { display: none; }
+#relevant { margin-right: 12px; color: var(--accent); }
 td.names { max-width: 520px; word-break: break-word; color: var(--muted); }
 .vs.better { color: var(--ok); }
 .vs.worse { color: var(--bad); }
@@ -1348,7 +1407,7 @@ details.blocks pre { margin: 4px 0 4px 16px; white-space: pre-wrap; word-break: 
 <body>
 <header>
   <div><h1>hydro orch monitor</h1><div class="muted">__REPO__</div></div>
-  <div id="meta"><span id="updated">last updated __UPDATED__</span> <span id="conn" class="chip ok">live</span></div>
+  <div id="meta"><span id="relevant">__RELEVANT__</span><span id="updated">last updated __UPDATED__</span> <span id="conn" class="chip ok">live</span></div>
 </header>
 <div id="now">__NOW__</div>
 <div id="banner">__BANNER__</div>
@@ -1366,10 +1425,33 @@ __SCRIPT__
 """
 
 
+def _relevance_counts(official: dict) -> tuple[int, int, bool] | None:
+    """Return (passes, total, present) of the relevant-test manifest."""
+    relevance = official.get("relevance") or {}
+    if not relevance.get("present"):
+        return None
+    return (
+        int(relevance.get("passes") or 0),
+        int(relevance.get("relevant_total") or 0),
+        True,
+    )
+
+
+def _relevance_text(official: dict) -> str:
+    """Return the header fragment with the relevant-test counts."""
+    counts = _relevance_counts(official)
+    if counts is None:
+        return ""
+    passes, total, _ = counts
+    return f"relevant tests: {passes}/{total}"
+
+
 def render_page(state: dict) -> str:
     """Render the complete self-contained HTML page for a state."""
+    official = state.get("official") or {}
     replacements = {
         "__REPO__": _esc(state.get("repo")),
+        "__RELEVANT__": _esc(_relevance_text(official)),
         "__UPDATED__": _esc(state.get("generated")),
         "__NOW__": _html_now(state),
         "__BANNER__": _html_alerts(state),
