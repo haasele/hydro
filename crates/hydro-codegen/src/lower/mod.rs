@@ -1518,8 +1518,8 @@ fn bind_dynamic_arguments<M: Module>(
         let count = as_pointer_width(builder, ptr_ty, count);
         let first_extra = wrapper_arg_offset(index, 1 + capture_count + fixed)?;
         let extras = builder.ins().iadd_imm(argv, i64::from(first_extra));
-        let list = call_val_extern(module, builder, runtime.list_new, &[count, extras]);
-        push_wrapper_arg(builder, roots, args, list)?;
+        let varargs = call_val_extern(module, builder, runtime.tuple_new, &[count, extras]);
+        push_wrapper_arg(builder, roots, args, varargs)?;
     }
 
     for param in function.kwonly_params() {

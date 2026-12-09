@@ -86,6 +86,10 @@ pub(crate) const SOCK_DGRAM: i64 = 2;
 pub(crate) const IPPROTO_IP: i64 = 0;
 pub(crate) const IPPROTO_TCP: i64 = 6;
 pub(crate) const IPPROTO_UDP: i64 = 17;
+pub(crate) const IPPROTO_IPV6: i64 = 41;
+
+/// IPv6 socket options.
+pub(crate) const IPV6_V6ONLY: i64 = 26;
 
 const SOL_SOCKET: i64 = 1;
 
@@ -1216,9 +1220,6 @@ fn create_server_impl(address_value: i64, options: ServerOptions) -> i64 {
 fn create_listener(addr: SocketAddr, options: ServerOptions, backlog: libc::c_int) -> i64 {
     use std::os::unix::io::FromRawFd;
 
-    const IPPROTO_IPV6_LEVEL: i32 = 41;
-    const IPV6_V6ONLY: i32 = 26;
-
     let domain = if addr.is_ipv4() {
         libc::AF_INET
     } else {
@@ -1252,7 +1253,7 @@ fn create_listener(addr: SocketAddr, options: ServerOptions, backlog: libc::c_in
     }
     if !addr.is_ipv4() {
         let dual_stack = i64::from(options.dualstack_ipv6);
-        if let Err(error) = configure(IPPROTO_IPV6_LEVEL, IPV6_V6ONLY, dual_stack) {
+        if let Err(error) = configure(IPPROTO_IPV6 as i32, IPV6_V6ONLY as i32, dual_stack) {
             // SAFETY: as above.
             unsafe { libc::close(fd) };
             return io_error(error);
@@ -2097,6 +2098,8 @@ pub(crate) fn constant(module: &str, name: &str) -> i64 {
         "IPPROTO_IP" => encode_int(IPPROTO_IP),
         "IPPROTO_TCP" => encode_int(IPPROTO_TCP),
         "IPPROTO_UDP" => encode_int(IPPROTO_UDP),
+        "IPPROTO_IPV6" => encode_int(IPPROTO_IPV6),
+        "IPV6_V6ONLY" => encode_int(IPV6_V6ONLY),
         // TCP-level options. `TCP_NODELAY` is what `socketserver` and
         // `http.client` set so a small write is not held back by Nagle; the
         // remaining entries are the Linux/Android knobs long-lived clients

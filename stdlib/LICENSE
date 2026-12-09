@@ -2,10 +2,19 @@ Vendored CPython sources in this directory
 ==========================================
 
 `enum.py` is copied unmodified (apart from a provenance header comment) from
-CPython 3.14.9, `Lib/enum.py`. It is distributed under the Python Software
-Foundation License Version 2 reproduced in full below, which requires that
-this notice and the PSF copyright notice be retained. The Python copyright
-notice is:
+CPython 3.14.9, `Lib/enum.py`.
+
+The following pure-Python compatibility modules are copied from CPython
+3.14.10 (`Lib/...`) with a provenance header: `copy.py`, `copyreg.py`,
+`getpass.py`, `hmac.py`, `ipaddress.py`, `signal.py`, `smtplib.py`,
+`string/`, `weakref.py`, `_weakrefset.py`, `email/`, `urllib/`,
+`http/cookiejar.py`, and the `http.cookiejar` import chain (`calendar.py`,
+`_colorize.py`, `logging/`, `traceback.py`, `codeop.py`, `difflib.py`,
+`linecache.py`). Hydro's compatibility target remains CPython 3.14.9; the
+vendored files are the host's 3.14.10 patch level. They are distributed under
+the Python Software Foundation License Version 2 reproduced in full below,
+which requires that this notice and the PSF copyright notice be retained. The
+Python copyright notice is:
 
     Copyright (c) 2001 Python Software Foundation; All Rights Reserved
 

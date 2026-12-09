@@ -31,6 +31,8 @@
 //! `_parser.parse`/`parse_template` and the `OPCODES`/`ATCODES`/`CHCODES`
 //! tables are absent rather than fabricated.
 
+use std::collections::VecDeque;
+
 use regex::{bytes as regex_bytes, Regex, RegexBuilder};
 
 use crate::core::globals;
@@ -637,9 +639,791 @@ fn compile_bytes_text(pattern: &str, flags: i64) -> Result<regex_bytes::Regex, i
     }
 }
 
-/// Compiles a bytes pattern.
-fn compile_bytes(source: &[u8], flags: i64) -> Result<regex_bytes::Regex, i64> {
-    compile_bytes_text(&bytes_pattern_text(source), flags)
+// ---------------------------------------------------------------------------
+// Backreferences over finite groups
+//
+// The `regex` crate has no backtracking and rejects `\1`/`(?P=name)`. When the
+// referenced group can only match finitely many strings (a literal, a
+// character class, `.` over the subject's alphabet, optionally followed by
+// `?`), the pattern is expanded into one backref-free variant per value: the
+// group body and every reference to that group become the same escaped
+// literal. Matching then runs every variant and keeps the leftmost match
+// (earliest variant on ties), which preserves group numbering and the
+// quote-correlation behaviour CPython's engine gets from backtracking.
+// ---------------------------------------------------------------------------
+
+/// Upper bound on the number of pattern variants a finite expansion may
+/// produce. Exceeding it reports the same error as an unresolvable
+/// backreference rather than silently dropping matches.
+const MAX_BACKREF_VARIANTS: usize = 256;
+
+/// One compiled `str` pattern: a single regex in the common backref-free
+/// case, or one regex per expanded backreference value.
+struct CompiledStr {
+    variants: Vec<Regex>,
+}
+
+/// [`CompiledStr`] for the bytes domain.
+struct CompiledBytes {
+    variants: Vec<regex_bytes::Regex>,
+}
+
+impl CompiledStr {
+    /// Leftmost match from any variant, preferring the earliest variant when
+    /// several start at the same offset.
+    fn first<'a, 't>(
+        &'a self,
+        text: &'t str,
+        at: usize,
+    ) -> Option<(&'a Regex, regex::Captures<'t>)> {
+        // The backref-free case is the hot path; `first` is the only search.
+        if let [regex] = self.variants.as_slice() {
+            let captures = regex.captures_at(text, at)?;
+            return Some((regex, captures));
+        }
+        let mut chosen = None;
+        let mut chosen_start = usize::MAX;
+        for (index, regex) in self.variants.iter().enumerate() {
+            if let Some(captures) = regex.captures_at(text, at) {
+                let start = captures
+                    .get(0)
+                    .map(|whole| whole.start())
+                    .unwrap_or(usize::MAX);
+                if start < chosen_start {
+                    chosen_start = start;
+                    chosen = Some(index);
+                }
+            }
+        }
+        let regex = &self.variants[chosen?];
+        let captures = regex.captures_at(text, at)?;
+        Some((regex, captures))
+    }
+
+    /// Visits every non-overlapping match in order, like `captures_iter`, but
+    /// selecting between expanded variants. Returning `false` stops early.
+    fn for_each<'t, F>(&self, text: &'t str, mut visit: F)
+    where
+        F: FnMut(&Regex, &regex::Captures<'t>) -> bool,
+    {
+        let mut at = 0usize;
+        let mut last_match_end: Option<usize> = None;
+        while let Some((regex, captures)) = self.first(text, at) {
+            let Some(whole) = captures.get(0) else {
+                break;
+            };
+            let (start, end) = (whole.start(), whole.end());
+            // An empty match at the previous match's end overlaps it; the
+            // regex crate's iterators discard it and advance one character.
+            if start == end && Some(end) == last_match_end {
+                if at >= text.len() {
+                    break;
+                }
+                at = match text[at..].chars().next() {
+                    Some(ch) => at + ch.len_utf8(),
+                    None => break,
+                };
+                continue;
+            }
+            if !visit(regex, &captures) {
+                break;
+            }
+            last_match_end = Some(end);
+            at = end;
+        }
+    }
+}
+
+impl CompiledBytes {
+    fn first<'a, 't>(
+        &'a self,
+        text: &'t [u8],
+        at: usize,
+    ) -> Option<(&'a regex_bytes::Regex, regex_bytes::Captures<'t>)> {
+        if let [regex] = self.variants.as_slice() {
+            let captures = regex.captures_at(text, at)?;
+            return Some((regex, captures));
+        }
+        let mut chosen = None;
+        let mut chosen_start = usize::MAX;
+        for (index, regex) in self.variants.iter().enumerate() {
+            if let Some(captures) = regex.captures_at(text, at) {
+                let start = captures
+                    .get(0)
+                    .map(|whole| whole.start())
+                    .unwrap_or(usize::MAX);
+                if start < chosen_start {
+                    chosen_start = start;
+                    chosen = Some(index);
+                }
+            }
+        }
+        let regex = &self.variants[chosen?];
+        let captures = regex.captures_at(text, at)?;
+        Some((regex, captures))
+    }
+
+    fn for_each<'t, F>(&self, text: &'t [u8], mut visit: F)
+    where
+        F: FnMut(&regex_bytes::Regex, &regex_bytes::Captures<'t>) -> bool,
+    {
+        let mut at = 0usize;
+        let mut last_match_end: Option<usize> = None;
+        while let Some((regex, captures)) = self.first(text, at) {
+            let Some(whole) = captures.get(0) else {
+                break;
+            };
+            let (start, end) = (whole.start(), whole.end());
+            if start == end && Some(end) == last_match_end {
+                if at >= text.len() {
+                    break;
+                }
+                at += 1;
+                continue;
+            }
+            if !visit(regex, &captures) {
+                break;
+            }
+            last_match_end = Some(end);
+            at = end;
+        }
+    }
+}
+
+/// A capturing group found while scanning a pattern.
+struct GroupSpan {
+    number: usize,
+    body_start: usize,
+    body_end: usize,
+    name: Option<String>,
+}
+
+/// A numeric (`\1`) or named (`(?P=name)`) backreference.
+struct BackRef {
+    start: usize,
+    end: usize,
+    number: Option<usize>,
+    name: Option<String>,
+}
+
+struct PatternStructure {
+    groups: Vec<GroupSpan>,
+    refs: Vec<BackRef>,
+}
+
+/// Error for backreferences this engine cannot enumerate finitely.
+fn backref_error() -> i64 {
+    raise_pattern_error("backreferences are not supported", None)
+}
+
+/// Compiles a `str` pattern, expanding finite backreferences. `None` from the
+/// expansion means the backref-free fast path.
+fn compile_str_engine<F: Fn() -> Vec<char>>(
+    source: &str,
+    flags: i64,
+    alphabet: F,
+) -> Result<CompiledStr, i64> {
+    match expand_backrefs(source, flags, &alphabet, &render_str_literal)? {
+        None => Ok(CompiledStr {
+            variants: vec![compile_source(source, flags)?],
+        }),
+        Some(variants) => {
+            let mut compiled = Vec::with_capacity(variants.len());
+            for variant in variants {
+                compiled.push(compile_source(&variant, flags)?);
+            }
+            Ok(CompiledStr { variants: compiled })
+        }
+    }
+}
+
+/// [`compile_str_engine`] for bytes pattern text (see
+/// [`bytes_pattern_text`]).
+fn compile_bytes_engine_text<F: Fn() -> Vec<char>>(
+    pattern: &str,
+    flags: i64,
+    alphabet: F,
+) -> Result<CompiledBytes, i64> {
+    match expand_backrefs(pattern, flags, &alphabet, &render_bytes_literal)? {
+        None => Ok(CompiledBytes {
+            variants: vec![compile_bytes_text(pattern, flags)?],
+        }),
+        Some(variants) => {
+            let mut compiled = Vec::with_capacity(variants.len());
+            for variant in variants {
+                compiled.push(compile_bytes_text(&variant, flags)?);
+            }
+            Ok(CompiledBytes { variants: compiled })
+        }
+    }
+}
+
+/// Compiles a bytes pattern, expanding finite backreferences in byte mode.
+fn compile_bytes_engine<F: Fn() -> Vec<char>>(
+    source: &[u8],
+    flags: i64,
+    alphabet: F,
+) -> Result<CompiledBytes, i64> {
+    compile_bytes_engine_text(&bytes_pattern_text(source), flags, alphabet)
+}
+
+/// Wraps `source` in a non-capturing anchor; user group numbers are unchanged.
+fn anchored_pattern(source: &str, full: bool) -> String {
+    if full {
+        format!(r"\A(?:{source})\z")
+    } else {
+        format!(r"\A(?:{source})")
+    }
+}
+
+/// Distinct characters of a subject, capped just above the variant limit so
+/// an unusable pattern reports an error instead of silently missing matches.
+fn wildcard_alphabet_str(text: &str) -> Vec<char> {
+    let mut chars: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        if !chars.contains(&ch) {
+            chars.push(ch);
+            if chars.len() > MAX_BACKREF_VARIANTS {
+                break;
+            }
+        }
+    }
+    chars
+}
+
+/// [`wildcard_alphabet_str`] for bytes subjects.
+fn wildcard_alphabet_bytes(text: &[u8]) -> Vec<char> {
+    let mut chars: Vec<char> = Vec::new();
+    for &byte in text {
+        let ch = char::from(byte);
+        if !chars.contains(&ch) {
+            chars.push(ch);
+            if chars.len() > MAX_BACKREF_VARIANTS {
+                break;
+            }
+        }
+    }
+    chars
+}
+
+/// Renders one `str` character as a regex literal. Escaping non-alphanumeric
+/// ASCII is accepted by `regex-syntax`; non-ASCII characters are emitted
+/// verbatim (escaping them is rejected).
+fn render_str_literal(ch: char) -> String {
+    if ch.is_ascii_alphanumeric() || ch == '_' {
+        ch.to_string()
+    } else if ch.is_ascii_control() {
+        format!("\\x{:02X}", ch as u32)
+    } else if ch == '<' || ch == '>' {
+        // `regex-syntax` refuses `\<`/`\>` so future word-boundary syntax
+        // stays available; both are ordinary literals.
+        ch.to_string()
+    } else if ch.is_ascii() {
+        format!("\\{ch}")
+    } else {
+        ch.to_string()
+    }
+}
+
+/// [`render_str_literal`] for a byte value encoded as one `char`.
+fn render_bytes_literal(ch: char) -> String {
+    let byte = (ch as u32 & 0xFF) as u8;
+    if byte.is_ascii_alphanumeric() || byte == b'_' {
+        char::from(byte).to_string()
+    } else {
+        format!("\\x{byte:02X}")
+    }
+}
+
+/// Expands finite backreferences. Returns `Ok(None)` when the pattern has no
+/// backreferences at all (the fast path), otherwise one backref-free pattern
+/// source per enumerated value.
+fn expand_backrefs<F: Fn() -> Vec<char>>(
+    pattern: &str,
+    flags: i64,
+    alphabet: &F,
+    render: &dyn Fn(char) -> String,
+) -> Result<Option<Vec<String>>, i64> {
+    let chars: Vec<char> = pattern.chars().collect();
+    if scan_structure(&chars).refs.is_empty() {
+        return Ok(None);
+    }
+    let verbose = flags & VERBOSE != 0;
+    let dotall = flags & DOTALL != 0;
+    let mut wildcard_chars: Option<Vec<char>> = None;
+    let mut finished: Vec<String> = Vec::new();
+    let mut pending: VecDeque<String> = VecDeque::new();
+    pending.push_back(pattern.to_string());
+    while let Some(current) = pending.pop_front() {
+        let chars: Vec<char> = current.chars().collect();
+        let structure = scan_structure(&chars);
+        let Some(reference) = structure
+            .refs
+            .iter()
+            .min_by_key(|reference| reference.start)
+        else {
+            finished.push(current);
+            continue;
+        };
+        let Some(number) = resolve_group(&structure, reference) else {
+            return Err(backref_error());
+        };
+        let Some(group) = structure.groups.iter().find(|group| group.number == number) else {
+            return Err(backref_error());
+        };
+        // `\1(a)` refers to a group before it closes; CPython rejects it, and
+        // expanding it would silently accept a different language.
+        if reference.start <= group.body_end {
+            return Err(backref_error());
+        }
+        // A group that may not participate in the match cannot be replaced by
+        // a literal: `(a)?\1` must fail when the group is skipped.
+        if !group_always_participates(&chars, group.body_end + 1, verbose) {
+            return Err(backref_error());
+        }
+        let Some((atom, optional)) =
+            group_values(&chars[group.body_start..group.body_end], verbose)
+        else {
+            return Err(backref_error());
+        };
+        let mut values: Vec<String> = match atom {
+            AtomValues::Finite(values) => values,
+            AtomValues::Wildcard => {
+                let chars = wildcard_chars.get_or_insert_with(|| {
+                    let mut chars = (*alphabet)();
+                    chars.retain(|ch| dotall || *ch != '\n');
+                    if chars.is_empty() {
+                        // The subject is empty (or has no usable character),
+                        // so no wildcard can participate; any placeholder
+                        // validates the variant without creating a match.
+                        chars.push('a');
+                    }
+                    let mut distinct: Vec<char> = Vec::new();
+                    for ch in chars {
+                        if !distinct.contains(&ch) {
+                            distinct.push(ch);
+                        }
+                    }
+                    distinct
+                });
+                chars.iter().map(|ch| ch.to_string()).collect()
+            }
+        };
+        if optional {
+            values.push(String::new());
+        }
+        // Resolve every reference before expanding, so an invalid reference
+        // is reported even when the first expandable one is numeric.
+        let mut resolved: Vec<(usize, usize, usize)> = Vec::with_capacity(structure.refs.len());
+        for reference in &structure.refs {
+            let Some(target) = resolve_group(&structure, reference) else {
+                return Err(backref_error());
+            };
+            let Some(group) = structure.groups.iter().find(|group| group.number == target) else {
+                return Err(backref_error());
+            };
+            if reference.start <= group.body_end {
+                return Err(backref_error());
+            }
+            resolved.push((reference.start, reference.end, target));
+        }
+        for value in values {
+            let literal: String = value.chars().map(render).collect();
+            let mut edits: Vec<(usize, usize, String)> =
+                vec![(group.body_start, group.body_end, literal.clone())];
+            for &(start, end, target) in &resolved {
+                if target == number {
+                    edits.push((start, end, literal.clone()));
+                }
+            }
+            edits.sort_by_key(|(start, _, _)| *start);
+            let mut next = String::with_capacity(current.len());
+            let mut cursor = 0usize;
+            for (start, end, text) in edits {
+                if start < cursor || end > chars.len() {
+                    return Err(backref_error());
+                }
+                next.extend(chars[cursor..start].iter().copied());
+                next.push_str(&text);
+                cursor = end;
+            }
+            next.extend(chars[cursor..].iter().copied());
+            pending.push_back(next);
+            if finished.len() + pending.len() > MAX_BACKREF_VARIANTS {
+                return Err(backref_error());
+            }
+        }
+    }
+    Ok(Some(finished))
+}
+
+/// Resolves a backreference to its group number.
+fn resolve_group(structure: &PatternStructure, reference: &BackRef) -> Option<usize> {
+    if let Some(number) = reference.number {
+        return structure
+            .groups
+            .iter()
+            .any(|group| group.number == number)
+            .then_some(number);
+    }
+    let name = reference.name.as_deref()?;
+    structure
+        .groups
+        .iter()
+        .find(|group| group.name.as_deref() == Some(name))
+        .map(|group| group.number)
+}
+
+/// Whether a group is guaranteed to participate. A following `?`, `*` or a
+/// `{0,...}` quantifier lets it be skipped, so a literal substitution would
+/// accept strings CPython never matches.
+fn group_always_participates(chars: &[char], after: usize, verbose: bool) -> bool {
+    let mut after = after;
+    if verbose {
+        while chars.get(after).is_some_and(|ch| ch.is_whitespace()) {
+            after += 1;
+        }
+    }
+    match chars.get(after).copied() {
+        Some('?') | Some('*') => false,
+        Some('{') => {
+            let mut cursor = after + 1;
+            let mut digits = String::new();
+            while let Some(&ch) = chars.get(cursor) {
+                if !ch.is_ascii_digit() {
+                    break;
+                }
+                digits.push(ch);
+                cursor += 1;
+            }
+            if digits.is_empty() {
+                false
+            } else {
+                digits
+                    .parse::<u64>()
+                    .map(|bound| bound > 0)
+                    .unwrap_or(false)
+            }
+        }
+        _ => true,
+    }
+}
+
+/// Values a referenced group can match.
+enum AtomValues {
+    /// One string per possible character; an empty group yields one empty
+    /// string.
+    Finite(Vec<String>),
+    /// `.`: the alphabet comes from the subject at match time.
+    Wildcard,
+}
+
+/// Reads the finite language of a group body: one literal atom (possibly
+/// escaped), one character class, or `.`, optionally followed by `?`.
+fn group_values(body: &[char], verbose: bool) -> Option<(AtomValues, bool)> {
+    let mut body = body;
+    if verbose {
+        while body.first().is_some_and(|ch| ch.is_whitespace()) {
+            body = &body[1..];
+        }
+        while body.last().is_some_and(|ch| ch.is_whitespace()) {
+            body = &body[..body.len() - 1];
+        }
+    }
+    if body.is_empty() {
+        return Some((AtomValues::Finite(vec![String::new()]), false));
+    }
+    let (atom, consumed) = match body[0] {
+        '\\' => {
+            let (ch, next) = escape_char(body, 0, false)?;
+            (AtomValues::Finite(vec![ch.to_string()]), next)
+        }
+        '[' => {
+            let end = class_end(body, 0)?;
+            let values = enumerate_class(&body[..=end])?;
+            (AtomValues::Finite(values), end + 1)
+        }
+        '.' => (AtomValues::Wildcard, 1),
+        '(' | ')' | '*' | '+' | '?' | '{' | '}' | '|' | '^' | '$' => return None,
+        ch => (AtomValues::Finite(vec![ch.to_string()]), 1),
+    };
+    let optional = match body.get(consumed).copied() {
+        None => false,
+        Some('?') if consumed + 1 == body.len() => true,
+        Some(_) => return None,
+    };
+    Some((atom, optional))
+}
+
+/// Index of the `]` closing the class starting at `start`.
+fn class_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut index = start + 1;
+    if chars.get(index) == Some(&'^') {
+        index += 1;
+    }
+    let mut first = true;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => {
+                index += 2;
+                first = false;
+            }
+            ']' if !first => return Some(index),
+            _ => {
+                index += 1;
+                first = false;
+            }
+        }
+    }
+    None
+}
+
+/// Parses one escape sequence starting at `index` (which holds `\`).
+fn escape_char(chars: &[char], index: usize, in_class: bool) -> Option<(char, usize)> {
+    let next = *chars.get(index + 1)?;
+    match next {
+        'n' => Some(('\n', index + 2)),
+        't' => Some(('\t', index + 2)),
+        'r' => Some(('\r', index + 2)),
+        'f' => Some(('\x0C', index + 2)),
+        'v' => Some(('\x0B', index + 2)),
+        'a' => Some(('\x07', index + 2)),
+        'b' if in_class => Some(('\x08', index + 2)),
+        'x' => hex_char(chars, index + 2, 2).map(|ch| (ch, index + 4)),
+        'u' => hex_char(chars, index + 2, 4).map(|ch| (ch, index + 6)),
+        'U' => hex_char(chars, index + 2, 8).map(|ch| (ch, index + 10)),
+        '0' => octal_char(chars, index + 1),
+        '1'..='7' if in_class => octal_char(chars, index + 1),
+        '1'..='9' => None,
+        _ if next.is_ascii_alphanumeric() => None,
+        _ => Some((next, index + 2)),
+    }
+}
+
+/// Reads up to three octal digits starting at `start`.
+fn octal_char(chars: &[char], start: usize) -> Option<(char, usize)> {
+    let mut value = 0u32;
+    let mut index = start;
+    let mut digits = 0usize;
+    while digits < 3 {
+        let Some(&digit) = chars.get(index) else {
+            break;
+        };
+        if !('0'..='7').contains(&digit) {
+            break;
+        }
+        value = value * 8 + (digit as u32 - '0' as u32);
+        index += 1;
+        digits += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    char::from_u32(value).map(|ch| (ch, index))
+}
+
+/// Reads exactly `width` hex digits starting at `start`.
+fn hex_char(chars: &[char], start: usize, width: usize) -> Option<char> {
+    let mut value = 0u32;
+    for offset in 0..width {
+        let digit = chars.get(start + offset)?.to_digit(16)?;
+        value = value * 16 + digit;
+    }
+    char::from_u32(value)
+}
+
+/// One class member (literal or escape) starting at `index`.
+fn class_atom(chars: &[char], index: usize) -> Option<(char, usize)> {
+    if chars.get(index) == Some(&'\\') {
+        escape_char(chars, index, true)
+    } else {
+        chars.get(index).map(|ch| (*ch, index + 1))
+    }
+}
+
+/// Enumerates a non-negated character class, or `None` when it is unbounded
+/// (`[^...]`, POSIX classes) or larger than the variant cap.
+fn enumerate_class(slice: &[char]) -> Option<Vec<String>> {
+    // `slice` is `[` ... `]`; a negated class is an infinite complement.
+    if slice.get(1) == Some(&'^') {
+        return None;
+    }
+    let mut values: Vec<char> = Vec::new();
+    let mut push = |ch: char| -> Option<()> {
+        if !values.contains(&ch) {
+            values.push(ch);
+        }
+        (values.len() <= 64).then_some(())
+    };
+    let mut index = 1usize;
+    let mut first = true;
+    while index + 1 < slice.len() {
+        if slice[index] == ']' && !first {
+            break;
+        }
+        if slice[index] == '[' && slice.get(index + 1) == Some(&':') {
+            return None;
+        }
+        let (start, after) = class_atom(slice, index)?;
+        if slice.get(after) == Some(&'-')
+            && after + 1 < slice.len() - 1
+            && slice.get(after + 1) != Some(&']')
+        {
+            let (end, next) = class_atom(slice, after + 1)?;
+            if start > end {
+                return None;
+            }
+            for code in (start as u32)..=(end as u32) {
+                push(char::from_u32(code)?)?;
+            }
+            index = next;
+        } else {
+            push(start)?;
+            index = after;
+        }
+        first = false;
+    }
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.into_iter().map(|ch| ch.to_string()).collect())
+    }
+}
+
+/// Scans group openings/closings and backreference tokens outside character
+/// classes, mirroring [`translate_octal_escapes`]' octal-vs-backreference
+/// rule.
+fn scan_structure(chars: &[char]) -> PatternStructure {
+    let mut groups: Vec<GroupSpan> = Vec::new();
+    let mut refs: Vec<BackRef> = Vec::new();
+    let mut stack: Vec<Option<(usize, usize, Option<String>)>> = Vec::new();
+    let mut count = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            let Some(&next) = chars.get(index + 1) else {
+                break;
+            };
+            if next.is_ascii_digit() && next != '0' {
+                let mut octal = 0usize;
+                while octal < 3 {
+                    match chars.get(index + 1 + octal) {
+                        Some(&digit) if ('0'..='7').contains(&digit) => octal += 1,
+                        _ => break,
+                    }
+                }
+                if octal == 3 {
+                    index += 1 + octal;
+                    continue;
+                }
+                let mut end = index + 1;
+                while end < chars.len() && end <= index + 2 && chars[end].is_ascii_digit() {
+                    end += 1;
+                }
+                let digits: String = chars[index + 1..end].iter().collect();
+                if let Ok(number) = digits.parse::<usize>() {
+                    if number > 0 {
+                        refs.push(BackRef {
+                            start: index,
+                            end,
+                            number: Some(number),
+                            name: None,
+                        });
+                    }
+                }
+                index = end;
+                continue;
+            }
+            index += 2;
+            continue;
+        }
+        if ch == '[' {
+            index = match class_end(chars, index) {
+                Some(end) => end + 1,
+                None => chars.len(),
+            };
+            continue;
+        }
+        if ch == '(' {
+            if chars.get(index + 1).copied() == Some('?')
+                && chars.get(index + 2).copied() == Some('P')
+                && chars.get(index + 3).copied() == Some('=')
+            {
+                if let Some(close) = find_char(chars, index + 4, ')') {
+                    let name: String = chars[index + 4..close].iter().collect();
+                    refs.push(BackRef {
+                        start: index,
+                        end: close + 1,
+                        number: None,
+                        name: Some(name),
+                    });
+                    index = close + 1;
+                    continue;
+                }
+            }
+            // `(?#comment)` may contain parentheses; skip it whole.
+            if chars.get(index + 1).copied() == Some('?')
+                && chars.get(index + 2).copied() == Some('#')
+            {
+                index = match find_char(chars, index + 3, ')') {
+                    Some(close) => close + 1,
+                    None => chars.len(),
+                };
+                continue;
+            }
+            if let Some((body_start, name)) = capturing_header(chars, index) {
+                count += 1;
+                stack.push(Some((count, body_start, name)));
+                index = body_start;
+                continue;
+            }
+            stack.push(None);
+            index += 1;
+            continue;
+        }
+        if ch == ')' {
+            if let Some(Some((number, body_start, name))) = stack.pop() {
+                groups.push(GroupSpan {
+                    number,
+                    body_start,
+                    body_end: index,
+                    name,
+                });
+            }
+            index += 1;
+            continue;
+        }
+        index += 1;
+    }
+    groups.sort_by_key(|group| group.number);
+    PatternStructure { groups, refs }
+}
+
+/// Body start (just past the header) and optional name of the capturing group
+/// opening at `open`.
+fn capturing_header(chars: &[char], open: usize) -> Option<(usize, Option<String>)> {
+    if chars.get(open + 1) != Some(&'?') {
+        return Some((open + 1, None));
+    }
+    if chars.get(open + 2) == Some(&'P') && chars.get(open + 3) == Some(&'<') {
+        let close = find_char(chars, open + 4, '>')?;
+        let name: String = chars[open + 4..close].iter().collect();
+        return Some((close + 1, Some(name)));
+    }
+    if chars.get(open + 2) == Some(&'<')
+        && !matches!(chars.get(open + 3).copied(), Some('=') | Some('!'))
+    {
+        let close = find_char(chars, open + 3, '>')?;
+        let name: String = chars[open + 3..close].iter().collect();
+        return Some((close + 1, Some(name)));
+    }
+    None
+}
+
+/// First occurrence of `target` at or after `from`.
+fn find_char(chars: &[char], from: usize, target: char) -> Option<usize> {
+    (from..chars.len()).find(|&index| chars[index] == target)
 }
 
 /// Removes `(?<=...)`, `(?<!...)`, `(?=...)` and `(?!...)` assertions.
@@ -836,32 +1620,6 @@ fn escape_verbose_class_chars(source: &str) -> String {
     out
 }
 
-/// Compiles `source` with an anchored wrapper. The wrapper is non-capturing,
-/// so user group numbers are unchanged.
-fn compile_anchored(source: &str, full: bool, flags: i64) -> Result<Regex, i64> {
-    let wrapped = if full {
-        format!(r"\A(?:{source})\z")
-    } else {
-        format!(r"\A(?:{source})")
-    };
-    compile_source(&wrapped, flags)
-}
-
-/// [`compile_anchored`] for a bytes pattern, with the same wrapper.
-fn compile_anchored_bytes(
-    source: &[u8],
-    full: bool,
-    flags: i64,
-) -> Result<regex_bytes::Regex, i64> {
-    let source = bytes_pattern_text(source);
-    let wrapped = if full {
-        format!(r"\A(?:{source})\z")
-    } else {
-        format!(r"\A(?:{source})")
-    };
-    compile_bytes_text(&wrapped, flags)
-}
-
 /// CPython 3.14's `re.escape` special-character set.
 fn python_escape(text: &str) -> String {
     const SPECIAL: &str = "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c";
@@ -1004,36 +1762,34 @@ fn slice_bounds_bytes(text: &[u8], pos: usize, endpos: usize) -> Option<(&[u8], 
 fn match_mode(source: &Source, subject: &Subject, full: bool, anchored: bool, flags: i64) -> i64 {
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => {
-            let regex = if anchored {
-                match compile_anchored(source, full, flags) {
-                    Ok(regex) => regex,
-                    Err(err) => return err,
-                }
+            let pattern = if anchored {
+                anchored_pattern(source, full)
             } else {
-                match compile_source(source, flags) {
-                    Ok(regex) => regex,
-                    Err(err) => return err,
-                }
+                source.clone()
             };
-            match regex.captures(text) {
-                Some(captures) => make_match(source, text, &regex, &captures),
+            let engine = match compile_str_engine(&pattern, flags, || wildcard_alphabet_str(text)) {
+                Ok(engine) => engine,
+                Err(err) => return err,
+            };
+            match engine.first(text, 0) {
+                Some((regex, captures)) => make_match(source, text, regex, &captures),
                 None => NONE,
             }
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
-            let regex = if anchored {
-                match compile_anchored_bytes(source, full, flags) {
-                    Ok(regex) => regex,
-                    Err(err) => return err,
-                }
+            let pattern = if anchored {
+                anchored_pattern(&bytes_pattern_text(source), full)
             } else {
-                match compile_bytes(source, flags) {
-                    Ok(regex) => regex,
-                    Err(err) => return err,
-                }
+                bytes_pattern_text(source)
             };
-            match regex.captures(text) {
-                Some(captures) => make_match_bytes(source, text, &regex, &captures),
+            let engine = match compile_bytes_engine_text(&pattern, flags, || {
+                wildcard_alphabet_bytes(text)
+            }) {
+                Ok(engine) => engine,
+                Err(err) => return err,
+            };
+            match engine.first(text, 0) {
+                Some((regex, captures)) => make_match_bytes(source, text, regex, &captures),
                 None => NONE,
             }
         }
@@ -1065,13 +1821,17 @@ fn findall(source: &Source, subject: &Subject, flags: i64) -> i64 {
 }
 
 fn findall_str(source: &str, text: &str, flags: i64) -> i64 {
-    let regex = match compile_source(source, flags) {
-        Ok(regex) => regex,
+    let engine = match compile_str_engine(source, flags, || wildcard_alphabet_str(text)) {
+        Ok(engine) => engine,
         Err(err) => return err,
     };
-    let groups = regex.captures_len().saturating_sub(1);
+    let groups = engine
+        .variants
+        .first()
+        .map(|regex| regex.captures_len().saturating_sub(1))
+        .unwrap_or(0);
     let result = value::list_new(Vec::new());
-    for captures in regex.captures_iter(text) {
+    engine.for_each(text, |_regex, captures| {
         let item = if groups == 0 {
             captures
                 .get(0)
@@ -1097,25 +1857,30 @@ fn findall_str(source: &str, text: &str, flags: i64) -> i64 {
             items.push(item);
             crate::heap::write_barrier_edge(result, item);
         }
-    }
+        true
+    });
     result
 }
 
 fn findall_bytes(source: &[u8], text: &[u8], flags: i64) -> i64 {
-    let regex = match compile_bytes(source, flags) {
-        Ok(regex) => regex,
+    let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text)) {
+        Ok(engine) => engine,
         Err(err) => return err,
     };
-    let groups = regex.captures_len().saturating_sub(1);
+    let groups = engine
+        .variants
+        .first()
+        .map(|regex| regex.captures_len().saturating_sub(1))
+        .unwrap_or(0);
     let result = value::list_new(Vec::new());
-    for captures in regex.captures_iter(text) {
+    engine.for_each(text, |_regex, captures| {
         let item = if groups == 0 {
-            bytes_match_value(&captures, 0, None)
+            bytes_match_value(captures, 0, None)
         } else if groups == 1 {
-            bytes_match_value(&captures, 1, None)
+            bytes_match_value(captures, 1, None)
         } else {
             let parts: Vec<i64> = (1..=groups)
-                .map(|index| bytes_match_value(&captures, index, None))
+                .map(|index| bytes_match_value(captures, index, None))
                 .collect();
             value::tuple_new(parts)
         };
@@ -1123,7 +1888,8 @@ fn findall_bytes(source: &[u8], text: &[u8], flags: i64) -> i64 {
             items.push(item);
             crate::heap::write_barrier_edge(result, item);
         }
-    }
+        true
+    });
     result
 }
 
@@ -1135,33 +1901,36 @@ fn findall_bytes(source: &[u8], text: &[u8], flags: i64) -> i64 {
 fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => {
-            let regex = match compile_source(source, flags) {
-                Ok(regex) => regex,
+            let engine = match compile_str_engine(source, flags, || wildcard_alphabet_str(text)) {
+                Ok(engine) => engine,
                 Err(err) => return err,
             };
             let result = value::list_new(Vec::new());
-            for captures in regex.captures_iter(text) {
-                let item = make_match(source, text, &regex, &captures);
+            engine.for_each(text, |regex, captures| {
+                let item = make_match(source, text, regex, captures);
                 if let Some(mut items) = value::list_items_mut(result) {
                     items.push(item);
                     crate::heap::write_barrier_edge(result, item);
                 }
-            }
+                true
+            });
             result
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
-            let regex = match compile_bytes(source, flags) {
-                Ok(regex) => regex,
+            let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text))
+            {
+                Ok(engine) => engine,
                 Err(err) => return err,
             };
             let result = value::list_new(Vec::new());
-            for captures in regex.captures_iter(text) {
-                let item = make_match_bytes(source, text, &regex, &captures);
+            engine.for_each(text, |regex, captures| {
+                let item = make_match_bytes(source, text, regex, captures);
                 if let Some(mut items) = value::list_items_mut(result) {
                     items.push(item);
                     crate::heap::write_barrier_edge(result, item);
                 }
-            }
+                true
+            });
             result
         }
         _ => domain_error(source, subject).unwrap_or(NONE),
@@ -1331,10 +2100,10 @@ fn substitute(
 ) -> Result<(Replaced, usize), i64> {
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => {
-            let regex = compile_source(source, flags)?;
+            let engine = compile_str_engine(source, flags, || wildcard_alphabet_str(text))?;
             if let Some(template) = value::as_str(replacement_arg) {
                 let template = replacement(template);
-                let (out, count) = replace_str_template(&regex, text, &template, limit);
+                let (out, count) = replace_str_template(&engine, text, &template, limit);
                 return Ok((Replaced::Str(out), count));
             }
             if value::as_function(replacement_arg).is_none() {
@@ -1343,14 +2112,14 @@ fn substitute(
                     value::type_name(replacement_arg)
                 )));
             }
-            let (out, count) = replace_str_callable(&regex, text, source, replacement_arg, limit)?;
+            let (out, count) = replace_str_callable(&engine, text, source, replacement_arg, limit)?;
             Ok((Replaced::Str(out), count))
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
-            let regex = compile_bytes(source, flags)?;
+            let engine = compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text))?;
             if let Some(template) = value::as_bytes(replacement_arg) {
                 let template = replacement_bytes(template);
-                let (out, count) = replace_bytes_template(&regex, text, &template, limit);
+                let (out, count) = replace_bytes_template(&engine, text, &template, limit);
                 return Ok((Replaced::Bytes(out), count));
             }
             if value::as_function(replacement_arg).is_none() {
@@ -1360,7 +2129,7 @@ fn substitute(
                 )));
             }
             let (out, count) =
-                replace_bytes_callable(&regex, text, source, replacement_arg, limit)?;
+                replace_bytes_callable(&engine, text, source, replacement_arg, limit)?;
             Ok((Replaced::Bytes(out), count))
         }
         _ => Err(domain_error(source, subject).unwrap_or(NONE)),
@@ -1368,7 +2137,7 @@ fn substitute(
 }
 
 fn replace_str_template(
-    regex: &Regex,
+    engine: &CompiledStr,
     text: &str,
     template: &str,
     limit: usize,
@@ -1376,30 +2145,25 @@ fn replace_str_template(
     let mut out = String::new();
     let mut last = 0usize;
     let mut count = 0usize;
-    for captures in regex.captures_iter(text) {
+    engine.for_each(text, |_regex, captures| {
         if limit != 0 && count >= limit {
-            break;
+            return false;
         }
         let Some(whole) = captures.get(0) else {
-            continue;
+            return true;
         };
         out.push_str(&text[last..whole.start()]);
         captures.expand(template, &mut out);
         last = whole.end();
         count += 1;
-        if whole.start() == whole.end() && last < text.len() {
-            // Zero-width match: advance one character like CPython's engine.
-            let ch = text[last..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            last += ch.len_utf8();
-        }
-    }
+        true
+    });
     out.push_str(&text[last..]);
     (out, count)
 }
 
 fn replace_str_callable(
-    regex: &Regex,
+    engine: &CompiledStr,
     text: &str,
     pattern: &str,
     function: i64,
@@ -1411,34 +2175,37 @@ fn replace_str_callable(
     let mut out = String::new();
     let mut last = 0usize;
     let mut count = 0usize;
-    for captures in regex.captures_iter(text) {
+    let mut error = None;
+    engine.for_each(text, |regex, captures| {
         if limit != 0 && count >= limit {
-            break;
+            return false;
         }
         let Some(whole) = captures.get(0) else {
-            continue;
+            return true;
         };
         out.push_str(&text[last..whole.start()]);
-        let match_object = make_match(pattern, text, regex, &captures);
+        let match_object = make_match(pattern, text, regex, captures);
         let replacement_value = crate::core::builtins::call(function, 1, [match_object].as_ptr());
         if exc::pending() {
-            return Err(NONE);
+            error = Some(NONE);
+            return false;
         }
         out.push_str(&value::to_string(replacement_value));
         last = whole.end();
         count += 1;
-        if whole.start() == whole.end() && last < text.len() {
-            let ch = text[last..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            last += ch.len_utf8();
+        true
+    });
+    match error {
+        Some(err) => Err(err),
+        None => {
+            out.push_str(&text[last..]);
+            Ok((out, count))
         }
     }
-    out.push_str(&text[last..]);
-    Ok((out, count))
 }
 
 fn replace_bytes_template(
-    regex: &regex_bytes::Regex,
+    engine: &CompiledBytes,
     text: &[u8],
     template: &[u8],
     limit: usize,
@@ -1446,29 +2213,25 @@ fn replace_bytes_template(
     let mut out = Vec::new();
     let mut last = 0usize;
     let mut count = 0usize;
-    for captures in regex.captures_iter(text) {
+    engine.for_each(text, |_regex, captures| {
         if limit != 0 && count >= limit {
-            break;
+            return false;
         }
         let Some(whole) = captures.get(0) else {
-            continue;
+            return true;
         };
         out.extend_from_slice(&text[last..whole.start()]);
         captures.expand(template, &mut out);
         last = whole.end();
         count += 1;
-        if whole.start() == whole.end() && last < text.len() {
-            // Zero-width match: advance one byte like CPython's engine.
-            out.push(text[last]);
-            last += 1;
-        }
-    }
+        true
+    });
     out.extend_from_slice(&text[last..]);
     (out, count)
 }
 
 fn replace_bytes_callable(
-    regex: &regex_bytes::Regex,
+    engine: &CompiledBytes,
     text: &[u8],
     pattern: &[u8],
     function: i64,
@@ -1479,35 +2242,40 @@ fn replace_bytes_callable(
     let mut out = Vec::new();
     let mut last = 0usize;
     let mut count = 0usize;
-    for captures in regex.captures_iter(text) {
+    let mut error = None;
+    engine.for_each(text, |regex, captures| {
         if limit != 0 && count >= limit {
-            break;
+            return false;
         }
         let Some(whole) = captures.get(0) else {
-            continue;
+            return true;
         };
         out.extend_from_slice(&text[last..whole.start()]);
-        let match_object = make_match_bytes(pattern, text, regex, &captures);
+        let match_object = make_match_bytes(pattern, text, regex, captures);
         let replacement_value = crate::core::builtins::call(function, 1, [match_object].as_ptr());
         if exc::pending() {
-            return Err(NONE);
+            error = Some(NONE);
+            return false;
         }
         let Some(replacement) = value::as_bytes(replacement_value) else {
-            return Err(type_error(&format!(
+            error = Some(type_error(&format!(
                 "expected bytes instance, {} found",
                 value::type_name(replacement_value)
             )));
+            return false;
         };
         out.extend_from_slice(replacement);
         last = whole.end();
         count += 1;
-        if whole.start() == whole.end() && last < text.len() {
-            out.push(text[last]);
-            last += 1;
+        true
+    });
+    match error {
+        Some(err) => Err(err),
+        None => {
+            out.extend_from_slice(&text[last..]);
+            Ok((out, count))
         }
     }
-    out.extend_from_slice(&text[last..]);
-    Ok((out, count))
 }
 
 /// Validates the shared `sub`/`subn` arguments (replacement, subject,
@@ -1575,42 +2343,70 @@ fn split(source: &Source, flags: i64, args: &[i64]) -> i64 {
         return err;
     }
     match (source, &subject) {
-        (Source::Str(source), Subject::Str(text)) => {
-            let regex = match compile_source(source, flags) {
-                Ok(regex) => regex,
-                Err(err) => return err,
-            };
-            let result = value::list_new(Vec::new());
-            if maxsplit == 0 {
-                for part in regex.split(text) {
-                    push_part(result, part);
-                }
-            } else {
-                for part in regex.splitn(text, maxsplit.saturating_add(1)) {
-                    push_part(result, part);
-                }
-            }
-            result
-        }
-        (Source::Bytes(source), Subject::Bytes(text)) => {
-            let regex = match compile_bytes(source, flags) {
-                Ok(regex) => regex,
-                Err(err) => return err,
-            };
-            let result = value::list_new(Vec::new());
-            if maxsplit == 0 {
-                for part in regex.split(text) {
-                    push_part_bytes(result, part);
-                }
-            } else {
-                for part in regex.splitn(text, maxsplit.saturating_add(1)) {
-                    push_part_bytes(result, part);
-                }
-            }
-            result
-        }
+        (Source::Str(source), Subject::Str(text)) => split_str(source, text, flags, maxsplit),
+        (Source::Bytes(source), Subject::Bytes(text)) => split_bytes(source, text, flags, maxsplit),
         _ => domain_error(source, &subject).unwrap_or(NONE),
     }
+}
+
+fn split_str(source: &str, text: &str, flags: i64, maxsplit: usize) -> i64 {
+    let engine = match compile_str_engine(source, flags, || wildcard_alphabet_str(text)) {
+        Ok(engine) => engine,
+        Err(err) => return err,
+    };
+    let result = value::list_new(Vec::new());
+    let mut last = 0usize;
+    let mut count = 0usize;
+    engine.for_each(text, |_regex, captures| {
+        if maxsplit != 0 && count >= maxsplit {
+            return false;
+        }
+        let Some(whole) = captures.get(0) else {
+            return true;
+        };
+        push_part(result, &text[last..whole.start()]);
+        for index in 1..captures.len() {
+            push_part(
+                result,
+                captures.get(index).map(|m| m.as_str()).unwrap_or(""),
+            );
+        }
+        last = whole.end();
+        count += 1;
+        true
+    });
+    push_part(result, &text[last..]);
+    result
+}
+
+fn split_bytes(source: &[u8], text: &[u8], flags: i64, maxsplit: usize) -> i64 {
+    let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text)) {
+        Ok(engine) => engine,
+        Err(err) => return err,
+    };
+    let result = value::list_new(Vec::new());
+    let mut last = 0usize;
+    let mut count = 0usize;
+    engine.for_each(text, |_regex, captures| {
+        if maxsplit != 0 && count >= maxsplit {
+            return false;
+        }
+        let Some(whole) = captures.get(0) else {
+            return true;
+        };
+        push_part_bytes(result, &text[last..whole.start()]);
+        for index in 1..captures.len() {
+            push_part_bytes(
+                result,
+                captures.get(index).map(|m| m.as_bytes()).unwrap_or(&[]),
+            );
+        }
+        last = whole.end();
+        count += 1;
+        true
+    });
+    push_part_bytes(result, &text[last..]);
+    result
 }
 
 /// Appends one split piece to the result list, publishing the GC edge.
@@ -1678,13 +2474,13 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             };
             match source {
                 Source::Str(source) => {
-                    if let Err(err) = compile_source(&source, flags) {
+                    if let Err(err) = compile_str_engine(&source, flags, || vec!['a']) {
                         return err;
                     }
                     value::pattern_new(source, flags)
                 }
                 Source::Bytes(source) => {
-                    if let Err(err) = compile_bytes(&source, flags) {
+                    if let Err(err) = compile_bytes_engine(&source, flags, || vec!['a']) {
                         return err;
                     }
                     value::pattern_new(latin1_string(&source), flags | BYTES_PATTERN)
@@ -2033,12 +2829,13 @@ fn sre_compile(args: &[i64]) -> i64 {
             return exc::raise_with_message(OVERFLOW_ERROR, "integer overflow in sre code");
         }
     }
+    let flags = flags & !BYTES_PATTERN;
     match pattern {
-        Source::Str(source) => match compile_source(&source, flags & !BYTES_PATTERN) {
-            Ok(_) => value::pattern_new(source, flags & !BYTES_PATTERN),
+        Source::Str(source) => match compile_str_engine(&source, flags, || vec!['a']) {
+            Ok(_) => value::pattern_new(source, flags),
             Err(error) => error,
         },
-        Source::Bytes(source) => match compile_bytes(&source, flags & !BYTES_PATTERN) {
+        Source::Bytes(source) => match compile_bytes_engine(&source, flags, || vec!['a']) {
             Ok(_) => value::pattern_new(latin1_string(&source), flags | BYTES_PATTERN),
             Err(error) => error,
         },
@@ -2169,7 +2966,7 @@ fn scanner_init(args: &[i64]) -> i64 {
         combined.push(')');
         phrases.push(parts[0]);
     }
-    if let Err(error) = compile_source(&combined, flags) {
+    if let Err(error) = compile_str_engine(&combined, flags, || vec!['a']) {
         return error;
     }
     let pattern = value::pattern_new(combined, flags);
@@ -2220,14 +3017,16 @@ fn scanner_scan(args: &[i64]) -> i64 {
             let Some(phrase) = value::as_str(*phrase_value) else {
                 continue;
             };
-            let regex = match compile_anchored(phrase, false, flags) {
-                Ok(regex) => regex,
+            let engine = match compile_str_engine(&anchored_pattern(phrase, false), flags, || {
+                wildcard_alphabet_str(slice)
+            }) {
+                Ok(engine) => engine,
                 Err(error) => return error,
             };
             // The combined lexicon is one alternation, so the *first* phrase
             // that matches at this position wins — including a zero-width
             // match, which ends the scan (CPython's `if i == j: break`).
-            if let Some(captures) = regex.captures(slice) {
+            if let Some((_regex, captures)) = engine.first(slice, 0) {
                 if let Some(whole) = captures.get(0) {
                     matched = Some((order, whole.end(), whole.as_str().to_string()));
                     break;
@@ -2439,16 +3238,20 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
                     let Some((slice, base)) = slice_bounds(text, pos, endpos) else {
                         return exc::raise_with_message(INDEX_ERROR, "position out of range");
                     };
-                    let regex = if name == "search" {
-                        compile_source(source, flags)
+                    let pattern = if name == "search" {
+                        source.clone()
                     } else {
-                        compile_anchored(source, name == "fullmatch", flags)
+                        anchored_pattern(source, name == "fullmatch")
                     };
-                    let Ok(regex) = regex else {
+                    let Ok(engine) =
+                        compile_str_engine(&pattern, flags, || wildcard_alphabet_str(slice))
+                    else {
                         return exc::raise_with_message(VALUE_ERROR, "invalid regular expression");
                     };
-                    match regex.captures(slice) {
-                        Some(captures) => make_match_at(source, text, &regex, &captures, base),
+                    match engine.first(slice, 0) {
+                        Some((regex, captures)) => {
+                            make_match_at(source, text, regex, &captures, base)
+                        }
                         None => NONE,
                     }
                 }
@@ -2456,17 +3259,20 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
                     let Some((slice, base)) = slice_bounds_bytes(text, pos, endpos) else {
                         return exc::raise_with_message(INDEX_ERROR, "position out of range");
                     };
-                    let regex = if name == "search" {
-                        compile_bytes(source, flags)
+                    let encoded = bytes_pattern_text(source);
+                    let pattern = if name == "search" {
+                        encoded
                     } else {
-                        compile_anchored_bytes(source, name == "fullmatch", flags)
+                        anchored_pattern(&encoded, name == "fullmatch")
                     };
-                    let Ok(regex) = regex else {
+                    let Ok(engine) = compile_bytes_engine_text(&pattern, flags, || {
+                        wildcard_alphabet_bytes(slice)
+                    }) else {
                         return exc::raise_with_message(VALUE_ERROR, "invalid regular expression");
                     };
-                    match regex.captures(slice) {
-                        Some(captures) => {
-                            make_match_bytes_at(source, text, &regex, &captures, base)
+                    match engine.first(slice, 0) {
+                        Some((regex, captures)) => {
+                            make_match_bytes_at(source, text, regex, &captures, base)
                         }
                         None => NONE,
                     }
@@ -2807,20 +3613,25 @@ pub(crate) fn pattern_attr(obj: i64, attr: &str) -> Option<i64> {
         "groups" | "groupindex" => {
             let flags = state.flags & !BYTES_PATTERN;
             if is_bytes_pattern(state) {
-                match compile_bytes(&latin1_bytes(&state.source), flags) {
-                    Ok(regex) if attr == "groups" => {
+                let engine =
+                    compile_bytes_engine(&latin1_bytes(&state.source), flags, || vec!['a']).ok()?;
+                match engine.variants.first() {
+                    Some(regex) if attr == "groups" => {
                         Some(crate::ops::int_result((regex.captures_len() - 1) as i64))
                     }
-                    Ok(regex) => Some(group_index_dict(&regex_names_bytes(&regex))),
-                    Err(_) => None,
+                    Some(regex) => Some(group_index_dict(&regex_names_bytes(regex))),
+                    None if attr == "groups" => Some(crate::ops::int_result(0)),
+                    None => Some(group_index_dict(&[])),
                 }
             } else {
-                match compile_source(&state.source, flags) {
-                    Ok(regex) if attr == "groups" => {
+                let engine = compile_str_engine(&state.source, flags, || vec!['a']).ok()?;
+                match engine.variants.first() {
+                    Some(regex) if attr == "groups" => {
                         Some(crate::ops::int_result((regex.captures_len() - 1) as i64))
                     }
-                    Ok(regex) => Some(group_index_dict(&regex_names(&regex))),
-                    Err(_) => None,
+                    Some(regex) => Some(group_index_dict(&regex_names(regex))),
+                    None if attr == "groups" => Some(crate::ops::int_result(0)),
+                    None => Some(group_index_dict(&[])),
                 }
             }
         }
@@ -3622,6 +4433,123 @@ mod tests {
         assert_eq!(
             value::type_class(exc::pending_value()),
             pattern_error_class()
+        );
+        exc::init();
+    }
+
+    #[test]
+    fn backreferences_expand_urllib_basic_auth_pattern() {
+        exc::init();
+        // CPython's `urllib.request.AbstractBasicAuthHandler.rx`: the optional
+        // quote group makes the realm end with the same quote it opened with.
+        let pattern = r#"(?:^|,)[ \t]*([^ \t,]+)[ \t]+realm=(["']?)([^"']*)\2"#;
+        for (header, quote) in [
+            (r#"Basic realm="secret""#, "\""),
+            ("Basic realm='secret'", "'"),
+            ("Basic realm=secret", ""),
+        ] {
+            let found = call("search", &[text(pattern), text(header)]);
+            assert!(!exc::pending(), "{header}");
+            assert_ne!(found, NONE, "{header}");
+            assert_eq!(
+                value::as_str(match_method(found, "group", &[int(0)])),
+                Some(header)
+            );
+            assert_eq!(
+                value::as_str(match_method(found, "group", &[int(1)])),
+                Some("Basic")
+            );
+            assert_eq!(
+                value::as_str(match_method(found, "group", &[int(2)])),
+                Some(quote),
+                "{header}"
+            );
+            assert_eq!(
+                value::as_str(match_method(found, "group", &[int(3)])),
+                Some("secret")
+            );
+
+            // The same expansion is reached through a compiled Pattern and
+            // through `finditer`.
+            let compiled = call("compile", &[text(pattern), int(IGNORECASE)]);
+            assert!(!exc::pending(), "{header}");
+            let found = pattern_method(compiled, "search", &[text(header)]);
+            assert_eq!(
+                value::as_str(match_method(found, "group", &[int(2)])),
+                Some(quote),
+                "{header}"
+            );
+            let items = call("finditer", &[text(pattern), text(header)]);
+            let items = value::as_list(items).expect("finditer list");
+            assert_eq!(items.len(), 1, "{header}");
+        }
+        exc::init();
+    }
+
+    #[test]
+    fn numeric_backreferences_preserve_group_numbering() {
+        exc::init();
+        let found = call("search", &[text(r"(a)(b)\2\1"), text("abba")]);
+        assert!(!exc::pending());
+        assert_ne!(found, NONE);
+        assert_eq!(
+            value::as_str(match_method(found, "group", &[])),
+            Some("abba")
+        );
+        assert_eq!(
+            value::as_str(match_method(found, "group", &[int(1)])),
+            Some("a")
+        );
+        assert_eq!(
+            value::as_str(match_method(found, "group", &[int(2)])),
+            Some("b")
+        );
+
+        // Group numbering also survives `findall` and `sub`.
+        let all = call("findall", &[text(r"(a)(b)\2\1"), text("abba")]);
+        let items = value::as_list(all).expect("findall list");
+        assert_eq!(items.len(), 1);
+        let pair = value::as_tuple(items[0]).expect("group tuple");
+        assert_eq!(value::as_str(pair[0]), Some("a"));
+        assert_eq!(value::as_str(pair[1]), Some("b"));
+        let replaced = call("sub", &[text(r"(a)(b)\2\1"), text(r"\2\1"), text("abba")]);
+        assert_eq!(value::as_str(replaced), Some("ba"));
+
+        // `.` is enumerated from the subject's alphabet.
+        let repeated = call("search", &[text(r"(.)\1"), text("xayy")]);
+        assert!(!exc::pending());
+        assert_eq!(
+            value::as_str(match_method(repeated, "group", &[int(1)])),
+            Some("y")
+        );
+        assert_eq!(
+            span_numbers(match_method(repeated, "span", &[])),
+            vec![2, 4]
+        );
+        exc::init();
+    }
+
+    #[test]
+    fn bytes_patterns_expand_simple_backreferences() {
+        exc::init();
+        let found = call("search", &[bytes_value(br"(.)\1"), bytes_value(b"abb")]);
+        assert!(!exc::pending());
+        assert_eq!(as_bytes(match_method(found, "group", &[int(1)])), b"b");
+
+        // Without a scheme group, the quote is group 1 and the realm is
+        // group 2, so the backreference is `\1`.
+        let quoted = call(
+            "search",
+            &[
+                bytes_value(br#"realm=(["']?)([^"']*)\1"#),
+                bytes_value(br#"realm="secret""#),
+            ],
+        );
+        assert!(!exc::pending());
+        assert_eq!(as_bytes(match_method(quoted, "group", &[int(1)])), b"\"");
+        assert_eq!(
+            as_bytes(match_method(quoted, "group", &[int(2)])),
+            b"secret"
         );
         exc::init();
     }

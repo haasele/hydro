@@ -5991,12 +5991,12 @@ fn lambda_varargs_and_kwargs_bind_like_a_def() {
     assert_eq!(&kinds[..], &[ParamKind::VarArg, ParamKind::KwArg]);
     assert_eq!(lambda.params[0].name, "args");
     assert_eq!(lambda.params[1].name, "kwargs");
-    // An omitted variadic argument binds its empty value, exactly like a
+    // An omitted variadic argument binds its empty tuple, exactly like a
     // `def` with the same signature.
     assert!(
         matches!(
             lambda.params[0].default_expr.as_ref().map(|value| &value.kind),
-            Some(HExprKind::List(items)) if items.is_empty()
+            Some(HExprKind::Tuple(items)) if items.is_empty()
         ),
         "{:?}",
         lambda.params[0].default_expr
@@ -6461,7 +6461,7 @@ x = f(1, 2, 3, key=4, extra=5)
     // Slot order: positional, *args, keyword-only, **kwargs.
     assert_eq!(args.len(), 4);
     assert!(matches!(args[0].kind, HExprKind::Const(Const::Int(1))));
-    assert!(matches!(&args[1].kind, HExprKind::List(items) if items.len() == 2));
+    assert!(matches!(&args[1].kind, HExprKind::Tuple(items) if items.len() == 2));
     assert!(matches!(args[2].kind, HExprKind::Const(Const::Int(4))));
     match &args[3].kind {
         HExprKind::Dict(pairs) => {

@@ -4486,7 +4486,11 @@ fn connection_send(instance: i64, data: i64) -> i64 {
     let mut sock = client_attribute(instance, "sock");
     if sock == NONE {
         if value::truthy(client_attribute(instance, "auto_open")) {
-            connection_connect_impl(instance);
+            // Dispatch the virtual `connect` method: an HTTPSConnection
+            // override must wrap the socket in TLS before the first request
+            // is written. Calling the base implementation directly sent the
+            // request in plaintext.
+            client_invoke(instance, "connect", &[]);
             if exc::pending() {
                 heap::release_roots(root);
                 return NONE;

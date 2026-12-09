@@ -3590,7 +3590,17 @@ pub(crate) fn call_kw(
         .iter()
         .position(|param| param.kind == ParamKind::VarArg)
     {
-        slots[index] = Some(value::list_new(vararg_items));
+        // Python's `*args` is a tuple. Native full-entry methods with a
+        // `(self, *args, **kwargs)` signature historically read the slot as a
+        // list, so keep that representation for `FunctionBody::Native`; it
+        // never escapes to Python code as `args`.
+        let native = value::as_function(function)
+            .is_some_and(|func| matches!(&func.body, FunctionBody::Native { .. }));
+        slots[index] = Some(if native {
+            value::list_new(vararg_items)
+        } else {
+            value::tuple_new(vararg_items)
+        });
     }
     if let Some(index) = signature
         .iter()
@@ -7137,42 +7147,64 @@ pub(crate) fn map_many(function: i64, iterables: &[i64]) -> i64 {
     if value::as_function(function).is_none() {
         return exc::raise_with_message(TYPE_ERROR, "map() argument 1 must be callable");
     }
+    // The callback, every iterator (and their target lists) and the result
+    // list are rooted for the whole loop. The iterators live in this function's
+    // Rust `Vec`, which the conservative collector cannot see, so a collection
+    // triggered by the callback would otherwise reclaim them between steps
+    // (precise mode cannot rely on the stack scan at all). Each iterator is
+    // rooted as it is created, before the next `iter_new` can collect it.
+    // A single `roots` marker releases the callback plus every scoped root
+    // appended below it on all return paths.
+    let roots = crate::heap::root_values(&[function]);
     let mut iterators = Vec::with_capacity(iterables.len());
     for &iterable in iterables {
         let iterator = iter::iter_new(iterable);
         if exc::pending() {
+            crate::heap::release_roots(roots);
             return NONE;
         }
         iterators.push(iterator);
+        crate::heap::push_scoped_root(iterator);
     }
     let result = value::list_new(Vec::new());
-    let roots = crate::heap::root_values(&[result]);
+    crate::heap::push_scoped_root(result);
     loop {
         let mut arguments = Vec::with_capacity(iterators.len());
+        // Marker for this row's argument roots. Each item is rooted as soon
+        // as it is produced, before the next iterator steps: multi-iterable
+        // `iter_next` can run user `__next__`/iterable code that collects,
+        // and the accumulated items only live in this Rust `Vec`.
+        let argument_roots = crate::heap::root_values(&[]);
         for &iterator in &iterators {
             let mut item = NONE;
             let status = iter::iter_next(iterator, &mut item);
             if exc::pending() {
+                crate::heap::release_roots(argument_roots);
                 crate::heap::release_roots(roots);
                 return NONE;
             }
             if status == 0 {
+                crate::heap::release_roots(argument_roots);
                 crate::heap::release_roots(roots);
                 return result;
             }
             arguments.push(item);
+            crate::heap::push_scoped_root(item);
         }
-        let argument_roots = crate::heap::root_values(&arguments);
         let mapped = call(function, arguments.len(), arguments.as_ptr());
         crate::heap::release_roots(argument_roots);
         if exc::pending() {
             crate::heap::release_roots(roots);
             return NONE;
         }
+        // `mapped` only lives in a Rust local; keep it reachable while
+        // `push` grows the result list's buffer (which may collect).
+        let mapped_roots = crate::heap::root_values(&[mapped]);
         if let Some(mut items) = value::list_items_mut(result) {
             items.push(mapped);
             crate::heap::write_barrier_edge(result, mapped);
         }
+        crate::heap::release_roots(mapped_roots);
     }
 }
 
@@ -7186,28 +7218,50 @@ pub(crate) fn filter(function: i64, iterable: i64) -> i64 {
     } else {
         return exc::raise_with_message(TYPE_ERROR, "filter() argument 1 must be callable or None");
     };
+    // The predicate, iterator (with its target list) and result list are
+    // rooted for the whole loop: they only live in Rust locals, which the
+    // collector cannot see while the predicate runs, and precise mode
+    // disables the conservative stack scan entirely. The single `roots`
+    // marker releases the predicate plus every scoped root appended below it
+    // on all return paths.
+    let roots = crate::heap::root_values(&[function]);
     let iterator = iter::iter_new(iterable);
     if exc::pending() {
+        crate::heap::release_roots(roots);
         return NONE;
     }
+    crate::heap::push_scoped_root(iterator);
     let result = value::list_new(Vec::new());
+    crate::heap::push_scoped_root(result);
     loop {
         let mut item = NONE;
         let status = iter::iter_next(iterator, &mut item);
         if exc::pending() {
+            crate::heap::release_roots(roots);
             return NONE;
         }
         if status == 0 {
-            break;
+            crate::heap::release_roots(roots);
+            return result;
         }
+        // `item` is the predicate argument and the value pushed on `keep`; it
+        // must stay reachable across the predicate call and its truthiness
+        // test (`__bool__` can run user code).
+        let item_roots = crate::heap::root_values(&[item]);
         let keep = match predicate {
             None => value::truthy(item),
             Some(function) => {
                 let verdict = call(function, 1, &item);
                 if exc::pending() {
+                    crate::heap::release_roots(item_roots);
+                    crate::heap::release_roots(roots);
                     return NONE;
                 }
-                value::truthy(verdict)
+                // `verdict` is only a Rust local while `truthy` may collect.
+                let verdict_roots = crate::heap::root_values(&[verdict]);
+                let keep = value::truthy(verdict);
+                crate::heap::release_roots(verdict_roots);
+                keep
             }
         };
         if keep {
@@ -7216,8 +7270,8 @@ pub(crate) fn filter(function: i64, iterable: i64) -> i64 {
                 crate::heap::write_barrier_edge(result, item);
             }
         }
+        crate::heap::release_roots(item_roots);
     }
-    result
 }
 
 // `all` and dict unpacking
@@ -10373,6 +10427,83 @@ mod tests {
         assert_eq!(rendered(ordered), "['b', 'a']");
         assert_eq!(value::as_integer(summed), Some(6));
         assert!(!exc::pending());
+    }
+
+    static GC_CALLBACK_ROOTS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Forces a full collection from inside a `map`/`filter` callback and
+    /// returns its argument unchanged.
+    ///
+    /// The conservative stack scan of the runtime frames may also retain the
+    /// loop locals in the default GC mode, so the deterministic part of the
+    /// regression test is the scoped-root count recorded here; the collection
+    /// exercises the actual reclaim path. In `HYDRO_GC_PRECISE=1` only these
+    /// explicit roots keep the iterator alive.
+    extern "C" fn collect_then_identity(argv: *const i64) -> i64 {
+        // SAFETY: `call` passes a pointer to one live tagged argument.
+        let item = unsafe { *argv };
+        GC_CALLBACK_ROOTS.store(
+            crate::heap::scoped_root_count(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        crate::heap::collect();
+        // Allocate after the sweep so a wrongly freed iterator cell is likely
+        // reused before the loop resumes.
+        for _ in 0..64 {
+            let _ = string("garbage");
+        }
+        item
+    }
+
+    #[test]
+    fn map_and_filter_root_their_loop_locals_across_callback_collections() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        // Register this test thread with the heap so `root_values` actually
+        // records scoped roots; without a registration they are no-ops and
+        // the root-count assertion below would not describe the loop state.
+        crate::heap::reset();
+        exc::init();
+        let source = value::list_new(vec![int(1), int(2), int(3), int(4)]);
+        let callback = value::function_new(
+            collect_then_identity as *const () as usize,
+            1,
+            "probe".to_string(),
+        );
+        // The callback allocates, so the test's own values are rooted too:
+        // precise mode does not scan this native stack.
+        let test_roots = crate::heap::root_values(&[source, callback]);
+        let baseline = crate::heap::scoped_root_count();
+
+        // `map(function, iterable)`: the callback and iterator must be rooted
+        // when the collection runs, and the loop must keep stepping afterwards.
+        let mapped = builtin_call(Builtin::Map, &[callback, source]);
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(crate::heap::scoped_root_count(), baseline);
+        assert!(
+            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) >= baseline + 3,
+            "map ran its callback without rooting the iterator and result"
+        );
+        let mapped_roots = crate::heap::root_values(&[mapped]);
+        assert_eq!(integers(mapped), vec![1, 2, 3, 4]);
+
+        // `filter(function, iterable)` roots the same loop locals.
+        exc::init();
+        let filtered = builtin_call(Builtin::Filter, &[callback, source]);
+        assert!(!exc::pending(), "{}", pending_message());
+        // `mapped` is still explicitly rooted here (`mapped_roots`), so the
+        // baseline is one above the pre-map count.
+        assert_eq!(crate::heap::scoped_root_count(), baseline + 1);
+        assert!(
+            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) >= baseline + 3,
+            "filter ran its predicate without rooting the iterator and result"
+        );
+        let filtered_roots = crate::heap::root_values(&[filtered]);
+        assert_eq!(integers(filtered), vec![1, 2, 3, 4]);
+
+        crate::heap::release_roots(filtered_roots);
+        crate::heap::release_roots(mapped_roots);
+        crate::heap::release_roots(test_roots);
     }
 
     #[test]

@@ -4305,12 +4305,13 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     // spec there is nothing to materialise; report the ordinary missing
     // attribute instead of fabricating an empty module that would hide the
     // executed source's classes.
-    if module == "http" && name == "cookies" {
-        if let Some(loaded) = registry_lookup("http.cookies") {
+    if module == "http" && (name == "cookies" || name == "cookiejar") {
+        let full = format!("http.{name}");
+        if let Some(loaded) = registry_lookup(&full) {
             return loaded;
         }
-        if stdlib::module("http.cookies").is_some() {
-            return module_value_by_name("http.cookies");
+        if stdlib::module(&full).is_some() {
+            return module_value_by_name(&full);
         }
     }
     // `__future__.CO_FUTURE_BARRY_AS_BDFL`: the compiler flag `compile()`
@@ -5328,6 +5329,10 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
             subprocess::call(function, args)
         }
         "tempfile" => tempfile::call_kw(function, args, &keywords),
+        "http.client" => match function {
+            "_create_https_context" => http::call("client_create_https_context", args),
+            _ => missing_attribute("http.client", function),
+        },
         _ => exc::raise_with_message(
             TYPE_ERROR,
             &format!("{module}.{function}() does not accept keyword arguments"),
@@ -6013,6 +6018,13 @@ fn dispatch(module: &str, function: &str, args: &[i64]) -> i64 {
         "http" => match http_status_call(function, args) {
             Some(result) => result,
             None => http::call(function, args),
+        },
+        // `http.client._create_https_context` is a spec-declared module
+        // function whose native name is prefixed for the shared `http`
+        // dispatcher.
+        "http.client" => match function {
+            "_create_https_context" => http::call("client_create_https_context", args),
+            _ => missing_attribute("http.client", function),
         },
         "postgres" => postgres::call(function, args),
         "memcached" => memcached::call(function, args),

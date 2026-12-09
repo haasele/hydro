@@ -272,6 +272,53 @@ fn get_terminal_size(args: &[i64]) -> i64 {
     ])
 }
 
+/// `shutil.disk_usage(path)`: filesystem capacity in bytes.
+///
+/// CPython returns a namedtuple `(total, used, free)`; like
+/// [`get_terminal_size`], Hydro exposes the same fields as a namespace. The
+/// arithmetic mirrors CPython's `os.statvfs` wrapper: `total` is the block
+/// count, `free` is the unprivileged available count (`f_bavail`) and `used`
+/// excludes only the root-reserved blocks (`f_bfree`), so `used + free` can
+/// be smaller than `total`.
+fn disk_usage(args: &[i64]) -> i64 {
+    let path = match required_path(args, 0, "disk_usage", "path") {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    #[cfg(unix)]
+    {
+        use std::ffi::{CString, OsStr};
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(c_path) = CString::new(OsStr::new(&path).as_bytes()) else {
+            return exc::raise_with_message(exc::VALUE_ERROR, "embedded null byte");
+        };
+        // SAFETY: `statvfs` fills a plain C struct and only reads `c_path`.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+            return io_error(io::Error::last_os_error(), Path::new(&path));
+        }
+        let frsize = u128::from(stat.f_frsize);
+        let total = u128::from(stat.f_blocks) * frsize;
+        let free = u128::from(stat.f_bavail) * frsize;
+        let used = u128::from(stat.f_blocks.saturating_sub(stat.f_bfree)) * frsize;
+        let encode_bytes = |bytes: u128| encode_size(bytes.min(i64::MAX as u128) as i64);
+        value::namespace_new(vec![
+            ("total".to_string(), encode_bytes(total)),
+            ("used".to_string(), encode_bytes(used)),
+            ("free".to_string(), encode_bytes(free)),
+        ])
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        exc::raise_with_message(
+            exc::NOT_IMPLEMENTED_ERROR,
+            "shutil.disk_usage is not supported on this platform",
+        )
+    }
+}
+
 /// Copies a symlink itself.
 #[cfg(unix)]
 fn copy_symlink(from: &Path, to: &Path) -> io::Result<()> {
@@ -842,6 +889,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
         "which" => which(args),
         "get_terminal_size" => get_terminal_size(args),
+        "disk_usage" => disk_usage(args),
         "copyfile" => copyfile(args),
         "copymode" => copymode(args),
         "copystat" => copystat(args),
@@ -932,6 +980,35 @@ mod tests {
         assert_eq!(result, NONE);
         assert!(!exc::pending());
         fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_usage_reports_filesystem_capacity() {
+        let result = call("disk_usage", &[text("/")]);
+        assert!(!exc::pending());
+        let pairs = value::as_namespace(result).expect("disk usage namespace");
+        let field = |name: &str| {
+            pairs
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, value)| value::as_integer(*value).expect("byte count"))
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        let total = field("total");
+        let used = field("used");
+        let free = field("free");
+        assert!(total > 0, "root filesystem reports a positive capacity");
+        assert!(used >= 0);
+        assert!(free >= 0);
+        assert!(used <= total);
+        assert!(free <= total);
+
+        // A non-path argument follows the module's TypeError convention.
+        assert_eq!(
+            error_tag(call("disk_usage", &[encode_size(1)])),
+            crate::exc::TYPE_ERROR as i64
+        );
     }
 
     #[test]

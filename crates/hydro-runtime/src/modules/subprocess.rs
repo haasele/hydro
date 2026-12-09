@@ -775,6 +775,12 @@ fn flag(argument: i64) -> bool {
 // run / check_output
 // -------------------------------------------------------------------------
 
+/// `subprocess.run(args, *, stdin=None, input=None, stdout=None,
+/// stderr=None, capture_output=False, text=False, cwd=None, timeout=None,
+/// check=False, env=None, universal_newlines=None)`: run the command to
+/// completion and return a `CompletedProcess` namespace.
+/// `universal_newlines` is the backwards-compatible alias for `text`;
+/// supplying both with different values raises `SubprocessError`.
 fn run(args: &[i64]) -> i64 {
     let args_argument = argument(args, 0);
     let argv = match command_args(args_argument) {
@@ -816,7 +822,22 @@ fn run(args: &[i64]) -> i64 {
             Err(error) => return error,
         }
     };
-    let text = flag(argument(args, 6));
+    // `text` is slot 6; CPython's `universal_newlines` alias arrives in slot
+    // 11. A value contradicting `text` is rejected exactly like
+    // `SubprocessError('Cannot disambiguate ...')`.
+    let text_argument = argument(args, 6);
+    let universal_newlines = argument(args, 11);
+    if universal_newlines != NONE
+        && text_argument != NONE
+        && value::truthy(universal_newlines) != value::truthy(text_argument)
+    {
+        return exc::raise_with_message(
+            exc::EXCEPTION,
+            "Cannot disambiguate when both text and universal_newlines are supplied \
+             but differ. Pass one or the other.",
+        );
+    }
+    let text = value::truthy(text_argument) || value::truthy(universal_newlines);
     let cwd = match path_option(argument(args, 7), "cwd") {
         Ok(cwd) => cwd,
         Err(error) => return error,

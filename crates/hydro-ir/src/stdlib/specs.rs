@@ -2793,6 +2793,9 @@ const SOCKET_CONSTANTS: &[ConstantSpec] = &[
     c("IPPROTO_IP", Type::Int),
     c("IPPROTO_TCP", Type::Int),
     c("IPPROTO_UDP", Type::Int),
+    c("IPPROTO_IPV6", Type::Int),
+    // IPv6-level options.
+    c("IPV6_V6ONLY", Type::Int),
     // TCP-level options (`setsockopt(IPPROTO_TCP, ...)`). The Linux/Android
     // extras are the knobs long-lived clients tune.
     c("TCP_NODELAY", Type::Int),
@@ -4046,7 +4049,7 @@ pub static SUBPROCESS: ModuleSpec = ModuleSpec {
         kw(
             "run",
             1,
-            11,
+            12,
             Type::Any,
             &[
                 "args",
@@ -4060,6 +4063,7 @@ pub static SUBPROCESS: ModuleSpec = ModuleSpec {
                 "timeout",
                 "check",
                 "env",
+                "universal_newlines",
             ],
         ),
         // `text=True` switches the captured result from `bytes` to `str`.
@@ -7053,6 +7057,9 @@ pub static HTTP: ModuleSpec = ModuleSpec {
         // `http.cookies` spec: one would shadow the source implementation with
         // class placeholders that have no cookie parsing behind them.
         c("cookies", Type::Any),
+        // `http.cookiejar` is the CPython pure-Python module linked as source
+        // through the same native-package hook as `http.cookies`.
+        c("cookiejar", Type::Any),
         c("server", Type::Any),
     ],
 };
@@ -9455,16 +9462,19 @@ mod tests {
     }
 
     #[test]
-    fn http_cookies_is_source_linked_not_native() {
-        // `http.cookies` is the CPython pure module compiled from
-        // `Lib/http/cookies.py`; a native spec of the same name would shadow it
-        // with class placeholders that cannot parse cookies. The parent still
-        // declares the attribute so `from http import cookies` lowers.
-        assert!(
-            module("http.cookies").is_none(),
-            "http.cookies must resolve to its Python source, not a native spec"
-        );
-        assert_eq!(constant("http", "cookies").unwrap().ty, Type::Any);
+    fn http_source_submodules_are_linked_not_native() {
+        // `http.cookies` and `http.cookiejar` are CPython pure modules compiled
+        // from `Lib/http/*.py`; native specs of the same names would shadow
+        // them with class placeholders. The parent still declares the
+        // attributes so `from http import cookies` / attribute access lowers.
+        for name in ["http.cookies", "http.cookiejar"] {
+            assert!(
+                module(name).is_none(),
+                "{name} must resolve to its Python source, not a native spec"
+            );
+            let attr = name.strip_prefix("http.").expect("submodule");
+            assert_eq!(constant("http", attr).unwrap().ty, Type::Any, "{name}");
+        }
         assert_eq!(function("http", "serve").unwrap().max_args, 4);
     }
 
@@ -11209,8 +11219,8 @@ mod tests {
             Type::List
         );
 
-        // `socket.getfqdn` and the TCP-level option constants (shared with
-        // `_socket`).
+        // `socket.getfqdn` and the protocol/TCP-level option constants
+        // (shared with `_socket`).
         let getfqdn = function("socket", "getfqdn").expect("socket.getfqdn");
         assert_eq!(
             (getfqdn.min_args, getfqdn.max_args, getfqdn.ret),
@@ -11218,6 +11228,8 @@ mod tests {
         );
         assert_eq!(getfqdn.params, &["name"][..]);
         for name in [
+            "IPPROTO_IPV6",
+            "IPV6_V6ONLY",
             "TCP_NODELAY",
             "TCP_MAXSEG",
             "TCP_CORK",

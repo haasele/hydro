@@ -3430,6 +3430,10 @@ impl ModuleState {
 /// collector never traces children.
 pub(crate) struct StdStreamState {
     fd: i32,
+    /// `errors` handler recorded by `TextIOWrapper.reconfigure`. Hydro's
+    /// standard streams encode UTF-8 losslessly, so the policy is reported by
+    /// the `errors` attribute but does not change the emitted bytes.
+    errors: std::sync::Mutex<String>,
 }
 
 impl StdStreamState {
@@ -3445,6 +3449,22 @@ impl StdStreamState {
             2 => "stderr",
             _ => "stdout",
         }
+    }
+
+    /// The current `errors` handler name (CPython's default is `strict`).
+    pub(crate) fn errors(&self) -> String {
+        self.errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Records a new `errors` handler from `reconfigure(errors=...)`.
+    pub(crate) fn set_errors(&self, errors: String) {
+        *self
+            .errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = errors;
     }
 }
 
@@ -4927,7 +4947,13 @@ pub(crate) fn as_std_stream(v: i64) -> Option<&'static StdStreamState> {
 /// singleton; identity (`sys.stdout is sys.stdout`) is therefore not stable,
 /// which no supported program observes.
 pub(crate) fn std_stream_new(fd: i32) -> i64 {
-    alloc(KIND_STD_STREAM, ObjData::StdStream(StdStreamState { fd }))
+    alloc(
+        KIND_STD_STREAM,
+        ObjData::StdStream(StdStreamState {
+            fd,
+            errors: std::sync::Mutex::new("strict".to_string()),
+        }),
+    )
 }
 
 /// Materialises a frame object for an activation record.

@@ -7967,17 +7967,17 @@ impl<'a> Lowerer<'a> {
         }
         // Signature order mirrors Python: positional, `*args`, keyword-only,
         // `**kwargs`. The slots are ordinary parameters in the generated
-        // function; calls fill the list/dict or leave the literal defaults.
+        // function; calls fill the tuple/dict or leave the literal defaults.
         let (decl_line, decl_col) = self.span(decl.range);
         if let Some(vararg) = &args.vararg {
-            // Omitted `*args` binds an empty list; a direct call omitting the
+            // Omitted `*args` binds an empty tuple; a direct call omitting the
             // slot gets that value from the parameter default.
             self.add_param(
                 vararg,
                 None,
                 Some(HExpr {
-                    kind: HExprKind::List(Vec::new()),
-                    ty: Ty::Concrete(Type::List),
+                    kind: HExprKind::Tuple(Vec::new()),
+                    ty: Ty::Concrete(Type::Tuple),
                     line: decl_line,
                     col: decl_col,
                 }),
@@ -9237,7 +9237,7 @@ impl<'a> Lowerer<'a> {
             );
             return;
         }
-        // `*args` binds a list and `**kwargs` a dict. The variadic local is
+        // `*args` binds a tuple and `**kwargs` a dict. The variadic local is
         // dynamically retyped by real code (`args = (...,)`), so it stays
         // `Any`; an annotation on it only describes the elements.
         let declared = arg.annotation.is_some();
@@ -19747,13 +19747,13 @@ impl<'a> Lowerer<'a> {
             );
         }
         if let Some(vararg) = &l.args.vararg {
-            // Omitted `*args` binds an empty list, exactly like a `def`.
+            // Omitted `*args` binds an empty tuple, exactly like a `def`.
             self.add_param(
                 vararg,
                 None,
                 Some(HExpr {
-                    kind: HExprKind::List(Vec::new()),
-                    ty: Ty::Concrete(Type::List),
+                    kind: HExprKind::Tuple(Vec::new()),
+                    ty: Ty::Concrete(Type::Tuple),
                     line,
                     col,
                 }),
@@ -22744,8 +22744,8 @@ impl<'a> Lowerer<'a> {
         match vararg_index {
             Some(index) => {
                 slots[index] = Some(HExpr {
-                    kind: HExprKind::List(extras),
-                    ty: Ty::Concrete(Type::List),
+                    kind: HExprKind::Tuple(extras),
+                    ty: Ty::Concrete(Type::Tuple),
                     line,
                     col,
                 });
@@ -23165,37 +23165,38 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(index) = vararg_index {
             let value = match (star, vararg_extras.is_empty()) {
-                (Some(star), true) => self.expr_to_list(star, fs, line, col),
+                (Some(star), true) => self.expr_to_tuple(star, line, col),
                 (Some(star), false) => {
                     // Positional arguments before `*` stay in source order,
-                    // followed by the expanded iterable.
+                    // followed by the expanded iterable. Both operands are
+                    // tuples, so the sum is the CPython `*args` tuple.
                     let leading = HExpr {
-                        kind: HExprKind::List(vararg_extras),
-                        ty: Ty::Concrete(Type::List),
+                        kind: HExprKind::Tuple(vararg_extras),
+                        ty: Ty::Concrete(Type::Tuple),
                         line,
                         col,
                     };
-                    let expanded = self.expr_to_list(star, fs, line, col);
+                    let expanded = self.expr_to_tuple(star, line, col);
                     HExpr {
                         kind: HExprKind::Bin {
                             op: hydro_ir::BinOp::Add,
                             lhs: Box::new(leading),
                             rhs: Box::new(expanded),
                         },
-                        ty: Ty::Concrete(Type::List),
+                        ty: Ty::Concrete(Type::Tuple),
                         line,
                         col,
                     }
                 }
                 (None, false) => HExpr {
-                    kind: HExprKind::List(vararg_extras),
-                    ty: Ty::Concrete(Type::List),
+                    kind: HExprKind::Tuple(vararg_extras),
+                    ty: Ty::Concrete(Type::Tuple),
                     line,
                     col,
                 },
                 (None, true) => HExpr {
-                    kind: HExprKind::List(Vec::new()),
-                    ty: Ty::Concrete(Type::List),
+                    kind: HExprKind::Tuple(Vec::new()),
+                    ty: Ty::Concrete(Type::Tuple),
                     line,
                     col,
                 },

@@ -847,6 +847,25 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
     } else if let Some(attribute) = value::instance_attr(obj, method) {
         return builtins::call(attribute, argc, argv);
     }
+    // A `frozenset` (and every subclass of it) is an instance of the native
+    // container class: the elements live in the set container payload while
+    // the class namespace only carries the shared container slots (`copy`,
+    // `__new__`). A name the subclass does not override dispatches through
+    // the native set surface, exactly like a real `set`.
+    if value::is_frozen_set(obj)
+        && builtin_type_method_names("frozenset").is_some_and(|names| names.contains(&method))
+    {
+        let native = value::frozenset_class();
+        if value::class_lookup_owner(class, method).is_none_or(|owner| owner == native) {
+            let args = if argc == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: checked above; caller contract.
+                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+            };
+            return set_method(obj, method, &args);
+        }
+    }
     let Some(entry) = entry else {
         // A scalar subclass instance inherits the wrapped builtin's method
         // surface (`class S(str): pass; S('a').upper()`).
@@ -1812,7 +1831,16 @@ fn call_user_method_kw(
         .iter()
         .position(|param| param.kind == ParamKind::VarArg);
     if let Some(index) = vararg_index {
-        slots[index] = Some(value::list_new(vararg_items));
+        // Generated Python methods bind `*args` as a tuple (CPython
+        // semantics); native full-entry methods keep the historical list
+        // representation their C-style entries read.
+        let native = value::as_function(function)
+            .is_some_and(|func| matches!(&func.body, value::FunctionBody::Native { .. }));
+        slots[index] = Some(if native {
+            value::list_new(vararg_items)
+        } else {
+            value::tuple_new(vararg_items)
+        });
     }
     let kwargs_index = signature
         .iter()
@@ -2371,6 +2399,30 @@ pub(crate) fn call_kw(
         }
         return thread_method(obj, "join", &args);
     }
+    // `sys.stdout.reconfigure(encoding=..., errors=..., newline=...,
+    // line_buffering=..., write_through=...)`: keyword-only in CPython, so
+    // bind the names to the method's positional slots here.
+    if value::as_std_stream(obj).is_some() {
+        if method == "reconfigure" {
+            if let Err(err) = keywords.bind(
+                "TextIOWrapper",
+                "reconfigure",
+                &[
+                    "encoding",
+                    "errors",
+                    "newline",
+                    "line_buffering",
+                    "write_through",
+                ],
+                0,
+                &mut args,
+            ) {
+                return err;
+            }
+            return std_stream_method(obj, &method, &args);
+        }
+        return keywords.reject("TextIOWrapper", &method);
+    }
     // Native objects whose methods take no keyword parameters (and every
     // other receiver kind) reject the keywords explicitly.
     keywords.reject(value::type_name(obj), &method)
@@ -2804,6 +2856,7 @@ fn builtin_type_method_names(name: &str) -> Option<&'static [&'static str]> {
             "symmetric_difference",
             "union",
             "__contains__",
+            "__len__",
         ],
         "dict" => &[
             "clear",
@@ -3514,6 +3567,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     }
     if value::as_file(obj).is_some() {
         return file_attr(obj, attr);
+    }
+    if value::as_std_stream(obj).is_some() {
+        return std_stream_attr(obj, attr);
     }
     if value::as_list(obj).is_some() {
         if matches!(
@@ -4566,6 +4622,27 @@ fn path_attr(obj: i64, attr: &str) -> i64 {
         }
         "parent" => value::path_new(path_parent(&path)),
         "path" => value::str_alloc(path),
+        _ => attribute_error(obj, attr),
+    }
+}
+
+/// Data attributes and native methods of `sys.stdin`/`sys.stdout`/`sys.stderr`.
+///
+/// Method values are real bound methods so `hasattr`, `getattr` and callbacks
+/// observe the same surface the direct-call lowering uses. `encoding` is the
+/// fixed UTF-8 of Hydro's standard streams; `errors` reflects the last
+/// `reconfigure(errors=...)`.
+fn std_stream_attr(obj: i64, attr: &str) -> i64 {
+    let Some(stream) = value::as_std_stream(obj) else {
+        return attribute_error(obj, attr);
+    };
+    match attr {
+        "write" | "flush" | "isatty" | "fileno" | "readline" | "read" | "reconfigure" => {
+            value::bound_method_new(obj, attr.to_string())
+        }
+        "encoding" => value::str_alloc("utf-8".to_string()),
+        "errors" => value::str_alloc(stream.errors()),
+        "line_buffering" => value::bool_value(false),
         _ => attribute_error(obj, attr),
     }
 }
@@ -10174,6 +10251,57 @@ fn std_stream_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 Err(error) => exc::raise_with_message(OS_ERROR, &format!("readline: {error}")),
             }
         }
+        "reconfigure" => {
+            if let Some(err) = check_arity(stream.name(), method, args.len(), 0, 5) {
+                return err;
+            }
+            // `encoding`: Hydro's standard streams are fixed UTF-8, so a
+            // request for another codec is reported instead of silently
+            // ignoring it. `None` keeps the current encoding.
+            if let Some(&encoding) = args.first().filter(|&&item| item != NONE) {
+                let Some(encoding) = value::as_str(encoding) else {
+                    return type_error(format!(
+                        "reconfigure() argument 'encoding' must be str or None, not {}",
+                        value::type_name(encoding)
+                    ));
+                };
+                let normalized = encoding.to_ascii_lowercase().replace('_', "-");
+                if normalized != "utf-8" && normalized != "utf8" {
+                    return exc::raise_with_message(
+                        exc::NOT_IMPLEMENTED_ERROR,
+                        "TextIOWrapper.reconfigure: only UTF-8 is supported",
+                    );
+                }
+            }
+            // `errors`: recorded and exposed by the `errors` attribute. The
+            // UTF-8 encoder is lossless, so any handler name is accepted.
+            if let Some(&errors) = args.get(1).filter(|&&item| item != NONE) {
+                let Some(errors) = value::as_str(errors) else {
+                    return type_error(format!(
+                        "reconfigure() argument 'errors' must be str or None, not {}",
+                        value::type_name(errors)
+                    ));
+                };
+                stream.set_errors(errors.to_string());
+            }
+            if let Some(&newline) = args.get(2).filter(|&&item| item != NONE) {
+                let Some(newline) = value::as_str(newline) else {
+                    return type_error(format!(
+                        "reconfigure() argument 'newline' must be str or None, not {}",
+                        value::type_name(newline)
+                    ));
+                };
+                if !matches!(newline, "" | "\n" | "\r" | "\r\n") {
+                    return exc::raise_with_message(
+                        exc::VALUE_ERROR,
+                        &format!("illegal newline value: {newline}"),
+                    );
+                }
+            }
+            // `line_buffering`/`write_through` are accepted for signature
+            // compatibility; the native stream writes through immediately.
+            NONE
+        }
         "read" => {
             if let Some(err) = check_arity(stream.name(), method, args.len(), 0, 1) {
                 return err;
@@ -12938,6 +13066,39 @@ mod tests {
     }
 
     #[test]
+    fn frozenset_instances_use_the_native_set_surface() {
+        reset();
+        let fs = value::frozenset_new(vec![int(1), int(2), int(3)]);
+        assert_eq!(invoke(fs, "issuperset", &[set(&[int(1), int(2)])]), TRUE);
+        assert_eq!(
+            invoke(fs, "issubset", &[set(&[int(1), int(2), int(3), int(4)])]),
+            TRUE
+        );
+        assert_eq!(invoke(fs, "__contains__", &[int(2)]), TRUE);
+        assert_eq!(invoke(fs, "__len__", &[]), int(3));
+        let union = invoke(fs, "union", &[set(&[int(4)])]);
+        assert_eq!(value::as_set(union).map(|items| items.len()), Some(4));
+        assert!(!crate::exc::pending(), "{}", message());
+
+        // The bound-method read resolves to the same native dispatch.
+        let bound = getattr(fs, b"isdisjoint".as_ptr(), 10);
+        assert!(!crate::exc::pending(), "{}", message());
+        let other = [set(&[int(9)])];
+        assert_eq!(crate::builtins::call(bound, 1, other.as_ptr()), TRUE);
+        assert!(!crate::exc::pending(), "{}", message());
+
+        // A `frozenset` subclass instance inherits the same surface, and the
+        // native `copy` container slot does not recurse back into itself.
+        let subclass = value::class_new("Frozen".to_string(), value::frozenset_class(), Vec::new());
+        let instance = value::instance_new(subclass);
+        value::instance_set_container_payload(instance, set(&[int(5)]));
+        assert_eq!(invoke(instance, "issuperset", &[set(&[int(5)])]), TRUE);
+        let copy = invoke(instance, "copy", &[]);
+        assert_eq!(value::as_set(copy).map(|items| items.len()), Some(1));
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    #[test]
     fn set_relations_accept_any_iterable() {
         reset();
         let base = set(&[int(1), int(2)]);
@@ -14708,6 +14869,58 @@ mod tests {
         let stdout = value::std_stream_new(1);
         assert_eq!(invoke(stdout, "close", &[]), NONE);
         assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
+    }
+
+    #[test]
+    fn std_stream_reconfigure_and_attribute_surface() {
+        reset();
+        let stdout = value::std_stream_new(1);
+        // `hasattr(sys.stdout, "reconfigure")` decides preflight's
+        // compatibility branch, so the attribute must resolve as a method.
+        assert_eq!(super::hasattr(stdout, b"reconfigure".as_ptr(), 11), TRUE);
+        assert_eq!(
+            value::as_str(getattr(stdout, b"encoding".as_ptr(), 8)),
+            Some("utf-8")
+        );
+        assert_eq!(
+            value::as_str(getattr(stdout, b"errors".as_ptr(), 6)),
+            Some("strict")
+        );
+        assert!(!crate::exc::pending());
+
+        // The keyword binder pads omitted slots with `NONE`; `errors` is
+        // recorded and observable through the attribute.
+        assert_eq!(
+            invoke(stdout, "reconfigure", &[NONE, string("replace")]),
+            NONE
+        );
+        assert!(!crate::exc::pending());
+        assert_eq!(
+            value::as_str(getattr(stdout, b"errors".as_ptr(), 6)),
+            Some("replace")
+        );
+
+        // A non-UTF-8 codec is reported instead of silently ignored.
+        assert_eq!(invoke(stdout, "reconfigure", &[string("latin-1")]), NONE);
+        assert_eq!(error_tag(), crate::exc::NOT_IMPLEMENTED_ERROR as i64);
+        assert_eq!(
+            message(),
+            "TextIOWrapper.reconfigure: only UTF-8 is supported"
+        );
+
+        // `\r\n` is the only non-empty multi-character newline CPython takes.
+        reset();
+        let stdout = value::std_stream_new(1);
+        assert_eq!(
+            invoke(stdout, "reconfigure", &[NONE, NONE, string("\r\n")]),
+            NONE
+        );
+        assert!(!crate::exc::pending());
+        assert_eq!(
+            invoke(stdout, "reconfigure", &[NONE, NONE, string("x")]),
+            NONE
+        );
+        assert_eq!(error_tag(), crate::exc::VALUE_ERROR as i64);
     }
 
     #[test]

@@ -8,6 +8,17 @@ initial state of the first runnable core.
 
 ## [Unreleased]
 
+### AOT compatibility — real-world preflight script
+
+- `tea build` accepts the preflight script's `subprocess.run(universal_newlines=...)`
+  and `socket.IPPROTO_IPV6`/`IPV6_V6ONLY`. Runtime additions close the AOT
+  import/run gaps it exposed: Python `*args` now binds a tuple, `map`/`filter`
+  root their iterators across callbacks, finite regex backreferences compile
+  and match (including the `urllib.request` Basic-Auth pattern),
+  `shutil.disk_usage` exists, `sys.stdout.reconfigure` is available, and
+  `http.client` dispatches `_create_https_context`; HTTPS auto-open now uses
+  the virtual `connect`, so requests are wrapped in TLS.
+
 ### Pathlib — glob/stat/mkdir/relative_to and ordering
 
 - Native `Path` gains `glob`-compatible `rglob`, `stat`, `mkdir`,

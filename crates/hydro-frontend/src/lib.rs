@@ -2867,6 +2867,7 @@ fn vendored_native_member(module: &str, names: &[ast::Alias]) -> Option<String> 
 fn cpython_native_submodule(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "http.cookies" => Some(("http/cookies.py", "http")),
+        "http.cookiejar" => Some(("http/cookiejar.py", "http")),
         _ => None,
     }
 }
@@ -6148,10 +6149,10 @@ mod tests {
         )
         .expect("write decoy enum");
         // Not vendored by Hydro: it must still resolve from the sysroot.
-        fs::write(lib.join("copy.py"), "VALUE = 7\n").expect("write sysroot copy");
+        fs::write(lib.join("sysroot_only.py"), "VALUE = 7\n").expect("write sysroot-only module");
         fs::write(
             support.join("__init__.py"),
-            "import copy\nimport enum\n\nMARK = copy.VALUE + len(enum.__all__)\n",
+            "import sysroot_only\nimport enum\n\nMARK = sysroot_only.VALUE + len(enum.__all__)\n",
         )
         .expect("write support init");
         let main = project.join("main.py");
@@ -6175,8 +6176,9 @@ mod tests {
         );
         let chain = resolve_module(&roots, "enum").expect("enum must resolve");
         assert_eq!(chain[0].path, bundled.join("enum.py"));
-        let chain = resolve_module(&roots, "copy").expect("copy is supplied by HYDRO_STDLIB");
-        assert_eq!(chain[0].path, lib.join("copy.py"));
+        let chain =
+            resolve_module(&roots, "sysroot_only").expect("sysroot-only module must resolve");
+        assert_eq!(chain[0].path, lib.join("sysroot_only.py"));
 
         // A root outside the sysroot keeps its precedence over both.
         let outside = module_search_roots_from(
@@ -6200,7 +6202,7 @@ mod tests {
         let program = program(&main);
         let names = initializer_names(&program);
         assert!(names.contains(&"enum.<module>"), "{names:?}");
-        assert!(names.contains(&"copy.<module>"), "{names:?}");
+        assert!(names.contains(&"sysroot_only.<module>"), "{names:?}");
         assert!(names.contains(&"test.support.<module>"), "{names:?}");
     }
 
