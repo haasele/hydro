@@ -3614,10 +3614,7 @@ fn validate_regex(regex: i64) -> bool {
         }
     }
     crate::modules::re::call("compile", std::slice::from_ref(&regex));
-    if exc::pending() {
-        return false;
-    }
-    true
+    !exc::pending()
 }
 
 /// `expected.__name__` or `str(expected)` for failure messages.

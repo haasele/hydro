@@ -3649,11 +3649,11 @@ unsafe extern "C" fn structseq_repr(object: *mut ShimObject) -> *mut ShimObject 
         return super::PyObject_Repr(object);
     };
     let mut output = format!("{}(", meta.name);
-    for index in 0..meta.n_sequence {
+    for (index, field) in meta.fields.iter().enumerate().take(meta.n_sequence) {
         if index > 0 {
             output.push_str(", ");
         }
-        output.push_str(&meta.fields[index]);
+        output.push_str(field);
         output.push('=');
         let value = unsafe { *structseq_slot(object, index) as *mut ShimObject };
         if value.is_null() {
@@ -3662,10 +3662,7 @@ unsafe extern "C" fn structseq_repr(object: *mut ShimObject) -> *mut ShimObject 
         }
         let rendered = super::PyObject_Repr(value);
         if rendered.is_null() {
-            set_error(format!(
-                "SystemError: repr of field '{}' failed",
-                meta.fields[index]
-            ));
+            set_error(format!("SystemError: repr of field '{}' failed", field));
             return ptr::null_mut();
         }
         if let Some(text) = as_string(rendered) {

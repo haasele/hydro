@@ -4210,10 +4210,19 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
 /// `dst` must point to an initialised payload of the type selected by `kind`;
 /// the storage is logically uninitialised afterwards.
 pub(crate) unsafe fn drop_payload(kind: u32, dst: *mut u8) {
+    /// Drops the initialized `T` behind `ptr`.
+    ///
+    /// `for_each_payload_type!` also lists payloads that are `Copy`
+    /// (`f64`, `RangeData`, `i64`), for which `drop_in_place` is a no-op.
+    /// Going through a generic parameter keeps the initialized live type
+    /// intact while avoiding a `dropping_copy_types` lint at the call site.
+    unsafe fn drop_value<T>(ptr: *mut T) {
+        unsafe { ptr::drop_in_place(ptr) };
+    }
     macro_rules! arm {
         ($kind:expr, $variant:ident, $ty:ty) => {
             if kind == $kind {
-                unsafe { ptr::drop_in_place(dst as *mut $ty) };
+                unsafe { drop_value(dst as *mut $ty) };
                 return;
             }
         };
