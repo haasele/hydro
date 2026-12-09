@@ -9367,7 +9367,11 @@ fn dict_keyword_entry(argv: *const i64, method: &str) -> i64 {
     let roots = crate::heap::root_values(slots);
     let mut args: Vec<i64> = Vec::with_capacity(2);
     args.push(slots[0]);
-    if let Some(items) = value::as_list(slots[1]) {
+    // The shared binder installs `*args` as a list for native bodies but as
+    // a tuple for `BoundMethod` values, whose body is not `Native` even when
+    // its full entry is a native trampoline (these dict trampolines are the
+    // only such values). Accept both representations.
+    if let Some(items) = value::as_list(slots[1]).or_else(|| value::as_tuple(slots[1])) {
         args.extend_from_slice(items);
     }
     let keywords: Vec<(String, i64)> = value::as_dict(slots[2])

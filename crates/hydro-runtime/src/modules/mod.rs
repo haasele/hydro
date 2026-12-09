@@ -43,14 +43,12 @@ pub(crate) mod asyncio;
 pub(crate) mod atexit;
 pub(crate) mod base64;
 pub(crate) mod binascii;
-pub(crate) mod bisect;
 pub(crate) mod builtins;
 pub(crate) mod cmath;
 pub(crate) mod codecs;
 pub(crate) mod codecs_native;
 pub(crate) mod collections;
 pub(crate) mod collections_abc;
-pub(crate) mod colorsys;
 pub(crate) mod compression_native;
 pub(crate) mod contextvars;
 pub(crate) mod ctypes;
@@ -91,9 +89,11 @@ pub(crate) mod postgres;
 pub(crate) mod pwd;
 pub(crate) mod pyexpat_native;
 pub(crate) mod pytest;
-pub(crate) mod quopri;
 pub(crate) mod re;
 pub(crate) mod readline;
+// Generated registry for directory-owned modules (`modules/*/module.toml`);
+// see `registry.rs` and `build.rs`.
+mod registry;
 pub(crate) mod resource;
 pub(crate) mod select;
 pub(crate) mod shutil;
@@ -4199,6 +4199,17 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     if let Some(target) = alias_target(module) {
         return module_get_named(target, name);
     }
+    // Directory-owned modules may materialise attributes the central spec
+    // cannot express (bisect's alias-identical function values). The lookup
+    // follows the alias delegation above, so a spelling such as `_bisect`
+    // still observes attribute overrides stored under `bisect`.
+    if let Some(definition) = registry::lookup(module) {
+        if let Some(getattr) = definition.getattr {
+            if let Some(value) = getattr(name) {
+                return value;
+            }
+        }
+    }
     // Constants the runtime serves without a static spec entry: the
     // platform's `os.open` flags, the `os.path` path-flavour names and the
     // pickle protocol numbers are computed by this build rather than the
@@ -4235,14 +4246,6 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
             return value;
         }
         return errno::lookup(name);
-    }
-    if matches!(module, "bisect" | "_bisect")
-        && matches!(
-            name,
-            "bisect" | "bisect_left" | "bisect_right" | "insort" | "insort_left" | "insort_right"
-        )
-    {
-        return bisect::function_value(name);
     }
     if module == "argparse" && matches!(name, "ArgumentParser" | "Namespace") {
         return argparse::constant(name);
@@ -5176,6 +5179,13 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
         return ntpath_splitroot(args);
     }
     let module = alias_target(module).unwrap_or(module);
+    // Directory-owned modules own their keyword dispatch; consult the
+    // generated registry before the legacy arms.
+    if let Some(definition) = registry::lookup(module) {
+        if let Some(call_kw) = definition.call_kw {
+            return call_kw(function, args, &keywords);
+        }
+    }
     match module {
         "_testinternalcapi" => testinternalcapi::call_kw(function, args, &keywords),
         "_testbuffer" => testbuffer::call_kw(function, args, &keywords),
@@ -5193,7 +5203,6 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
             json_call(function, args)
         }
         "cmath" => cmath::call_kw(function, args, &keywords),
-        "bisect" | "_bisect" => bisect::call_kw(function, args, &keywords),
         "builtins" => builtins_dispatch_kw(function, args, &keywords),
         "datetime" => datetime::call_kw(function, args, &keywords),
         "functools" | "_functools" => functools_call_kw(function, args, keywords),
@@ -5951,6 +5960,13 @@ fn dispatch(module: &str, function: &str, args: &[i64]) -> i64 {
         return ntpath_splitroot(args);
     }
     let module = alias_target(module).unwrap_or(module);
+    // Directory-owned modules own their positional dispatch; consult the
+    // generated registry before the legacy arms.
+    if let Some(definition) = registry::lookup(module) {
+        if let Some(call) = definition.call {
+            return call(function, args);
+        }
+    }
     match module {
         "_testinternalcapi" => testinternalcapi::call(function, args),
         "_testbuffer" => testbuffer::call(function, args),
@@ -6003,9 +6019,7 @@ fn dispatch(module: &str, function: &str, args: &[i64]) -> i64 {
         "importlib.resources" => importlib_resources::call(function, args),
         "types" => types::call(function, args),
         "inspect" => inspect::call(function, args),
-        "bisect" | "_bisect" => bisect::call(function, args),
         "heapq" | "_heapq" => heapq::call(function, args),
-        "colorsys" => colorsys::call(function, args),
         "cmath" => cmath::call(function, args),
         "keyword" => keyword::call(function, args),
         "stat" | "_stat" => stat::call(function, args),
@@ -6074,7 +6088,6 @@ fn dispatch(module: &str, function: &str, args: &[i64]) -> i64 {
         "pytest" => pytest::call(function, args),
         "binascii" => binascii::call(function, args),
         "base64" => base64::call(function, args),
-        "quopri" => quopri::call(function, args),
         "fnmatch" => fnmatch::call(function, args),
         "getopt" => getopt::call(function, args),
         "mimetypes" => mimetypes::call(function, args),
@@ -8772,6 +8785,15 @@ fn future_feature_class() -> i64 {
 }
 
 fn constant_value(module: &str, name: &str) -> i64 {
+    // Directory-owned modules may compute constants the central spec only
+    // names; a `None` answer falls through to the legacy arms below.
+    if let Some(definition) = registry::lookup(module) {
+        if let Some(constant) = definition.constant {
+            if let Some(value) = constant(name) {
+                return value;
+            }
+        }
+    }
     match (module, name) {
         // `_testinternalcapi`'s numeric sizes/thresholds and `_testbuffer`'s
         // `ND_*`/`PyBUF_*` flags. `_testbuffer.ndarray`/`Py_buffer` are real
