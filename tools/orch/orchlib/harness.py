@@ -456,6 +456,7 @@ def run_harness(
                 process = subprocess.Popen(
                     command,
                     cwd=repo_root,
+                    stdin=subprocess.DEVNULL,
                     stdout=out_handle,
                     stderr=err_handle,
                     text=True,
