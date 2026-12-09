@@ -1289,8 +1289,8 @@ impl ModuleLoader {
             .unwrap_or(old_len - 1);
         loop {
             let mut changed = false;
-            for index in old_len..self.units.len() {
-                for dep in &self.units[index].deps {
+            for unit in &self.units[old_len..] {
+                for dep in &unit.deps {
                     if *dep < old_len && *dep != old_entry && *dep >= insert {
                         insert = dep + 1;
                         changed = true;

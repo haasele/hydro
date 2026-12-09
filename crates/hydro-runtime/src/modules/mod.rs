@@ -5127,13 +5127,18 @@ fn call_native_kw_at(
     }
     // A required parameter that was neither positional nor named is a missing
     // argument, not a call with an implicit `None`.
-    for index in 0..spec.min_args.min(spec.params.len()) {
+    for (index, param) in spec
+        .params
+        .iter()
+        .enumerate()
+        .take(spec.min_args.min(spec.params.len()))
+    {
         if !supplied.get(index).copied().unwrap_or(false) {
             return exc::raise_with_message(
                 TYPE_ERROR,
                 &format!(
                     "{module_name}.{function_name}() missing required argument '{}' (pos {})",
-                    spec.params[index],
+                    param,
                     index + 1
                 ),
             );
