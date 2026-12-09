@@ -1,0 +1,43 @@
+//! `mimetypes` stdlib module spec.
+
+use super::super::prelude::*;
+
+/// `mimetypes`: mapping between filenames and MIME types.
+pub static MIMETYPES: ModuleSpec = ModuleSpec {
+    name: "mimetypes",
+    functions: &[
+        kw("guess_type", 1, 2, Type::Tuple, &["url", "strict"]),
+        kw(
+            "guess_all_extensions",
+            1,
+            2,
+            Type::List,
+            &["type", "strict"],
+        ),
+        kw("guess_extension", 1, 2, Type::Str, &["type", "strict"]),
+        kw("add_type", 2, 3, Type::None, &["type", "ext", "strict"]),
+        kw("init", 0, 1, Type::None, &["files"]),
+        // `guess_file_type(path, *, strict=True)`: MIME type from a path.
+        kw("guess_file_type", 1, 2, Type::Tuple, &["path", "strict"]),
+        // `read_mime_types(file)`: parse one mime.types file.
+        f("read_mime_types", 1, 1, Type::Any),
+        // Internal defaults builder and the command-line entry points.
+        f("_default_mime_types", 0, 0, Type::None),
+        f("_parse_args", 1, 1, Type::Any),
+        kw("_main", 0, 1, Type::List, &["args"]),
+    ],
+    constants: &[
+        c("types_map", Type::Dict),
+        c("common_types", Type::Dict),
+        c("encodings_map", Type::Dict),
+        c("suffix_map", Type::Dict),
+        // `mimetypes.knownfiles`: the standard MIME configuration paths.
+        c("knownfiles", Type::List),
+        // `inited`: whether `init()` has run; `_db` the parsed database;
+        // `MimeTypes` the datastore class; `__all__` the export list.
+        c("inited", Type::Bool),
+        c("_db", Type::Any),
+        c("MimeTypes", Type::Any),
+        c("__all__", Type::List),
+    ],
+};
