@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Build and compare the official CPython test baseline."""
+"""Build and compare the official CPython test baseline.
+
+``relevant`` turns the baseline into the relevance manifest
+``tests/orch/relevant.json``: tests whose oracle result is ``expected_fail``
+(the CPython oracle fails them in this environment too) or ``cpython_fail``
+(the oracle failed while Hydro passed) say nothing about Hydro parity, so they
+are excluded from triage runs and gate comparisons.  Every other status
+(``hydro_pass``, ``hydro_fail``, ``timeout``, ``zero_tests``, ...) stays
+relevant.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +20,12 @@ from pathlib import Path
 
 DEFAULT_RESULTS = Path(".hydro/official/results.jsonl")
 DEFAULT_OUTPUT = Path("tests/orch/baseline.json")
+DEFAULT_RELEVANT = Path("tests/orch/relevant.json")
+TARGET_PYTHON = "3.14.9"
+EXCLUDED_STATUSES = {
+    "expected_fail": "the CPython oracle fails this test in this environment",
+    "cpython_fail": "the CPython oracle failed while Hydro passed",
+}
 COUNT_KEYS = ("ran", "failed", "errors", "skipped")
 
 RAN_RE = re.compile(r"^Ran (\d+) test")
@@ -176,6 +191,71 @@ def load_tests(path: Path) -> dict[str, dict]:
     return {}
 
 
+def build_relevant(entries: dict[str, dict]) -> dict:
+    """Build the relevance manifest from baseline entries.
+
+    A test is excluded only when its status is ``expected_fail`` or
+    ``cpython_fail``: both describe the CPython oracle, not Hydro.  Everything
+    else -- including ``timeout`` and ``zero_tests`` -- stays relevant.
+    """
+    relevant: list[str] = []
+    excluded: dict[str, dict] = {}
+    for name in sorted(entries):
+        entry = entries[name]
+        status = entry.get("status") if isinstance(entry, dict) else None
+        if status in EXCLUDED_STATUSES:
+            error = entry.get("error")
+            excluded[name] = {
+                "reason": status,
+                "first_error": error if isinstance(error, str) and error else None,
+            }
+        else:
+            relevant.append(name)
+    return {"python_target": TARGET_PYTHON, "relevant": relevant, "excluded": excluded}
+
+
+def relevant_counts(manifest: dict) -> tuple[int, int]:
+    """Return (relevant, excluded) counts for one manifest."""
+    return len(manifest.get("relevant") or []), len(manifest.get("excluded") or {})
+
+
+def load_relevant(path: Path) -> set[str]:
+    """Load the relevant set from a manifest; an empty set when unreadable."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    names = data.get("relevant") if isinstance(data, dict) else None
+    if not isinstance(names, list):
+        return set()
+    return {name for name in names if isinstance(name, str)}
+
+
+def cmd_relevant(baseline_path: Path, output_path: Path) -> int:
+    """Write the relevance manifest and print its counts."""
+    try:
+        entries = load_tests(baseline_path)
+    except OSError as exc:
+        print(f"baseline: error: {exc}", file=sys.stderr)
+        return 2
+    manifest = build_relevant(entries)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    counts: dict[str, int] = {}
+    for entry in manifest["excluded"].values():
+        counts[entry["reason"]] = counts.get(entry["reason"], 0) + 1
+    relevant, excluded = relevant_counts(manifest)
+    print(f"relevant: {relevant}")
+    for reason in sorted(counts):
+        print(f"excluded ({reason}): {counts[reason]}")
+    print(f"excluded total: {excluded}")
+    print(f"wrote {output_path} ({relevant} relevant, {excluded} excluded)")
+    return 0
+
+
 def compare_baselines(old: dict[str, dict], new: dict[str, dict]) -> list[dict]:
     """Return old hydro_pass tests that are no longer hydro_pass."""
     rows: list[dict] = []
@@ -235,6 +315,15 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser.add_argument(
         "--new", default=str(DEFAULT_OUTPUT), help="new baseline file"
     )
+    relevant_parser = subparsers.add_parser(
+        "relevant", help="write tests/orch/relevant.json from the baseline"
+    )
+    relevant_parser.add_argument(
+        "--baseline", default=str(DEFAULT_OUTPUT), help="baseline file to read"
+    )
+    relevant_parser.add_argument(
+        "--output", default=str(DEFAULT_RELEVANT), help="relevance manifest to write"
+    )
     return parser
 
 
@@ -246,6 +335,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_build(Path(args.results), Path(args.output))
     if args.command == "compare":
         return cmd_compare(Path(args.old), Path(args.new))
+    if args.command == "relevant":
+        return cmd_relevant(Path(args.baseline), Path(args.output))
     parser.error(f"unknown command: {args.command}")
     return 2
 

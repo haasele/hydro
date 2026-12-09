@@ -20,7 +20,7 @@ uv run --python 3.14.9 tools/orch/orch.py ledger [--last N]
   `--dry-run` prints the harness command and prompt without creating a
   branch or starting anything.
 - `gate` runs the selected stages (`fmt`, `clippy`, `nextest`, `build`,
-  `official`, `compat`) on the current tree.
+  `official`, `regress`, `compat`) on the current tree.
 - `guards` prints `rule`, `path`, `detail` for every diff violation.
 - `ledger` shows recent JSONL entries from `.hydro/orch/ledger.jsonl`.
 
@@ -68,6 +68,52 @@ harness JSON provides them.
 `baseline.py build` reads `.hydro/official/results.jsonl` plus the per-test
 logs and writes `tests/orch/baseline.json`; `baseline.py compare --old
 <compat-json> --new tests/orch/baseline.json` lists `hydro_pass` regressions.
+
+## Relevance manifest
+
+`baseline.py relevant` reads the baseline and writes
+`tests/orch/relevant.json`:
+
+```json
+{
+  "python_target": "3.14.9",
+  "relevant": ["test_keyword.py", "..."],
+  "excluded": {"test_android.py": {"reason": "expected_fail", "first_error": "..."}}
+}
+```
+
+Tests whose oracle result is `expected_fail` (the CPython oracle fails them in
+this environment) or `cpython_fail` (the oracle failed while Hydro passed) say
+nothing about Hydro parity, so they are excluded. Everything else --
+`hydro_pass`, `hydro_fail`, `timeout`, `zero_tests` -- stays relevant and must
+keep being triaged. Regenerate the file after rebuilding the baseline.
+
+`scripts/cpython_triage.py --relevant` runs only the listed tests and skips
+every other selected test without starting either interpreter. The gate's
+`official` stage always passes `--relevant`, and refuses to run (hard failure)
+when a task-listed test is excluded.
+
+## Oracle cache
+
+The CPython oracle run of a test depends only on the oracle build and the test
+file, so `scripts/cpython_triage.py` caches it per `(oracle version, test name,
+sha256 of the test file)` in `.hydro/official/oracle-cache.json`. A hit skips
+the oracle process and reuses its exit code, duration and first error;
+`--no-oracle-cache` forces fresh oracle runs and disables storing them.
+Timeouts, watchdog kills and harness errors are never cached, a corrupt file
+degrades to a cold cache, and the cache is independent of the JSONL
+checkpoint. The pure helpers live in `scripts/triage_cache.py`.
+
+## Gate stages
+
+- `official` runs triage with `--relevant` on the task's `tests`. Each test's
+  status is compared with `tests/orch/baseline.json`: it must not rank worse
+  (`hydro_pass` > `hydro_fail` > `timeout`/`zero_tests`), and when both sides
+  parse unittest footers, `ran` must not drop and `failed` must not grow.
+  `expected_fail`/`cpython_fail` baselines are never trusted.
+- `regress` runs a fixed sample of 12 currently-passing relevant tests (the
+  first 12 sorted `hydro_pass` names in the baseline) and requires all of them
+  to stay `hydro_pass`.
 
 ## Tests
 

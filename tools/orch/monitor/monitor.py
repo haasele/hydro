@@ -67,6 +67,7 @@ def gather(repo: Path | None, streams: list[Path]) -> dict:
             "repo": str(repo) if repo else None,
             "agents": {"available": False, "processes": [], "tools": {}},
             "tasks": {"available": False, "results": [], "running": [], "ledger": []},
+            "now": [],
             "streams": [],
             "git": {"ok": False},
             "official": {

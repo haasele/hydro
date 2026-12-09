@@ -1,0 +1,564 @@
+{
+  "excluded": {
+    "test_android.py": {
+      "first_error": "Skipped: Android-specific",
+      "reason": "expected_fail"
+    },
+    "test_apple.py": {
+      "first_error": "Skipped: Apple-specific",
+      "reason": "expected_fail"
+    },
+    "test_asdl_parser.py": {
+      "first_error": "Skipped: test irrelevant for an installed Python",
+      "reason": "expected_fail"
+    },
+    "test_atexit.py": {
+      "first_error": "FAILED <__main__.GeneralTest testMethod=test_general>: AssertionError: script _test_atexit.py failed",
+      "reason": "expected_fail"
+    },
+    "test_build_details.py": {
+      "first_error": "error[HYD0103]: pathlib.Path() takes 0 to 1 argument(s) (4 given)",
+      "reason": "expected_fail"
+    },
+    "test_bytes.py": {
+      "first_error": "error[HYD0102]: unsupported operand type(s) for +: 'int' and 'str'",
+      "reason": "expected_fail"
+    },
+    "test_call.py": {
+      "first_error": "ImportError: /usr/lib/python3.14/lib-dynload/_testcapi.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyRun_InteractiveLoop",
+      "reason": "expected_fail"
+    },
+    "test_cmd_line.py": {
+      "first_error": "error[HYD0103]: run() got an unexpected keyword argument 'creationflags'",
+      "reason": "expected_fail"
+    },
+    "test_compileall.py": {
+      "first_error": "ImportError: /usr/lib/python3.14/lib-dynload/_testmultiphase.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyModule_Add",
+      "reason": "expected_fail"
+    },
+    "test_crossinterp.py": {
+      "first_error": "error[HYD0201]: module 'sys' has no attribute 'is_finalizing'",
+      "reason": "expected_fail"
+    },
+    "test_dbm_gnu.py": {
+      "first_error": "FAILED <__main__.TestGdbm testMethod=test_bool_empty>: AttributeError: 'Namespace' object has no attribute 'open'",
+      "reason": "expected_fail"
+    },
+    "test_descr.py": {
+      "first_error": "error[HYD0103]: classmethod() does not accept the keyword argument 'kw'",
+      "reason": "expected_fail"
+    },
+    "test_devpoll.py": {
+      "first_error": "error[HYD0201]: module 'select' has no attribute 'devpoll'",
+      "reason": "expected_fail"
+    },
+    "test_dtrace.py": {
+      "first_error": "Skipped: CPython must be configured with the --with-dtrace option.",
+      "reason": "expected_fail"
+    },
+    "test_eintr.py": {
+      "first_error": "FAILED <__main__.EINTRTests testMethod=test_all>: AssertionError: script _test_eintr.py failed",
+      "reason": "expected_fail"
+    },
+    "test_enum.py": {
+      "first_error": "AttributeError: 'function' object has no attribute '__str__'",
+      "reason": "expected_fail"
+    },
+    "test_exceptions.py": {
+      "first_error": "error[HYD0102]: unsupported operand type(s) for +: 'list' and 'tuple'",
+      "reason": "expected_fail"
+    },
+    "test_extcall.py": {
+      "first_error": "CPython oracle exited 1 while Hydro passed",
+      "reason": "cpython_fail"
+    },
+    "test_frame.py": {
+      "first_error": "FAILED <__main__.ClearTest testMethod=test_clear_executing>: AssertionError: RuntimeError not raised",
+      "reason": "expected_fail"
+    },
+    "test_gc.py": {
+      "first_error": "error[HYD0201]: module '_socket' has no attribute 'CAPI'",
+      "reason": "expected_fail"
+    },
+    "test_io.py": {
+      "first_error": "error[HYD0102]: bytes() argument must be an int, str or iterable of ints, not bytes",
+      "reason": "expected_fail"
+    },
+    "test_kqueue.py": {
+      "first_error": "error[HYD0201]: module 'select' has no attribute 'kqueue'",
+      "reason": "expected_fail"
+    },
+    "test_launcher.py": {
+      "first_error": "error[HYD0002]: module 'winreg' not found: not supported on the import search path",
+      "reason": "expected_fail"
+    },
+    "test_msvcrt.py": {
+      "first_error": "error[HYD0002]: module '_winapi' not found: not supported on the import search path",
+      "reason": "expected_fail"
+    },
+    "test_multiprocessing_main_handling.py": {
+      "first_error": "AttributeError: module 'multiprocessing' has no attribute 'get_all_start_methods'",
+      "reason": "expected_fail"
+    },
+    "test_os.py": {
+      "first_error": "error[HYD0103]: call() got an unexpected keyword argument 'creationflags'",
+      "reason": "expected_fail"
+    },
+    "test_patma.py": {
+      "first_error": "ModuleNotFoundError: No module named 'pyperf'",
+      "reason": "expected_fail"
+    },
+    "test_pdb.py": {
+      "first_error": "error[HYD0201]: module 'asyncio.events' has no attribute '_set_event_loop_policy'",
+      "reason": "expected_fail"
+    },
+    "test_pkgutil.py": {
+      "first_error": "ImportError: /usr/lib/python3.14/lib-dynload/_testmultiphase.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyModule_Add",
+      "reason": "expected_fail"
+    },
+    "test_posix.py": {
+      "first_error": "error[HYD0201]: module 'posix' has no attribute 'sched_getscheduler'",
+      "reason": "expected_fail"
+    },
+    "test_pyclbr.py": {
+      "first_error": "ImportError: /usr/lib/python3.14/lib-dynload/_testmultiphase.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyModule_Add",
+      "reason": "expected_fail"
+    },
+    "test_regrtest.py": {
+      "first_error": "error[HYD0002]: module '_overlapped' not found: not supported on the import search path",
+      "reason": "expected_fail"
+    },
+    "test_runpy.py": {
+      "first_error": "error[HYD0201]: module 'runpy' has no attribute '_run_code'",
+      "reason": "expected_fail"
+    },
+    "test_stable_abi_ctypes.py": {
+      "first_error": "ImportError: /usr/lib/python3.14/lib-dynload/_testcapi.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyRun_InteractiveLoop",
+      "reason": "expected_fail"
+    },
+    "test_startfile.py": {
+      "first_error": "error[HYD0201]: module 'os' has no attribute 'path'",
+      "reason": "expected_fail"
+    },
+    "test_support.py": {
+      "first_error": "error[HYD0102]: unsupported operand type(s) for -: 'None' and 'float'",
+      "reason": "expected_fail"
+    },
+    "test_sys.py": {
+      "first_error": "error[HYD0201]: module 'builtins' has no attribute '_'",
+      "reason": "expected_fail"
+    },
+    "test_sysconfig.py": {
+      "first_error": "error[HYD0201]: module 'sys' has no attribute 'abiflags'",
+      "reason": "expected_fail"
+    },
+    "test_threading.py": {
+      "first_error": "error[HYD0201]: module '_thread' has no attribute 'error'",
+      "reason": "expected_fail"
+    },
+    "test_traceback.py": {
+      "first_error": "error[HYD0103]: traceback.format_exception() missing required positional argument 'exc'",
+      "reason": "expected_fail"
+    },
+    "test_type_cache.py": {
+      "first_error": "ImportError: /usr/lib/python3.14/lib-dynload/_testcapi.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyRun_InteractiveLoop",
+      "reason": "expected_fail"
+    },
+    "test_unpack.py": {
+      "first_error": "CPython oracle exited 1 while Hydro passed",
+      "reason": "cpython_fail"
+    },
+    "test_unpack_ex.py": {
+      "first_error": "CPython oracle exited 1 while Hydro passed",
+      "reason": "cpython_fail"
+    },
+    "test_urllib2net.py": {
+      "first_error": "FAILED <__main__.CloseSocketTest testMethod=test_close>: AttributeError: 'NoneType' object has no attribute 'closed'",
+      "reason": "expected_fail"
+    },
+    "test_venv.py": {
+      "first_error": "FAILED <__main__.BasicTest testMethod=test_activate_shell_script_has_no_dos_newlines>: AttributeError: module 'sysconfig' has no attribute '_get_python_version_abi'",
+      "reason": "expected_fail"
+    },
+    "test_weakref.py": {
+      "first_error": "error[HYD0103]: C() missing 1 required positional argument: 'parent'",
+      "reason": "expected_fail"
+    },
+    "test_winapi.py": {
+      "first_error": "ModuleNotFoundError: No module named '_winapi'",
+      "reason": "expected_fail"
+    },
+    "test_winconsoleio.py": {
+      "first_error": "error[HYD0002]: module '_testconsole' not found: not supported on the import search path",
+      "reason": "expected_fail"
+    },
+    "test_winreg.py": {
+      "first_error": "error[HYD0002]: module 'winreg' not found: not supported on the import search path",
+      "reason": "expected_fail"
+    },
+    "test_winsound.py": {
+      "first_error": "ModuleNotFoundError: No module named 'winsound'",
+      "reason": "expected_fail"
+    },
+    "test_wmi.py": {
+      "first_error": "ModuleNotFoundError: No module named '_wmi'",
+      "reason": "expected_fail"
+    },
+    "test_xpickle.py": {
+      "first_error": "AttributeError: 'tuple' object has no attribute 'major'",
+      "reason": "expected_fail"
+    },
+    "test_xxlimited.py": {
+      "first_error": "TypeError: PyType_FromSpec: type 'xxlimited.Str' cannot use 'str' as a base (only instance types can be bases)",
+      "reason": "expected_fail"
+    }
+  },
+  "python_target": "3.14.9",
+  "relevant": [
+    "test___all__.py",
+    "test__colorize.py",
+    "test__interpchannels.py",
+    "test__interpreters.py",
+    "test__locale.py",
+    "test__opcode.py",
+    "test__osx_support.py",
+    "test_abc.py",
+    "test_abstract_numbers.py",
+    "test_annotationlib.py",
+    "test_argparse.py",
+    "test_array.py",
+    "test_asyncgen.py",
+    "test_audit.py",
+    "test_augassign.py",
+    "test_base64.py",
+    "test_baseexception.py",
+    "test_bdb.py",
+    "test_bigaddrspace.py",
+    "test_bigmem.py",
+    "test_binascii.py",
+    "test_binop.py",
+    "test_bisect.py",
+    "test_bool.py",
+    "test_buffer.py",
+    "test_bufio.py",
+    "test_builtin.py",
+    "test_bz2.py",
+    "test_c_locale_coercion.py",
+    "test_calendar.py",
+    "test_charmapcodec.py",
+    "test_class.py",
+    "test_clinic.py",
+    "test_cmath.py",
+    "test_cmd.py",
+    "test_cmd_line_script.py",
+    "test_code.py",
+    "test_code_module.py",
+    "test_codeccallbacks.py",
+    "test_codecencodings_cn.py",
+    "test_codecencodings_hk.py",
+    "test_codecencodings_iso2022.py",
+    "test_codecencodings_jp.py",
+    "test_codecencodings_kr.py",
+    "test_codecencodings_tw.py",
+    "test_codecmaps_cn.py",
+    "test_codecmaps_hk.py",
+    "test_codecmaps_jp.py",
+    "test_codecmaps_kr.py",
+    "test_codecmaps_tw.py",
+    "test_codecs.py",
+    "test_codeop.py",
+    "test_collections.py",
+    "test_colorsys.py",
+    "test_compare.py",
+    "test_compile.py",
+    "test_compiler_assemble.py",
+    "test_compiler_codegen.py",
+    "test_complex.py",
+    "test_configparser.py",
+    "test_contains.py",
+    "test_context.py",
+    "test_contextlib.py",
+    "test_contextlib_async.py",
+    "test_copy.py",
+    "test_copyreg.py",
+    "test_coroutines.py",
+    "test_cprofile.py",
+    "test_csv.py",
+    "test_curses.py",
+    "test_datetime.py",
+    "test_dbm.py",
+    "test_dbm_dumb.py",
+    "test_dbm_ndbm.py",
+    "test_dbm_sqlite3.py",
+    "test_decimal.py",
+    "test_decorators.py",
+    "test_defaultdict.py",
+    "test_deque.py",
+    "test_descrtut.py",
+    "test_dict.py",
+    "test_dictcomps.py",
+    "test_dictviews.py",
+    "test_difflib.py",
+    "test_dis.py",
+    "test_docxmlrpc.py",
+    "test_dynamic.py",
+    "test_dynamicclassattribute.py",
+    "test_embed.py",
+    "test_ensurepip.py",
+    "test_enumerate.py",
+    "test_eof.py",
+    "test_epoll.py",
+    "test_errno.py",
+    "test_except_star.py",
+    "test_exception_group.py",
+    "test_exception_hierarchy.py",
+    "test_exception_variations.py",
+    "test_external_inspection.py",
+    "test_faulthandler.py",
+    "test_fcntl.py",
+    "test_file.py",
+    "test_file_eintr.py",
+    "test_filecmp.py",
+    "test_fileinput.py",
+    "test_fileio.py",
+    "test_fileutils.py",
+    "test_finalization.py",
+    "test_float.py",
+    "test_flufl.py",
+    "test_fnmatch.py",
+    "test_fork1.py",
+    "test_format.py",
+    "test_fractions.py",
+    "test_frozen.py",
+    "test_fstring.py",
+    "test_ftplib.py",
+    "test_funcattrs.py",
+    "test_functools.py",
+    "test_generated_cases.py",
+    "test_generator_stop.py",
+    "test_generators.py",
+    "test_genericalias.py",
+    "test_genericclass.py",
+    "test_genericpath.py",
+    "test_genexps.py",
+    "test_getopt.py",
+    "test_getpass.py",
+    "test_getpath.py",
+    "test_gettext.py",
+    "test_glob.py",
+    "test_global.py",
+    "test_grammar.py",
+    "test_graphlib.py",
+    "test_grp.py",
+    "test_gzip.py",
+    "test_hash.py",
+    "test_hashlib.py",
+    "test_heapq.py",
+    "test_hmac.py",
+    "test_html.py",
+    "test_htmlparser.py",
+    "test_http_cookiejar.py",
+    "test_http_cookies.py",
+    "test_httplib.py",
+    "test_httpservers.py",
+    "test_idle.py",
+    "test_imaplib.py",
+    "test_index.py",
+    "test_int.py",
+    "test_int_literal.py",
+    "test_ioctl.py",
+    "test_ipaddress.py",
+    "test_isinstance.py",
+    "test_iter.py",
+    "test_iterlen.py",
+    "test_itertools.py",
+    "test_keyword.py",
+    "test_keywordonlyarg.py",
+    "test_largefile.py",
+    "test_linecache.py",
+    "test_list.py",
+    "test_listcomps.py",
+    "test_lltrace.py",
+    "test_locale.py",
+    "test_logging.py",
+    "test_long.py",
+    "test_longexp.py",
+    "test_lzma.py",
+    "test_mailbox.py",
+    "test_marshal.py",
+    "test_math.py",
+    "test_math_property.py",
+    "test_memoryio.py",
+    "test_memoryview.py",
+    "test_metaclass.py",
+    "test_mimetypes.py",
+    "test_minidom.py",
+    "test_mmap.py",
+    "test_modulefinder.py",
+    "test_monitoring.py",
+    "test_multibytecodec.py",
+    "test_named_expressions.py",
+    "test_netrc.py",
+    "test_ntpath.py",
+    "test_nturl2path.py",
+    "test_numeric_tower.py",
+    "test_opcache.py",
+    "test_opcodes.py",
+    "test_openpty.py",
+    "test_operator.py",
+    "test_optimizer.py",
+    "test_optparse.py",
+    "test_ordered_dict.py",
+    "test_osx_env.py",
+    "test_peepholer.py",
+    "test_pep646_syntax.py",
+    "test_perf_profiler.py",
+    "test_perfmaps.py",
+    "test_pickle.py",
+    "test_picklebuffer.py",
+    "test_pickletools.py",
+    "test_pkg.py",
+    "test_platform.py",
+    "test_plistlib.py",
+    "test_poll.py",
+    "test_popen.py",
+    "test_poplib.py",
+    "test_positional_only_arg.py",
+    "test_posixpath.py",
+    "test_pow.py",
+    "test_pprint.py",
+    "test_print.py",
+    "test_profile.py",
+    "test_property.py",
+    "test_pstats.py",
+    "test_pty.py",
+    "test_pulldom.py",
+    "test_pwd.py",
+    "test_py_compile.py",
+    "test_pyexpat.py",
+    "test_queue.py",
+    "test_quopri.py",
+    "test_raise.py",
+    "test_random.py",
+    "test_range.py",
+    "test_re.py",
+    "test_readline.py",
+    "test_remote_pdb.py",
+    "test_repl.py",
+    "test_reprlib.py",
+    "test_resource.py",
+    "test_richcmp.py",
+    "test_rlcompleter.py",
+    "test_robotparser.py",
+    "test_sax.py",
+    "test_sched.py",
+    "test_scope.py",
+    "test_script_helper.py",
+    "test_secrets.py",
+    "test_select.py",
+    "test_selectors.py",
+    "test_set.py",
+    "test_setcomps.py",
+    "test_shelve.py",
+    "test_shlex.py",
+    "test_shutil.py",
+    "test_signal.py",
+    "test_site.py",
+    "test_slice.py",
+    "test_smtplib.py",
+    "test_smtpnet.py",
+    "test_socket.py",
+    "test_socketserver.py",
+    "test_sort.py",
+    "test_source_encoding.py",
+    "test_ssl.py",
+    "test_stat.py",
+    "test_statistics.py",
+    "test_str.py",
+    "test_strftime.py",
+    "test_string_literals.py",
+    "test_stringprep.py",
+    "test_strptime.py",
+    "test_strtod.py",
+    "test_struct.py",
+    "test_structseq.py",
+    "test_subclassinit.py",
+    "test_subprocess.py",
+    "test_sundry.py",
+    "test_super.py",
+    "test_symtable.py",
+    "test_syntax.py",
+    "test_sys_setprofile.py",
+    "test_sys_settrace.py",
+    "test_syslog.py",
+    "test_tabnanny.py",
+    "test_tarfile.py",
+    "test_tcl.py",
+    "test_tempfile.py",
+    "test_termios.py",
+    "test_textwrap.py",
+    "test_thread.py",
+    "test_thread_local_bytecode.py",
+    "test_threadedtempfile.py",
+    "test_threading_local.py",
+    "test_threadsignals.py",
+    "test_time.py",
+    "test_timeit.py",
+    "test_timeout.py",
+    "test_tokenize.py",
+    "test_trace.py",
+    "test_tracemalloc.py",
+    "test_tstring.py",
+    "test_ttk_textonly.py",
+    "test_tty.py",
+    "test_tuple.py",
+    "test_turtle.py",
+    "test_type_aliases.py",
+    "test_type_annotations.py",
+    "test_type_comments.py",
+    "test_type_params.py",
+    "test_typechecks.py",
+    "test_types.py",
+    "test_typing.py",
+    "test_ucn.py",
+    "test_unary.py",
+    "test_unicode_file.py",
+    "test_unicode_file_functions.py",
+    "test_unicode_identifiers.py",
+    "test_unicodedata.py",
+    "test_univnewlines.py",
+    "test_unparse.py",
+    "test_urllib.py",
+    "test_urllib2.py",
+    "test_urllib2_localnet.py",
+    "test_urllib_response.py",
+    "test_urllibnet.py",
+    "test_urlparse.py",
+    "test_userdict.py",
+    "test_userlist.py",
+    "test_userstring.py",
+    "test_utf8_mode.py",
+    "test_utf8source.py",
+    "test_uuid.py",
+    "test_wait3.py",
+    "test_wait4.py",
+    "test_wave.py",
+    "test_weakset.py",
+    "test_webbrowser.py",
+    "test_with.py",
+    "test_wsgiref.py",
+    "test_xml_dom_minicompat.py",
+    "test_xml_dom_xmlbuilder.py",
+    "test_xml_etree.py",
+    "test_xml_etree_c.py",
+    "test_xmlrpc.py",
+    "test_xxtestfuzz.py",
+    "test_yield_from.py",
+    "test_zipapp.py",
+    "test_zipfile64.py",
+    "test_zipimport.py",
+    "test_zipimport_support.py",
+    "test_zlib.py",
+    "test_zstd.py"
+  ]
+}

@@ -11,21 +11,28 @@ import threading
 import time
 from pathlib import Path
 
+import streams
+
 ORCH_REL = Path(".hydro/orch")
 OFFICIAL_REL = Path(".hydro/official/results.jsonl")
 BASELINE_REL = Path("tests/orch/baseline.json")
+COMMANDCODE_HOME = Path("~/.commandcode").expanduser()
+COMMANDCODE_PROJECTS = Path(
+    os.environ.get("HYDRO_ORCH_COMMANDCODE_PROJECTS")
+    or COMMANDCODE_HOME / "projects"
+).expanduser()
+COMMANDCODE_SESSIONS = Path(
+    os.environ.get("HYDRO_ORCH_COMMANDCODE_SESSIONS")
+    or COMMANDCODE_HOME / "session-messages"
+).expanduser()
+OMP_SESSIONS = Path(
+    os.environ.get("HYDRO_ORCH_OMP_SESSIONS") or "~/.omp/agent/sessions"
+).expanduser()
 
 AGENT_NAMES = {"omp", "cmd", "commandcode", "command-code", "opencode", "opencode.exe"}
 HARNESS_TITLES = {"command-code": "cmd", "commandcode": "cmd"}
 INTERPRETERS = {"node", "bun", "deno", "python", "python3", "python3.14"}
 TOOL_NAMES = ("cargo", "rustc", "cpython_triage.py")
-TOOL_START_TYPES = {
-    "tool_execution_start",
-    "tool_queued",
-    "tool_call",
-    "tool_use",
-    "tool_start",
-}
 STATUS_RANK = {
     "hydro_pass": 0,
     "cpython_fail": 1,
@@ -34,14 +41,16 @@ STATUS_RANK = {
     "hydro_fail": 4,
 }
 
-TAIL_BYTES = 256 * 1024
-LAST_EVENTS = 12
+TAIL_BYTES = 1024 * 1024
+LAST_EVENTS = 80
 LEDGER_LINES = 20
 RECENT_OFFICIAL = 5
 SILENCE_SECONDS = 10 * 60
 MEM_ALERT_MB = 4000
 GIT_TTL_SECONDS = 2.0
 CMD_TIMEOUT = 5.0
+TRANSCRIPT_MAX_AGE = 24 * 3600
+TRANSCRIPT_TAIL_BYTES = 512 * 1024
 
 _GIT_CACHE: dict[str, tuple[float, dict]] = {}
 _GIT_LOCK = threading.Lock()
@@ -378,8 +387,8 @@ def parse_etime(text: str) -> float | None:
     return days * 86400 + hours * 3600 + minutes * 60 + seconds
 
 
-def _extract_prompt(argv: list[str]) -> str | None:
-    """Extract a short prompt from a harness command line, best effort."""
+def _print_prompt(argv: list[str]) -> str | None:
+    """Return the prompt passed with -p/--print, or None for interactive runs."""
     candidate = None
     for index, arg in enumerate(argv):
         if arg in ("-p", "--print"):
@@ -391,12 +400,243 @@ def _extract_prompt(argv: list[str]) -> str | None:
         if arg.startswith("--print="):
             candidate = arg[len("--print=") :]
             break
+    if candidate is None:
+        return None
+    text = " ".join(candidate.split())
+    return text[:100] or None
+
+
+def _extract_prompt(argv: list[str]) -> str | None:
+    """Extract a short prompt from a harness command line, best effort."""
+    candidate = _print_prompt(argv)
     if candidate is None and len(argv) > 1 and not argv[-1].startswith("-"):
         candidate = argv[-1]
     if candidate is None:
         return None
     text = " ".join(candidate.split())
     return text[:100] or None
+
+
+def _is_interactive(argv: list[str]) -> bool:
+    """Return True for a harness process without any -p/--print argument."""
+    return _harness_name(argv) is not None and not any(
+        arg in ("-p", "--print") or arg.startswith("--print=") for arg in argv[1:]
+    )
+
+
+def _normalize_project(name: str) -> str:
+    """Reduce a repository path or transcript directory to lowercase letters."""
+    return "".join(char for char in name.lower() if char.isalnum())
+
+
+def project_directory(base: Path, repo: Path | None) -> Path | None:
+    """Find the transcript directory for a repository under a projects base.
+
+    Harnesses slug repositories differently (``~/.commandcode`` splits
+    camelCase, ``~/.omp`` keeps case), so match on the normalized name.
+    """
+    if repo is None:
+        return None
+    root = Path(base)
+    if not root.is_dir():
+        return None
+    target = _normalize_project(str(Path(repo).resolve()))
+    best: tuple[int, Path] | None = None
+    try:
+        entries = [entry for entry in root.iterdir() if entry.is_dir()]
+    except OSError:
+        return None
+    for entry in entries:
+        candidate = _normalize_project(entry.name)
+        if not candidate or len(candidate) < 8:
+            continue
+        if target.endswith(candidate) or candidate.endswith(target):
+            longer = max(len(candidate), len(target))
+            if best is None or longer > best[0]:
+                best = (longer, entry)
+    return best[1] if best is not None else None
+
+
+def _session_for_pid(pid: int | None) -> str | None:
+    """Return the Command Code session id owned by a live pid, if known."""
+    if pid is None:
+        return None
+    for record in _session_records():
+        if record.get("pid") == pid and isinstance(record.get("sessionId"), str):
+            return record["sessionId"]
+    return None
+
+
+def _recent_files(directory: Path, suffixes: tuple[str, ...]) -> list[Path]:
+    """Return recently modified files with one of a directory's suffixes."""
+    try:
+        entries = [entry for entry in directory.iterdir() if entry.is_file()]
+    except OSError:
+        return []
+    cutoff = time.time() - TRANSCRIPT_MAX_AGE
+    found = []
+    for entry in entries:
+        if not entry.name.endswith(suffixes):
+            continue
+        try:
+            stamp = entry.stat().st_mtime
+        except OSError:
+            continue
+        if stamp >= cutoff:
+            found.append((stamp, entry))
+    found.sort(key=lambda pair: pair[0], reverse=True)
+    return [entry for _, entry in found]
+
+
+def _session_records() -> list[dict]:
+    """Return every live session-message record."""
+    try:
+        entries = [entry for entry in COMMANDCODE_SESSIONS.iterdir() if entry.is_file()]
+    except OSError:
+        return []
+    return [record for entry in entries if (record := read_json(entry)) is not None]
+
+
+def _session_record(session_id: str | None) -> dict | None:
+    """Return the live session-message record for one session id."""
+    if not session_id:
+        return None
+    record = read_json(COMMANDCODE_SESSIONS / f"{session_id}.json")
+    if isinstance(record, dict):
+        return record
+    for candidate in _session_records():
+        if candidate.get("sessionId") == session_id:
+            return candidate
+    return None
+
+
+def _interactive_session_ids(directory: Path) -> list[str]:
+    """Return interactive (TUI) session ids, most recently modified first."""
+    found: list[tuple[float, str]] = []
+    try:
+        entries = [entry for entry in directory.glob("*.meta.json") if entry.is_file()]
+    except OSError:
+        return []
+    cutoff = time.time() - TRANSCRIPT_MAX_AGE
+    for entry in entries:
+        meta = read_json(entry)
+        if not isinstance(meta, dict) or meta.get("entrypoint") == "print":
+            continue
+        stamp = _mtime(entry)
+        if stamp and stamp >= cutoff:
+            found.append((stamp, entry.name[: -len(".meta.json")]))
+    found.sort(key=lambda pair: pair[0], reverse=True)
+    return [session for _, session in found]
+
+
+def _commandcode_transcript(repo: Path | None, pid: int | None = None) -> dict | None:
+    """Summarize the newest recent Command Code session for this repository.
+
+    Prefers the session whose live session-message record names the scanned
+    pid, then the most recently modified interactive (TUI) session.
+    """
+    directory = project_directory(COMMANDCODE_PROJECTS, repo)
+    if directory is None:
+        return None
+    candidates: list[str] = []
+    hint = _session_for_pid(pid)
+    if hint:
+        candidates.append(hint)
+    candidates.extend(_interactive_session_ids(directory))
+    for session_id in candidates:
+        record = _session_record(session_id)
+        name = str((record or {}).get("name") or f"session {session_id[:8]}")
+        transcript = directory / f"{session_id}.jsonl"
+        checkpoint = directory / f"{session_id}.checkpoints.jsonl"
+        prompt = _last_user_prompt(transcript) if transcript.is_file() else ""
+        if not prompt:
+            prompt = _checkpoint_prompt(checkpoint)
+        stamp = (
+            _mtime(transcript)
+            or _mtime(checkpoint)
+            or _mtime(COMMANDCODE_SESSIONS / f"{session_id}.json")
+            or _mtime(directory / f"{session_id}.meta.json")
+        )
+        return _transcript_result(name, prompt, stamp)
+    checkpoints = _recent_files(directory, (".checkpoints.jsonl",))
+    if checkpoints:
+        checkpoint = checkpoints[0]
+        session_id = checkpoint.name.split(".checkpoints.jsonl")[0]
+        prompt = _checkpoint_prompt(checkpoint)
+        return _transcript_result(f"session {session_id[:8]}", prompt, _mtime(checkpoint))
+    return None
+
+
+def _checkpoint_prompt(path: Path) -> str:
+    """Return the first recorded prompt of a Command Code checkpoint file."""
+    for entry in read_jsonl(path)[:3]:
+        prompt = entry.get("prompt")
+        if isinstance(prompt, str) and prompt.strip():
+            return " ".join(prompt.split())
+    return ""
+
+
+def _transcript_result(name: str, prompt: str, mtime: float) -> dict:
+    """Build an interactive-transcript summary record."""
+    age = max(0.0, time.time() - mtime) if mtime else None
+    return {
+        "session": name or None,
+        "prompt": " ".join(prompt.split())[:120] or None,
+        "updated_seconds": round(age, 1) if age is not None else None,
+        "updated_text": fmt_duration(age) if age is not None else "n/a",
+    }
+
+
+def _last_user_prompt(path: Path) -> str:
+    """Return the last user message text of a harness transcript file."""
+    try:
+        text = tail_text(path, TRANSCRIPT_TAIL_BYTES)
+    except OSError:
+        return ""
+    for entry in read_jsonl_text(text):
+        message = entry.get("message")
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        piece = " ".join(streams.flatten_text(message.get("content")).split())
+        if piece:
+            return piece[:400]
+    return ""
+
+
+def _omp_transcript(repo: Path | None, pid: int | None = None) -> dict | None:
+    """Summarize the newest recent omp session transcript for this repository."""
+    directory = project_directory(OMP_SESSIONS, repo)
+    if directory is None:
+        return None
+    files = _recent_files(directory, (".jsonl",))
+    if not files:
+        return None
+    path = files[0]
+    title = ""
+    try:
+        head = head_text(path, 4096)
+        for entry in read_jsonl_text(head):
+            if entry.get("type") != "title":
+                continue
+            title = " ".join(str(entry.get("title") or "").split())[:80]
+            break
+    except OSError:
+        return _transcript_result("", "", _mtime(path))
+    return _transcript_result(title, _last_user_prompt(path), _mtime(path))
+
+
+def interactive_session(
+    harness: str, repo: Path | None, pid: int | None = None
+) -> dict | None:
+    """Return best-effort transcript info for an interactive harness session."""
+    try:
+        if harness == "cmd":
+            return _commandcode_transcript(repo, pid)
+        if harness == "omp":
+            return _omp_transcript(repo, pid)
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def _harness_name(argv: list[str]) -> str | None:
@@ -433,16 +673,27 @@ def _record_process(
     if harness is not None:
         if not process_relevant(argv, cwd, roots):
             return
-        processes.append(
-            {
-                "pid": pid,
-                "harness": harness,
-                "elapsed_seconds": elapsed,
-                "elapsed": fmt_duration(elapsed),
-                "prompt": _extract_prompt(argv),
-                "cwd": _cwd_display(cwd, repo),
-            }
-        )
+        interactive = _is_interactive(argv)
+        record = {
+            "pid": pid,
+            "harness": f"{harness} (interactive)" if interactive else harness,
+            "harness_name": harness,
+            "interactive": interactive,
+            "elapsed_seconds": elapsed,
+            "elapsed": fmt_duration(elapsed),
+            "prompt": None if interactive else _extract_prompt(argv),
+            "cwd": _cwd_display(cwd, repo),
+            "session": None,
+            "transcript_prompt": None,
+            "transcript_age": None,
+        }
+        if interactive:
+            transcript = interactive_session(harness, repo, pid)
+            if transcript is not None:
+                record["session"] = transcript.get("session")
+                record["transcript_prompt"] = transcript.get("prompt")
+                record["transcript_age"] = transcript.get("updated_text")
+        processes.append(record)
         return
     tool = base if base in tools else None
     if tool is None:
@@ -614,73 +865,80 @@ def normalize_event(event: dict) -> dict:
     return event
 
 
-def _flatten_text(value: object, depth: int = 0) -> str:
-    """Extract readable text from an arbitrary event payload."""
-    if depth > 4 or value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        if isinstance(value.get("text"), str):
-            return value["text"]
-        for key in ("content", "message", "delta", "command", "description"):
-            if key in value:
-                text = _flatten_text(value[key], depth + 1)
-                if text:
-                    return text
-        return ""
-    if isinstance(value, list):
-        pieces = [_flatten_text(item, depth + 1) for item in value]
-        return " ".join(piece for piece in pieces if piece)
-    return ""
-
-
-def _event_text(event: dict) -> str:
-    """Return the first readable text payload of one event."""
-    for key in (
-        "args",
-        "input",
-        "text",
-        "delta",
-        "error",
-        "content",
-        "result",
-        "message",
-        "finalText",
-        "assistantMessageEvent",
-        "partialResult",
-    ):
-        text = _flatten_text(event.get(key))
-        if text:
-            return text
-    return ""
-
-
 def summarize_event(event: dict) -> str:
-    """Render one event as a short single line."""
+    """Render one raw event as a short single line (fallback summarizer)."""
     etype = str(event.get("type") or "?")
     tool = event.get("toolName") or event.get("tool") or event.get("name")
-    text = _event_text(event)
     parts = [etype]
     if isinstance(tool, str) and tool:
         parts.append(tool)
+    text = streams.args_preview(str(tool or ""), event.get("args") or event.get("input"))
+    if not text:
+        for key in ("text", "delta", "error", "content", "message", "finalText"):
+            text = streams.one_line(streams.flatten_text(event.get(key)), 120)
+            if text:
+                break
     if text:
-        parts.append(" ".join(text.split())[:120])
+        parts.append(text)
     return " ".join(parts)
 
 
+def head_text(path: Path, limit: int = 8192) -> str:
+    """Return the first limit bytes of a file, best effort."""
+    try:
+        with Path(path).open("rb") as handle:
+            return handle.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _first_timestamp(path: Path, events: list[dict]) -> float | None:
+    """Return the stream start time from a session event or the file head."""
+    for event in events:
+        if event.get("type") == "session":
+            stamp = streams.iso_epoch(event.get("timestamp"))
+            if stamp is not None:
+                return stamp
+    for event in read_jsonl_text(head_text(path)):
+        stamp = streams.iso_epoch(event.get("timestamp"))
+        if stamp is not None:
+            return stamp
+    prompt = Path(path).parent / "prompt.txt"
+    start = _mtime(prompt)
+    return start or None
+
+
+def _round_from_name(name: str) -> int | None:
+    """Return the fix round encoded in a harness output file name."""
+    return streams.fix_round(name)
+
+
 def analyze_stream(name: str, path: Path) -> dict:
-    """Tail one harness output file and summarize its events."""
+    """Tail one harness output file and aggregate it into readable lines."""
     info = {
         "name": name,
+        "task": name,
         "path": str(path),
+        "harness": "n/a",
+        "round": None,
+        "round_text": "n/a",
         "turns": 0,
         "tools": 0,
+        "tool_calls": 0,
+        "tools_by_name": [],
+        "subagents_started": 0,
+        "subagents_finished": 0,
+        "files_edited": 0,
         "event_count": 0,
         "events": [],
+        "assistant_blocks": [],
+        "last_line": None,
+        "elapsed_seconds": None,
+        "elapsed": "n/a",
         "silent_seconds": None,
         "silent_text": "n/a",
         "stale": False,
+        "final": False,
         "error": None,
     }
     target = Path(path)
@@ -690,34 +948,49 @@ def analyze_stream(name: str, path: Path) -> dict:
         info["error"] = str(exc)
         return info
     age = max(0.0, time.time() - stat.st_mtime)
-    info["silent_seconds"] = round(age, 1)
-    info["silent_text"] = fmt_duration(age)
-    info["stale"] = age > SILENCE_SECONDS
     try:
         text = tail_text(target)
     except OSError as exc:
         info["error"] = str(exc)
         return info
     events = [normalize_event(event) for event in read_jsonl_text(text)]
-    info["event_count"] = len(events)
-    highest_turn = 0
-    for event in events:
-        etype = event.get("type")
-        if etype == "turn_start":
-            info["turns"] += 1
-        elif etype in TOOL_START_TYPES:
-            info["tools"] += 1
-        turn_number = event.get("turnNumber")
-        if isinstance(turn_number, int) and not isinstance(turn_number, bool):
-            highest_turn = max(highest_turn, turn_number)
-    info["turns"] = max(info["turns"], highest_turn)
-    info["events"] = [summarize_event(event) for event in events[-LAST_EVENTS:]]
+    aggregate = streams.aggregate(events)
+    info["silent_seconds"] = round(age, 1)
+    info["silent_text"] = fmt_duration(age)
+    info["stale"] = age > SILENCE_SECONDS and not aggregate["final"]
+    info["harness"] = streams.detect_harness(target, events)
+    round_no = _round_from_name(target.name)
+    info["round"] = round_no
+    info["round_text"] = f"round {round_no + 1}" if round_no is not None else "n/a"
+    info["turns"] = aggregate["turns"]
+    info["tools"] = aggregate["tool_calls"]
+    info["tool_calls"] = aggregate["tool_calls"]
+    info["tools_by_name"] = aggregate["tools_by_name"]
+    info["subagents_started"] = aggregate["subagents_started"]
+    info["subagents_finished"] = aggregate["subagents_finished"]
+    info["files_edited"] = aggregate["files_edited"]
+    info["event_count"] = aggregate["event_count"]
+    info["events"] = aggregate["events"][-LAST_EVENTS:]
+    info["assistant_blocks"] = aggregate["assistant_blocks"]
+    info["last_line"] = aggregate["last_line"]
+    info["final"] = aggregate["final"]
+    start = _first_timestamp(target, events)
+    duration = aggregate.get("duration_ms")
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+        elapsed = max(0.0, float(duration) / 1000.0)
+    elif start is not None:
+        elapsed = max(0.0, time.time() - start)
+    else:
+        elapsed = None
+    if elapsed is not None:
+        info["elapsed_seconds"] = round(elapsed, 1)
+        info["elapsed"] = fmt_duration(elapsed)
     return info
 
 
 def collect_streams(repo: Path | None, running: list[dict], extra: list[Path]) -> list[dict]:
     """Analyze running task outputs and extra --stream files."""
-    streams: list[dict] = []
+    streams_info: list[dict] = []
     seen: set[str] = set()
     for task in running:
         raw = task.get("stream")
@@ -728,7 +1001,10 @@ def collect_streams(repo: Path | None, running: list[dict], extra: list[Path]) -
         if key in seen:
             continue
         seen.add(key)
-        streams.append(analyze_stream(str(task.get("id") or path.name), path))
+        task_id = str(task.get("id") or path.name)
+        entry = analyze_stream(task_id, path)
+        entry["task"] = task_id
+        streams_info.append(entry)
     base = Path(repo) if repo is not None else Path.cwd()
     for raw in extra:
         path = Path(raw).expanduser()
@@ -738,8 +1014,34 @@ def collect_streams(repo: Path | None, running: list[dict], extra: list[Path]) -
         if key in seen:
             continue
         seen.add(key)
-        streams.append(analyze_stream(path.name, path))
-    return streams
+        label = path.name.split(".out.jsonl")[0] or path.name
+        entry = analyze_stream(label, path)
+        entry["task"] = label
+        streams_info.append(entry)
+    return streams_info
+
+
+def build_now(running: list[dict], stream_records: list[dict]) -> list[dict]:
+    """Build the top-of-page "what is happening now" summary lines."""
+    by_task = {entry.get("task"): entry for entry in stream_records}
+    now: list[dict] = []
+    for task in running:
+        task_id = str(task.get("id") or "?")
+        stream = by_task.get(task_id)
+        entry = {
+            "task": task_id,
+            "harness": "n/a",
+            "round_text": "n/a",
+            "elapsed": "n/a",
+            "line": "no harness output yet",
+        }
+        if stream is not None:
+            entry["harness"] = stream.get("harness") or "n/a"
+            entry["round_text"] = stream.get("round_text") or "n/a"
+            entry["elapsed"] = stream.get("elapsed") or "n/a"
+            entry["line"] = stream.get("last_line") or "no aggregated events yet"
+        now.append(entry)
+    return now
 
 
 def _baseline_entries(repo: Path) -> dict[str, dict] | None:
@@ -896,6 +1198,8 @@ def build_alerts(tasks: dict, streams: list[dict], system: dict) -> list[dict]:
                     }
                 )
     for stream in streams:
+        if stream.get("final"):
+            continue
         seconds = stream.get("silent_seconds")
         if seconds is not None and seconds > SILENCE_SECONDS:
             alerts.append(
@@ -920,6 +1224,7 @@ def collect(repo: Path | None, extra_streams: list[Path] | None = None) -> dict:
         "repo": str(repo) if repo is not None else None,
         "agents": {"available": False, "processes": [], "tools": {}},
         "tasks": {"available": False, "results": [], "running": [], "ledger": []},
+        "now": [],
         "streams": [],
         "git": {
             "ok": False,
@@ -966,6 +1271,10 @@ def collect(repo: Path | None, extra_streams: list[Path] | None = None) -> dict:
         state["streams"] = collect_streams(
             root, state["tasks"].get("running", []), extra_streams or []
         )
+    except Exception:
+        pass
+    try:
+        state["now"] = build_now(state["tasks"].get("running", []), state["streams"])
     except Exception:
         pass
     try:

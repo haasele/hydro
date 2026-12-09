@@ -18,9 +18,33 @@ built for long, interruptible triage sessions:
 * the final JSON plus Markdown backlog groups Hydro-attributable failures by
   first error and by implicated module, sorted by the number of affected tests.
 
+Oracle cache
+------------
+
+The CPython oracle run of a test only depends on the oracle build and the test
+file, so its result is cached per ``(oracle version, test name, sha256 of the
+test file)`` in ``.hydro/official/oracle-cache.json``.  This applies to every
+invocation, including the historical flags: a test whose oracle run is cached
+skips the CPython process and reuses its exit code, duration and derived first
+error.  ``--no-oracle-cache`` forces fresh oracle runs and disables storing
+new ones.  Timeouts, memory-watchdog kills and harness errors are never
+cached, and a corrupt cache file degrades to a cold cache.  The cache lives
+outside the checkpoint: ``--resume`` and checkpoint rotation do not affect it.
+
+Relevance manifest
+------------------
+
+``--relevant`` reads ``tests/orch/relevant.json`` (written by
+``tools/orch/baseline.py relevant``) and runs only the listed tests.  Every
+other selected test is skipped without running either interpreter, so the
+oracle and Hydro time spent on tests the oracle already fails in this
+environment drops to zero.  Without ``--relevant`` all discovered tests are
+triage subjects as before.
+
 Source/oracle pinning, test discovery, differential classification and the
 error regexes are imported from ``cpython_compat.py``; this script only adds
-the session-isolated execution, checkpointing and triage reports.
+the session-isolated execution, checkpointing, oracle caching and triage
+reports.  The pure cache/relevance helpers live in ``triage_cache.py``.
 
 Smoke test (documented for Main):
 
@@ -65,12 +89,15 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import cpython_compat as compat  # noqa: E402  (same directory, shared pinning)
+import triage_cache  # noqa: E402  (pure cache/relevance helpers)
 
 ROOT = compat.ROOT
 OUT_ROOT = ROOT / ".hydro" / "official"
 DEFAULT_JSON = OUT_ROOT / "triage.json"
 DEFAULT_MD = OUT_ROOT / "triage.md"
 DEFAULT_CHECKPOINT = OUT_ROOT / "results.jsonl"
+DEFAULT_ORACLE_CACHE = OUT_ROOT / "oracle-cache.json"
+DEFAULT_RELEVANT = ROOT / "tests" / "orch" / "relevant.json"
 
 DEFAULT_WORKERS = 2
 MAX_WORKERS = 2
@@ -561,6 +588,30 @@ def record_matches(
 
 
 # -------------------------------------------------------------------- per test
+def cached_oracle_run(entry: dict, cpython_stderr: Path) -> dict:
+    """Rebuild an oracle run dict from a cache entry.
+
+    The cached first error is written to ``cpython_stderr`` so the log and the
+    downstream error attribution read the same text a fresh run would give.
+    """
+    error = entry.get("error")
+    if isinstance(error, str) and error:
+        cpython_stderr.write_text(
+            f"# oracle cache hit (exit {entry['exit']})\n{error}\n",
+            encoding="utf-8",
+            errors="replace",
+        )
+    return {
+        "exit": entry["exit"],
+        "timed_out": False,
+        "mem_killed": False,
+        "mem_avail_mb": None,
+        "skipped": False,
+        "error": None,
+        "duration_ms": entry["duration_ms"],
+    }
+
+
 def evaluate_test(
     path: Path,
     *,
@@ -572,6 +623,8 @@ def evaluate_test(
     cpython_env: dict[str, str],
     hydro_env: dict[str, str],
     log_path: Path,
+    oracle_cache: triage_cache.OracleCache | None = None,
+    oracle_version: str = compat.TARGET_PYTHON,
 ) -> dict:
     lib_dir = source / "Lib"
     workdir = Path(tempfile.mkdtemp(prefix=f"{path.stem}.", dir=str(log_path.parent)))
@@ -580,15 +633,43 @@ def evaluate_test(
     hydro_stdout = workdir / "hydro.stdout"
     hydro_stderr = workdir / "hydro.stderr"
     try:
-        cpython_run = run_in_group(
-            [str(cpython), str(path)],
-            cwd=lib_dir,
-            env=cpython_env,
-            timeout=timeout,
-            min_avail_mb=min_avail_mb,
-            stdout_path=cpython_stdout,
-            stderr_path=cpython_stderr,
-        )
+        key = None
+        cached = None
+        if oracle_cache is not None:
+            try:
+                digest = triage_cache.file_digest(path)
+            except OSError as exc:
+                log(f"warning: cannot hash {path} for the oracle cache: {exc}")
+            else:
+                key = triage_cache.cache_key(oracle_version, path.name, digest)
+                cached = oracle_cache.get(key)
+        if cached is not None:
+            cpython_run = cached_oracle_run(cached, cpython_stderr)
+            log(f"oracle cache: {path.name} hit ({cached.get('duration_ms')} ms)")
+        else:
+            cpython_run = run_in_group(
+                [str(cpython), str(path)],
+                cwd=lib_dir,
+                env=cpython_env,
+                timeout=timeout,
+                min_avail_mb=min_avail_mb,
+                stdout_path=cpython_stdout,
+                stderr_path=cpython_stderr,
+            )
+            if (
+                oracle_cache is not None
+                and key is not None
+                and triage_cache.is_cacheable(cpython_run)
+            ):
+                # A passing oracle has no first error; only failures cache text.
+                oracle_error = (
+                    first_error_from_files(cpython_stderr, cpython_stdout)
+                    if cpython_run.get("exit") != 0
+                    else None
+                )
+                entry = triage_cache.make_entry(cpython_run, oracle_error)
+                if not oracle_cache.put(key, entry):
+                    log(f"warning: cannot persist the oracle cache for {path.name}")
         if cpython_run.get("mem_killed"):
             # Do not start a second interpreter under the same memory pressure.
             hydro_run = {
@@ -910,6 +991,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="keep the JSONL checkpoint and skip tests already recorded for this source/timeout",
     )
+    ap.add_argument(
+        "--relevant",
+        action="store_true",
+        help=f"run only tests listed in {DEFAULT_RELEVANT.relative_to(ROOT)} "
+        "(skip expected_fail/cpython_fail tests without running either interpreter)",
+    )
+    ap.add_argument(
+        "--no-oracle-cache",
+        action="store_true",
+        help=f"ignore and do not update the oracle cache ({DEFAULT_ORACLE_CACHE.relative_to(ROOT)})",
+    )
     ap.add_argument("--json", metavar="PATH", help=f"JSON report path (default: {DEFAULT_JSON})")
     ap.add_argument("--md", metavar="PATH", help=f"Markdown backlog path (default: {DEFAULT_MD})")
     return ap.parse_args(argv)
@@ -945,18 +1037,53 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     test_dir = source / "Lib" / "test"
-    paths, unknown = compat.discover_tests(test_dir, args.only, args.limit)
+    # With --relevant the limit must count *kept* tests, not discovered ones.
+    discovery_limit = None if args.relevant else args.limit
+    paths, unknown = compat.discover_tests(test_dir, args.only, discovery_limit)
     for name in unknown:
         log(f"warning: test not found in {test_dir}: {name}")
     if not paths:
         log(f"error: no test_*.py selected in {test_dir}")
         return 1
 
+    skipped_irrelevant: list[str] = []
+    if args.relevant:
+        try:
+            relevant = triage_cache.load_relevant(DEFAULT_RELEVANT)
+        except (OSError, ValueError) as exc:
+            log(f"error: {exc}")
+            log("hint: write it with `python3 tools/orch/baseline.py relevant`")
+            return 2
+        kept, skipped_irrelevant = triage_cache.select_relevant(
+            [path.name for path in paths], relevant
+        )
+        if skipped_irrelevant:
+            log(
+                f"relevant: skipping {len(skipped_irrelevant)} test(s) excluded by "
+                f"{DEFAULT_RELEVANT.relative_to(ROOT)}"
+            )
+        kept_names = set(kept)
+        paths = [path for path in paths if path.name in kept_names]
+        if args.limit is not None:
+            paths = paths[: args.limit]
+        if not paths:
+            log(
+                f"error: no relevant test_*.py selected in {test_dir} "
+                f"(all {len(skipped_irrelevant)} are excluded by {DEFAULT_RELEVANT.relative_to(ROOT)})"
+            )
+            return 1
+
     json_path = Path(args.json).expanduser() if args.json else DEFAULT_JSON
     md_path = Path(args.md).expanduser() if args.md else DEFAULT_MD
     checkpoint_path = DEFAULT_CHECKPOINT
     log_dir = OUT_ROOT
     log_dir.mkdir(parents=True, exist_ok=True)
+    oracle_cache = None
+    if not args.no_oracle_cache:
+        oracle_cache = triage_cache.OracleCache.load(DEFAULT_ORACLE_CACHE)
+        log(
+            f"oracle cache: {oracle_cache.count()} entr(ies) from {DEFAULT_ORACLE_CACHE}"
+        )
     if args.min_avail_mb > 0:
         avail = available_mb()
         if avail is None:
@@ -1013,6 +1140,8 @@ def main(argv: list[str] | None = None) -> int:
                         cpython_env=cpython_env,
                         hydro_env=hydro_env,
                         log_path=log_dir / f"{path.stem}.log",
+                        oracle_cache=oracle_cache,
+                        oracle_version=cpython_version,
                     )
                 ] = path
             for index, future in enumerate(as_completed(futures), 1):
@@ -1080,7 +1209,10 @@ def main(argv: list[str] | None = None) -> int:
             "limit": args.limit,
             "only": only,
             "resume": args.resume,
+            "relevant": args.relevant,
+            "oracle_cache": not args.no_oracle_cache,
         },
+        "skipped_irrelevant": sorted(skipped_irrelevant),
         "complete": len(records) == len(paths) and not interrupted,
         "interrupted": interrupted,
         "elapsed_seconds": elapsed,

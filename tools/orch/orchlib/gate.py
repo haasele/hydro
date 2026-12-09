@@ -11,17 +11,34 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import guards
+from . import task as task_module
 from .task import Task
+
+# The `regress` stage lives in this module, but task-file validation owns the
+# stage allowlist.  Register it here so task files can select it without a
+# second copy of the list drifting out of sync.
+if "regress" not in task_module.KNOWN_STAGES:
+    task_module.KNOWN_STAGES = (*task_module.KNOWN_STAGES, "regress")
+
+try:  # tools/orch is on sys.path for orch.py and the test suite
+    import baseline as official_baseline
+except ImportError:  # pragma: no cover - direct orchlib imports
+    official_baseline = None
 
 STAGE_TIMEOUT_SECONDS = 40 * 60
 OFFICIAL_RESULTS = Path(".hydro/official/results.jsonl")
 BASELINE_PATH = Path("tests/orch/baseline.json")
+RELEVANT_PATH = Path("tests/orch/relevant.json")
+REGRESS_SAMPLE_SIZE = 12
+# Higher is worse.  ``expected_fail``/``cpython_fail`` are absent on purpose:
+# those tests are excluded from triage and never compared.  ``error`` and
+# ``memkill`` are harness/host failures and never trusted, in the record or in
+# the baseline, so they always fail the stage.
 STATUS_RANK = {
     "hydro_pass": 0,
-    "cpython_fail": 1,
-    "expected_fail": 2,
-    "timeout": 3,
-    "hydro_fail": 4,
+    "hydro_fail": 1,
+    "timeout": 2,
+    "zero_tests": 2,
 }
 
 
@@ -69,6 +86,22 @@ def scope_args(task: Task) -> list[str]:
     return args
 
 
+def triage_command(only: list[str], *, timeout: str) -> list[str]:
+    """Build the relevance-filtered triage runner command line."""
+    argv = [
+        "uv",
+        "run",
+        "--python",
+        "3.14.9",
+        "scripts/cpython_triage.py",
+        "--relevant",
+    ]
+    if only:
+        argv.extend(["--only", ",".join(only)])
+    argv.extend(["--workers", "1", "--timeout", timeout])
+    return argv
+
+
 def stage_commands(stage: str, task: Task, repo_root: Path) -> list[list[str]]:
     """Return the command lines for one gate stage."""
     if stage == "fmt":
@@ -87,21 +120,10 @@ def stage_commands(stage: str, task: Task, repo_root: Path) -> list[list[str]]:
             )
         return commands
     if stage == "official":
-        return [
-            [
-                "uv",
-                "run",
-                "--python",
-                "3.14.9",
-                "scripts/cpython_triage.py",
-                "--only",
-                ",".join(task.tests),
-                "--workers",
-                "1",
-                "--timeout",
-                "120",
-            ]
-        ]
+        return [triage_command(list(task.tests), timeout="120")]
+    if stage == "regress":
+        sample = regress_sample(load_baseline(repo_root), load_relevant_names(repo_root))
+        return [triage_command(sample, timeout="120")]
     if stage == "compat":
         return [["bash", "scripts/verify.sh", "--quick"]]
     raise ValueError(f"unknown gate stage: {stage}")
@@ -122,6 +144,18 @@ def render_gate_commands(task: Task, repo_root: Path | None = None) -> str:
         if stage == "build" and repo_root is None:
             rendered.append("cargo build --release -p hydro-runtime")
             continue
+        if stage == "regress":
+            if repo_root is None:
+                rendered.append(
+                    "regress (first 12 sorted hydro_pass tests from tests/orch/baseline.json)"
+                )
+                continue
+            sample = regress_sample(load_baseline(repo_root), load_relevant_names(repo_root))
+            if not sample:
+                rendered.append("regress (no hydro_pass sample)")
+                continue
+            rendered.append(shlex.join(triage_command(sample, timeout="120")))
+            continue
         for argv in stage_commands(stage, task, repo_root or Path.cwd()):
             rendered.append(shlex.join(argv))
     return "; ".join(rendered)
@@ -133,6 +167,10 @@ def _skip_note(stage: str, task: Task, repo_root: Path) -> str | None:
         return "scripts/verify.sh not present"
     if stage == "official" and not task.tests:
         return "no official tests listed"
+    if stage == "regress":
+        sample = regress_sample(load_baseline(repo_root), load_relevant_names(repo_root))
+        if not sample:
+            return "no relevant hydro_pass tests in the baseline"
     return None
 
 
@@ -247,6 +285,100 @@ def load_baseline(repo_root: Path) -> dict[str, dict]:
     return data if isinstance(data, dict) else {}
 
 
+def load_relevant(repo_root: Path) -> tuple[set[str] | None, dict[str, dict]]:
+    """Return (relevant set, excluded map); the set is None when absent."""
+    path = Path(repo_root) / RELEVANT_PATH
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, {}
+    if not isinstance(data, dict):
+        return None, {}
+    names = data.get("relevant")
+    if not isinstance(names, list):
+        return None, {}
+    relevant = {name for name in names if isinstance(name, str)}
+    excluded = data.get("excluded")
+    if not isinstance(excluded, dict):
+        excluded = {}
+    return relevant, {
+        name: entry for name, entry in excluded.items() if isinstance(entry, dict)
+    }
+
+
+def load_relevant_names(repo_root: Path) -> set[str] | None:
+    """Return the relevant set, or None when the manifest is absent."""
+    relevant, _ = load_relevant(repo_root)
+    return relevant
+
+
+def check_relevance(tests: list[str], repo_root: Path) -> str | None:
+    """Return a failure message when a listed test is excluded, else None."""
+    relevant, excluded = load_relevant(repo_root)
+    if relevant is None:
+        return (
+            f"{RELEVANT_PATH} is missing or malformed; write it with "
+            "`python3 tools/orch/baseline.py relevant`"
+        )
+    problems: list[str] = []
+    for test in tests:
+        name = test if test.endswith(".py") else test + ".py"
+        if name in relevant:
+            continue
+        entry = excluded.get(name) or excluded.get(test) or {}
+        reason = entry.get("reason") or "not listed in relevant.json"
+        problems.append(f"{name} is excluded ({reason})")
+    return "; ".join(problems) if problems else None
+
+
+def regress_sample(baseline: dict[str, dict], relevant: set[str] | None) -> list[str]:
+    """Return the fixed sample: the first 12 sorted relevant hydro_pass names.
+
+    ``relevant=None`` means the manifest is absent, so every baseline name
+    qualifies; an empty set means nothing is relevant and the sample is empty.
+    """
+    names = sorted(
+        name
+        for name, entry in baseline.items()
+        if isinstance(entry, dict)
+        and entry.get("status") == "hydro_pass"
+        and (relevant is None or name in relevant)
+    )
+    return names[:REGRESS_SAMPLE_SIZE]
+
+
+def _record_counts(record: dict) -> dict[str, int | None]:
+    """Return the record's ran/failed counts; parsed from its log if needed."""
+    ran, failed = record.get("ran"), record.get("failed")
+    if isinstance(ran, int) and not isinstance(ran, bool) and isinstance(failed, int):
+        return {"ran": ran, "failed": failed}
+    log = record.get("log")
+    if official_baseline is None or not isinstance(log, str) or not log:
+        return {}
+    try:
+        text = Path(log).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    return official_baseline.parse_counts(text)
+
+
+def _counts_worse(record: dict, limit: dict) -> str | None:
+    """Compare ran/failed counts when both sides parse; return a detail."""
+    counts = _record_counts(record)
+    details: list[str] = []
+    record_ran, limit_ran = counts.get("ran"), limit.get("ran")
+    if isinstance(record_ran, int) and isinstance(limit_ran, int) and record_ran < limit_ran:
+        details.append(f"ran {record_ran} < baseline {limit_ran}")
+    record_failed, limit_failed = counts.get("failed"), limit.get("failed")
+    if (
+        isinstance(record_failed, int)
+        and isinstance(limit_failed, int)
+        and record_failed > limit_failed
+    ):
+        details.append(f"failed {record_failed} > baseline {limit_failed}")
+    return ", ".join(details) or None
+
+
 def evaluate_official(
     tests: list[str],
     records: dict[str, dict],
@@ -273,6 +405,10 @@ def evaluate_official(
             and baseline_status in STATUS_RANK
             and STATUS_RANK[status] <= STATUS_RANK[baseline_status]
         ):
+            counts = _counts_worse(record, limit)
+            if counts is None:
+                continue
+            problems.append(f"{name}: {status} but {counts}")
             continue
         problems.append(f"{name}: {status or 'no result'} (baseline {baseline_status or 'none'})")
     return (not problems, problems)
@@ -301,6 +437,25 @@ def apply_fmt(
     return StageResult("fmt-apply", status, exit_code, duration, str(log_path), note)
 
 
+OFFICIAL_STAGES = ("official", "regress")
+
+
+def _stage_tests(stage: str, task: Task, repo_root: Path) -> list[str]:
+    """Return the test names one official-style stage evaluates."""
+    if stage == "official":
+        return list(task.tests)
+    return regress_sample(load_baseline(repo_root), load_relevant_names(repo_root))
+
+
+def _stage_precheck(stage: str, tests: list[str], repo_root: Path) -> str | None:
+    """Return a failure message when the stage must not run."""
+    if stage not in OFFICIAL_STAGES:
+        return None
+    if stage == "official" and tests:
+        return check_relevance(tests, repo_root)
+    return None
+
+
 def run_stage(
     stage: str,
     task: Task,
@@ -317,7 +472,13 @@ def run_stage(
     if skip_note is not None:
         _write_log(log_path, f"# stage: {stage}\n# status: skipped\n# note: {skip_note}\n")
         return StageResult(stage, "skipped", None, 0.0, str(log_path), skip_note)
-    previous = read_official_lines(repo_root) if stage == "official" else []
+    tests = _stage_tests(stage, task, repo_root)
+    precheck = _stage_precheck(stage, tests, repo_root)
+    if precheck is not None:
+        note = precheck[:500]
+        _write_log(log_path, f"# stage: {stage}\n# status: fail\n# note: {note}\n")
+        return StageResult(stage, "fail", None, 0.0, str(log_path), note)
+    previous = read_official_lines(repo_root) if stage in OFFICIAL_STAGES else []
     started = time.monotonic()
     status, exit_code, chunks, note = _run_commands(
         stage_commands(stage, task, repo_root),
@@ -325,9 +486,9 @@ def run_stage(
         stage_timeout,
         gate_env(env),
     )
-    if status == "pass" and stage == "official":
+    if status == "pass" and stage in OFFICIAL_STAGES:
         records = read_official_records(repo_root, previous)
-        ok, problems = evaluate_official(task.tests, records, load_baseline(repo_root))
+        ok, problems = evaluate_official(tests, records, load_baseline(repo_root))
         if not ok:
             status, note = "fail", "; ".join(problems)[:500]
     duration = round(time.monotonic() - started, 3)

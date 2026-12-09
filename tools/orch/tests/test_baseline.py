@@ -188,6 +188,72 @@ class BuildBaselineTests(unittest.TestCase):
             self.assertEqual(lines[-1], "parsed footers: 2/3")
 
 
+class RelevantTests(unittest.TestCase):
+    """Cover the relevance manifest built from the baseline."""
+
+    def test_excludes_only_oracle_statuses(self):
+        """Test only expected_fail and cpython_fail are excluded."""
+        entries = {
+            "test_pass.py": {"status": "hydro_pass", "error": None},
+            "test_fail.py": {"status": "hydro_fail", "error": "boom"},
+            "test_timeout.py": {"status": "timeout", "error": "Hydro timed out"},
+            "test_zero.py": {"status": "zero_tests", "error": None},
+            "test_expected.py": {"status": "expected_fail", "error": "oracle boom"},
+            "test_oracle.py": {"status": "cpython_fail", "error": None},
+        }
+        manifest = baseline.build_relevant(entries)
+        self.assertEqual(manifest["python_target"], "3.14.9")
+        self.assertEqual(
+            manifest["relevant"],
+            ["test_fail.py", "test_pass.py", "test_timeout.py", "test_zero.py"],
+        )
+        self.assertEqual(
+            manifest["excluded"],
+            {
+                "test_expected.py": {
+                    "reason": "expected_fail",
+                    "first_error": "oracle boom",
+                },
+                "test_oracle.py": {"reason": "cpython_fail", "first_error": None},
+            },
+        )
+        self.assertEqual(baseline.relevant_counts(manifest), (4, 2))
+
+    def test_cmd_relevant_writes_manifest(self):
+        """Test cmd relevant writes the file and keeps names sorted."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "baseline.json"
+            source.write_text(
+                json.dumps(
+                    {
+                        "test_b.py": {"status": "hydro_pass"},
+                        "test_a.py": {"status": "hydro_fail"},
+                        "test_z.py": {"status": "expected_fail", "error": "x"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            output = root / "relevant.json"
+            code = baseline.cmd_relevant(source, output)
+            self.assertEqual(code, 0)
+            data = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(data["relevant"], ["test_a.py", "test_b.py"])
+            self.assertIn("test_z.py", data["excluded"])
+
+    def test_cmd_relevant_missing_baseline_is_error(self):
+        """Test a missing baseline reports an error."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            code = baseline.cmd_relevant(root / "absent.json", root / "out.json")
+            self.assertEqual(code, 2)
+
+    def test_load_relevant_tolerates_missing_file(self):
+        """Test load relevant returns an empty set when unreadable."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(baseline.load_relevant(Path(tmp) / "absent.json"), set())
+
+
 class CompareTests(unittest.TestCase):
     """Cover regression detection against the old compat file."""
 

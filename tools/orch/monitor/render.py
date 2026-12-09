@@ -48,6 +48,22 @@ def _alerts_text(state: dict) -> list[str]:
     return lines
 
 
+def _prompt_text(proc: dict) -> str:
+    """Return the prompt cell for one agent row, best effort."""
+    prompt = proc.get("prompt")
+    if isinstance(prompt, str) and prompt:
+        return prompt
+    if proc.get("interactive"):
+        transcript = proc.get("transcript_prompt")
+        session = proc.get("session")
+        if transcript:
+            return f"last user message: {transcript}"
+        if session:
+            return f"{session}: no readable transcript"
+        return "no recent transcript found"
+    return "<no prompt>"
+
+
 def _agents_text(state: dict) -> list[str]:
     """Render the agent process section of the text view."""
     agents = state.get("agents") or {}
@@ -56,10 +72,10 @@ def _agents_text(state: dict) -> list[str]:
     if not agents.get("available"):
         lines.append("  n/a (no /proc and no ps)")
     for proc in processes:
-        prompt = proc.get("prompt") or "<no prompt>"
         lines.append(
-            f"  pid {proc.get('pid')}  {proc.get('harness', '?'):<12}  "
-            f"{_text(proc.get('elapsed')):>8}  {_text(proc.get('cwd')):<24}  {prompt}"
+            f"  pid {proc.get('pid')}  {_text(proc.get('harness')):<18}  "
+            f"{_text(proc.get('elapsed')):>8}  {_text(proc.get('cwd')):<24}  "
+            f"{_prompt_text(proc)}"
         )
     tools = agents.get("tools") or {}
     if tools:
@@ -124,6 +140,30 @@ def _tasks_text(state: dict) -> list[str]:
     return lines
 
 
+def _now_text(state: dict) -> list[str]:
+    """Render the top "what is happening now" block of the text view."""
+    items = state.get("now") or []
+    if not items:
+        return []
+    lines = ["== NOW"]
+    for item in items:
+        lines.append(
+            f"  {_text(item.get('task'))} ({_text(item.get('harness'))}, "
+            f"{_text(item.get('round_text'))}, {_text(item.get('elapsed'))}): "
+            f"{_text(item.get('line'))}"
+        )
+    return lines
+
+
+def _tool_breakdown(stream: dict) -> str:
+    """Return the 'tool calls by name' header fragment."""
+    by_name = stream.get("tools_by_name") or []
+    if not by_name:
+        return ""
+    joined = ", ".join(f"{item.get('name')}={item.get('count')}" for item in by_name)
+    return f" ({joined})"
+
+
 def _streams_text(state: dict) -> list[str]:
     """Render the live activity section of the text view."""
     streams = state.get("streams") or []
@@ -133,14 +173,24 @@ def _streams_text(state: dict) -> list[str]:
     for stream in streams:
         stale = "  ** SILENT > 10 MIN — possibly stuck **" if stream.get("stale") else ""
         lines.append(
-            f"  {stream.get('name', '?')}  turns={stream.get('turns', 0)}  "
-            f"tools={stream.get('tools', 0)}  "
+            f"  {_text(stream.get('name'))}  {_text(stream.get('harness'))} "
+            f"{_text(stream.get('round_text'))}  turns={stream.get('turns', 0)}  "
+            f"tool calls={stream.get('tool_calls', 0)}{_tool_breakdown(stream)}  "
+            f"subagents {stream.get('subagents_started', 0)} started/"
+            f"{stream.get('subagents_finished', 0)} finished  "
+            f"files edited={stream.get('files_edited', 0)}  "
+            f"elapsed {_text(stream.get('elapsed'))}  "
             f"last event {_text(stream.get('silent_text'))} ago{stale}"
         )
         if stream.get("error"):
             lines.append(f"    error: {stream['error']}")
         for event in stream.get("events") or []:
             lines.append(f"    {event}")
+        blocks = stream.get("assistant_blocks") or []
+        if blocks:
+            lines.append("    last assistant text:")
+            for block in blocks:
+                lines.append(f"      {block[:400]}")
     return lines
 
 
@@ -251,6 +301,7 @@ def render_text(state: dict, show_all: bool = False) -> str:
         "",
     ]
     for section in (
+        _now_text,
         _alerts_text,
         _agents_text,
         _tasks_text,
@@ -302,20 +353,27 @@ def _html_agents(state: dict) -> str:
     if processes:
         rows = []
         for proc in processes:
+            age = proc.get("transcript_age")
             rows.append(
                 "<tr>"
                 f"<td>{_esc(proc.get('pid'))}</td>"
                 f"<td>{_esc(proc.get('harness'))}</td>"
                 f"<td>{_esc(proc.get('elapsed'))}</td>"
                 f"<td>{_esc(proc.get('cwd'))}</td>"
-                f"<td class=\"prompt\">{_esc(proc.get('prompt') or '<no prompt>')}</td>"
+                f"<td class=\"session\">{_esc(proc.get('session') or '–')}"
+                + (
+                    f'<div class="muted">updated {_esc(age)} ago</div>'
+                    if age
+                    else ""
+                )
+                + "</td>"
+                f"<td class=\"prompt\">{_esc(_prompt_text(proc))}</td>"
                 "</tr>"
             )
         parts.append(
             '<table><thead><tr><th>pid</th><th>harness</th>'
-            "<th>elapsed</th><th>cwd</th><th>prompt</th></tr></thead><tbody>"
-            + "".join(rows)
-            + "</tbody></table>"
+            "<th>elapsed</th><th>cwd</th><th>session</th><th>prompt</th>"
+            "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
         )
     tools = agents.get("tools") or {}
     if tools:
@@ -392,6 +450,64 @@ def _html_tasks(state: dict) -> str:
     return "".join(parts)
 
 
+def _html_now(state: dict) -> str:
+    """Render the top "what is happening now" banner HTML."""
+    items = state.get("now") or []
+    if not items:
+        return '<p class="muted">nothing running</p>'
+    rows = []
+    for item in items:
+        rows.append(
+            '<div class="now">'
+            f'<span class="tid">{_esc(item.get("task"))}</span> '
+            f'<span class="muted">({_esc(item.get("harness"))}, '
+            f'{_esc(item.get("round_text"))}, {_esc(item.get("elapsed"))})</span> '
+            f'<span class="now-line">{_esc(item.get("line"))}</span>'
+            "</div>"
+        )
+    return "".join(rows)
+
+
+def _html_stream_head(stream: dict) -> str:
+    """Render the statistics header of one stream card."""
+    stale = " stale" if stream.get("stale") else ""
+    by_name = stream.get("tools_by_name") or []
+    breakdown = " · ".join(
+        f"{item.get('name')} {item.get('count')}" for item in by_name
+    )
+    tool_text = f"tool calls {stream.get('tool_calls', 0)}"
+    if breakdown:
+        tool_text += f" ({breakdown})"
+    started = stream.get("subagents_started", 0)
+    finished = stream.get("subagents_finished", 0)
+    return (
+        f'<div class="stream-head"><b>{_esc(stream.get("name"))}</b>'
+        f'<span class="chip muted">{_esc(stream.get("harness"))}</span>'
+        f'<span class="chip muted">{_esc(stream.get("round_text"))}</span>'
+        f'<span class="muted">{_esc(tool_text)}</span>'
+        f'<span class="muted">turns {_esc(stream.get("turns", 0))}</span>'
+        f'<span class="muted">subagents {_esc(started)} started / '
+        f'{_esc(finished)} finished</span>'
+        f'<span class="muted">files edited {_esc(stream.get("files_edited", 0))}</span>'
+        f'<span class="muted">elapsed {_esc(stream.get("elapsed"))}</span>'
+        f'<span class="muted">last event '
+        f'<span class="age{stale}">{_esc(stream.get("silent_text"))} ago</span></span>'
+        "</div>"
+    )
+
+
+def _html_assistant_blocks(stream: dict) -> str:
+    """Render the last assistant text blocks, escaped and collapsible."""
+    blocks = stream.get("assistant_blocks") or []
+    if not blocks:
+        return ""
+    parts = ['<details class="blocks"><summary>last assistant text</summary>']
+    for block in blocks:
+        parts.append(f"<pre>{_esc(block)}</pre>")
+    parts.append("</details>")
+    return "".join(parts)
+
+
 def _html_streams(state: dict) -> str:
     """Render the live activity HTML."""
     streams = state.get("streams") or []
@@ -399,17 +515,11 @@ def _html_streams(state: dict) -> str:
         return '<p class="muted">n/a (no running tasks or --stream files)</p>'
     parts = []
     for stream in streams:
-        stale = " stale" if stream.get("stale") else ""
         parts.append('<div class="stream">')
-        parts.append(
-            f'<div class="stream-head"><b>{_esc(stream.get("name"))}</b>'
-            f'<span class="muted">turns {_esc(stream.get("turns", 0))} · '
-            f'tools {_esc(stream.get("tools", 0))} · last event '
-            f'<span class="age{stale}">{_esc(stream.get("silent_text"))} ago</span>'
-            "</span></div>"
-        )
+        parts.append(_html_stream_head(stream))
         if stream.get("error"):
             parts.append(f'<div class="error">{_esc(stream["error"])}</div>')
+        parts.append(_html_assistant_blocks(stream))
         parts.append('<ol class="events">')
         for event in stream.get("events") or []:
             parts.append(f"<li>{_esc(event)}</li>")
@@ -644,6 +754,27 @@ function renderAlerts(root, state) {
   }
 }
 
+function renderNow(root, state) {
+  const items = state.now || [];
+  if (!items.length) { add(root, 'p', 'muted', 'nothing running'); return; }
+  for (const item of items) {
+    const box = add(root, 'div', 'now');
+    add(box, 'span', 'tid', value(item.task));
+    add(box, 'span', 'muted', ' (' + value(item.harness) + ', ' + value(item.round_text) + ', ' + value(item.elapsed) + ') ');
+    add(box, 'span', 'now-line', value(item.line));
+  }
+}
+
+function promptText(proc) {
+  if (proc.prompt) return proc.prompt;
+  if (proc.interactive) {
+    if (proc.transcript_prompt) return 'last user message: ' + proc.transcript_prompt;
+    if (proc.session) return proc.session + ': no readable transcript';
+    return 'no recent transcript found';
+  }
+  return '<no prompt>';
+}
+
 function renderAgents(root, state) {
   const agents = state.agents || {};
   const processes = agents.processes || [];
@@ -652,7 +783,7 @@ function renderAgents(root, state) {
     const table = add(root, 'table');
     const head = add(table, 'thead');
     const row = add(head, 'tr');
-    for (const name of ['pid', 'harness', 'elapsed', 'cwd', 'prompt']) add(row, 'th', null, name);
+    for (const name of ['pid', 'harness', 'elapsed', 'cwd', 'session', 'prompt']) add(row, 'th', null, name);
     const body = add(table, 'tbody');
     for (const proc of processes) {
       const tr = add(body, 'tr');
@@ -660,7 +791,9 @@ function renderAgents(root, state) {
       add(tr, 'td', null, value(proc.harness));
       add(tr, 'td', null, value(proc.elapsed));
       add(tr, 'td', null, value(proc.cwd));
-      add(tr, 'td', 'prompt', proc.prompt || '<no prompt>');
+      const sessionCell = add(tr, 'td', 'session', proc.session || '–');
+      if (proc.transcript_age) add(sessionCell, 'div', 'muted', 'updated ' + proc.transcript_age + ' ago');
+      add(tr, 'td', 'prompt', promptText(proc));
     }
   }
   const tools = agents.tools || {};
@@ -731,9 +864,23 @@ function renderStreams(root, state) {
     const box = add(root, 'div', 'stream');
     const head = add(box, 'div', 'stream-head');
     add(head, 'b', null, value(stream.name));
-    const meta = add(head, 'span', 'muted', 'turns ' + value(stream.turns, '0') + ' · tools ' + value(stream.tools, '0') + ' · last event ');
+    add(head, 'span', 'chip muted', value(stream.harness));
+    add(head, 'span', 'chip muted', value(stream.round_text));
+    const byName = (stream.tools_by_name || []).map((item) => item.name + ' ' + item.count).join(' · ');
+    add(head, 'span', 'muted', 'tool calls ' + value(stream.tool_calls, '0') + (byName ? ' (' + byName + ')' : ''));
+    add(head, 'span', 'muted', 'turns ' + value(stream.turns, '0'));
+    add(head, 'span', 'muted', 'subagents ' + value(stream.subagents_started, '0') + ' started / ' + value(stream.subagents_finished, '0') + ' finished');
+    add(head, 'span', 'muted', 'files edited ' + value(stream.files_edited, '0'));
+    add(head, 'span', 'muted', 'elapsed ' + value(stream.elapsed));
+    const meta = add(head, 'span', 'muted', 'last event ');
     add(meta, 'span', 'age' + (stream.stale ? ' stale' : ''), value(stream.silent_text) + ' ago');
     if (stream.error) add(box, 'div', 'error', stream.error);
+    const blocks = stream.assistant_blocks || [];
+    if (blocks.length) {
+      const details = add(box, 'details', 'blocks');
+      add(details, 'summary', null, 'last assistant text');
+      for (const block of blocks) add(details, 'pre', null, block);
+    }
     const list = add(box, 'ol', 'events');
     for (const event of stream.events || []) add(list, 'li', null, event);
   }
@@ -1049,6 +1196,7 @@ function renderSystem(root, state) {
 }
 
 const SECTIONS = {
+  now: renderNow,
   agents: renderAgents,
   tasks: renderTasks,
   streams: renderStreams,
@@ -1183,6 +1331,15 @@ ul.tools { color: var(--muted); }
 .age.stale { color: var(--bad); font-weight: 700; }
 ol.events { margin: 4px 0; padding-left: 24px; color: var(--text); }
 ol.events li { white-space: pre-wrap; word-break: break-word; }
+#now { margin: 14px 0 0; }
+#now:empty { display: none; }
+.now { padding: 8px 12px; border-radius: 6px; margin: 6px 0; border: 1px solid var(--accent); background: rgba(88, 166, 255, .08); }
+.now .tid { font-weight: 700; color: var(--accent); }
+.now .now-line { color: var(--text); word-break: break-word; }
+td.session { color: var(--muted); }
+details.blocks { margin: 6px 0; }
+details.blocks summary { color: var(--muted); cursor: pointer; }
+details.blocks pre { margin: 4px 0 4px 16px; white-space: pre-wrap; word-break: break-word; color: var(--text); }
 #conn { margin-left: 8px; }
 #conn.bad { animation: pulse 1.6s infinite; }
 @keyframes pulse { 50% { opacity: .45; } }
@@ -1193,6 +1350,7 @@ ol.events li { white-space: pre-wrap; word-break: break-word; }
   <div><h1>hydro orch monitor</h1><div class="muted">__REPO__</div></div>
   <div id="meta"><span id="updated">last updated __UPDATED__</span> <span id="conn" class="chip ok">live</span></div>
 </header>
+<div id="now">__NOW__</div>
 <div id="banner">__BANNER__</div>
 <section><h2>Agents</h2><div id="agents">__AGENTS__</div></section>
 <section><h2>Dispatcher tasks</h2><div id="tasks">__TASKS__</div></section>
@@ -1213,6 +1371,7 @@ def render_page(state: dict) -> str:
     replacements = {
         "__REPO__": _esc(state.get("repo")),
         "__UPDATED__": _esc(state.get("generated")),
+        "__NOW__": _html_now(state),
         "__BANNER__": _html_alerts(state),
         "__AGENTS__": _html_agents(state),
         "__TASKS__": _html_tasks(state),
