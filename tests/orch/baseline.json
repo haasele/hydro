@@ -1,0 +1,3186 @@
+{
+  "test___all__.py": {
+    "error": "FAILED <_SubTest testMethod=>: 'sys' : in module _pydatetime",
+    "errors": null,
+    "failed": 71,
+    "ran": 1,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test__colorize.py": {
+    "error": "FAILED <__main__.TestTheme testMethod=test_copy_with>: AssertionError: <Theme object> != <Theme object>",
+    "errors": null,
+    "failed": 31,
+    "ran": 7,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test__interpchannels.py": {
+    "error": "error[HYD0103]: test.test__interpreters._run_output() takes 2 positional argument(s) but 3 were given",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test__interpreters.py": {
+    "error": "ModuleNotFoundError: /usr/lib/python3.14/lib-dynload/_interpreters.cpython-314-x86_64-linux-gnu.so: undefined symbol: _PyPickle_GetXIData",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test__locale.py": {
+    "error": "Ran 6 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test__opcode.py": {
+    "error": "Ran 7 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 7,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test__osx_support.py": {
+    "error": "Ran 16 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 16,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_abc.py": {
+    "error": "FAILED <__main__.TestLegacyAPI testMethod=test_abstractproperty_basics>: AssertionError: 'function' object has unexpected attribute \"__isabstractmethod__\"",
+    "errors": null,
+    "failed": 64,
+    "ran": 74,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_abstract_numbers.py": {
+    "error": "FAILED <__main__.TestNumbersDefaultMethods testMethod=test_complex>: AssertionError: True is not false",
+    "errors": null,
+    "failed": 5,
+    "ran": 7,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_android.py": {
+    "error": "Skipped: Android-specific",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_annotationlib.py": {
+    "error": "error[HYD0002]: starred expressions are not supported in Phase 1",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_apple.py": {
+    "error": "Skipped: Apple-specific",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_argparse.py": {
+    "error": "FAILED <__main__.TestAddSubparsers testMethod=test_alias_help>: AssertionError: 'usag[93 chars]     bar help\\n  COMMAND ...\\n    1          1[180 chars]lp\\n' != 'usag[93 chars]              bar help\\n\\noptions:\\n  -h, --he[223 chars]lp\\n'",
+    "errors": null,
+    "failed": 134,
+    "ran": 355,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_array.py": {
+    "error": "FAILED <__main__.MiscTest testMethod=test_array_is_sequence>: AssertionError: <array object> is not an instance of <class 'MutableSequence'>",
+    "errors": null,
+    "failed": 828,
+    "ran": 893,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_asdl_parser.py": {
+    "error": "Skipped: test irrelevant for an installed Python",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_asyncgen.py": {
+    "error": "FAILED <__main__.AsyncGenSyntaxTest testMethod=test_async_gen_syntax_01>: NotImplementedError: async def inside runtime-compiled source",
+    "errors": null,
+    "failed": 85,
+    "ran": 85,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_atexit.py": {
+    "error": "FAILED <__main__.GeneralTest testMethod=test_general>: AssertionError: script _test_atexit.py failed",
+    "errors": null,
+    "failed": 3,
+    "ran": 8,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_audit.py": {
+    "error": "FAILED <__main__.AuditTest testMethod=test_assert_unicode>: exit codes: 0 success, 1 user/program error, 2 internal/setup error",
+    "errors": null,
+    "failed": 25,
+    "ran": 30,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_augassign.py": {
+    "error": "FAILED <__main__.AugAssignTest testMethod=testCustomMethods1>: AssertionError: False is not true",
+    "errors": null,
+    "failed": 3,
+    "ran": 7,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_base64.py": {
+    "error": "FAILED <__main__.LegacyBase64TestCase testMethod=test_decode>: AssertionError: b'' != b'www.python.org'",
+    "errors": null,
+    "failed": 27,
+    "ran": 41,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_baseexception.py": {
+    "error": "FAILED <__main__.ExceptionClassTests testMethod=test_builtins_new_style>: TypeError: unittest.TestCase.assertIsSubclass() takes 3 to 4 arguments (2 given)",
+    "errors": null,
+    "failed": 2,
+    "ran": 11,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_bdb.py": {
+    "error": "FAILED <__main__.StateTestCase testMethod=test_down>: [('down',)]",
+    "errors": null,
+    "failed": 36,
+    "ran": 37,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_bigaddrspace.py": {
+    "error": "Ran 6 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_bigmem.py": {
+    "error": "FAILED <__main__.StrTest testMethod=test_unicode_repr_wide>: AssertionError: False is not true : 𝲺𝲺𝲺𝲺𝲺𝲺𝲺𝲺𝲺𝲺𝲺'",
+    "errors": null,
+    "failed": 7,
+    "ran": 61,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_binascii.py": {
+    "error": "error[HYD0103]: bytes.hex() takes 0 positional argument(s) (2 given)",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_binop.py": {
+    "error": "FAILED <__main__.RatTestCase testMethod=test_add>: AttributeError: 'Rat' object has no attribute '__num'",
+    "errors": null,
+    "failed": 9,
+    "ran": 12,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_bisect.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_bool.py": {
+    "error": "error[HYD0103]: bool() does not accept the keyword argument 'x'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_buffer.py": {
+    "error": "error[HYD0202]: bytes index must be int, not tuple",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_bufio.py": {
+    "error": "FAILED <__main__.CBufferSizeTest testMethod=test_nullpat>: OSError: unlink: No such file or directory (os error 2): '@test_1314351_tmpæ'",
+    "errors": null,
+    "failed": 4,
+    "ran": 4,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_build_details.py": {
+    "error": "error[HYD0103]: pathlib.Path() takes 0 to 1 argument(s) (4 given)",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_builtin.py": {
+    "error": "error[HYD0103]: map() does not accept the keyword argument 'strict'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_bytes.py": {
+    "error": "error[HYD0102]: unsupported operand type(s) for +: 'int' and 'str'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_bz2.py": {
+    "error": "AttributeError: 'generator' object has no attribute 'close'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_c_locale_coercion.py": {
+    "error": "Ran 6 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_calendar.py": {
+    "error": "FAILED <__main__.OutputTestCase testMethod=test_format>: + 1   2   3",
+    "errors": null,
+    "failed": 25,
+    "ran": 79,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_call.py": {
+    "error": "ImportError: /usr/lib/python3.14/lib-dynload/_testcapi.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyRun_InteractiveLoop",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_charmapcodec.py": {
+    "error": "FAILED <__main__.CharmapCodecTest testMethod=test_constructorx>: ModuleNotFoundError: No module named 'test.testcodec'",
+    "errors": null,
+    "failed": 4,
+    "ran": 4,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_class.py": {
+    "error": "error[HYD0102]: unsupported operand type(s) for -: 'None' and 'float'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_clinic.py": {
+    "error": "RuntimeError: /usr/lib/python3.14/lib-dynload/_testclinic.cpython-314-x86_64-linux-gnu.so: undefined symbol: _PyLong_UnsignedLong_Converter",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_cmath.py": {
+    "error": "AttributeError: module 'builtins' has no attribute 'complex'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_cmd.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_cmd_line.py": {
+    "error": "error[HYD0103]: run() got an unexpected keyword argument 'creationflags'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_cmd_line_script.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_code.py": {
+    "error": "error[HYD0201]: module '_testinternalcapi' has no attribute 'new_instruction_sequence'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_code_module.py": {
+    "error": "FAILED <__main__.TestInteractiveConsole testMethod=test_banner>: AttributeError: 'Namespace' object has no attribute 'InteractiveConsole'",
+    "errors": null,
+    "failed": 18,
+    "ran": 18,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codeccallbacks.py": {
+    "error": "FAILED <__main__.CodecCallbackTest testMethod=test_charmapencode>: AssertionError: b'abc' != b'AABBCC'",
+    "errors": null,
+    "failed": 103,
+    "ran": 44,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecencodings_cn.py": {
+    "error": "FAILED <__main__.Test_GB2312 testMethod=test_callback_None_index>: AttributeError: module '_codecs' has no attribute 'gb2312_encode'",
+    "errors": null,
+    "failed": 70,
+    "ran": 76,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecencodings_hk.py": {
+    "error": "FAILED <__main__.Test_Big5HKSCS testMethod=test_callback_None_index>: AttributeError: module '_codecs' has no attribute 'big5hkscs_encode'",
+    "errors": null,
+    "failed": 18,
+    "ran": 19,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecencodings_iso2022.py": {
+    "error": "FAILED <__main__.Test_ISO2022_JP testMethod=test_callback_None_index>: AttributeError: module '_codecs' has no attribute 'iso2022_jp_encode'",
+    "errors": null,
+    "failed": 89,
+    "ran": 95,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecencodings_jp.py": {
+    "error": "FAILED <__main__.Test_EUC_JIS_2004 testMethod=test_null_terminator>: AssertionError: b'\\xa5\\xd5\\xa5\\xeb\\xa1\\xbc\\xa5\\xc4\\x00' != b'\\xa5\\xd5\\xa5\\xeb\\xa1\\xbc\\x00'",
+    "errors": null,
+    "failed": 130,
+    "ran": 133,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecencodings_kr.py": {
+    "error": "FAILED <__main__.Test_CP949 testMethod=test_callback_None_index>: AttributeError: module '_codecs' has no attribute 'cp949_encode'",
+    "errors": null,
+    "failed": 54,
+    "ran": 57,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecencodings_tw.py": {
+    "error": "FAILED <__main__.Test_Big5 testMethod=test_callback_None_index>: AttributeError: module '_codecs' has no attribute 'big5_encode'",
+    "errors": null,
+    "failed": 18,
+    "ran": 19,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecmaps_cn.py": {
+    "error": "FAILED <__main__.TestGB2312Map testMethod=test_errorhandle>: ModuleNotFoundError: No module named 'urllib'",
+    "errors": null,
+    "failed": 9,
+    "ran": 9,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecmaps_hk.py": {
+    "error": "FAILED <__main__.TestBig5HKSCSMap testMethod=test_errorhandle>: ModuleNotFoundError: No module named 'urllib'",
+    "errors": null,
+    "failed": 3,
+    "ran": 3,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecmaps_jp.py": {
+    "error": "FAILED <__main__.TestCP932Map testMethod=test_errorhandle>: ModuleNotFoundError: No module named 'urllib'",
+    "errors": null,
+    "failed": 15,
+    "ran": 15,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecmaps_kr.py": {
+    "error": "FAILED <__main__.TestCP949Map testMethod=test_errorhandle>: ModuleNotFoundError: No module named 'urllib'",
+    "errors": null,
+    "failed": 9,
+    "ran": 9,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecmaps_tw.py": {
+    "error": "FAILED <__main__.TestBIG5Map testMethod=test_errorhandle>: ModuleNotFoundError: No module named 'urllib'",
+    "errors": null,
+    "failed": 6,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codecs.py": {
+    "error": "FAILED <__main__.UTF7Test testMethod=test_ascii>: AssertionError: b' +AC+AC+AC+AC+AC+AC+AC+AD+AD+AD+AD+AE+AF+AF+AF+AF+AG+AH+AH+AH' != b' !\"#$%&*;<=>@[]^_`{|}'",
+    "errors": null,
+    "failed": 401,
+    "ran": 290,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_codeop.py": {
+    "error": "FAILED <_SubTest testMethod=>: AssertionError: <code object <module> at 0x0, file '<input>', line 1> is not an instance of <class 'Module'>",
+    "errors": null,
+    "failed": 29,
+    "ran": 13,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_collections.py": {
+    "error": "error[HYD0002]: yield is not supported inside a lambda",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_colorsys.py": {
+    "error": "Ran 8 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 8,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_compare.py": {
+    "error": "FAILED <__main__.ComparisonFullTest testMethod=test_numbers>: AssertionError: False != True",
+    "errors": null,
+    "failed": 1,
+    "ran": 16,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_compile.py": {
+    "error": "error[HYD0201]: module '_testinternalcapi' has no attribute 'new_instruction_sequence'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_compileall.py": {
+    "error": "ImportError: /usr/lib/python3.14/lib-dynload/_testmultiphase.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyModule_Add",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_compiler_assemble.py": {
+    "error": "error[HYD0201]: module '_testinternalcapi' has no attribute 'new_instruction_sequence'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_compiler_codegen.py": {
+    "error": "error[HYD0201]: module '_testinternalcapi' has no attribute 'new_instruction_sequence'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_complex.py": {
+    "error": "error[HYD0201]: type 'complex' has no method '__getnewargs__'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_configparser.py": {
+    "error": "FAILED <__main__.CoverageOneHundredTestCase testMethod=test_duplicate_option_error>: Second tuple contains 16 additional elements.",
+    "errors": null,
+    "failed": 2517,
+    "ran": 383,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_contains.py": {
+    "error": "error[HYD0102]: 'in <str>' requires string left operand, not None",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_context.py": {
+    "error": "error[HYD0103]: Thread() got an unexpected keyword argument 'context'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_contextlib.py": {
+    "error": "FAILED <__main__.ContextManagerTestCase testMethod=test_nokeepref>: AssertionError: <A object> is not None",
+    "errors": null,
+    "failed": 34,
+    "ran": 91,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_contextlib_async.py": {
+    "error": "error[HYD0201]: module 'contextlib' has no attribute 'asynccontextmanager'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_copy.py": {
+    "error": "fatal runtime error: stack overflow, aborting",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_copyreg.py": {
+    "error": "FAILED <__main__.CopyRegTestCase testMethod=test_bool>: ModuleNotFoundError: No module named 'copy'",
+    "errors": null,
+    "failed": 1,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_coroutines.py": {
+    "error": "error[HYD0002]: for loop target must be a single name in Phase 2.0",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_cprofile.py": {
+    "error": "error[HYD0103]: bytes() does not accept the keyword argument 'encoding'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_crossinterp.py": {
+    "error": "error[HYD0201]: module 'sys' has no attribute 'is_finalizing'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_csv.py": {
+    "error": "error[HYD0103]: writer() got an unexpected keyword argument 'lineterminator'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_curses.py": {
+    "error": "FAILED <ErrorHolder description='setUpClass (__main__.TestCurses)'>: TypeError: Namespace.setupterm() got an unexpected keyword argument 'fd'",
+    "errors": null,
+    "failed": 11,
+    "ran": 17,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_datetime.py": {
+    "error": "TypeError: builtins.__object_init__() takes 0 to 1 arguments (2 given)",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_dbm.py": {
+    "error": "error[HYD0103]: skipUnless() does not accept keyword arguments",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_dbm_dumb.py": {
+    "error": "FAILED <__main__.DumbDBMTestCase testMethod=test_check_closed>: TypeError: chmod() argument must be a path string, not bytes",
+    "errors": null,
+    "failed": 28,
+    "ran": 26,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_dbm_gnu.py": {
+    "error": "FAILED <__main__.TestGdbm testMethod=test_bool_empty>: AttributeError: 'Namespace' object has no attribute 'open'",
+    "errors": null,
+    "failed": 37,
+    "ran": 19,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_dbm_ndbm.py": {
+    "error": "FAILED <__main__.DbmTestCase testMethod=test_bool_empty>: AssertionError: True is not false",
+    "errors": null,
+    "failed": 26,
+    "ran": 16,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_dbm_sqlite3.py": {
+    "error": "FAILED <__main__.CorruptDatabase testMethod=test_corrupt_force_new>: TypeError: Path.touch() got an unexpected keyword argument 'mode'",
+    "errors": null,
+    "failed": 31,
+    "ran": 30,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_decimal.py": {
+    "error": "error[HYD0103]: Thread() got an unexpected keyword argument 'context'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_decorators.py": {
+    "error": "FAILED <__main__.TestDecorators testMethod=test_classmethod>: AttributeError: 'classmethod' object has no attribute '__func__'",
+    "errors": null,
+    "failed": 4,
+    "ran": 16,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_defaultdict.py": {
+    "error": "FAILED <__main__.TestDefaultDict testMethod=test_keyerror_without_factory>: AssertionError: '(1,)' != (1,)",
+    "errors": null,
+    "failed": 10,
+    "ran": 13,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_deque.py": {
+    "error": "FAILED <__main__.TestSequence testMethod=test_truth>: AssertionError: <deque object> is not false",
+    "errors": null,
+    "failed": 72,
+    "ran": 81,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_descr.py": {
+    "error": "error[HYD0103]: classmethod() does not accept the keyword argument 'kw'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_descrtut.py": {
+    "error": "Hydro exited 0 but executed 0 tests",
+    "errors": null,
+    "failed": null,
+    "ran": 0,
+    "skipped": null,
+    "status": "zero_tests"
+  },
+  "test_devpoll.py": {
+    "error": "error[HYD0201]: module 'select' has no attribute 'devpoll'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_dict.py": {
+    "error": "error[HYD0103]: dict.update() takes 1 positional argument(s) (0 given)",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_dictcomps.py": {
+    "error": "FAILED <__main__.DictComprehensionTest testMethod=test_illegal_assignment>: AssertionError: SyntaxError not raised",
+    "errors": null,
+    "failed": 4,
+    "ran": 10,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_dictviews.py": {
+    "error": "Ran 16 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 16,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_difflib.py": {
+    "error": "AttributeError: 'str' object has no attribute 'expandtabs'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_dis.py": {
+    "error": "error[HYD0201]: module '_testinternalcapi' has no attribute 'new_instruction_sequence'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_docxmlrpc.py": {
+    "error": "AttributeError: module 'gzip' has no attribute 'GzipFile'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_dtrace.py": {
+    "error": "Skipped: CPython must be configured with the --with-dtrace option.",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_dynamic.py": {
+    "error": "FAILED <__main__.RebindBuiltinsTests testMethod=test_globals_shadow_builtins>: AssertionError: 3 != 7",
+    "errors": null,
+    "failed": 5,
+    "ran": 11,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_dynamicclassattribute.py": {
+    "error": "FAILED <__main__.PropertyTests testMethod=test_abstract_virtual>: AssertionError: TypeError not raised by ClassWithAbstractVirtualProperty",
+    "errors": null,
+    "failed": 2,
+    "ran": 12,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_eintr.py": {
+    "error": "FAILED <__main__.EINTRTests testMethod=test_all>: AssertionError: script _test_eintr.py failed",
+    "errors": null,
+    "failed": 1,
+    "ran": 1,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_embed.py": {
+    "error": "error[HYD0102]: type mismatch: str result used where list is expected",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_ensurepip.py": {
+    "error": "TypeError: unsupported operand type(s) for /: 'Traversable' and 'str'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_enum.py": {
+    "error": "AttributeError: 'function' object has no attribute '__str__'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_enumerate.py": {
+    "error": "TypeError: class base of 'MyEnum' must be a class object or None, got 'function'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_eof.py": {
+    "error": "FAILED <__main__.EOFTestCase testMethod=test_EOFS>: + unterminated triple-quoted string literal (detected at line 3) (<string>, line 1)",
+    "errors": null,
+    "failed": 6,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_epoll.py": {
+    "error": "FAILED <__main__.TestEPoll testMethod=test_add>: AssertionError: '[Errno 11] Resource temporarily unavailable' != 115",
+    "errors": null,
+    "failed": 7,
+    "ran": 10,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_errno.py": {
+    "error": "Ran 3 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 3,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_except_star.py": {
+    "error": "FAILED <__main__.TestBreakContinueReturnInExceptStarBlock testMethod=test_break_in_except_star>: AssertionError: SyntaxError not raised",
+    "errors": null,
+    "failed": 18,
+    "ran": 60,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_exception_group.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_exception_hierarchy.py": {
+    "error": "NameError: name '_make_map' is not defined",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_exception_variations.py": {
+    "error": "Ran 30 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 30,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_exceptions.py": {
+    "error": "error[HYD0102]: unsupported operand type(s) for +: 'list' and 'tuple'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_extcall.py": {
+    "error": "CPython oracle exited 1 while Hydro passed",
+    "errors": null,
+    "failed": null,
+    "ran": 0,
+    "skipped": null,
+    "status": "cpython_fail"
+  },
+  "test_external_inspection.py": {
+    "error": "error[HYD0201]: module 'asyncio' has no attribute 'taskgroups'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_faulthandler.py": {
+    "error": "error[HYD0201]: module 'faulthandler' has no attribute 'dump_traceback'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_fcntl.py": {
+    "error": "FAILED <__main__.TestFcntl testMethod=test_bad_fd>: OSError: unlink: No such file or directory (os error 2): '@test_1321891_tmpæ'",
+    "errors": null,
+    "failed": 8,
+    "ran": 12,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_file.py": {
+    "error": "FAILED <__main__.CAutoFileTests testMethod=testErrors>: AttributeError: 'BufferedWriter' object has no attribute 'isatty'",
+    "errors": null,
+    "failed": 36,
+    "ran": 36,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_file_eintr.py": {
+    "error": "FAILED <__main__.CTestFileIOSignalInterrupt testMethod=test_readall>: exit codes: 0 success, 1 user/program error, 2 internal/setup error",
+    "errors": null,
+    "failed": 18,
+    "ran": 18,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_filecmp.py": {
+    "error": "FAILED <__main__.DirCompareTestCase testMethod=test_dircmp_shallow_is_keyword_only>: AssertionError: \"dircmp\\.__init__\\(\\)\\ takes\\ from\\ 3\\ to\\ 5\\ positional\\ arguments\\ but\\ 6\\ were\\ given\" does not match \"dircmp.__init__() takes at most 5 positional argument(s) (5 given)\"",
+    "errors": null,
+    "failed": 29,
+    "ran": 16,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_fileinput.py": {
+    "error": "FAILED <__main__.FileInputTests testMethod=test_readline>: AssertionError: Read to end of file",
+    "errors": null,
+    "failed": 33,
+    "ran": 57,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_fileio.py": {
+    "error": "AttributeError: 'bytes' object has no attribute 'rsplit'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_fileutils.py": {
+    "error": "FAILED <__main__.PathTests testMethod=test_capi_normalize_path>: ModuleNotFoundError: No module named 'test.test_posixpath'",
+    "errors": null,
+    "failed": 1,
+    "ran": 1,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_finalization.py": {
+    "error": "FAILED <__main__.SimpleFinalizationTest testMethod=test_simple>: + [94169113207776]",
+    "errors": null,
+    "failed": 13,
+    "ran": 18,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_float.py": {
+    "error": "error[HYD0103]: float() does not accept the keyword argument 'x'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_flufl.py": {
+    "error": "FAILED <__main__.FLUFLTests testMethod=test_barry_as_bdfl>: SyntaxError: invalid syntax (<BDFL test>, line 2)",
+    "errors": null,
+    "failed": 4,
+    "ran": 4,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_fnmatch.py": {
+    "error": "Ran 24 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 24,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_fork1.py": {
+    "error": "FAILED <__main__.ForkTest testMethod=test_threaded_import_lock_fork>: AssertionError: process 1323119 exited with code 1, but exit code 42 is expected",
+    "errors": null,
+    "failed": 2,
+    "ran": 3,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_format.py": {
+    "error": "thread caused non-unwinding panic. aborting.",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_fractions.py": {
+    "error": "TypeError: class base of 'DummyFraction' must be a class object or None, got 'function'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_frame.py": {
+    "error": "FAILED <__main__.ClearTest testMethod=test_clear_executing>: AssertionError: RuntimeError not raised",
+    "errors": null,
+    "failed": 35,
+    "ran": 61,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_frozen.py": {
+    "error": "FAILED <__main__.TestFrozen testMethod=test_frozen>: ModuleNotFoundError: No module named '__hello__'",
+    "errors": null,
+    "failed": 3,
+    "ran": 3,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_fstring.py": {
+    "error": "error[HYD0001]: invalid syntax: f-string: expressions nested too deeply",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_ftplib.py": {
+    "error": "error[HYD0102]: bytes() argument 1 must be str, not function",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_funcattrs.py": {
+    "error": "FAILED <__main__.FunctionPropertiesTest testMethod=test___code__>: AssertionError: <code object c at 0x0, file '<hydro>', line 0> != <code object d at 0x0, file '<hydro>', line 0>",
+    "errors": null,
+    "failed": 29,
+    "ran": 38,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_functools.py": {
+    "error": "error[HYD0103]: partialmethod() got multiple values for argument 'func'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_gc.py": {
+    "error": "error[HYD0201]: module '_socket' has no attribute 'CAPI'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_generated_cases.py": {
+    "error": "FAILED <__main__.TestGeneratedAbstractCases testMethod=test_missing_override_failure>: ModuleNotFoundError: No module named 'parser'",
+    "errors": null,
+    "failed": 62,
+    "ran": 62,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_generator_stop.py": {
+    "error": "Ran 2 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 2,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_generators.py": {
+    "error": "error[HYD0002]: yield is not supported inside a lambda",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_genericalias.py": {
+    "error": "error[HYD0201]: module 'multiprocessing' has no attribute 'context'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_genericclass.py": {
+    "error": "FAILED <__main__.TestMROEntry testMethod=test_mro_entry_none>: + (<class 'object'>,)",
+    "errors": null,
+    "failed": 15,
+    "ran": 22,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_genericpath.py": {
+    "error": "FAILED <__main__.TestGenericTest testMethod=test_commonprefix>: TypeError: unittest.TestCase.assertStartsWith() takes 3 to 4 arguments (2 given)",
+    "errors": null,
+    "failed": 23,
+    "ran": 25,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_genexps.py": {
+    "error": "Hydro exited 0 but executed 0 tests",
+    "errors": null,
+    "failed": null,
+    "ran": 0,
+    "skipped": null,
+    "status": "zero_tests"
+  },
+  "test_getopt.py": {
+    "error": "FAILED <__main__.GetoptTests testMethod=test_getopt_error_str>: AssertionError: \"('option -a not recognized', 'a')\" != 'option -a not recognized'",
+    "errors": null,
+    "failed": 3,
+    "ran": 9,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_getpass.py": {
+    "error": "AttributeError: 'function' object has no attribute 'TEST_PREFIX'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_getpath.py": {
+    "error": "error[HYD0201]: module '_testinternalcapi' has no attribute 'get_getpath_codeobject'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_gettext.py": {
+    "error": "error[HYD0201]: module 'builtins' has no attribute 'gettext'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_glob.py": {
+    "error": "FAILED <__main__.GlobTests testMethod=test_escape>: AttributeError: module 'os' has no attribute 'supports_dir_fd'",
+    "errors": null,
+    "failed": 22,
+    "ran": 24,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_global.py": {
+    "error": "error[HYD0101]: unknown handler binding 'name_caught_exc_group'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_grammar.py": {
+    "error": "error[HYD0001]: invalid syntax: EOL while scanning string literal",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_graphlib.py": {
+    "error": "FAILED <__main__.TestTopologicalSort testMethod=test_static_order_does_not_change_with_the_hash_seed>: ---",
+    "errors": null,
+    "failed": 1,
+    "ran": 17,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_grp.py": {
+    "error": "FAILED <__main__.GroupDatabaseTestCase testMethod=test_errors>: TypeError: getgrgid() argument must be int, not int",
+    "errors": null,
+    "failed": 1,
+    "ran": 3,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_gzip.py": {
+    "error": "FAILED <__main__.TestCommandLine testMethod=test_compress_fast_best_are_exclusive>: AssertionError: b'error: argument --best: not allowed with argument --fast' not found in b'tea: unknown command \\'-X\\'\\n\\ntea 0.1.0\\n\\nusage:\\n  tea new <path> [--force]           create a project directory with a mi",
+    "errors": null,
+    "failed": 77,
+    "ran": 76,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_hash.py": {
+    "error": "TypeError: 'instance' object is not iterable",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_hashlib.py": {
+    "error": "error[HYD0103]: skipIf() does not accept keyword arguments",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_heapq.py": {
+    "error": "FAILED <__main__.TestModules testMethod=test_c_functions>:  : heapify",
+    "errors": null,
+    "failed": 21,
+    "ran": 68,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_hmac.py": {
+    "error": "error[HYD0201]: module '_sha2' has no attribute '_GIL_MINSIZE'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_html.py": {
+    "error": "FAILED <__main__.HtmlTests testMethod=test_unescape>:  : unescape('&#65') should have returned 'A'",
+    "errors": null,
+    "failed": 1,
+    "ran": 2,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_htmlparser.py": {
+    "error": "TypeError: class base of 'EventCollector' must be a class object or None, got 'function'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_http_cookiejar.py": {
+    "error": "error[HYD0102]: type mismatch: str result used where list is expected",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_http_cookies.py": {
+    "error": "AttributeError: 'str' object has no attribute 'expandtabs'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_httplib.py": {
+    "error": "FAILED <__main__.BasicTest testMethod=test_bad_status_repr>: AssertionError: \"BadStatusLine('')\" != 'BadStatusLine(\"\\'\\'\")'",
+    "errors": null,
+    "failed": 142,
+    "ran": 148,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_httpservers.py": {
+    "error": "AttributeError: module 'http.server' has no attribute 'SimpleHTTPRequestHandler'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_idle.py": {
+    "error": "TypeError: builtins.__object_init__() takes 0 to 1 arguments (2 given)",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_imaplib.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_index.py": {
+    "error": "FAILED <__main__.BaseTestCase testMethod=test_int_subclass_with_index>: AssertionError: 8 != 7",
+    "errors": null,
+    "failed": 15,
+    "ran": 55,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_int.py": {
+    "error": "error[HYD0201]: type 'int' has no method '__round__'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_int_literal.py": {
+    "error": "Ran 6 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_io.py": {
+    "error": "error[HYD0102]: bytes() argument must be an int, str or iterable of ints, not bytes",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_ioctl.py": {
+    "error": "error[HYD0102]: type mismatch: bytes result used where str is expected",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_ipaddress.py": {
+    "error": "FAILED <__main__.ComparisonTests testMethod=test_foreign_type_equality>: AssertionError: True != NotImplemented",
+    "errors": null,
+    "failed": 43,
+    "ran": 123,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_isinstance.py": {
+    "error": "fatal runtime error: stack overflow, aborting",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_iter.py": {
+    "error": "error[HYD0102]: cannot unpack function",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_iterlen.py": {
+    "error": "FAILED <__main__.TestDictKeys testMethod=test_immutable_during_iteration>: AssertionError: RuntimeError not raised by next",
+    "errors": null,
+    "failed": 14,
+    "ran": 22,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_itertools.py": {
+    "error": "error[HYD0103]: compress() does not accept keyword arguments",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_keyword.py": {
+    "error": "Ran 11 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 11,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_keywordonlyarg.py": {
+    "error": "error[HYD0103]: keywordonly_sum() got an unexpected keyword argument 'non_existing_arg'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_kqueue.py": {
+    "error": "error[HYD0201]: module 'select' has no attribute 'kqueue'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_largefile.py": {
+    "error": "FAILED <__main__.CLargeFileTest testMethod=test_lseek>: OSError: Bad file descriptor",
+    "errors": null,
+    "failed": 11,
+    "ran": 16,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_launcher.py": {
+    "error": "error[HYD0002]: module 'winreg' not found: not supported on the import search path",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_linecache.py": {
+    "error": "exit codes: 0 success, 1 user/program error, 2 internal/setup error",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_list.py": {
+    "error": "error[HYD0103]: list() does not accept the keyword argument 'sequence'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_listcomps.py": {
+    "error": "FAILED <_SubTest testMethod=>: AssertionError: -1 != 2 : x",
+    "errors": null,
+    "failed": 82,
+    "ran": 65,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_lltrace.py": {
+    "error": "Ran 3 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 3,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_locale.py": {
+    "error": "FAILED <__main__.TestEnUSNumberFormatting testMethod=test_currency>: TypeError: locale.currency() does not accept keyword arguments",
+    "errors": null,
+    "failed": 14,
+    "ran": 50,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_logging.py": {
+    "error": "error[HYD0102]: unsupported operand type(s) for +: 'bytes' and 'str'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_long.py": {
+    "error": "error[HYD0201]: type 'int' has no method 'is_integer'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_longexp.py": {
+    "error": "Ran 1 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 1,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_lzma.py": {
+    "error": "FAILED <__main__.CompressDecompressFunctionTestCase testMethod=test_bad_args>: AttributeError: module 'lzma' has no attribute 'compress'",
+    "errors": null,
+    "failed": 78,
+    "ran": 121,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_mailbox.py": {
+    "error": "error[HYD0201]: module 'sys' has no attribute '_clear_internal_caches'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_marshal.py": {
+    "error": "ImportError: /usr/lib/python3.14/lib-dynload/_testcapi.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyRun_InteractiveLoop",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_math.py": {
+    "error": "ModuleNotFoundError: No module named 'doctest'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_math_property.py": {
+    "error": "NameError: name 'hypothesis' is not defined",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_memoryio.py": {
+    "error": "FAILED <__main__.CBytesIOTest testMethod=test_bytes_array>: AssertionError: b'' != b'1234567890'",
+    "errors": null,
+    "failed": 114,
+    "ran": 145,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_memoryview.py": {
+    "error": "error[HYD0103]: memoryview() does not accept the keyword argument 'object'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_metaclass.py": {
+    "error": "Hydro exited 0 but executed 0 tests",
+    "errors": null,
+    "failed": null,
+    "ran": 0,
+    "skipped": null,
+    "status": "zero_tests"
+  },
+  "test_mimetypes.py": {
+    "error": "FAILED <__main__.CommandLineSubprocessTest testMethod=test_extension_flag>: ---",
+    "errors": null,
+    "failed": 33,
+    "ran": 46,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_minidom.py": {
+    "error": "FAILED <__main__.MinidomTest testMethod=testAAA>: ModuleNotFoundError: No module named 'xml.dom.expatbuilder'",
+    "errors": null,
+    "failed": 130,
+    "ran": 133,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_mmap.py": {
+    "error": "error[HYD0103]: bytes.find() takes 1 positional argument(s) (3 given)",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_modulefinder.py": {
+    "error": "FAILED <__main__.ModuleFinderTest testMethod=test_absolute_imports>: AttributeError: 'FileExistsError' object has no attribute 'errno'",
+    "errors": null,
+    "failed": 17,
+    "ran": 17,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_monitoring.py": {
+    "error": null,
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_msvcrt.py": {
+    "error": "error[HYD0002]: module '_winapi' not found: not supported on the import search path",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_multibytecodec.py": {
+    "error": "FAILED <__main__.Test_MultibyteCodec testMethod=test_codingspec>: OSError: unlink: No such file or directory (os error 2): '@test_1332411_tmpæ'",
+    "errors": null,
+    "failed": 34,
+    "ran": 38,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_multiprocessing_main_handling.py": {
+    "error": "AttributeError: module 'multiprocessing' has no attribute 'get_all_start_methods'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_named_expressions.py": {
+    "error": "FAILED <__main__.NamedExpressionInvalidTest testMethod=test_named_expression_invalid_06>: AssertionError: \"cannot use assignment expressions with tuple\" does not match \"invalid syntax (<string>, line 1)\"",
+    "errors": null,
+    "failed": 85,
+    "ran": 74,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_netrc.py": {
+    "error": "FAILED <__main__.NetrcTestCase testMethod=test_security>: OSError: No such file or directory (os error 2): '/home/lh/.netrc'",
+    "errors": null,
+    "failed": 1,
+    "ran": 24,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_ntpath.py": {
+    "error": "error[HYD0103]: run() got an unexpected keyword argument 'creationflags'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_nturl2path.py": {
+    "error": "FAILED <__main__.NTURL2PathTest testMethod=test_basic>: AttributeError: 'Namespace' object has no attribute 'pathname2url'",
+    "errors": null,
+    "failed": 6,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_numeric_tower.py": {
+    "error": "FAILED <__main__.HashTest testMethod=test_binary_floats>: AssertionError: 789884501011471202 != 112290397174992503 : got different hashes for 0.0 and Decimal('0')",
+    "errors": null,
+    "failed": 6,
+    "ran": 9,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_opcache.py": {
+    "error": "error[HYD0103]: InitTakesArg() missing 1 required positional argument: 'arg'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_opcodes.py": {
+    "error": "FAILED <__main__.OpcodeTest testMethod=test_modulo_of_string_subclasses>: TypeError: not all arguments converted during string formatting",
+    "errors": null,
+    "failed": 1,
+    "ran": 8,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_openpty.py": {
+    "error": "Ran 1 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 1,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_operator.py": {
+    "error": "FAILED <__main__.PyOperatorTestCase testMethod=test_attrgetter_signature>: AssertionError: '(arg1, /, *args)' != '(attr, /, *attrs)'",
+    "errors": null,
+    "failed": 122,
+    "ran": 112,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_optimizer.py": {
+    "error": "FAILED <__main__.TestRareEventCounters testMethod=test_builtin_dict>: AssertionError: 1 != 0",
+    "errors": null,
+    "failed": 4,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_optparse.py": {
+    "error": "FAILED <__main__.TestMatchAbbrev testMethod=test_match_abbrev_error>: '''('--f', ['--fie', '--foo', '--foz'])'''",
+    "errors": null,
+    "failed": 150,
+    "ran": 154,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_ordered_dict.py": {
+    "error": "FAILED <__main__.PurePythonOrderedDictTests testMethod=test_abc>: AssertionError: OrderedDict() is not an instance of <class 'MutableMapping'>",
+    "errors": null,
+    "failed": 182,
+    "ran": 272,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_os.py": {
+    "error": "error[HYD0103]: call() got an unexpected keyword argument 'creationflags'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_osx_env.py": {
+    "error": "Ran 1 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 1,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_patma.py": {
+    "error": "ModuleNotFoundError: No module named 'pyperf'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_pdb.py": {
+    "error": "error[HYD0201]: module 'asyncio.events' has no attribute '_set_event_loop_policy'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_peepholer.py": {
+    "error": "error[HYD0201]: module '_testinternalcapi' has no attribute 'new_instruction_sequence'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_pep646_syntax.py": {
+    "error": "Hydro exited 0 but executed 0 tests",
+    "errors": null,
+    "failed": null,
+    "ran": 0,
+    "skipped": null,
+    "status": "zero_tests"
+  },
+  "test_perf_profiler.py": {
+    "error": "Skipped: perf trampoline profiling not supported",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_perfmaps.py": {
+    "error": null,
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_pickle.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_picklebuffer.py": {
+    "error": "error[HYD0103]: pickle.PickleBuffer() takes 1 argument(s) (0 given)",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_pickletools.py": {
+    "error": "AttributeError: 'str' object has no attribute 'expandtabs'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_pkg.py": {
+    "error": "FAILED <__main__.TestPkg testMethod=test_2>: ModuleNotFoundError: No module named 't2'",
+    "errors": null,
+    "failed": 6,
+    "ran": 8,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_pkgutil.py": {
+    "error": "ImportError: /usr/lib/python3.14/lib-dynload/_testmultiphase.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyModule_Add",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_platform.py": {
+    "error": "error[HYD0201]: module 'sys' has no attribute '_git'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_plistlib.py": {
+    "error": "Ran 71 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 71,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_poll.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_popen.py": {
+    "error": "FAILED <__main__.PopenTest testMethod=test_popen>: RuntimeError: waitpid: No child processes (os error 10)",
+    "errors": null,
+    "failed": 1,
+    "ran": 5,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_poplib.py": {
+    "error": "error[HYD0102]: bytes() argument 1 must be str, not function",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_positional_only_arg.py": {
+    "error": "error[HYD0103]: global_pos_only_f() missing 2 required positional arguments: 'a' and 'b'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_posix.py": {
+    "error": "error[HYD0201]: module 'posix' has no attribute 'sched_getscheduler'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_posixpath.py": {
+    "error": "error[HYD0201]: module 'posix' has no attribute '_path_splitroot_ex'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_pow.py": {
+    "error": "FAILED <__main__.PowTest testMethod=test_big_exp>: TypeError: 'int' object cannot be interpreted as an integer",
+    "errors": null,
+    "failed": 2,
+    "ran": 7,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_pprint.py": {
+    "error": "FAILED <__main__.QueryTestCase testMethod=test_bytes_wrap>: + b''",
+    "errors": null,
+    "failed": 35,
+    "ran": 45,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_print.py": {
+    "error": "FAILED <__main__.TestPrint testMethod=test_print>: +",
+    "errors": null,
+    "failed": 7,
+    "ran": 9,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_profile.py": {
+    "error": "FAILED <__main__.ProfileTest testMethod=test_calling_conventions>:         1    0.000    0.000    0.000    0.000 profile:0(max([0]))",
+    "errors": null,
+    "failed": 14,
+    "ran": 7,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_property.py": {
+    "error": "TypeError: class base of 'PropertySub' must be a class object or None, got 'function'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_pstats.py": {
+    "error": "FAILED <__main__.StatsTestCase testMethod=test_get_stats_profile>: AttributeError: '_lsprof.Profiler' object has no attribute 'create_stats'",
+    "errors": null,
+    "failed": 6,
+    "ran": 13,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_pty.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_pulldom.py": {
+    "error": "FAILED <__main__.PullDOMTestCase testMethod=test_expandItem>: AssertionError: No \"title\" element detected in SMALL_SAMPLE!",
+    "errors": null,
+    "failed": 7,
+    "ran": 11,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_pwd.py": {
+    "error": "FAILED <__main__.PwdTest testMethod=test_errors>: TypeError: getpwuid() argument must be int, not int",
+    "errors": null,
+    "failed": 1,
+    "ran": 3,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_py_compile.py": {
+    "error": "FAILED <__main__.PyCompileTestsWithSourceEpoch testMethod=test_bad_coding>: AssertionError: '/home/lh/Documents/GitHub/private/haasele/hydro/.hydro/cpython/Python-3.14.9/Lib/test/tokenizedata/__pycache__/bad_coding2.cpython-314.pyc' is not None",
+    "errors": null,
+    "failed": 12,
+    "ran": 34,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_pyclbr.py": {
+    "error": "ImportError: /usr/lib/python3.14/lib-dynload/_testmultiphase.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyModule_Add",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_pyexpat.py": {
+    "error": "fatal runtime error: stack overflow, aborting",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_queue.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_quopri.py": {
+    "error": "FAILED <__main__.QuopriTestCase testMethod=test_scriptdecode>: + [\"Here's a bunch of special \", '', '¡¢£¤¥¦§¨©', 'ª«¬­®¯°±²³', '´µ¶·¸¹º»¼½¾', '¿ÀÁÂÃÄÅÆ', 'ÇÈÉÊËÌÍÎÏ', 'ÐÑÒÓÔÕÖ×', 'ØÙÚÛÜÝÞß', 'àáâãäåæç', 'èéêëìíîï', 'ðñòóôõö÷', 'øùúûüýþÿ', '', 'characters... have fun!']",
+    "errors": null,
+    "failed": 2,
+    "ran": 11,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_raise.py": {
+    "error": "FAILED <__main__.TestCause testMethod=test_class_cause>: AssertionError: <class 'KeyError'> is not an instance of <class 'KeyError'>",
+    "errors": null,
+    "failed": 13,
+    "ran": 37,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_random.py": {
+    "error": "FAILED <__main__.MersenneTwister_TestBasicOps testMethod=test_autoseed>: AttributeError: 'Random' object has no attribute 'getstate'",
+    "errors": null,
+    "failed": 89,
+    "ran": 116,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_range.py": {
+    "error": "error[HYD0103]: range() takes 1 to 3 positional arguments (0 given)",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_re.py": {
+    "error": "FAILED <__main__.ReTests testMethod=test_ASSERT_NOT_mark_bug>: + (None,)",
+    "errors": null,
+    "failed": 418,
+    "ran": 166,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_readline.py": {
+    "error": "AttributeError: module 'readline' has no attribute '_READLINE_VERSION'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_regrtest.py": {
+    "error": "error[HYD0002]: module '_overlapped' not found: not supported on the import search path",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_remote_pdb.py": {
+    "error": "Skipped: remote debugging is disabled",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_repl.py": {
+    "error": "FAILED <__main__.TestInteractiveInterpreter testMethod=test_asyncio_repl_is_ok>: exit codes: 0 success, 1 user/program error, 2 internal/setup error",
+    "errors": null,
+    "failed": 16,
+    "ran": 18,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_reprlib.py": {
+    "error": "AttributeError: 'function' object has no attribute '__module__'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_resource.py": {
+    "error": "FAILED <__main__.ResourceTest testMethod=test_fsize_ismax>: AssertionError: -1 != None",
+    "errors": null,
+    "failed": 13,
+    "ran": 13,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_richcmp.py": {
+    "error": "error[HYD0102]: unsupported operand type(s) for >=: 'str' and 'int'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_rlcompleter.py": {
+    "error": "FAILED <__main__.TestRlcompleter testMethod=test_global_matches>: 'CompleteMe()'",
+    "errors": null,
+    "failed": 9,
+    "ran": 11,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_robotparser.py": {
+    "error": "FAILED <__main__.UserAgentWildcardTest testMethod=test_bad_urls>: AttributeError: 'StringIO' object has no attribute 'readlines'",
+    "errors": null,
+    "failed": 140,
+    "ran": 139,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_runpy.py": {
+    "error": "error[HYD0201]: module 'runpy' has no attribute '_run_code'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_sax.py": {
+    "error": "FAILED <__main__.ParseTest testMethod=test_parseString_bytes>: NotImplementedError: weakref.proxy of a non-callable object is not supported by this runtime",
+    "errors": null,
+    "failed": 140,
+    "ran": 192,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_sched.py": {
+    "error": "FAILED <__main__.TestCase testMethod=test_args_kwargs>: TypeError: '<' not supported between instances of 'Event' and 'Event'",
+    "errors": null,
+    "failed": 14,
+    "ran": 11,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_scope.py": {
+    "error": "FAILED <__main__.ScopeTests testMethod=testClassNamespaceOverridesClosure>: AssertionError: 42 != 43",
+    "errors": null,
+    "failed": 14,
+    "ran": 41,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_script_helper.py": {
+    "error": "FAILED <__main__.TestScriptHelper testMethod=test_assert_python_failure_raises>: AssertionError: AssertionError not raised",
+    "errors": null,
+    "failed": 8,
+    "ran": 10,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_secrets.py": {
+    "error": "Ran 11 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 11,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_select.py": {
+    "error": "FAILED <__main__.SelectTestCase testMethod=test_disallow_instantiation>: AssertionError: \"cannot create 'select\\.poll' instances\" does not match \"cannot create 'poll' instances\"",
+    "errors": null,
+    "failed": 3,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_selectors.py": {
+    "error": "FAILED <__main__.DefaultSelectorTestCase testMethod=test_close>: AttributeError: 'socket' object has no attribute 'close'",
+    "errors": null,
+    "failed": 49,
+    "ran": 117,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_set.py": {
+    "error": "error[HYD0102]: unhashable type: 'set'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_setcomps.py": {
+    "error": "FAILED <_SubTest testMethod=>: AttributeError: 'StackSummary' object has no attribute 'append'",
+    "errors": null,
+    "failed": 3,
+    "ran": 1,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_shelve.py": {
+    "error": "error[HYD0103]: skipUnless() does not accept keyword arguments",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_shlex.py": {
+    "error": "FAILED <__main__.ShlexTest testMethod=testCompat>: AttributeError: 'deque' object has no attribute 'popleft'",
+    "errors": null,
+    "failed": 163,
+    "ran": 45,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_shutil.py": {
+    "error": "error[HYD0201]: module 'shutil' has no attribute 'make_archive'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_signal.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_site.py": {
+    "error": "FAILED <__main__.ImportSideEffectTests testMethod=test_customization_modules_on_startup>: AssertionError: 'EXECUTED_sitecustomize' not found in ''",
+    "errors": null,
+    "failed": 32,
+    "ran": 43,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_slice.py": {
+    "error": "FAILED <__main__.SliceTest testMethod=test_cycle>: AssertionError: <myobj object> is not None",
+    "errors": null,
+    "failed": 5,
+    "ran": 11,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_smtplib.py": {
+    "error": "error[HYD0102]: bytes() argument 1 must be str, not function",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_smtpnet.py": {
+    "error": "FAILED <__main__.SmtpTest testMethod=test_connect_host_port_starttls>: TypeError: SocketIO.readline() takes at most 0 positional argument(s) (1 given)",
+    "errors": null,
+    "failed": 8,
+    "ran": 8,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_socket.py": {
+    "error": "error[HYD0201]: module 'socket' has no attribute 'IOCTL_VM_SOCKETS_GET_LOCAL_CID'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_socketserver.py": {
+    "error": "FAILED <__main__.ErrorHandlerTest testMethod=test_forking_not_handled>: - Error handled",
+    "errors": null,
+    "failed": 35,
+    "ran": 27,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_sort.py": {
+    "error": "FAILED <__main__.TestBugs testMethod=test_bug453523>: AssertionError: ValueError not raised by sort",
+    "errors": null,
+    "failed": 8,
+    "ran": 21,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_source_encoding.py": {
+    "error": "FAILED <__main__.MiscSourceEncodingTest testMethod=test_20731>: AssertionError: 2 != 0",
+    "errors": null,
+    "failed": 86,
+    "ran": 94,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_ssl.py": {
+    "error": "error[HYD0201]: module 'ssl' has no attribute 'TLSVersion'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_stable_abi_ctypes.py": {
+    "error": "ImportError: /usr/lib/python3.14/lib-dynload/_testcapi.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyRun_InteractiveLoop",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_startfile.py": {
+    "error": "error[HYD0201]: module 'os' has no attribute 'path'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_stat.py": {
+    "error": "OSError: [Errno 97] Address family not supported by protocol",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_statistics.py": {
+    "error": "AttributeError: 'str' object has no attribute 'expandtabs'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_str.py": {
+    "error": "error[HYD0102]: unsupported operand type(s) for +: 'int' and 'str'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_strftime.py": {
+    "error": "Ran 4 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 4,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_string_literals.py": {
+    "error": "FAILED <__main__.TestLiterals testMethod=test_file_utf_8_error>: AssertionError: SyntaxError not raised by check_encoding",
+    "errors": null,
+    "failed": 14,
+    "ran": 20,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_stringprep.py": {
+    "error": "FAILED <__main__.StringprepTests testMethod=test>: AssertionError: False is not true",
+    "errors": null,
+    "failed": 1,
+    "ran": 1,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_strptime.py": {
+    "error": "KeyError: 'H'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_strtod.py": {
+    "error": "FAILED <__main__.StrtodTests testMethod=test_bigcomp>: AttributeError: 'float' object has no attribute 'hex'",
+    "errors": null,
+    "failed": 7,
+    "ran": 9,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_struct.py": {
+    "error": "FAILED <__main__.StructTest testMethod=test__struct_reference_cycle_cleaned_up>: AssertionError: <module '_struct'> is not None : _struct module was not garbage collected",
+    "errors": null,
+    "failed": 5,
+    "ran": 44,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_structseq.py": {
+    "error": "FAILED <__main__.StructSeqTest testMethod=test_constructor_with_duplicate_fields>: AssertionError: \"got\\ duplicate\\ or\\ unexpected\\ field\\ name\\(s\\)\" does not match \"class constructor does not support keyword arguments\"",
+    "errors": null,
+    "failed": 25,
+    "ran": 25,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_subclassinit.py": {
+    "error": "FAILED <__main__.Test testMethod=test_errors>: AssertionError: TypeError not raised",
+    "errors": null,
+    "failed": 7,
+    "ran": 17,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_subprocess.py": {
+    "error": "error[HYD0103]: check_output() got an unexpected keyword argument 'stdout'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_sundry.py": {
+    "error": "FAILED <__main__.TestUntestedModules testMethod=test_untested_modules_can_be_imported>: SyntaxError: relative import with no known parent package",
+    "errors": null,
+    "failed": 1,
+    "ran": 1,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_super.py": {
+    "error": "error[HYD0101]: no binding for nonlocal '__class__' found",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_support.py": {
+    "error": "error[HYD0102]: unsupported operand type(s) for -: 'None' and 'float'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_symtable.py": {
+    "error": "AttributeError: 'NoneType' object has no attribute 'get_children'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_syntax.py": {
+    "error": "FAILED <__main__.SyntaxErrorTestCase testMethod=test_assign_call>: AssertionError: compile() did not raise SyntaxError",
+    "errors": null,
+    "failed": 37,
+    "ran": 47,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_sys.py": {
+    "error": "error[HYD0201]: module 'builtins' has no attribute '_'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_sys_setprofile.py": {
+    "error": "FAILED <__main__.TestGetProfile testMethod=test_setget>: AssertionError: None is not <function fn>",
+    "errors": null,
+    "failed": 27,
+    "ran": 29,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_sys_settrace.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_sysconfig.py": {
+    "error": "error[HYD0201]: module 'sys' has no attribute 'abiflags'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_syslog.py": {
+    "error": "FAILED <__main__.Test testMethod=test_openlog>: AssertionError: UnicodeEncodeError not raised by openlog",
+    "errors": null,
+    "failed": 8,
+    "ran": 12,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_tabnanny.py": {
+    "error": null,
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_tarfile.py": {
+    "error": "AttributeError: module 'gzip' has no attribute 'GzipFile'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_tcl.py": {
+    "error": "FAILED <__main__.TclTest testMethod=testCall>: TypeError: cannot create '_tkinter.tkapp' instances",
+    "errors": null,
+    "failed": 43,
+    "ran": 49,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_tempfile.py": {
+    "error": "FAILED <__main__.TestTemporaryFile testMethod=test_unexpected_error>: AssertionError: KeyboardInterrupt not raised",
+    "errors": null,
+    "failed": 82,
+    "ran": 121,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_termios.py": {
+    "error": "FAILED <__main__.TestFunctions testMethod=test_tcdrain>: TypeError: expected str, bytes or os.PathLike object, not int",
+    "errors": null,
+    "failed": 19,
+    "ran": 21,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_textwrap.py": {
+    "error": "Ran 68 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 68,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_thread.py": {
+    "error": "error[HYD0201]: module '_thread' has no attribute 'stack_size'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_thread_local_bytecode.py": {
+    "error": "Ran 6 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_threadedtempfile.py": {
+    "error": "Ran 1 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 1,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_threading.py": {
+    "error": "error[HYD0201]: module '_thread' has no attribute 'error'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_threading_local.py": {
+    "error": "AttributeError: module '_thread' has no attribute '_local'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_threadsignals.py": {
+    "error": "OK",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_time.py": {
+    "error": "error[HYD0201]: module 'time' has no attribute 'clock_gettime'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_timeit.py": {
+    "error": "FAILED <__main__.TestTimeit testMethod=test_autorange>: RuntimeError: timeit statement source strings are not supported (no runtime compiler); pass a callable",
+    "errors": null,
+    "failed": 35,
+    "ran": 41,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_timeout.py": {
+    "error": "FAILED <__main__.CreationTestCase testMethod=testRangeCheck>: AttributeError: 'socket' object has no attribute 'settimeout'",
+    "errors": null,
+    "failed": 9,
+    "ran": 14,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_tokenize.py": {
+    "error": "FAILED <__main__.GenerateTokensTest testMethod=test_async>: \"    NEWLINE    '\\\\n'          (1, 5) (1, 6)\"",
+    "errors": null,
+    "failed": 77,
+    "ran": 132,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_trace.py": {
+    "error": "FAILED <__main__.TestLineCounts testMethod=test_linear_methods>: AssertionError: {} != {('/home/lh/Documents/GitHub/private/haase[64 chars]): 1}",
+    "errors": null,
+    "failed": 30,
+    "ran": 27,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_traceback.py": {
+    "error": "error[HYD0103]: traceback.format_exception() missing required positional argument 'exc'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_tracemalloc.py": {
+    "error": "error[HYD0201]: module '_testinternalcapi' has no attribute '_PyTraceMalloc_GetTraceback'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_tstring.py": {
+    "error": "FAILED <__main__.TestTString testMethod=test_conversions>: AssertionError: None != ''",
+    "errors": null,
+    "failed": 35,
+    "ran": 17,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_ttk_textonly.py": {
+    "error": "FAILED <__main__.InternalFunctionsTest testMethod=test_tclobj_to_py>: AssertionError: (<MockStateSpec object>, 'val') != [('a', 'b', 'val')]",
+    "errors": null,
+    "failed": 2,
+    "ran": 13,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_tty.py": {
+    "error": "FAILED <__main__.TestTty testMethod=test_cfmakecbreak>: TypeError: expected str, bytes or os.PathLike object, not int",
+    "errors": null,
+    "failed": 4,
+    "ran": 4,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_tuple.py": {
+    "error": "error[HYD0103]: tuple() does not accept the keyword argument 'sequence'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_turtle.py": {
+    "error": "FAILED <__main__.TestTurtleScreen testMethod=test_save_raises_if_file_found>: AssertionError: \"The\\ file\\ '/tmp/tmpwgt0xtga/some_file\\.ps'\\ already\\ exists\\.\\ To\\ overwrite\\ it\\ use\\ the\\ 'overwrite=True'\\ argument\\ of\\ the\\ save\\ function\\.\" does not match \"The file '/tmp/tmpwgt0xtga/some_file.ps' ",
+    "errors": null,
+    "failed": 58,
+    "ran": 56,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_type_aliases.py": {
+    "error": "TypeError: Only generic type aliases are subscriptable",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_type_annotations.py": {
+    "error": null,
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_type_cache.py": {
+    "error": "ImportError: /usr/lib/python3.14/lib-dynload/_testcapi.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyRun_InteractiveLoop",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_type_comments.py": {
+    "error": "FAILED <__main__.TypeCommentTests testMethod=test_asynccomp>: NotImplementedError: ast.parse(type_comments=True) is not supported in Hydro",
+    "errors": null,
+    "failed": 17,
+    "ran": 18,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_type_params.py": {
+    "error": "error[HYD0001]: invalid syntax: invalid syntax. Got unexpected token '='",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_typechecks.py": {
+    "error": "FAILED <__main__.TypeChecksTest testMethod=testIsInstanceBuiltin>: AttributeError: 'function' object has no attribute 'mro'",
+    "errors": null,
+    "failed": 3,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_types.py": {
+    "error": "FAILED <__main__.TypesTests testMethod=test_call_unbound_crash>: ---",
+    "errors": null,
+    "failed": 103,
+    "ran": 128,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_typing.py": {
+    "error": "error[HYD0002]: starred expressions are not supported in Phase 1",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_ucn.py": {
+    "error": "FAILED <__main__.UnicodeNamesTest testMethod=test_aliases>: + Ƣ",
+    "errors": null,
+    "failed": 12,
+    "ran": 18,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_unary.py": {
+    "error": "Ran 6 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 6,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_unicode_file.py": {
+    "error": "Ran 2 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 2,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_unicode_file_functions.py": {
+    "error": "FAILED <__main__.UnicodeFileTests testMethod=test_failures>: OSError: No such file or directory (os error 2): 'not_@test_1360946_tmpæ/1_abc'",
+    "errors": null,
+    "failed": 15,
+    "ran": 30,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_unicode_identifiers.py": {
+    "error": "FAILED <__main__.PEP3131Test testMethod=test_invalid>: AssertionError: expected exception didn't occur",
+    "errors": null,
+    "failed": 3,
+    "ran": 3,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_unicodedata.py": {
+    "error": "error[HYD0201]: module 'unicodedata' has no attribute 'mirrored'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_univnewlines.py": {
+    "error": "Skipped: This Python does not have universal newline support",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_unpack.py": {
+    "error": "CPython oracle exited 1 while Hydro passed",
+    "errors": null,
+    "failed": null,
+    "ran": 1,
+    "skipped": null,
+    "status": "cpython_fail"
+  },
+  "test_unpack_ex.py": {
+    "error": "CPython oracle exited 1 while Hydro passed",
+    "errors": null,
+    "failed": null,
+    "ran": 0,
+    "skipped": null,
+    "status": "cpython_fail"
+  },
+  "test_unparse.py": {
+    "error": "FAILED <__main__.UnparseTestCase testMethod=test_empty_set>: AssertionError: <class 'Dict'> is not <class 'Set'>",
+    "errors": null,
+    "failed": 855,
+    "ran": 79,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_urllib.py": {
+    "error": "FAILED <__main__.urlopen_HttpTests testMethod=test_url_error_stringified>: + <urlopen error sixseven>",
+    "errors": null,
+    "failed": 97,
+    "ran": 106,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_urllib2.py": {
+    "error": "FAILED <__main__.HandlerTests testMethod=test_basic_auth>: AssertionError: filter ('Basic Auth Realm was unquoted', UserWarning) did not catch any warning",
+    "errors": null,
+    "failed": 68,
+    "ran": 84,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_urllib2_localnet.py": {
+    "error": "FAILED <__main__.BasicAuthTests testMethod=test_basic_auth_httperror>: AttributeError: 'function' object has no attribute '__init__'",
+    "errors": null,
+    "failed": 40,
+    "ran": 21,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_urllib2net.py": {
+    "error": "FAILED <__main__.CloseSocketTest testMethod=test_close>: AttributeError: 'NoneType' object has no attribute 'closed'",
+    "errors": null,
+    "failed": 18,
+    "ran": 16,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_urllib_response.py": {
+    "error": "FAILED <__main__.TestResponse testMethod=test_addclosehook>: AttributeError: module 'socket' has no attribute 'close'",
+    "errors": null,
+    "failed": 4,
+    "ran": 4,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_urllibnet.py": {
+    "error": "FAILED <__main__.urlopenNetworkTests testMethod=test_info>: AssertionError: <http.client.HTTPMessage object> is not an instance of <class 'Message'> : object returned by 'info' is not an instance of email.message.Message",
+    "errors": null,
+    "failed": 6,
+    "ran": 12,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_urlparse.py": {
+    "error": "error[HYD0102]: type mismatch: bytes result used where str is expected",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_userdict.py": {
+    "error": "FAILED <__main__.UserDictTest testMethod=test_bool>: AssertionError: False is not true",
+    "errors": null,
+    "failed": 21,
+    "ran": 28,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_userlist.py": {
+    "error": "FAILED <__main__.UserListTest testMethod=test_exhausted_iterator>: 9",
+    "errors": null,
+    "failed": 40,
+    "ran": 54,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_userstring.py": {
+    "error": "error[HYD0102]: unsupported operand type(s) for +: 'int' and 'str'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_utf8_mode.py": {
+    "error": "FAILED <__main__.UTF8ModeTests testMethod=test_cmd_line>: ---",
+    "errors": null,
+    "failed": 12,
+    "ran": 12,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_utf8source.py": {
+    "error": "FAILED <__main__.PEP3120Test testMethod=test_badsyntax>: AssertionError: expected exception didn't occur",
+    "errors": null,
+    "failed": 1,
+    "ran": 3,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_uuid.py": {
+    "error": "AttributeError: 'function' object has no attribute 'object'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_venv.py": {
+    "error": "FAILED <__main__.BasicTest testMethod=test_activate_shell_script_has_no_dos_newlines>: AttributeError: module 'sysconfig' has no attribute '_get_python_version_abi'",
+    "errors": null,
+    "failed": 34,
+    "ran": 42,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_wait3.py": {
+    "error": "FAILED <__main__.Wait3Test testMethod=test_wait>: TypeError: catch_warnings() got an unexpected keyword argument 'category'",
+    "errors": null,
+    "failed": 1,
+    "ran": 2,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_wait4.py": {
+    "error": "FAILED <__main__.Wait4Test testMethod=test_wait>: TypeError: catch_warnings() got an unexpected keyword argument 'category'",
+    "errors": null,
+    "failed": 1,
+    "ran": 1,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_wave.py": {
+    "error": "FAILED <__main__.WavePCM8Test testMethod=test_incompleted_write>: OSError: file not open for reading",
+    "errors": null,
+    "failed": 87,
+    "ran": 88,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_weakref.py": {
+    "error": "error[HYD0103]: C() missing 1 required positional argument: 'parent'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_weakset.py": {
+    "error": "FAILED <__main__.TestWeakSet testMethod=test_clear>: AssertionError: <WeakSet object> != <WeakSet object>",
+    "errors": null,
+    "failed": 29,
+    "ran": 46,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_webbrowser.py": {
+    "error": "FAILED <__main__.ImportTest testMethod=test_environment_preferred>: + chromium",
+    "errors": null,
+    "failed": 43,
+    "ran": 58,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_winapi.py": {
+    "error": "ModuleNotFoundError: No module named '_winapi'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_winconsoleio.py": {
+    "error": "error[HYD0002]: module '_testconsole' not found: not supported on the import search path",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_winreg.py": {
+    "error": "error[HYD0002]: module 'winreg' not found: not supported on the import search path",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_winsound.py": {
+    "error": "ModuleNotFoundError: No module named 'winsound'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_with.py": {
+    "error": "FAILED <__main__.FailureTestCase testMethod=testAssignmentToNoneError>: AssertionError: SyntaxError not raised by shouldRaiseSyntaxError",
+    "errors": null,
+    "failed": 41,
+    "ran": 54,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_wmi.py": {
+    "error": "ModuleNotFoundError: No module named '_wmi'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_wsgiref.py": {
+    "error": "AttributeError: module 'http.server' has no attribute 'HTTPSServer'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_xml_dom_minicompat.py": {
+    "error": "FAILED <__main__.NodeListTestCase testMethod=test_nodelist_length>: AssertionError: <property object> != 2",
+    "errors": null,
+    "failed": 8,
+    "ran": 11,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_xml_dom_xmlbuilder.py": {
+    "error": null,
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_xml_etree.py": {
+    "error": "AttributeError: 'function' object has no attribute '__hash__'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_xml_etree_c.py": {
+    "error": "ModuleNotFoundError: No module named 'test.test_xml_etree'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_xmlrpc.py": {
+    "error": "AttributeError: module 'gzip' has no attribute 'GzipFile'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_xpickle.py": {
+    "error": "AttributeError: 'tuple' object has no attribute 'major'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_xxlimited.py": {
+    "error": "TypeError: PyType_FromSpec: type 'xxlimited.Str' cannot use 'str' as a base (only instance types can be bases)",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "expected_fail"
+  },
+  "test_xxtestfuzz.py": {
+    "error": "ImportError: /usr/lib/python3.14/lib-dynload/_xxtestfuzz.cpython-314-x86_64-linux-gnu.so: undefined symbol: Py_CompileStringExFlags",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_yield_from.py": {
+    "error": "Ran 43 test(s)",
+    "errors": null,
+    "failed": null,
+    "ran": 43,
+    "skipped": null,
+    "status": "hydro_pass"
+  },
+  "test_zipapp.py": {
+    "error": "FAILED <__main__.ZipAppTest testMethod=test_content_of_copied_archive>: TypeError: tuple indices must be integers or slices, not instance",
+    "errors": null,
+    "failed": 30,
+    "ran": 36,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_zipfile64.py": {
+    "error": "FAILED <__main__.TestsWithSourceFile testMethod=testStored>: TypeError: tuple indices must be integers or slices, not instance",
+    "errors": null,
+    "failed": 6,
+    "ran": 4,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_zipimport.py": {
+    "error": "FAILED <__main__.UncompressedZipImportTestCase testMethod=test2038MTime>: ValueError: Can't close the ZIP file while there is an open writing handle on it. Close the writing handle before closing the zip.",
+    "errors": null,
+    "failed": 44,
+    "ran": 91,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_zipimport_support.py": {
+    "error": "AttributeError: module 'importlib.abc' has no attribute 'MetaPathFinder'",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  },
+  "test_zlib.py": {
+    "error": "Hydro timed out after 120s",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "timeout"
+  },
+  "test_zstd.py": {
+    "error": "error[HYD0103]: get_param_bounds() does not accept keyword arguments",
+    "errors": null,
+    "failed": null,
+    "ran": null,
+    "skipped": null,
+    "status": "hydro_fail"
+  }
+}

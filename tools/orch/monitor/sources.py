@@ -1,0 +1,989 @@
+"""Read-only data collection for the orchestration monitor."""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+ORCH_REL = Path(".hydro/orch")
+OFFICIAL_REL = Path(".hydro/official/results.jsonl")
+BASELINE_REL = Path("tests/orch/baseline.json")
+
+AGENT_NAMES = {"omp", "cmd", "commandcode", "command-code", "opencode", "opencode.exe"}
+HARNESS_TITLES = {"command-code": "cmd", "commandcode": "cmd"}
+INTERPRETERS = {"node", "bun", "deno", "python", "python3", "python3.14"}
+TOOL_NAMES = ("cargo", "rustc", "cpython_triage.py")
+TOOL_START_TYPES = {
+    "tool_execution_start",
+    "tool_queued",
+    "tool_call",
+    "tool_use",
+    "tool_start",
+}
+STATUS_RANK = {
+    "hydro_pass": 0,
+    "cpython_fail": 1,
+    "expected_fail": 2,
+    "timeout": 3,
+    "hydro_fail": 4,
+}
+
+TAIL_BYTES = 256 * 1024
+LAST_EVENTS = 12
+LEDGER_LINES = 20
+RECENT_OFFICIAL = 5
+SILENCE_SECONDS = 10 * 60
+MEM_ALERT_MB = 4000
+GIT_TTL_SECONDS = 2.0
+CMD_TIMEOUT = 5.0
+
+_GIT_CACHE: dict[str, tuple[float, dict]] = {}
+_GIT_LOCK = threading.Lock()
+
+
+def find_repo_root(override: str | None = None) -> Path | None:
+    """Find the repository root from an override, environment or git."""
+    candidate = override or os.environ.get("HYDRO_ORCH_REPO")
+    if candidate:
+        path = Path(candidate).expanduser().resolve()
+        return path if path.is_dir() else None
+    try:
+        cwd = Path.cwd()
+    except OSError:
+        cwd = Path(__file__).resolve().parent
+    starts = [Path(__file__).resolve().parent, cwd]
+    for start in starts:
+        output = run_command(["git", "rev-parse", "--show-toplevel"], start)
+        if output and output.strip():
+            return Path(output.strip()).resolve()
+    return None
+
+
+def run_command(argv: list[str], cwd: Path | None = None) -> str | None:
+    """Run one subprocess with a hard timeout and return stdout or None."""
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            timeout=CMD_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def fmt_duration(seconds: object) -> str:
+    """Format a duration compactly: 12s, 4m07s, 2h05m."""
+    number = _number(seconds)
+    if number is None:
+        return "n/a"
+    total = max(0, int(round(number)))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def local_timestamp() -> str:
+    """Return the current local time as ISO 8601 with an explicit offset."""
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _number(value: object) -> float | None:
+    """Return a float for non-boolean int/float values, else None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _cost_text(value: object) -> str:
+    """Format a cost value as dollars or n/a."""
+    number = _number(value)
+    return f"${number:.4f}" if number is not None else "n/a"
+
+
+def read_json(path: Path) -> dict | None:
+    """Read a JSON object from a file, returning None on any problem."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        data = json.loads(text)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def read_jsonl_text(text: str) -> list[dict]:
+    """Parse NDJSON text into dicts, skipping malformed or non-object lines."""
+    items: list[dict] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            value = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            items.append(value)
+    return items
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    """Read an NDJSON file into dicts, tolerating truncation and bad lines."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return read_jsonl_text(text)
+
+
+def tail_text(path: Path, limit: int = TAIL_BYTES) -> str:
+    """Return the last limit bytes of a file, dropping a partial first line."""
+    target = Path(path)
+    size = target.stat().st_size
+    with target.open("rb") as handle:
+        if size <= limit:
+            return handle.read().decode("utf-8", "replace")
+        handle.seek(size - limit)
+        data = handle.read(limit)
+    text = data.decode("utf-8", "replace")
+    newline = text.find("\n")
+    return text[newline + 1 :] if newline >= 0 else ""
+
+
+def _mtime(path: Path) -> float:
+    """Return a file mtime, or 0 when it cannot be read."""
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def git_snapshot(repo: Path) -> dict:
+    """Return a briefly cached summary of the repository git state."""
+    key = str(repo)
+    now = time.monotonic()
+    with _GIT_LOCK:
+        cached = _GIT_CACHE.get(key)
+        if cached is not None and now - cached[0] < GIT_TTL_SECONDS:
+            return cached[1]
+    data = _collect_git(repo)
+    with _GIT_LOCK:
+        _GIT_CACHE[key] = (now, data)
+    return data
+
+
+def _collect_git(repo: Path) -> dict:
+    """Collect branch, head, commits, status, diffstat and orch branches."""
+    data = {
+        "ok": False,
+        "branch": None,
+        "head": None,
+        "subject": None,
+        "commits": [],
+        "modified": None,
+        "untracked": None,
+        "diffstat": None,
+        "orch_branches": [],
+    }
+    branch = run_command(["git", "rev-parse", "--abbrev-ref", "HEAD"], repo)
+    if branch is None:
+        return data
+    data["ok"] = True
+    data["branch"] = branch.strip()
+    head = run_command(["git", "log", "-1", "--format=%h %s", "HEAD"], repo)
+    if head and head.strip():
+        parts = head.strip().split(" ", 1)
+        data["head"] = parts[0]
+        data["subject"] = parts[1] if len(parts) > 1 else ""
+    log = run_command(["git", "log", "-8", "--format=%h %s", "HEAD"], repo)
+    data["commits"] = [line for line in (log or "").splitlines() if line.strip()]
+    status = run_command(
+        ["git", "--no-optional-locks", "status", "--porcelain"], repo
+    )
+    if status is not None:
+        lines = [line for line in status.splitlines() if line.strip()]
+        untracked = sum(1 for line in lines if line.startswith("??"))
+        data["untracked"] = untracked
+        data["modified"] = len(lines) - untracked
+    diff = run_command(
+        ["git", "--no-optional-locks", "diff", "--stat"], repo
+    )
+    if diff is not None:
+        lines = [line for line in diff.splitlines() if line.strip()]
+        data["diffstat"] = lines[-1].strip() if lines else "no changes"
+    refs = run_command(
+        [
+            "git",
+            "for-each-ref",
+            "refs/heads/orch",
+            "--format=%(refname:short)%09%(subject)",
+        ],
+        repo,
+    )
+    for line in (refs or "").splitlines():
+        name, _, subject = line.partition("\t")
+        if name.strip():
+            data["orch_branches"].append(
+                {"name": name.strip(), "subject": subject.strip()}
+            )
+    return data
+
+
+_WORKTREE_CACHE: dict[str, tuple[float, list[str]]] = {}
+
+
+def git_worktrees(repo: Path | None) -> list[Path]:
+    """Return the repository root and every linked git worktree root."""
+    if repo is None:
+        return []
+    key = str(repo)
+    now = time.monotonic()
+    with _GIT_LOCK:
+        cached = _WORKTREE_CACHE.get(key)
+        if cached is not None and now - cached[0] < GIT_TTL_SECONDS:
+            return [Path(item) for item in cached[1]]
+    roots = [Path(repo)]
+    output = run_command(["git", "worktree", "list", "--porcelain"], repo)
+    for line in (output or "").splitlines():
+        if line.startswith("worktree "):
+            candidate = line[len("worktree ") :].strip()
+            if candidate:
+                roots.append(Path(candidate))
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if str(resolved) not in seen:
+            seen.add(str(resolved))
+            unique.append(resolved)
+    with _GIT_LOCK:
+        _WORKTREE_CACHE[key] = (now, [str(item) for item in unique])
+    return unique
+
+
+def _within(path: str | Path, root: Path) -> bool:
+    """Return True when path resolves inside root."""
+    try:
+        Path(path).resolve().relative_to(root)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def process_relevant(argv: list[str], cwd: str | None, roots: list[Path]) -> bool:
+    """Return True when a process belongs to this repository or its worktrees."""
+    for arg in argv:
+        lowered = arg.lower()
+        if "daemon" in lowered or "worker" in lowered:
+            return False
+    if not roots:
+        return True
+    if cwd and any(_within(cwd, root) for root in roots):
+        return True
+    texts = [str(root) for root in roots]
+    return any(text in arg for arg in argv for text in texts)
+
+
+def _read_proc_cwd(pid: str) -> str | None:
+    """Read one process working directory from /proc, or None."""
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def _cwd_display(cwd: str | None, repo: Path | None) -> str:
+    """Render a working directory relative to the repository root."""
+    if not cwd:
+        return "n/a"
+    if repo is None:
+        return cwd
+    try:
+        relative = Path(cwd).resolve().relative_to(Path(repo).resolve())
+    except (OSError, ValueError):
+        return cwd
+    return str(relative) or "."
+
+
+def _read_proc_argv(pid: str) -> list[str]:
+    """Read one process command line from /proc."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return []
+    if not raw:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def _read_proc_elapsed(pid: str, uptime: float) -> float | None:
+    """Compute one process's elapsed seconds from /proc/<pid>/stat."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        ticks = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        return None
+    closing = stat.rfind(")")
+    if closing < 0:
+        return None
+    fields = stat[closing + 2 :].split()
+    try:
+        start_ticks = int(fields[19])
+    except (IndexError, ValueError):
+        return None
+    return max(0.0, uptime - start_ticks / ticks)
+
+
+def parse_etime(text: str) -> float | None:
+    """Parse a ps etime value such as 1-02:03:04 into seconds."""
+    text = text.strip()
+    days = 0
+    if "-" in text:
+        day_part, text = text.split("-", 1)
+        try:
+            days = int(day_part)
+        except ValueError:
+            days = 0
+    try:
+        numbers = [int(piece) for piece in text.split(":")]
+    except ValueError:
+        return None
+    if len(numbers) == 3:
+        hours, minutes, seconds = numbers
+    elif len(numbers) == 2:
+        hours = 0
+        minutes, seconds = numbers
+    elif len(numbers) == 1:
+        hours = minutes = 0
+        seconds = numbers[0]
+    else:
+        return None
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def _extract_prompt(argv: list[str]) -> str | None:
+    """Extract a short prompt from a harness command line, best effort."""
+    candidate = None
+    for index, arg in enumerate(argv):
+        if arg in ("-p", "--print"):
+            if index + 1 < len(argv):
+                following = argv[index + 1]
+                if following and not following.startswith("-"):
+                    candidate = following
+            break
+        if arg.startswith("--print="):
+            candidate = arg[len("--print=") :]
+            break
+    if candidate is None and len(argv) > 1 and not argv[-1].startswith("-"):
+        candidate = argv[-1]
+    if candidate is None:
+        return None
+    text = " ".join(candidate.split())
+    return text[:100] or None
+
+
+def _harness_name(argv: list[str]) -> str | None:
+    """Return the harness name for a process command line, if it is one."""
+    if not argv:
+        return None
+    base = Path(argv[0]).name
+    if base in AGENT_NAMES:
+        return HARNESS_TITLES.get(base, base)
+    if base in INTERPRETERS and len(argv) > 1:
+        for arg in argv[1:]:
+            if arg.startswith("-"):
+                continue
+            for segment in Path(arg).parts:
+                if segment in AGENT_NAMES:
+                    return HARNESS_TITLES.get(segment, segment)
+            break
+    return None
+
+
+def _record_process(
+    argv: list[str],
+    pid: int,
+    elapsed: float | None,
+    processes: list[dict],
+    tools: dict,
+    roots: list[Path],
+    repo: Path | None,
+    cwd: str | None,
+) -> None:
+    """Classify one process into the agents or compiler-tools bucket."""
+    harness = _harness_name(argv)
+    base = Path(argv[0]).name if argv else ""
+    if harness is not None:
+        if not process_relevant(argv, cwd, roots):
+            return
+        processes.append(
+            {
+                "pid": pid,
+                "harness": harness,
+                "elapsed_seconds": elapsed,
+                "elapsed": fmt_duration(elapsed),
+                "prompt": _extract_prompt(argv),
+                "cwd": _cwd_display(cwd, repo),
+            }
+        )
+        return
+    tool = base if base in tools else None
+    if tool is None:
+        for arg in argv[1:]:
+            piece = Path(arg).name
+            if piece in tools:
+                tool = piece
+                break
+    if tool is None:
+        return
+    info = tools[tool]
+    info["count"] += 1
+    longest = info["longest"]
+    if elapsed is not None and (longest is None or elapsed > longest):
+        info["longest"] = elapsed
+
+
+def scan_agents(repo: Path | None = None) -> dict:
+    """Scan /proc (or ps) for repository agent processes and compiler counts."""
+    processes: list[dict] = []
+    tools = {name: {"count": 0, "longest": None} for name in TOOL_NAMES}
+    roots = git_worktrees(repo)
+    available = Path("/proc/self/cmdline").is_file()
+    if available:
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            entries = []
+        try:
+            uptime = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+        except (OSError, ValueError, IndexError):
+            uptime = None
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            argv = _read_proc_argv(entry)
+            if not argv:
+                continue
+            elapsed = _read_proc_elapsed(entry, uptime) if uptime is not None else None
+            _record_process(
+                argv,
+                int(entry),
+                elapsed,
+                processes,
+                tools,
+                roots,
+                repo,
+                _read_proc_cwd(entry),
+            )
+    else:
+        output = run_command(["ps", "-eo", "pid,etime,args"])
+        for line in (output or "").splitlines()[1:]:
+            parts = line.split(None, 2)
+            if len(parts) < 3 or not parts[0].isdigit():
+                continue
+            argv = parts[2].split()
+            if not argv:
+                continue
+            _record_process(
+                argv,
+                int(parts[0]),
+                parse_etime(parts[1]),
+                processes,
+                tools,
+                roots,
+                repo,
+                None,
+            )
+    for info in tools.values():
+        info["longest_text"] = fmt_duration(info["longest"])
+    processes.sort(key=lambda item: item.get("elapsed_seconds") or 0.0, reverse=True)
+    return {"available": available, "processes": processes, "tools": tools}
+
+
+def summarize_result(dir_name: str, result: dict) -> dict:
+    """Build one compact task record from a result.json payload."""
+    stages = []
+    for stage in result.get("stages") or []:
+        if isinstance(stage, dict):
+            stages.append(
+                {
+                    "stage": str(stage.get("stage", "?")),
+                    "status": str(stage.get("status", "?")),
+                    "duration_text": fmt_duration(stage.get("duration_seconds")),
+                }
+            )
+    error = result.get("error")
+    return {
+        "id": str(result.get("task") or dir_name),
+        "title": str(result.get("title") or ""),
+        "status": str(result.get("status") or "error"),
+        "rounds": result.get("rounds"),
+        "duration": fmt_duration(result.get("duration_seconds")),
+        "cost_usd": _number(result.get("cost_usd")),
+        "cost_text": _cost_text(result.get("cost_usd")),
+        "stages": stages,
+        "error": " ".join(str(error).split())[:200] if error else None,
+        "created_at": result.get("created_at"),
+    }
+
+
+def summarize_ledger(entry: dict) -> dict:
+    """Build one compact ledger record for rendering."""
+    failed = entry.get("gate_failed")
+    if isinstance(failed, list):
+        failed_list = [str(stage) for stage in failed if isinstance(stage, str)]
+    else:
+        failed_list = []
+    return {
+        "ts": str(entry.get("ts") or "")[:19],
+        "task": str(entry.get("task") or "?"),
+        "title": str(entry.get("title") or ""),
+        "status": str(entry.get("status") or "?"),
+        "rounds": entry.get("rounds"),
+        "duration": fmt_duration(entry.get("duration_seconds")),
+        "cost_text": _cost_text(entry.get("cost_usd")),
+        "gate_failed": failed_list,
+    }
+
+
+def _output_files(directory: Path) -> list[Path]:
+    """Return a task directory's harness output files, oldest first."""
+    try:
+        files = [path for path in directory.glob("*.out.jsonl") if path.is_file()]
+    except OSError:
+        return []
+    return sorted(files, key=_mtime)
+
+
+def collect_tasks(repo: Path) -> dict:
+    """Collect dispatcher results, running tasks and recent ledger lines."""
+    base = Path(repo) / ORCH_REL
+    data = {"available": base.is_dir(), "results": [], "running": [], "ledger": []}
+    if not base.is_dir():
+        return data
+    try:
+        directories = sorted(entry for entry in base.iterdir() if entry.is_dir())
+    except OSError:
+        directories = []
+    for directory in directories:
+        result = read_json(directory / "result.json")
+        if result is not None:
+            if str(result.get("status") or "") == "running":
+                outputs = _output_files(directory)
+                entry = summarize_result(directory.name, result)
+                entry["stream"] = str(outputs[-1]) if outputs else None
+                data["running"].append(entry)
+            else:
+                data["results"].append(summarize_result(directory.name, result))
+            continue
+        outputs = _output_files(directory)
+        if outputs:
+            data["running"].append(
+                {
+                    "id": directory.name,
+                    "status": "running",
+                    "stream": str(outputs[-1]),
+                }
+            )
+    ledger = [summarize_ledger(entry) for entry in read_jsonl(base / "ledger.jsonl")]
+    data["ledger"] = ledger[-LEDGER_LINES:]
+    return data
+
+
+def normalize_event(event: dict) -> dict:
+    """Unwrap the cmd event envelope when one is present."""
+    if event.get("type") == "event" and isinstance(event.get("event"), dict):
+        return event["event"]
+    return event
+
+
+def _flatten_text(value: object, depth: int = 0) -> str:
+    """Extract readable text from an arbitrary event payload."""
+    if depth > 4 or value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        if isinstance(value.get("text"), str):
+            return value["text"]
+        for key in ("content", "message", "delta", "command", "description"):
+            if key in value:
+                text = _flatten_text(value[key], depth + 1)
+                if text:
+                    return text
+        return ""
+    if isinstance(value, list):
+        pieces = [_flatten_text(item, depth + 1) for item in value]
+        return " ".join(piece for piece in pieces if piece)
+    return ""
+
+
+def _event_text(event: dict) -> str:
+    """Return the first readable text payload of one event."""
+    for key in (
+        "args",
+        "input",
+        "text",
+        "delta",
+        "error",
+        "content",
+        "result",
+        "message",
+        "finalText",
+        "assistantMessageEvent",
+        "partialResult",
+    ):
+        text = _flatten_text(event.get(key))
+        if text:
+            return text
+    return ""
+
+
+def summarize_event(event: dict) -> str:
+    """Render one event as a short single line."""
+    etype = str(event.get("type") or "?")
+    tool = event.get("toolName") or event.get("tool") or event.get("name")
+    text = _event_text(event)
+    parts = [etype]
+    if isinstance(tool, str) and tool:
+        parts.append(tool)
+    if text:
+        parts.append(" ".join(text.split())[:120])
+    return " ".join(parts)
+
+
+def analyze_stream(name: str, path: Path) -> dict:
+    """Tail one harness output file and summarize its events."""
+    info = {
+        "name": name,
+        "path": str(path),
+        "turns": 0,
+        "tools": 0,
+        "event_count": 0,
+        "events": [],
+        "silent_seconds": None,
+        "silent_text": "n/a",
+        "stale": False,
+        "error": None,
+    }
+    target = Path(path)
+    try:
+        stat = target.stat()
+    except OSError as exc:
+        info["error"] = str(exc)
+        return info
+    age = max(0.0, time.time() - stat.st_mtime)
+    info["silent_seconds"] = round(age, 1)
+    info["silent_text"] = fmt_duration(age)
+    info["stale"] = age > SILENCE_SECONDS
+    try:
+        text = tail_text(target)
+    except OSError as exc:
+        info["error"] = str(exc)
+        return info
+    events = [normalize_event(event) for event in read_jsonl_text(text)]
+    info["event_count"] = len(events)
+    highest_turn = 0
+    for event in events:
+        etype = event.get("type")
+        if etype == "turn_start":
+            info["turns"] += 1
+        elif etype in TOOL_START_TYPES:
+            info["tools"] += 1
+        turn_number = event.get("turnNumber")
+        if isinstance(turn_number, int) and not isinstance(turn_number, bool):
+            highest_turn = max(highest_turn, turn_number)
+    info["turns"] = max(info["turns"], highest_turn)
+    info["events"] = [summarize_event(event) for event in events[-LAST_EVENTS:]]
+    return info
+
+
+def collect_streams(repo: Path | None, running: list[dict], extra: list[Path]) -> list[dict]:
+    """Analyze running task outputs and extra --stream files."""
+    streams: list[dict] = []
+    seen: set[str] = set()
+    for task in running:
+        raw = task.get("stream")
+        if not raw:
+            continue
+        path = Path(raw)
+        key = str(path.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        streams.append(analyze_stream(str(task.get("id") or path.name), path))
+    base = Path(repo) if repo is not None else Path.cwd()
+    for raw in extra:
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = base / path
+        key = str(path.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        streams.append(analyze_stream(path.name, path))
+    return streams
+
+
+def _baseline_entries(repo: Path) -> dict[str, dict] | None:
+    """Return the baseline status map, or None when the file is missing."""
+    baseline = read_json(Path(repo) / BASELINE_REL)
+    if baseline is None:
+        return None
+    entries: dict[str, dict] = {}
+    for name, entry in baseline.items():
+        if isinstance(name, str) and isinstance(entry, dict):
+            entries[name] = entry
+    return entries
+
+
+def _baseline_relation(status: object, baseline_status: object) -> str | None:
+    """Compare one status with its baseline status."""
+    if status not in STATUS_RANK or baseline_status not in STATUS_RANK:
+        return None
+    if STATUS_RANK[status] < STATUS_RANK[baseline_status]:
+        return "better"
+    if STATUS_RANK[status] > STATUS_RANK[baseline_status]:
+        return "worse"
+    return "same"
+
+
+def _count(value: object) -> int | None:
+    """Return an integer count for test run/failed fields, else None."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _collect_baseline(tests: list[dict]) -> dict:
+    """Aggregate latest-per-name baseline relations from the test list."""
+    latest: dict[str, str | None] = {}
+    for test in tests:
+        latest[test["name"]] = test.get("vs_baseline")
+    relations = latest.values()
+    return {
+        "present": True,
+        "better": sum(1 for relation in relations if relation == "better"),
+        "worse": sum(1 for relation in relations if relation == "worse"),
+        "same": sum(1 for relation in relations if relation == "same"),
+    }
+
+
+def collect_official(repo: Path) -> dict:
+    """Collect every official triage record and the baseline comparison."""
+    path = Path(repo) / OFFICIAL_REL
+    data = {
+        "available": False,
+        "path": str(path),
+        "records": 0,
+        "statuses": {},
+        "recent": [],
+        "tests": [],
+        "baseline": {"present": False},
+    }
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return data
+    data["available"] = True
+    records = read_jsonl_text(text)
+    data["records"] = len(records)
+    statuses: dict[str, int] = {}
+    tests: list[dict] = []
+    baseline = _baseline_entries(repo)
+    for record in records:
+        status = str(record.get("status") or "unknown")
+        statuses[status] = statuses.get(status, 0) + 1
+        name = str(record.get("name") or "?")
+        error = record.get("error")
+        relation = None
+        if baseline is not None:
+            entry = baseline.get(name)
+            if entry is not None:
+                relation = _baseline_relation(status, entry.get("status"))
+        tests.append(
+            {
+                "name": name,
+                "status": status,
+                "error": " ".join(str(error).split()) if error else "",
+                "ran": _count(record.get("ran")),
+                "failed": _count(record.get("failed")),
+                "vs_baseline": relation,
+            }
+        )
+    data["statuses"] = dict(sorted(statuses.items()))
+    recent = []
+    for record in records[-RECENT_OFFICIAL:]:
+        error = record.get("error")
+        recent.append(
+            {
+                "name": str(record.get("name") or "?"),
+                "status": str(record.get("status") or "unknown"),
+                "error": " ".join(str(error).split())[:100] if error else "",
+            }
+        )
+    data["recent"] = recent
+    data["tests"] = tests
+    data["baseline"] = (
+        _collect_baseline(tests) if baseline is not None else {"present": False}
+    )
+    return data
+
+
+def collect_system(repo: Path) -> dict:
+    """Collect load average, available memory and free disk space."""
+    data = {
+        "load": None,
+        "load_text": "n/a",
+        "mem_available_mb": None,
+        "mem_text": "n/a",
+        "disk_free_gb": None,
+        "disk_text": "n/a",
+    }
+    try:
+        data["load"] = list(os.getloadavg())
+        data["load_text"] = " ".join(f"{value:.2f}" for value in data["load"])
+    except (OSError, AttributeError):
+        pass
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                kb = float(line.split()[1])
+                data["mem_available_mb"] = round(kb / 1024.0, 1)
+                data["mem_text"] = f"{data['mem_available_mb']:.0f} MB"
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        free = shutil.disk_usage(repo).free
+        data["disk_free_gb"] = round(free / (1024.0**3), 1)
+        data["disk_text"] = f"{data['disk_free_gb']:.1f} GB"
+    except OSError:
+        pass
+    return data
+
+
+def build_alerts(tasks: dict, streams: list[dict], system: dict) -> list[dict]:
+    """Return banner alerts for the current problems."""
+    alerts: list[dict] = []
+    for task in tasks.get("results", []):
+        status = task.get("status")
+        if status in ("red", "rejected", "error"):
+            alerts.append({"level": "red", "text": f"task {task['id']} is {status}"})
+        for stage in task.get("stages", []):
+            if stage.get("status") in ("fail", "error"):
+                alerts.append(
+                    {
+                        "level": "red",
+                        "text": f"gate {stage['stage']} {stage['status']} for {task['id']}",
+                    }
+                )
+    for stream in streams:
+        seconds = stream.get("silent_seconds")
+        if seconds is not None and seconds > SILENCE_SECONDS:
+            alerts.append(
+                {
+                    "level": "warn",
+                    "text": f"agent silent {fmt_duration(seconds)}: {stream['name']}",
+                }
+            )
+    mem = system.get("mem_available_mb")
+    if mem is not None and mem < MEM_ALERT_MB:
+        alerts.append(
+            {"level": "red", "text": f"MemAvailable {mem:.0f} MB < {MEM_ALERT_MB} MB"}
+        )
+    return alerts
+
+
+def collect(repo: Path | None, extra_streams: list[Path] | None = None) -> dict:
+    """Collect the complete monitor state, never raising."""
+    generated = local_timestamp()
+    state = {
+        "generated": generated,
+        "repo": str(repo) if repo is not None else None,
+        "agents": {"available": False, "processes": [], "tools": {}},
+        "tasks": {"available": False, "results": [], "running": [], "ledger": []},
+        "streams": [],
+        "git": {
+            "ok": False,
+            "branch": None,
+            "head": None,
+            "subject": None,
+            "commits": [],
+            "modified": None,
+            "untracked": None,
+            "diffstat": None,
+            "orch_branches": [],
+        },
+        "official": {
+            "available": False,
+            "records": 0,
+            "statuses": {},
+            "recent": [],
+            "tests": [],
+            "baseline": {"present": False},
+        },
+        "system": {
+            "load": None,
+            "load_text": "n/a",
+            "mem_available_mb": None,
+            "mem_text": "n/a",
+            "disk_free_gb": None,
+            "disk_text": "n/a",
+        },
+        "alerts": [],
+    }
+    if repo is None:
+        state["alerts"] = [{"level": "warn", "text": "repository root not found (n/a)"}]
+        return state
+    root = Path(repo)
+    try:
+        state["agents"] = scan_agents(root)
+    except Exception:
+        pass
+    try:
+        state["tasks"] = collect_tasks(root)
+    except Exception:
+        pass
+    try:
+        state["streams"] = collect_streams(
+            root, state["tasks"].get("running", []), extra_streams or []
+        )
+    except Exception:
+        pass
+    try:
+        state["git"] = git_snapshot(root)
+    except Exception:
+        pass
+    try:
+        state["official"] = collect_official(root)
+    except Exception:
+        pass
+    try:
+        state["system"] = collect_system(root)
+    except Exception:
+        pass
+    try:
+        state["alerts"] = build_alerts(
+            state["tasks"], state["streams"], state["system"]
+        )
+    except Exception:
+        pass
+    return state
