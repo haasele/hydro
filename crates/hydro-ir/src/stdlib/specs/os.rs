@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_FUNCTIONS: [FunctionSpec; 89] = [
+pub(crate) static OS_FUNCTIONS: [FunctionSpec; 98] = [
         f("getpid", 0, 0, Type::Int),
         f("getppid", 0, 0, Type::Int),
         f("cpu_count", 0, 0, Type::Int),
@@ -256,9 +256,39 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 89] = [
             Type::None,
             &["path", "attribute", "follow_symlinks"],
         ),
+        // `get_exec_path(env=None)`: the executable search directories.
+        kw("get_exec_path", 0, 1, Type::List, &["env"]),
+        // `confstr(name)`: a C library configuration string.
+        f("confstr", 1, 1, Type::Str),
+        // Wait-status classification helpers.
+        f("WIFSTOPPED", 1, 1, Type::Bool),
+        f("WSTOPSIG", 1, 1, Type::Int),
+        f("WIFEXITED", 1, 1, Type::Bool),
+        f("WEXITSTATUS", 1, 1, Type::Int),
+        f("WIFSIGNALED", 1, 1, Type::Bool),
+        f("WTERMSIG", 1, 1, Type::Int),
+        // `posix_spawn(path, argv, env, *, ...)`: the pid of the new process.
+        kw(
+            "posix_spawn",
+            3,
+            10,
+            Type::Int,
+            &[
+                "path",
+                "argv",
+                "env",
+                "file_actions",
+                "setpgroup",
+                "resetids",
+                "setsid",
+                "setsigmask",
+                "setsigdef",
+                "scheduler",
+            ],
+        ),
 ];
 
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 47] = [
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 51] = [
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
@@ -283,6 +313,11 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 47] = [
         c("SEEK_HOLE", Type::Int),
         // `os.WNOHANG`: the non-blocking flag for the `waitpid` family.
         c("WNOHANG", Type::Int),
+        // `posix_spawn` file-action tags.
+        c("POSIX_SPAWN_OPEN", Type::Int),
+        c("POSIX_SPAWN_CLOSE", Type::Int),
+        c("POSIX_SPAWN_DUP2", Type::Int),
+        c("POSIX_SPAWN_CLOSEFROM", Type::Int),
         c("F_OK", Type::Int),
         c("X_OK", Type::Int),
         c("W_OK", Type::Int),

@@ -1727,31 +1727,6 @@ use crate::Type;
             }
         }
 
-        // `subprocess.Popen` declares the keyword-only options after the
-        // leading six slots.
-        let popen = function("subprocess", "Popen").expect("subprocess.Popen");
-        assert_eq!((popen.min_args, popen.max_args), (1, 16));
-        assert_eq!(
-            popen.params,
-            &[
-                "args",
-                "cwd",
-                "stdout",
-                "stderr",
-                "text",
-                "env",
-                "close_fds",
-                "start_new_session",
-                "stdin",
-                "encoding",
-                "errors",
-                "preexec_fn",
-                "bufsize",
-                "shell",
-                "executable",
-                "universal_newlines",
-            ][..]
-        );
         assert_eq!(
             constant("argparse", "REMAINDER")
                 .expect("argparse.REMAINDER")

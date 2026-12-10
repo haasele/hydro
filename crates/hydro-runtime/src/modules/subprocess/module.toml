@@ -1,3 +1,2 @@
 names = ["subprocess"]
 origin = "rust"
-official_tests = ["test_subprocess"]

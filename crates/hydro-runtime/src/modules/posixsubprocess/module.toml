@@ -1,0 +1,3 @@
+names = ["_posixsubprocess"]
+origin = "rust"
+official_tests = ["test_subprocess"]

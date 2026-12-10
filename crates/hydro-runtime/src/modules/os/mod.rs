@@ -1125,6 +1125,30 @@ fn os_wnohang() -> i64 {
     }
 }
 
+/// Validates a `waitpid` status argument the way `waitstatus_to_exitcode`
+/// does: an integer in `0..=INT_MAX`; anything else raises.
+fn wait_status_argument(argument: i64) -> Result<i32, i64> {
+    let Some(number) = value::to_bigint(argument) else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "'{}' object cannot be interpreted as an integer",
+                value::type_name(argument)
+            ),
+        ));
+    };
+    let Some(status) = number.to_i64() else {
+        return Err(exc::raise_with_message(
+            OVERFLOW_ERROR,
+            "Python int too large to convert to C int",
+        ));
+    };
+    if !(0..=i64::from(i32::MAX)).contains(&status) {
+        return Err(exc::raise_with_message(VALUE_ERROR, "invalid wait status"));
+    }
+    Ok(status as i32)
+}
+
 /// `os.waitstatus_to_exitcode(status)`: the exit code encoded in a `waitpid`
 /// status — the exit status for a normal exit, `-signum` for a signal death.
 ///
@@ -1134,24 +1158,12 @@ fn os_wnohang() -> i64 {
 /// rejected the same way.
 fn os_waitstatus_to_exitcode(args: &[i64]) -> i64 {
     let argument = args.first().copied().unwrap_or(NONE);
-    let Some(number) = value::to_bigint(argument) else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "'{}' object cannot be interpreted as an integer",
-                value::type_name(argument)
-            ),
-        );
+    let status = match wait_status_argument(argument) {
+        Ok(status) => status,
+        Err(raised) => return raised,
     };
-    let Some(status) = number.to_i64() else {
-        return exc::raise_with_message(OVERFLOW_ERROR, "Python int too large to convert to C int");
-    };
-    if !(0..=i64::from(i32::MAX)).contains(&status) {
-        return exc::raise_with_message(VALUE_ERROR, "invalid wait status");
-    }
     #[cfg(unix)]
     let exitcode = {
-        let status = status as i32;
         if libc::WIFEXITED(status) {
             Some(i64::from(libc::WEXITSTATUS(status)))
         } else if libc::WIFSIGNALED(status) {
@@ -1166,9 +1178,9 @@ fn os_waitstatus_to_exitcode(args: &[i64]) -> i64 {
     let exitcode = {
         let signal = status & 0x7f;
         if signal == 0 {
-            Some((status >> 8) & 0xff)
+            Some(i64::from((status >> 8) & 0xff))
         } else if signal != 0x7f {
-            Some(-signal)
+            Some(-i64::from(signal))
         } else {
             None
         }
@@ -1177,6 +1189,758 @@ fn os_waitstatus_to_exitcode(args: &[i64]) -> i64 {
         Some(exitcode) => encode_int(exitcode),
         None => exc::raise_with_message(VALUE_ERROR, "invalid wait status"),
     }
+}
+
+/// `os.WIFSTOPPED(status)` / `WIFEXITED(status)` / `WIFSIGNALED(status)`.
+fn os_wait_status_predicate(function: &str, args: &[i64]) -> i64 {
+    let status = match wait_status_argument(args.first().copied().unwrap_or(NONE)) {
+        Ok(status) => status,
+        Err(raised) => return raised,
+    };
+    let predicate = wait_status_predicate(function, status);
+    if predicate {
+        value::TRUE
+    } else {
+        value::FALSE
+    }
+}
+
+fn wait_status_predicate(function: &str, status: i32) -> bool {
+    #[cfg(unix)]
+    {
+        let result = match function {
+            "WIFSTOPPED" => libc::WIFSTOPPED(status),
+            "WIFEXITED" => libc::WIFEXITED(status),
+            _ => libc::WIFSIGNALED(status),
+        };
+        result != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let signal = status & 0x7f;
+        match function {
+            "WIFSTOPPED" => signal == 0x7f,
+            "WIFEXITED" => signal == 0,
+            _ => signal != 0 && signal != 0x7f,
+        }
+    }
+}
+
+/// `os.WSTOPSIG(status)` / `WEXITSTATUS(status)` / `WTERMSIG(status)`.
+fn os_wait_status_value(function: &str, args: &[i64]) -> i64 {
+    let status = match wait_status_argument(args.first().copied().unwrap_or(NONE)) {
+        Ok(status) => status,
+        Err(raised) => return raised,
+    };
+    #[cfg(unix)]
+    let result = match function {
+        "WSTOPSIG" => libc::WSTOPSIG(status),
+        "WEXITSTATUS" => libc::WEXITSTATUS(status),
+        _ => libc::WTERMSIG(status),
+    };
+    #[cfg(not(unix))]
+    let result = match function {
+        "WSTOPSIG" => (status >> 8) & 0xff,
+        "WEXITSTATUS" => (status >> 8) & 0xff,
+        _ => status & 0x7f,
+    };
+    encode_int(i64::from(result))
+}
+
+/// `os.get_exec_path(env=None)`: the directories searched for an executable.
+///
+/// `env` is the live process environment when omitted, or a mapping with a
+/// `'PATH'` entry. A `b'PATH'` entry is accepted when no `str` key exists;
+/// both together raise `ValueError`, like CPython's wrapper.
+fn os_get_exec_path(args: &[i64]) -> i64 {
+    let argument = args.first().copied().unwrap_or(NONE);
+    let mut path_text: Option<String> = None;
+    if argument == NONE {
+        if let Some(value) = std::env::var_os("PATH") {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                path_text = Some(crate::modules::codecs::fsdecode(value.as_bytes()));
+            }
+            #[cfg(not(unix))]
+            {
+                path_text = Some(value.to_string_lossy().into_owned());
+            }
+        }
+    } else if let Some(pairs) = value::as_dict(argument) {
+        let mut text_key: Option<i64> = None;
+        let mut bytes_key: Option<i64> = None;
+        for (key, item) in pairs {
+            if value::as_str(*key) == Some("PATH") {
+                text_key = Some(*item);
+            } else if value::as_bytes(*key) == Some(b"PATH".as_slice()) {
+                bytes_key = Some(*item);
+            }
+        }
+        match (text_key, bytes_key) {
+            (Some(_), Some(_)) => {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    "env cannot contain 'PATH' and b'PATH' keys",
+                )
+            }
+            (Some(item), None) => {
+                if let Some(text) = value::as_str(item) {
+                    path_text = Some(text.to_string());
+                } else if let Some(bytes) = value::as_bytes(item) {
+                    path_text = Some(crate::modules::codecs::fsdecode(bytes));
+                }
+            }
+            (None, Some(item)) => {
+                if let Some(bytes) = value::as_bytes(item) {
+                    path_text = Some(crate::modules::codecs::fsdecode(bytes));
+                } else if let Some(text) = value::as_str(item) {
+                    path_text = Some(text.to_string());
+                }
+            }
+            (None, None) => {}
+        }
+    } else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "get_exec_path() env must be a mapping, not {}",
+                value::type_name(argument)
+            ),
+        );
+    }
+    let defpath = if cfg!(windows) {
+        ".;C:\\bin"
+    } else {
+        ":/bin:/usr/bin"
+    };
+    let path_text = match path_text {
+        Some(text) if !text.is_empty() => text,
+        _ => defpath.to_string(),
+    };
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let list = value::list_new(Vec::new());
+    for part in path_text.split(separator) {
+        let item = value::str_alloc(part.to_string());
+        container::list_append(list, item);
+    }
+    list
+}
+
+/// `os.confstr(name)`: a C library configuration string selected by name.
+///
+/// `'CS_PATH'` is the standard executable search path; glibc additionally
+/// provides `'CS_GNU_LIBC_VERSION'` and `'CS_GNU_LIBPTHREAD_VERSION'`. Any
+/// other name raises `ValueError`, a C library failure `OSError`.
+fn os_confstr(args: &[i64]) -> i64 {
+    let argument = args.first().copied().unwrap_or(NONE);
+    let Some(name) = value::as_str(argument) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "confstr() argument must be str, not {}",
+                value::type_name(argument)
+            ),
+        );
+    };
+    #[cfg(unix)]
+    let number = {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            match name {
+                // glibc's `_CS_PATH` (libc does not export the constant).
+                "CS_PATH" => Some(0),
+                "CS_GNU_LIBC_VERSION" => Some(libc::_CS_GNU_LIBC_VERSION),
+                "CS_GNU_LIBPTHREAD_VERSION" => Some(libc::_CS_GNU_LIBPTHREAD_VERSION),
+                _ => None,
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        {
+            match name {
+                "CS_PATH" => Some(0),
+                _ => None,
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let number: Option<libc::c_int> = if name == "CS_PATH" { Some(0) } else { None };
+    let Some(number) = number else {
+        return exc::raise_with_message(VALUE_ERROR, "unrecognized configuration name");
+    };
+    #[cfg(unix)]
+    {
+        // SAFETY: a null buffer with length zero asks `confstr` for the
+        // required size; it writes nothing.
+        let needed = unsafe { libc::confstr(number, std::ptr::null_mut(), 0) };
+        if needed == 0 {
+            return os_error_from_io("confstr", std::io::Error::last_os_error(), None);
+        }
+        let mut buffer = vec![0u8; needed];
+        // SAFETY: `buffer` is at least `needed` bytes, which `confstr`
+        // reported as sufficient for the value including its NUL.
+        let written = unsafe {
+            libc::confstr(
+                number,
+                buffer.as_mut_ptr().cast::<libc::c_char>(),
+                buffer.len(),
+            )
+        };
+        if written == 0 {
+            return os_error_from_io("confstr", std::io::Error::last_os_error(), None);
+        }
+        if written <= buffer.len() {
+            value::str_from_bytes(&buffer[..written - 1])
+        } else {
+            exc::raise_with_message(OS_ERROR, "confstr: configuration value changed")
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        value::str_from_bytes(b":/bin:/usr/bin")
+    }
+}
+
+/// `posix_spawn` file actions: `(tag, ...)` tuples applied in order.
+#[cfg(unix)]
+fn apply_file_actions(
+    actions: &mut libc::posix_spawn_file_actions_t,
+    file_actions: i64,
+) -> Result<(), i64> {
+    let int_arg = |argument: i64, label: &str| -> Result<libc::c_int, i64> {
+        let Some(number) = value::as_integer(argument) else {
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "posix_spawn: {label} must be an integer, not {}",
+                    value::type_name(argument)
+                ),
+            ));
+        };
+        i32::try_from(number).map_err(|_| {
+            exc::raise_with_message(OVERFLOW_ERROR, "Python int too large to convert to C int")
+        })
+    };
+    let Some(items) = value::as_list(file_actions).or_else(|| value::as_tuple(file_actions)) else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            "file_actions must be a sequence or None",
+        ));
+    };
+    for action in items {
+        let Some(parts) = value::as_tuple(*action) else {
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                "Each file_actions element must be a non-empty tuple",
+            ));
+        };
+        if parts.is_empty() {
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                "Each file_actions element must be a non-empty tuple",
+            ));
+        }
+        let tag = int_arg(parts[0], "file action tag")?;
+        let result = match tag {
+            0 => {
+                if parts.len() != 5 {
+                    return Err(exc::raise_with_message(
+                        TYPE_ERROR,
+                        "A open file_action tuple must have 5 elements",
+                    ));
+                }
+                let fd = int_arg(parts[1], "file action fd")?;
+                let path = match spawn_cstring(parts[2]) {
+                    Ok(path) => path,
+                    Err(raised) => return Err(raised),
+                };
+                let flags = int_arg(parts[3], "file action flags")?;
+                let mode = int_arg(parts[4], "file action mode")?;
+                // SAFETY: `actions` is initialised and `path` is
+                // NUL-terminated; `addopen` copies the path immediately.
+                unsafe {
+                    libc::posix_spawn_file_actions_addopen(
+                        actions,
+                        fd,
+                        path.as_ptr(),
+                        flags,
+                        mode as libc::mode_t,
+                    )
+                }
+            }
+            1 => {
+                if parts.len() != 2 {
+                    return Err(exc::raise_with_message(
+                        TYPE_ERROR,
+                        "A close file_action tuple must have 2 elements",
+                    ));
+                }
+                let fd = int_arg(parts[1], "file action fd")?;
+                // SAFETY: `actions` is initialised.
+                unsafe { libc::posix_spawn_file_actions_addclose(actions, fd) }
+            }
+            2 => {
+                if parts.len() != 3 {
+                    return Err(exc::raise_with_message(
+                        TYPE_ERROR,
+                        "A dup2 file_action tuple must have 3 elements",
+                    ));
+                }
+                let fd = int_arg(parts[1], "file action fd")?;
+                let fd2 = int_arg(parts[2], "file action fd2")?;
+                // SAFETY: `actions` is initialised.
+                unsafe { libc::posix_spawn_file_actions_adddup2(actions, fd, fd2) }
+            }
+            3 => {
+                if parts.len() != 2 {
+                    return Err(exc::raise_with_message(
+                        TYPE_ERROR,
+                        "A closefrom file_action tuple must have 2 elements",
+                    ));
+                }
+                let fd = int_arg(parts[1], "file action fd")?;
+                closefrom_action(actions, fd)
+            }
+            _ => {
+                return Err(exc::raise_with_message(
+                    VALUE_ERROR,
+                    "Unknown file_actions tag",
+                ))
+            }
+        };
+        if result != 0 {
+            return Err(os_error_from_io(
+                "posix_spawn",
+                std::io::Error::from_raw_os_error(result),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `POSIX_SPAWN_CLOSEFROM` support: glibc's `addclosefrom_np` only.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn closefrom_action(actions: &mut libc::posix_spawn_file_actions_t, fd: libc::c_int) -> libc::c_int {
+    // SAFETY: `actions` is initialised and `fd` is a plain integer.
+    unsafe { libc::posix_spawn_file_actions_addclosefrom_np(actions, fd) }
+}
+
+#[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
+fn closefrom_action(
+    _actions: &mut libc::posix_spawn_file_actions_t,
+    _fd: libc::c_int,
+) -> libc::c_int {
+    libc::ENOSYS
+}
+
+/// Reads a `str`/`bytes`/pathlike value into an owned `CString`.
+#[cfg(unix)]
+fn spawn_cstring(argument: i64) -> Result<CString, i64> {
+    let path = os_fspath(argument);
+    if failed() {
+        return Err(NONE);
+    }
+    let bytes = if let Some(text) = value::as_str(path) {
+        text.as_bytes().to_vec()
+    } else if let Some(bytes) = value::as_bytes(path) {
+        bytes.to_vec()
+    } else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            "posix_spawn: expected str, bytes or os.PathLike object",
+        ));
+    };
+    CString::new(bytes).map_err(|_| exc::raise_with_message(VALUE_ERROR, "embedded null byte"))
+}
+
+/// Converts an iterable of signal numbers to `c_int`s.
+#[cfg(unix)]
+fn signal_set_values(argument: i64) -> Result<Vec<libc::c_int>, i64> {
+    let items = value::as_list(argument)
+        .or_else(|| value::as_tuple(argument))
+        .or_else(|| value::as_set(argument))
+        .ok_or_else(|| {
+            exc::raise_with_message(
+                TYPE_ERROR,
+                "posix_spawn: signal set must be an iterable of integers",
+            )
+        })?;
+    let mut values = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(signal) = value::as_integer(*item) else {
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                "posix_spawn: signal numbers must be integers",
+            ));
+        };
+        let Ok(signal) = i32::try_from(signal) else {
+            return Err(exc::raise_with_message(
+                OVERFLOW_ERROR,
+                "Python int too large to convert to C int",
+            ));
+        };
+        values.push(signal);
+    }
+    Ok(values)
+}
+
+/// `os.posix_spawn(path, argv, env, *, file_actions=None, setpgroup=None,
+/// resetids=False, setsid=False, setsigmask=(), setsigdef=(), scheduler=None)`.
+#[cfg(unix)]
+fn os_posix_spawn(args: &[i64]) -> i64 {
+    let argument = |index: usize| args.get(index).copied().unwrap_or(NONE);
+    let path_c = match spawn_cstring(argument(0)) {
+        Ok(path) => path,
+        Err(raised) => return raised,
+    };
+    let display = path_c.to_string_lossy().into_owned();
+    let Some(argv_items) = value::as_list(argument(1)).or_else(|| value::as_tuple(argument(1)))
+    else {
+        return exc::raise_with_message(TYPE_ERROR, "posix_spawn: argv must be a tuple or list");
+    };
+    if argv_items.is_empty() {
+        return exc::raise_with_message(VALUE_ERROR, "posix_spawn: argv must not be empty");
+    }
+    let mut argv_strings: Vec<CString> = Vec::with_capacity(argv_items.len());
+    for (index, item) in argv_items.iter().enumerate() {
+        let bytes = if let Some(text) = value::as_str(*item) {
+            text.as_bytes().to_vec()
+        } else if let Some(bytes) = value::as_bytes(*item) {
+            bytes.to_vec()
+        } else {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "posix_spawn: argv items must be str or bytes, not {}",
+                    value::type_name(*item)
+                ),
+            );
+        };
+        if index == 0 && bytes.is_empty() {
+            return exc::raise_with_message(
+                VALUE_ERROR,
+                "posix_spawn: argv first element cannot be empty",
+            );
+        }
+        let Ok(item) = CString::new(bytes) else {
+            return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
+        };
+        argv_strings.push(item);
+    }
+    let mut argv_ptrs: Vec<*mut libc::c_char> = argv_strings
+        .iter()
+        .map(|item| item.as_ptr() as *mut libc::c_char)
+        .collect();
+    argv_ptrs.push(std::ptr::null_mut());
+
+    let env_argument = argument(2);
+    let mut env_strings: Vec<CString> = Vec::new();
+    if env_argument == NONE {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for (name, value) in std::env::vars_os() {
+                let mut entry = name.as_bytes().to_vec();
+                entry.push(b'=');
+                entry.extend(value.as_bytes());
+                let Ok(entry) = CString::new(entry) else {
+                    continue;
+                };
+                env_strings.push(entry);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            for (name, value) in std::env::vars() {
+                let Ok(entry) = CString::new(format!("{name}={value}")) else {
+                    continue;
+                };
+                env_strings.push(entry);
+            }
+        }
+    } else if let Some(pairs) = value::as_dict(env_argument) {
+        for (key, item) in pairs {
+            let key_bytes = if let Some(text) = value::as_str(*key) {
+                text.as_bytes().to_vec()
+            } else if let Some(bytes) = value::as_bytes(*key) {
+                bytes.to_vec()
+            } else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "posix_spawn: environment keys must be str or bytes",
+                );
+            };
+            let value_bytes = if let Some(text) = value::as_str(*item) {
+                text.as_bytes().to_vec()
+            } else if let Some(bytes) = value::as_bytes(*item) {
+                bytes.to_vec()
+            } else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "posix_spawn: environment values must be str or bytes",
+                );
+            };
+            let mut entry = key_bytes;
+            entry.push(b'=');
+            entry.extend(value_bytes);
+            let Ok(entry) = CString::new(entry) else {
+                return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
+            };
+            env_strings.push(entry);
+        }
+    } else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "posix_spawn: env must be a mapping or None, not {}",
+                value::type_name(env_argument)
+            ),
+        );
+    }
+    let mut env_ptrs: Vec<*mut libc::c_char> = env_strings
+        .iter()
+        .map(|item| item.as_ptr() as *mut libc::c_char)
+        .collect();
+    env_ptrs.push(std::ptr::null_mut());
+
+    let mut actions: libc::posix_spawn_file_actions_t = unsafe { std::mem::zeroed() };
+    let mut actions_ready = false;
+    let file_actions = argument(3);
+    if file_actions != NONE {
+        // SAFETY: `actions` is valid storage for the initialiser.
+        let result = unsafe { libc::posix_spawn_file_actions_init(&mut actions) };
+        if result != 0 {
+            return os_error_from_io(
+                "posix_spawn",
+                std::io::Error::from_raw_os_error(result),
+                Some(display.as_str()),
+            );
+        }
+        actions_ready = true;
+        if let Err(raised) = apply_file_actions(&mut actions, file_actions) {
+            // SAFETY: `actions` was initialised above.
+            unsafe { libc::posix_spawn_file_actions_destroy(&mut actions) };
+            return raised;
+        }
+    }
+
+    if let Some(scheduler) = args.get(9).copied() {
+        if scheduler != NONE {
+            if actions_ready {
+                // SAFETY: `actions` was initialised above.
+                unsafe { libc::posix_spawn_file_actions_destroy(&mut actions) };
+            }
+            return exc::raise_with_message(
+                exc::NOT_IMPLEMENTED_ERROR,
+                "The scheduler option is not supported in this system.",
+            );
+        }
+    }
+
+    let has_attr_options = args
+        .get(4)
+        .copied()
+        .is_some_and(|value| value != NONE)
+        || args.get(5).copied().is_some_and(value::truthy)
+        || args.get(6).copied().is_some_and(value::truthy)
+        || args.get(7).copied().is_some_and(|value| value != NONE)
+        || args.get(8).copied().is_some_and(|value| value != NONE);
+    let mut attrs: libc::posix_spawnattr_t = unsafe { std::mem::zeroed() };
+    let mut attrs_ready = false;
+    if has_attr_options {
+        // SAFETY: `attrs` is valid storage for the initialiser.
+        let result = unsafe { libc::posix_spawnattr_init(&mut attrs) };
+        if result != 0 {
+            if actions_ready {
+                // SAFETY: `actions` was initialised above.
+                unsafe { libc::posix_spawn_file_actions_destroy(&mut actions) };
+            }
+            return os_error_from_io(
+                "posix_spawn",
+                std::io::Error::from_raw_os_error(result),
+                Some(display.as_str()),
+            );
+        }
+        attrs_ready = true;
+        let mut flags: libc::c_short = 0;
+        if let Err(raised) = apply_spawn_attrs(args, &mut attrs, &mut flags) {
+            // SAFETY: `attrs` was initialised above.
+            unsafe { libc::posix_spawnattr_destroy(&mut attrs) };
+            if actions_ready {
+                // SAFETY: `actions` was initialised above.
+                unsafe { libc::posix_spawn_file_actions_destroy(&mut actions) };
+            }
+            return raised;
+        }
+        if flags != 0 {
+            // SAFETY: `attrs` was initialised above.
+            let result = unsafe { libc::posix_spawnattr_setflags(&mut attrs, flags) };
+            if result != 0 {
+                // SAFETY: `attrs` was initialised above.
+                unsafe { libc::posix_spawnattr_destroy(&mut attrs) };
+                if actions_ready {
+                    // SAFETY: `actions` was initialised above.
+                    unsafe { libc::posix_spawn_file_actions_destroy(&mut actions) };
+                }
+                return os_error_from_io(
+                    "posix_spawn",
+                    std::io::Error::from_raw_os_error(result),
+                    Some(display.as_str()),
+                );
+            }
+        }
+    }
+
+    let mut pid: libc::pid_t = 0;
+    let actions_ptr = if actions_ready {
+        &actions as *const libc::posix_spawn_file_actions_t
+    } else {
+        std::ptr::null()
+    };
+    let attrs_ptr = if attrs_ready {
+        &attrs as *const libc::posix_spawnattr_t
+    } else {
+        std::ptr::null()
+    };
+    // SAFETY: path, argv and env are NUL-terminated vectors whose pointers
+    // stay valid until `posix_spawn` returns; `actions`/`attrs` are
+    // initialised when their pointers are non-null.
+    let result = unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            path_c.as_ptr(),
+            actions_ptr,
+            attrs_ptr,
+            argv_ptrs.as_ptr(),
+            env_ptrs.as_ptr(),
+        )
+    };
+    if actions_ready {
+        // SAFETY: `actions` was initialised above.
+        unsafe { libc::posix_spawn_file_actions_destroy(&mut actions) };
+    }
+    if attrs_ready {
+        // SAFETY: `attrs` was initialised above.
+        unsafe { libc::posix_spawnattr_destroy(&mut attrs) };
+    }
+    if result != 0 {
+        let detail = std::io::Error::from_raw_os_error(result).to_string();
+        let detail = detail.split(" (os error").next().unwrap_or(&detail);
+        return exc::raise_with_message(
+            OS_ERROR,
+            &format!("[Errno {result}] {detail}: '{display}'"),
+        );
+    }
+    encode_int(i64::from(pid))
+}
+
+/// Applies the `posix_spawn` attribute options to an initialised `attr`.
+#[cfg(unix)]
+fn apply_spawn_attrs(
+    args: &[i64],
+    attrs: &mut libc::posix_spawnattr_t,
+    flags: &mut libc::c_short,
+) -> Result<(), i64> {
+    if let Some(pgroup) = args.get(4).copied() {
+        if pgroup != NONE {
+            let Some(pgroup) = value::as_integer(pgroup) else {
+                return Err(exc::raise_with_message(
+                    TYPE_ERROR,
+                    "posix_spawn: setpgroup must be an integer",
+                ));
+            };
+            let Ok(pgroup) = i32::try_from(pgroup) else {
+                return Err(exc::raise_with_message(
+                    OVERFLOW_ERROR,
+                    "Python int too large to convert to C int",
+                ));
+            };
+            // SAFETY: `attrs` is initialised.
+            let result = unsafe { libc::posix_spawnattr_setpgroup(attrs, pgroup) };
+            if result != 0 {
+                return Err(os_error_from_io(
+                    "posix_spawn",
+                    std::io::Error::from_raw_os_error(result),
+                    None,
+                ));
+            }
+            *flags |= libc::POSIX_SPAWN_SETPGROUP as libc::c_short;
+        }
+    }
+    if let Some(resetids) = args.get(5).copied() {
+        if value::truthy(resetids) {
+            *flags |= libc::POSIX_SPAWN_RESETIDS as libc::c_short;
+        }
+    }
+    if let Some(setsid) = args.get(6).copied() {
+        if value::truthy(setsid) {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                *flags |= libc::POSIX_SPAWN_SETSID as libc::c_short;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                return Err(exc::raise_with_message(
+                    exc::NOT_IMPLEMENTED_ERROR,
+                    "The setsid option is not supported in this system.",
+                ));
+            }
+        }
+    }
+    if let Some(mask) = args.get(7).copied() {
+        if mask != NONE {
+            let values = signal_set_values(mask)?;
+            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `set` is valid storage for `sigset_t`.
+            unsafe { libc::sigemptyset(&mut set) };
+            for signal in values {
+                // SAFETY: `set` was initialised with `sigemptyset`.
+                unsafe { libc::sigaddset(&mut set, signal) };
+            }
+            // SAFETY: `attrs` and `set` are initialised.
+            let result = unsafe { libc::posix_spawnattr_setsigmask(attrs, &set) };
+            if result != 0 {
+                return Err(os_error_from_io(
+                    "posix_spawn",
+                    std::io::Error::from_raw_os_error(result),
+                    None,
+                ));
+            }
+            *flags |= libc::POSIX_SPAWN_SETSIGMASK as libc::c_short;
+        }
+    }
+    if let Some(default) = args.get(8).copied() {
+        if default != NONE {
+            let values = signal_set_values(default)?;
+            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `set` is valid storage for `sigset_t`.
+            unsafe { libc::sigemptyset(&mut set) };
+            for signal in values {
+                // SAFETY: `set` was initialised with `sigemptyset`.
+                unsafe { libc::sigaddset(&mut set, signal) };
+            }
+            // SAFETY: `attrs` and `set` are initialised.
+            let result = unsafe { libc::posix_spawnattr_setsigdefault(attrs, &set) };
+            if result != 0 {
+                return Err(os_error_from_io(
+                    "posix_spawn",
+                    std::io::Error::from_raw_os_error(result),
+                    None,
+                ));
+            }
+            *flags |= libc::POSIX_SPAWN_SETSIGDEF as libc::c_short;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn os_posix_spawn(_args: &[i64]) -> i64 {
+    exc::raise_with_message(
+        exc::NOT_IMPLEMENTED_ERROR,
+        "os.posix_spawn is not supported on this platform",
+    )
 }
 
 /// `os.system(command)`: runs the command through the C library shell and
@@ -2211,6 +2975,54 @@ fn os_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64
             }
         }
         return NONE;
+    }
+    if function == "get_exec_path" {
+        let mut env = args.first().copied().unwrap_or(NONE);
+        for (name, value) in keywords {
+            match name.as_str() {
+                "env" => env = value,
+                _ => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "os.get_exec_path() got an unexpected keyword argument '{name}'"
+                        ),
+                    )
+                }
+            }
+        }
+        return os_get_exec_path(&[env]);
+    }
+    if function == "posix_spawn" {
+        let mut bound = args.to_vec();
+        for (name, value) in keywords {
+            let slot = match name.as_str() {
+                "file_actions" => 3,
+                "setpgroup" => 4,
+                "resetids" => 5,
+                "setsid" => 6,
+                "setsigmask" => 7,
+                "setsigdef" => 8,
+                "scheduler" => 9,
+                _ => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("os.posix_spawn() got an unexpected keyword argument '{name}'"),
+                    )
+                }
+            };
+            while bound.len() <= slot {
+                bound.push(NONE);
+            }
+            if bound[slot] != NONE {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("os.posix_spawn() got multiple values for argument '{name}'"),
+                );
+            }
+            bound[slot] = value;
+        }
+        return os_posix_spawn(&bound);
     }
     // `os.lstat(path, *, dir_fd=None)` is the only os function whose spec
     // currently declares a keyword. The runtime accepts `dir_fd=None` (there
@@ -3585,6 +4397,11 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         return popen_method(method, args);
     }
     match function {
+        "get_exec_path" => os_get_exec_path(args),
+        "confstr" => os_confstr(args),
+        "WIFSTOPPED" | "WIFEXITED" | "WIFSIGNALED" => os_wait_status_predicate(function, args),
+        "WSTOPSIG" | "WEXITSTATUS" | "WTERMSIG" => os_wait_status_value(function, args),
+        "posix_spawn" => os_posix_spawn(args),
         "getpgrp" => os_getpgrp(args),
         "getpgid" => os_getpgid(args),
         "mkfifo" => os_mkfifo(args),
@@ -3694,8 +4511,21 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                     }
                     value::tuple_new(vec![reaped, status])
                 }
-                Err(message) => {
-                    exc::raise_with_message(RUNTIME_ERROR, &format!("waitpid: {message}"))
+                Err(error) => {
+                    let code = error.raw_os_error();
+                    let detail = error.to_string();
+                    let detail = detail.split(" (os error").next().unwrap_or(&detail);
+                    match code {
+                        Some(libc::ECHILD) => exc::raise_with_message(
+                            exc::CHILD_PROCESS_ERROR,
+                            &format!("[Errno {}] {detail}", libc::ECHILD),
+                        ),
+                        Some(code) => exc::raise_with_message(
+                            OS_ERROR,
+                            &format!("[Errno {code}] {detail}"),
+                        ),
+                        None => exc::raise_with_message(OS_ERROR, &format!("waitpid: {detail}")),
+                    }
                 }
             }
         }
@@ -5297,6 +6127,11 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
             }
         }
         "WNOHANG" => encode_int(os_wnohang()),
+        // `posix_spawn` file-action tags (CPython numbers them 0..3).
+        "POSIX_SPAWN_OPEN" => encode_int(0),
+        "POSIX_SPAWN_CLOSE" => encode_int(1),
+        "POSIX_SPAWN_DUP2" => encode_int(2),
+        "POSIX_SPAWN_CLOSEFROM" => encode_int(3),
         // `os.SEEK_*` shares the `io` whence values.
         "SEEK_SET" => encode_int(0),
         "SEEK_CUR" => encode_int(1),

@@ -4647,6 +4647,21 @@ mod tests {
     }
 
     #[test]
+    fn import_subprocess_links_the_vendored_module() {
+        // `subprocess` is served by the vendored CPython source, which
+        // imports the native `_posixsubprocess`; the native `subprocess`
+        // directory is only an internal fallback, never the provider.
+        let dir = TestDir::new("import-subprocess-vendored");
+        let main = dir.write("main.py", "import subprocess\nprint(subprocess.PIPE)\n");
+
+        let program = program(&main);
+        assert!(
+            initializer_names(&program).contains(&"subprocess.<module>"),
+            "{program:?}"
+        );
+    }
+
+    #[test]
     fn hydro_stdlib_lib_dynload_is_not_linked_but_extension_path_is() {
         // A CPython-shaped `lib-dynload` named only through the removed
         // CPython `Lib` variable is no longer on the extension search path;

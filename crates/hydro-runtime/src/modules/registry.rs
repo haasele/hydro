@@ -192,6 +192,12 @@ mod tests {
                 "CPython's `signal` is a pure-Python wrapper over the native `_signal` accelerator; \
                  Hydro serves the wrapper surface from the same native implementation",
             ),
+            (
+                "subprocess",
+                "CPython's `subprocess` is pure Python over the native `_posixsubprocess`; Hydro \
+                 compiles the vendored source instead of exposing a native spec, and this \
+                 directory keeps the internal native fallback and its unit tests",
+            ),
         ];
         for &(name, _) in ENTRIES {
             let known = hydro_ir::stdlib::MODULES

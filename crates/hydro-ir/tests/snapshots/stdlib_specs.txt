@@ -2629,27 +2629,6 @@ module mimetypes
   const _db ty=Any
   const MimeTypes ty=Any
   const __all__ ty=List
-module subprocess
-  fn run min=1 max=12 ret=Any params=["args", "stdin", "input", "stdout", "stderr", "capture_output", "text", "cwd", "timeout", "check", "env", "universal_newlines"] dynamic_keywords=false
-  fn check_output min=1 max=10 ret=Any params=["args", "stdin", "input", "stderr", "cwd", "timeout", "text", "env", "encoding", "errors"] dynamic_keywords=false
-  fn _args_from_interpreter_flags min=0 max=0 ret=List params=[] dynamic_keywords=false
-  fn _optim_args_from_interpreter_flags min=0 max=0 ret=List params=[] dynamic_keywords=false
-  fn check_call min=1 max=9 ret=Int params=["args", "stdin", "stdout", "stderr", "shell", "timeout", "cwd", "env", "text"] dynamic_keywords=false
-  fn _cleanup min=0 max=0 ret=None params=[] dynamic_keywords=false
-  fn call min=1 max=9 ret=Int params=["args", "stdin", "stdout", "stderr", "shell", "timeout", "cwd", "env", "text"] dynamic_keywords=false
-  fn Popen min=1 max=16 ret=Any params=["args", "cwd", "stdout", "stderr", "text", "env", "close_fds", "start_new_session", "stdin", "encoding", "errors", "preexec_fn", "bufsize", "shell", "executable", "universal_newlines"] dynamic_keywords=false
-  fn _popen_wait min=1 max=2 ret=Int params=["self", "timeout"] dynamic_keywords=false
-  fn _popen_poll min=1 max=1 ret=Int params=[] dynamic_keywords=false
-  fn _popen_terminate min=1 max=1 ret=None params=[] dynamic_keywords=false
-  fn _popen_kill min=1 max=1 ret=None params=[] dynamic_keywords=false
-  fn _popen_enter min=1 max=1 ret=Any params=[] dynamic_keywords=false
-  fn _popen_exit min=1 max=4 ret=Bool params=[] dynamic_keywords=false
-  const CalledProcessError ty=Any
-  const TimeoutExpired ty=Any
-  const SubprocessError ty=Any
-  const PIPE ty=Int
-  const STDOUT ty=Int
-  const DEVNULL ty=Int
 module tempfile
   fn gettempdir min=0 max=0 ret=Str params=[] dynamic_keywords=false
   fn gettempdirb min=0 max=0 ret=Bytes params=[] dynamic_keywords=false

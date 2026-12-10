@@ -334,9 +334,12 @@ fn launch_payload(path: &Path) -> Result<i64, String> {
 }
 
 /// Waits for `pid` and returns the raw wait status. Retries `EINTR`.
-fn waitpid_raw(pid: i64, options: i32) -> Result<(i64, i64), String> {
+///
+/// Failures keep their errno: callers distinguish `ECHILD` (no such child,
+/// reported to Python as `ChildProcessError`) from other `OSError`s.
+fn waitpid_raw(pid: i64, options: i32) -> Result<(i64, i64), std::io::Error> {
     let Ok(pid) = i32::try_from(pid) else {
-        return Err("invalid pid".to_string());
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     };
     let mut status: libc::c_int = 0;
     loop {
@@ -350,7 +353,7 @@ fn waitpid_raw(pid: i64, options: i32) -> Result<(i64, i64), String> {
         if error.raw_os_error() == Some(libc::EINTR) {
             continue;
         }
-        return Err(error.to_string());
+        return Err(error);
     }
 }
 
@@ -682,9 +685,9 @@ pub(crate) fn process_exitcode(process: &ProcessState) -> Option<i64> {
 }
 
 /// `os.waitpid(pid, options)`: returns `(pid, raw_status)`.
-pub(crate) fn os_waitpid(pid: i64, options: i64) -> Result<(i64, i64), String> {
+pub(crate) fn os_waitpid(pid: i64, options: i64) -> Result<(i64, i64), std::io::Error> {
     let Ok(options) = i32::try_from(options) else {
-        return Err("options out of range".to_string());
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     };
     if options == 0 {
         heap::blocking_enter();

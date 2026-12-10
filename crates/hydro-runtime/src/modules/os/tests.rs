@@ -1506,3 +1506,151 @@ use crate::modules::helpers::test_support::*;
         std::fs::remove_dir_all(&root).expect("remove scratch directory");
     }
 
+    #[test]
+    fn os_get_exec_path_uses_environment_and_mapping_path() {
+        exc::init();
+        let default = call("os", "get_exec_path", &[]);
+        assert!(!exc::pending());
+        let entries = value::as_list(default).expect("get_exec_path list");
+        assert!(
+            entries.iter().any(|entry| value::as_str(*entry) == Some("/usr/bin")),
+            "PATH must name /usr/bin"
+        );
+
+        exc::init();
+        let env = value::dict_new(vec![(string("PATH"), string("/a:/b"))]);
+        let mapped = call("os", "get_exec_path", &[env]);
+        assert!(!exc::pending());
+        let entries = value::as_list(mapped).expect("mapped get_exec_path list");
+        let parts: Vec<_> = entries.iter().map(|entry| value::as_str(*entry)).collect();
+        assert_eq!(parts, vec![Some("/a"), Some("/b")]);
+
+        exc::init();
+        let both = value::dict_new(vec![
+            (string("PATH"), string("/a")),
+            (
+                value::bytes_new(b"PATH".to_vec()),
+                value::bytes_new(b"/b".to_vec()),
+            ),
+        ]);
+        assert_eq!(call("os", "get_exec_path", &[both]), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "env cannot contain 'PATH' and b'PATH' keys");
+    }
+
+    #[test]
+    fn os_confstr_reports_cs_path_and_rejects_unknown_names() {
+        exc::init();
+        let path = call("os", "confstr", &[string("CS_PATH")]);
+        assert!(!exc::pending());
+        assert!(
+            value::as_str(path).is_some_and(|path| !path.is_empty()),
+            "CS_PATH must be non-empty"
+        );
+
+        exc::init();
+        assert_eq!(call("os", "confstr", &[string("CS_NOPE")]), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "unrecognized configuration name");
+    }
+
+    #[test]
+    fn os_wait_status_predicates_decode_a_stopped_status() {
+        exc::init();
+        // A stopped child: signal 19 (SIGSTOP on Linux) and the 0x7f marker.
+        let stopped = int(0x137f);
+        assert_eq!(
+            call("os", "WIFSTOPPED", &[stopped]),
+            value::TRUE,
+            "WIFSTOPPED"
+        );
+        assert_eq!(
+            as_int(call("os", "WSTOPSIG", &[stopped])),
+            19,
+            "WSTOPSIG"
+        );
+        assert_eq!(
+            call("os", "WIFEXITED", &[stopped]),
+            value::FALSE,
+            "WIFEXITED"
+        );
+
+        exc::init();
+        assert_eq!(call("os", "WIFSTOPPED", &[int(-1)]), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "invalid wait status");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_posix_spawn_dups_stdout_and_reaps_the_child() {
+        exc::init();
+        let mut fds: [libc::c_int; 2] = [-1; 2];
+        // SAFETY: `fds` is valid storage for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let actions = value::list_new(vec![
+            value::tuple_new(vec![int(2), int(i64::from(fds[1])), int(1)]),
+            value::tuple_new(vec![int(1), int(i64::from(fds[1]))]),
+            value::tuple_new(vec![int(1), int(i64::from(fds[0]))]),
+        ]);
+        let argv = value::list_new(vec![string("echo"), string("hydro-spawn")]);
+        let roots = crate::heap::root_values(&[actions, argv]);
+        let pid = as_int(call_kw(
+            "os",
+            "posix_spawn",
+            &[string("/bin/echo"), argv, NONE],
+            &[("file_actions", actions)],
+        ));
+        crate::heap::release_roots(roots);
+        assert!(!exc::pending());
+
+        // SAFETY: the parent no longer needs its write end.
+        unsafe { libc::close(fds[1]) };
+        let mut output = Vec::new();
+        loop {
+            let mut buffer = [0u8; 64];
+            // SAFETY: `buffer` is writable and `fds[0]` is an open descriptor.
+            let read = unsafe {
+                libc::read(
+                    fds[0],
+                    buffer.as_mut_ptr().cast::<libc::c_void>(),
+                    buffer.len(),
+                )
+            };
+            if read > 0 {
+                output.extend_from_slice(&buffer[..read as usize]);
+            } else if read == 0 {
+                break;
+            } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+        // SAFETY: the read end is no longer needed.
+        unsafe { libc::close(fds[0]) };
+        assert_eq!(String::from_utf8_lossy(&output).trim(), "hydro-spawn");
+
+        let mut status: libc::c_int = 0;
+        // SAFETY: `pid` names the child and `status` is writable.
+        let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        assert_eq!(waited, pid as libc::pid_t);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+    }
+
+    #[test]
+    fn os_waitpid_without_a_child_raises_child_process_error() {
+        exc::init();
+        // A pid far above Linux's `pid_max` cannot be a child of this process,
+        // so `waitpid` reports ECHILD without racing other tests for a child.
+        let unknown = int(i64::from(i32::MAX - 1));
+        assert_eq!(
+            call("os", "waitpid", &[unknown, int(i64::from(libc::WNOHANG))]),
+            NONE
+        );
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::CHILD_PROCESS_ERROR as i64
+        );
+        assert_eq!(message(), "[Errno 10] No child processes");
+    }
+
