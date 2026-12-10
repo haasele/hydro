@@ -7,16 +7,17 @@ pub static THREADING: ModuleSpec = ModuleSpec {
     functions: &[
         // `Thread(group=None, target=None, name=None, args=(), kwargs=None,
         // *, daemon=None, context=None)`: Hydro uses a reduced slot layout
-        // (`target`, `args`, `name`, `daemon`, `kwargs`) so existing callers
-        // keep their positional order while `kwargs` can be bound by name and
-        // merged onto the target invocation. Every slot defaults to `None`,
-        // so `Thread()` is valid.
+        // (`target`, `args`, `name`, `daemon`, `kwargs`, `context`) so
+        // existing callers keep their positional order while `kwargs` can be
+        // bound by name and merged onto the target invocation and `context`
+        // selects the `contextvars.Context` the body runs in. Every slot
+        // defaults to `None`, so `Thread()` is valid.
         kw(
             "Thread",
             0,
-            5,
+            6,
             Type::Any,
-            &["target", "args", "name", "daemon", "kwargs"],
+            &["target", "args", "name", "daemon", "kwargs", "context"],
         ),
         f("Lock", 0, 0, Type::Any),
         f("RLock", 0, 0, Type::Any),

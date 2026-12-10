@@ -12,6 +12,8 @@
 
 use std::collections::HashMap;
 
+use num_bigint::{BigInt, Sign};
+
 use crate::exc::{self, INDEX_ERROR, KEY_ERROR, TYPE_ERROR, VALUE_ERROR};
 use crate::value::{self, Num, NONE};
 
@@ -686,6 +688,161 @@ fn numeric_hash(v: i64) -> Option<u64> {
     Some(fnv_mix(HASH_NUMERIC, bits))
 }
 
+/// CPython's numeric hash modulus (`2**61 - 1` on 64-bit builds).
+pub(crate) const PYHASH_MODULUS: u64 = (1 << 61) - 1;
+/// CPython's `_PyHASH_INF`: the hash of an infinity and the fallback for a
+/// rational whose denominator is not invertible modulo the modulus.
+pub(crate) const PYHASH_INF: i64 = 314159;
+
+/// CPython's `_Py_HashDouble`.
+///
+/// `identity` is the runtime's generic identity hash, used for NaN exactly
+/// like CPython's `PyObject_GenericHash` (the hash of NaN is based on the
+/// object identity, not its value).
+pub(crate) fn py_hash_f64(v: f64, identity: u64) -> i64 {
+    if v.is_nan() {
+        return identity as i64;
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { PYHASH_INF } else { -PYHASH_INF };
+    }
+    // `frexp`: split `v = m * 2**e` with `|m|` in `[0.5, 1)`.
+    let (mut m, mut e) = frexp(v);
+    let sign = if m < 0.0 {
+        m = -m;
+        -1i64
+    } else {
+        1i64
+    };
+    let mut x: u64 = 0;
+    while m != 0.0 {
+        x = ((x << 28) & PYHASH_MODULUS) | (x >> (61 - 28));
+        m *= 268_435_456.0; // 2**28
+        e -= 28;
+        let y = m as u64;
+        m -= y as f64;
+        x += y;
+        if x >= PYHASH_MODULUS {
+            x -= PYHASH_MODULUS;
+        }
+    }
+    let e = if e >= 0 {
+        e % 61
+    } else {
+        61 - 1 - ((-1 - e) % 61)
+    };
+    let e = e as u32;
+    x = ((x << e) & PYHASH_MODULUS) | (x >> (61 - e));
+    let mut result = x.wrapping_mul(sign as u64) as i64;
+    if result == -1 {
+        result = -2;
+    }
+    result
+}
+
+/// `frexp(v)` for finite `v`: `(m, e)` with `v == m * 2**e` and `|m|` in
+/// `[0.5, 1)` (`(0, 0)` for zero).
+fn frexp(v: f64) -> (f64, i32) {
+    if v == 0.0 {
+        return (v, 0);
+    }
+    let sign = v.is_sign_negative();
+    let bits = v.abs().to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (mantissa, power, bits) = if exponent == 0 {
+        // Subnormal: the highest set bit of the fraction is the leading one.
+        let leading = 63 - fraction.leading_zeros() as i32;
+        (fraction as f64, -1074, leading + 1)
+    } else {
+        (((1u64 << 52) | fraction) as f64, exponent - 1075, 53)
+    };
+    let m = (mantissa / (1u64 << bits) as f64) * if sign { -1.0 } else { 1.0 };
+    (m, power + bits)
+}
+
+/// CPython's `long_hash`: the magnitude reduced modulo `2**61 - 1` with the
+/// sign reapplied, mapping the invalid value `-1` to `-2`.
+pub(crate) fn py_hash_bigint(n: &BigInt) -> i64 {
+    let modulus = BigInt::from(PYHASH_MODULUS);
+    let magnitude_value = BigInt::from_biguint(Sign::Plus, n.magnitude().clone());
+    let mut magnitude = magnitude_value % &modulus;
+    if magnitude.sign() == Sign::Minus {
+        magnitude += &modulus;
+    }
+    let value = i64::try_from(magnitude).unwrap_or(0);
+    let result = if n.sign() == Sign::Minus { -value } else { value };
+    if result == -1 { -2 } else { result }
+}
+
+/// CPython's hash of an exact integer.
+pub(crate) fn py_hash_int(n: i64) -> i64 {
+    let magnitude = n.unsigned_abs() % PYHASH_MODULUS;
+    let result = if n < 0 {
+        -(magnitude as i64)
+    } else {
+        magnitude as i64
+    };
+    if result == -1 { -2 } else { result }
+}
+
+/// The numeric hash of a tagged value when it is an int/bool/bigint/float.
+pub(crate) fn py_numeric_hash(v: i64) -> Option<i64> {
+    if let Some(n) = value::as_integer(v) {
+        return Some(py_hash_int(n));
+    }
+    if let Some(n) = value::as_bigint(v) {
+        return Some(py_hash_bigint(n));
+    }
+    if let Some(f) = value::as_float(v) {
+        return Some(py_hash_f64(f, identity_hash(v)));
+    }
+    None
+}
+
+/// CPython's `complex_hash`: the real and imaginary hashes combined with
+/// `_PyHASH_IMAG` (1000003), so `hash(x + 0j) == hash(x)`.
+pub(crate) fn py_hash_complex(real: f64, imag: f64, identity: u64) -> i64 {
+    let real_hash = py_hash_f64(real, identity);
+    if real_hash == -1 {
+        return -1;
+    }
+    let imag_hash = py_hash_f64(imag, identity);
+    if imag_hash == -1 {
+        return -1;
+    }
+    let combined = (real_hash as u64).wrapping_add(1_000_003u64.wrapping_mul(imag_hash as u64));
+    let combined = if combined == u64::MAX {
+        u64::MAX - 1
+    } else {
+        combined
+    };
+    combined as i64
+}
+
+/// CPython's rational hash: `|numerator| * inverse(denominator) mod P`, with
+/// the sign of the numerator. A denominator sharing a factor with the modulus
+/// has no inverse and hashes like infinity.
+pub(crate) fn py_hash_ratio(numerator: &BigInt, denominator: &BigInt) -> i64 {
+    let modulus = BigInt::from(PYHASH_MODULUS);
+    let denominator = ((denominator % &modulus) + &modulus) % &modulus;
+    let magnitude = if denominator.sign() == Sign::NoSign {
+        return if numerator.sign() == Sign::Minus {
+            -PYHASH_INF
+        } else {
+            PYHASH_INF
+        };
+    } else {
+        let inverse = denominator.modpow(&(&modulus - BigInt::from(2)), &modulus);
+        let magnitude_value = BigInt::from_biguint(Sign::Plus, numerator.magnitude().clone());
+        let abs = ((magnitude_value % &modulus) + &modulus) % &modulus;
+        (abs * inverse) % &modulus
+    };
+    let value = i64::try_from(magnitude).unwrap_or(0);
+    let result = if numerator.sign() == Sign::Minus { -value } else { value };
+    if result == -1 { -2 } else { result }
+}
+
 /// Type name of an unhashable object (`list`, `dict`, `iterator`, a bytes-like
 /// mutable/view value, or a tuple containing one), if any. Tuples are hashable
 /// exactly when every element is.
@@ -1000,6 +1157,20 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
     if value::as_match(obj).is_some() {
         return crate::modules::re::match_method(obj, "group", &[index]);
     }
+    // A real `slice` object indexes builtin sequences by slicing them; user
+    // classes receive the slice object itself through `__getitem__`.
+    if let Some((start, stop, step)) = crate::builtins::slice_bounds(index) {
+        if value::as_bytearray(obj).is_some()
+            || value::as_memoryview(obj).is_some()
+            || value::as_list(obj).is_some()
+            || value::as_str(obj).is_some()
+            || value::as_bytes(obj).is_some()
+            || value::as_tuple(obj).is_some()
+            || value::as_range(obj).is_some()
+        {
+            return slice(obj, start, stop, step);
+        }
+    }
     // Checked before `as_bytes`, which also accepts a `bytearray`.
     if let Some(bytes) = value::as_bytearray(obj) {
         let Some(raw) = index_or_none(index) else {
@@ -1169,28 +1340,128 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
     if let Some(alias) = crate::modules::typing::builtin_generic_subscript(obj, index) {
         return alias;
     }
-    // Generic aliases (`typing.Tuple[int]`, `list[str]`) and ordinary classes
-    // are treated as subscriptable: Hydro has no generic substitution, so the
-    // class value itself is the alias. User code that evaluates a typing alias
-    // at runtime (for example a module-level `CellSpan = Tuple[int, int]`)
-    // gets a usable value instead of `TypeError`/`None[...]`.
+    // A class value follows `type.__getitem__`'s protocol: the metaclass
+    // `__getitem__` slot wins, then the class's own (possibly inherited)
+    // `__class_getitem__`, then the Hydro typing/PEP 695 alias surfaces. A
+    // plain class with none of those is not subscriptable, like CPython.
     if value::as_class(obj).is_some() {
-        // `types.UnionType[A, B]` is the only class subscript with real
-        // semantics: it builds a native union value (PEP 604).
+        // `types.UnionType[A, B]` is a class subscript with real semantics:
+        // it builds a native union value (PEP 604).
         if let Some(union) = crate::modules::types::union_subscript(obj, index) {
             return union;
         }
+        // `type(C).__getitem__` is consulted first (CPython's `mp_subscript`
+        // of the metatype), so a metaclass slot beats `__class_getitem__`.
+        if let Some(result) = metaclass_subscript(obj, index) {
+            return result;
+        }
+        // `C.__class_getitem__` is an implicit classmethod: CPython's
+        // `type.__new__` wraps a plain function from the class body, and a
+        // classmethod (including one patched in later) binds the owner.
+        if let Some(entry) = value::class_lookup(obj, "__class_getitem__") {
+            if let Some(callable) = class_subscript_callable(obj, entry) {
+                let roots = crate::heap::root_values(&[callable, index]);
+                let result = crate::builtins::call(callable, 1, &index as *const i64);
+                crate::heap::release_roots(roots);
+                return result;
+            }
+            // `__class_getitem__ = None` behaves like an absent hook.
+        }
         // A PEP 695 generic class (`class C[T]`) builds a real
-        // `typing._GenericAlias` carrying `__origin__`/`__args__`.
+        // `typing._GenericAlias` carrying `__origin__`/`__args__`; the bare
+        // typing parameterized aliases (`typing.Tuple[int]`) resolve here too.
         if let Some(alias) = crate::modules::typing::generic_class_subscript(obj, index) {
             return alias;
         }
-        return obj;
+        // CPython's `collections.abc` ABCs publish
+        // `__class_getitem__ = classmethod(GenericAlias)`, so the parameterized
+        // form is legal (and commonly used as a class base:
+        // `class X(Mapping[str, str])`). Hydro stores these native ABC classes
+        // without a typing hook; keep the pre-hook tolerance for exactly the
+        // cached ABC class objects instead of breaking every such base.
+        if let Some(name) = value::class_display_name(obj) {
+            let key = format!("collections.abc.{name}");
+            if crate::core::globals::registry_get(&key) == Some(obj) {
+                return obj;
+            }
+        }
+        return type_error(format!(
+            "type '{}' is not subscriptable",
+            value::class_display_name(obj).unwrap_or("?")
+        ));
     }
     type_error(format!(
         "'{}' object is not subscriptable",
         value::type_name(obj)
     ))
+}
+
+/// Binds a class-namespace entry used as a subscript hook.
+///
+/// `owner` is the class receiving the subscript. A classmethod (or an
+/// attribute holding a `classmethod` descriptor, the shape
+/// `__class_getitem__ = classmethod(...)` produces) binds `owner`; a plain
+/// function is a non-data descriptor and binds `owner` as `self`; a
+/// staticmethod and every other callable stay unbound. `None` means "absent":
+/// either the entry is `None` (CPython treats it as no hook) or a property,
+/// which has no meaningful callable form here.
+fn class_subscript_callable(owner: i64, entry: value::ClassEntry) -> Option<i64> {
+    Some(match entry {
+        value::ClassEntry::Method(kind, function) => match kind {
+            hydro_ir::MethodKind::Staticmethod => function,
+            // Normal functions are implicit classmethods for this protocol;
+            // a declared classmethod binds the owner the same way.
+            _ => value::partial_new(function, vec![owner]),
+        },
+        value::ClassEntry::Attr(item) => {
+            if item == NONE {
+                return None;
+            }
+            if let Some(state) = value::as_descriptor(item) {
+                return Some(match state.kind {
+                    value::DescriptorKind::Classmethod => {
+                        value::partial_new(state.target, vec![owner])
+                    }
+                    value::DescriptorKind::Staticmethod => state.target,
+                    _ => item,
+                });
+            }
+            // Only a Python function binds (CPython's function `__get__`);
+            // native/builtin callables are plain attributes.
+            if value::as_function(item).is_some_and(|function| {
+                matches!(
+                    function.body,
+                    value::FunctionBody::Wrapper { .. }
+                        | value::FunctionBody::Host { .. }
+                        | value::FunctionBody::ContextFunction { .. }
+                        | value::FunctionBody::Exec { .. }
+                )
+            }) {
+                return Some(value::partial_new(item, vec![owner]));
+            }
+            item
+        }
+    })
+}
+
+/// `C[index]` through the metaclass `__getitem__` slot.
+///
+/// CPython invokes `Py_TYPE(C)->tp_as_mapping->mp_subscript`, which exists
+/// only when the metaclass defines `__getitem__`; it runs before
+/// `__class_getitem__`. A class with the default `type` metaclass has no such
+/// slot (and neither does `type`'s native class here). Returns the hook's
+/// result, or `None` when no metaclass `__getitem__` applies.
+fn metaclass_subscript(class: i64, index: i64) -> Option<i64> {
+    let metaclass = value::class_metaclass(class);
+    if metaclass == NONE {
+        return None;
+    }
+    let entry = value::class_lookup(metaclass, "__getitem__")?;
+    let callable = class_subscript_callable(class, entry)?;
+    let roots = crate::heap::root_values(&[callable, index]);
+    let result = crate::builtins::call(callable, 1, &index as *const i64);
+    crate::heap::release_roots(roots);
+    Some(result)
 }
 
 /// `object[index] = value` for lists, dicts, bytearrays and writable views.
@@ -1410,6 +1681,27 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
 pub(crate) fn index_or_none(v: i64) -> Option<i64> {
     if let Some(n) = value::as_integer(v) {
         return Some(n);
+    }
+    // An int subclass instance is still a `PyLong` to `PyNumber_Index`: its
+    // underlying value is used without consulting an overridden `__index__`.
+    if let Some(payload) = value::scalar_payload(v) {
+        if payload != v {
+            if let Some(n) = value::as_integer(payload) {
+                return Some(n);
+            }
+            if let Some(n) = value::as_bigint(payload) {
+                return match i64::try_from(n) {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        exc::raise_with_message(
+                            exc::OVERFLOW_ERROR,
+                            "Python int too large to convert to C ssize_t",
+                        );
+                        None
+                    }
+                };
+            }
+        }
     }
     if let Some(n) = value::as_bigint(v) {
         return match i64::try_from(n) {
@@ -2226,38 +2518,54 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
     if value::is_ext_object(a) || value::is_ext_object(b) {
         return value::ext_object_equals(a, b);
     }
-    match (value::num_of(a), value::num_of(b)) {
-        (Some(x), Some(y)) => return num_eq(x, y),
-        (Some(_), None) | (None, Some(_)) => {
-            // An integer outside `i64` yields no `Num`; fall through so the
-            // exact BigInt comparison below can still run.
-            if value::as_bigint(a).is_none() && value::as_bigint(b).is_none() {
-                // `complex` has no `Num` view, and a user class instance has
-                // no numeric view at all; both define equality through
-                // `__eq__` (complex compares against int/float numerically).
-                // Dispatch exactly like a direct `==`, where the builtin
-                // numeric pairing above would otherwise hide the method.
-                return instance_equality(a, b).unwrap_or(false);
+    // Exact-integer view. A heap `BigInt` is still an integer: inside the
+    // tagged range `as_integer` unwraps it into `num_of`, beyond `i64` only
+    // `as_bigint` sees it.
+    let a_num = value::num_of(a);
+    let b_num = value::num_of(b);
+    let a_big = value::as_bigint(a);
+    let b_big = value::as_bigint(b);
+    match (
+        a_num.is_some() || a_big.is_some(),
+        b_num.is_some() || b_big.is_some(),
+    ) {
+        (true, true) => {
+            if let (Some(x), Some(y)) = (a_num, b_num) {
+                return num_eq(x, y);
             }
+            // Integers too large for `num_of` or the tagged range: compare
+            // exact values, and compare exactly against a float as well (no
+            // lossy `f64` conversion).
+            if let (Some(x), Some(y)) = (a_big, b_big) {
+                return x == y;
+            }
+            if let Some(x) = a_big {
+                return match value::as_float(b) {
+                    Some(f) => value::bigint_cmp_f64(x, f) == Some(std::cmp::Ordering::Equal),
+                    None => false,
+                };
+            }
+            if let Some(y) = b_big {
+                return match value::as_float(a) {
+                    Some(f) => value::bigint_cmp_f64(y, f) == Some(std::cmp::Ordering::Equal),
+                    None => false,
+                };
+            }
+            // Both sides are numeric, but no exact pairing above applies
+            // (an out-of-`i64` BigInt against an immediate integer).
+            return false;
         }
-        (None, None) => {}
-    }
-    // Integers too large for `num_of`: compare exact values, and compare
-    // exactly against a float as well (no lossy `f64` conversion).
-    if let (Some(x), Some(y)) = (value::as_bigint(a), value::as_bigint(b)) {
-        return x == y;
-    }
-    if let Some(x) = value::as_bigint(a) {
-        return match value::as_float(b) {
-            Some(f) => value::bigint_cmp_f64(x, f) == Some(std::cmp::Ordering::Equal),
-            None => false,
-        };
-    }
-    if let Some(y) = value::as_bigint(b) {
-        return match value::as_float(a) {
-            Some(f) => value::bigint_cmp_f64(y, f) == Some(std::cmp::Ordering::Equal),
-            None => false,
-        };
+        (true, false) | (false, true) => {
+            // `complex` has no `Num` view, and a user class instance (which
+            // includes `Decimal`/`Fraction`) has no numeric view at all; both
+            // define equality through `__eq__`. Dispatch exactly like a
+            // direct `==`: the builtin numeric side returns `NotImplemented`
+            // and the reflected method decides. This must also cover a heap
+            // `BigInt` (an integer beyond the tagged range), whose `__eq__`
+            // pairing lives in the other operand.
+            return instance_equality(a, b).unwrap_or(false);
+        }
+        (false, false) => {}
     }
     if let (Some(s), Some(t)) = (value::as_str(a), value::as_str(b)) {
         return s == t;
@@ -3504,6 +3812,62 @@ mod tests {
         assert!(equals(list(&[int(2)]), list(&[complex_two])));
         assert!(equals(tuple(&[int(2)]), tuple(&[complex_two])));
         assert!(!equals(list(&[int(3)]), list(&[complex_two])));
+        assert!(!crate::exc::pending());
+    }
+
+    /// A heap `BigInt` — an `int` beyond the tagged range — is numeric on one
+    /// side of a comparison, but the other operand's `__eq__` still decides
+    /// the pairing. `int.__eq__` declines, so the reflected method runs, like
+    /// `Decimal(2**60) == 2**60` in `test_numeric_tower`. Before the fix the
+    /// BigInt-vs-float arms returned `false` without consulting the instance.
+    #[test]
+    fn user_class_eq_dispatches_against_heap_bigints() {
+        extern "C" fn eq_int_attribute(argv: *const i64) -> i64 {
+            // SAFETY: the method ABI passes the receiver and the other operand.
+            let (left, right) = unsafe { (*argv, *argv.add(1)) };
+            let Some(stored) = value::instance_attr(left, "value") else {
+                return value::NOT_IMPLEMENTED;
+            };
+            // Exact comparison, the way `Decimal.__eq__` handles an `int`;
+            // `to_bigint` covers tagged values and arbitrary-precision ones.
+            value::bool_value(
+                value::to_bigint(stored)
+                    .is_some_and(|number| value::to_bigint(right) == Some(number)),
+            )
+        }
+
+        crate::exc::init();
+        let eq = value::function_new(
+            eq_int_attribute as *const () as usize,
+            2,
+            "__eq__".to_string(),
+        );
+        let class = value::class_new("Big".to_string(), NONE, vec![("__eq__".to_string(), eq)]);
+        let holder_of = |big: i64| {
+            let holder = value::instance_new(class);
+            value::instance_setattr(holder, "value".to_string(), big);
+            holder
+        };
+
+        // 2**60 is one past the tagged-immediate range (`MAX_INT == 2**60 - 1`)
+        // and still fits `i64`; 2**70 is arbitrary precision.
+        for shift in [60, 70] {
+            let big = value::bigint_new(num_bigint::BigInt::from(1) << shift);
+            assert!(value::is_bigint(big));
+            let holder = holder_of(big);
+
+            // Both operand orders, direct and nested.
+            assert!(equals(big, holder));
+            assert!(equals(holder, big));
+            assert!(equals(tuple(&[big]), tuple(&[holder])));
+            assert!(equals(tuple(&[holder]), tuple(&[big])));
+            assert!(equals(list(&[big]), list(&[holder])));
+
+            // A different integer must not match through the same path.
+            let larger = value::bigint_new(num_bigint::BigInt::from(1) << (shift + 1));
+            assert!(!equals(larger, holder));
+            assert!(!equals(tuple(&[larger]), tuple(&[holder])));
+        }
         assert!(!crate::exc::pending());
     }
 }

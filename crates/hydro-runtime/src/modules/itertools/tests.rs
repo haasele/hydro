@@ -123,14 +123,14 @@ fn count_iterates_from_its_start() {
 }
 
 #[test]
-fn repeat_materialises_a_fixed_number_of_copies() {
+fn repeat_yields_a_fixed_number_of_copies() {
     exc::init();
     let value = int(7);
-    assert_eq!(integers(super::call("repeat", &[value, int(3)])), vec![7, 7, 7]);
-    assert_eq!(
-        integers(super::call("repeat", &[value, int(0)])),
-        Vec::<i64>::new()
-    );
+    // `repeat` is an iterator, so materialise it before comparing.
+    let three = super::collect(super::call("repeat", &[value, int(3)])).unwrap();
+    assert_eq!(integers(three), vec![7, 7, 7]);
+    let none = super::collect(super::call("repeat", &[value, int(0)])).unwrap();
+    assert_eq!(integers(none), Vec::<i64>::new());
     assert!(!exc::pending());
 }
 

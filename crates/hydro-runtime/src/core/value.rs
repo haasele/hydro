@@ -244,6 +244,13 @@ pub(crate) struct IterState {
     /// Set once a callable iterator produced the sentinel; later `next` calls
     /// report exhaustion without invoking the callable again.
     pub(crate) exhausted: bool,
+    /// Which temporarily-immutable container the iterator walks: `0` for an
+    /// ordinary iterator, otherwise the tracked kind selected by
+    /// `core::iter` (`1` dict, `2` set, `3` deque, `4` reversed deque).
+    pub(crate) mutation_kind: usize,
+    /// Container length when a tracked iterator was created; a later size
+    /// change makes the next step raise `RuntimeError` like CPython.
+    pub(crate) expected_len: usize,
 }
 
 /// Return expression of a tiny function compiled by the runtime `exec`
@@ -376,6 +383,10 @@ pub(crate) struct FunctionMetadataState {
     pub(crate) name: Option<String>,
     /// Assigned `__qualname__`; `None` reports the plain definition name.
     pub(crate) qualname: Option<String>,
+    /// Cached `__name__` string object, so repeated reads are identical.
+    pub(crate) name_value: Option<i64>,
+    /// Cached `__qualname__` string object, so repeated reads are identical.
+    pub(crate) qualname_value: Option<i64>,
     /// Assigned `__doc__`; `None` reports `None` like an undocumented
     /// function.
     pub(crate) doc: Option<i64>,
@@ -397,6 +408,8 @@ impl FunctionMetadata {
             state: Mutex::new(FunctionMetadataState {
                 name: None,
                 qualname: None,
+                name_value: None,
+                qualname_value: None,
                 doc: None,
                 module: None,
                 annotations: None,
@@ -415,9 +428,26 @@ impl FunctionMetadata {
 
     /// Copies the collector's GC edges: the values are read under the metadata
     /// lock, so a concurrent assignment cannot tear them.
-    pub(crate) fn trace_edges(&self) -> (Option<i64>, Option<i64>, Option<i64>, i64) {
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn trace_edges(
+        &self,
+    ) -> (
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        i64,
+        Option<i64>,
+        Option<i64>,
+    ) {
         let state = self.lock();
-        (state.doc, state.module, state.annotations, state.dict)
+        (
+            state.doc,
+            state.module,
+            state.annotations,
+            state.dict,
+            state.name_value,
+            state.qualname_value,
+        )
     }
 }
 
@@ -7342,6 +7372,10 @@ fn resolve_mro_entries(class_name: &str, bases: Vec<i64>) -> Option<(Vec<i64>, O
             if produced_item != 1 {
                 break;
             }
+            // A hook may return builtin type spellings (`(dict,)`), which the
+            // base tuple would have normalised before resolution; apply the
+            // same mapping to produced items before validating them.
+            let item = normalize_class_base(item);
             if as_class(item).is_none() {
                 crate::heap::release_roots(roots);
                 crate::exc::raise_with_message(
@@ -7550,10 +7584,18 @@ fn class_new_multi_impl(
     // PEP 560: special forms (`TypedDict`, `Protocol`, `NamedTuple`,
     // `typing_extensions` fixtures) are ordinary values whose
     // `__mro_entries__` expands them into real classes.
-    let (bases, original_bases) = match resolve_mro_entries(&name, bases) {
+    let (mut bases, original_bases) = match resolve_mro_entries(&name, bases) {
         Some(resolved) => resolved,
         None => return NONE,
     };
+    // CPython's `__build_class__` defaults an empty resolved bases tuple to
+    // `(object,)`: a `__mro_entries__` hook that returns no bases (`return ()`)
+    // still leaves the class with the implicit object ancestor recorded in
+    // `__bases__`/`__mro__`. A class declared without any base keeps its
+    // existing empty record here; only the hook path is adjusted.
+    if bases.is_empty() && original_bases.is_some() {
+        bases.push(object_class());
+    }
     if let Some(original) = original_bases {
         // CPython's `__build_class__` sets `__orig_bases__` in the namespace
         // after the class body runs, so the declared bases supersede any
@@ -8011,16 +8053,26 @@ fn restore_method_kinds(class: i64, methods: &[(String, i64, MethodKind)]) {
 /// `AttributeError` raised *inside* the hook, which is not mistaken for a
 /// missing hook.
 fn call_set_name(owner: i64, value: i64, name: &str) {
-    // Probe the hook through the regular lookup first. Every value that owns
-    // one answers it; an ordinary class attribute (`1`, a string, a plain
-    // function) reports `AttributeError`, which only the probe swallows.
-    let has_hook = crate::core::methods::hasattr(value, b"__set_name__".as_ptr(), 12);
-    if crate::exc::pending() {
-        // A non-`AttributeError` failure during the lookup propagates and
-        // aborts class creation.
-        return;
-    }
-    if has_hook != TRUE {
+    // CPython resolves the hook with `_PyObject_LookupSpecial`: the search runs
+    // over the value's type (its MRO) and never through the instance
+    // dictionary or an instance `__getattr__`. A descriptor class that only
+    // defines `__getattr__` therefore has no `__set_name__`, exactly like
+    // CPython. Values with no instance class (native callables, builtin
+    // descriptors) keep the regular probe, which cannot consult an arbitrary
+    // `__getattr__` either.
+    let has_hook = match instance_class_value(value) {
+        Some(class) => class_lookup(class, "__set_name__").is_some(),
+        None => {
+            let probed = crate::core::methods::hasattr(value, b"__set_name__".as_ptr(), 12);
+            if crate::exc::pending() {
+                // A non-`AttributeError` failure during the lookup propagates
+                // and aborts class creation.
+                return;
+            }
+            probed == TRUE
+        }
+    };
+    if !has_hook {
         return;
     }
     let name_value = str_alloc(name.to_string());
@@ -8033,6 +8085,18 @@ fn call_set_name(owner: i64, value: i64, name: &str) {
         arguments.len(),
         arguments.as_ptr(),
     );
+    if crate::exc::pending() {
+        // PEP 678: the hook's exception keeps propagating, annotated with the
+        // class, the attribute and the descriptor that failed. This mirrors
+        // CPython's `_PyErr_FormatNote` in `type_new_set_names`.
+        let note = format!(
+            "Error calling __set_name__ on '{}' instance '{}' in '{}'",
+            type_name_of(value),
+            name,
+            class_display_name(owner).unwrap_or("object"),
+        );
+        crate::exc::add_pending_note(&note);
+    }
     crate::heap::release_roots(root);
 }
 
@@ -8498,6 +8562,8 @@ pub(crate) fn iter_new(target: i64) -> i64 {
             index: 0,
             from_callable: false,
             exhausted: false,
+            mutation_kind: 0,
+            expected_len: 0,
         })),
     )
 }
@@ -8516,6 +8582,8 @@ pub(crate) fn iter_callable_new(callable: i64, sentinel: i64) -> i64 {
             index: 0,
             from_callable: true,
             exhausted: false,
+            mutation_kind: 0,
+            expected_len: 0,
         })),
     );
     crate::gc::heap::release_roots(roots);
@@ -9247,6 +9315,77 @@ pub(crate) fn function_annotations(function: i64) -> Option<i64> {
     as_function(function).and_then(|func| func.metadata.lock().annotations)
 }
 
+/// `f.__annotations__`: create (and cache) the empty dictionary CPython
+/// materializes on first access, so repeated reads are the same object.
+pub(crate) fn function_annotations_value(function: i64) -> i64 {
+    if let Some(annotations) = function_annotations(function) {
+        return annotations;
+    }
+    let created = dict_new(Vec::new());
+    let Some(func) = as_function(function) else {
+        return created;
+    };
+    let mut state = func.metadata.lock();
+    if let Some(existing) = state.annotations {
+        return existing;
+    }
+    state.annotations = Some(created);
+    drop(state);
+    crate::heap::write_barrier_edge(function, created);
+    created
+}
+
+/// `f.__name__`: the definition name (or assignment), cached as one string
+/// object so `wrapper.__name__ is func.__name__` holds.
+pub(crate) fn function_name_value(function: i64) -> i64 {
+    let Some(func) = as_function(function) else {
+        return NONE;
+    };
+    if let Some(cached) = func.metadata.lock().name_value {
+        return cached;
+    }
+    let created = str_alloc(function_name(function));
+    let mut state = func.metadata.lock();
+    if let Some(existing) = state.name_value {
+        return existing;
+    }
+    state.name_value = Some(created);
+    drop(state);
+    crate::heap::write_barrier_edge(function, created);
+    created
+}
+
+/// `f.__qualname__`: the definition name (or assignment), cached as one string
+/// object like [`function_name_value`].
+pub(crate) fn function_qualname_value(function: i64) -> i64 {
+    let Some(func) = as_function(function) else {
+        return NONE;
+    };
+    if let Some(cached) = func.metadata.lock().qualname_value {
+        return cached;
+    }
+    let created = str_alloc(function_qualname(function));
+    let mut state = func.metadata.lock();
+    if let Some(existing) = state.qualname_value {
+        return existing;
+    }
+    state.qualname_value = Some(created);
+    drop(state);
+    crate::heap::write_barrier_edge(function, created);
+    created
+}
+
+/// Stores a resolved `__module__` string on a function value without going
+/// through the writable-attribute gate (the runtime derives it lazily).
+pub(crate) fn function_set_module(function: i64, module: i64) -> bool {
+    let Some(func) = as_function(function) else {
+        return false;
+    };
+    func.metadata.lock().module = Some(module);
+    crate::heap::write_barrier_edge(function, module);
+    true
+}
+
 /// Reads `name` from a function's attribute dictionary.
 ///
 /// Builtin type spellings (`int`, `tuple`, `dict`, `object`, ...) additionally
@@ -9365,10 +9504,13 @@ pub(crate) fn function_setattr(function: i64, name: &str, new_value: i64) -> boo
             let Some(text) = as_str(new_value).map(str::to_string) else {
                 return false;
             };
+            let mut state = func.metadata.lock();
             if name == "__name__" {
-                func.metadata.lock().name = Some(text);
+                state.name = Some(text);
+                state.name_value = None;
             } else {
-                func.metadata.lock().qualname = Some(text);
+                state.qualname = Some(text);
+                state.qualname_value = None;
             }
             true
         }

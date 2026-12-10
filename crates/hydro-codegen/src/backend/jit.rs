@@ -59,6 +59,8 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_tuple_from,
         hydro_dict_from,
         hydro_function_new,
+        hydro_function_cache_get,
+        hydro_function_cache_put,
         hydro_closure_new,
         hydro_cell_new,
         hydro_cell_get,

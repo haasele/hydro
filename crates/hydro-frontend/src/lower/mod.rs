@@ -913,12 +913,14 @@ struct ClassPlan {
     metaclass: Option<usize>,
     /// Indices of every other named class-header keyword, in source order.
     /// Their values are evaluated when the class statement runs (CPython
-    /// order: bases, then keyword values), but they are not forwarded: Hydro's
-    /// class-creation protocol has no `__init_subclass__` keyword channel and
-    /// its metaclass hooks receive only `(name, bases, namespace)`. A class
-    /// that pairs a metaclass with extra keywords is rejected at compile time
-    /// instead of silently dropping the keywords.
+    /// order: bases, then keyword values) and forwarded to the metaclass and
+    /// `__init_subclass__` through the runtime's reserved namespace entries.
     keywords: Vec<usize>,
+    /// Indices of `**mapping` entries in the class header, in source order.
+    /// The mapping is evaluated at class creation and its string keys are
+    /// merged into the forwarded keywords (a later named keyword overrides
+    /// the mapping entry).
+    keyword_mappings: Vec<usize>,
     /// Indices of the decorator expressions that are applied at runtime,
     /// bottom-up after the class object is created.
     decorators: Vec<usize>,
@@ -997,6 +999,19 @@ struct ClassMethodBinding {
     function: FunctionId,
     kind: MethodKind,
     decorators: Vec<ast::Expr>,
+}
+
+/// One class-header keyword effect, applied in source order when the class
+/// statement runs.
+enum ClassKeywordAction {
+    /// `metaclass=...` (or a `metaclass` key produced by a `**mapping`):
+    /// selects the class's metaclass.
+    Metaclass(HExpr),
+    /// A named keyword forwarded to the metaclass and `__init_subclass__`.
+    Named(String, HExpr),
+    /// `**mapping`: expanded into forwarded keyword entries when the class is
+    /// created.
+    Mapping(HExpr),
 }
 
 /// Active class-body namespace while lowering a dynamic class body.
@@ -2762,6 +2777,377 @@ pub struct Lowerer<'a> {
     pub diags: Vec<Diagnostic>,
 }
 
+/// Textual private-name mangling for class scopes.
+///
+/// CPython rewrites every identifier of the form `__spam` (two leading
+/// underscores, at most one trailing underscore) that occurs lexically inside
+/// a class body — method and nested-function bodies included — to
+/// `_ClassName__spam`, with the class name's leading underscores stripped.
+/// Attribute names take part (`self.__x`), as do local bindings, parameters,
+/// import aliases and pattern captures. Dunder names (`__x__`) and names whose
+/// class name consists only of underscores are left alone.
+///
+/// Lowering resolves names textually and keeps no scope tree of its own, so
+/// mangling runs as an AST pass over a private copy of the module before that
+/// module is lowered. Declarations and references then carry the same names.
+#[derive(Default)]
+struct PrivateNameMangler {
+    /// Class prefixes, innermost last. A prefix is the class name as written
+    /// with its leading underscores removed; empty for a name made only of
+    /// underscores, which disables mangling.
+    classes: Vec<String>,
+    /// Type-parameter names in scope. CPython never mangles them.
+    type_params: Vec<String>,
+}
+
+impl PrivateNameMangler {
+    /// Mangles `name` for the innermost enclosing class, if it applies.
+    fn mangle(&self, name: &ast::Identifier) -> ast::Identifier {
+        let Some(class) = self.classes.last() else {
+            return name.clone();
+        };
+        if class.is_empty() {
+            return name.clone();
+        }
+        let text = name.as_str();
+        if !text.starts_with("__") || text.ends_with("__") {
+            return name.clone();
+        }
+        if self.type_params.iter().any(|param| param == text) {
+            return name.clone();
+        }
+        // CPython prepends `_` and the stripped class name to the identifier
+        // unchanged: `__x` in class `C` becomes `_C__x`, and `___z` becomes
+        // `_C___z`. The identifier's own leading underscores are part of the
+        // result, so there is no extra separator.
+        ast::Identifier::new(format!("_{class}{text}"))
+    }
+
+    fn mangle_option(&self, name: &Option<ast::Identifier>) -> Option<ast::Identifier> {
+        name.as_ref().map(|name| self.mangle(name))
+    }
+
+    /// The class prefix used inside a class body: CPython keeps the name as
+    /// written minus its leading underscores, unlike the binding name, which
+    /// is itself mangled in an enclosing class scope.
+    fn class_prefix(name: &ast::Identifier) -> String {
+        name.as_str().trim_start_matches('_').to_string()
+    }
+
+    fn type_param_names(params: &[ast::TypeParam]) -> Vec<String> {
+        params
+            .iter()
+            .map(|param| match param {
+                ast::TypeParam::TypeVar(param) => param.name.to_string(),
+                ast::TypeParam::ParamSpec(param) => param.name.to_string(),
+                ast::TypeParam::TypeVarTuple(param) => param.name.to_string(),
+            })
+            .collect()
+    }
+
+    /// Adds a definition's type parameters to the skip set, returning the
+    /// previous length so the caller can restore it.
+    fn push_type_params(&mut self, params: &[ast::TypeParam]) -> usize {
+        let saved = self.type_params.len();
+        self.type_params.extend(Self::type_param_names(params));
+        saved
+    }
+}
+
+impl ast::Fold<TextRange> for PrivateNameMangler {
+    type TargetU = TextRange;
+    type Error = std::convert::Infallible;
+    type UserContext = ();
+
+    fn will_map_user(&mut self, _user: &TextRange) {}
+
+    fn map_user(
+        &mut self,
+        user: TextRange,
+        _context: Self::UserContext,
+    ) -> Result<Self::TargetU, Self::Error> {
+        Ok(user)
+    }
+
+    fn fold_expr_name(
+        &mut self,
+        node: ast::ExprName<TextRange>,
+    ) -> Result<ast::ExprName<TextRange>, Self::Error> {
+        let ast::ExprName { id, ctx, range } = node;
+        Ok(ast::ExprName {
+            id: self.mangle(&id),
+            ctx,
+            range,
+        })
+    }
+
+    fn fold_expr_attribute(
+        &mut self,
+        node: ast::ExprAttribute<TextRange>,
+    ) -> Result<ast::ExprAttribute<TextRange>, Self::Error> {
+        let ast::ExprAttribute {
+            value,
+            attr,
+            ctx,
+            range,
+        } = node;
+        Ok(ast::ExprAttribute {
+            value: ast::fold::Foldable::fold(value, self)?,
+            attr: self.mangle(&attr),
+            ctx,
+            range,
+        })
+    }
+
+    fn fold_arg(&mut self, node: ast::Arg<TextRange>) -> Result<ast::Arg<TextRange>, Self::Error> {
+        let ast::Arg {
+            arg,
+            annotation,
+            type_comment,
+            range,
+        } = node;
+        Ok(ast::Arg {
+            arg: self.mangle(&arg),
+            annotation: ast::fold::Foldable::fold(annotation, self)?,
+            type_comment,
+            range,
+        })
+    }
+
+    fn fold_alias(
+        &mut self,
+        node: ast::Alias<TextRange>,
+    ) -> Result<ast::Alias<TextRange>, Self::Error> {
+        Ok(ast::Alias {
+            name: self.mangle(&node.name),
+            asname: self.mangle_option(&node.asname),
+            range: node.range,
+        })
+    }
+
+    fn fold_stmt_global(
+        &mut self,
+        node: ast::StmtGlobal<TextRange>,
+    ) -> Result<ast::StmtGlobal<TextRange>, Self::Error> {
+        Ok(ast::StmtGlobal {
+            names: node.names.iter().map(|name| self.mangle(name)).collect(),
+            range: node.range,
+        })
+    }
+
+    fn fold_stmt_nonlocal(
+        &mut self,
+        node: ast::StmtNonlocal<TextRange>,
+    ) -> Result<ast::StmtNonlocal<TextRange>, Self::Error> {
+        Ok(ast::StmtNonlocal {
+            names: node.names.iter().map(|name| self.mangle(name)).collect(),
+            range: node.range,
+        })
+    }
+
+    fn fold_excepthandler_except_handler(
+        &mut self,
+        node: ast::ExceptHandlerExceptHandler<TextRange>,
+    ) -> Result<ast::ExceptHandlerExceptHandler<TextRange>, Self::Error> {
+        let ast::ExceptHandlerExceptHandler {
+            type_,
+            name,
+            body,
+            range,
+        } = node;
+        Ok(ast::ExceptHandlerExceptHandler {
+            type_: ast::fold::Foldable::fold(type_, self)?,
+            name: self.mangle_option(&name),
+            body: ast::fold::Foldable::fold(body, self)?,
+            range,
+        })
+    }
+
+    fn fold_pattern_match_as(
+        &mut self,
+        node: ast::PatternMatchAs<TextRange>,
+    ) -> Result<ast::PatternMatchAs<TextRange>, Self::Error> {
+        let ast::PatternMatchAs {
+            pattern,
+            name,
+            range,
+        } = node;
+        Ok(ast::PatternMatchAs {
+            pattern: ast::fold::Foldable::fold(pattern, self)?,
+            name: self.mangle_option(&name),
+            range,
+        })
+    }
+
+    fn fold_pattern_match_star(
+        &mut self,
+        node: ast::PatternMatchStar<TextRange>,
+    ) -> Result<ast::PatternMatchStar<TextRange>, Self::Error> {
+        let ast::PatternMatchStar { name, range } = node;
+        Ok(ast::PatternMatchStar {
+            name: self.mangle_option(&name),
+            range,
+        })
+    }
+
+    fn fold_pattern_match_mapping(
+        &mut self,
+        node: ast::PatternMatchMapping<TextRange>,
+    ) -> Result<ast::PatternMatchMapping<TextRange>, Self::Error> {
+        let ast::PatternMatchMapping {
+            keys,
+            patterns,
+            rest,
+            range,
+        } = node;
+        Ok(ast::PatternMatchMapping {
+            keys: ast::fold::Foldable::fold(keys, self)?,
+            patterns: ast::fold::Foldable::fold(patterns, self)?,
+            rest: self.mangle_option(&rest),
+            range,
+        })
+    }
+
+    fn fold_stmt_function_def(
+        &mut self,
+        node: ast::StmtFunctionDef<TextRange>,
+    ) -> Result<ast::StmtFunctionDef<TextRange>, Self::Error> {
+        let ast::StmtFunctionDef {
+            name,
+            args,
+            body,
+            decorator_list,
+            returns,
+            type_comment,
+            type_params,
+            range,
+        } = node;
+        let name = self.mangle(&name);
+        // Decorators evaluate in the enclosing scope, before the function's
+        // own type parameters exist.
+        let decorator_list = ast::fold::Foldable::fold(decorator_list, self)?;
+        let saved = self.push_type_params(&type_params);
+        let type_params = ast::fold::Foldable::fold(type_params, self)?;
+        let args = ast::fold::Foldable::fold(args, self)?;
+        let body = ast::fold::Foldable::fold(body, self)?;
+        let returns = ast::fold::Foldable::fold(returns, self)?;
+        self.type_params.truncate(saved);
+        Ok(ast::StmtFunctionDef {
+            name,
+            args,
+            body,
+            decorator_list,
+            returns,
+            type_comment,
+            type_params,
+            range,
+        })
+    }
+
+    fn fold_stmt_async_function_def(
+        &mut self,
+        node: ast::StmtAsyncFunctionDef<TextRange>,
+    ) -> Result<ast::StmtAsyncFunctionDef<TextRange>, Self::Error> {
+        let ast::StmtAsyncFunctionDef {
+            name,
+            args,
+            body,
+            decorator_list,
+            returns,
+            type_comment,
+            type_params,
+            range,
+        } = node;
+        let name = self.mangle(&name);
+        let decorator_list = ast::fold::Foldable::fold(decorator_list, self)?;
+        let saved = self.push_type_params(&type_params);
+        let type_params = ast::fold::Foldable::fold(type_params, self)?;
+        let args = ast::fold::Foldable::fold(args, self)?;
+        let body = ast::fold::Foldable::fold(body, self)?;
+        let returns = ast::fold::Foldable::fold(returns, self)?;
+        self.type_params.truncate(saved);
+        Ok(ast::StmtAsyncFunctionDef {
+            name,
+            args,
+            body,
+            decorator_list,
+            returns,
+            type_comment,
+            type_params,
+            range,
+        })
+    }
+
+    fn fold_stmt_class_def(
+        &mut self,
+        node: ast::StmtClassDef<TextRange>,
+    ) -> Result<ast::StmtClassDef<TextRange>, Self::Error> {
+        let ast::StmtClassDef {
+            name,
+            bases,
+            keywords,
+            body,
+            decorator_list,
+            type_params,
+            range,
+        } = node;
+        let prefix = Self::class_prefix(&name);
+        let name = self.mangle(&name);
+        let decorator_list = ast::fold::Foldable::fold(decorator_list, self)?;
+        let saved = self.push_type_params(&type_params);
+        let type_params = ast::fold::Foldable::fold(type_params, self)?;
+        // Bases and class keywords evaluate in the enclosing scope (with the
+        // class's type parameters visible), before the class body's own prefix
+        // applies.
+        let bases = ast::fold::Foldable::fold(bases, self)?;
+        let keywords = ast::fold::Foldable::fold(keywords, self)?;
+        self.classes.push(prefix);
+        let body = ast::fold::Foldable::fold(body, self)?;
+        self.classes.pop();
+        self.type_params.truncate(saved);
+        Ok(ast::StmtClassDef {
+            name,
+            bases,
+            keywords,
+            body,
+            decorator_list,
+            type_params,
+            range,
+        })
+    }
+
+    fn fold_stmt_type_alias(
+        &mut self,
+        node: ast::StmtTypeAlias<TextRange>,
+    ) -> Result<ast::StmtTypeAlias<TextRange>, Self::Error> {
+        let ast::StmtTypeAlias {
+            name,
+            type_params,
+            value,
+            range,
+        } = node;
+        let name = ast::fold::Foldable::fold(name, self)?;
+        let saved = self.push_type_params(&type_params);
+        let type_params = ast::fold::Foldable::fold(type_params, self)?;
+        let value = ast::fold::Foldable::fold(value, self)?;
+        self.type_params.truncate(saved);
+        Ok(ast::StmtTypeAlias {
+            name,
+            type_params,
+            value,
+            range,
+        })
+    }
+}
+
+/// Rewrites private (double-underscore) identifiers in class scopes of a
+/// module AST. See [`PrivateNameMangler`].
+fn mangle_private_names(module: &ast::ModModule) -> ast::ModModule {
+    let mut mangler = PrivateNameMangler::default();
+    ast::fold::fold_mod_module(&mut mangler, module.clone())
+        .expect("private-name mangling is infallible")
+}
+
 /// Whether the module calls `unittest.main()`, including inside its
 /// `if __name__ == "__main__":` block.
 fn calls_unittest_main(body: &[ast::Stmt]) -> bool {
@@ -3171,6 +3557,15 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn lower_module(&mut self, module: &ast::ModModule) -> LHir {
+        // Private names in class scopes are mangled textually before anything
+        // else looks at the module, so declarations and references agree.
+        let mangled;
+        let module = if self.source.contains("__") {
+            mangled = mangle_private_names(module);
+            &mangled
+        } else {
+            module
+        };
         // A lowerer compiles exactly one unit. Only the session table seeded by
         // `set_session_globals` may survive into this unit's global-name set:
         // names left behind by a previous compilation would otherwise turn
@@ -5867,7 +6262,35 @@ impl<'a> Lowerer<'a> {
                         self.imported_constants
                             .insert(binding.to_string(), (module, constant));
                     }
-                    None => self.error_unknown_member(alias.range, module, member),
+                    // A native spec describes the flat module surface. A
+                    // native package that also vendors a source package
+                    // (`multiprocessing/__init__.py` importing
+                    // `from . import context`) names its children with
+                    // ordinary relative imports: a member that is a linked
+                    // submodule unit binds the module itself. A name the
+                    // compiled package initializer installs at runtime
+                    // (`globals().update(...)` filling `multiprocessing`'s
+                    // namespace from the default context) binds a runtime
+                    // global read, exactly like a user module.
+                    None => {
+                        let submodule = format!("{imported}.{member}");
+                        if self.user_modules.contains_key(&submodule)
+                            || self.late_modules.contains(&submodule)
+                        {
+                            self.user_module_aliases
+                                .insert(binding.to_string(), submodule);
+                            continue;
+                        }
+                        if self
+                            .user_modules
+                            .get(imported)
+                            .is_some_and(|module| module.dynamic_globals)
+                        {
+                            self.bind_user_global(binding, imported, member);
+                            continue;
+                        }
+                        self.error_unknown_member(alias.range, module, member)
+                    }
                 }
             }
             return;
@@ -8101,9 +8524,10 @@ impl<'a> Lowerer<'a> {
     /// binding kind and needs no runtime evaluation. Any other shape —
     /// a generic decorator, or several decorators on the same method — is
     /// evaluated and applied at runtime, bottom-up, exactly like CPython. The
-    /// known no-op decorators (`@lru_cache(maxsize=…)`, `@abstractmethod`,
-    /// pytest markers, ...) are still ignored without evaluating arguments,
-    /// which keeps them free of runtime support.
+    /// known no-op decorators (`@lru_cache(maxsize=…)`, `@overload`, pytest
+    /// markers, ...) are still ignored without evaluating arguments, which
+    /// keeps them free of runtime support. `@abstractmethod` is not a no-op:
+    /// the runtime marks the function abstract, so it is evaluated.
     fn method_decorator_plan(&self, decorators: &[ast::Expr]) -> MethodDecorators {
         let (kind, applied) = classify_method_decorators(decorators);
         let runtime = if applied.len() == 1 {
@@ -8174,6 +8598,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut metaclass = None;
         let mut keywords = Vec::new();
+        let mut keyword_mappings: Vec<usize> = Vec::new();
         for (index, keyword) in s.keywords.iter().enumerate() {
             match keyword.arg.as_ref().map(|name| name.as_str()) {
                 Some("metaclass") if metaclass.is_none() => {
@@ -8183,21 +8608,24 @@ impl<'a> Lowerer<'a> {
                     self.error_at_code(keyword.range, codes::CALL, "duplicate metaclass keyword")
                 }
                 Some(_) => keywords.push(index),
-                // `class C(**mapping)`: the mapping cannot be validated or
-                // forwarded without a keyword channel to the metaclass /
-                // `__init_subclass__`, so keep the precise diagnostic instead
-                // of evaluating it and dropping the bindings.
-                None => self.error_at_code(
-                    keyword.range,
-                    codes::UNSUPPORTED,
-                    "class keyword '**' is not supported; pass keywords by name in a class header",
-                ),
+                // `class C(**mapping)`: the mapping is evaluated at class
+                // creation and merged into the forwarded keywords. This
+                // requires the runtime namespace path (static class
+                // statements carry a fixed attribute list).
+                None => keyword_mappings.push(index),
             }
         }
 
         // Every base expression is evaluated in source order and passed to the
-        // runtime, which resolves the MRO (C3) and validates the operands.
+        // runtime, which resolves the MRO (C3) and validates the operands. A
+        // `*iterable` base contributes its items in source order and therefore
+        // needs the runtime expansion of the namespace path; the static
+        // `ClassDef` statement carries a fixed base list.
         let bases: Vec<usize> = (0..s.bases.len()).collect();
+        let has_starred_base = s
+            .bases
+            .iter()
+            .any(|base| matches!(base, ast::Expr::Starred(_)));
         // `class Point(NamedTuple):` gets a synthesized `__init__` exactly like
         // a dataclass. Only the class form is supported (no functional form).
         let is_namedtuple = s
@@ -8215,7 +8643,12 @@ impl<'a> Lowerer<'a> {
         // the namespace-dict path, exactly like CPython's `__build_class__`.
         let dynamic = class_body_needs_namespace(&s.body)
             || self.method_capture_scope.is_some()
-            || class_body_has_runtime_method_decorators(&s.body);
+            || class_body_has_runtime_method_decorators(&s.body)
+            // A `**mapping` header needs the runtime namespace to expand its
+            // keys into keywords at class-creation time.
+            || !keyword_mappings.is_empty()
+            // A `*iterable` base expands into a runtime-sized base tuple.
+            || has_starred_base;
         for (idx, stmt) in s.body.iter().enumerate() {
             if dynamic {
                 // A dynamic body only needs its annotated fields here; every
@@ -8547,6 +8980,7 @@ impl<'a> Lowerer<'a> {
             bases,
             metaclass,
             keywords,
+            keyword_mappings,
             decorators,
             methods,
             attributes,
@@ -9913,7 +10347,10 @@ impl<'a> Lowerer<'a> {
     /// be decided while lowering a dependency. The entry module (and a
     /// single-source check) has no importers and only mirrors the names its own
     /// functions read, keeping top-level loops free of a global store per
-    /// iteration. The global store reads the just-assigned local, so the
+    /// iteration. Module-protocol names ([`is_module_protocol_name`], for
+    /// example `__test__` or a `__name__` reassignment) are always mirrored
+    /// because tooling reads them from the module namespace.
+    /// The global store reads the just-assigned local, so the
     /// right-hand side is evaluated exactly once even when it has side effects.
     /// Compound module-level blocks (`if`, `for`, `try`, ...) lower through
     /// [`Self::lower_block`], so conditional assignments are mirrored on the
@@ -9928,7 +10365,11 @@ impl<'a> Lowerer<'a> {
         let targets = if fs.is_module {
             global_assignment_targets(stmt, &h)
                 .into_iter()
-                .filter(|(name, _)| self.mirror_all_globals || self.used_globals.contains(name))
+                .filter(|(name, _)| {
+                    self.mirror_all_globals
+                        || self.used_globals.contains(name)
+                        || is_module_protocol_name(name)
+                })
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -12416,6 +12857,111 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Expand one `class C(**mapping)` entry into the runtime's reserved
+    /// NUL-prefixed class-keyword entries of the class namespace.
+    ///
+    /// The mapping is evaluated once, then every `(name, value)` pair stores
+    /// `namespace["\0class_kw:" + name] = value`. A `metaclass` key instead
+    /// selects the class's metaclass (CPython consumes it as a keyword). A
+    /// later named header keyword stores its own entry afterwards and
+    /// therefore overrides the expansion. A non-string key fails at the
+    /// concatenation, like CPython's "keywords must be strings".
+    fn class_keyword_mapping_stmt(
+        &mut self,
+        fs: &mut FuncState,
+        ns: &HExpr,
+        mapping: HExpr,
+        meta: LocalId,
+        line: u32,
+        col: u32,
+    ) -> HStmt {
+        let (item, item_ref) = self.hidden_temp(fs, "$classkwitem", Type::Any);
+        let raw_key = HExpr {
+            kind: HExprKind::Subscript {
+                object: Box::new(item_ref.clone()),
+                index: Box::new(HExpr {
+                    kind: HExprKind::Const(Const::Int(0)),
+                    ty: Ty::Concrete(Type::Int),
+                    line,
+                    col,
+                }),
+            },
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        };
+        let value = HExpr {
+            kind: HExprKind::Subscript {
+                object: Box::new(item_ref),
+                index: Box::new(HExpr {
+                    kind: HExprKind::Const(Const::Int(1)),
+                    ty: Ty::Concrete(Type::Int),
+                    line,
+                    col,
+                }),
+            },
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        };
+        let is_metaclass = HExpr {
+            kind: HExprKind::Bin {
+                op: BinOp::Eq,
+                lhs: Box::new(raw_key.clone()),
+                rhs: Box::new(HExpr {
+                    kind: HExprKind::Const(Const::Str("metaclass".to_string())),
+                    ty: Ty::Concrete(Type::Str),
+                    line,
+                    col,
+                }),
+            },
+            ty: Ty::Concrete(Type::Bool),
+            line,
+            col,
+        };
+        let prefix = HExpr {
+            kind: HExprKind::Const(Const::Str("\0class_kw:".to_string())),
+            ty: Ty::Concrete(Type::Str),
+            line,
+            col,
+        };
+        let key = self.bin_expr(BinOp::Add, prefix, raw_key, Type::Str, line, col);
+        let iterable = self.method_call_expr(mapping, "items", Vec::new(), line, col);
+        HStmt {
+            kind: HStmtKind::ForEach {
+                var: item,
+                iterable,
+                body: vec![HStmt {
+                    kind: HStmtKind::If {
+                        cond: is_metaclass,
+                        then_body: vec![HStmt {
+                            kind: HStmtKind::Assign {
+                                target: meta,
+                                value: value.clone(),
+                            },
+                            line,
+                            col,
+                        }],
+                        else_body: vec![HStmt {
+                            kind: HStmtKind::SetSubscript {
+                                object: ns.clone(),
+                                index: key,
+                                value,
+                            },
+                            line,
+                            col,
+                        }],
+                    },
+                    line,
+                    col,
+                }],
+                else_body: Vec::new(),
+            },
+            line,
+            col,
+        }
+    }
+
     /// Lower a class whose body executes statements.
     ///
     /// The body runs against a fresh namespace `dict` (CPython's `STORE_NAME`
@@ -12445,12 +12991,86 @@ impl<'a> Lowerer<'a> {
         } = emission;
         let mut statements = Vec::new();
         // Bases, in source order, then every keyword value in source order.
+        // A `*iterable` base (PEP 448 class bases) expands at runtime: the
+        // items it yields join the explicit bases in source order, so the
+        // sequence is accumulated in a list and frozen into the bases tuple
+        // afterwards. Without a starred base the tuple is built directly, as
+        // before, so no extra list is allocated.
+        let has_starred_base = plan
+            .bases
+            .iter()
+            .any(|index| matches!(s.bases.get(*index), Some(ast::Expr::Starred(_))));
+        let base_list = if has_starred_base {
+            let (list, list_ref) = self.hidden_temp(fs, "$classbases", Type::List);
+            statements.push(HStmt {
+                kind: HStmtKind::Assign {
+                    target: list,
+                    value: HExpr {
+                        kind: HExprKind::List(Vec::new()),
+                        ty: Ty::Concrete(Type::List),
+                        line,
+                        col,
+                    },
+                },
+                line,
+                col,
+            });
+            Some(list_ref)
+        } else {
+            None
+        };
         let mut base_refs = Vec::new();
         for index in &plan.bases {
             let Some(base) = s.bases.get(*index) else {
                 continue;
             };
+            if let ast::Expr::Starred(star) = base {
+                let Some(list_ref) = base_list.as_ref() else {
+                    continue;
+                };
+                // CPython iterates the operand left to right, at this point of
+                // the header, so every item lands between the surrounding
+                // bases. A non-iterable operand fails inside `for`, like
+                // CPython's "argument of type ... is not iterable".
+                let iterable = self.expr(&star.value, fs);
+                let (item, item_ref) = self.hidden_temp(fs, "$classbaseitem", Type::Any);
+                statements.push(HStmt {
+                    kind: HStmtKind::ForEach {
+                        var: item,
+                        iterable,
+                        body: vec![HStmt {
+                            kind: HStmtKind::Expr(self.method_call_expr(
+                                list_ref.clone(),
+                                "append",
+                                vec![item_ref],
+                                line,
+                                col,
+                            )),
+                            line,
+                            col,
+                        }],
+                        else_body: Vec::new(),
+                    },
+                    line,
+                    col,
+                });
+                continue;
+            }
             let value = self.expr(base, fs);
+            if let Some(list_ref) = base_list.as_ref() {
+                statements.push(HStmt {
+                    kind: HStmtKind::Expr(self.method_call_expr(
+                        list_ref.clone(),
+                        "append",
+                        vec![value],
+                        line,
+                        col,
+                    )),
+                    line,
+                    col,
+                });
+                continue;
+            }
             let (temp, temp_ref) = self.hidden_temp(fs, "$classbase", Type::Any);
             statements.push(HStmt {
                 kind: HStmtKind::Assign {
@@ -12462,12 +13082,74 @@ impl<'a> Lowerer<'a> {
             });
             base_refs.push(temp_ref);
         }
-        let metaclass = if plan.keywords.is_empty() {
-            // Only `metaclass=` can be present; keep its dedicated temp.
-            match plan.metaclass.and_then(|index| s.keywords.get(index)) {
-                Some(keyword) => {
+        // The bases operand `ClassFromNamespace` receives is always a tuple;
+        // `tuple(list)` freezes the accumulated bases, keeping the evaluation
+        // of every base (and every starred expansion) before the class body.
+        let bases_expr = match base_list {
+            Some(list_ref) => HExpr {
+                kind: HExprKind::Call {
+                    callee: Callee::Builtin(Builtin::Tuple),
+                    args: vec![list_ref],
+                },
+                ty: Ty::Concrete(Type::Tuple),
+                line,
+                col,
+            },
+            None => HExpr {
+                kind: HExprKind::Tuple(base_refs),
+                ty: Ty::Concrete(Type::Tuple),
+                line,
+                col,
+            },
+        };
+        let (metaclass, keyword_actions, meta_local) =
+            if plan.keywords.is_empty() && plan.keyword_mappings.is_empty() {
+                // Only `metaclass=` can be present; keep its dedicated temp.
+                let metaclass = match plan.metaclass.and_then(|index| s.keywords.get(index)) {
+                    Some(keyword) => {
+                        let value = self.expr(&keyword.value, fs);
+                        let (temp, temp_ref) = self.hidden_temp(fs, "$classmeta", Type::Any);
+                        statements.push(HStmt {
+                            kind: HStmtKind::Assign {
+                                target: temp,
+                                value,
+                            },
+                            line,
+                            col,
+                        });
+                        temp_ref
+                    }
+                    None => HExpr {
+                        kind: HExprKind::Const(Const::None),
+                        ty: Ty::Concrete(Type::None),
+                        line,
+                        col,
+                    },
+                };
+                (metaclass, Vec::new(), None)
+            } else {
+                // CPython evaluates keyword values in source order. Named
+                // keywords (TypedDict's `total=False`, `__init_subclass__`
+                // arguments, ...) and `**mapping` entries are published into
+                // the class namespace under the runtime's reserved
+                // NUL-prefixed keys; a `metaclass` keyword or mapping key,
+                // however, selects the metaclass and is not forwarded.
+                let mut actions: Vec<ClassKeywordAction> = Vec::new();
+                for (index, keyword) in s.keywords.iter().enumerate() {
+                    let is_metaclass = plan.metaclass == Some(index);
+                    let is_mapping = plan.keyword_mappings.contains(&index);
+                    if !is_metaclass && !is_mapping && !plan.keywords.contains(&index) {
+                        continue;
+                    }
                     let value = self.expr(&keyword.value, fs);
-                    let (temp, temp_ref) = self.hidden_temp(fs, "$classmeta", Type::Any);
+                    let prefix = if is_metaclass {
+                        "$classmeta"
+                    } else if is_mapping {
+                        "$classkwmap"
+                    } else {
+                        "$classkw"
+                    };
+                    let (temp, temp_ref) = self.hidden_temp(fs, prefix, Type::Any);
                     statements.push(HStmt {
                         kind: HStmtKind::Assign {
                             target: temp,
@@ -12476,57 +13158,35 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     });
-                    temp_ref
+                    if is_metaclass {
+                        actions.push(ClassKeywordAction::Metaclass(temp_ref));
+                    } else if is_mapping {
+                        actions.push(ClassKeywordAction::Mapping(temp_ref));
+                    } else {
+                        let name = keyword.arg.as_ref().map(|name| name.as_str()).unwrap_or("");
+                        actions.push(ClassKeywordAction::Named(name.to_string(), temp_ref));
+                    }
                 }
-                None => HExpr {
-                    kind: HExprKind::Const(Const::None),
-                    ty: Ty::Concrete(Type::None),
-                    line,
-                    col,
-                },
-            }
-        } else {
-            // CPython evaluates keyword values in source order, including the
-            // metaclass value. Extra keywords (TypedDict's `total=False`,
-            // typing's `_root=True`, ...) are evaluated for their side
-            // effects; Hydro's class protocol has no `__init_subclass__`
-            // keyword channel, and `register_class` rejects the combination
-            // with an explicit metaclass.
-            let mut metaclass = None;
-            for (index, keyword) in s.keywords.iter().enumerate() {
-                let is_metaclass = plan.metaclass == Some(index);
-                if !is_metaclass && !plan.keywords.contains(&index) {
-                    continue;
-                }
-                if keyword.arg.is_none() {
-                    continue;
-                }
-                let value = self.expr(&keyword.value, fs);
-                let prefix = if is_metaclass {
-                    "$classmeta"
-                } else {
-                    "$classkw"
-                };
-                let (temp, temp_ref) = self.hidden_temp(fs, prefix, Type::Any);
+                // The effective metaclass starts as `None`; each `metaclass`
+                // action (explicit keyword or a `**mapping` key) assigns this
+                // local in source order before class creation.
+                let (meta_local, _) = self.hidden_temp(fs, "$classmetafinal", Type::Any);
                 statements.push(HStmt {
                     kind: HStmtKind::Assign {
-                        target: temp,
-                        value,
+                        target: meta_local,
+                        value: self.none_expr(line, col),
                     },
                     line,
                     col,
                 });
-                if is_metaclass {
-                    metaclass = Some(temp_ref);
-                }
-            }
-            metaclass.unwrap_or(HExpr {
-                kind: HExprKind::Const(Const::None),
-                ty: Ty::Concrete(Type::None),
-                line,
-                col,
-            })
-        };
+                let metaclass = HExpr {
+                    kind: HExprKind::Local(meta_local),
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                };
+                (metaclass, actions, Some(meta_local))
+            };
         // The class namespace itself.
         let (ns, ns_ref) = self.hidden_temp(fs, "$classns", Type::Dict);
         statements.push(HStmt {
@@ -12590,6 +13250,48 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             });
+        }
+        // Extra class-header keywords travel through the namespace under the
+        // runtime's reserved NUL-prefixed keys; `ClassFromNamespace` strips
+        // them and forwards them to the metaclass and `__init_subclass__`.
+        // Named keywords and `**mapping` expansions keep their source order; a
+        // `metaclass` keyword selects the metaclass instead of being
+        // forwarded.
+        for action in keyword_actions {
+            match action {
+                ClassKeywordAction::Metaclass(value) => statements.push(HStmt {
+                    kind: HStmtKind::Assign {
+                        target: meta_local.expect("metaclass actions have a resolution slot"),
+                        value,
+                    },
+                    line,
+                    col,
+                }),
+                ClassKeywordAction::Named(key, value) => statements.push(HStmt {
+                    kind: HStmtKind::SetSubscript {
+                        object: ns_ref.clone(),
+                        index: HExpr {
+                            kind: HExprKind::Const(Const::Str(format!("\0class_kw:{key}"))),
+                            ty: Ty::Concrete(Type::Str),
+                            line,
+                            col,
+                        },
+                        value,
+                    },
+                    line,
+                    col,
+                }),
+                ClassKeywordAction::Mapping(value) => {
+                    statements.push(self.class_keyword_mapping_stmt(
+                        fs,
+                        &ns_ref,
+                        value,
+                        meta_local.expect("metaclass actions have a resolution slot"),
+                        line,
+                        col,
+                    ));
+                }
+            }
         }
         // Synthesized methods (the dataclass `__init__`) exist before the
         // body runs, so a body definition can still replace them.
@@ -12690,12 +13392,7 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     },
-                    HExpr {
-                        kind: HExprKind::Tuple(base_refs),
-                        ty: Ty::Concrete(Type::Tuple),
-                        line,
-                        col,
-                    },
+                    bases_expr,
                     metaclass,
                     ns_ref.clone(),
                 ],
@@ -17655,6 +18352,127 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Whether the context manager is missing the named protocol method.
+    fn with_protocol_missing(
+        &mut self,
+        object: &HExpr,
+        method: &str,
+        line: u32,
+        col: u32,
+    ) -> HExpr {
+        let name = HExpr {
+            kind: HExprKind::Const(Const::Str(method.to_string())),
+            ty: Ty::Concrete(Type::Str),
+            line,
+            col,
+        };
+        let present = self.builtin_expr(
+            Builtin::Hasattr,
+            vec![object.clone(), name],
+            Type::Bool,
+            line,
+            col,
+        );
+        self.not_expr(present, line, col)
+    }
+
+    /// `raise TypeError(repr($with) + " does not support the context manager
+    /// protocol (missed <method> method)")`.
+    fn with_missing_protocol_raise(
+        &mut self,
+        object: &HExpr,
+        method: &str,
+        line: u32,
+        col: u32,
+    ) -> HStmt {
+        let repr = self.builtin_expr(Builtin::Repr, vec![object.clone()], Type::Str, line, col);
+        let suffix = HExpr {
+            kind: HExprKind::Const(Const::Str(format!(
+                " does not support the context manager protocol (missed {method} method)"
+            ))),
+            ty: Ty::Concrete(Type::Str),
+            line,
+            col,
+        };
+        let message = self.bin_expr(BinOp::Add, repr, suffix, Type::Str, line, col);
+        HStmt {
+            kind: HStmtKind::Raise {
+                exc: Some(ExcKind::TypeError),
+                msg: Some(message),
+                cause: None,
+            },
+            line,
+            col,
+        }
+    }
+
+    /// Convert the `AttributeError` a native method call raises on a value
+    /// that does not implement the context manager protocol into CPython's
+    /// `TypeError`.
+    ///
+    /// The call itself stays the fast `MethodCall` path: native managers
+    /// (`_thread.lock`, `queue.Queue`, file objects, ...) dispatch through
+    /// their method tables, which `hasattr`/`getattr` do not necessarily
+    /// expose, while a missing method raises the same `AttributeError` as a
+    /// plain attribute read. The guard therefore wraps the call rather than
+    /// pre-checking it, and only converts when the owning object really lacks
+    /// the protocol method; an `AttributeError` raised *inside* a user method
+    /// is re-raised unchanged.
+    fn with_protocol_guard(
+        &mut self,
+        stmt: HStmt,
+        object: &HExpr,
+        line: u32,
+        col: u32,
+    ) -> HStmt {
+        let exit_missing = self.with_protocol_missing(object, "__exit__", line, col);
+        let enter_missing = self.with_protocol_missing(object, "__enter__", line, col);
+        // CPython resolves `__exit__` first, so when both are missing the
+        // message names `__exit__`.
+        let enter_check = HStmt {
+            kind: HStmtKind::If {
+                cond: enter_missing,
+                then_body: vec![self.with_missing_protocol_raise(object, "__enter__", line, col)],
+                else_body: vec![HStmt {
+                    kind: HStmtKind::Raise {
+                        exc: None,
+                        msg: None,
+                        cause: None,
+                    },
+                    line,
+                    col,
+                }],
+            },
+            line,
+            col,
+        };
+        let handler_body = HStmt {
+            kind: HStmtKind::If {
+                cond: exit_missing,
+                then_body: vec![self.with_missing_protocol_raise(object, "__exit__", line, col)],
+                else_body: vec![enter_check],
+            },
+            line,
+            col,
+        };
+        HStmt {
+            kind: HStmtKind::Try {
+                body: vec![stmt],
+                handlers: vec![HHandler {
+                    exc: Some(ExcKind::AttributeError),
+                    exc_expr: None,
+                    binding: None,
+                    binding_cell: false,
+                    body: vec![handler_body],
+                }],
+                else_body: Vec::new(),
+                finally_body: Vec::new(),
+            },
+            line,
+            col,
+        }
+    }
+
     /// Lower `with a as x, b as y:` into nested `try` blocks.
     fn lower_with(
         &mut self,
@@ -17673,17 +18491,33 @@ impl<'a> Lowerer<'a> {
     /// ```text
     /// $with = <context expression>
     /// $wexc = None
-    /// [<target> =] $with.__enter__()
+    /// try:                        # protocol guard: AttributeError -> TypeError
+    ///     [<target> =] $with.__enter__()
+    /// except AttributeError:
+    ///     raise TypeError(... missed __exit__ / __enter__ ...)
     /// try:
     ///     <body>
     /// except BaseException as $wexc:
-    ///     if not $with.__exit__(type($wexc), $wexc, None):
-    ///         raise
+    ///     try:                    # same guard around the exception exit
+    ///         if not $with.__exit__(type($wexc), $wexc, None):
+    ///             raise
+    ///     except AttributeError:
+    ///         raise TypeError(...)
     /// finally:
     ///     if $wexc is None:
-    ///         $with.__exit__(None, None, None)
+    ///         try:                # and around the normal exit
+    ///             $with.__exit__(None, None, None)
+    ///         except AttributeError:
+    ///             raise TypeError(...)
     /// ```
     ///
+    /// The guards convert the `AttributeError` of a missing protocol method
+    /// into CPython's `TypeError` naming the method (`__exit__` is reported
+    /// first, matching `BEFORE_WITH`). They wrap the calls instead of
+    /// pre-checking `hasattr`: native managers (`_thread.lock`,
+    /// `queue.Queue`, files, ...) dispatch through method tables that
+    /// attribute lookup does not expose. An `AttributeError` raised inside a
+    /// user protocol method re-raises unchanged.
     /// The entry runs before the `try`, so a failing `__enter__` never calls
     /// `__exit__`. The `finally` arm covers normal completion, `break`,
     /// `continue` and `return`, so exactly one `__exit__` call happens on
@@ -17736,12 +18570,14 @@ impl<'a> Lowerer<'a> {
                 col,
             });
             // `with EXPR:` calls `__enter__()` even without an `as` target;
-            // the result is bound to the target when one is given.
-            let enter = self.method_call_expr(temp_ref, "__enter__", Vec::new(), line, col);
+            // the result is bound to the target when one is given. A missing
+            // protocol method surfaces as CPython's `TypeError` through the
+            // guard.
+            let enter = self.method_call_expr(temp_ref.clone(), "__enter__", Vec::new(), line, col);
             if let Some(stmt) =
                 self.with_target_stmt(item.optional_vars.as_deref(), enter, fs, line, col)
             {
-                prelude.push(stmt);
+                prelude.push(self.with_protocol_guard(stmt, &temp_ref, line, col));
             }
 
             // `except BaseException as $wexc: if not __exit__(...): raise`
@@ -17786,6 +18622,8 @@ impl<'a> Lowerer<'a> {
                 col,
             };
 
+            let suppress_check = self.with_protocol_guard(suppress_check, &temp_ref, line, col);
+
             // `finally: if $wexc is None: __exit__(None, None, None)`
             let exc_is_none = HExpr {
                 kind: HExprKind::Bin {
@@ -17813,14 +18651,16 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             );
+            let normal_exit = HStmt {
+                kind: HStmtKind::Expr(exit_normally),
+                line,
+                col,
+            };
+            let normal_exit = self.with_protocol_guard(normal_exit, &temp_ref, line, col);
             let normal_guard = HStmt {
                 kind: HStmtKind::If {
                     cond: exc_is_none,
-                    then_body: vec![HStmt {
-                        kind: HStmtKind::Expr(exit_normally),
-                        line,
-                        col,
-                    }],
+                    then_body: vec![normal_exit],
                     else_body: Vec::new(),
                 },
                 line,
@@ -21157,6 +21997,13 @@ impl<'a> Lowerer<'a> {
                     && self.resolve_deferred_import(&call.func, fs).is_none()
                 {
                     let object = self.expr(&attr.value, fs);
+                    // `__class__` is an attribute of the type object, not a
+                    // method of the instance; read it through the attribute
+                    // getter and call the resulting value.
+                    if attr.attr.as_str() == "__class__" {
+                        let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
+                        return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+                    }
                     // `tuple.__new__` and the rest of the builtin type's class
                     // protocol are served by the runtime attribute getter, not
                     // by the method tables: read the function value and call
@@ -21240,6 +22087,13 @@ impl<'a> Lowerer<'a> {
                     };
                 }
                 let object = self.expr(&attr.value, fs);
+                // `__class__` is an attribute of the type object, not a
+                // method of the instance; read it through the attribute
+                // getter and call the resulting value.
+                if attr.attr.as_str() == "__class__" {
+                    let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
+                    return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+                }
                 // A builtin type name is a callable function value at runtime;
                 // its class protocol (`tuple.__new__`, `int.mro`, ...) is
                 // reachable only through the attribute getter
@@ -24753,7 +25607,7 @@ fn pytest_mode() -> bool {
 fn is_ignored_function_decorator(expr: &ast::Expr) -> bool {
     matches!(
         decorator_final_name(expr).as_deref(),
-        Some("lru_cache" | "cache" | "wraps" | "abstractmethod" | "overload" | "runtime_checkable")
+        Some("lru_cache" | "cache" | "wraps" | "overload" | "runtime_checkable")
     ) || is_pytest_decorator(expr)
 }
 
@@ -26696,6 +27550,31 @@ fn global_assignment_targets(stmt: &ast::Stmt, h: &HStmt) -> Vec<(String, LocalI
         },
         _ => Vec::new(),
     }
+}
+
+/// Names whose module-level binding belongs to the module object's protocol
+/// rather than to the program's own data flow.
+///
+/// Tooling reads these straight from the module namespace (`doctest`'s
+/// `__test__`, importlib's metadata, `globals()` consumers), so a unit that
+/// runs as the entry module must publish them even when no function of the
+/// unit reads them.
+fn is_module_protocol_name(name: &str) -> bool {
+    matches!(
+        name,
+        "__name__"
+            | "__doc__"
+            | "__package__"
+            | "__loader__"
+            | "__spec__"
+            | "__file__"
+            | "__cached__"
+            | "__path__"
+            | "__all__"
+            | "__test__"
+            | "__annotations__"
+            | "__builtins__"
+    )
 }
 
 /// The module-global binding created by a lowered `type` statement.

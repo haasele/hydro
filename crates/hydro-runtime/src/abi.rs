@@ -651,6 +651,52 @@ pub extern "C" fn hydro_function_new(
     value::function_new_with_flags(wrapper as usize, arity, name, flags)
 }
 
+/// Looks up the cached first-class value of a capture-free function.
+///
+/// A `def` creates one function object in CPython; every later reference to
+/// the name loads that same object, so `f is f` holds and attribute writes
+/// persist. Codegen asks this cache before creating a value. `wrapper` is the
+/// generated entry point (`i64` function address); a cached value produced by
+/// a different wrapper (a recompiled program) is not reused. Returns `None`
+/// when the key has no usable entry.
+#[no_mangle]
+pub extern "C" fn hydro_function_cache_get(
+    key_ptr: *const c_uchar,
+    key_len: usize,
+    wrapper: i64,
+) -> i64 {
+    let Some(key) = required_name(key_ptr, key_len) else {
+        return value::NONE;
+    };
+    let Some(cached) = crate::core::globals::registry_get(&key) else {
+        return value::NONE;
+    };
+    let Some(function) = value::as_function(cached) else {
+        return value::NONE;
+    };
+    match &function.body {
+        value::FunctionBody::Wrapper { entry, .. } if *entry == wrapper as usize => cached,
+        _ => value::NONE,
+    }
+}
+
+/// Publishes a capture-free function value under the same key used by
+/// [`hydro_function_cache_get`]. The globals store roots stored values, so the
+/// cached function survives collections. Returns `function`.
+#[no_mangle]
+pub extern "C" fn hydro_function_cache_put(
+    key_ptr: *const c_uchar,
+    key_len: usize,
+    function: i64,
+) -> i64 {
+    if let Some(key) = required_name(key_ptr, key_len) {
+        if value::as_function(function).is_some() {
+            crate::core::globals::registry_set(&key, function);
+        }
+    }
+    function
+}
+
 /// Creates a closure value from a generated wrapper entry point, the
 /// user-visible arity and `capture_count` captured tagged values. A `NULL`
 /// wrapper or a missing/oversized capture buffer is an internal error

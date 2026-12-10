@@ -48,6 +48,28 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
             dynamic_keywords: false,
         },
     ),
+    (
+        "ABCMeta.__subclasshook__",
+        stdlib::FunctionSpec {
+            name: "ABCMeta.__subclasshook__",
+            min_args: 2,
+            max_args: 2,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "ABCMeta.__subclasses__",
+        stdlib::FunctionSpec {
+            name: "ABCMeta.__subclasses__",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::List,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
 ];
 
 pub(crate) fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {

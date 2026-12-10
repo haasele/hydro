@@ -590,6 +590,21 @@ pub(crate) fn test_case() -> i64 {
         ("assertRaisesRegex", "TestCase.assertRaisesRegex", 3),
         ("assertHasAttr", "TestCase.assertHasAttr", 3),
         ("assertNotHasAttr", "TestCase.assertNotHasAttr", 3),
+        // Assertions implemented by `unittest_assertions`. They are class
+        // *methods* (not plain attributes) so instance access binds the
+        // receiver, exactly like the assertions above; `install` attaches
+        // their signatures and full-argv entries.
+        ("assertIsSubclass", "TestCase.assertIsSubclass", 3),
+        ("assertNotIsSubclass", "TestCase.assertNotIsSubclass", 3),
+        ("assertWarns", "TestCase.assertWarns", 2),
+        ("assertWarnsRegex", "TestCase.assertWarnsRegex", 3),
+        ("assertLogs", "TestCase.assertLogs", 1),
+        ("assertNoLogs", "TestCase.assertNoLogs", 1),
+        ("assertStartsWith", "TestCase.assertStartsWith", 3),
+        ("assertNotStartsWith", "TestCase.assertNotStartsWith", 3),
+        ("assertEndsWith", "TestCase.assertEndsWith", 3),
+        ("assertNotEndsWith", "TestCase.assertNotEndsWith", 3),
+        ("_assertNotWarns", "TestCase._assertNotWarns", 2),
         ("fail", "TestCase.fail", 1),
     ];
     let class = cached_class(TEST_CASE_KEY, "TestCase", NONE, METHODS);

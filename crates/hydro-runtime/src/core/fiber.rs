@@ -1036,6 +1036,7 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         // The fiber's stack and register contexts are lifetime roots
         // registered at creation; the resumer's native frames are published
         // around each outermost switch (below).
+        let first_start = !(*ptr).started;
         (*ptr).started = true;
         (*ptr).sent = value;
         (*ptr).running = true;
@@ -1132,6 +1133,15 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
             AWAIT_DEPTH.with(|cell| cell.set(resume_depth));
         }
         (*ptr).running = false;
+        // The generated trampoline has copied the captures and arguments into
+        // the frame locals by the time the first resume suspends or finishes,
+        // so the creation-time buffer must not keep them alive any longer
+        // (CPython's generator frame holds the argument values, not the
+        // caller's tuple: `test_contextlib.test_nokeepref` observes that with
+        // weak references taken at the first `yield`).
+        if first_start {
+            (*ptr).args.clear();
+        }
         // The suspension/finish path restored the caller's stack bounds
         // before switching back.
         (*ptr).done

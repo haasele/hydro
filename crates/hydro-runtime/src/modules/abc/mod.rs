@@ -63,6 +63,13 @@ const ABC_KEY: &str = "abc.ABC";
 const VIRTUAL_KEY: &str = "abc.virtual";
 /// Function values marked by `abstractmethod`.
 const ABSTRACT_KEY: &str = "abc.abstract";
+/// Abstract names deleted from a class namespace.
+///
+/// CPython stores `__abstractmethods__` when the class is created, so deleting
+/// an abstract method does not change the set until `update_abstractmethods`
+/// recomputes it. `[class, name, class, name, …]` keeps that observable state
+/// for the live computation the runtime performs instead.
+const DELETED_KEY: &str = "abc.abstract_deleted";
 /// `get_cache_token()` counter, bumped whenever a registration is recorded.
 const TOKEN_KEY: &str = "abc.token";
 
@@ -89,9 +96,13 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
         "abstractmethod" => abstractmethod(args),
         "get_cache_token" => ops::int_result(cache_token()),
-        // Recomputing is unnecessary: `__abstractmethods__` is derived from the
-        // live class namespace on every read, so the class is already current.
-        "update_abstractmethods" => args.first().copied().unwrap_or(NONE),
+        // CPython recomputes `__abstractmethods__` here; the read path derives
+        // the same set from the live namespace, so only the bookkeeping for a
+        // deleted abstract method (which the stored set keeps until now) has
+        // to be dropped.
+        "update_abstractmethods" => update_abstract_methods(args),
+        "ABCMeta.__subclasshook__" => value::NOT_IMPLEMENTED,
+        "ABCMeta.__subclasses__" => value::list_new(Vec::new()),
         "abstractclassmethod" => abstract_descriptor(DescriptorKind::Classmethod, args),
         "abstractstaticmethod" => abstract_descriptor(DescriptorKind::Staticmethod, args),
         "abstractproperty" => abstract_property(args),
@@ -163,35 +174,70 @@ fn structural_subclass(subclass: i64, ancestor: i64) -> bool {
     if DEPTH.load(Ordering::Relaxed) != 0 {
         return false;
     }
-    let Some(entry) = value::class_lookup(ancestor, "__subclasshook__") else {
-        return false;
-    };
-    let (kind, function) = match entry {
-        value::ClassEntry::Method(kind, function) => (kind, function),
-        // A function stored as a class attribute is a descriptor too; it
-        // binds the class exactly like a normal method.
-        value::ClassEntry::Attr(item) if value::as_function(item).is_some() => {
-            (MethodKind::Normal, item)
+    if let Some(entry) = value::class_lookup(ancestor, "__subclasshook__") {
+        let (kind, function) = match entry {
+            value::ClassEntry::Method(kind, function) => (kind, function),
+            // A function stored as a class attribute is a descriptor too; it
+            // binds the class exactly like a normal method.
+            value::ClassEntry::Attr(item) if value::as_function(item).is_some() => {
+                (MethodKind::Normal, item)
+            }
+            value::ClassEntry::Attr(_) => (MethodKind::Normal, NONE),
+        };
+        if function != NONE {
+            // CPython reads the hook through the descriptor protocol: a
+            // classmethod or plain function binds the ABC as its first
+            // argument, a staticmethod does not.
+            let args: [i64; 2] = [ancestor, subclass];
+            let argc = if kind == MethodKind::Staticmethod { 1 } else { 2 };
+            let argv = if argc == 1 { &args[1] } else { &args[0] };
+            DEPTH.store(1, Ordering::Relaxed);
+            let result = builtins::call(function, argc, argv as *const i64);
+            DEPTH.store(0, Ordering::Relaxed);
+            if exc::pending() {
+                return false;
+            }
+            if result != value::NOT_IMPLEMENTED {
+                return value::truthy(result);
+            }
         }
-        value::ClassEntry::Attr(_) => return false,
-    };
-    // CPython reads the hook through the descriptor protocol: a classmethod
-    // or plain function binds the ABC as its first argument, a staticmethod
-    // does not.
-    let args: [i64; 2] = [ancestor, subclass];
-    let argc = if kind == MethodKind::Staticmethod {
-        1
-    } else {
-        2
-    };
-    let argv = if argc == 1 { &args[1] } else { &args[0] };
-    DEPTH.store(1, Ordering::Relaxed);
-    let result = builtins::call(function, argc, argv as *const i64);
-    DEPTH.store(0, Ordering::Relaxed);
-    if exc::pending() || result == value::NOT_IMPLEMENTED {
+    }
+    // `_abc_subclasscheck`'s last step: a subclass of any direct subclass
+    // counts. The class's `__subclasses__` is called (so an override that
+    // raises propagates) and must return a list.
+    if exc::pending() {
         return false;
     }
-    value::truthy(result)
+    if value::class_lookup(ancestor, "__subclasses__").is_none() {
+        return false;
+    }
+    let hook = crate::core::methods::getattr(
+        ancestor,
+        b"__subclasses__".as_ptr(),
+        "__subclasses__".len(),
+    );
+    if exc::pending() {
+        return false;
+    }
+    DEPTH.store(1, Ordering::Relaxed);
+    let list = builtins::call(hook, 0, std::ptr::null());
+    DEPTH.store(0, Ordering::Relaxed);
+    if exc::pending() {
+        return false;
+    }
+    let Some(classes) = value::as_list(list) else {
+        exc::raise_with_message(TYPE_ERROR, "__subclasses__() must return a list");
+        return false;
+    };
+    for &candidate in classes {
+        if builtins::issubclass(subclass, candidate) == value::TRUE {
+            return true;
+        }
+        if exc::pending() {
+            return false;
+        }
+    }
+    false
 }
 
 /// Whether `value` is an instance of `ancestor` through a registered edge.
@@ -275,13 +321,27 @@ fn register(args: &[i64]) -> i64 {
     {
         return exc::raise_with_message(TYPE_ERROR, "Can only register classes");
     }
+    // A builtin type spelling (`Integral.register(int)`, `Real.register(float)`
+    // in `numbers.py`) names the cached native class; the edge must store that
+    // class so `issubclass(int, Integral)` sees the registration.
+    let stored = value::normalize_class_base(subclass);
     // Registering an existing real subclass changes nothing.
-    if value::as_class(subclass).is_some() && value::is_subclass_of(subclass, abc) {
+    if value::as_class(stored).is_some() && value::is_subclass_of(stored, abc) {
         return subclass;
     }
-    if !has_virtual_edge(abc, subclass) {
-        add_virtual_edge(abc, subclass);
+    // A registration that would close an inheritance cycle is refused, like
+    // CPython's `ABCMeta.register` (tested after the real-subclass case, so
+    // `A.register(A)` stays a silent no-op).
+    if value::as_class(stored).is_some() && value::is_subclass_of(abc, stored) {
+        return exc::raise_with_message(
+            crate::exc::RUNTIME_ERROR,
+            "Refusing to create an inheritance cycle",
+        );
     }
+    if !has_virtual_edge(abc, stored) {
+        add_virtual_edge(abc, stored);
+    }
+    // The decorator form returns the argument unchanged, like CPython.
     subclass
 }
 
@@ -522,6 +582,21 @@ fn abstractmethod(args: &[i64]) -> i64 {
     if !is_abstract(function) {
         add_abstract(function);
     }
+    // CPython's decorator stores `func.__isabstractmethod__ = True` on the
+    // object itself. Functions answer from the side registry above; other
+    // descriptors (`DynamicClassAttribute`, custom descriptors) take a real
+    // attribute assignment, which is what `_PyObject_IsAbstract` reads.
+    if value::as_function(function).is_none() {
+        let _ = crate::core::methods::setattr(
+            function,
+            b"__isabstractmethod__".as_ptr(),
+            "__isabstractmethod__".len(),
+            value::TRUE,
+        );
+        if exc::pending() {
+            return NONE;
+        }
+    }
     function
 }
 
@@ -556,13 +631,28 @@ fn add_abstract(function: i64) {
     heap::release_roots(roots);
 }
 
+/// `update_abstractmethods(cls)`: drops the bookkeeping for abstract methods
+/// deleted from the namespace and returns the class unchanged (the read path
+/// derives the new set from the live namespace).
+fn update_abstract_methods(args: &[i64]) -> i64 {
+    let Some(&class) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "update_abstractmethods() requires a class");
+    };
+    if value::as_class(class).is_some() {
+        clear_deleted_abstracts(class);
+    }
+    class
+}
+
 /// `ABCMeta.__abstractmethods__`: the effective abstract names of a class.
 ///
 /// The class namespace is walked from the most derived class outwards and the
 /// first definition of a name decides, so overriding an abstract method with a
-/// concrete one removes it and re-declaring it abstract keeps it. Descriptors
-/// report abstractness of their wrapped callable, matching CPython's
-/// `__isabstractmethod__` propagation.
+/// concrete one removes it and re-declaring it abstract keeps it. A stored
+/// `__abstractmethods__` (a class created by the pure-Python `_py_abc`
+/// metaclass assigns one) is authoritative. Descriptors report abstractness
+/// through their own `__isabstractmethod__`, matching CPython's
+/// `_PyObject_IsAbstract`.
 fn abstract_methods_getter(args: &[i64]) -> i64 {
     let Some(&class) = args.first() else {
         return exc::raise_with_message(TYPE_ERROR, "__abstractmethods__ requires a class");
@@ -576,10 +666,14 @@ fn abstract_methods_getter(args: &[i64]) -> i64 {
             ),
         );
     }
-    let names: Vec<i64> = effective_abstract_names(class)
-        .into_iter()
-        .map(value::str_alloc)
-        .collect();
+    if let Some(value::ClassEntry::Attr(stored)) = value::class_lookup(class, "__abstractmethods__")
+    {
+        return stored;
+    }
+    let Some(names) = effective_abstract_names(class) else {
+        return NONE;
+    };
+    let names: Vec<i64> = names.into_iter().map(value::str_alloc).collect();
     let roots = heap::root_values(&names);
     let set = value::set_new(names);
     heap::release_roots(roots);
@@ -587,25 +681,40 @@ fn abstract_methods_getter(args: &[i64]) -> i64 {
 }
 
 /// The effective abstract names of `class`, with the most derived definition
-/// deciding each name.
+/// deciding each name. `None` leaves an exception pending (a descriptor's
+/// `__isabstractmethod__` raised).
 ///
 /// Shared by `__abstractmethods__` and [`check_instantiable`], so the reported
 /// set and the instantiation rule never disagree.
-fn effective_abstract_names(class: i64) -> Vec<String> {
+fn effective_abstract_names(class: i64) -> Option<Vec<String>> {
     let mut decided: Vec<(String, bool)> = Vec::new();
     for ancestor in value::class_mro(class) {
         for (name, item) in value::class_namespace(ancestor) {
             if decided.iter().any(|(existing, _)| existing == &name) {
                 continue;
             }
-            decided.push((name, value_is_abstract(item)));
+            let is_abstract = value_is_abstract(item);
+            if exc::pending() {
+                return None;
+            }
+            decided.push((name, is_abstract));
         }
     }
-    decided
-        .into_iter()
-        .filter(|(_, is_abstract)| *is_abstract)
-        .map(|(name, _)| name)
-        .collect()
+    // CPython keeps a deleted abstract name in `__abstractmethods__` until
+    // `update_abstractmethods` recomputes it: the stored set was built while
+    // the name was still present.
+    for name in deleted_abstracts(class) {
+        if !decided.iter().any(|(existing, _)| existing == &name) {
+            decided.push((name, true));
+        }
+    }
+    Some(
+        decided
+            .into_iter()
+            .filter(|(_, is_abstract)| *is_abstract)
+            .map(|(name, _)| name)
+            .collect(),
+    )
 }
 
 /// Rejects an instance whose class still has effective abstract methods.
@@ -618,20 +727,36 @@ fn effective_abstract_names(class: i64) -> Vec<String> {
 ///
 /// Only classes created through `ABCMeta` (or a subclass of it) are checked,
 /// mirroring the `Py_TPFLAGS_IS_ABSTRACT` flag `_abc_init` sets on those
-/// classes. Since [`effective_abstract_names`] is computed from the live
-/// namespaces, replacing an inherited abstract method with a concrete one on
-/// the subclass lifts the rejection without any extra bookkeeping.
+/// classes. The set read is the same one `Cls.__abstractmethods__` reports,
+/// including the `frozenset` a pure-Python metaclass stored.
 pub(crate) fn check_instantiable(class: i64) -> Option<i64> {
-    // No function has ever been declared abstract, so no class can report an
-    // effective abstract name. This keeps the check off the hot construction
-    // path for programs that never use `abc`.
-    if abstract_markers().is_none_or(|markers| markers.is_empty()) {
+    // No function has ever been declared abstract and no abstract method was
+    // deleted, so no class can report an effective abstract name. This keeps
+    // the check off the hot construction path for programs that never use
+    // `abc`.
+    if abstract_markers().is_none_or(|markers| markers.is_empty())
+        && deleted_markers().is_none_or(|markers| markers.is_empty())
+    {
         return None;
     }
     if !is_abc_class(class) {
         return None;
     }
-    let mut names = effective_abstract_names(class);
+    let stored = crate::core::methods::getattr(
+        class,
+        b"__abstractmethods__".as_ptr(),
+        "__abstractmethods__".len(),
+    );
+    if exc::pending() {
+        return Some(NONE);
+    }
+    let Some(entries) = value::as_set(stored) else {
+        return None;
+    };
+    let mut names: Vec<String> = entries
+        .iter()
+        .filter_map(|&name| value::as_str(name).map(str::to_string))
+        .collect();
     if names.is_empty() {
         return None;
     }
@@ -652,25 +777,129 @@ pub(crate) fn check_instantiable(class: i64) -> Option<i64> {
     ))
 }
 
+/// Forces the abstract-name computation for an ABC, used by
+/// `property.__set_name__` during class creation: CPython's `ABCMeta.__new__`
+/// evaluates every namespace descriptor's `__isabstractmethod__` there, so a
+/// descriptor whose truth test raises aborts the class statement.
+pub(crate) fn materialize_abstract_methods(class: i64) {
+    if value::as_class(class).is_none() || !is_abc_class(class) {
+        return;
+    }
+    let _ = abstract_methods_getter(&[class]);
+}
+
+/// Whether a class-namespace item is abstract, following CPython's
+/// `_PyObject_IsAbstract`: read `__isabstractmethod__` and truth-test it.
+///
+/// Functions marked by `abstractmethod` report `True` from their getset, a
+/// property combines its accessors, and a custom descriptor (`property`,
+/// `DynamicClassAttribute`, a user class) computes its own answer, so an error
+/// in that computation propagates through the pending exception. A missing
+/// attribute is simply "concrete".
 fn value_is_abstract(item: i64) -> bool {
-    if is_abstract(item) {
-        return true;
-    }
-    let Some(descriptor) = value::as_descriptor(item) else {
+    let flag = crate::core::methods::getattr(
+        item,
+        b"__isabstractmethod__".as_ptr(),
+        "__isabstractmethod__".len(),
+    );
+    if exc::pending() {
+        if exc::pending_tag() != ATTRIBUTE_ERROR as i64 {
+            return false;
+        }
+        exc::clear();
         return false;
-    };
-    match descriptor.kind {
-        DescriptorKind::Property => {
-            is_abstract(descriptor.fget())
-                || (descriptor.fset() != NONE && is_abstract(descriptor.fset()))
-                || (descriptor.fdel() != NONE && is_abstract(descriptor.fdel()))
-        }
-        DescriptorKind::Classmethod | DescriptorKind::Staticmethod => {
-            is_abstract(descriptor.target)
-        }
-        // The `type.__annotations__` getset descriptor wraps no function.
-        DescriptorKind::TypeAnnotations => false,
     }
+    crate::core::methods::truth_test(flag)
+}
+
+// -------------------------------------------------------------------------
+// Deleted abstract methods
+// -------------------------------------------------------------------------
+
+fn deleted_markers() -> Option<&'static [i64]> {
+    value::as_list(globals::registry_get(DELETED_KEY)?)
+}
+
+/// Records that `class`'s abstract `name` is being deleted.
+///
+/// Called by the class-attribute deletion path before the namespace entry is
+/// dropped; the stored `__abstractmethods__` CPython keeps at class creation
+/// is approximated by reporting the name until `update_abstractmethods`.
+pub(crate) fn note_class_deletion(class: i64, name: &str) {
+    if !is_abc_class(class) {
+        return;
+    }
+    let Some(entry) = value::class_lookup(class, name) else {
+        return;
+    };
+    let item = match entry {
+        value::ClassEntry::Method(_, function) => function,
+        value::ClassEntry::Attr(item) => item,
+    };
+    if !value_is_abstract(item) {
+        // A raising `__isabstractmethod__` must not block the deletion:
+        // CPython does not consult the abstract flag from `delattr`.
+        if exc::pending() {
+            exc::clear();
+        }
+        return;
+    }
+    if deleted_abstracts(class).iter().any(|existing| existing == name) {
+        return;
+    }
+    let list = match globals::registry_get(DELETED_KEY) {
+        Some(list) => list,
+        None => {
+            let list = value::list_new(Vec::new());
+            globals::registry_set(DELETED_KEY, list);
+            list
+        }
+    };
+    let name_value = value::str_alloc(name.to_string());
+    let roots = heap::root_values(&[class, name_value]);
+    if let Some(mut items) = value::list_items_mut(list) {
+        items.push(class);
+        items.push(name_value);
+    }
+    heap::release_roots(roots);
+}
+
+/// Abstract names deleted from `class` or an ancestor, still reported until
+/// `update_abstractmethods` recomputes the class.
+fn deleted_abstracts(class: i64) -> Vec<String> {
+    let Some(entries) = deleted_markers() else {
+        return Vec::new();
+    };
+    let mro = value::class_mro(class);
+    entries
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter(|pair| mro.contains(&pair[0]))
+        .filter_map(|pair| value::as_str(pair[1]).map(str::to_string))
+        .collect()
+}
+
+/// Drops the deletion bookkeeping for `class` (`update_abstractmethods`).
+fn clear_deleted_abstracts(class: i64) {
+    let Some(list) = globals::registry_get(DELETED_KEY) else {
+        return;
+    };
+    let mut kept: Vec<i64> = Vec::new();
+    if let Some(entries) = value::as_list(list) {
+        for &[owner, name] in entries.as_chunks::<2>().0 {
+            if owner != class {
+                kept.push(owner);
+                kept.push(name);
+            }
+        }
+    }
+    let roots = heap::root_values(&kept);
+    if let Some(mut items) = value::list_items_mut(list) {
+        items.clear();
+        items.extend_from_slice(&kept);
+    }
+    heap::release_roots(roots);
 }
 
 // -------------------------------------------------------------------------

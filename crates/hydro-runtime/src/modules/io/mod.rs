@@ -56,6 +56,7 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
         "FileIO" => file_io_new(args),
         "BufferedReader" => buffered_reader_new(args),
         "BufferedWriter" => buffered_writer_new(args),
+        "BufferedRandom" => buffered_random_new(args),
         "text_encoding" => io_text_encoding(args),
         "open_code" => io_open_code(args),
         _ => missing_attribute("io", function),
@@ -94,6 +95,7 @@ fn io_all_list() -> i64 {
         "BufferedIOBase",
         "BufferedWriter",
         "BufferedReader",
+        "BufferedRandom",
         "FileIO",
         "IncrementalNewlineDecoder",
         "IOBase",
@@ -695,6 +697,20 @@ pub(crate) fn io_file_class(class: value::FileClass) -> i64 {
         ),
         value::FileClass::TextIOWrapper => text_io_wrapper_class(),
     }
+}
+
+/// The cached `io.BufferedRandom` class value.
+///
+/// `FileClass` carries one class per file object, so a random-access file
+/// view reports the buffered class it was wrapped as; this class value exists
+/// for the module attribute (`isinstance`/`type` identity) and for the
+/// constructor the module call dispatch runs.
+fn buffered_random_class() -> i64 {
+    in_memory_class(
+        "BufferedRandom",
+        io_base_class("BufferedIOBase"),
+        Vec::new(),
+    )
 }
 
 fn string_io_class() -> i64 {
@@ -1717,6 +1733,53 @@ fn buffered_writer_new(args: &[i64]) -> i64 {
     }
 }
 
+/// `io.BufferedRandom(raw, buffer_size=DEFAULT_BUFFER_SIZE)`.
+///
+/// Random access needs one binary stream that supports both directions. An
+/// `io.BytesIO` already is that stream, so the constructor returns it as the
+/// buffered view (like [`buffered_writer_new`] does for its sink); a file
+/// object yields a second view sharing the body and cursor. A read-only raw
+/// stream cannot back `BufferedRandom`, matching CPython's rejection.
+fn buffered_random_new(args: &[i64]) -> i64 {
+    let Some(&raw) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BufferedRandom() missing required argument 'raw'",
+        );
+    };
+    if let Err(raised) = buffered_size_arg(args, "BufferedRandom") {
+        return raised;
+    }
+    if let Some(stream) = bytes_io_instance(raw) {
+        return stream;
+    }
+    let Some(file) = value::as_file(raw) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "BufferedRandom() raw must be a binary file object, not {}",
+                value::type_name_of(raw)
+            ),
+        );
+    };
+    if !file.binary() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BufferedRandom() raw must be a binary file object",
+        );
+    }
+    if file.closed() {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    }
+    if file.mode() == 'r' {
+        return exc::raise_with_message(VALUE_ERROR, "File or stream is not writable.");
+    }
+    match value::file_wrap(raw, value::FileClass::BufferedWriter) {
+        Some(wrapped) => wrapped,
+        None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
+    }
+}
+
 /// Decodes raw buffer bytes through the existing native UTF-8 codec so the
 /// `strict`/`ignore`/`replace` (and registered) error handlers are the ones
 /// `codecs` already implements.
@@ -2549,6 +2612,7 @@ fn io_getattr(module: &str, name: &str) -> Option<i64> {
             "_FileIO" => return Some(io_file_class(value::FileClass::FileIO)),
             "_BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
             "_BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
+            "_BufferedRandom" => return Some(buffered_random_class()),
             _ => {}
         }
     }
@@ -2565,6 +2629,7 @@ fn io_getattr(module: &str, name: &str) -> Option<i64> {
             "FileIO" => return Some(io_file_class(value::FileClass::FileIO)),
             "BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
             "BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
+            "BufferedRandom" => return Some(buffered_random_class()),
             // `Lib/io.py`'s simple blocking-I/O ABCs; pure Python, so `_io`
             // does not expose them.
             "Reader" if module == "io" => return Some(io_protocol_class("Reader")),

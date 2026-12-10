@@ -24,11 +24,13 @@ use super::ModuleDef;
 
 use crate::builtins;
 use crate::container;
+use crate::core::globals;
 use crate::exc::{self, ATTRIBUTE_ERROR, TYPE_ERROR, VALUE_ERROR};
 use crate::heap;
 use crate::iter;
 use crate::ops;
-use crate::value::{self, NONE};
+use crate::value::{self, ParamMeta, NONE};
+use hydro_ir::{MethodKind, ParamKind};
 
 /// Number of copies produced by `repeat(value)` when no count is given.
 ///
@@ -138,34 +140,60 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 }
 
 /// Keyword-aware dispatch for the combinators whose documented extra
-/// parameters are keyword-only (`batched`'s `strict`).
+/// parameters are keyword-only (`batched`'s `strict`, `accumulate`'s
+/// `initial`) or whose keyword form CPython rejects (`pairwise`).
 pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
-    if function != "batched" {
-        if let Some((name, _)) = keywords.first() {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &format!("itertools.{function}() does not accept keyword arguments '{name}'"),
-            );
+    match function {
+        "pairwise" if !keywords.is_empty() => {
+            return type_error("pairwise() takes no keyword arguments");
         }
-        return call(function, args);
-    }
-    let mut strict = false;
-    for (name, argument) in keywords {
-        match name.as_str() {
-            "strict" => {
-                strict = value::truthy(*argument);
-                if exc::pending() {
-                    return NONE;
+        "accumulate" => {
+            // `initial` is keyword-only, so the declared slots only cover
+            // `iterable`/`func`; append it in the third position.
+            let mut bound = args.to_vec();
+            for (name, argument) in keywords {
+                if name.as_str() != "initial" {
+                    return type_error(&format!(
+                        "accumulate() got an unexpected keyword argument '{name}'"
+                    ));
+                }
+                if bound.len() > 2 {
+                    return type_error("accumulate() got multiple values for argument 'initial'");
+                }
+                while bound.len() < 2 {
+                    bound.push(NONE);
+                }
+                bound.push(*argument);
+            }
+            return accumulate(&bound);
+        }
+        "batched" => {
+            let mut strict = false;
+            for (name, argument) in keywords {
+                match name.as_str() {
+                    "strict" => {
+                        strict = value::truthy(*argument);
+                        if exc::pending() {
+                            return NONE;
+                        }
+                    }
+                    other => {
+                        return type_error(&format!(
+                            "batched() got an unexpected keyword argument '{other}'"
+                        ))
+                    }
                 }
             }
-            other => {
-                return type_error(&format!(
-                    "batched() got an unexpected keyword argument '{other}'"
-                ))
-            }
+            return batched(args, if strict { value::TRUE } else { value::FALSE });
         }
+        _ => {}
     }
-    batched(args, if strict { value::TRUE } else { value::FALSE })
+    if let Some((name, _)) = keywords.first() {
+        return type_error(&format!(
+            "{function}() got an unexpected keyword argument '{name}'"
+        ));
+    }
+    itertools_call(function, args)
 }
 
 /// Runtime values of the `itertools` internals that are types, not functions:
@@ -413,31 +441,150 @@ fn pairwise(args: &[i64]) -> i64 {
     result
 }
 
-/// `count(start=0, step=1)`: an iterator over an effectively unbounded range.
-fn count(args: &[i64]) -> i64 {
-    let start = match args.first() {
-        Some(&start) => match optional_argument("count", "start", start) {
-            Ok(start) => start.unwrap_or(0),
-            Err(error) => return error,
-        },
-        None => 0,
-    };
-    let step = match args.get(1) {
-        Some(&step) => match optional_argument("count", "step", step) {
-            Ok(step) => step.unwrap_or(1),
-            Err(error) => return error,
-        },
-        None => 1,
-    };
-    if step == 0 {
-        return value_error("count() step must not be zero");
+/// Hidden attributes of a `count` value: the next number to yield and the
+/// step added after each step (any numeric type, so a tagged-integer range
+/// cannot model it).
+const COUNT_CURRENT_ATTR: &str = "\u{0}count_current";
+const COUNT_STEP_ATTR: &str = "\u{0}count_step";
+
+fn count_param(name: &str, kind: ParamKind, optional: bool) -> ParamMeta {
+    ParamMeta {
+        name: name.to_string(),
+        kind,
+        default: if optional { Some(NONE) } else { None },
     }
-    let stop = if step > 0 { i64::MAX } else { i64::MIN };
-    let range = value::range_new(start, stop, step);
-    value::iter_new(range)
 }
 
-/// `repeat(value, times=None)`: a list with `times` copies of `value`.
+/// CPython's `count` accepts any number: ints (arbitrary precision), floats,
+/// complex numbers and the `Decimal`/`Fraction` wrappers.
+fn is_number(v: i64) -> bool {
+    match value::type_name(v) {
+        "int" | "bool" | "float" => true,
+        // `complex`, `Decimal` and `Fraction` are instance-backed classes.
+        "instance" => matches!(
+            value::instance_class_name(v),
+            Some("complex" | "Decimal" | "Fraction")
+        ),
+        _ => false,
+    }
+}
+
+extern "C" fn count_next_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes exactly the signed parameter count.
+    let args = unsafe { std::slice::from_raw_parts(argv, 1) };
+    count_next(args[0])
+}
+
+extern "C" fn count_iter_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes exactly the signed parameter count.
+    let args = unsafe { std::slice::from_raw_parts(argv, 1) };
+    args[0]
+}
+
+extern "C" fn count_repr_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes exactly the signed parameter count.
+    let args = unsafe { std::slice::from_raw_parts(argv, 1) };
+    count_repr(args[0])
+}
+
+fn count_native_name(name: &str) -> &'static str {
+    match name {
+        "__next__" => "count.__next__",
+        "__iter__" => "count.__iter__",
+        "__repr__" => "count.__repr__",
+        _ => "count.method",
+    }
+}
+
+/// Identity-stable `itertools.count` class backing every value `count()`
+/// returns, so `type(next(count(10.0)))` and `repr(count(3))` behave.
+fn count_class() -> i64 {
+    const KEY: &str = "itertools.count.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let self_only = || vec![count_param("self", ParamKind::Positional, false)];
+    let mut methods: Vec<(String, i64, MethodKind)> = Vec::new();
+    let entries: [(&'static str, usize); 3] = [
+        ("__next__", count_next_entry as *const () as usize),
+        ("__iter__", count_iter_entry as *const () as usize),
+        ("__repr__", count_repr_entry as *const () as usize),
+    ];
+    for (name, entry) in entries {
+        let function = value::native_function_new("itertools", count_native_name(name), 1);
+        value::function_set_signature(function, self_only());
+        value::function_set_full_entry(function, entry);
+        methods.push((name.to_string(), function, MethodKind::Normal));
+    }
+    let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
+    let method_roots = heap::root_values(&method_values);
+    let class = value::class_new_full("count".to_string(), NONE, methods, Vec::new());
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(method_roots);
+    class
+}
+
+/// `count(start=0, step=1)`: yields `start`, then adds `step` forever.
+fn count(args: &[i64]) -> i64 {
+    let start = args.first().copied().unwrap_or(NONE);
+    let start = if start == NONE { ops::int_result(0) } else { start };
+    let step = args.get(1).copied().unwrap_or(NONE);
+    let step = if step == NONE { ops::int_result(1) } else { step };
+    if !is_number(start) || !is_number(step) {
+        return type_error("a number is required");
+    }
+    let instance = value::instance_new(count_class());
+    let roots = heap::root_values(&[instance, start, step]);
+    value::instance_setattr(instance, COUNT_CURRENT_ATTR.to_string(), start);
+    value::instance_setattr(instance, COUNT_STEP_ATTR.to_string(), step);
+    heap::release_roots(roots);
+    instance
+}
+
+/// Serialises the read/advance/store of a `count` value so concurrent `next`
+/// calls never lose an increment (CPython's `count` is thread-safe).
+fn count_increment_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// `count.__next__`: returns the current number and advances by the step.
+fn count_next(obj: i64) -> i64 {
+    let _increment = count_increment_lock();
+    let current = value::instance_attr(obj, COUNT_CURRENT_ATTR).unwrap_or(NONE);
+    let step = value::instance_attr(obj, COUNT_STEP_ATTR).unwrap_or(NONE);
+    if current == NONE || step == NONE {
+        return type_error("'count' object is not initialized");
+    }
+    let roots = heap::root_values(&[obj, current, step]);
+    let advanced = ops::binop(ops::OP_ADD, current, step);
+    if exc::pending() {
+        heap::release_roots(roots);
+        return NONE;
+    }
+    value::instance_setattr(obj, COUNT_CURRENT_ATTR.to_string(), advanced);
+    heap::release_roots(roots);
+    current
+}
+
+/// `count.__repr__`: `count(current)`, adding the step only when it is not
+/// the integer `1` (CPython suppresses an integral unit step but shows a
+/// float `1.0`).
+fn count_repr(obj: i64) -> i64 {
+    let current = value::instance_attr(obj, COUNT_CURRENT_ATTR).unwrap_or(NONE);
+    let step = value::instance_attr(obj, COUNT_STEP_ATTR).unwrap_or(NONE);
+    let text = if value::as_integer(step) == Some(1) {
+        format!("count({})", value::repr(current))
+    } else {
+        format!("count({}, {})", value::repr(current), value::repr(step))
+    };
+    value::str_alloc(text)
+}
+
+/// `repeat(value, times=None)`: `times` copies of `value`, as an iterator so
+/// `next()` and `__length_hint__` track the remaining count.
 fn repeat(args: &[i64]) -> i64 {
     let times = match args.get(1) {
         Some(&times) => match optional_argument("repeat", "times", times) {
@@ -450,7 +597,7 @@ fn repeat(args: &[i64]) -> i64 {
     for _ in 0..times.max(0) {
         push_item(result, args[0]);
     }
-    result
+    value::iter_new(result)
 }
 
 /// `cycle(iterable)`: a list holding one pass over `iterable`.
@@ -465,6 +612,9 @@ fn cycle(args: &[i64]) -> i64 {
 ///
 /// Without a function the values are added with the runtime's `+` operator.
 fn accumulate(args: &[i64]) -> i64 {
+    if args.is_empty() {
+        return type_error("accumulate() takes at least 1 argument (0 given)");
+    }
     let function = args.get(1).copied().unwrap_or(NONE);
     let initial = args.get(2).copied().unwrap_or(NONE);
     let iterator = iter::iter_of(args[0]);

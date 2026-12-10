@@ -147,6 +147,17 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
         || value::as_csv_reader(obj).is_some()
         || generator
     {
+        // Dicts, sets and dict views are temporarily immutable during
+        // iteration: a size change raises instead of yielding shifted data.
+        if value::as_dict(obj).is_some()
+            || value::as_defaultdict(obj).is_some()
+            || value::as_dict_view(obj).is_some()
+        {
+            return iter_new_tracked(obj, TRACK_DICT);
+        }
+        if value::as_set(obj).is_some() {
+            return iter_new_tracked(obj, TRACK_SET);
+        }
         value::iter_new(obj)
     } else {
         exc::raise_with_message(
@@ -169,6 +180,101 @@ pub(crate) fn iter_of(obj: i64) -> i64 {
     }
 }
 
+/// Iterator over a dict whose iterator reports `RuntimeError` on a size change.
+pub(crate) const TRACK_DICT: usize = 1;
+/// Iterator over a set whose iterator reports `RuntimeError` on a size change.
+pub(crate) const TRACK_SET: usize = 2;
+/// Iterator over a deque's backing list, forwards.
+pub(crate) const TRACK_DEQUE: usize = 3;
+/// Iterator over a deque's backing list, backwards (`reversed(deque)`).
+pub(crate) const TRACK_DEQUE_REVERSED: usize = 4;
+/// `reversed(list)`: live backwards walk, appends ignored.
+pub(crate) const TRACK_LIST_REVERSED: usize = 5;
+
+/// Current length of the container a tracked iterator walks.
+fn tracked_len(kind: usize, target: i64) -> Option<usize> {
+    match kind {
+        TRACK_DICT => {
+            if let Some(pairs) = value::as_dict(target) {
+                Some(pairs.len())
+            } else if let Some((pairs, _)) = value::as_defaultdict(target) {
+                Some(pairs.len())
+            } else {
+                let view = value::as_dict_view(target)?;
+                Some(crate::core::container::dict_view_len(view))
+            }
+        }
+        TRACK_SET => value::as_set(target).map(|items| items.len()),
+        TRACK_LIST_REVERSED => value::as_list(target).map(|items| items.len()),
+        _ => None,
+    }
+}
+
+/// Whether a tracked iterator's container was mutated since the iterator was
+/// created.
+///
+/// Dicts and sets track their length; a same-size mutation is still invisible
+/// to them until `container.rs` grows a version counter. Deques keep a
+/// monotonic version on the instance, like CPython's `deque->state`, so any
+/// mutation is detected, even when the length ends up unchanged. A reversed
+/// list iterator follows list mutation semantics instead of raising.
+fn tracked_mutated(kind: usize, target: i64, expected_len: usize) -> bool {
+    match kind {
+        TRACK_DEQUE | TRACK_DEQUE_REVERSED => {
+            crate::modules::collections::deque_iter_version(target) != expected_len
+        }
+        TRACK_LIST_REVERSED | 0 => false,
+        _ => tracked_len(kind, target) != Some(expected_len),
+    }
+}
+
+/// Creates an iterator that refuses to continue after its target's length
+/// changed, matching CPython's dict/set iterators.
+pub(crate) fn iter_new_tracked(target: i64, kind: usize) -> i64 {
+    let iterator = value::iter_new(target);
+    if let Some(state) = value::iter_state_mut(iterator) {
+        state.mutation_kind = kind;
+        state.expected_len = tracked_len(kind, target).unwrap_or(0);
+    }
+    iterator
+}
+
+/// `reversed(list)`: a live backwards iterator. Appends after creation are
+/// ignored and a shrink below the current position ends iteration, exactly
+/// like CPython's `list_reverseiterator`.
+pub(crate) fn iter_new_reversed_list(target: i64) -> i64 {
+    iter_new_tracked(target, TRACK_LIST_REVERSED)
+}
+
+/// Iterator over a deque; `reversed` walks it backwards. The target is the
+/// deque itself so every step can compare the deque's mutation version
+/// (`collections::deque_iter_version`), and `expected_len` stores that
+/// version rather than a length.
+pub(crate) fn iter_new_deque(deque: i64, reversed: bool) -> i64 {
+    let kind = if reversed {
+        TRACK_DEQUE_REVERSED
+    } else {
+        TRACK_DEQUE
+    };
+    let iterator = value::iter_new(deque);
+    if let Some(state) = value::iter_state_mut(iterator) {
+        state.mutation_kind = kind;
+        state.expected_len = crate::modules::collections::deque_iter_version(deque);
+    }
+    iterator
+}
+
+/// The error a tracked iterator raises once its container's size changed.
+fn mutation_error(kind: usize) -> i64 {
+    let message = match kind {
+        TRACK_SET => "Set changed size during iteration",
+        TRACK_DEQUE | TRACK_DEQUE_REVERSED => "deque mutated during iteration",
+        // `defaultdict` and the dict views use the dict message.
+        _ => "dictionary changed size during iteration",
+    };
+    exc::raise_with_message(crate::exc::RUNTIME_ERROR, message)
+}
+
 /// Remaining items an ordinary runtime iterator will yield, when its target
 /// exposes a stable length. This powers `operator.length_hint`,
 /// `list_iterator.__length_hint__` and the pre-allocation hints CPython gives
@@ -180,6 +286,28 @@ pub(crate) fn length_hint(iter: i64) -> Option<usize> {
     let state = value::as_iter(iter)?;
     if state.from_callable {
         return None;
+    }
+    if state.exhausted {
+        return Some(0);
+    }
+    // A tracked iterator whose container changed is no longer usable;
+    // CPython's `__length_hint__` raises, but reporting zero keeps the size
+    // observable after the mutation error already surfaced from `next`.
+    if tracked_mutated(state.mutation_kind, state.target, state.expected_len) {
+        return Some(0);
+    }
+    // Deque iterators store the creation version in `expected_len`; the live
+    // length equals the creation length while that version is unchanged.
+    if state.mutation_kind == TRACK_DEQUE || state.mutation_kind == TRACK_DEQUE_REVERSED {
+        let live = crate::modules::collections::deque_iter_data(state.target)
+            .and_then(value::as_list)
+            .map_or(0, |items| items.len());
+        return Some(live.saturating_sub(state.index));
+    }
+    if state.mutation_kind == TRACK_LIST_REVERSED {
+        let remaining = state.expected_len.saturating_sub(state.index);
+        let live = value::as_list(state.target).map_or(0, |items| items.len());
+        return Some(if live < remaining { 0 } else { remaining });
     }
     let target = state.target;
     let len = if let Some(items) = value::as_list(target) {
@@ -414,10 +542,42 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     };
 
     let target = state.target;
+    if state.exhausted {
+        return 0;
+    }
+    // A temporarily-immutable container (dict, set, deque) reports a
+    // mutation as `RuntimeError` instead of yielding from a shifted
+    // sequence. Deques compare a version, so a same-size mutation still
+    // raises; dicts and sets currently compare only their length.
+    if tracked_mutated(state.mutation_kind, target, state.expected_len) {
+        let kind = state.mutation_kind;
+        state.exhausted = true;
+        return mutation_error(kind);
+    }
     // Read from the target before updating the index so a failed step never
     // advances the iterator. Files and CSV readers keep their own cursor in
     // the target; that cursor advances with each yielded line/row.
-    let next = if let Some(items) = value::as_list(target) {
+    let next = if state.mutation_kind == TRACK_DEQUE {
+        crate::modules::collections::deque_iter_data(target)
+            .and_then(value::as_list)
+            .and_then(|items| items.get(state.index).copied())
+    } else if state.mutation_kind == TRACK_DEQUE_REVERSED {
+        crate::modules::collections::deque_iter_data(target)
+            .and_then(value::as_list)
+            .and_then(|items| {
+                items
+                    .len()
+                    .checked_sub(state.index + 1)
+                    .and_then(|position| items.get(position))
+                    .copied()
+            })
+    } else if state.mutation_kind == TRACK_LIST_REVERSED {
+        state
+            .expected_len
+            .checked_sub(state.index + 1)
+            .and_then(|position| value::as_list(target).and_then(|items| items.get(position)))
+            .copied()
+    } else if let Some(items) = value::as_list(target) {
         items.get(state.index).copied()
     } else if let Some(s) = value::as_str(target) {
         s.chars()
@@ -529,7 +689,13 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
             unsafe { *out = item };
             1
         }
-        None => 0,
+        None => {
+            // CPython's sequence iterators drop their reference once a step
+            // runs past the end, so a later growth of the container does not
+            // revive them (`test_iterlen.TestList.test_mutation`).
+            state.exhausted = true;
+            0
+        }
     }
 }
 

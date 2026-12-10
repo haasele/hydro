@@ -171,6 +171,10 @@ struct Runtime {
     tuple_from: FuncId,
     dict_from: FuncId,
     function_new: FuncId,
+    /// Process cache of first-class function values
+    /// (`hydro_function_cache_get`/`hydro_function_cache_put`).
+    function_cache_get: FuncId,
+    function_cache_put: FuncId,
     closure_new: FuncId,
     cell_new: FuncId,
     cell_get: FuncId,
@@ -403,6 +407,21 @@ impl Runtime {
                 module,
                 "hydro_function_new",
                 &[i64t, ptr, ptr, ptr, i32t],
+                Some(i64t),
+            )?,
+            // `hydro_function_cache_get(key_ptr, key_len, wrapper)` and
+            // `hydro_function_cache_put(key_ptr, key_len, function)`: the
+            // process-wide identity cache for capture-free function values.
+            function_cache_get: declare_runtime(
+                module,
+                "hydro_function_cache_get",
+                &[ptr, ptr, i64t],
+                Some(i64t),
+            )?,
+            function_cache_put: declare_runtime(
+                module,
+                "hydro_function_cache_put",
+                &[ptr, ptr, i64t],
                 Some(i64t),
             )?,
             // `wrapper` is an `i64`; `arity`, `name_len` and `capture_count`
@@ -6708,6 +6727,34 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let name = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
         let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
         let flags = self.function_flags(function);
+        // A `def` creates one function object in CPython; every later
+        // reference to the name loads that same object. Consult the process
+        // cache first so `f is f` holds, attribute writes persist and default
+        // expressions are evaluated once. The key is unique to this program's
+        // source and function id; the wrapper check inside the runtime keeps a
+        // recompiled program from reusing a stale value.
+        let key = format!("\0hydro.fn\0{}\0{}", self.program.source_name, id);
+        let (key_slot, key_len) = make_bytes_slot(&mut self.builder, key.as_bytes())?;
+        let key_ptr = self.builder.ins().stack_addr(self.ptr_ty, key_slot, 0);
+        let key_len = self.builder.ins().iconst(self.ptr_ty, key_len as i64);
+        let cached = self.call_rt(
+            self.runtime.function_cache_get,
+            &[key_ptr, key_len, wrapper_address],
+        )?;
+        let result_var = self.temp_var()?;
+        let cached_block = self.builder.create_block();
+        let create_block = self.builder.create_block();
+        let join_block = self.builder.create_block();
+        let missing = self.builder.ins().icmp_imm(IntCC::Equal, cached, NONE_TAG);
+        self.builder
+            .ins()
+            .brif(missing, create_block, &[], cached_block, &[]);
+
+        self.switch_to(cached_block);
+        self.define_var(result_var, cached)?;
+        self.jump(join_block);
+
+        self.switch_to(create_block);
         let call_id = self.runtime.function_new;
         let result = self.call_rt(call_id, &[wrapper_address, arity, name, name_len, flags])?;
         // Metadata attachment allocates (defaults, trampoline registration);
@@ -6717,6 +6764,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.emit_exc_check()?;
         let result = self.builder.use_var(holder);
         let result = self.attach_function_signature(result, function, id)?;
+        let result = self.call_rt(
+            self.runtime.function_cache_put,
+            &[key_ptr, key_len, result],
+        )?;
+        self.define_var(result_var, result)?;
+        self.jump(join_block);
+
+        self.switch_to(join_block);
+        let result = self.builder.use_var(result_var);
         Ok(result)
     }
 
@@ -8050,12 +8106,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     [stop] => [self.tagged_int(0), *stop, one],
                     [start, stop] => [*start, *stop, one],
                     [start, stop, step] => [*start, *stop, *step],
-                    actual => {
-                        let actual = actual.len();
-                        return Err(CodegenError::new(format!(
-                            "builtin range expects 1 to 3 arguments, got {actual}"
-                        )));
-                    }
+                    // An out-of-range arity is valid Python: the call raises
+                    // `TypeError` at run time. Go through the generic builtin
+                    // dispatcher, which reports CPython's
+                    // "range expected at least/most ... arguments" message.
+                    _ => return self.lower_builtin_values(Builtin::Range, values),
                 };
                 let id = self.runtime.range_new;
                 let result = self.call_rt(id, &args)?;

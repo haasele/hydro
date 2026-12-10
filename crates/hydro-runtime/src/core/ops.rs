@@ -743,7 +743,7 @@ fn range_contains(start: i64, stop: i64, step: i64, needle: i64) -> bool {
 /// Calls `a.__op__(b)` (or `b.__rop__(a)` when the left operand has no
 /// implementation) for user-class operands. Returns `None` when neither side
 /// defines the dunder, so the native operator path can continue.
-fn instance_dunder_binop(a: i64, b: i64, op: &str, reflected: &str) -> Option<i64> {
+pub(crate) fn instance_dunder_binop(a: i64, b: i64, op: &str, reflected: &str) -> Option<i64> {
     if let Some(result) = instance_method_call(a, op, &[a, b]) {
         if !exc::pending() && result == value::NOT_IMPLEMENTED {
             // Fall through to the reflected method / native path.
@@ -950,6 +950,17 @@ fn repeat_count(v: i64) -> Option<i64> {
 }
 
 fn mul(a: i64, b: i64) -> i64 {
+    // User classes (including sequence wrappers) define `__mul__`/`__rmul__`;
+    // the operator protocol takes precedence over the native repeat paths.
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__mul__", "__rmul__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("*", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if let Some(((ar, ai), (br, bi))) = complex_operands(a, b) {
         return builtins::build_complex(ar * br - ai * bi, ar * bi + ai * br);
     }
@@ -1125,6 +1136,15 @@ fn repeat_tuple(items: &[i64], n: i64) -> i64 {
 }
 
 fn div(a: i64, b: i64) -> i64 {
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__truediv__", "__rtruediv__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("/", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if let Some(result) = complex_divide(a, b) {
         return result;
     }
@@ -1142,6 +1162,15 @@ fn div(a: i64, b: i64) -> i64 {
 }
 
 fn floor_div(a: i64, b: i64) -> i64 {
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__floordiv__", "__rfloordiv__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("//", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_floor_div(a, b);
     }
@@ -1178,6 +1207,15 @@ fn floor_div(a: i64, b: i64) -> i64 {
 }
 
 fn modulo(a: i64, b: i64) -> i64 {
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__mod__", "__rmod__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("%", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_modulo(a, b);
     }
@@ -1863,12 +1901,44 @@ fn compare(op: u32, a: i64, b: i64) -> i64 {
     )
 }
 
+thread_local! {
+    /// Nesting depth of sequence ordering. Equality has its own container
+    /// depth guard, but ordering recurses through [`sequence_order`] and
+    /// [`binop`] without passing a depth, so a self-referential pair of lists
+    /// would exhaust the native stack instead of reporting CPython's
+    /// `RecursionError`.
+    static ORDER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct OrderDepthGuard;
+
+impl Drop for OrderDepthGuard {
+    fn drop(&mut self) {
+        ORDER_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 /// Lexicographic ordering of two Python sequences. Equality is recursive;
 /// incomparable element types propagate the normal TypeError.
 fn sequence_order(a: &[i64], b: &[i64]) -> Option<Ordering> {
+    let limit = crate::modules::recursion_limit().min(128);
+    if ORDER_DEPTH.with(|depth| depth.get()) >= limit {
+        if !exc::pending() {
+            exc::raise_with_message(
+                exc::RECURSION_ERROR,
+                "maximum recursion depth exceeded in comparison",
+            );
+        }
+        return None;
+    }
+    ORDER_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let _guard = OrderDepthGuard;
     let common = a.len().min(b.len());
     for index in 0..common {
         if container::equals(a[index], b[index]) {
+            if exc::pending() {
+                return None;
+            }
             continue;
         }
         let result = binop(OP_LT, a[index], b[index]);

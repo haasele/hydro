@@ -3147,22 +3147,22 @@ module itertools
   fn filterfalse min=2 max=2 ret=List params=[] dynamic_keywords=false
   fn chain min=0 max=18446744073709551615 ret=List params=[] dynamic_keywords=false
   fn zip_longest min=0 max=18446744073709551615 ret=List params=[] dynamic_keywords=true
-  fn pairwise min=1 max=1 ret=List params=[] dynamic_keywords=false
-  fn count min=0 max=2 ret=Any params=[] dynamic_keywords=false
-  fn repeat min=1 max=2 ret=List params=[] dynamic_keywords=false
+  fn pairwise min=1 max=1 ret=List params=[] dynamic_keywords=true
+  fn count min=0 max=2 ret=Any params=["start", "step"] dynamic_keywords=true
+  fn repeat min=1 max=2 ret=List params=["object", "times"] dynamic_keywords=true
   fn cycle min=1 max=1 ret=List params=[] dynamic_keywords=false
-  fn accumulate min=1 max=3 ret=List params=[] dynamic_keywords=false
+  fn accumulate min=0 max=2 ret=List params=["iterable", "func"] dynamic_keywords=true
   fn tee min=1 max=2 ret=Any params=[] dynamic_keywords=false
-  fn permutations min=1 max=2 ret=List params=[] dynamic_keywords=false
-  fn combinations min=2 max=2 ret=List params=[] dynamic_keywords=false
-  fn combinations_with_replacement min=2 max=2 ret=List params=[] dynamic_keywords=false
+  fn permutations min=1 max=2 ret=List params=["iterable", "r"] dynamic_keywords=true
+  fn combinations min=2 max=2 ret=List params=["iterable", "r"] dynamic_keywords=true
+  fn combinations_with_replacement min=2 max=2 ret=List params=["iterable", "r"] dynamic_keywords=true
   fn product min=0 max=18446744073709551615 ret=List params=[] dynamic_keywords=true
   fn takewhile min=2 max=2 ret=List params=[] dynamic_keywords=false
   fn dropwhile min=2 max=2 ret=List params=[] dynamic_keywords=false
-  fn groupby min=1 max=2 ret=Any params=["iterable", "key"] dynamic_keywords=false
+  fn groupby min=1 max=2 ret=Any params=["iterable", "key"] dynamic_keywords=true
   fn starmap min=2 max=2 ret=List params=[] dynamic_keywords=false
-  fn batched min=2 max=2 ret=List params=[] dynamic_keywords=true
-  fn compress min=2 max=2 ret=List params=[] dynamic_keywords=false
+  fn batched min=2 max=2 ret=List params=["iterable", "n"] dynamic_keywords=true
+  fn compress min=2 max=2 ret=List params=["data", "selectors"] dynamic_keywords=true
   const _grouper ty=Any
   const _tee ty=Any
   const _tee_dataobject ty=Any

@@ -3800,6 +3800,10 @@ extern "C" fn namedtuple_replace(argv: *const i64) -> i64 {
 const DEQUE_DATA_ATTR: &str = "\u{0}deque_items";
 /// Public, read-only `maxlen` slot (CPython keeps it in the C struct).
 const DEQUE_MAXLEN_ATTR: &str = "maxlen";
+/// Hidden monotonic mutation counter, the analogue of CPython's
+/// `deque->state`. Every mutation that version counts bumps it, so live
+/// iterators detect mutations even when the length returns to its old value.
+const DEQUE_VERSION_ATTR: &str = "\u{0}deque_version";
 
 fn deque_instance(obj: i64) -> bool {
     value::instance_class_value(obj)
@@ -3821,6 +3825,32 @@ fn deque_len(obj: i64) -> usize {
     deque_data(obj)
         .and_then(value::as_list)
         .map_or(0, |items| items.len())
+}
+
+/// Mutation version of a deque, read by the tracked deque iterators in
+/// `core::iter`. A missing counter reads as zero, matching a fresh deque.
+pub(crate) fn deque_iter_version(obj: i64) -> usize {
+    value::instance_attr(obj, DEQUE_VERSION_ATTR)
+        .and_then(value::as_integer)
+        .and_then(|version| usize::try_from(version).ok())
+        .unwrap_or(0)
+}
+
+/// Backing list of a deque, read by the tracked deque iterators.
+pub(crate) fn deque_iter_data(obj: i64) -> Option<i64> {
+    deque_data(obj)
+}
+
+/// Bumps the deque's mutation version. Called at exactly the points CPython's
+/// `deque->state` increments, so a live iterator raises `RuntimeError` on any
+/// mutation it would have detected.
+fn deque_bump(obj: i64) {
+    let version = deque_iter_version(obj).wrapping_add(1);
+    value::instance_setattr(
+        obj,
+        DEQUE_VERSION_ATTR.to_string(),
+        ops::int_result(version as i64),
+    );
 }
 
 fn deque_maxlen(obj: i64) -> i64 {
@@ -3912,6 +3942,8 @@ fn deque_push_right(obj: i64, item: i64) -> i64 {
     };
     let limit = deque_limit(obj);
     if limit == Some(0) {
+        // CPython still advances its state through the trimming pop.
+        deque_bump(obj);
         return NONE;
     }
     if let Some(mut items) = value::list_items_mut(data) {
@@ -3924,6 +3956,7 @@ fn deque_push_right(obj: i64, item: i64) -> i64 {
             }
         }
     }
+    deque_bump(obj);
     NONE
 }
 
@@ -3933,6 +3966,7 @@ fn deque_push_left(obj: i64, item: i64) -> i64 {
     };
     let limit = deque_limit(obj);
     if limit == Some(0) {
+        deque_bump(obj);
         return NONE;
     }
     if let Some(mut items) = value::list_items_mut(data) {
@@ -3944,6 +3978,7 @@ fn deque_push_left(obj: i64, item: i64) -> i64 {
             }
         }
     }
+    deque_bump(obj);
     NONE
 }
 
@@ -4101,6 +4136,10 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if deque_ensure_data(obj).is_none() {
                 return type_error("deque.__init__() called on a non-deque instance");
             }
+            // CPython clears a non-empty deque and extends once per item.
+            if deque_len(obj) > 0 || !items.is_empty() {
+                deque_bump(obj);
+            }
             deque_store(obj, items);
             let maxlen = match limit {
                 Some(limit) => ops::int_result(limit as i64),
@@ -4133,14 +4172,15 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
         }
         DequeOp::Len => ops::int_result(deque_len(obj) as i64),
         DequeOp::Iter => match deque_ensure_data(obj) {
-            Some(data) => iter::iter_new(data),
+            // The tracked iterator holds the deque itself so it can compare
+            // the mutation version before every step.
+            Some(_) => iter::iter_new_deque(obj, false),
             None => type_error("deque instance has no storage"),
         },
-        DequeOp::Reversed => {
-            let mut items = deque_items(obj);
-            items.reverse();
-            iter::iter_new(value::list_new(items))
-        }
+        DequeOp::Reversed => match deque_ensure_data(obj) {
+            Some(_) => iter::iter_new_deque(obj, true),
+            None => type_error("deque instance has no storage"),
+        },
         DequeOp::Contains => {
             let Some(&needle) = args.get(1) else {
                 return FALSE;
@@ -4232,6 +4272,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if let Some(mut items) = value::list_items_mut(data) {
                 items.remove(position);
             }
+            deque_bump(obj);
             NONE
         }
         DequeOp::Eq | DequeOp::Ne => {
@@ -4281,8 +4322,12 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                 Ok(mut incoming) => {
                     let limit = deque_limit(obj);
                     let mut items = deque_items(obj);
+                    let added = !incoming.is_empty();
                     items.append(&mut incoming);
                     deque_trim(&mut items, limit);
+                    if added {
+                        deque_bump(obj);
+                    }
                     deque_store(obj, items);
                     obj
                 }
@@ -4308,6 +4353,11 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let limit = deque_limit(obj);
             deque_trim(&mut repeated, limit);
             if matches!(op, DequeOp::IMul) {
+                // CPython returns early for an empty deque or a factor of one;
+                // every other in-place repeat (including zero) bumps state.
+                if !items.is_empty() && count != 1 {
+                    deque_bump(obj);
+                }
                 deque_store(obj, repeated);
                 return obj;
             }
@@ -4340,6 +4390,9 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                     let Some(data) = deque_ensure_data(obj) else {
                         return type_error("deque instance has no storage");
                     };
+                    if !incoming.is_empty() {
+                        deque_bump(obj);
+                    }
                     if let Some(mut items) = value::list_items_mut(data) {
                         for item in incoming {
                             items.push(item);
@@ -4366,6 +4419,9 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                     let Some(data) = deque_ensure_data(obj) else {
                         return type_error("deque instance has no storage");
                     };
+                    if !incoming.is_empty() {
+                        deque_bump(obj);
+                    }
                     if let Some(mut items) = value::list_items_mut(data) {
                         for item in incoming {
                             items.insert(0, item);
@@ -4393,6 +4449,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if let Some(mut items) = value::list_items_mut(data) {
                 popped = items.remove(0);
             }
+            deque_bump(obj);
             popped
         }
         DequeOp::Pop => {
@@ -4422,12 +4479,17 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if let Some(mut items) = value::list_items_mut(data) {
                 popped = items.remove(position);
             }
+            deque_bump(obj);
             popped
         }
         DequeOp::Clear => {
             if let Some(data) = deque_ensure_data(obj) {
-                if let Some(mut items) = value::list_items_mut(data) {
-                    items.clear();
+                // CPython's clear returns early on an already empty deque.
+                if deque_len(obj) > 0 {
+                    deque_bump(obj);
+                    if let Some(mut items) = value::list_items_mut(data) {
+                        items.clear();
+                    }
                 }
             }
             NONE
@@ -4513,6 +4575,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             } else {
                 usize::try_from(raw).unwrap_or(length).min(length)
             };
+            deque_bump(obj);
             if let Some(mut items) = value::list_items_mut(data) {
                 items.insert(position, item);
                 heap::write_barrier_edge(data, item);
@@ -4543,6 +4606,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             }
             match found {
                 Some(position) => {
+                    deque_bump(obj);
                     if let Some(mut items) = value::list_items_mut(data) {
                         items.remove(position);
                     }
@@ -4569,6 +4633,11 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let length = deque_items(obj).len();
             if length == 0 {
                 return NONE;
+            }
+            // CPython's `_deque_rotate` advances state for any deque with
+            // more than one element, even when the normalized shift is zero.
+            if length > 1 {
+                deque_bump(obj);
             }
             let length_i = match i64::try_from(length) {
                 Ok(length) => length,
@@ -5766,7 +5835,9 @@ fn getattr_module(_module: &str, name: &str) -> Option<i64> {
         "UserDict" => userdict_class(),
         "UserList" => userlist_class(),
         "UserString" => userstring_class(),
-        "deque" => collections_placeholder_class("deque"),
+        // CPython's deque is a real class with native methods; the placeholder
+        // only existed while element storage was missing.
+        "deque" => deque_class(),
         "ChainMap" => collections_placeholder_class("ChainMap"),
         "_count_elements" => count_elements_function(),
         _ => return None,

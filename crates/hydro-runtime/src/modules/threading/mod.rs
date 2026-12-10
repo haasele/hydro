@@ -104,6 +104,16 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
                 target = value::partial_new_with_keywords(target, Vec::new(), keywords);
                 heap::release_roots(roots);
             }
+            // `context` (CPython 3.14): `None` keeps the default (a fresh empty
+            // context; `sys.flags.thread_inherit_context` is false), while an
+            // explicit `contextvars.Context` runs the whole body inside it.
+            let context_arg = crate::modules::_thread::optional(args, 5);
+            if context_arg != NONE {
+                target = crate::modules::contextvars::bind_thread_context(context_arg, target);
+                if exc::pending() {
+                    return NONE;
+                }
+            }
             value::thread_new_with_daemon(target, argv, name, daemon)
         }
         "Lock" => value::lock_new(),

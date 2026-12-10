@@ -251,11 +251,62 @@ fn ascii_escape(repr: &str) -> String {
 /// value is deterministic per process but implementation-defined and not
 /// reproducible against CPython.
 pub(crate) fn hash(v: i64) -> i64 {
+    // Numbers use CPython's documented hash algorithm so equal int/float/
+    // Decimal/Fraction values share a hash.
+    if let Some(result) = container::py_numeric_hash(v) {
+        return ops::int_result(result);
+    }
+    // An int/float subclass instance carries the builtin value as its scalar
+    // payload and hashes exactly like it unless the class overrides
+    // `__hash__`.
+    if let Some(payload) = value::scalar_payload(v) {
+        if payload != v {
+            if let Some(result) = container::py_numeric_hash(payload) {
+                return ops::int_result(result);
+            }
+        }
+    }
+    if is_complex_instance(v) {
+        let (real, imag) = complex_components(v).unwrap_or((0.0, 0.0));
+        return ops::int_result(container::py_hash_complex(
+            real,
+            imag,
+            container::identity_hash(v),
+        ));
+    }
     if let Some(name) = container::unhashable_name(v) {
         return exc::raise_with_message(TYPE_ERROR, &container::unhashable_message(name));
     }
-    // Drop the low 4 bits so the 64-bit hash always fits the 61-bit tagged
-    // integer as a non-negative value.
+    // A user class (including the native `Decimal`/`Fraction` types) defines
+    // its hash through the `__hash__` slot; the normalized result is the
+    // value `hash()` returns.
+    if let Some(instance) = value::as_instance(v) {
+        if value::class_lookup(instance.class, "__hash__").is_some() {
+            let result = methods::call(
+                v,
+                b"__hash__".as_ptr(),
+                "__hash__".len(),
+                0,
+                std::ptr::null(),
+            );
+            if exc::pending() {
+                return NONE;
+            }
+            if let Some(n) = value::as_integer(result) {
+                return ops::int_result(if n == -1 { -2 } else { n });
+            }
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "'__hash__' method should return an integer, not {}",
+                    value::type_name_of(result)
+                ),
+            );
+        }
+    }
+    // Everything else keeps the runtime's deterministic key hash, which is
+    // consistent with dict/set membership; drop the low 4 bits so it fits the
+    // tagged integer.
     ops::int_result((container::key_hash(v) >> 4) as i64)
 }
 
@@ -725,6 +776,15 @@ pub(crate) fn abs(v: i64) -> i64 {
 /// adjustment, so `divmod(-7.5, 2.0) == (-4.0, 0.5)`. A zero divisor raises
 /// `ZeroDivisionError` and a non-numeric operand raises `TypeError`.
 pub(crate) fn divmod(a: i64, b: i64) -> i64 {
+    // A user class (or `numbers.Real` default) defines `__divmod__` /
+    // `__rdivmod__`; the operator protocol gets first refusal.
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = ops::instance_dunder_binop(a, b, "__divmod__", "__rdivmod__") {
+            if result != value::NOT_IMPLEMENTED || exc::pending() {
+                return result;
+            }
+        }
+    }
     if value::is_bigint(a) || value::is_bigint(b) {
         return bigint_divmod(a, b);
     }
@@ -833,6 +893,36 @@ pub(crate) fn callable(v: i64) -> i64 {
             || value::as_ext_function(v).is_some()
             || modules::extension::ext_object_is_callable(v),
     )
+}
+
+/// Python truthiness including a user class's `__bool__` (or `__len__`)
+/// fallback, which [`value::truthy`] cannot see for plain instances.
+pub(crate) fn truthy_value(v: i64) -> bool {
+    if let Some(instance) = value::as_instance(v) {
+        if value::class_lookup(instance.class, "__bool__").is_some() {
+            let result = methods::call(
+                v,
+                b"__bool__".as_ptr(),
+                "__bool__".len(),
+                0,
+                std::ptr::null(),
+            );
+            if exc::pending() {
+                return false;
+            }
+            return value::truthy(result);
+        }
+        if value::class_lookup(instance.class, "__len__").is_some() {
+            let length = len(v);
+            if exc::pending() {
+                return false;
+            }
+            if let Some(n) = value::as_integer(length) {
+                return n != 0;
+            }
+        }
+    }
+    value::truthy(v)
 }
 
 /// Decodes a `range()` argument, raising the Python `TypeError` for
@@ -1326,15 +1416,66 @@ pub(crate) fn memoryview_build(argc: usize, argv: *const i64) -> i64 {
     value::memoryview_abi(argument)
 }
 
+/// `PyObject_LengthHint`-style probe used by constructors before iteration.
+///
+/// An exact `len()` wins; a `TypeError` (no usable `__len__`) falls back to
+/// `__length_hint__`. A raising `__len__`/`__length_hint__` propagates: the
+/// official suite requires `list(BadLen())` and `[].extend(BadLen())` to
+/// surface the `RuntimeError` instead of swallowing it. A missing attribute or
+/// an invalid hint (`NotImplemented`, non-integer, negative) is reported as
+/// zero so the caller simply iterates.
+pub(crate) fn length_hint_probe(iterable: i64) -> Result<usize, i64> {
+    // Native iterators answer directly, without synthesising a `TypeError`
+    // from `len()` on the hot `list(iterator)` path.
+    if let Some(hint) = iter::length_hint(iterable) {
+        return Ok(hint);
+    }
+    let length = len(iterable);
+    if !exc::pending() {
+        return Ok(value::as_integer(length)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0));
+    }
+    if exc::pending_tag() != i64::from(TYPE_ERROR) {
+        return Err(NONE);
+    }
+    exc::clear();
+    let hint = methods::getattr(
+        iterable,
+        b"__length_hint__".as_ptr(),
+        "__length_hint__".len(),
+    );
+    if exc::pending() {
+        if exc::pending_tag() == i64::from(ATTRIBUTE_ERROR) {
+            exc::clear();
+            return Ok(0);
+        }
+        return Err(NONE);
+    }
+    let result = call(hint, 0, std::ptr::null());
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Ok(value::as_integer(result)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0))
+}
+
 /// `list(iterable)`: materialises the runtime iteration order. The result is
 /// allocated first and filled incrementally, so the collector traces every
 /// element that has already been appended.
 pub(crate) fn list_from(iterable: i64) -> i64 {
+    // CPython probes the length hint before it takes an iterator; the probe's
+    // exceptions must win over an iteration failure.
+    let hint = match length_hint_probe(iterable) {
+        Ok(hint) => hint.min(4096),
+        Err(error) => return error,
+    };
     let iterator = iter::iter_new(iterable);
     if exc::pending() {
         return NONE;
     }
-    let result = value::list_new(Vec::new());
+    let result = value::list_new(Vec::with_capacity(hint));
     loop {
         let mut item = NONE;
         let status = iter::iter_next(iterator, &mut item);
@@ -5247,6 +5388,23 @@ fn type_new_impl(
         .collect();
     for &base in &base_values {
         if value::as_class(base).is_none() && base != NONE {
+            // `type(name, bases, ns)` does not implement PEP 560: a base that
+            // would resolve through `__mro_entries__` reports CPython's
+            // dedicated error instead of the generic metaclass conflict.
+            let has_mro_entries = methods::hasattr(
+                base,
+                b"__mro_entries__".as_ptr(),
+                b"__mro_entries__".len(),
+            );
+            if exc::pending() {
+                return NONE;
+            }
+            if has_mro_entries == value::TRUE {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "MRO entry resolution; use types.new_class()",
+                );
+            }
             // CPython folds a non-class base into the metaclass resolution:
             // no metaclass can be derived from it.
             return exc::raise_with_message(
@@ -5329,16 +5487,32 @@ fn type_new_impl(
 /// `globals()`: the live namespace mapping of the module codegen named.
 ///
 /// The frontend appends the owning module's dotted name as a hidden trailing
-/// argument, so a direct `globals()` never guesses a frame. Calls through a
-/// first-class `globals` value carry no module and fail loudly instead.
+/// argument, so a direct `globals()` never guesses a frame. A first-class
+/// `globals` value carries no module argument; it falls back to the innermost
+/// active frame, exactly like CPython's caller-relative builtin.
 fn globals_builtin(module_arg: i64) -> i64 {
     let Some(module) = value::as_str(module_arg) else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            "globals() requires the owning module name supplied by codegen",
-        );
+        return match caller_globals() {
+            Some(view) => view,
+            None => exc::raise_with_message(
+                TYPE_ERROR,
+                "globals() requires the owning module name supplied by codegen",
+            ),
+        };
     };
     globals::view(module)
+}
+
+/// The live module namespace of the innermost active frame, if any.
+fn caller_globals() -> Option<i64> {
+    let module = exc::frame_module_at(0)?;
+    Some(globals::view(&module))
+}
+
+/// The locals mapping of the innermost active frame, if any.
+fn caller_locals() -> Option<i64> {
+    let frame = exc::frame_at(0)?;
+    Some(exc::frame_locals(&frame))
 }
 
 /// `vars(object)`: the object's namespace mapping.
@@ -6664,7 +6838,10 @@ fn class_from_namespace(name: i64, bases: i64, metaclass: i64, namespace: i64) -
         let Some(attr) = value::as_str(key) else {
             return exc::raise_with_message(TYPE_ERROR, "class namespace keys must be strings");
         };
-        if value::as_function(item).is_some() {
+        // Class-header keywords arrive as `\0class_kw:`-prefixed namespace
+        // entries. They are never methods even when their value is callable;
+        // `class_new_multi` splits them back out of the attrs table.
+        if !attr.starts_with('\0') && value::as_function(item).is_some() {
             methods.push((attr.to_string(), item, MethodKind::Normal));
         } else {
             attrs.push((attr.to_string(), item));
@@ -6910,7 +7087,7 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         },
         Builtin::Bool => match args {
             [] => value::FALSE,
-            [value] => value::bool_value(value::truthy(*value)),
+            [value] => value::bool_value(truthy_value(*value)),
             _ => builtin_arity_error("bool", "at most 1", argc),
         },
         Builtin::Type => match args {
@@ -7018,26 +7195,31 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         },
         // `globals()` carries the module name as its hidden trailing argument
         // (see the frontend call lowering). A first-class `globals` value has
-        // no module context, so it fails loudly instead of returning a fake
-        // empty namespace.
+        // no hidden argument, so it reads the calling frame's module instead.
         Builtin::Globals => match args {
             [module] => globals_builtin(*module),
-            [] => exc::raise_with_message(
-                RUNTIME_ERROR,
-                "globals() has no module context when called through a first-class value; \
-                 call globals() directly",
-            ),
+            [] => match caller_globals() {
+                Some(view) => view,
+                None => exc::raise_with_message(
+                    RUNTIME_ERROR,
+                    "globals() has no frame context when called through a first-class value; \
+                     call globals() directly",
+                ),
+            },
             _ => builtin_arity_error("globals", "no", argc),
         },
         // Direct `locals()` is materialised by codegen from the live local
-        // slots. The runtime entry point is only reachable through a function
-        // value, which has no frame.
+        // slots; a first-class `locals` value reads the calling frame's
+        // locals instead.
         Builtin::Locals => match args {
-            [] => exc::raise_with_message(
-                RUNTIME_ERROR,
-                "locals() has no frame context when called through a first-class value; \
-                 call locals() directly",
-            ),
+            [] => match caller_locals() {
+                Some(locals) => locals,
+                None => exc::raise_with_message(
+                    RUNTIME_ERROR,
+                    "locals() has no frame context when called through a first-class value; \
+                     call locals() directly",
+                ),
+            },
             _ => builtin_arity_error("locals", "no", argc),
         },
         Builtin::Dir => match args {
@@ -7053,11 +7235,14 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         // shape directly.
         Builtin::Vars => match args {
             [object] => vars_value(*object),
-            [] => exc::raise_with_message(
-                RUNTIME_ERROR,
-                "vars() without arguments has no frame context when called through a \
-                 first-class value; call vars() directly",
-            ),
+            [] => match caller_locals() {
+                Some(locals) => locals,
+                None => exc::raise_with_message(
+                    RUNTIME_ERROR,
+                    "vars() without arguments has no frame context when called through a \
+                     first-class value; call vars() directly",
+                ),
+            },
             _ => builtin_arity_error("vars", "at most 1", argc),
         },
         Builtin::Eval => eval_builtin(args),
@@ -7144,7 +7329,7 @@ pub(crate) fn map(function: i64, iterable: i64) -> i64 {
 
 /// Multi-iterable body of [`map`].
 pub(crate) fn map_many(function: i64, iterables: &[i64]) -> i64 {
-    if value::as_function(function).is_none() {
+    if !value::truthy(callable(function)) {
         return exc::raise_with_message(TYPE_ERROR, "map() argument 1 must be callable");
     }
     // The callback, every iterator (and their target lists) and the result
@@ -7213,7 +7398,7 @@ pub(crate) fn map_many(function: i64, iterables: &[i64]) -> i64 {
 pub(crate) fn filter(function: i64, iterable: i64) -> i64 {
     let predicate = if function == NONE {
         None
-    } else if value::as_function(function).is_some() {
+    } else if value::truthy(callable(function)) {
         Some(function)
     } else {
         return exc::raise_with_message(TYPE_ERROR, "filter() argument 1 must be callable or None");
@@ -7653,12 +7838,29 @@ fn extremum_keywords(
     extremum_values(name, &args, key, default, builtin == Builtin::Max)
 }
 
-/// `reversed(iterable)`: materialise and reverse a sequence (the rich/stdlib
-/// surface only needs a list result). Non-sequences are iterated to a list.
+/// `reversed(iterable)`: a reverse iterator, not a materialised list.
+///
+/// CPython asks the type's `__reversed__` first (`collections.deque` provides
+/// one); a list gets a live backwards iterator (appends ignored, shrinking
+/// below the cursor ends it); tuples, ranges, strings and bytes are reversed
+/// into a snapshot iterator; any other iterable keeps the previous permissive
+/// materialisation.
 fn reversed(value: i64) -> i64 {
-    let mut items: Vec<i64> = if let Some(items) = value::as_list(value) {
-        items.to_vec()
-    } else if let Some(items) = value::as_tuple(value) {
+    if value::as_list(value).is_some() {
+        return crate::iter::iter_new_reversed_list(value);
+    }
+    if value::as_instance(value).is_some() || value::as_class(value).is_some() {
+        let method = methods::getattr(value, b"__reversed__".as_ptr(), 13);
+        if !exc::pending() {
+            let result = call(method, 0, std::ptr::null());
+            if !exc::pending() {
+                return result;
+            }
+            return NONE;
+        }
+        exc::clear();
+    }
+    let mut items: Vec<i64> = if let Some(items) = value::as_tuple(value) {
         items.to_vec()
     } else if let Some(text) = value::as_str(value) {
         text.chars()
@@ -7709,7 +7911,11 @@ fn reversed(value: i64) -> i64 {
         items
     };
     items.reverse();
-    value::list_new(items)
+    let list = value::list_new(items);
+    let roots = crate::heap::root_values(&[list]);
+    let iterator = crate::iter::iter_new(list);
+    crate::heap::release_roots(roots);
+    iterator
 }
 
 /// `sorted(iterable, key=None, reverse=None)`: a new list with the elements
@@ -8141,6 +8347,10 @@ fn metaclass_type_hook(class: i64, name: &str, operand: i64) -> Option<bool> {
 
 /// Tri-state check for `issubclass`, with the offending argument on failure.
 fn subclass_check(subclass: i64, class: i64) -> Result<bool, SubclassError> {
+    if !enter_type_check() {
+        return Ok(false);
+    }
+    let _guard = TypeCheckDepthGuard;
     // The builtin type spellings (`int`, `list`, `type`, ...) are function
     // values that also name the cached class of the same type; both spellings
     // are class operands here.
@@ -8325,7 +8535,39 @@ fn descriptor_type_check(value: i64, builtin: Builtin) -> Option<bool> {
     Some(value::as_descriptor(value).is_some_and(|descriptor| descriptor.kind == kind))
 }
 
+thread_local! {
+    /// Nesting depth of tuple/union target recursion in `isinstance` and
+    /// `issubclass`, which walks the target natively. CPython raises
+    /// `RecursionError` at its recursion limit instead of exhausting the C
+    /// stack; charge the same budget here.
+    static TYPE_CHECK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct TypeCheckDepthGuard;
+
+impl Drop for TypeCheckDepthGuard {
+    fn drop(&mut self) {
+        TYPE_CHECK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Enters one level of nested target walking. Returns `false` (with a pending
+/// `RecursionError`) when the budget is exhausted.
+fn enter_type_check() -> bool {
+    let limit = crate::modules::recursion_limit().min(128);
+    if TYPE_CHECK_DEPTH.with(|depth| depth.get()) >= limit {
+        exc::raise_with_message(exc::RECURSION_ERROR, "maximum recursion depth exceeded");
+        return false;
+    }
+    TYPE_CHECK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    true
+}
+
 fn type_check(value: i64, target: i64) -> Option<bool> {
+    if !enter_type_check() {
+        return None;
+    }
+    let _guard = TypeCheckDepthGuard;
     if let Some(types) = value::as_tuple(target) {
         for &candidate in types {
             match type_check(value, candidate) {
@@ -8758,6 +9000,14 @@ pub(crate) fn slice_class() -> i64 {
                 "__hash__".to_string(),
                 native_method(slice_hash_method, 1, "__hash__"),
             ),
+            (
+                "__reduce__".to_string(),
+                native_method(slice_reduce_method, 1, "__reduce__"),
+            ),
+            (
+                "__reduce_ex__".to_string(),
+                native_method(slice_reduce_ex_method, 2, "__reduce_ex__"),
+            ),
         ],
     );
     globals::registry_set("builtins.slice", class);
@@ -8778,11 +9028,23 @@ pub(crate) fn is_complex_instance(v: i64) -> bool {
     globals::registry_get("builtins.complex") == Some(class)
 }
 
-fn is_slice_instance(v: i64) -> bool {
+pub(crate) fn is_slice_instance(v: i64) -> bool {
     let Some(class) = value::instance_class_value(v) else {
         return false;
     };
     globals::registry_get("builtins.slice") == Some(class)
+}
+
+/// The three bounds of a `slice` value, or `None` for any other value.
+pub(crate) fn slice_bounds(v: i64) -> Option<(i64, i64, i64)> {
+    if !is_slice_instance(v) {
+        return None;
+    }
+    Some((
+        value::instance_attr(v, "start").unwrap_or(NONE),
+        value::instance_attr(v, "stop").unwrap_or(NONE),
+        value::instance_attr(v, "step").unwrap_or(NONE),
+    ))
 }
 
 /// Numeric view of `v` for complex construction (`bool`, `int`, `bigint` and
@@ -8889,6 +9151,28 @@ pub(crate) fn complex_new(args: &[i64]) -> i64 {
             if is_complex_instance(*single) {
                 let (real, imag) = complex_components(*single).unwrap_or((0.0, 0.0));
                 return build_complex(real, imag);
+            }
+            // A user class converts through `__complex__` (numbers.Complex and
+            // numbers.Real both define a default).
+            if value::as_instance(*single).is_some() {
+                if let Some(result) = ops::instance_method_call(*single, "__complex__", &[*single])
+                {
+                    if exc::pending() {
+                        return NONE;
+                    }
+                    if result != value::NOT_IMPLEMENTED {
+                        return match complex_components(result) {
+                            Some((real, imag)) => build_complex(real, imag),
+                            None => exc::raise_with_message(
+                                TYPE_ERROR,
+                                &format!(
+                                    "__complex__ returned non-complex (type {})",
+                                    value::type_name_of(result)
+                                ),
+                            ),
+                        };
+                    }
+                }
             }
             match numeric_f64(*single) {
                 Some(real) => build_complex(real, 0.0),
@@ -9024,14 +9308,26 @@ extern "C" fn slice_repr_method(argv: *const i64) -> i64 {
     value::str_alloc(rendered)
 }
 
-/// One `slice.indices` operand: `None` stays unset, integers are decoded,
-/// everything else raises the CPython `TypeError`.
-fn slice_bound_argument(v: i64) -> Result<Option<i64>, i64> {
+/// One `slice.indices` operand: `None` stays unset, integers (including
+/// values beyond the machine word) are clamped into `i128`, everything else
+/// raises the CPython `TypeError`.
+fn slice_bound_argument(v: i64) -> Result<Option<i128>, i64> {
     if v == NONE {
         return Ok(None);
     }
+    if let Some(n) = value::as_integer(v) {
+        return Ok(Some(i128::from(n)));
+    }
+    if let Some(n) = value::as_bigint(v) {
+        let clamped = match n.sign() {
+            num_bigint::Sign::Minus => i128::MIN,
+            num_bigint::Sign::NoSign => 0,
+            num_bigint::Sign::Plus => i128::MAX,
+        };
+        return Ok(Some(i128::try_from(n.clone()).unwrap_or(clamped)));
+    }
     match container::index_or_none(v) {
-        Some(n) => Ok(Some(n)),
+        Some(n) => Ok(Some(i128::from(n))),
         None => {
             if exc::pending() {
                 return Err(NONE);
@@ -9042,6 +9338,31 @@ fn slice_bound_argument(v: i64) -> Result<Option<i64>, i64> {
             ))
         }
     }
+}
+
+/// `slice.__reduce__`: `(slice, (start, stop, step))`, letting
+/// `copy`/`pickle` reconstruct the value.
+extern "C" fn slice_reduce_method(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes `self` first.
+    let this = unsafe { *argv };
+    let start = value::instance_attr(this, "start").unwrap_or(NONE);
+    let stop = value::instance_attr(this, "stop").unwrap_or(NONE);
+    let step = value::instance_attr(this, "step").unwrap_or(NONE);
+    let roots = crate::heap::root_values(&[start, stop, step]);
+    let args = value::tuple_new(vec![start, stop, step]);
+    let args_roots = crate::heap::root_values(std::slice::from_ref(&args));
+    let result = value::tuple_new(vec![slice_class(), args]);
+    crate::heap::release_roots(args_roots);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `slice.__reduce_ex__(protocol)`: the same reconstruction pair as
+/// [`slice_reduce_method`].
+extern "C" fn slice_reduce_ex_method(argv: *const i64) -> i64 {
+    // SAFETY: `__reduce_ex__` receives `self` and the protocol number.
+    let this = unsafe { *argv };
+    slice_reduce_method(&this as *const i64)
 }
 
 extern "C" fn slice_hash_method(argv: *const i64) -> i64 {
@@ -9085,11 +9406,14 @@ extern "C" fn slice_indices_method(argv: *const i64) -> i64 {
         Ok(bound) => bound,
         Err(error) => return error,
     };
-    let step = step.unwrap_or(1) as i128;
+    if length < 0 {
+        return exc::raise_with_message(VALUE_ERROR, "length should not be negative");
+    }
+    let step = step.unwrap_or(1);
     if step == 0 {
         return exc::raise_with_message(VALUE_ERROR, "slice step cannot be zero");
     }
-    let len = length as i128;
+    let len = i128::from(length);
     let start = match start {
         None => {
             if step < 0 {
@@ -9099,9 +9423,8 @@ extern "C" fn slice_indices_method(argv: *const i64) -> i64 {
             }
         }
         Some(start) => {
-            let start = start as i128;
             if start < 0 {
-                (start + len).max(if step < 0 { -1 } else { 0 })
+                (start.saturating_add(len)).max(if step < 0 { -1 } else { 0 })
             } else {
                 start.min(if step < 0 { len - 1 } else { len })
             }
@@ -9116,9 +9439,11 @@ extern "C" fn slice_indices_method(argv: *const i64) -> i64 {
             }
         }
         Some(stop) => {
-            let stop = stop as i128;
             if stop < 0 {
-                (stop + len).max(-1)
+                // A negative slice bound past the start is -1 only for a
+                // reverse step; a forward slice clamps it to 0.
+                let adjusted = stop.saturating_add(len);
+                adjusted.max(if step < 0 { -1 } else { 0 })
             } else {
                 stop.min(len)
             }

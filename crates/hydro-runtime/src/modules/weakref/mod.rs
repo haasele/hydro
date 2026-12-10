@@ -312,8 +312,10 @@ fn reference_call(args: &[i64]) -> i64 {
 
 /// Equality/inequality by target.
 ///
-/// Two cleared references compare equal only when they are the same object,
-/// matching CPython's behaviour once the referent is gone.
+/// Two live references compare their referents with Python equality (not by
+/// identity), exactly like CPython's `weakref_richcompare`: `ref(a) == ref(b)`
+/// is `a == b`. A cleared reference compares equal only to itself, matching
+/// CPython once the referent is gone.
 fn reference_eq(args: &[i64], invert: bool) -> i64 {
     let (Some(&left), Some(&right)) = (args.first(), args.get(1)) else {
         return value::bool_value(invert);
@@ -322,8 +324,8 @@ fn reference_eq(args: &[i64], invert: bool) -> i64 {
         heap::weakref_target_raw(left),
         heap::weakref_target_raw(right),
     ) {
-        (Some(a), Some(b)) if a == NONE && b == NONE => left == right,
-        (Some(a), Some(b)) => a == b,
+        (Some(a), Some(b)) if a == NONE || b == NONE => a == b && left == right,
+        (Some(a), Some(b)) => crate::container::equals(a, b),
         _ => false,
     };
     value::bool_value(if invert { !equal } else { equal })

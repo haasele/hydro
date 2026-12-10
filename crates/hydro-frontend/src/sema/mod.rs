@@ -2608,11 +2608,35 @@ impl<'a> Checker<'a> {
                 // Python's conditional expression may mix branch types (the
                 // static result is then dynamic); only a shared branch type
                 // narrows the result.
-                match self.inf.unify(then.ty, orelse.ty) {
-                    Ok(ty) => {
-                        let _ = self.inf.unify(expr.ty, ty);
+                //
+                // A branch whose own type is still an open variable cannot be
+                // unified with the other branch's concrete type: that would
+                // pin the branch before its operations are solved below, and a
+                // `None if x is None else f() + x` would hand the whole
+                // expression `None`. Leave such branches alone and keep the
+                // result dynamic instead.
+                match (
+                    self.inf.resolve(then.ty),
+                    self.inf.resolve(orelse.ty),
+                ) {
+                    (Ty::Concrete(a), Ty::Concrete(b)) => match join(a, b) {
+                        Some(ty) => {
+                            let _ = self.inf.unify(expr.ty, Ty::Concrete(ty));
+                        }
+                        None => self.force_any(expr.ty),
+                    },
+                    (Ty::Var(_), Ty::Var(_)) => {
+                        // Both branches are still open: coupling them is safe
+                        // (no concrete type is pinned) and lets a later
+                        // operation resolve both through the shared variable.
+                        match self.inf.unify(then.ty, orelse.ty) {
+                            Ok(ty) => {
+                                let _ = self.inf.unify(expr.ty, ty);
+                            }
+                            Err(_) => self.force_any(expr.ty),
+                        }
                     }
-                    Err(_) => self.force_any(expr.ty),
+                    _ => self.force_any(expr.ty),
                 }
             }
             HExprKind::List(elems) => {

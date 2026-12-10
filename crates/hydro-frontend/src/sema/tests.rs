@@ -2767,6 +2767,21 @@ fn conditional_expression_joins_the_branch_types() {
 }
 
 #[test]
+fn conditional_none_branch_keeps_an_open_else_expression_dynamic() {
+    // `deadline = None if timeout is None else 1.0 + timeout` must not pin the
+    // local to `None`: the else branch is still an open arithmetic result when
+    // the conditional is checked, so a later `deadline - 1.0` has to be
+    // accepted as a dynamic operation.
+    let source = "\
+def wait(timeout):
+    deadline = None if timeout is None else 1.0 + timeout
+    return deadline - 1.0
+";
+    crate::check_source(source, "test.py")
+        .expect("a conditional with a None branch must stay dynamic");
+}
+
+#[test]
 fn bitwise_operands_produce_int_or_dynamic_results() {
     for op in [
         BinOp::BitAnd,

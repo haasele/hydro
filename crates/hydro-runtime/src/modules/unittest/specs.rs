@@ -513,6 +513,16 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         ),
     ),
     (
+        // CPython's private `_assertNotWarns` shares `assertWarns`' shape.
+        "TestCase._assertNotWarns",
+        native_dynamic_member(
+            "TestCase._assertNotWarns",
+            2,
+            usize::MAX,
+            &["self", "expected_warning"],
+        ),
+    ),
+    (
         "TestCase.assertLogs",
         native_keyword_member("TestCase.assertLogs", 1, 3, &["self", "logger", "level"]),
     ),

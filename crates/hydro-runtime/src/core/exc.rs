@@ -2927,6 +2927,22 @@ fn add_note(object: i64, args: &[i64]) -> i64 {
     NONE
 }
 
+/// `_PyErr_FormatNote`: appends a note to the pending exception, if any.
+///
+/// Class creation uses this to describe a failing `__set_name__` hook (PEP
+/// 678) without replacing the propagating exception. A missing pending
+/// exception is a no-op, like CPython's error-note helper.
+pub(crate) fn add_pending_note(note: &str) {
+    let exception = pending_value();
+    if exception == NONE {
+        return;
+    }
+    let note_value = value::str_alloc(note.to_string());
+    let root = crate::heap::root_values(std::slice::from_ref(&note_value));
+    let _ = add_note(exception, &[note_value]);
+    crate::heap::release_roots(root);
+}
+
 /// Collects the leaf exceptions of `exc` into `leaves`.
 fn collect_leaves(exc: i64, leaves: &mut Vec<i64>) {
     match value::exception_data(exc) {

@@ -94,7 +94,28 @@ fn multiprocessing_call(function: &str, args: &[i64]) -> i64 {
     }
 }
 
+/// `multiprocessing.context`: the sibling module the package initializer and
+/// every implementation module import.
+///
+/// The real implementation is the vendored `multiprocessing/context.py`, which
+/// the loader compiles as a submodule unit like any other package child; when
+/// that unit is already published, its module value is returned unchanged.
+/// The fallback only covers a read that happens before the submodule exists
+/// (`import multiprocessing; multiprocessing.context`), so the attribute is a
+/// module value instead of `AttributeError`, matching CPython's eager
+/// `from . import context` binding.
+fn multiprocessing_getattr(module: &str, name: &str) -> Option<i64> {
+    if module != "multiprocessing" || name != "context" {
+        return None;
+    }
+    Some(
+        registry_lookup("multiprocessing.context")
+            .unwrap_or_else(|| module_value_by_name("multiprocessing.context")),
+    )
+}
+
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(multiprocessing_call),
+    getattr_module: Some(multiprocessing_getattr),
     ..ModuleDef::EMPTY
 };

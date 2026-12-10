@@ -76,9 +76,13 @@ fn generic_aliases_and_classes_are_subscriptable() {
         as_tuple(call("get_args", &[built])).map(|items| items.to_vec()),
         Some(vec![index])
     );
+    // A plain class with no `__class_getitem__` and no type parameters is not
+    // subscriptable, exactly like CPython's `type.__getitem__`.
     let class = value::class_new("Plain".to_string(), NONE, Vec::new());
-    assert_eq!(crate::core::container::subscript(class, index), class);
-    assert!(!exc::pending());
+    crate::core::container::subscript(class, index);
+    assert_eq!(exc::pending_tag(), crate::exc::TYPE_ERROR as i64);
+    assert_eq!(pending_message(), "type 'Plain' is not subscriptable");
+    exc::clear();
 }
 
 #[test]
@@ -407,11 +411,13 @@ fn generic_class_subscript_builds_an_alias_over_the_class() {
     let base = as_class(child).map(|state| state.base).unwrap_or(NONE);
     assert_eq!(value::class_display_name(base), Some("Box"));
 
-    // A class without `__type_params__` keeps the existing tolerance: the
-    // class value itself is the alias.
+    // A class without `__type_params__` and without a subscript hook is not
+    // subscriptable: the CPython `type.__getitem__` error.
     let plain = value::class_new("Plain".to_string(), NONE, Vec::new());
-    assert_eq!(crate::core::container::subscript(plain, int_class), plain);
-    assert!(!exc::pending());
+    crate::core::container::subscript(plain, int_class);
+    assert_eq!(exc::pending_tag(), crate::exc::TYPE_ERROR as i64);
+    assert_eq!(pending_message(), "type 'Plain' is not subscriptable");
+    exc::clear();
 }
 
 #[test]

@@ -3357,6 +3357,13 @@ pub(crate) fn generic_class_subscript(class: i64, index: i64) -> Option<i64> {
             }
         }
     }
+    // `class C(Generic[T])` (and `Protocol[T]`): CPython inherits
+    // `__class_getitem__` from `Generic`, so a subclass subscribes even
+    // though Hydro stores no `__type_params__` for the pre-PEP-695 spelling.
+    // The generic bases are typing placeholders; a plain class never matches.
+    if typing_generic_base(class) {
+        return Some(generic_alias_of(class, index));
+    }
     let params = match value::class_lookup(class, "__type_params__")? {
         value::ClassEntry::Attr(params) => params,
         value::ClassEntry::Method(..) => return None,
@@ -3365,6 +3372,18 @@ pub(crate) fn generic_class_subscript(class: i64, index: i64) -> Option<i64> {
         return None;
     }
     Some(generic_alias_of(class, index))
+}
+
+/// Whether `class` derives from a typing generic base (`Generic`/`Protocol`).
+///
+/// These placeholders carry no `__class_getitem__` method in Hydro, so an
+/// explicit MRO check stands in for CPython's inherited classmethod.
+fn typing_generic_base(class: i64) -> bool {
+    let generic = placeholder_class("Generic");
+    let protocol = placeholder_class("Protocol");
+    value::class_mro(class)
+        .into_iter()
+        .any(|ancestor| ancestor == generic || ancestor == protocol)
 }
 
 /// Origin value of a bare `typing` parameterized alias (`List` → `list`), or

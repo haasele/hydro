@@ -214,7 +214,7 @@ pub(crate) static OPERATOR_FUNCTIONS: [FunctionSpec; 106] = [
     f("__xor__", 2, 2, Type::Any),
 ];
 
-pub(crate) static IO_FUNCTIONS: [FunctionSpec; 17] = [
+pub(crate) static IO_FUNCTIONS: [FunctionSpec; 18] = [
     // `open(file, mode='r', buffering=-1, encoding=None, errors=None,
     // newline=None, closefd=True, opener=None)`: every CPython parameter is
     // declared in signature order so keyword calls bind to the right slot.
@@ -251,6 +251,9 @@ pub(crate) static IO_FUNCTIONS: [FunctionSpec; 17] = [
     ),
     kw("BufferedReader", 1, 2, Type::Any, &["raw", "buffer_size"]),
     kw("BufferedWriter", 1, 2, Type::Any, &["raw", "buffer_size"]),
+    // Read/write buffered stream over a seekable binary raw stream; the
+    // runtime maps it to the same read/write file view.
+    kw("BufferedRandom", 1, 2, Type::Any, &["raw", "buffer_size"]),
     // `TextIOWrapper(buffer, encoding=None, errors=None, newline=None,
     // line_buffering=False, write_through=False)`: declared as a function so
     // calls lower as module calls; the runtime value is the cached class.
@@ -658,7 +661,9 @@ pub(crate) static WARNING_FUNCTIONS: [FunctionSpec; 13] = [
 ];
 
 pub(crate) static CONTEXTVARS_FUNCTIONS: [FunctionSpec; 22] = [
-    kw("ContextVar", 1, 2, Type::Any, &["name", "default"]),
+    // `ContextVar()` / extra arguments raise CPython's `TypeError` at
+    // runtime, so the minimum is 0 here rather than 1.
+    kw("ContextVar", 0, 2, Type::Any, &["name", "default"]),
     f("copy_context", 0, 0, Type::Any),
     f("_contextvars_var_get", 1, 1, Type::Any),
     f("_contextvars_var_set", 2, 2, Type::Any),

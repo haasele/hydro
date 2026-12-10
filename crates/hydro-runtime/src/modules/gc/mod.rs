@@ -152,7 +152,11 @@ fn collect(args: &[i64]) -> i64 {
     state.collections[generation] += 1;
     state.collected[generation] += u64::try_from(freed).unwrap_or(0);
     state.last_object_count = heap::objects();
-    freed
+    // `heap::collect` returns the raw freed count (the ABI contract for
+    // `hydro_gc_collect`); the Python-visible `gc.collect()` returns a tagged
+    // int, so small counts must not leak the raw tag space (count 1 would be
+    // read as `None`, 2 as `False`, ...).
+    int(freed)
 }
 
 fn int(number: i64) -> i64 {

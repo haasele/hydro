@@ -14,7 +14,17 @@ fn exact_index_value(v: i64) -> Option<i64> {
     match v {
         TRUE => Some(ops::int_result(1)),
         FALSE => Some(ops::int_result(0)),
-        _ => None,
+        _ => {
+            // An `int` subclass is still a `PyLong`: `PyNumber_Index` returns
+            // its underlying exact integer without consulting an overridden
+            // `__index__`.
+            let payload = value::scalar_payload(v)?;
+            if payload != v {
+                exact_index_value(payload)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -30,6 +40,20 @@ fn operator_index(a: i64) -> i64 {
     if let Some(result) = ops::instance_method_call(a, "__index__", &[a]) {
         if exc::pending() {
             return NONE;
+        }
+        // CPython 3.14 deprecates a `__index__` that returns bool; the value
+        // still converts to the corresponding int.
+        if result == TRUE || result == FALSE {
+            let message = value::str_alloc(
+                "In Python 3.14, __index__ returned bool instead of int".to_string(),
+            );
+            let category = exc::exception_class(exc::DEPRECATION_WARNING);
+            let roots = crate::heap::root_values(&[message, category]);
+            let _ = crate::modules::warnings::call("warn", &[message, category]);
+            crate::heap::release_roots(roots);
+            if exc::pending() {
+                return NONE;
+            }
         }
         if let Some(index) = exact_index_value(result) {
             return index;

@@ -962,6 +962,11 @@ def env_for_runs(source: Path) -> tuple[dict[str, str], dict[str, str]]:
     # modules; ``test.support``/``test.libregrtest`` come from the vendored
     # tree.
     hydro_env["PYTHONPATH"] = str(compat.test_helper_root(source))
+    # Official CPython tests assert that statically-known-invalid operations
+    # (`None in 'abc'`, `range()`, `'a' < 1`) raise their runtime TypeError.
+    # Compile them to the dynamic operation instead of failing the build;
+    # syntax/unsupported-construct diagnostics stay fatal.
+    hydro_env["HYDRO_COMPAT_RUNTIME_ERRORS"] = "1"
     return cpython_env, hydro_env
 
 

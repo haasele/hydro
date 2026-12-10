@@ -546,12 +546,21 @@ fn contextlib_exitstack_callback_forwards_arguments_and_keywords() {
     let callbacks = attribute(stack, "_exit_callbacks");
     let entry = value::as_list(callbacks).expect("callbacks list")[0];
     let parts = value::as_tuple(entry).expect("entry tuple");
-    assert_eq!((parts[0], parts[3]), (record, FALSE));
+    // `[callable, exposed wrapper, args, kwargs, suppress, await]`.
+    assert_eq!((parts[0], parts[4]), (record, FALSE));
     assert_eq!(
-        value::as_tuple(parts[1]).expect("bound args"),
+        value::as_tuple(parts[2]).expect("bound args"),
         &[log, int(5)][..]
     );
-    assert_eq!(value::as_dict(parts[2]).expect("bound keywords").len(), 0);
+    assert_eq!(value::as_dict(parts[3]).expect("bound keywords").len(), 0);
+    // CPython stores the generated `_exit_wrapper`, whose `__wrapped__` is the
+    // registered callback and whose own name is not the callback's.
+    let wrapper = parts[1];
+    assert_eq!(
+        value::function_attribute(wrapper, "__wrapped__"),
+        Some(record)
+    );
+    assert_ne!(value::function_name(wrapper), value::function_name(record));
 
     // A callback runs with its arguments even though it cannot suppress.
     assert_eq!(method(stack, "close", &[]), NONE);

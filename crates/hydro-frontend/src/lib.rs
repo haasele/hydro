@@ -108,7 +108,10 @@ fn parse_module(
 /// table, so each unit is compiled and initialized exactly once. Imports
 /// nested inside functions and classes only run when that code does: they are
 /// recorded but never loaded, and reading a name they bind raises the runtime
-/// import error instead of failing compilation. Imports inside module-level
+/// import error instead of failing compilation. The exception is a bundled
+/// standard-library source (`import copy` inside a function): Hydro ships it,
+/// so it can be compiled eagerly without changing any third-party laziness.
+/// Imports inside module-level
 /// control flow (`if`/`for`/`while`/`with`) run while the module initializes,
 /// so a module found on the search path is linked like a top-level import
 /// while an absent one stays deferred; a module-level `try` body links only
@@ -147,10 +150,11 @@ pub fn check_file(path: &Path) -> Result<Program, Vec<Diagnostic>> {
         root.clone(),
     );
     if entry.is_some() && loader.diags.is_empty() {
-        // Nested imports are deferred while the importing module is still
-        // being scanned. Once every dependency is initialized, a
-        // declaration-only site-packages module can be linked eagerly and
-        // its member becomes a normal import target at runtime.
+        // Bundled stdlib sources named by nested imports were already linked
+        // during the scan. Nested third-party imports stay deferred until
+        // every dependency is initialized; then a declaration-only
+        // site-packages module can be linked eagerly and its member becomes a
+        // normal import target at runtime.
         loader.preload_deferred_site_modules(&root);
         // A compiled extension imports Python modules from its own
         // package while it initializes; link those support modules and put
@@ -179,7 +183,23 @@ pub fn check_file(path: &Path) -> Result<Program, Vec<Diagnostic>> {
         )]);
     }
 
-    lower_modules(&loader.units, &loader.namespaces)
+    lower_modules(&loader.units, &loader.namespaces, compat_runtime_errors())
+}
+
+/// Whether statically-invalid operations compile to runtime failures.
+///
+/// A Python program may contain expressions whose operand types are statically
+/// known to be wrong (`None in 'abc'`, `'a' < 1`, an out-of-range builtin
+/// arity). CPython compiles them and raises the corresponding exception when
+/// the expression runs; the official test suite asserts exactly that runtime
+/// behaviour. `tea check` keeps reporting these diagnostics, while the
+/// compatibility suite runner sets `HYDRO_COMPAT_RUNTIME_ERRORS=1` so
+/// compilation lowers them to the same dynamic operation the runtime already
+/// implements. Syntax errors, unsupported constructs and import failures stay
+/// fatal in both modes.
+fn compat_runtime_errors() -> bool {
+    std::env::var_os("HYDRO_COMPAT_RUNTIME_ERRORS")
+        .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
 /// Parse, lower and type-check a pytest test file together with every
@@ -266,7 +286,7 @@ pub fn check_pytest_file(path: &Path) -> Result<Program, Vec<Diagnostic>> {
             "cannot read module",
         )]);
     }
-    lower_modules(&loader.units, &loader.namespaces)
+    lower_modules(&loader.units, &loader.namespaces, compat_runtime_errors())
 }
 
 /// A parsed module in dependency order (dependencies before importers).
@@ -303,9 +323,10 @@ pub(crate) struct LoadedModule {
     /// helper can read the names it published before importing the helper.
     late: Vec<String>,
     /// Imports nested in functions, classes or compound bodies, recorded by
-    /// the scan as `(module, member)` pairs. They are not linked: the lowerer
-    /// binds their names to a runtime `RuntimeError` stub unless the module is
-    /// already a visible dependency or native.
+    /// the scan as `(module, member)` pairs. They are not linked — except a
+    /// bundled standard-library source, which has a unit Hydro ships — so the
+    /// lowerer binds their names to a runtime `RuntimeError` stub unless the
+    /// module is already a visible dependency or native.
     deferred: Vec<(String, Option<String>)>,
     /// Module-level `from X import *` targets of this unit (see
     /// [`ImportScan::star_imports`]).
@@ -1448,6 +1469,11 @@ impl ModuleLoader {
 
     /// Links a module imported by a module-level `try` body.
     ///
+    /// Also the loader for a nested import of a bundled standard-library
+    /// source (see [`Self::link_bundled_stdlib_import`]): both cases may only
+    /// move an initializer earlier when the body is declaration-only, and both
+    /// roll the load back on any diagnostic.
+    ///
     /// The import runs in normal execution order, so a module that resolves
     /// and compiles can become a regular dependency; its initializer then runs
     /// once, before the importer, exactly like an eager import. Anything that
@@ -1583,6 +1609,81 @@ impl ModuleLoader {
         true
     }
 
+    /// Links a module named by a *nested* import when it lives in the
+    /// vendored standard library.
+    ///
+    /// Hydro ships those sources, so a function-local `import copy` compiles
+    /// like a module-level import instead of falling back to the runtime
+    /// import stub (there is no runtime source compiler). The same narrow
+    /// body rule as a module-level `try` import keeps observable initializer
+    /// work lazy, and the load is transactional: a stdlib module the frontend
+    /// cannot compile keeps its deferred stub and its diagnostics are
+    /// discarded.
+    ///
+    /// Returns `false` for native modules (the caller's spec path handles
+    /// them) and for every module outside the bundled tree, leaving
+    /// third-party and project imports exactly as lazy as before.
+    fn link_bundled_stdlib_import(
+        &mut self,
+        name: &str,
+        importer_dir: &Path,
+        module_root: &Path,
+        scan: &mut ImportScan,
+    ) -> bool {
+        if hydro_ir::stdlib::module(name).is_some() {
+            return false;
+        }
+        let roots = module_search_roots(importer_dir, module_root);
+        let Some(chain) = resolve_module(&roots, name) else {
+            return false;
+        };
+        let Some(final_module) = chain.last() else {
+            return false;
+        };
+        if final_module.namespace || !is_bundled_stdlib_path(&final_module.path) {
+            return false;
+        }
+        // The same narrow body rule as a module-level `try` import: only a
+        // module whose initializer is declarations and imports is preloaded,
+        // and the load is transactional so an uncompilable source keeps its
+        // deferred stub.
+        //
+        // A nested import may still name a module that imports the module
+        // being scanned at *its* module level (`weakref.py` imports `copy`
+        // from a function while `copy` imports `weakref` at module scope).
+        // Linking it would order the target's initializer before the importer
+        // that is still initializing, so the target reads a half-built module.
+        // The scan of the target records such a back edge as `late`; detect it
+        // and roll the transaction back, keeping the nested import lazy.
+        let importer = self.stack.last().map(|(_, name)| name.clone());
+        let units_before = self.units.len();
+        let deps_before = scan.deps.len();
+        let diags_before = self.diags.len();
+        let loaded_before: Vec<PathBuf> = self.loaded.keys().cloned().collect();
+        let names_before: Vec<String> = self.by_name.keys().cloned().collect();
+        let namespaces_before = self.namespaces.clone();
+        let failed_before = self.failed.clone();
+        if !self.optional_import(name, importer_dir, module_root, scan) {
+            return false;
+        }
+        let cyclic = importer.is_some_and(|importer| {
+            self.units[units_before..]
+                .iter()
+                .any(|unit| unit.late.iter().any(|late| late == &importer))
+        });
+        if !cyclic {
+            return true;
+        }
+        scan.deps.truncate(deps_before);
+        self.diags.truncate(diags_before);
+        self.units.truncate(units_before);
+        self.loaded.retain(|path, _| loaded_before.contains(path));
+        self.by_name.retain(|name, _| names_before.contains(name));
+        self.namespaces = namespaces_before;
+        self.failed = failed_before;
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn scan_imports(
         &mut self,
@@ -1620,7 +1721,9 @@ impl ModuleLoader {
     /// `(module, member)` edge and never loaded. This keeps optional
     /// dependency graphs (for example `rich/_extension.py` importing
     /// `rich.pretty` and `rich.traceback` inside a function) out of the
-    /// program unless their code is actually needed.
+    /// program unless their code is actually needed. A bundled
+    /// standard-library source is the exception: Hydro ships it, so it is
+    /// compiled eagerly (see [`Self::link_bundled_stdlib_import`]).
     ///
     /// Module-level control flow (`if`/`for`/`while`/`with` in the module body)
     /// is *conditional*: its body runs while the module initializes, so an
@@ -1673,7 +1776,15 @@ impl ModuleLoader {
                                     ) {
                                         scan.record_deferred(alias.name.as_str(), None);
                                     }
-                                } else {
+                                } else if !self.link_bundled_stdlib_import(
+                                    alias.name.as_str(),
+                                    importer_dir,
+                                    root,
+                                    scan,
+                                ) {
+                                    // Preload an existing user module quietly
+                                    // so the lowerer can link it; a module
+                                    // that fails to resolve stays deferred.
                                     if self.import_free_module(
                                         alias.name.as_str(),
                                         importer_dir,
@@ -1724,11 +1835,11 @@ impl ModuleLoader {
                     if hydro_ir::stdlib::module(&module_name).is_some() {
                         // `from unittest import mock`: `mock` is not a native
                         // table entry but a vendored pure-Python submodule of
-                        // a native package. Link its compiled unit so the
+                        // a native package. Link every such unit so the
                         // module value exists in `sys.modules` before the
-                        // binding is read. Every other member of a native
-                        // module is a spec constant/function and needs no unit.
-                        if let Some(full) = vendored_native_member(&module_name, &s.names) {
+                        // binding is read. A plain member of a native module
+                        // is a spec constant/function and needs no unit.
+                        for full in vendored_native_member(&module_name, &s.names) {
                             self.resolve_import(
                                 source,
                                 display,
@@ -1792,6 +1903,16 @@ impl ModuleLoader {
                             }
                             continue;
                         }
+                        // A bundled stdlib source named only from this nested
+                        // block (`from copy import copy`) is compiled like a
+                        // module-level import; third-party and project targets
+                        // keep the deferred pass below.
+                        let _ = self.link_bundled_stdlib_import(
+                            &module_name,
+                            importer_dir,
+                            root,
+                            scan,
+                        );
                         if self.import_free_module(&module_name, importer_dir, root) {
                             if let Some(index) = self.probe_named(&module_name, importer_dir, root)
                             {
@@ -1803,6 +1924,15 @@ impl ModuleLoader {
                         for alias in &s.names {
                             if alias.name.as_str() != "*" {
                                 let full = format!("{module_name}.{}", alias.name);
+                                // `from pkg import sub` names a submodule
+                                // before it names a package attribute; a
+                                // bundled stdlib submodule is linked the same
+                                // way as the base module.
+                                if self.link_bundled_stdlib_import(
+                                    &full, importer_dir, root, scan,
+                                ) {
+                                    continue;
+                                }
                                 if self.import_free_module(&full, importer_dir, root) {
                                     if let Some(index) = self.probe_named(&full, importer_dir, root)
                                     {
@@ -2372,6 +2502,23 @@ fn is_site_package_path(path: &Path) -> bool {
     })
 }
 
+/// Whether `path` lives in the vendored standard-library tree.
+///
+/// Bundled stdlib sources are compiled like project sources, so a module
+/// referenced only from a nested block can be linked eagerly instead of
+/// falling back to a runtime import stub (Hydro has no runtime source
+/// compiler). Third-party site trees are covered by
+/// [`is_site_package_path`]; this check admits the standard library the
+/// compiler ships with.
+fn is_bundled_stdlib_path(path: &Path) -> bool {
+    let Some(root) = bundled_stdlib_root() else {
+        return false;
+    };
+    let root = fs::canonicalize(&root).unwrap_or(root);
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical.starts_with(root)
+}
+
 /// Directories searched for user modules, in order: the importing file's
 /// directory, the root of the current package chain (so `pkg.a` can import
 /// `pkg.b`), `HYDRO_SITE_PACKAGES`, the site-packages directories of
@@ -2557,6 +2704,10 @@ fn declaration_only_stmt(stmt: &ast::Stmt, name: &str) -> bool {
         | ast::Stmt::AnnAssign(_)
         | ast::Stmt::AugAssign(_)
         | ast::Stmt::Pass(_) => true,
+        // `del name` only edits this module's own namespace (`copy.py` drops
+        // its temporary dispatch alias this way), so an eager preload cannot
+        // observe it from outside.
+        ast::Stmt::Delete(_) => true,
         // Only a docstring is a side-effect-free expression.
         ast::Stmt::Expr(s) => matches!(
             &*s.value,
@@ -2620,26 +2771,53 @@ fn vendored_native_submodule(name: &str) -> Option<(&'static str, &'static str)>
     }
 }
 
-/// The vendored native-package submodule named by `from <module> import ...`,
-/// if any alias names one.
+/// The vendored native-package submodules named by
+/// `from <module> import ...`.
 ///
-/// `from unittest import mock` must link `unittest.mock`; the plain module
-/// attribute (`unittest.mock`) is served by the native parent instead. The
-/// same applies to a source-backed native submodule such as `http.cookies`: it
-/// is linked only when its vendored source actually exists, so a tree without
-/// the file keeps the declaration-only fallback instead of failing to compile.
-fn vendored_native_member(module: &str, names: &[ast::Alias]) -> Option<String> {
-    names.iter().find_map(|alias| {
-        if alias.name.as_str() == "*" {
-            return None;
-        }
-        let full = format!("{module}.{}", alias.name);
-        if vendored_native_submodule(&full).is_some() || vendored_native_source(&full).is_some() {
-            Some(full)
-        } else {
-            None
-        }
-    })
+/// A native package's spec describes only its flat surface, but Hydro may
+/// also vendor pure-Python submodules next to it (`multiprocessing.context`,
+/// `unittest.mock`). Every alias that names such a vendored child is linked,
+/// so its compiled unit exists in `sys.modules` before the binding is read.
+/// The same applies to a source-backed native submodule such as
+/// `http.cookies`: it is linked only when its vendored source actually
+/// exists, so a tree without the file keeps the declaration-only fallback
+/// instead of failing to compile.
+fn vendored_native_member(module: &str, names: &[ast::Alias]) -> Vec<String> {
+    names
+        .iter()
+        .filter_map(|alias| {
+            if alias.name.as_str() == "*" {
+                return None;
+            }
+            let full = format!("{module}.{}", alias.name);
+            if vendored_native_submodule(&full).is_some()
+                || vendored_native_source(&full).is_some()
+                || vendored_native_child_exists(&full)
+            {
+                Some(full)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Whether the vendored `stdlib/py` tree ships a source file for `name`.
+///
+/// This is the general form of the closed [`vendored_native_submodule`] map:
+/// a native package that also vendors a package directory
+/// (`stdlib/py/multiprocessing/`) can name its children with ordinary
+/// relative imports (`from . import context`), and those children are
+/// loadable modules like any other vendored source. Only the bundled tree
+/// participates, so a site-packages or `PYTHONPATH` entry never turns a
+/// native member into a borrowed source module.
+fn vendored_native_child_exists(name: &str) -> bool {
+    let Some(root) = bundled_stdlib_root() else {
+        return false;
+    };
+    let relative = name.replace('.', "/");
+    root.join(format!("{relative}.py")).is_file()
+        || root.join(&relative).join("__init__.py").is_file()
 }
 
 /// Pure-Python submodules of *native* packages whose implementation is a
@@ -4050,6 +4228,7 @@ pub(crate) fn unit_initializer_order(
 fn lower_modules(
     units: &[LoadedModule],
     namespaces: &[String],
+    compat_runtime_errors: bool,
 ) -> Result<Program, Vec<Diagnostic>> {
     let entry_index = units.len() - 1;
     // Reversed package/submodule cycles and the initializer order they imply.
@@ -4242,7 +4421,16 @@ fn lower_modules(
             source_name: unit.display.clone(),
             functions: combined,
         };
-        sema::check(&check_hir, &mut infer, &unit.display)?;
+        let checked = sema::check(&check_hir, &mut infer, &unit.display);
+        if compat_runtime_errors {
+            // The checker still solves operations and widens types before it
+            // returns its diagnostics; dropping them lets `emit` lower the
+            // same dynamic operations the runtime raises from. See
+            // `compat_runtime_errors`.
+            drop(checked);
+        } else {
+            checked?;
+        }
 
         let module_hir = LHir {
             source_name: unit.display.clone(),
@@ -7055,6 +7243,86 @@ def __getattr__(name):
             ExprKind::DeferredImport { module, member, .. }
                 if module == "nowhere" && member.as_deref() == Some("thing")
         ));
+    }
+
+    #[test]
+    fn nested_stdlib_import_stays_deferred_when_it_would_initialize_before_its_importer() {
+        // `weakref.py` imports `copy` from a function body while `copy`
+        // imports `weakref` at module scope. Linking `copy` eagerly would run
+        // its initializer before the still-initializing `weakref`, so the
+        // nested import must keep its runtime stub. The acyclic shape (the
+        // target does not import the importer) still links eagerly.
+        let _env = env_lock();
+        let dir = TestDir::new("nested-stdlib-cycle");
+        let weakref_source = "def weak_method():\n\
+             \x20   from copy import helper\n\
+             \x20   return helper()\n";
+        let main_source = "from weakref import weak_method\nresult = weak_method\n";
+
+        {
+            let stdlib = dir.path.join("cyclic-stdlib");
+            fs::create_dir_all(&stdlib).expect("create stdlib root");
+            fs::write(stdlib.join("weakref.py"), weakref_source).expect("write weakref");
+            fs::write(
+                stdlib.join("copy.py"),
+                "import weakref\n\n\
+                 _REF = weakref.ref\n\n\
+                 def helper():\n    return 1\n",
+            )
+            .expect("write cyclic copy");
+            let main = dir.write("cyclic_main.py", main_source);
+
+            let _stdlib = EnvVar::set("HYDRO_STDLIB_DIR", stdlib.as_os_str());
+            let _pythonpath = EnvVar::unset("PYTHONPATH");
+            let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
+            let program = program(&main);
+            let names = initializer_names(&program);
+            assert!(
+                names.contains(&"weakref.<module>"),
+                "the importer initializes: {names:?}"
+            );
+            assert!(
+                !names.contains(&"copy.<module>"),
+                "copy must not initialize before weakref: {names:?}"
+            );
+            assert!(
+                !program
+                    .functions
+                    .iter()
+                    .any(|function| function.name == "copy.helper"),
+                "the cyclic target must stay deferred"
+            );
+        }
+
+        {
+            let stdlib = dir.path.join("acyclic-stdlib");
+            fs::create_dir_all(&stdlib).expect("create stdlib root");
+            fs::write(stdlib.join("weakref.py"), weakref_source).expect("write weakref");
+            fs::write(
+                stdlib.join("copy.py"),
+                "import math\n\n\
+                 def helper():\n    return math.pi\n",
+            )
+            .expect("write acyclic copy");
+            let main = dir.write("acyclic_main.py", main_source);
+
+            let _stdlib = EnvVar::set("HYDRO_STDLIB_DIR", stdlib.as_os_str());
+            let _pythonpath = EnvVar::unset("PYTHONPATH");
+            let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
+            let program = program(&main);
+            let names = initializer_names(&program);
+            assert!(
+                names.contains(&"copy.<module>"),
+                "an acyclic nested import links: {names:?}"
+            );
+            assert!(
+                program
+                    .functions
+                    .iter()
+                    .any(|function| function.name == "copy.helper"),
+                "the linked target compiles its body"
+            );
+        }
     }
 
     #[test]

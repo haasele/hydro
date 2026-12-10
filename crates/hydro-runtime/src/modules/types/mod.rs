@@ -837,8 +837,11 @@ fn initialize_dynamic_class_attribute(
     let is_abstract = if fget == NONE {
         value::FALSE
     } else {
-        accessor_flag(fget, "__isabstractmethod__")
+        methods::abstract_flag(fget)
     };
+    if exc::pending() {
+        return NONE;
+    }
     let overwrite_doc = doc == NONE;
     let roots = heap::root_values(&[instance, fget, fset, fdel, effective_doc]);
     for (name, item) in [
@@ -863,17 +866,6 @@ fn accessor_doc(obj: i64) -> i64 {
         NONE
     } else {
         doc
-    }
-}
-
-/// Reads `obj.__isabstractmethod__` as a boolean, defaulting to `False`.
-fn accessor_flag(obj: i64, name: &str) -> i64 {
-    let flag = methods::getattr(obj, name.as_ptr(), name.len());
-    if exc::pending() {
-        exc::clear();
-        value::FALSE
-    } else {
-        value::bool_value(value::truthy(flag))
     }
 }
 

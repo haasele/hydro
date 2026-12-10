@@ -9,7 +9,7 @@
 //!
 //! Supported values: `None`, `True`/`False`, tagged integers and
 //! arbitrary-precision heap integers (`BigInt`), floats, strings, bytes,
-//! lists, tuples, dicts, sets, ranges and generated function values.
+//! lists, tuples, dicts, sets, ranges, slices and generated function values.
 //! Function values are restored from their wrapper address, so they are only
 //! meaningful in the same process (or an address-space copy created by
 //! `fork`).
@@ -63,6 +63,9 @@ const TAG_BIGINT: u8 = 15;
 /// A non-primitive instance rebuilt from `__reduce__`: defining module and
 /// qualified class name, constructor arguments, and optional state.
 const TAG_REDUCED: u8 = 16;
+/// A `slice` value: start, stop and step, each encoded recursively so `None`
+/// and arbitrary bound objects round-trip.
+const TAG_SLICE: u8 = 17;
 
 /// Reason a value could not be serialized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +224,27 @@ fn encode_value(
         out.extend_from_slice(&stop.to_le_bytes());
         out.extend_from_slice(&step.to_le_bytes());
         return Ok(());
+    }
+    // A `slice` is an ordinary instance of the cached native class, but a
+    // primitive value in CPython's data model. Encoding its three bound
+    // objects keeps the payload independent of `__reduce__` (which a native
+    // class need not define) and of the mutable attribute table.
+    if let Some(instance) = value::as_instance(value) {
+        if crate::core::globals::registry_get("builtins.slice") == Some(instance.class) {
+            let start = value::instance_attr(value, "start").unwrap_or(NONE);
+            let stop = value::instance_attr(value, "stop").unwrap_or(NONE);
+            let step = value::instance_attr(value, "step").unwrap_or(NONE);
+            out.push(TAG_SLICE);
+            let roots = crate::heap::root_values(&[start, stop, step]);
+            let result = (|| -> Result<(), PickleError> {
+                encode_value(start, depth + 1, spawn, out)?;
+                encode_value(stop, depth + 1, spawn, out)?;
+                encode_value(step, depth + 1, spawn, out)?;
+                Ok(())
+            })();
+            crate::heap::release_roots(roots);
+            return result;
+        }
     }
     if let Some(function) = value::as_function(value) {
         let wrapper = match &function.body {
@@ -529,6 +553,17 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize, spawn: bool) -> Result<i6
             let step = reader.i64()?;
             Ok(value::range_new(start, stop, step))
         }
+        TAG_SLICE => {
+            let start = decode_value(reader, depth + 1, spawn)?;
+            let stop = decode_value(reader, depth + 1, spawn)?;
+            let step = decode_value(reader, depth + 1, spawn)?;
+            // `slice_new` allocates the instance and its attribute table, so
+            // the decoded bounds must stay reachable until it returns.
+            let roots = crate::heap::root_values(&[start, stop, step]);
+            let slice = crate::core::builtins::slice_new(&[start, stop, step]);
+            crate::heap::release_roots(roots);
+            Ok(slice)
+        }
         TAG_FUNCTION => {
             if spawn {
                 // Wrapper addresses from another process are meaningless.
@@ -706,6 +741,30 @@ mod tests {
             (value::encode_int(1).unwrap(), value::tuple_new(Vec::new())),
         ]);
         roundtrip(nested);
+    }
+
+    #[test]
+    fn slices_roundtrip_by_bounds() {
+        crate::exc::init();
+        let slice = crate::core::builtins::slice_new(&[
+            value::encode_int(1).unwrap(),
+            value::encode_int(9).unwrap(),
+            value::encode_int(2).unwrap(),
+        ]);
+        let bytes = encode(slice, false).expect("encodable");
+        assert_eq!(bytes[5], TAG_SLICE);
+        let decoded = decode(&bytes, false).expect("valid payload");
+        assert_ne!(decoded, slice, "decoding must build a fresh slice");
+        for name in ["start", "stop", "step"] {
+            assert_eq!(
+                value::instance_attr(decoded, name),
+                value::instance_attr(slice, name),
+                "slice.{name}"
+            );
+        }
+        // An omitted bound encodes as `None` and stays omitted.
+        let open = crate::core::builtins::slice_new(&[value::encode_int(3).unwrap()]);
+        roundtrip(open);
     }
 
     fn bigint(text: &str) -> i64 {

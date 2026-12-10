@@ -1772,10 +1772,15 @@ fn clear_weakrefs_local(heap: &HeapState) -> Vec<usize> {
         // SAFETY: the address came from this heap's registry and the sweep has
         // not released it yet.
         let ref_live = unsafe { object_at(ref_addr).marked.load(Ordering::Acquire) != WHITE };
+        // A target is dead when it is white in this cycle *or* no longer
+        // registered at all: an entry that outlived its target's cell (for
+        // example one whose clear pass was skipped) must not keep a dangling
+        // address that a later resolve would mark or hand out.
         let target_dead = entry.target != 0
-            && heap.addresses.contains(&entry.target)
-            // SAFETY: as above; white targets are still live cells here.
-            && unsafe { object_at(entry.target).marked.load(Ordering::Acquire) == WHITE };
+            && (!heap.addresses.contains(&entry.target)
+                // SAFETY: as above; a registered white target is still a live
+                // cell here.
+                || unsafe { object_at(entry.target).marked.load(Ordering::Acquire) == WHITE });
         if target_dead {
             entry.target = 0;
             let callback = take_callback(entry);
@@ -4370,7 +4375,8 @@ unsafe fn trace(addr: usize) {
                     // GC edges, like CPython's function slots and `__dict__`.
                     // The snapshot is taken under the metadata lock, so a
                     // concurrent assignment cannot tear a value.
-                    let (doc, module, annotations, dictionary) = function.metadata.trace_edges();
+                    let (doc, module, annotations, dictionary, name_value, qualname_value) =
+                        function.metadata.trace_edges();
                     if let Some(doc) = doc {
                         mark_value(doc);
                     }
@@ -4379,6 +4385,12 @@ unsafe fn trace(addr: usize) {
                     }
                     if let Some(annotations) = annotations {
                         mark_value(annotations);
+                    }
+                    if let Some(name_value) = name_value {
+                        mark_value(name_value);
+                    }
+                    if let Some(qualname_value) = qualname_value {
+                        mark_value(qualname_value);
                     }
                     if dictionary != crate::value::NONE {
                         mark_value(dictionary);

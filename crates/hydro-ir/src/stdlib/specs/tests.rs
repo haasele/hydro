@@ -690,10 +690,10 @@ use crate::Type;
             assert_eq!((spec.min_args, spec.max_args, spec.ret), (min, max, ret));
         }
         let thread = function("threading", "Thread").expect("threading.Thread");
-        assert_eq!((thread.min_args, thread.max_args), (0, 5));
+        assert_eq!((thread.min_args, thread.max_args), (0, 6));
         assert_eq!(
             thread.params,
-            &["target", "args", "name", "daemon", "kwargs"][..]
+            &["target", "args", "name", "daemon", "kwargs", "context"][..]
         );
         assert_eq!(
             crate::stdlib::module("builtins")
@@ -2974,10 +2974,10 @@ use crate::Type;
         assert_eq!(constant("threading", "_dangling").unwrap().ty, Type::List);
         // `Thread` now binds the full reduced slot layout, including kwargs.
         let thread = function("threading", "Thread").expect("threading.Thread");
-        assert_eq!((thread.min_args, thread.max_args), (0, 5));
+        assert_eq!((thread.min_args, thread.max_args), (0, 6));
         assert_eq!(
             thread.params,
-            &["target", "args", "name", "daemon", "kwargs"][..]
+            &["target", "args", "name", "daemon", "kwargs", "context"][..]
         );
 
         // The error-handler registry removal hook.
