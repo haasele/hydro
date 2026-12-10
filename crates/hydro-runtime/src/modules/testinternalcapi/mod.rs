@@ -1543,7 +1543,7 @@ fn instruction_sequence_class() -> i64 {
         .map(|&(python_name, native_name, arity)| {
             (
                 python_name.to_string(),
-                value::native_function_new("testinternalcapi", native_name, arity),
+                value::native_function_new("_testinternalcapi", native_name, arity),
             )
         })
         .collect();

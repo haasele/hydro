@@ -2173,6 +2173,22 @@ impl KeywordArgs {
     }
 }
 
+/// Whether an instance of a user class defines `method` itself, above the
+/// native builtin base it subclasses (`class S(list): def a(...)`).
+///
+/// A builtin-container or scalar-subclass instance also answers the native
+/// payload views (`value::as_list`, `value::as_str`), so the native keyword
+/// branches would claim the call and reject the user method's keywords. Only
+/// an owner below the cached native type counts as an override: a subclass
+/// without one (`class L(list): pass`) still inherits the native surface.
+fn user_class_overrides(obj: i64, method: &str) -> bool {
+    let Some(class) = value::as_instance(obj).map(|state| state.class) else {
+        return false;
+    };
+    value::class_lookup_owner(class, method)
+        .is_some_and(|owner| !value::is_cached_type_class(owner))
+}
+
 /// Dispatches `obj.<name>(args..., name=value...)`.
 ///
 /// Calls without keywords delegate to [`call`] unchanged. Calls with keywords
@@ -2284,7 +2300,7 @@ pub(crate) fn call_kw(
     if crate::modules::argparse::is_handle(obj) {
         return crate::modules::argparse::handle_method_kw(obj, &method, &mut args, &keywords);
     }
-    if value::as_list(obj).is_some() {
+    if value::as_list(obj).is_some() && !user_class_overrides(obj, &method) {
         let (params, min_args): (&[&str], usize) = match method.as_str() {
             "sort" => (&["key", "reverse"], 0),
             _ => return keywords.reject("list", &method),
@@ -2326,7 +2342,9 @@ pub(crate) fn call_kw(
         }
     }
     if let Some(s) = value::as_str(obj) {
-        return str_method_kw(obj, s.to_string(), &method, &mut args, &keywords);
+        if !user_class_overrides(obj, &method) {
+            return str_method_kw(obj, s.to_string(), &method, &mut args, &keywords);
+        }
     }
     // `hex` binds its optional `sep`/`bytes_per_sep` keywords; every other
     // bytes/bytearray method takes no keyword parameters. Class instances
@@ -3963,6 +3981,16 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         // bound context-manager methods from the cached socket type.
         return value::bound_method_new(obj, attr.to_string());
     }
+    if matches!(attr, "__enter__" | "__exit__")
+        && (value::as_lock(obj).is_some()
+            || value::as_event(obj).is_some()
+            || value::as_pool(obj).is_some())
+    {
+        // Same for the native `_thread` lock, the `threading.Condition`
+        // event and `multiprocessing.Pool`: their method tables implement the
+        // context-manager protocol, so attribute reads must resolve it too.
+        return value::bound_method_new(obj, attr.to_string());
+    }
     if value::as_thread(obj).is_some() {
         return thread_attr(obj, attr);
     }
@@ -4046,6 +4074,17 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     }
     if let Some(class) = value::instance_class_value(obj) {
         if attr == "__dict__" {
+            // An explicit `__dict__` data descriptor in the class (typically
+            // `__dict__ = property(...)`) shadows the instance-dictionary
+            // getset inherited from `object`, exactly like CPython's MRO
+            // lookup. Without one the instance table answers.
+            if let Some(entry) = value::class_lookup(class, "__dict__") {
+                if is_data_descriptor(&entry) {
+                    if let Some(result) = data_descriptor_get(obj, class, &entry) {
+                        return result;
+                    }
+                }
+            }
             if !class_has_instance_dict(class) {
                 return attribute_error(obj, attr);
             }
@@ -4147,6 +4186,15 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 }
                 if value::is_cached_type_class(obj) {
                     return value::str_alloc("builtins".to_string());
+                }
+                // Native classes the `builtins` module registers under
+                // `builtins.<name>` (`complex`, `slice`) are CPython builtin
+                // types and report their module the same way.
+                if let Some(name) = value::class_display_name(obj) {
+                    let key = format!("builtins.{name}");
+                    if crate::core::globals::registry_get(&key) == Some(obj) {
+                        return value::str_alloc("builtins".to_string());
+                    }
                 }
                 // A native class has no class-statement namespace entry, but
                 // its methods name the module that owns them (`array.array`,
@@ -14461,6 +14509,137 @@ mod tests {
         assert_eq!(slots[1], int(1));
         assert_eq!(slots[2], NONE);
         assert_eq!(value::to_string(slots[3]), "{'a': 2}");
+    }
+
+    #[test]
+    fn list_subclass_method_override_binds_keywords() {
+        reset();
+        // `class S(list): def a(self, x, **kwargs): ...` — the instance owns a
+        // native list payload, so the native list branch used to claim the
+        // call and reject `colorize`; the user method's `**kwargs` must bind.
+        let function =
+            value::function_new(keyword_triple as *const () as usize, 3, "a".to_string());
+        value::function_set_signature(
+            function,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "x".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "kwargs".to_string(),
+                    kind: ParamKind::KwArg,
+                    default: None,
+                },
+            ],
+        );
+        value::function_set_full_entry(function, keyword_triple as *const () as usize);
+        let class = value::class_new_full(
+            "S".to_string(),
+            value::native_class("list"),
+            vec![("a".to_string(), function, MethodKind::Normal)],
+            Vec::new(),
+        );
+        let instance = value::instance_new(class);
+        value::instance_set_container_payload(instance, list(&[int(1)]));
+        let arg = int(1);
+        let pairs = [string("colorize"), FALSE];
+        let result = call_kw(
+            instance,
+            b"a".as_ptr(),
+            1,
+            1,
+            &arg as *const i64,
+            1,
+            pairs.as_ptr(),
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        let slots = value::as_tuple(result).expect("tuple result");
+        assert_eq!(slots[0], instance);
+        assert_eq!(slots[1], int(1));
+        assert_eq!(value::to_string(slots[2]), "{'colorize': False}");
+    }
+
+    #[test]
+    fn list_subclass_inherits_native_sort_keywords() {
+        reset();
+        // `class L(list): pass; L([1, 3, 2]).sort(reverse=True)` keeps the
+        // native keyword surface: only a user override takes precedence.
+        let class = value::class_new_full(
+            "L".to_string(),
+            value::native_class("list"),
+            Vec::new(),
+            Vec::new(),
+        );
+        let instance = value::instance_new(class);
+        value::instance_set_container_payload(instance, list(&[int(1), int(3), int(2)]));
+        let pairs = [string("reverse"), TRUE];
+        call_kw(
+            instance,
+            b"sort".as_ptr(),
+            4,
+            0,
+            std::ptr::null(),
+            1,
+            pairs.as_ptr(),
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        let sorted = value::as_list(instance).expect("list payload").to_vec();
+        assert_eq!(sorted, vec![int(3), int(2), int(1)]);
+    }
+
+    #[test]
+    fn str_subclass_method_override_binds_keywords() {
+        reset();
+        // `class S(str): def format(self, **kwargs): ...` — the scalar payload
+        // answers `value::as_str`, so the native `str.format` branch would
+        // otherwise swallow the call instead of binding the user method.
+        let function =
+            value::function_new(keyword_pair as *const () as usize, 2, "format".to_string());
+        value::function_set_signature(
+            function,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "kwargs".to_string(),
+                    kind: ParamKind::KwArg,
+                    default: None,
+                },
+            ],
+        );
+        value::function_set_full_entry(function, keyword_pair as *const () as usize);
+        let class = value::class_new_full(
+            "S".to_string(),
+            value::native_class("str"),
+            vec![("format".to_string(), function, MethodKind::Normal)],
+            Vec::new(),
+        );
+        let instance = value::instance_new(class);
+        value::instance_set_scalar_payload(instance, string("x"));
+        let pairs = [string("colorize"), FALSE];
+        let result = call_kw(
+            instance,
+            b"format".as_ptr(),
+            6,
+            0,
+            std::ptr::null(),
+            1,
+            pairs.as_ptr(),
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        let slots = value::as_tuple(result).expect("tuple result");
+        assert_eq!(slots[0], instance);
+        assert_eq!(value::to_string(slots[1]), "{'colorize': False}");
     }
 
     #[test]

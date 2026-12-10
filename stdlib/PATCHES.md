@@ -25,6 +25,7 @@ identical to the CPython 3.14.9 `LICENSE`.
 | `enum.py` | `EnumDict` is a composition-backed mapping instead of a `dict` subclass (Hydro cannot subclass native containers); `_is_descriptor` recognises Python functions and `staticmethod`/`classmethod`; member creation avoids unsupported `object.__new__` paths. | `Lib/enum.py` |
 | `hmac.py` | CPython-behaviour fix: one `_select_blocksize()` helper with the correct warning `stacklevel` for both `HMAC` and `digest()`, carrying the upstream 3.14.10 refactor. | `Lib/hmac.py` |
 | `http/cookiejar.py` | CPython-behaviour fix: reject cookies with a negative `version` attribute instead of silently skipping domain checks. | `Lib/http/cookiejar.py` |
+| `doctest.py` | The example parser is a line-based equivalent of `_EXAMPLE_RE` without look-around assertions: Hydro's regex engine does not implement look-around, and the stripped negative look-aheads merged consecutive examples. | `Lib/doctest.py` |
 | `symtable.py` | Wrapper for Hydro's pure-Python `_symtable` scanner instead of the parser-backed builtin: a plain `(table.id, filename)`-keyed memo cache (object identity is not stable for every runtime), an explicit flag-name table, `Class.get_methods()` recognition of methods declared through a PEP 695 type-parameter scope, and a CLI that spells table types from the raw type constants and writes through `sys.stdout` so captured output works. | `Lib/symtable.py` |
 | `tracemalloc.py` | Object model without `__slots__`/`collections.abc.Sequence` inheritance (native-container and identity-`hash` limitations) over the Hydro `_tracemalloc` state shim; snapshots serialise via a plain mapping. | `Lib/tracemalloc.py` |
 | `turtle.py` | Hydro reimplementation of the public API; CPython's file generates source at import time and requires `tkinter`, which Hydro does not provide. | `Lib/turtle.py` |
@@ -41,5 +42,6 @@ identical to the CPython 3.14.9 `LICENSE`.
   CPython-3.14-shaped.
 * `enum` works around native-container subclassing.
 * `hmac` and `http/cookiejar` carry CPython-behaviour fixes.
+* `doctest` replaces the look-around-dependent example regex with an equivalent line-based splitter; the public `DocTestParser` API and output are unchanged.
 * `_symtable.py` and `_tracemalloc.py` are Hydro-only shims with no upstream
   `Lib/` file.

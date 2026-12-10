@@ -281,7 +281,11 @@ fn constant(name: &str) -> Option<i64> {
         // as they do in an unmodified CPython installation).
         "prefix" => Some(value::str_alloc(crate::modules::installation_prefix())),
         "base_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
+        "base_exec_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
         "exec_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
+        // Linux installs platform libraries in `lib`; this is the value the
+        // pinned CPython build reports on the verified target.
+        "platlibdir" => Some(value::str_alloc("lib".to_string())),
         "executable" | "_base_executable" => Some(value::str_alloc(
             std::env::current_exe()
                 .map(|path| path.to_string_lossy().into_owned())
@@ -385,6 +389,22 @@ fn getattr(name: &str) -> Option<i64> {
         "_current_frames" => Some(value::native_function_new("sys", "_current_frames", 0)),
         "exception" => Some(value::native_function_new("sys", "exception", 0)),
         "thread_info" => Some(thread_info()),
+        // `sys.int_info`: the bigint implementation parameters of this build.
+        "int_info" => Some(value::namespace_new(vec![
+            (
+                "bits_per_digit".to_string(),
+                crate::modules::encode_int(30),
+            ),
+            ("sizeof_digit".to_string(), crate::modules::encode_int(4)),
+            (
+                "default_max_str_digits".to_string(),
+                crate::modules::encode_int(4300),
+            ),
+            (
+                "str_digits_check_threshold".to_string(),
+                crate::modules::encode_int(640),
+            ),
+        ])),
         _ => None,
     }
 }

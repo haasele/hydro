@@ -2029,6 +2029,21 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
             // `**kwargs`; an ordinary wrapper takes exactly `arity`
             // arguments.
             let varargs = func.flags & value::FUNCTION_FLAG_VARARGS != 0;
+            // A required keyword-only parameter can never be supplied by a
+            // positional call. Bind through the signature so the call raises
+            // CPython's precise "missing N required keyword-only argument(s)"
+            // instead of reaching the wrapper with a `None` slot.
+            let has_required_kwonly = func.full_entry != 0 && !func.signature.is_empty() && {
+                let assigned = value::function_kwdefaults_slot(function);
+                func.signature.iter().any(|param| {
+                    param.kind == ParamKind::KwOnly
+                        && !param.name.starts_with('\0')
+                        && value::default_for_param(assigned, param).is_none()
+                })
+            };
+            if has_required_kwonly {
+                return call_kw(function, argc, argv, 0, std::ptr::null());
+            }
             if varargs {
                 // A default that only exists when the function value was
                 // created (`def f(x=expr)`) cannot be embedded in the wrapper:
@@ -2054,6 +2069,9 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
                     return call_kw(function, argc, argv, 0, std::ptr::null());
                 }
                 if argc < arity {
+                    if func.full_entry != 0 && !func.signature.is_empty() {
+                        return call_kw(function, argc, argv, 0, std::ptr::null());
+                    }
                     return exc::raise_with_message(
                         TYPE_ERROR,
                         &format!("function takes at least {arity} arguments ({argc} given)"),
@@ -3459,6 +3477,69 @@ pub(crate) fn call_kw(
                 slots[index] = Some(pair[1]);
                 provided = provided.max(index + 1);
             }
+            let bound: Vec<i64> = slots
+                .into_iter()
+                .take(provided)
+                .map(|slot| slot.unwrap_or(NONE))
+                .collect();
+            return call_builtin_traced(*builtin, function, bound.len(), bound.as_ptr());
+        }
+        // `property(fget=None, fset=None, fdel=None, doc=None)`: all four
+        // parameters are accepted by name (CPython 3.14 makes them
+        // keyword-or-positional). Missing leading slots are padded with
+        // `NONE`, so `property(fset=f)` builds a write-only property.
+        if matches!(builtin, Builtin::Property) {
+            if argc > 4 {
+                return builtin_arity_error("property", "0 to 4", argc);
+            }
+            let mut slots: [Option<i64>; 4] = [None; 4];
+            if argc > 0 {
+                // SAFETY: nil with argc > 0 was rejected at the caller.
+                let positional = unsafe { std::slice::from_raw_parts(argv, argc) };
+                for (index, argument) in positional.iter().enumerate() {
+                    slots[index] = Some(*argument);
+                }
+            }
+            if kwargc > 0 {
+                if kw_argv.is_null() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "keyword arguments were passed without an argument buffer",
+                    );
+                }
+                // SAFETY: `kw_argv` holds `2 * kwargc` readable values.
+                let pairs = unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) };
+                for pair in pairs.as_chunks::<2>().0 {
+                    let Some(keyword) = value::as_str(pair[0]) else {
+                        return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
+                    };
+                    let index = match keyword {
+                        "fget" => 0usize,
+                        "fset" => 1,
+                        "fdel" => 2,
+                        "doc" => 3,
+                        _ => {
+                            return exc::raise_with_message(
+                                TYPE_ERROR,
+                                &format!(
+                                    "property() got an unexpected keyword argument '{keyword}'"
+                                ),
+                            )
+                        }
+                    };
+                    if slots[index].is_some() {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!("property() got multiple values for argument '{keyword}'"),
+                        );
+                    }
+                    slots[index] = Some(pair[1]);
+                }
+            }
+            let provided = slots
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |index| index + 1);
             let bound: Vec<i64> = slots
                 .into_iter()
                 .take(provided)
@@ -5656,10 +5737,20 @@ fn vars_value(object: i64) -> i64 {
         return modules::module_dict(&name);
     }
     if value::as_instance(object).is_some() {
-        return match value::instance_dict(object) {
-            Some(mapping) => mapping,
-            None => exc::raise_with_message(TYPE_ERROR, "instance has no __dict__"),
-        };
+        // `vars(obj)` is `obj.__dict__`, so a class-level `__dict__` data
+        // descriptor (a property) participates exactly like a read does.
+        let mapping = crate::core::methods::getattr(object, b"__dict__".as_ptr(), 8);
+        if exc::pending() {
+            if exc::pending_tag() == ATTRIBUTE_ERROR as i64 {
+                exc::clear();
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "vars() argument must have __dict__ attribute",
+                );
+            }
+            return NONE;
+        }
+        return mapping;
     }
     if value::as_class(object).is_some() {
         // Hydro class namespaces are immutable after creation, so `vars` is a
@@ -5741,6 +5832,37 @@ fn builtin_scalar_dir_names(type_name: &str, names: &mut Vec<String>) -> bool {
         }
         _ => false,
     }
+}
+
+/// Locals of the innermost running Hydro activation, or `None` outside any
+/// generated frame.
+///
+/// `globals()`/`locals()`/`vars()`/`dir()` are normally materialised by
+/// codegen from the static module and slot lists. A first-class function
+/// value reaches the runtime entries instead, so those recover the calling
+/// frame's binding directly, as CPython does through its frame chain.
+fn innermost_frame_locals() -> Option<i64> {
+    let frame = exc::frame_at(0)?;
+    Some(exc::frame_locals(&frame))
+}
+
+/// `dir()` without arguments: the sorted names of the calling frame's locals.
+fn dir_from_locals(locals: i64) -> i64 {
+    let mut names: Vec<&str> = value::as_dict(locals)
+        .map(|pairs| {
+            pairs
+                .iter()
+                .filter_map(|(name, _)| value::as_str(*name))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort_unstable();
+    value::list_new(
+        names
+            .into_iter()
+            .map(|name| value::str_alloc(name.to_string()))
+            .collect(),
+    )
 }
 
 /// `dir(object)`: sorted attribute names of a module, class or instance.
@@ -7412,34 +7534,45 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
             _ => builtin_arity_error("globals", "no", argc),
         },
         // Direct `locals()` is materialised by codegen from the live local
-        // slots. The runtime entry point is only reachable through a function
-        // value, which has no frame.
+        // slots. A first-class value has no compiled-in slot list, so fall
+        // back to the innermost running Hydro activation, exactly like
+        // CPython's frame-based lookup (generator/coroutine frames are on the
+        // same activation stack while they run).
         Builtin::Locals => match args {
-            [] => exc::raise_with_message(
-                RUNTIME_ERROR,
-                "locals() has no frame context when called through a first-class value; \
-                 call locals() directly",
-            ),
+            [] => match innermost_frame_locals() {
+                Some(locals) => locals,
+                None => exc::raise_with_message(
+                    RUNTIME_ERROR,
+                    "locals() has no frame context when called through a first-class value; \
+                     call locals() directly",
+                ),
+            },
             _ => builtin_arity_error("locals", "no", argc),
         },
         Builtin::Dir => match args {
             [object] => dir_value(*object),
-            [] => exc::raise_with_message(
-                RUNTIME_ERROR,
-                "dir() without arguments has no frame context when called through a \
-                 first-class value; call dir() directly",
-            ),
+            [] => match innermost_frame_locals() {
+                Some(locals) => dir_from_locals(locals),
+                None => exc::raise_with_message(
+                    RUNTIME_ERROR,
+                    "dir() without arguments has no frame context when called through a \
+                     first-class value; call dir() directly",
+                ),
+            },
             _ => builtin_arity_error("dir", "at most 1", argc),
         },
         // `vars()` without an argument is `locals()`; codegen handles that
         // shape directly.
         Builtin::Vars => match args {
             [object] => vars_value(*object),
-            [] => exc::raise_with_message(
-                RUNTIME_ERROR,
-                "vars() without arguments has no frame context when called through a \
-                 first-class value; call vars() directly",
-            ),
+            [] => match innermost_frame_locals() {
+                Some(locals) => locals,
+                None => exc::raise_with_message(
+                    RUNTIME_ERROR,
+                    "vars() without arguments has no frame context when called through a \
+                     first-class value; call vars() directly",
+                ),
+            },
             _ => builtin_arity_error("vars", "at most 1", argc),
         },
         Builtin::Eval => eval_builtin(args),
@@ -9646,6 +9779,49 @@ mod tests {
         assert_eq!(
             pending_message(),
             "f() got some positional-only arguments passed as keyword arguments: 'a, b'"
+        );
+    }
+
+    #[test]
+    fn keyword_binder_binds_property_parameters() {
+        let property = value::builtin_function_new(Builtin::Property);
+
+        // `property(fget=...)` is the keyword spelling of `property(...)`.
+        exc::init();
+        let getter = int(11);
+        let pairs = [string("fget"), getter];
+        let built = call_kw(property, 0, std::ptr::null(), 1, pairs.as_ptr());
+        let descriptor = value::as_descriptor(built).expect("property value");
+        assert_eq!(descriptor.fget(), getter);
+        assert_eq!(descriptor.fset(), NONE);
+
+        // `property(fset=...)` leaves the getter slot None and fills fset.
+        exc::init();
+        let setter = int(22);
+        let pairs = [string("fset"), setter];
+        let built = call_kw(property, 0, std::ptr::null(), 1, pairs.as_ptr());
+        let descriptor = value::as_descriptor(built).expect("property value");
+        assert_eq!(descriptor.fget(), NONE);
+        assert_eq!(descriptor.fset(), setter);
+
+        // Unknown names are rejected with CPython's wording.
+        exc::init();
+        let pairs = [string("bogus"), int(1)];
+        let _ = call_kw(property, 0, std::ptr::null(), 1, pairs.as_ptr());
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "property() got an unexpected keyword argument 'bogus'"
+        );
+
+        // A positional value and its keyword spelling conflict.
+        exc::init();
+        let getter = int(1);
+        let pairs = [string("fget"), int(2)];
+        let _ = call_kw(property, 1, &getter, 1, pairs.as_ptr());
+        assert_eq!(
+            pending_message(),
+            "property() got multiple values for argument 'fget'"
         );
     }
 

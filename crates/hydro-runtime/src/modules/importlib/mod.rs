@@ -405,7 +405,7 @@ pub(crate) fn load_spec(name: &str, spec: i64) -> i64 {
 /// the remainder is appended as a dotted suffix. Absolute names pass through
 /// unchanged. A relative name without a package raises `TypeError`, and
 /// escaping the top-level package raises `ImportError`, matching CPython.
-fn resolve_relative(name: &str, package_arg: i64) -> Result<String, i64> {
+pub(crate) fn resolve_relative(name: &str, package_arg: i64) -> Result<String, i64> {
     if !name.starts_with('.') {
         return Ok(name.to_string());
     }

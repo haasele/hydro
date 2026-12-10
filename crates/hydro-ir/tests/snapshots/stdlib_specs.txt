@@ -664,6 +664,7 @@ module sys
   fn _is_gil_enabled min=0 max=0 ret=Bool params=[] dynamic_keywords=false
   const argv ty=List
   const float_info ty=Any
+  const float_repr_style ty=Str
   const thread_info ty=Any
   const hash_info ty=Any
   const path_importer_cache ty=Dict
@@ -843,10 +844,12 @@ module builtins
   const ReferenceError ty=Any
   const ResourceWarning ty=Any
   const RuntimeError ty=Any
+  const PythonFinalizationError ty=Any
   const RuntimeWarning ty=Any
   const StopAsyncIteration ty=Any
   const StopIteration ty=Any
   const SyntaxError ty=Any
+  const _IncompleteInputError ty=Any
   const SyntaxWarning ty=Any
   const SystemError ty=Any
   const SystemExit ty=Any
@@ -1920,6 +1923,7 @@ module _weakref
   fn _weakref_proxy_eq min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn _weakref_proxy_ne min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn _weakref_proxy_repr min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn _weakref_proxy_iter min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _weakref_proxy_call min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
   const ref ty=Any
   const ReferenceType ty=Any
@@ -2731,6 +2735,7 @@ module dataclasses
   const InitVar ty=Any
   const Field ty=Any
   const MISSING ty=Any
+  const KW_ONLY ty=Any
   const _HAS_DEFAULT_FACTORY ty=Any
 module datetime
   fn _datetime_now min=0 max=1 ret=Any params=[] dynamic_keywords=false
@@ -2808,6 +2813,7 @@ module contextlib
   fn _nullcontext_exit min=4 max=4 ret=Bool params=[] dynamic_keywords=false
   fn _contextmanager_call min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
   fn _contextmanager_decorate min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _contextmanager_init min=4 max=4 ret=None params=[] dynamic_keywords=false
   fn _contextmanager_enter min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _contextmanager_exit min=4 max=4 ret=Bool params=[] dynamic_keywords=false
   fn closing min=1 max=1 ret=Any params=[] dynamic_keywords=false
@@ -6705,3 +6711,4 @@ module _testcapi
   const ULLONG_MAX ty=Int
   const PY_SSIZE_T_MIN ty=Int
   const PY_SSIZE_T_MAX ty=Int
+  const awaitType ty=Any

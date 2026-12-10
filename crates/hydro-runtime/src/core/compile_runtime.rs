@@ -168,11 +168,22 @@ enum DynDef {
         args: ast::Arguments,
         body: Box<ast::Expr>,
     },
+    /// A generator expression body, run by [`genexp_entry`] on a fiber.
+    GenExp {
+        generators: Vec<ast::Comprehension>,
+        element: Box<ast::Expr>,
+    },
 }
 
 /// A registered dynamic function body plus its call-frame layout.
 struct RegisteredDef {
     def: DynDef,
+    /// User-visible function name (`<lambda>` for a lambda body).
+    name: String,
+    /// Defining unit's source file.
+    filename: String,
+    /// Defining unit's source text, for per-statement line tracking.
+    source: Arc<String>,
     /// PEP 750 template literals of the defining unit.
     templates: Arc<Vec<TemplateString>>,
     /// User-visible parameter slots in binder order (positional, `*args`,
@@ -2536,10 +2547,17 @@ impl<'a> Validator<'a> {
         }
         for argument in &call.args {
             if let ast::Expr::GeneratorExp(generator) = argument {
+                // A parenthesized genexp node spans its parentheses (the
+                // parser's `"(" elt CompFor ")"` rule), so the first byte of
+                // its range is the `(` itself. The old preceding-character
+                // check only recognised a genexp as the first token after an
+                // opening paren, rejecting valid forms such as
+                // `map(id, (x for x in y))`.
                 let start = byte_offset(generator.range.start());
-                let parenthesized = self.source[..start.min(self.source.len())]
-                    .trim_end()
-                    .ends_with('(');
+                let parenthesized = self
+                    .source
+                    .get(start..)
+                    .is_some_and(|rest| rest.starts_with('('));
                 if !parenthesized {
                     return Err(self.issue_at(
                         "Generator expression must be parenthesized",
@@ -2863,6 +2881,14 @@ fn parse_checked_full(
     barry_flag: bool,
     allow_top_level_await: bool,
 ) -> Result<(ast::Mod, Arc<Vec<TemplateString>>), Issue> {
+    // A long run of prefix unary operators nests the AST (and the parser's
+    // recursion) once per operator. CPython's parser stack limit reports
+    // MemoryError("Parser stack overflowed - Python source too complex to
+    // parse") long before its C stack would overflow; the recursive descent
+    // here must do the same instead of aborting on a Rust stack overflow.
+    if let Some(issue) = parser_stack_overflow_issue(text) {
+        return Err(issue);
+    }
     let barry = barry_flag || source_enables_barry(text);
     if barry {
         // With Barry as BDFL the spellings swap: `!=` is rejected and `<>` is
@@ -3368,8 +3394,95 @@ fn parse_error_is_incomplete(text: &str, error: &ParseError) -> bool {
             let scan = scan_delimiters(text);
             scan.unclosed_start.is_some()
         }
-        _ => false,
+        // `source + "\n"` after a trailing explicit line continuation still
+        // ends the logical line; the parser stops on the synthesized newline
+        // token. CPython reports that as incomplete input (the next physical
+        // line is still missing).
+        ParseErrorType::UnrecognizedToken(token, _) if *token == Tok::Newline => text
+            .trim_end_matches(|c| c == '\n' || c == '\r')
+            .ends_with('\\'),
+        // Interactive input that stops right after a compound-statement
+        // header (`if 1:`, `else:`) fails with an indentation error at the
+        // end of the source. CPython's tokenizer reports the missing suite as
+        // incomplete input instead of a hard indentation error.
+        _ => {
+            error.error.is_indentation_error()
+                && text
+                    .get(byte_offset(error.offset)..)
+                    .is_none_or(|rest| rest.trim().is_empty())
+                && text
+                    .get(..byte_offset(error.offset))
+                    .unwrap_or(text)
+                    .trim_end()
+                    .ends_with(':')
+        }
     }
+}
+
+/// Detects a prefix-unary chain long enough to overflow the parser's Rust
+/// stack, reporting CPython's parser-stack MemoryError before parsing starts.
+///
+/// Only runs of `-`/`+`/`~` outside strings and comments count; whitespace and
+/// explicit line continuations keep a run alive. The threshold is below the
+/// measured crash depth (a 20 000-operator chain) while still accepting every
+/// chain the official tests compile successfully.
+fn parser_stack_overflow_issue(text: &str) -> Option<Issue> {
+    const LIMIT: usize = 8_000;
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut run = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'#' => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            quote @ (b'\'' | b'"') => {
+                let triple = index + 2 < bytes.len()
+                    && bytes[index + 1] == quote
+                    && bytes[index + 2] == quote;
+                index += if triple { 3 } else { 1 };
+                while index < bytes.len() {
+                    if bytes[index] == b'\\' {
+                        index += 2;
+                        continue;
+                    }
+                    if triple {
+                        if index + 2 < bytes.len()
+                            && bytes[index] == quote
+                            && bytes[index + 1] == quote
+                            && bytes[index + 2] == quote
+                        {
+                            index += 3;
+                            break;
+                        }
+                    } else if bytes[index] == quote {
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            b'-' | b'+' | b'~' => {
+                run += 1;
+                if run > LIMIT {
+                    let mut issue = Issue::syntax(
+                        "Parser stack overflowed - Python source too complex to parse",
+                    );
+                    issue.tag = ExcKind::MemoryError.tag();
+                    return Some(issue);
+                }
+                index += 1;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' | b'\\' => index += 1,
+            _ => {
+                run = 0;
+                index += 1;
+            }
+        }
+    }
+    None
 }
 
 /// Translates a parser rejection at `:=` into CPython's
@@ -3952,6 +4065,9 @@ fn unit_for_code(code: i64) -> Option<Arc<Unit>> {
 
 fn register_def(
     def: DynDef,
+    name: String,
+    filename: String,
+    source: Arc<String>,
     templates: Arc<Vec<TemplateString>>,
     slot_names: Vec<String>,
     hidden: usize,
@@ -3959,6 +4075,9 @@ fn register_def(
     let mut defs = defs_lock();
     defs.push(Arc::new(RegisteredDef {
         def,
+        name,
+        filename,
+        source,
         templates,
         slot_names,
         hidden,
@@ -4012,11 +4131,13 @@ fn run_registered(entry: &RegisteredDef, all: &[i64]) -> i64 {
         locals,
         None,
         envs,
-        String::new(),
+        entry.filename.clone(),
         false,
         entry.templates.clone(),
         None,
     );
+    interp.source = entry.source.clone();
+    interp.frame_name = entry.name.clone();
     for (name, item) in entry.slot_names.iter().zip(params) {
         interp.set_local(name, *item);
     }
@@ -4027,10 +4148,20 @@ fn run_registered(entry: &RegisteredDef, all: &[i64]) -> i64 {
             Err(Flow::Return(result)) => result,
             Err(_) => value::NONE,
         },
-        DynDef::Lambda { body, .. } => match interp.eval(body) {
-            Ok(result) | Err(Flow::Return(result)) => result,
-            Err(_) => value::NONE,
-        },
+        DynDef::Lambda { body, .. } => {
+            interp.note_location(body.range().start());
+            match interp.eval(body) {
+                Ok(result) | Err(Flow::Return(result)) => result,
+                Err(_) => value::NONE,
+            }
+        }
+        DynDef::GenExp { .. } => {
+            // Generator expressions are resumed through [`genexp_entry`], never
+            // through the function binder.
+            let _ =
+                exc::raise_with_message(exc::RUNTIME_ERROR, "generator expression is not callable");
+            value::NONE
+        }
     }
 }
 
@@ -4073,6 +4204,13 @@ struct Interp {
     /// PEP 750 template literals of the running unit; placeholder `Name`
     /// expressions resolve through this table.
     templates: Arc<Vec<TemplateString>>,
+    /// Source text of the running unit, used to map AST ranges to lines for
+    /// tracebacks. Empty when the caller had no source (some synthetic
+    /// activations).
+    source: Arc<String>,
+    /// CPython-style frame name reported for raises in this activation
+    /// (`<module>`, `<lambda>`, a function name).
+    frame_name: String,
     roots: Roots,
 }
 
@@ -4106,6 +4244,8 @@ impl Interp {
             nonlocal_names: Vec::new(),
             receiver: value::NONE,
             templates,
+            source: Arc::new(String::new()),
+            frame_name: "<module>".to_string(),
             cells,
             roots,
         }
@@ -4197,7 +4337,20 @@ impl Interp {
         Ok(())
     }
 
+    /// Publishes this activation's current source location for exception
+    /// tracebacks: the file, the CPython-style frame name and the line of the
+    /// statement about to run. Generated code does the same through
+    /// `hydro_set_file`/`hydro_set_line`; the interpreter has no such prelude.
+    fn note_location(&self, start: TextSize) {
+        if self.source.is_empty() {
+            return;
+        }
+        let (line, _) = line_column_of(&self.source, byte_offset(start));
+        exc::set_synthetic_location(&self.filename, &self.frame_name, line as u32);
+    }
+
     fn exec_stmt(&mut self, stmt: &ast::Stmt) -> ExecResult {
+        self.note_location(stmt.range().start());
         match stmt {
             ast::Stmt::Expr(node) => {
                 let item = self.eval(&node.value)?;
@@ -5059,6 +5212,8 @@ impl Interp {
                 self.templates.clone(),
                 Some(cells),
             );
+            body.source = self.source.clone();
+            body.frame_name = self.frame_name.clone();
             body.exec_stmts(&node.body)?;
         }
 
@@ -5170,6 +5325,7 @@ impl Interp {
         let generator = match &def {
             DynDef::Function { body, .. } => body_has_yield(body),
             DynDef::Lambda { body, .. } => expr_has_yield(body),
+            DynDef::GenExp { .. } => true,
         };
 
         let mut plans: Vec<(String, ParamKind, Option<ast::Expr>)> = Vec::new();
@@ -5202,7 +5358,15 @@ impl Interp {
         }
 
         let slot_names: Vec<String> = plans.iter().map(|(name, _, _)| name.clone()).collect();
-        let id = register_def(def, self.templates.clone(), slot_names, hidden);
+        let id = register_def(
+            def,
+            name.clone(),
+            self.filename.clone(),
+            self.source.clone(),
+            self.templates.clone(),
+            slot_names,
+            hidden,
+        );
 
         let mut signature: Vec<value::ParamMeta> = Vec::with_capacity(hidden + plans.len());
         signature.push(value::ParamMeta {
@@ -5453,17 +5617,27 @@ impl Interp {
                 &comprehension.generators,
                 CompKind::Dict((*comprehension.key).clone(), (*comprehension.value).clone()),
             ),
-            // The runtime compiler is a bounded evaluator: it materialises a
-            // generator expression into a list iterator instead of a suspended
-            // generator frame. Consumers that only iterate (including
-            // `_strptime`'s regex table) see the same values; `send`/`throw`
-            // semantics require the compiled frontend path.
+            // A generator expression is a real lazy generator: the outermost
+            // iterable is evaluated (and checked for iterability) at creation,
+            // the rest of the comprehension runs on a fiber only when the
+            // consumer asks for the next item.
             ast::Expr::GeneratorExp(comprehension) => {
-                let list = self.eval_comprehension(
-                    &comprehension.generators,
-                    CompKind::List((*comprehension.elt).clone()),
-                )?;
-                Ok(iter::iter_new(list))
+                if comprehension
+                    .generators
+                    .iter()
+                    .any(|generator| generator.is_async)
+                {
+                    // Asynchronous generator expressions keep the eager
+                    // materialising path: the evaluator has no async-generator
+                    // fiber support.
+                    let list = self.eval_comprehension(
+                        &comprehension.generators,
+                        CompKind::List((*comprehension.elt).clone()),
+                    )?;
+                    Ok(iter::iter_new(list))
+                } else {
+                    self.make_genexp(comprehension)
+                }
             }
             ast::Expr::Await(node) => {
                 // `await` shares the runtime's one await driver: inside a
@@ -5899,6 +6073,113 @@ impl Interp {
         Ok(value::str_alloc(out))
     }
 
+    /// Creates a lazy generator for `(element for ... generators)`.
+    ///
+    /// CPython evaluates the outermost iterable immediately (so a non-iterable
+    /// raises at the genexp expression) and calls `iter()` on it; every other
+    /// part runs when the generator resumes.
+    fn make_genexp(&mut self, comprehension: &ast::ExprGeneratorExp) -> EvalResult {
+        let Some(first) = comprehension.generators.first() else {
+            return Err(raise_syntax("generator expression without a for clause"));
+        };
+        let iterable = self.eval(&first.iter)?;
+        self.roots.push(iterable);
+        let iterator = iter::iter_new(iterable);
+        if exc::pending() {
+            return Err(Flow::Raise);
+        }
+        self.roots.push(iterator);
+        let envs = self.environment();
+        let id = register_def(
+            DynDef::GenExp {
+                generators: comprehension.generators.clone(),
+                element: comprehension.elt.clone(),
+            },
+            "<genexpr>".to_string(),
+            self.filename.clone(),
+            self.source.clone(),
+            self.templates.clone(),
+            Vec::new(),
+            0,
+        );
+        let mut args = Vec::with_capacity(4 + envs.len());
+        args.push(int_value(envs.len() as i64));
+        args.push(int_value(id as i64));
+        args.push(self.globals);
+        args.extend_from_slice(&envs);
+        args.push(iterator);
+        let roots = crate::heap::root_values(&args);
+        let created =
+            value::fiber_generator_new(genexp_entry as usize, "<genexpr>".to_string(), args);
+        crate::heap::release_roots(roots);
+        match created {
+            Some(generator) => Ok(generator),
+            None => {
+                exc::raise_with_message(exc::RUNTIME_ERROR, "cannot allocate a generator stack");
+                Err(Flow::Raise)
+            }
+        }
+    }
+
+    /// Runs a generator expression body: index 0 consumes the iterator built
+    /// at creation, nested generators evaluate lazily and each produced
+    /// element suspends the fiber.
+    fn run_genexp(
+        &mut self,
+        generators: &[ast::Comprehension],
+        index: usize,
+        element: &ast::Expr,
+        first: Option<i64>,
+    ) -> ExecResult {
+        if index == generators.len() {
+            self.note_location(element.range().start());
+            let item = self.eval(element)?;
+            self.roots.push(item);
+            let _ = crate::fiber::yield_value(item);
+            if exc::pending() {
+                return Err(Flow::Raise);
+            }
+            return Ok(());
+        }
+        let generator = &generators[index];
+        let iterator = match (index, first) {
+            (0, Some(iterator)) => iterator,
+            _ => {
+                let iterable = self.eval(&generator.iter)?;
+                self.roots.push(iterable);
+                let iterator = iter::iter_new(iterable);
+                if exc::pending() {
+                    return Err(Flow::Raise);
+                }
+                iterator
+            }
+        };
+        self.roots.push(iterator);
+        loop {
+            let mark = self.roots.mark();
+            let item = self.next_item(iterator)?;
+            let Some(item) = item else {
+                self.roots.truncate(mark);
+                break;
+            };
+            self.assign(&generator.target, item)?;
+            let mut keep = true;
+            for condition in &generator.ifs {
+                let test = self.eval(condition)?;
+                self.roots.push(test);
+                if !value::truthy(test) {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                self.run_genexp(generators, index + 1, element, None)?;
+            }
+            self.roots.truncate(mark);
+        }
+        Ok(())
+    }
+
     fn eval_comprehension(
         &mut self,
         generators: &[ast::Comprehension],
@@ -5927,6 +6208,8 @@ impl Interp {
             self.templates.clone(),
             None,
         );
+        inner.source = self.source.clone();
+        inner.frame_name = self.frame_name.clone();
         inner.roots.push(output);
         inner.run_comprehension(generators, 0, &kind, output)?;
         if exc::pending() {
@@ -6239,6 +6522,66 @@ fn unop_code(operator: ast::UnaryOp) -> u32 {
     operation.code()
 }
 
+/// Fiber entry point for a generator expression created by the runtime
+/// compiler. The argument buffer is `[env_count, def_id, globals, env0..,
+/// outermost_iterator]`; the def table owns the AST, so the buffer only roots
+/// live values.
+extern "C" fn genexp_entry(argv: *const i64) -> i64 {
+    // SAFETY: the fiber trampoline passes the argument buffer of the fiber
+    // object; it outlives this call.
+    let (id, globals, envs, iterator) = unsafe {
+        let env_count = value::as_integer(*argv).unwrap_or(0).max(0) as usize;
+        let id = value::as_integer(*argv.add(1)).unwrap_or(-1);
+        let globals = *argv.add(2);
+        let mut envs = Vec::with_capacity(env_count);
+        for index in 0..env_count {
+            envs.push(*argv.add(3 + index));
+        }
+        let iterator = *argv.add(3 + env_count);
+        (id, globals, envs, iterator)
+    };
+    let entry = {
+        let defs = defs_lock();
+        if id < 0 {
+            None
+        } else {
+            defs.get(id as usize).cloned()
+        }
+    };
+    let Some(entry) = entry else {
+        return exc::raise_with_message(exc::RUNTIME_ERROR, "unknown generator expression body");
+    };
+    let DynDef::GenExp {
+        generators,
+        element,
+    } = &entry.def
+    else {
+        return exc::raise_with_message(
+            exc::RUNTIME_ERROR,
+            "generator expression body is not a genexp",
+        );
+    };
+    let locals = value::dict_new(Vec::new());
+    let mut interp = Interp::new(
+        globals,
+        locals,
+        None,
+        envs,
+        entry.filename.clone(),
+        false,
+        entry.templates.clone(),
+        None,
+    );
+    interp.source = entry.source.clone();
+    interp.frame_name = entry.name.clone();
+    interp.roots.push(iterator);
+    match interp.run_genexp(generators, 0, element, Some(iterator)) {
+        Ok(()) => value::NONE,
+        // The pending exception is recorded by the fiber trampoline.
+        Err(_) => value::NONE,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unit execution
 // ---------------------------------------------------------------------------
@@ -6262,6 +6605,8 @@ fn run_unit(unit: &Unit, globals_ns: i64, locals_ns: i64, mirror: Option<String>
         unit.templates.clone(),
         None,
     );
+    interp.source = Arc::new(unit.source.clone());
+    interp.frame_name = "<module>".to_string();
     match &unit.module {
         ast::Mod::Module(module) => {
             interp.exec_stmts(&module.body)?;
@@ -6271,7 +6616,10 @@ fn run_unit(unit: &Unit, globals_ns: i64, locals_ns: i64, mirror: Option<String>
             interp.exec_stmts(&module.body)?;
             Ok(interp.last_value)
         }
-        ast::Mod::Expression(expression) => interp.eval(&expression.body),
+        ast::Mod::Expression(expression) => {
+            interp.note_location(expression.body.range().start());
+            interp.eval(&expression.body)
+        }
         _ => Ok(value::NONE),
     }
 }
@@ -6336,10 +6684,19 @@ fn resolve_namespaces(
     } else {
         (globals_arg, None)
     };
-    let locals_ns = if locals_arg == value::NONE {
-        globals_ns
-    } else {
+    let locals_ns = if locals_arg != value::NONE {
         locals_arg
+    } else if globals_arg == value::NONE {
+        // CPython's frame rule: `eval(source)` / `exec(source)` with no
+        // explicit namespaces see the caller's globals *and locals*. Runtime
+        // entries are called from generated code, so the innermost activation
+        // is that caller (comprehensions included).
+        crate::exc::frame_at(0)
+            .map(|frame| crate::exc::frame_locals(&frame))
+            .unwrap_or(globals_ns)
+    } else {
+        // `eval(source, globals)`: locals default to the same mapping.
+        globals_ns
     };
     Ok((globals_ns, locals_ns, mirror))
 }

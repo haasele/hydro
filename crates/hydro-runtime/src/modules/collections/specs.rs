@@ -624,6 +624,10 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         "ChainMap.__repr__",
         native_member("ChainMap.__repr__", 1, 1),
     ),
+    (
+        "_namedtuple_new",
+        native_member("_namedtuple_new", 2, usize::MAX),
+    ),
 ];
 
 /// Resolves a supplemental entry by its module-prefixed suffix.

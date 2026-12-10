@@ -1,0 +1,112 @@
+--- a/doctest.py
++++ b/doctest.py
+@@ -607,6 +607,100 @@
+ ## 3. DocTestParser
+ ######################################################################
+ 
++class _ExampleBlock:
++    """One ``>>>`` example located by :func:`_example_blocks`.
++
++    It exposes the subset of the regular-expression match interface
++    ``DocTestParser.parse``/``_parse_example`` use: ``group`` for the
++    ``source``/``indent``/``want`` groups and ``start``/``end`` offsets into
++    the parsed string.
++    """
++
++    __slots__ = ('_start', '_end', '_source', '_indent', '_want')
++
++    def __init__(self, start, end, source, indent, want):
++        self._start = start
++        self._end = end
++        self._source = source
++        self._indent = indent
++        self._want = want
++
++    def start(self, group=None):
++        return self._start
++
++    def end(self):
++        return self._end
++
++    def group(self, name=None):
++        if name == 'source':
++            return self._source
++        if name == 'indent':
++            return self._indent
++        if name == 'want':
++            return self._want
++        raise IndexError(name)
++
++
++def _example_blocks(string):
++    """Yield the doctest examples in ``string`` as :class:`_ExampleBlock`.
++
++    This is the line-based equivalent of the upstream ``_EXAMPLE_RE``
++    ``finditer`` loop, written without look-around assertions: Hydro's regex
++    engine does not implement them, so the negative look-aheads that keep PS1
++    lines out of ``want`` were dropped and consecutive examples merged.  A
++    block starts at a PS1 line (optional spaces then ``>>>``), continues with
++    PS2 lines (optional spaces then ``...``), and its ``want`` is the run of
++    following non-blank lines that do not start a new PS1 line.
++    """
++
++    lines = string.splitlines(keepends=True)
++    offsets = []
++    position = 0
++    for line in lines:
++        offsets.append(position)
++        position += len(line)
++    blocks = []
++    index = 0
++    while index < len(lines):
++        body = lines[index][:-1] if lines[index].endswith('\n') else lines[index]
++        stripped = body.lstrip(' ')
++        if not stripped.startswith('>>>'):
++            index += 1
++            continue
++        indent = len(body) - len(stripped)
++        start = offsets[index]
++        source_parts = [body]
++        following = index + 1
++        while following < len(lines):
++            next_body = (lines[following][:-1]
++                         if lines[following].endswith('\n') else lines[following])
++            if next_body.lstrip(' ').startswith('...'):
++                source_parts.append(next_body)
++                following += 1
++            else:
++                break
++        source = '\n'.join(source_parts)
++        want_parts = []
++        cursor = following
++        while cursor < len(lines):
++            want_body = (lines[cursor][:-1]
++                         if lines[cursor].endswith('\n') else lines[cursor])
++            if not want_body.strip():
++                break
++            if want_body.lstrip(' ').startswith('>>>'):
++                break
++            want_parts.append(want_body)
++            cursor += 1
++        want = ''.join(part + '\n' for part in want_parts)
++        last_index = cursor - 1 if want_parts else following - 1
++        if last_index < index:
++            last_index = index
++        end = offsets[last_index] + len(lines[last_index])
++        blocks.append(_ExampleBlock(start, end, source, ' ' * indent, want))
++        index = last_index + 1
++    return blocks
++
++
+ class DocTestParser:
+     """
+     A class used to parse strings containing doctest examples.
+@@ -672,7 +766,7 @@
+         output = []
+         charno, lineno = 0, 0
+         # Find all doctest examples in the string:
+-        for m in self._EXAMPLE_RE.finditer(string):
++        for m in _example_blocks(string):
+             # Add the pre-example text to `output`.
+             output.append(string[charno:m.start()])
+             # Update lineno (lines before this example)

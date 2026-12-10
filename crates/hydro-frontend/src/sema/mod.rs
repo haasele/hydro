@@ -532,7 +532,23 @@ const STR_METHODS: &[(&str, MethodSig)] = &[
             Type::Bool,
         ),
     ),
-    ("find", MethodSig::new(1, 1, &[ArgKind::Str], Type::Int)),
+    // `str.find(sub[, start[, end]])` / the index variants slice the search.
+    (
+        "find",
+        MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
+    ),
+    (
+        "rfind",
+        MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
+    ),
+    (
+        "index",
+        MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
+    ),
+    (
+        "rindex",
+        MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
+    ),
     (
         "count",
         MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
@@ -596,7 +612,42 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
             Type::Int,
         ),
     ),
-    ("find", MethodSig::new(1, 1, &[ArgKind::Bytes], Type::Int)),
+    (
+        "find",
+        MethodSig::new(
+            1,
+            3,
+            &[ArgKind::Bytes, ArgKind::Int, ArgKind::Int],
+            Type::Int,
+        ),
+    ),
+    (
+        "rfind",
+        MethodSig::new(
+            1,
+            3,
+            &[ArgKind::Bytes, ArgKind::Int, ArgKind::Int],
+            Type::Int,
+        ),
+    ),
+    (
+        "index",
+        MethodSig::new(
+            1,
+            3,
+            &[ArgKind::Bytes, ArgKind::Int, ArgKind::Int],
+            Type::Int,
+        ),
+    ),
+    (
+        "rindex",
+        MethodSig::new(
+            1,
+            3,
+            &[ArgKind::Bytes, ArgKind::Int, ArgKind::Int],
+            Type::Int,
+        ),
+    ),
     (
         "startswith",
         MethodSig::new(

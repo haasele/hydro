@@ -2294,6 +2294,20 @@ pub(crate) fn yield_from_value(iterable: i64) -> i64 {
     if exc::pending() {
         return NONE;
     }
+    delegate_iterator(outer, delegate, false)
+}
+
+/// Drives an iterator as a `yield from`/`await` delegate.
+///
+/// The send/throw/close forwarding is PEP 380's. `allow_coroutine` is set by
+/// the await path: a coroutine fiber has no own `yield`, so delegate items
+/// suspend through [`await_yield`] (recorded as an `await` yield) instead of
+/// [`yield_value`]. [`yield_from_value`] rejects non-generator fibers before
+/// reaching this function.
+fn delegate_iterator(outer: *mut FiberState, delegate: i64, allow_coroutine: bool) -> i64 {
+    // SAFETY: `outer` is the running fiber installed by `resume_raw`.
+    let outer_is_generator = unsafe { (*outer).kind } == FiberKind::Generator;
+    debug_assert!(outer_is_generator || allow_coroutine);
     let delegate_is_generator = value::as_fiber(delegate)
         .map(|fiber| fiber.kind == FiberKind::Generator)
         .unwrap_or(false);
@@ -2308,9 +2322,11 @@ pub(crate) fn yield_from_value(iterable: i64) -> i64 {
     // `gi_yieldfrom` names the active delegate while the outer generator is
     // suspended (or running) inside this expression. The field is also the
     // delegate's only GC edge for a plain iterator built by `iter_of`, so it
-    // is installed before the first allocation or suspension.
-    // SAFETY: `outer` is the running fiber installed by `resume_raw`.
-    unsafe { (*outer).yieldfrom = delegate };
+    // is installed before the first allocation or suspension. An `await`
+    // delegation (coroutine or async generator) has no `gi_yieldfrom`.
+    if outer_is_generator {
+        unsafe { (*outer).yieldfrom = delegate };
+    }
 
     let mut to_send = NONE;
     let mut pending_item: Option<i64> = None;
@@ -2333,8 +2349,14 @@ pub(crate) fn yield_from_value(iterable: i64) -> i64 {
         };
         // Suspend the outer generator with the delegate's item. The result is
         // the next `send` value; a pending exception means `throw`/`close`
-        // interrupted the delegation.
-        let sent = yield_value(item);
+        // interrupted the delegation. A coroutine's suspension is an `await`
+        // yield, which `await_yield` records for the async-generator
+        // awaitables and for `throw()`/`close()` injection.
+        let sent = if !outer_is_generator {
+            await_yield(item).unwrap_or(NONE)
+        } else {
+            yield_value(item)
+        };
         if !exc::pending() {
             to_send = sent;
             continue;
@@ -2482,21 +2504,126 @@ fn await_generator(delegate: i64) -> i64 {
     }
 }
 
+/// Whether `value` is an iterator (`tp_iternext != NULL`): a native runtime
+/// iterator, a generator fiber, or an instance whose class defines
+/// `__next__`. CPython's `_PyCoro_GetAwaitableIter` applies the same check to
+/// the result of `__await__()`; an iterable that is not its own iterator
+/// (list, str, ...) is rejected.
+fn is_iterator(value: i64) -> bool {
+    value::as_iter(value).is_some()
+        || value::as_fiber(value)
+            .map(|fiber| fiber.kind == FiberKind::Generator)
+            .unwrap_or(false)
+        || value::as_instance(value)
+            .map(|instance| value::class_lookup(instance.class, "__next__").is_some())
+            .unwrap_or(false)
+}
+
+/// Drives an awaitable iterator outside any fiber (top-level `await`).
+///
+/// No driver can consume the delegate's yielded items, so they are discarded
+/// and the delegate is resumed with `None`, matching the eager top-level await
+/// model.
+fn drive_delegate_eagerly(delegate: i64) -> i64 {
+    let delegate_is_generator = value::as_fiber(delegate)
+        .map(|fiber| fiber.kind == FiberKind::Generator)
+        .unwrap_or(false);
+    if value::as_fiber(delegate)
+        .map(|fiber| fiber.running)
+        .unwrap_or(false)
+    {
+        return exc::raise_with_message(VALUE_ERROR, "generator already executing");
+    }
+    let mut to_send = NONE;
+    loop {
+        match advance_delegate(delegate, delegate_is_generator, to_send) {
+            DelegateStep::Item(_) => to_send = NONE,
+            DelegateStep::Done(value) => return value,
+            DelegateStep::Failed => return NONE,
+        }
+    }
+}
+
+/// Awaits an object whose class defines `__await__`.
+///
+/// CPython's `_PyCoro_GetAwaitableIter` calls the bound `__await__`, rejects a
+/// result that is not an iterator with its dedicated `TypeError`, and then
+/// drives that iterator exactly like `yield from` (inside a coroutine, each
+/// item is an `await` yield). Returns `None` when `value` is not an
+/// `__await__`-implementing instance, so [`await_value`] keeps the eager
+/// behaviour for plain values.
+fn await_awaitable(value: i64) -> Option<i64> {
+    let class = value::instance_class_value(value)?;
+    value::class_lookup(class, "__await__")?;
+    let roots = crate::heap::root_values(std::slice::from_ref(&value));
+    let method = crate::core::methods::getattr(value, b"__await__".as_ptr(), "__await__".len());
+    if exc::pending() {
+        crate::heap::release_roots(roots);
+        return Some(NONE);
+    }
+    let method_roots = crate::heap::root_values(std::slice::from_ref(&method));
+    let result = crate::core::builtins::call(method, 0, std::ptr::null());
+    let failed = exc::pending();
+    crate::heap::release_roots(method_roots);
+    crate::heap::release_roots(roots);
+    if failed {
+        return Some(NONE);
+    }
+    // CPython distinguishes the "returned a coroutine" shape (the iterator
+    // protocol must not be satisfied by another coroutine) from every other
+    // non-iterator result.
+    if value::as_fiber(result).is_some_and(|fiber| fiber.kind == FiberKind::Coroutine) {
+        return Some(exc::raise_with_message(
+            TYPE_ERROR,
+            "__await__() returned a coroutine",
+        ));
+    }
+    if !is_iterator(result) {
+        return Some(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "__await__() returned non-iterator of type '{}'",
+                value::type_name(result)
+            ),
+        ));
+    }
+    // The delegate is the iterator's only native edge while the loop holds it
+    // across allocations and suspensions.
+    let roots = crate::heap::root_values(std::slice::from_ref(&result));
+    let outcome = match current_ptr() {
+        Some(outer) => delegate_iterator(outer, result, true),
+        None => drive_delegate_eagerly(result),
+    };
+    crate::heap::release_roots(roots);
+    Some(outcome)
+}
+
 /// `hydro_await`: drives an awaitable value.
 ///
-/// Non-fiber values are returned unchanged (Hydro has no other awaitables). A
-/// coroutine/generator fiber is resumed until it finishes. A suspension with
+/// A non-fiber value that implements `__await__` is delegated to its iterator;
+/// every other non-fiber value is returned unchanged (the eager await model).
+/// A coroutine/generator fiber is resumed until it finishes. A suspension with
 /// a wait request either suspends the calling fiber with the same request
 /// (nested `await`) or is serviced synchronously at the top level.
 pub(crate) fn await_value(value: i64) -> i64 {
     let Some(ptr) = value::fiber_raw(value) else {
         // An unawaited async-generator method object (`agen.aclose()`) is
-        // consumed by `await` and completes with `None`; every other value is
-        // already complete under the eager await model.
+        // consumed by `await` and completes with `None`; an `__await__`
+        // instance is delegated to its iterator; every other value is already
+        // complete under the eager await model.
         if let Some(result) = crate::core::methods::await_asyncgen_method(value) {
             return result;
         }
-        return value;
+        if let Some(result) = await_awaitable(value) {
+            return result;
+        }
+        // CPython requires an awaitable: a coroutine, a generator-based
+        // coroutine, or an object implementing `__await__`. Any other value
+        // (including `None` and numbers) raises instead of passing through.
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("'{}' object can't be awaited", value::type_name(value)),
+        );
     };
     if current_ptr() == Some(ptr) {
         return exc::raise_with_message(RUNTIME_ERROR, "cannot await the running coroutine");
@@ -3274,5 +3401,99 @@ mod tests {
         // The generator yielded while the close was in progress; CPython
         // leaves it suspended there (it is not marked done).
         assert!(!is_done(agen));
+    }
+
+    /// `__await__` of a deliberately invalid awaitable: returns an `int`.
+    extern "C" fn awaitable_returns_int(_argv: *const i64) -> i64 {
+        value::encode_int(1).expect("representable")
+    }
+
+    /// Delegate body: yields `1`, then returns `7`.
+    extern "C" fn delegate_yields_and_returns(_argv: *const i64) -> i64 {
+        yield_value(value::encode_int(1).expect("representable"));
+        value::encode_int(7).expect("representable")
+    }
+
+    /// `__await__` returning a fresh iterator (a generator fiber).
+    extern "C" fn awaitable_returns_iterator(_argv: *const i64) -> i64 {
+        value::fiber_generator_new(
+            delegate_yields_and_returns as *const () as usize,
+            "delegate".to_string(),
+            Vec::new(),
+        )
+        .expect("generator stack")
+    }
+
+    /// Coroutine body that awaits the object passed as its only argument.
+    extern "C" fn awaits_argument(argv: *const i64) -> i64 {
+        // SAFETY: the fiber entry receives the copied argument slots.
+        let awaitable = unsafe { *argv };
+        await_value(awaitable)
+    }
+
+    /// Builds `class Awaitable: def __await__(self): <entry>(self)`.
+    fn awaitable_class(entry: extern "C" fn(*const i64) -> i64) -> i64 {
+        let function = value::native_function_new("test", "__await__", usize::MAX);
+        value::function_set_signature(
+            function,
+            vec![value::ParamMeta {
+                name: "self".to_string(),
+                kind: hydro_ir::ParamKind::Positional,
+                default: None,
+            }],
+        );
+        value::function_set_full_entry(function, entry as *const () as usize);
+        value::class_new_full(
+            "Awaitable".to_string(),
+            NONE,
+            vec![(
+                "__await__".to_string(),
+                function,
+                hydro_ir::MethodKind::Normal,
+            )],
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn await_dispatches_to_a_custom_awaitable_iterator() {
+        exc::init();
+        let class = awaitable_class(awaitable_returns_iterator);
+        let awaitable = value::instance_new(class);
+        let coroutine = value::fiber_coroutine_new(
+            awaits_argument as *const () as usize,
+            "foo".to_string(),
+            vec![awaitable],
+        )
+        .expect("coroutine stack");
+
+        // The delegate's first item suspends the coroutine as an `await`
+        // yield, exactly like `foo().send(None) == 1` in test_coroutines.
+        assert_eq!(send_value(coroutine, NONE), int(1));
+        assert!(!exc::pending());
+        // The delegate then returns 7; the await expression evaluates to it
+        // and the coroutine completes with that value.
+        assert_eq!(send_value(coroutine, NONE), NONE);
+        assert_eq!(exc::pending_tag(), STOP_ITERATION as i64);
+        let exception = exc::pending_value();
+        assert_eq!(
+            exc::exception_attr(exception, "value"),
+            Some(int(7)),
+            "the coroutine returns the __await__ iterator's value"
+        );
+        exc::clear();
+    }
+
+    #[test]
+    fn await_rejects_a_non_iterator_await_result() {
+        exc::init();
+        let class = awaitable_class(awaitable_returns_int);
+        let awaitable = value::instance_new(class);
+        assert_eq!(await_value(awaitable), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "__await__() returned non-iterator of type 'int'"
+        );
     }
 }

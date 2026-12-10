@@ -30,6 +30,7 @@ use num_bigint::BigInt;
 use super::ModuleDef;
 use super::*;
 
+use crate::core::globals;
 use crate::exc::{self, NOT_IMPLEMENTED_ERROR, TYPE_ERROR, VALUE_ERROR};
 use crate::value::{self, NONE};
 
@@ -129,6 +130,8 @@ fn pyobject_vectorcall(args: &[i64]) -> i64 {
 fn testcapi_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "config_get" => config_get(args),
+        "awaitType.__init__" => await_type_init(args),
+        "awaitType.__await__" => await_type_await(args),
         "pyobject_vectorcall" => pyobject_vectorcall(args),
         "remove_mem_hooks" => NONE,
         "set_nomemory" => exc::raise_with_message(
@@ -148,6 +151,56 @@ fn testcapi_call(function: &str, args: &[i64]) -> i64 {
 /// Materialises an arbitrary-width integer constant.
 fn integer<T: Into<BigInt>>(n: T) -> i64 {
     value::bigint_new(n.into())
+}
+
+/// Cached `_testcapi.awaitType` class.
+const AWAIT_TYPE_CLASS_KEY: &str = "_testcapi.awaitType";
+/// Hidden slot holding the object an `awaitType` instance wraps.
+const AWAIT_TYPE_VALUE: &str = "\u{0}hydro_testcapi.await_type.value";
+
+/// `_testcapi.awaitType`: a type whose instances store one object and expose
+/// it through `__await__`.
+///
+/// CPython's `awaitType` is the smallest custom awaitable: `__await__`
+/// returns the stored object unchanged, so awaiting it iterates exactly what
+/// the caller passed. The class is cached so repeated module reads and
+/// instances share one type identity.
+fn await_type_class() -> i64 {
+    if let Some(class) = globals::registry_get(AWAIT_TYPE_CLASS_KEY) {
+        return class;
+    }
+    let methods = vec![
+        (
+            "__init__".to_string(),
+            value::native_function_new("_testcapi", "awaitType.__init__", 2),
+        ),
+        (
+            "__await__".to_string(),
+            value::native_function_new("_testcapi", "awaitType.__await__", 1),
+        ),
+    ];
+    let method_values: Vec<i64> = methods.iter().map(|(_, function)| *function).collect();
+    let roots = crate::heap::root_values(&method_values);
+    let class = value::class_new("awaitType".to_string(), NONE, methods);
+    let class_roots = crate::heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(AWAIT_TYPE_CLASS_KEY, class);
+    crate::heap::release_roots(class_roots);
+    crate::heap::release_roots(roots);
+    class
+}
+
+/// `awaitType(obj)`: stores `obj` in the new instance.
+fn await_type_init(args: &[i64]) -> i64 {
+    let receiver = args.first().copied().unwrap_or(NONE);
+    let stored = args.get(1).copied().unwrap_or(NONE);
+    value::instance_setattr(receiver, AWAIT_TYPE_VALUE.to_string(), stored);
+    NONE
+}
+
+/// `awaitType.__await__()`: returns the stored object unchanged.
+fn await_type_await(args: &[i64]) -> i64 {
+    let receiver = args.first().copied().unwrap_or(NONE);
+    value::instance_attr(receiver, AWAIT_TYPE_VALUE).unwrap_or(NONE)
 }
 
 /// Constant values that describe how this runtime allocates objects and the
@@ -175,6 +228,8 @@ fn constant(name: &str) -> Option<i64> {
         "ULLONG_MAX" => integer(c_ulonglong::MAX),
         "PY_SSIZE_T_MIN" => integer(isize::MIN),
         "PY_SSIZE_T_MAX" => integer(isize::MAX),
+        // The custom awaitable used by `test_coroutines`.
+        "awaitType" => await_type_class(),
         _ => return None,
     };
     Some(value)

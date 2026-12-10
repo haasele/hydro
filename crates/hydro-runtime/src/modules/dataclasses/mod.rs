@@ -501,6 +501,28 @@ fn asdict_dataclass(instance: i64, dict_factory: Option<i64>, depth: usize) -> i
     result
 }
 
+/// The cached `dataclasses.KW_ONLY` sentinel: a unique `_KW_ONLY_TYPE`
+/// instance, matching CPython's singleton identity.
+fn dataclasses_kw_only() -> i64 {
+    if let Some(cached) = globals::registry_get("dataclasses.KW_ONLY") {
+        return cached;
+    }
+    let class = if let Some(class) = globals::registry_get("dataclasses._KW_ONLY_TYPE.class") {
+        class
+    } else {
+        let class = value::class_new("_KW_ONLY_TYPE".to_string(), NONE, Vec::new());
+        globals::registry_set("dataclasses._KW_ONLY_TYPE.class", class);
+        class
+    };
+    let class_roots = crate::heap::root_values(std::slice::from_ref(&class));
+    let instance = value::instance_new(class);
+    let roots = crate::heap::root_values(std::slice::from_ref(&instance));
+    globals::registry_set("dataclasses.KW_ONLY", instance);
+    crate::heap::release_roots(roots);
+    crate::heap::release_roots(class_roots);
+    instance
+}
+
 /// Materialises a `dataclasses` constant; `None` means the name is not one of
 /// this module's constants.
 fn dataclasses_constant(name: &str) -> Option<i64> {
@@ -515,6 +537,9 @@ fn dataclasses_constant(name: &str) -> Option<i64> {
         // `MISSING` is the unique sentinel omitted `field()` settings carry,
         // so `field().default is MISSING` holds.
         "MISSING" => Some(dataclasses_missing()),
+        // `KW_ONLY`: the pseudo-field annotation that switches the following
+        // dataclass fields to keyword-only parameters.
+        "KW_ONLY" => Some(dataclasses_kw_only()),
         "_HAS_DEFAULT_FACTORY" => Some(dataclasses_has_default_factory()),
         _ => None,
     }

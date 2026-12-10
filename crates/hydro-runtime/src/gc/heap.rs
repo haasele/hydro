@@ -851,6 +851,13 @@ pub(crate) fn weakref_supported(target: i64) -> bool {
             | ObjDataRef::Function(_)
             | ObjDataRef::ExtFunction(_)
             | ObjDataRef::Module(_)
+            // CPython makes generators/coroutines/async generators weak
+            // referenceable (PEP 342; `test_genexps` proxies a generator),
+            // and code objects gained `__weakref__` in 3.12.
+            | ObjDataRef::Fiber(_)
+            | ObjDataRef::Code(_)
+            // Exception instances are ordinary weak-referenceable objects.
+            | ObjDataRef::ExcInstance(_)
     )
 }
 

@@ -12980,6 +12980,50 @@ class Bench:
 }
 
 #[test]
+fn dataclass_kw_only_marker_makes_following_fields_keyword_only() {
+    // `_: KW_ONLY` is a pseudo-field: it is not a parameter, and every field
+    // after it is keyword-only (CPython's `ClinicError` shape).
+    let source = "\
+from dataclasses import dataclass, KW_ONLY
+@dataclass
+class ClinicError:
+    message: str
+    _: KW_ONLY
+    lineno: int = 0
+    filename: str = ''
+";
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let init = function(&hir, "ClinicError.__init__");
+    assert_eq!(
+        init.params
+            .iter()
+            .map(|param| param.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["self", "message", "lineno", "filename"]
+    );
+    assert_eq!(
+        init.params
+            .iter()
+            .map(|param| param.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            ParamKind::Positional,
+            ParamKind::Positional,
+            ParamKind::KwOnly,
+            ParamKind::KwOnly,
+        ]
+    );
+    // The `_: KW_ONLY` sentinel itself never becomes a class attribute.
+    assert!(matches!(
+        &hir.functions[0].body[0].kind,
+        HStmtKind::ClassDef { attributes, .. }
+            if !attributes.iter().any(|(name, _)| name == "_")
+    ));
+    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
+}
+
+#[test]
 fn dataclass_literal_defaults_and_field_factories() {
     let source = "\
 from dataclasses import dataclass, field
@@ -16789,6 +16833,77 @@ class C:
         matches!(copy.kind, HExprKind::Const(Const::Int(2))),
         "{copy:?}"
     );
+}
+
+#[test]
+fn class_body_read_of_an_attribute_observes_the_parked_value() {
+    // The class body runs once: reading `x` after `x = make()` must observe
+    // the returned dict, not lower the initializer again.
+    let source = "\
+counter = []
+def make():
+    counter.append(len(counter))
+    return {'n': len(counter)}
+class C:
+    x = make()
+    y = x['n']
+    z = x['n']
+";
+    let hir = lower_ok(source);
+    let HStmtKind::ClassDef { attributes, .. } =
+        class_def_in(&hir.functions[0].body, "C").expect("class C")
+    else {
+        unreachable!()
+    };
+    let parked = |name: &str| {
+        let value = attributes
+            .iter()
+            .find(|(attribute, _)| attribute == name)
+            .map(|(_, value)| value)
+            .unwrap_or_else(|| panic!("missing class attribute {name}"));
+        match &value.kind {
+            HExprKind::Local(id) => *id,
+            other => panic!("expected {name} to publish a parked value, got {other:?}"),
+        }
+    };
+    let x = parked("x");
+    assert_ne!(parked("y"), x);
+    assert_ne!(parked("z"), x);
+
+    // Both `x['n']` reads lower against the one local `x` was parked in, so
+    // `make` runs exactly once, ahead of the class statement.
+    let block = hir.functions[0]
+        .body
+        .iter()
+        .find_map(|stmt| match &stmt.kind {
+            HStmtKind::If { then_body, .. }
+                if then_body.iter().any(
+                    |inner| matches!(&inner.kind, HStmtKind::ClassDef { name, .. } if name == "C"),
+                ) =>
+            {
+                Some(then_body)
+            }
+            _ => None,
+        })
+        .expect("class C wrapper");
+    let mut reads = Vec::new();
+    for stmt in block {
+        let HStmtKind::Assign { value, .. } = &stmt.kind else {
+            continue;
+        };
+        let HExprKind::Subscript { object, index } = &value.kind else {
+            continue;
+        };
+        assert!(
+            matches!(&index.kind, HExprKind::Const(Const::Str(key)) if key == "n"),
+            "{index:?}"
+        );
+        let HExprKind::Local(local) = &object.kind else {
+            panic!("the subscript must read the parked attribute: {object:?}");
+        };
+        reads.push(*local);
+    }
+    assert_eq!(reads, vec![x, x], "both reads share the parked value");
 }
 
 /// The value a dynamic class body stores for `name` in `function_name`.

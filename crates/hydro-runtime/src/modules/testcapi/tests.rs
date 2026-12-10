@@ -81,6 +81,37 @@ fn config_get_requires_a_string_name() {
 }
 
 #[test]
+fn await_type_wraps_one_object_and_returns_it_from_await() {
+    exc::init();
+    // `getattr(_testcapi, 'awaitType')` resolves to a cached native class.
+    let class = get("_testcapi", "awaitType");
+    assert!(value::as_class(class).is_some(), "awaitType must be a class");
+    assert_eq!(value::class_display_name(class), Some("awaitType"));
+    assert_eq!(
+        get("_testcapi", "awaitType"),
+        class,
+        "the class value must be cached, not rebuilt per lookup"
+    );
+
+    // `at(iter([1]))` stores the iterator itself; `__await__()` returns the
+    // exact object, so `next(at(iter([1])).__await__())` sees the first item.
+    let iterator = value::iter_new(value::list_new(vec![int(1)]));
+    let roots = crate::heap::root_values(std::slice::from_ref(&iterator));
+    let wrapped = call_value(class, &[iterator]);
+    assert_eq!(value::instance_class_value(wrapped), Some(class));
+    let method_roots = crate::heap::root_values(&[wrapped, iterator]);
+    let await_method = attribute(wrapped, "__await__");
+    let returned = call_value(await_method, &[]);
+    crate::heap::release_roots(method_roots);
+    assert_eq!(returned, iterator, "__await__() must return the stored object");
+    let mut item = NONE;
+    assert_eq!(crate::iter::iter_next(returned, &mut item), 1);
+    crate::heap::release_roots(roots);
+    assert_eq!(item, int(1));
+    assert!(!exc::pending());
+}
+
+#[test]
 fn unimplementable_allocator_and_subinterpreter_hooks_raise() {
     exc::init();
     assert_eq!(call("_testcapi", "set_nomemory", &[int(1), int(2)]), NONE);

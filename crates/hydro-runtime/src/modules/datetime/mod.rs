@@ -2628,10 +2628,10 @@ fn scale_by_float(total: i128, value: f64) -> i64 {
 /// `timedelta / float` (the float is the divisor).
 fn divide_by_float(total: i128, value: f64) -> i64 {
     if value == 0.0 {
-        return exc::raise_with_message(ZERO_DIVISION_ERROR, "float division by zero");
+        return exc::raise_with_message(ZERO_DIVISION_ERROR, "division by zero");
     }
     let Some((numerator, denominator)) = float_ratio(value) else {
-        return exc::raise_with_message(ZERO_DIVISION_ERROR, "float division by zero");
+        return exc::raise_with_message(ZERO_DIVISION_ERROR, "division by zero");
     };
     if numerator.sign() == num_bigint::Sign::NoSign {
         return exc::raise_with_message(ZERO_DIVISION_ERROR, "division by zero");
@@ -2737,7 +2737,7 @@ fn td_floordiv_method(args: &[i64]) -> i64 {
         if divisor.0 == 0 {
             return exc::raise_with_message(
                 ZERO_DIVISION_ERROR,
-                "integer division or modulo by zero",
+                "division by zero",
             );
         }
         return encode_i128(py_divmod(receiver.0, divisor.0).0);
@@ -2746,7 +2746,7 @@ fn td_floordiv_method(args: &[i64]) -> i64 {
         if integer == 0 {
             return exc::raise_with_message(
                 ZERO_DIVISION_ERROR,
-                "integer division or modulo by zero",
+                "division by zero",
             );
         }
         return delta_from_total(receiver.0.div_euclid(i128::from(integer)))
@@ -2764,7 +2764,7 @@ fn td_mod_method(args: &[i64]) -> i64 {
         return value::NOT_IMPLEMENTED;
     };
     if divisor.0 == 0 {
-        return exc::raise_with_message(ZERO_DIVISION_ERROR, "integer division or modulo by zero");
+        return exc::raise_with_message(ZERO_DIVISION_ERROR, "division by zero");
     }
     delta_from_total(py_divmod(receiver.0, divisor.0).1)
         .map(new_timedelta)
@@ -2779,7 +2779,7 @@ fn td_divmod_method(args: &[i64]) -> i64 {
         return value::NOT_IMPLEMENTED;
     };
     if divisor.0 == 0 {
-        return exc::raise_with_message(ZERO_DIVISION_ERROR, "integer division or modulo by zero");
+        return exc::raise_with_message(ZERO_DIVISION_ERROR, "division by zero");
     }
     let (quotient, remainder) = py_divmod(receiver.0, divisor.0);
     let remainder = match delta_from_total(remainder) {

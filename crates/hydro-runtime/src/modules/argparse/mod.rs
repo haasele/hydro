@@ -2431,14 +2431,18 @@ fn is_boolean_optional_class(value: i64) -> bool {
         return false;
     }
     // Only the module's own class, not an unrelated user class of the same
-    // name: the cached class is the `argparse` module constant.
+    // name: the cached class is the `argparse` module constant. Check the
+    // identity first: native classes carry no `__module__` attribute, so the
+    // attribute read below would otherwise reject the module's own class.
+    if value == cached_module_class("BooleanOptionalAction") {
+        return true;
+    }
     let module = crate::core::methods::getattr(value, b"__module__".as_ptr(), 10);
     if exc::pending() {
         exc::clear();
         return false;
     }
     value::as_str(module) == Some("argparse")
-        || value == cached_module_class("BooleanOptionalAction")
 }
 
 /// CPython's `getattr(action.type, '__name__', repr(action.type))` spelling

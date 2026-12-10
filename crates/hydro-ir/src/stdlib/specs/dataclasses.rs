@@ -66,6 +66,9 @@ pub static DATACLASSES: ModuleSpec = ModuleSpec {
         c("Field", Type::Any),
         // `MISSING`: the sentinel omitted `field()` settings carry.
         c("MISSING", Type::Any),
+        // `KW_ONLY`: the pseudo-field annotation that marks the following
+        // dataclass fields keyword-only.
+        c("KW_ONLY", Type::Any),
         c("_HAS_DEFAULT_FACTORY", Type::Any),
     ],
 };

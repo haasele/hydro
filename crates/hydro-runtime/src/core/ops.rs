@@ -861,7 +861,28 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
     let class = value::instance_class_value(instance)?;
     match value::class_lookup(class, name)? {
         value::ClassEntry::Method(MethodKind::Normal, function) => {
-            Some(builtins::call(function, args.len(), args.as_ptr()))
+            // A native method with a declared signature and a full-argv entry
+            // (`TypeVar.__or__`, for one) is bound by the same user-method
+            // binder as a generated method. Reaching it through
+            // `builtins::call` would dispatch by its module/name pair and
+            // require a module-level spec entry that operator-only slots do
+            // not have.
+            if !value::function_signature(function).is_empty()
+                && value::function_full_entry(function) != 0
+            {
+                let rest = args.get(1..).unwrap_or_default();
+                Some(crate::core::methods::call_user_method(
+                    instance,
+                    class,
+                    MethodKind::Normal,
+                    function,
+                    name,
+                    rest,
+                    &[],
+                ))
+            } else {
+                Some(builtins::call(function, args.len(), args.as_ptr()))
+            }
         }
         // A runtime class assignment (`C.__lt__ = fn`, which is how
         // `functools.total_ordering` installs the derived comparisons) lands in
@@ -1283,7 +1304,7 @@ fn floor_div(a: i64, b: i64) -> i64 {
     match (value::num_of(a), value::num_of(b)) {
         (Some(Num::Int(p)), Some(Num::Int(q))) => {
             if q == 0 {
-                return zero_div("integer division or modulo by zero");
+                return zero_div("division by zero");
             }
             let (Some(quo), Some(rem)) = (p.checked_div(q), p.checked_rem(q)) else {
                 // `i64::MIN / -1` is the one truncated case that does not fit;
@@ -1304,7 +1325,7 @@ fn floor_div(a: i64, b: i64) -> i64 {
         (Some(x), Some(y)) => {
             let denom = to_f64(y);
             if denom == 0.0 {
-                return zero_div("integer division or modulo by zero");
+                return zero_div("division by zero");
             }
             value::float_new((to_f64(x) / denom).floor())
         }
@@ -1328,7 +1349,7 @@ fn modulo(a: i64, b: i64) -> i64 {
     match (value::num_of(a), value::num_of(b)) {
         (Some(Num::Int(p)), Some(Num::Int(q))) => {
             if q == 0 {
-                return zero_div("integer modulo by zero");
+                return zero_div("division by zero");
             }
             let Some(rem) = p.checked_rem(q) else {
                 // `i64::MIN % -1` is zero although the primitive overflows.
@@ -1347,7 +1368,7 @@ fn modulo(a: i64, b: i64) -> i64 {
         (Some(x), Some(y)) => {
             let denom = to_f64(y);
             if denom == 0.0 {
-                return zero_div("integer modulo by zero");
+                return zero_div("division by zero");
             }
             let mut rem = to_f64(x) % denom;
             if rem != 0.0 && ((rem < 0.0) != (denom < 0.0)) {
@@ -1565,7 +1586,7 @@ fn big_floor_div(a: i64, b: i64) -> i64 {
     match (big_operand(a), big_operand(b)) {
         (Some(BigOperand::Int(p)), Some(BigOperand::Int(q))) => {
             if q.sign() == Sign::NoSign {
-                return zero_div("integer division or modulo by zero");
+                return zero_div("division by zero");
             }
             let (quotient, _) = integer_floor_divmod(&p, &q);
             value::bigint_new(quotient)
@@ -1575,7 +1596,7 @@ fn big_floor_div(a: i64, b: i64) -> i64 {
                 return float_overflow();
             };
             if denominator == 0.0 {
-                return zero_div("integer division or modulo by zero");
+                return zero_div("division by zero");
             }
             let Some(numerator) = big_operand_to_f64(&x) else {
                 return float_overflow();
@@ -1590,7 +1611,7 @@ fn big_modulo(a: i64, b: i64) -> i64 {
     match (big_operand(a), big_operand(b)) {
         (Some(BigOperand::Int(p)), Some(BigOperand::Int(q))) => {
             if q.sign() == Sign::NoSign {
-                return zero_div("integer modulo by zero");
+                return zero_div("division by zero");
             }
             let (_, remainder) = integer_floor_divmod(&p, &q);
             value::bigint_new(remainder)
@@ -1600,7 +1621,7 @@ fn big_modulo(a: i64, b: i64) -> i64 {
                 return float_overflow();
             };
             if denominator == 0.0 {
-                return zero_div("integer modulo by zero");
+                return zero_div("division by zero");
             }
             let Some(numerator) = big_operand_to_f64(&x) else {
                 return float_overflow();
@@ -2334,11 +2355,11 @@ mod tests {
 
         exc::init();
         binop(OP_FLOOR_DIV, int(1), int(0));
-        assert_eq!(pending_message(), "integer division or modulo by zero");
+        assert_eq!(pending_message(), "division by zero");
 
         exc::init();
         binop(OP_MOD, int(1), int(0));
-        assert_eq!(pending_message(), "integer modulo by zero");
+        assert_eq!(pending_message(), "division by zero");
     }
 
     #[test]
@@ -3285,10 +3306,10 @@ mod tests {
 
         exc::init();
         assert_eq!(binop(OP_FLOOR_DIV, positive, int(0)), NONE);
-        assert_eq!(pending_message(), "integer division or modulo by zero");
+        assert_eq!(pending_message(), "division by zero");
         exc::init();
         assert_eq!(binop(OP_MOD, positive, int(0)), NONE);
-        assert_eq!(pending_message(), "integer modulo by zero");
+        assert_eq!(pending_message(), "division by zero");
     }
 
     #[test]

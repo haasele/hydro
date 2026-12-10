@@ -851,6 +851,9 @@ struct DataclassField<'a> {
     name: &'a str,
     ty: Ty,
     default: FieldDefault<'a>,
+    /// `dataclasses.KW_ONLY` appeared before this field, so the synthesized
+    /// `__init__` accepts it by keyword only.
+    kw_only: bool,
 }
 
 /// The `@dataclass(...)` keyword arguments that change compile-time synthesis.
@@ -8191,6 +8194,9 @@ impl<'a> Lowerer<'a> {
         let mut fields: Vec<DataclassField<'s>> = Vec::new();
         let mut attributes: Vec<(String, usize)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+        // `_: dataclasses.KW_ONLY` switches the following dataclass fields to
+        // keyword-only parameters; the sentinel itself is never a field.
+        let mut kw_only = false;
         // A class registered from inside a function or a class method carries
         // captures, and a method with a generic decorator needs its decorated
         // value built at runtime: both shapes execute the class body through
@@ -8208,6 +8214,10 @@ impl<'a> Lowerer<'a> {
                         continue;
                     };
                     let field = target.id.to_string();
+                    if is_dataclass && self.is_kw_only_annotation(&ann.annotation) {
+                        kw_only = true;
+                        continue;
+                    }
                     if !seen.insert(field.clone()) {
                         continue;
                     }
@@ -8229,6 +8239,7 @@ impl<'a> Lowerer<'a> {
                         name: target.id.as_str(),
                         ty,
                         default,
+                        kw_only,
                     });
                 }
                 continue;
@@ -8262,6 +8273,10 @@ impl<'a> Lowerer<'a> {
                     continue;
                 };
                 let field = target.id.to_string();
+                if is_dataclass && self.is_kw_only_annotation(&ann.annotation) {
+                    kw_only = true;
+                    continue;
+                }
                 if !seen.insert(field.clone()) {
                     self.error_at_code(
                         target.range,
@@ -8290,6 +8305,7 @@ impl<'a> Lowerer<'a> {
                         name: target.id.as_str(),
                         ty,
                         default,
+                        kw_only,
                     });
                 }
                 if ann.value.is_some() {
@@ -8701,6 +8717,33 @@ impl<'a> Lowerer<'a> {
         options
     }
 
+    /// Whether `ann` is the `dataclasses.KW_ONLY` pseudo-field annotation
+    /// (`_: KW_ONLY`), imported directly or through the module alias.
+    /// Dataclasses after it become keyword-only `__init__` parameters.
+    fn is_kw_only_annotation(&self, ann: &ast::Expr) -> bool {
+        match ann {
+            ast::Expr::Name(name) => {
+                self.imported_constants
+                    .get(name.id.as_str())
+                    .is_some_and(|(module, constant)| {
+                        module.name == "dataclasses" && constant.name == "KW_ONLY"
+                    })
+            }
+            ast::Expr::Attribute(attr) => {
+                if attr.attr.as_str() != "KW_ONLY" {
+                    return false;
+                }
+                let ast::Expr::Name(module) = &*attr.value else {
+                    return false;
+                };
+                self.module_aliases
+                    .get(module.id.as_str())
+                    .is_some_and(|spec| spec.name == "dataclasses")
+            }
+            _ => false,
+        }
+    }
+
     /// Whether an annotation is `ClassVar[...]` (or `typing.ClassVar[...]`).
     ///
     /// `ClassVar` declares a class attribute, not a dataclass field, so it
@@ -8873,6 +8916,7 @@ impl<'a> Lowerer<'a> {
     ) -> HExpr {
         let mut seen: HashSet<String> = HashSet::new();
         let mut pairs: Vec<(HExpr, HExpr)> = Vec::new();
+        let mut kw_only = false;
         for stmt in &s.body {
             let ast::Stmt::AnnAssign(ann) = stmt else {
                 continue;
@@ -8881,11 +8925,26 @@ impl<'a> Lowerer<'a> {
                 continue;
             };
             let field = target.id.to_string();
+            if self.is_kw_only_annotation(&ann.annotation) {
+                kw_only = true;
+                continue;
+            }
             if !seen.insert(field.clone()) || self.is_classvar_annotation(&ann.annotation) {
                 continue;
             }
             let (field_line, field_col) = self.span(ann.range);
             let mut keywords: Vec<(String, HExpr)> = Vec::new();
+            if kw_only {
+                keywords.push((
+                    "kw_only".to_string(),
+                    HExpr {
+                        kind: HExprKind::Const(Const::Bool(true)),
+                        ty: Ty::Concrete(Type::Bool),
+                        line: field_line,
+                        col: field_col,
+                    },
+                ));
+            }
             if let Some(value) = ann.value.as_deref() {
                 // The default value of a `field(...)` marker is its
                 // `default`/`default_factory` argument; every other value is
@@ -9016,7 +9075,11 @@ impl<'a> Lowerer<'a> {
                 declared: true,
                 default,
                 default_expr: None,
-                kind: ParamKind::Positional,
+                kind: if field.kw_only {
+                    ParamKind::KwOnly
+                } else {
+                    ParamKind::Positional
+                },
             });
             locals.push(HLocal {
                 name: field.name.to_string(),
@@ -13651,6 +13714,10 @@ impl<'a> Lowerer<'a> {
                 scope.insert("__module__".to_string(), module_value.clone());
                 scope.insert("__qualname__".to_string(), qualname_value.clone());
             }
+            // A later class-body expression that reads an earlier attribute
+            // must observe the value the body bound. The scope stores the
+            // initializer expression, so an inline value would be lowered
+            // again at the read (`x = make(); y = x` would call `make` twice).
             // A chained assignment (`a = b = value`) shares one right-hand
             // side among several names and an unpacking target (`a, b =
             // value`) splits it, so one statement publishes several
@@ -13658,11 +13725,13 @@ impl<'a> Lowerer<'a> {
             // hidden local, in declaration order, so each right-hand side runs
             // exactly once (before the class statement runs) and the class
             // statement only publishes the parked values. Without one of
-            // those shapes the values stay inline in the class statement.
-            let parked = plan
-                .attributes
-                .iter()
-                .any(|(attribute, _)| method_default_names.contains(attribute))
+            // those shapes — and with no later class-body read of an earlier
+            // attribute — the values stay inline in the class statement.
+            let parked = class_body_reads_earlier_attribute(&s.body)
+                || plan
+                    .attributes
+                    .iter()
+                    .any(|(attribute, _)| method_default_names.contains(attribute))
                 || plan
                     .attributes
                     .windows(2)
@@ -13969,6 +14038,10 @@ impl<'a> Lowerer<'a> {
 
     /// Park one class-attribute value in a hidden local when the body evaluates
     /// its attributes ahead of the class statement (see [`Self::lower_static_class_def`]).
+    ///
+    /// A literal scalar or a function reference is already the value a later
+    /// class-body read expects, so reusing the expression does not run
+    /// anything twice and it can stay inline.
     fn park_class_attribute(
         &mut self,
         value: HExpr,
@@ -13978,7 +14051,7 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) -> HExpr {
-        if !parked {
+        if !parked || class_attribute_value_is_stable(&value) {
             return value;
         }
         let (temp, temp_ref) = self.hidden_temp(fs, "$classattr", Type::Any);
@@ -18121,8 +18194,148 @@ impl<'a> Lowerer<'a> {
     /// result re-raises the original exception through a bare `raise`. An
     /// exception raised by `__exit__` itself replaces the in-flight one, and
     /// the `$wexc` guard then keeps the `finally` arm from calling it twice.
-    /// Hydro has no traceback objects, so the third argument is `None`.
-    /// Managers stack inside out.
+    /// The third argument is the handled exception's `__traceback__`, like
+    /// CPython. Managers stack inside out.
+    /// Emits CPython 3.14's missing-protocol-method check for one `with` item.
+    ///
+    /// CPython resolves `__exit__` before `__enter__`, so an object lacking
+    /// both reports the missing exit method. The runtime's ordinary method
+    /// dispatch would report `AttributeError`; the protocol method lookup
+    /// reports `TypeError` with this exact message instead.
+    fn with_protocol_guard(
+        &mut self,
+        receiver: &HExpr,
+        known: &'static str,
+        protocol: &'static str,
+        suggestion: Option<(&'static str, &'static str)>,
+        line: u32,
+        col: u32,
+    ) -> HStmt {
+        let check = |name: &'static str| HExpr {
+            kind: HExprKind::ModuleCall {
+                module: "builtins".to_string(),
+                function: "hasattr".to_string(),
+                args: vec![
+                    receiver.clone(),
+                    HExpr {
+                        kind: HExprKind::Const(Const::Str(name.to_string())),
+                        ty: Ty::Concrete(Type::Str),
+                        line,
+                        col,
+                    },
+                ],
+                keywords: Vec::new(),
+            },
+            ty: Ty::Concrete(Type::Bool),
+            line,
+            col,
+        };
+        let missing = self.not_expr(check(known), line, col);
+        let type_value = HExpr {
+            kind: HExprKind::Call {
+                callee: Callee::Builtin(Builtin::Type),
+                args: vec![receiver.clone()],
+            },
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        };
+        let raise = |message: HExpr| HStmt {
+            kind: HStmtKind::Raise {
+                exc: None,
+                msg: Some(HExpr {
+                    kind: HExprKind::IndirectCall {
+                        callee: Box::new(HExpr {
+                            kind: HExprKind::ExceptionClass(ExcKind::TypeError),
+                            ty: Ty::Concrete(Type::Any),
+                            line,
+                            col,
+                        }),
+                        args: vec![message],
+                        star: None,
+                    },
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                }),
+                cause: None,
+            },
+            line,
+            col,
+        };
+        let plain = self.with_protocol_message(&type_value, protocol, known, "", line, col);
+        let then_body = match suggestion {
+            Some((other, suffix)) => {
+                let suggested =
+                    self.with_protocol_message(&type_value, protocol, known, suffix, line, col);
+                vec![HStmt {
+                    kind: HStmtKind::If {
+                        cond: check(other),
+                        then_body: vec![raise(suggested)],
+                        else_body: vec![raise(plain)],
+                    },
+                    line,
+                    col,
+                }]
+            }
+            None => vec![raise(plain)],
+        };
+        HStmt {
+            kind: HStmtKind::If {
+                cond: missing,
+                then_body,
+                else_body: Vec::new(),
+            },
+            line,
+            col,
+        }
+    }
+
+    /// `'<type name>' object does not support the <protocol> (missed <known>
+    /// method)` plus the optional CPython "did you mean" suggestion.
+    fn with_protocol_message(
+        &mut self,
+        type_value: &HExpr,
+        protocol: &'static str,
+        known: &'static str,
+        suffix: &'static str,
+        line: u32,
+        col: u32,
+    ) -> HExpr {
+        let text = |value: &str| HExpr {
+            kind: HExprKind::Const(Const::Str(value.to_string())),
+            ty: Ty::Concrete(Type::Str),
+            line,
+            col,
+        };
+        let mut parts = vec![
+            text("'"),
+            self.getattr_expr(type_value.clone(), "__name__", line, col),
+            text("' object does not support the "),
+            text(protocol),
+            text(" (missed "),
+            text(known),
+            text(" method)"),
+        ];
+        if !suffix.is_empty() {
+            parts.push(text(suffix));
+        }
+        let mut message = parts.remove(0);
+        for part in parts {
+            message = HExpr {
+                kind: HExprKind::Bin {
+                    op: BinOp::Add,
+                    lhs: Box::new(message),
+                    rhs: Box::new(part),
+                },
+                ty: Ty::Concrete(Type::Str),
+                line,
+                col,
+            };
+        }
+        message
+    }
+
     fn lower_with_items(
         &mut self,
         items: &[ast::WithItem],
@@ -18165,6 +18378,26 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             });
+            // CPython checks `__exit__` first, then `__enter__`, and reports a
+            // TypeError instead of the raw attribute lookup failure.
+            const ASYNC_HINT: &str = " but it supports the asynchronous context manager protocol. \
+                 Did you mean to use 'async with'?";
+            prelude.push(self.with_protocol_guard(
+                &temp_ref,
+                "__exit__",
+                "context manager protocol",
+                Some(("__aexit__", ASYNC_HINT)),
+                line,
+                col,
+            ));
+            prelude.push(self.with_protocol_guard(
+                &temp_ref,
+                "__enter__",
+                "context manager protocol",
+                Some(("__aenter__", ASYNC_HINT)),
+                line,
+                col,
+            ));
             // `with EXPR:` calls `__enter__()` even without an `as` target;
             // the result is bound to the target when one is given.
             let enter = self.method_call_expr(temp_ref, "__enter__", Vec::new(), line, col);
@@ -18184,7 +18417,10 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             };
-            let exit_exc_none = self.none_expr(line, col);
+            // CPython passes the exception's traceback as `__exit__`'s third
+            // argument; the runtime materialises `__traceback__` at handler
+            // entry, so the same object the program observes is forwarded.
+            let exit_traceback = self.getattr_expr(exc_ref.clone(), "__traceback__", line, col);
             let exit_recv = HExpr {
                 kind: HExprKind::Local(temp),
                 ty: Ty::Concrete(Type::Any),
@@ -18194,7 +18430,7 @@ impl<'a> Lowerer<'a> {
             let exit_with_exc = self.method_call_expr(
                 exit_recv,
                 "__exit__",
-                vec![exc_type, exc_ref.clone(), exit_exc_none],
+                vec![exc_type, exc_ref.clone(), exit_traceback],
                 line,
                 col,
             );
@@ -18495,8 +18731,8 @@ impl<'a> Lowerer<'a> {
     /// `__aexit__`. The `finally` arm covers normal completion, `break`,
     /// `continue` and `return`, so exactly one `__aexit__` call happens on
     /// every path. A truthy result suppresses the body exception. Managers
-    /// stack inside out. Hydro has no traceback objects, so `__aexit__` receives
-    /// `None` as its third argument.
+    /// stack inside out; `__aexit__` receives the handled exception's
+    /// `__traceback__` as its third argument.
     fn lower_async_with(
         &mut self,
         s: &ast::StmtAsyncWith,
@@ -18545,6 +18781,24 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             });
+            const SYNC_HINT: &str = " but it supports the context manager protocol. \
+                 Did you mean to use 'with'?";
+            prelude.push(self.with_protocol_guard(
+                &temp_ref,
+                "__aexit__",
+                "asynchronous context manager protocol",
+                Some(("__exit__", SYNC_HINT)),
+                line,
+                col,
+            ));
+            prelude.push(self.with_protocol_guard(
+                &temp_ref,
+                "__aenter__",
+                "asynchronous context manager protocol",
+                Some(("__enter__", SYNC_HINT)),
+                line,
+                col,
+            ));
             let enter = self.method_call_expr(temp_ref, "__aenter__", Vec::new(), line, col);
             let enter = self.await_expr(enter, line, col);
             if let Some(stmt) =
@@ -18564,7 +18818,8 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             };
-            let exit_exc_none = self.none_expr(line, col);
+            // `async with` forwards the traceback exactly like the sync form.
+            let exit_traceback = self.getattr_expr(exc_ref.clone(), "__traceback__", line, col);
             let exit_recv = HExpr {
                 kind: HExprKind::Local(temp),
                 ty: Ty::Concrete(Type::Any),
@@ -18574,7 +18829,7 @@ impl<'a> Lowerer<'a> {
             let exit_with_exc = self.method_call_expr(
                 exit_recv,
                 "__aexit__",
-                vec![exc_type, exc_ref.clone(), exit_exc_none],
+                vec![exc_type, exc_ref.clone(), exit_traceback],
                 line,
                 col,
             );
@@ -22642,7 +22897,23 @@ impl<'a> Lowerer<'a> {
             }
             let spec = stdlib::function("builtins", name)
                 .expect("attribute-only builtins are declared in the builtins table");
-            if !fs.is_module && self.module_arguments_defers_to_runtime(spec, call) {
+            // CPython compiles a call with the wrong arity and raises
+            // `TypeError` when it runs (`anext()`, `aiter()`, ... appear in
+            // official tests inside `assertRaises`). Lower an invalid shape
+            // as a first-class callee so the runtime binder reports it.
+            let positional = call.args.len();
+            // `setattr`/`delattr`/`pow`/`aiter`/`anext` are positional-only at
+            // the C level: their keyword names are not parameters, so an
+            // invalid keyword must reach the runtime binder and raise there
+            // (the call may sit inside an `assertRaises` block).
+            let keywords_invalid =
+                !call.keywords.is_empty() && spec.params.is_empty() && !spec.dynamic_keywords;
+            let arity_invalid = positional > spec.max_args
+                || (positional < spec.min_args && call.keywords.is_empty())
+                || keywords_invalid;
+            if arity_invalid
+                || (!fs.is_module && self.module_arguments_defers_to_runtime(spec, call))
+            {
                 let (callee_line, callee_col) = self.span(call.func.range());
                 let callee = HExpr {
                     kind: HExprKind::ModuleAttr {
@@ -25284,7 +25555,10 @@ fn builtin_by_name(name: &str) -> Option<Builtin> {
 /// it is the only builtin with a three-argument form whose last parameter
 /// defaults to `None`.
 fn is_attribute_only_builtin(name: &str) -> bool {
-    matches!(name, "setattr" | "delattr" | "pow")
+    // `aiter`/`anext` are the CPython 3.10 async builtins: they have no
+    // `Builtin` variant of their own, so they resolve through the `builtins`
+    // module table like the older attribute-only entries.
+    matches!(name, "setattr" | "delattr" | "pow" | "aiter" | "anext")
 }
 
 /// Whether `builtin` names a Python type object (`int`, `tuple`, `type`, ...)
@@ -25563,6 +25837,81 @@ fn class_body_needs_namespace(body: &[ast::Stmt]) -> bool {
         ast::Stmt::FunctionDef(_) | ast::Stmt::AsyncFunctionDef(_) => false,
         _ => true,
     })
+}
+
+/// Whether a static class body reads a name it bound earlier.
+///
+/// CPython runs the class body against a namespace mapping, so a later
+/// expression observes the value an earlier assignment stored. The static plan
+/// lowers body expressions ahead of the class statement and keeps the
+/// initializer expression in the class-attribute scope; a read would lower it
+/// again (`x = make(); y = x` would call `make` twice). Detecting the shape
+/// makes [`Lowerer::lower_static_class_def`] park those values in hidden
+/// locals instead.
+///
+/// Only plain and annotated assignments bind attributes whose value the plan
+/// keeps as an initializer expression; a method definition stays a function
+/// reference, which repeating is harmless.
+fn class_body_reads_earlier_attribute(body: &[ast::Stmt]) -> bool {
+    let mut bound: HashSet<String> = HashSet::new();
+    for stmt in body {
+        match stmt {
+            ast::Stmt::Assign(assign) => {
+                if class_body_expr_reads_bound(&assign.value, &bound) {
+                    return true;
+                }
+                for target in &assign.targets {
+                    collect_target_bound_names(target, &mut bound);
+                }
+            }
+            ast::Stmt::AnnAssign(assign) => {
+                if class_body_expr_reads_bound(&assign.annotation, &bound) {
+                    return true;
+                }
+                if let Some(value) = assign.value.as_deref() {
+                    if class_body_expr_reads_bound(value, &bound) {
+                        return true;
+                    }
+                    collect_target_bound_names(&assign.target, &mut bound);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `expr` reads one of the names in `bound`.
+fn class_body_expr_reads_bound(expr: &ast::Expr, bound: &HashSet<String>) -> bool {
+    if bound.is_empty() {
+        return false;
+    }
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    walk_free_expr(expr, &HashSet::new(), &mut names, &mut seen);
+    names.iter().any(|name| bound.contains(name))
+}
+
+/// Whether re-lowering `value` yields the same class-body value instead of
+/// running an expression again: a scalar literal or a function reference. A
+/// module lookup, a string/bytes literal and a tuple literal can observe or
+/// identity-compare a fresh object, so they are parked like any other
+/// expression.
+fn class_attribute_value_is_stable(value: &HExpr) -> bool {
+    match &value.kind {
+        HExprKind::Const(
+            Const::Int(_)
+            | Const::BigInt(_)
+            | Const::Float(_)
+            | Const::Complex { .. }
+            | Const::Bool(_)
+            | Const::None
+            | Const::NotImplemented
+            | Const::Ellipsis,
+        ) => true,
+        HExprKind::FunctionRef(_) => true,
+        _ => false,
+    }
 }
 
 /// Whether an assignment target binds only class-attribute names: a name, or

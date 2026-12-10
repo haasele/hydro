@@ -36,5 +36,8 @@ pub static _TESTCAPI: ModuleSpec = ModuleSpec {
         c("ULLONG_MAX", Type::Int),
         c("PY_SSIZE_T_MIN", Type::Int),
         c("PY_SSIZE_T_MAX", Type::Int),
+        // `test_coroutines`' custom awaitable: instances wrap one object and
+        // return it from `__await__()`.
+        c("awaitType", Type::Any),
     ],
 };

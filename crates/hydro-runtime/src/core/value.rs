@@ -9285,6 +9285,10 @@ pub(crate) fn function_module(function: i64) -> Option<i64> {
     // helpers (for example `plistlib.ParserCreate`) from module APIs.
     match &func.body {
         FunctionBody::Native { module, .. } => Some(str_alloc((*module).to_string())),
+        // Compiler builtins (`enumerate`, `zip`, `map`, `property`, ...) are
+        // functions to Hydro but types to CPython; either way they are defined
+        // by the `builtins` module and report it as `__module__`.
+        FunctionBody::Builtin(_) => Some(str_alloc("builtins".to_string())),
         _ => None,
     }
 }
@@ -11139,6 +11143,16 @@ fn instance_truthy(v: i64, class: i64) -> bool {
             return length > 0;
         }
     }
+    // A builtin-container subclass with no user `__bool__`/`__len__` answers
+    // through the base container's length (`class S(list); bool(S())` is
+    // False). The list base has no materialised `__len__` method, so the
+    // payload decides here.
+    if let Some(items) = container_payload_of(v, KIND_LIST).and_then(as_list) {
+        return !items.is_empty();
+    }
+    if let Some(items) = container_payload_of(v, KIND_TUPLE).and_then(as_tuple) {
+        return !items.is_empty();
+    }
     true
 }
 
@@ -11347,10 +11361,12 @@ fn fiber_repr(state: &crate::fiber::FiberState) -> String {
         crate::fiber::FiberKind::Coroutine => ("coroutine", "<coroutine object>"),
         crate::fiber::FiberKind::AsyncGenerator => ("async_generator", "<async_generator object>"),
     };
+    // The address is fixed at `0x0` (like code/frame reprs in this runtime) so
+    // output stays deterministic; doctests match it after an ellipsis.
     if state.name.is_empty() {
-        fallback.to_string()
+        format!("{fallback} at 0x0")
     } else {
-        format!("<{} object {}>", kind, state.name)
+        format!("<{} object {} at 0x0>", kind, state.name)
     }
 }
 

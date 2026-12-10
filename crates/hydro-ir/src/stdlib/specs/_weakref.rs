@@ -23,6 +23,7 @@ pub static _WEAKREF: ModuleSpec = ModuleSpec {
         f("_weakref_proxy_eq", 2, 2, Type::Bool),
         f("_weakref_proxy_ne", 2, 2, Type::Bool),
         f("_weakref_proxy_repr", 1, 1, Type::Str),
+        f("_weakref_proxy_iter", 1, 1, Type::Any),
         f("_weakref_proxy_call", 1, usize::MAX, Type::Any),
     ],
     constants: &[

@@ -236,10 +236,15 @@ pub static BUILTINS: ModuleSpec = ModuleSpec {
         c("ReferenceError", Type::Any),
         c("ResourceWarning", Type::Any),
         c("RuntimeError", Type::Any),
+        // 3.13: raised when finalization allocates objects at interpreter exit.
+        c("PythonFinalizationError", Type::Any),
         c("RuntimeWarning", Type::Any),
         c("StopAsyncIteration", Type::Any),
         c("StopIteration", Type::Any),
         c("SyntaxError", Type::Any),
+        // 3.14: `compile()`'s private SyntaxError subclass for unfinished
+        // source; `codeop` catches it as a bare builtins name.
+        c("_IncompleteInputError", Type::Any),
         c("SyntaxWarning", Type::Any),
         c("SystemError", Type::Any),
         c("SystemExit", Type::Any),

@@ -1249,6 +1249,10 @@ impl FrameData {
 struct State {
     file: Arc<String>,
     line: u32,
+    /// Synthetic frame name for raises with no generated activation (the
+    /// runtime-compiled interpreter). Generated code overrides it through the
+    /// activation stack.
+    frame: String,
     /// Active call activations, innermost last.
     frames: Vec<Activation>,
     /// Tagged heap pointer to the pending exception object, if any.
@@ -1318,10 +1322,39 @@ pub(crate) fn frame_depth() -> usize {
 
 pub(crate) fn set_file_ptr(ptr: *const u8, len: usize) {
     let file = Arc::new(decode_bytes(ptr, len));
-    STATE.with(|s| s.borrow_mut().file = file);
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        state.file = file;
+        // A generated frame is authoritative again; drop any interpreter
+        // name published by an earlier `exec` on this thread.
+        state.frame.clear();
+    });
+}
+
+/// Publishes a location for interpreter-executed code.
+///
+/// Unlike [`set_line`] this never touches the running activation: the
+/// interpreter's statements are not generated frames, so an enclosing compiled
+/// frame keeps its own line and the synthetic name stays authoritative until
+/// generated code reports a line again (see [`set_line`]).
+pub(crate) fn set_synthetic_location(file: &str, frame: &str, line: u32) {
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        if state.file.as_str() != file {
+            state.file = Arc::new(file.to_string());
+        }
+        if state.frame != frame {
+            state.frame.clear();
+            state.frame.push_str(frame);
+        }
+        state.line = line;
+    });
 }
 
 pub(crate) fn set_line(line: u32) {
+    // Generated code is about to run: the activation name is authoritative
+    // again, so an interpreter frame visited earlier cannot leak in.
+    STATE.with(|s| s.borrow_mut().frame.clear());
     STATE.with(|s| s.borrow_mut().line = line);
     with_frames(|frames| {
         if let Some(frame) = frames.last_mut() {
@@ -2010,7 +2043,13 @@ fn traceback_entry(next: i64, frame: i64, lineno: u32) -> i64 {
 /// 0 rather than inventing one.
 fn traceback_site_frame(data: &ExcData) -> i64 {
     value::frame_new(Arc::new(FrameData {
-        name: data.frame.clone(),
+        // Runtime-compiled module code has no generated activation name;
+        // CPython reports its module frame as `<module>`.
+        name: if data.frame.is_empty() {
+            "<module>".to_string()
+        } else {
+            data.frame.clone()
+        },
         module: Mutex::new(String::new()),
         file: data.file.clone(),
         first_line: AtomicU32::new(0),
@@ -2047,7 +2086,7 @@ fn traceback_of(exception: i64, data: &ExcData) -> i64 {
     if let Some(traceback) = explicit_traceback(exception) {
         return traceback;
     }
-    if data.frame.is_empty() {
+    if data.frame.is_empty() && data.file.is_empty() && data.line == 0 {
         return NONE;
     }
     let mut next = NONE;
@@ -2829,11 +2868,21 @@ fn current_location() -> (String, u32, String) {
         let state = s.borrow();
         ((*state.file).clone(), state.line)
     });
-    let frame = with_frames(|frames| {
+    let activation_frame = with_frames(|frames| {
         frames.last().map_or_else(String::new, |activation| {
             decode_bytes(activation.name, activation.name_len)
         })
     });
+    // The interpreter's published name wins: while `exec`/`compile` code runs
+    // there may still be an enclosing generated activation on the stack, and
+    // attributing the raise to that caller would misname the frame (and make
+    // the handler think the raise and the catch share an activation).
+    let synthetic = STATE.with(|s| s.borrow().frame.clone());
+    let frame = if synthetic.is_empty() {
+        activation_frame
+    } else {
+        synthetic
+    };
     (file, line, frame)
 }
 
