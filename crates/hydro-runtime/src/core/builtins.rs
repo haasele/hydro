@@ -492,12 +492,12 @@ pub(crate) fn to_int(v: i64) -> i64 {
         // `int()` truncates toward zero.
         return ops::int_result(f.trunc() as i64);
     }
-    if let Some(s) = value::as_str(v) {
-        return match value::parse_decimal_int(s.trim()) {
+    if let Some((text, display)) = int_literal_text(v) {
+        return match value::parse_decimal_int(text.trim()) {
             Some(n) => value::bigint_new(n),
             None => exc::raise_with_message(
                 VALUE_ERROR,
-                &format!("invalid literal for int() with base 10: '{s}'"),
+                &format!("invalid literal for int() with base 10: {display}"),
             ),
         };
     }
@@ -525,6 +525,25 @@ pub(crate) fn to_int(v: i64) -> i64 {
     )
 }
 
+/// The text operand of `int(string_or_bytes, base)` and the repr CPython
+/// embeds in `invalid literal` messages.
+///
+/// Bytes-like input must decode as UTF-8 to form digits; invalid UTF-8 is
+/// returned as empty text so the caller reports the `b'...'` repr as an
+/// invalid literal, exactly like CPython. A `bytearray` operand is formatted
+/// as `b'...'` too (CPython never prints `bytearray(...)` here).
+fn int_literal_text(v: i64) -> Option<(String, String)> {
+    if let Some(text) = value::as_str(v) {
+        return Some((text.to_string(), value::repr(v)));
+    }
+    let bytes = value::as_bytes(v)?;
+    let display = value::repr(value::bytes_new(bytes.to_vec()));
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some((text.to_string(), display)),
+        Err(_) => Some((String::new(), display)),
+    }
+}
+
 /// `int(string, base)` for an explicit base (2..36, or 0 with prefixes).
 fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
     if base_arg == NONE {
@@ -540,10 +559,10 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
         );
     };
     if base == 10 {
-        // An explicit base only accepts strings (CPython:
+        // An explicit base only accepts strings and bytes (CPython:
         // "int() can't convert non-string with explicit base"); in particular
         // it never runs the `__int__`/`__index__` protocol.
-        if value::as_str(value_arg).is_some() {
+        if int_literal_text(value_arg).is_some() {
             return to_int(value_arg);
         }
         return exc::raise_with_message(
@@ -554,7 +573,7 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
     if !(base == 0 || (2..=36).contains(&base)) {
         return exc::raise_with_message(VALUE_ERROR, "int() base must be >= 2 and <= 36, or 0");
     }
-    let Some(text) = value::as_str(value_arg) else {
+    let Some((text, display)) = int_literal_text(value_arg) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             "int() can't convert non-string with explicit base",
@@ -602,14 +621,14 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
     if digits.is_empty() {
         return exc::raise_with_message(
             VALUE_ERROR,
-            &format!("invalid literal for int() with base {base}: '{text}'"),
+            &format!("invalid literal for int() with base {base}: {display}"),
         );
     }
     for ch in digits.chars() {
         if ch.to_digit(radix).is_none() {
             return exc::raise_with_message(
                 VALUE_ERROR,
-                &format!("invalid literal for int() with base {base}: '{text}'"),
+                &format!("invalid literal for int() with base {base}: {display}"),
             );
         }
     }
@@ -619,7 +638,7 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
         Some(n) => value::bigint_new(n),
         None => exc::raise_with_message(
             VALUE_ERROR,
-            &format!("invalid literal for int() with base {base}: '{text}'"),
+            &format!("invalid literal for int() with base {base}: {display}"),
         ),
     }
 }
@@ -2643,6 +2662,59 @@ pub(crate) fn call_kw(
         if let Some(tag) = exc::exception_tag_of_class(class) {
             return instantiate_exception_kw(tag, &args, &keywords);
         }
+        // A user class derived from a native exception class constructs as a
+        // real exception payload in the positional path; the keyword path
+        // must do the same, or `raise TimeoutExpired(..., output=...)` fails
+        // with `TypeError: exceptions must derive from BaseException`.
+        // `BaseException.__new__` stores only the positional arguments, so the
+        // payload is built from `args`; the keywords go to the user
+        // `__init__` (subprocess.TimeoutExpired accepts `output`/`stderr`).
+        if let Some(tag) = value::exception_tag_of_derived_class(class) {
+            let payload = exc::exception_value_from_call(tag, &args, &[]);
+            if exc::pending() {
+                return NONE;
+            }
+            let Some(data) = value::exception_clone(payload) else {
+                return payload;
+            };
+            let instance = value::exc_instance_new(class, data);
+            let mut roots_source = Vec::with_capacity(1 + args.len() + keywords.len());
+            roots_source.push(instance);
+            roots_source.extend_from_slice(&args);
+            roots_source.extend(keywords.iter().map(|(_, item)| *item));
+            let roots = crate::heap::root_values(&roots_source);
+            let result = match value::class_member(class, "__init__") {
+                Some((kind, init))
+                    if !value::function_signature(init).is_empty()
+                        && value::function_full_entry(init) != 0 =>
+                {
+                    let _ = methods::call_user_method(
+                        instance, class, kind, init, "__init__", &args, &keywords,
+                    );
+                    if exc::pending() {
+                        NONE
+                    } else {
+                        instance
+                    }
+                }
+                // `BaseException.__init__` accepts no keywords; a user class
+                // without its own `__init__` inherits that contract, so name
+                // the class exactly like CPython instead of silently dropping
+                // the keyword arguments.
+                _ if !keywords.is_empty() => {
+                    let name = value::class_display_name(class)
+                        .unwrap_or("exception")
+                        .to_string();
+                    exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("{name}() takes no keyword arguments"),
+                    )
+                }
+                _ => instance,
+            };
+            crate::heap::release_roots(roots);
+            return result;
+        }
         // `functools.partial` is a real class value (its type checks and PEP
         // 604 union membership need one), so calling the value must still
         // build the partial function object rather than a blank instance.
@@ -3974,7 +4046,7 @@ fn instantiate_exception_kw(tag: u32, args: &[i64], keywords: &[(String, i64)]) 
         );
     }
     if args.len() > 1 {
-        return os_error_value(tag, args, keywords);
+        return exc::exception_value_from_os_call(tag, args, keywords);
     }
     let allowed = exc::exception_keyword_names(tag);
     for (name, _) in keywords {
@@ -4007,28 +4079,6 @@ fn instantiate_exception_kw(tag: u32, args: &[i64], keywords: &[(String, i64)]) 
         None => (String::new(), Vec::new()),
     };
     exc::exception_value_with_keywords(tag, &message, rendered_args, keywords.to_vec())
-}
-
-/// Builds `OSError(errno, strerror[, filename])` with CPython's rendered
-/// message (`[Errno 2] No such file: 'x'`). The raw arguments remain in
-/// `args`; the message is what `str(exception)` and tracebacks show.
-fn os_error_value(tag: u32, args: &[i64], keywords: &[(String, i64)]) -> i64 {
-    let rendered: Vec<String> = args
-        .iter()
-        .map(|argument| value::to_string(*argument))
-        .collect();
-    let message = match (value::as_integer(args[0]), value::as_str(args[1])) {
-        (Some(errno), Some(text)) => {
-            let mut message = format!("[Errno {errno}] {text}");
-            if let Some(filename) = args.get(2).copied().filter(|value| *value != NONE) {
-                message.push_str(": ");
-                message.push_str(&value::repr(filename));
-            }
-            message
-        }
-        _ => rendered.first().cloned().unwrap_or_default(),
-    };
-    exc::exception_value_with_keywords(tag, &message, rendered, keywords.to_vec())
 }
 
 /// Builds the native payload for a user-defined exception class.
@@ -8667,6 +8717,12 @@ fn instance_of(value: i64, class: i64) -> bool {
         let actual = crate::modules::io_file_class(file.class());
         return value::class_mro(actual).contains(&class);
     }
+    // The standard streams are `io.TextIOWrapper` objects over descriptor
+    // 0/1/2 (see `value::type_class`), so `isinstance(sys.stdin, io.TextIOBase)`
+    // walks the same `io` hierarchy.
+    if value::as_std_stream(value).is_some() {
+        return value::class_mro(value::type_class(value)).contains(&class);
+    }
     // An opaque extension handle is an instance of every Hydro class whose
     // base chain contains the extension type it was constructed from.
     if value::is_ext_object(value) && modules::extension::ext_object_is_hydro_subclass(value, class)
@@ -9556,6 +9612,34 @@ mod tests {
         assert_eq!(
             rendered(exc::pending_value()),
             "invalid literal for int() with base 10: '4x'"
+        );
+
+        // Bytes-like operands parse as ASCII text and report their `b'...'`
+        // repr in the invalid-literal message.
+        exc::init();
+        assert_eq!(
+            value::as_integer(to_int(value::bytes_new(b" 42 ".to_vec()))),
+            Some(42)
+        );
+        assert_eq!(
+            value::as_integer(to_int(value::bytearray_new(b"-7".to_vec()))),
+            Some(-7)
+        );
+        exc::init();
+        assert_eq!(to_int(value::bytes_new(b"4x".to_vec())), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(
+            rendered(exc::pending_value()),
+            "invalid literal for int() with base 10: b'4x'"
+        );
+        exc::init();
+        assert_eq!(
+            value::as_integer(to_int_base(value::bytes_new(b"0xa".to_vec()), int(16))),
+            Some(10)
+        );
+        assert_eq!(
+            value::as_integer(to_int_base(value::bytes_new(b"101".to_vec()), int(2))),
+            Some(5)
         );
 
         exc::init();
@@ -11463,6 +11547,131 @@ mod tests {
             pending_message(),
             "AttributeError() got an unexpected keyword argument 'foo'"
         );
+        exc::init();
+    }
+
+    #[test]
+    fn derived_exception_keyword_constructors_keep_the_payload() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        // `class TimeoutExpired(Exception): def __init__(
+        //      self, cmd, timeout, *, output=None): self.seen = output`
+        // The signature-declared trampoline records the bound keyword on the
+        // instance, proving the keyword reached the user `__init__` while the
+        // positional arguments became the exception payload.
+        extern "C" fn init_probe(argv: *const i64) -> i64 {
+            // SAFETY: a signature-declared trampoline receives one slot per
+            // parameter (self, cmd, timeout, output).
+            let slots = unsafe { std::slice::from_raw_parts(argv, 4) };
+            methods::setattr(slots[0], b"seen".as_ptr(), 4, slots[3]);
+            NONE
+        }
+        let init = value::function_new(init_probe as *const () as usize, 4, "__init__".to_string());
+        value::function_set_signature(
+            init,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "cmd".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "timeout".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "output".to_string(),
+                    kind: ParamKind::KwOnly,
+                    default: Some(NONE),
+                },
+            ],
+        );
+        value::function_set_full_entry(init, init_probe as *const () as usize);
+        let class = value::class_new(
+            "TimeoutExpired".to_string(),
+            exc::exception_class(exc::EXCEPTION),
+            vec![("__init__".to_string(), init)],
+        );
+        let args = [string("cmd"), int(1)];
+        let output = string("out");
+        let pairs = [string("output"), output];
+        let instance = call_kw(class, args.len(), args.as_ptr(), 1, pairs.as_ptr());
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(getattr_builtin(instance, string("seen")), output);
+        // `BaseException.__new__` stores only the positional arguments.
+        assert_eq!(
+            rendered(getattr_builtin(instance, string("args"))),
+            "('cmd', 1)"
+        );
+        // The constructed value is a real exception payload: `raise` accepts
+        // it instead of reporting `exceptions must derive from BaseException`.
+        assert_eq!(exc::raise_value(instance), NONE);
+        assert_eq!(exc::pending_tag(), exc::EXCEPTION as i64);
+        assert_eq!(exc::pending_value(), instance);
+
+        // A derived class without its own `__init__` inherits
+        // `BaseException`'s no-keyword contract; the class is named, not the
+        // native base.
+        exc::init();
+        let inherited = value::class_new(
+            "Plain".to_string(),
+            exc::exception_class(exc::EXCEPTION),
+            Vec::new(),
+        );
+        let pairs = [string("foo"), int(1)];
+        assert_eq!(
+            call_kw(inherited, 0, std::ptr::null(), 1, pairs.as_ptr()),
+            NONE
+        );
+        assert_eq!(pending_message(), "Plain() takes no keyword arguments");
+        exc::init();
+    }
+
+    #[test]
+    fn exception_str_and_repr_use_user_subclass_overrides() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        // `class E(Exception): def __str__(self): return "custom-str"` plus a
+        // `__repr__` override; the default exception renderers must call them
+        // instead of formatting the stored message/arguments.
+        extern "C" fn custom_str(_argv: *const i64) -> i64 {
+            string("custom-str")
+        }
+        extern "C" fn custom_repr(_argv: *const i64) -> i64 {
+            string("custom-repr")
+        }
+        let method = |entry: extern "C" fn(*const i64) -> i64, name: &str| {
+            let function = value::function_new(entry as *const () as usize, 1, name.to_string());
+            value::function_set_signature(
+                function,
+                vec![value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                }],
+            );
+            value::function_set_full_entry(function, entry as *const () as usize);
+            function
+        };
+        let class = value::class_new(
+            "E".to_string(),
+            exc::exception_class(exc::EXCEPTION),
+            vec![
+                ("__str__".to_string(), method(custom_str, "__str__")),
+                ("__repr__".to_string(), method(custom_repr, "__repr__")),
+            ],
+        );
+        let args = [string("x")];
+        let instance = call(class, 1, args.as_ptr());
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(rendered(instance), "custom-str");
+        assert_eq!(value::repr(instance), "custom-repr");
         exc::init();
     }
 

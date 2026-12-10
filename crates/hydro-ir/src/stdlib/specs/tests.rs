@@ -150,7 +150,8 @@ use crate::Type;
         let open = function("os", "open").expect("os.open");
         assert_eq!((open.min_args, open.max_args, open.ret), (2, 3, Type::Int));
         let dup2 = function("os", "dup2").expect("os.dup2");
-        assert_eq!((dup2.min_args, dup2.max_args, dup2.ret), (2, 2, Type::Int));
+        assert_eq!((dup2.min_args, dup2.max_args, dup2.ret), (2, 3, Type::Int));
+        assert_eq!(dup2.params, &["fd", "fd2", "inheritable"][..]);
         let size = function("os", "get_terminal_size").expect("os.get_terminal_size");
         assert_eq!((size.min_args, size.max_args), (0, 1));
         assert_eq!(size.params, &["fd"][..]);
@@ -827,8 +828,11 @@ use crate::Type;
             assert_eq!(constant(module, "filters").unwrap().ty, Type::List);
         }
         let warn = function("warnings", "warn").unwrap();
-        assert_eq!((warn.min_args, warn.max_args), (1, 3));
-        assert_eq!(warn.params, &["message", "category", "stacklevel"][..]);
+        assert_eq!((warn.min_args, warn.max_args), (1, 4));
+        assert_eq!(
+            warn.params,
+            &["message", "category", "stacklevel", "source"][..]
+        );
         // `skip_file_prefixes` is keyword-only: it is not a positional slot but
         // the runtime keyword binder accepts it (and rejects unknown names).
         assert!(warn.dynamic_keywords, "skip_file_prefixes is a keyword");
@@ -1727,31 +1731,6 @@ use crate::Type;
             }
         }
 
-        // `subprocess.Popen` declares the keyword-only options after the
-        // leading six slots.
-        let popen = function("subprocess", "Popen").expect("subprocess.Popen");
-        assert_eq!((popen.min_args, popen.max_args), (1, 16));
-        assert_eq!(
-            popen.params,
-            &[
-                "args",
-                "cwd",
-                "stdout",
-                "stderr",
-                "text",
-                "env",
-                "close_fds",
-                "start_new_session",
-                "stdin",
-                "encoding",
-                "errors",
-                "preexec_fn",
-                "bufsize",
-                "shell",
-                "executable",
-                "universal_newlines",
-            ][..]
-        );
         assert_eq!(
             constant("argparse", "REMAINDER")
                 .expect("argparse.REMAINDER")

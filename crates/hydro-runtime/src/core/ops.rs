@@ -379,6 +379,16 @@ pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
                 Err(error) => exc::raise_with_message(error.tag, &error.message),
             };
         }
+        // `bytes % args` is the printf-style formatting over bytes: the
+        // template and the result are `bytes`. The template is copied out
+        // before any allocation can move or mutate it.
+        if let Some(template) = value::as_bytes(a) {
+            let template = template.to_vec();
+            return match crate::format::bytes_percent_format(&template, b) {
+                Ok(bytes) => value::bytes_new(bytes),
+                Err(error) => exc::raise_with_message(error.tag, &error.message),
+            };
+        }
     }
     // `Path / str` and `Path / Path` join paths instead of dividing; the
     // numeric operators below never apply to path objects.
@@ -2172,6 +2182,47 @@ mod tests {
     }
 
     #[test]
+    fn bytes_percent_formatting() {
+        exc::init();
+        let template = value::bytes_from_slice(b"'%s' %s");
+        let args = tuple(&[bytes(b"/x"), bytes(b"y")]);
+        let formatted = binop(OP_MOD, template, args);
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(value::as_bytes(formatted), Some(&b"'/x' y"[..]));
+
+        // A single bytes operand feeds the one conversion.
+        exc::init();
+        let formatted = binop(OP_MOD, value::bytes_from_slice(b"%d"), int(10));
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(value::as_bytes(formatted), Some(&b"10"[..]));
+
+        // A `str` argument is rejected by the bytes path.
+        exc::init();
+        binop(OP_MOD, value::bytes_from_slice(b"%s"), string("x"));
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "%b requires a bytes-like object, or an object that implements __bytes__, not 'str'"
+        );
+
+        // Wrong argument count.
+        exc::init();
+        binop(
+            OP_MOD,
+            value::bytes_from_slice(b"%s %s"),
+            tuple(&[bytes(b"a")]),
+        );
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(pending_message(), "not enough arguments for format string");
+
+        // The `str` path still produces a `str`.
+        exc::init();
+        let formatted = binop(OP_MOD, string("%s"), string("x"));
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(value::as_str(formatted), Some("x"));
+    }
+
+    #[test]
     fn division_by_zero_messages() {
         exc::init();
         let v = binop(OP_DIV, int(1), int(0));
@@ -2692,6 +2743,10 @@ mod tests {
 
     fn string(s: &str) -> i64 {
         value::str_from_bytes(s.as_bytes())
+    }
+
+    fn bytes(bytes: &[u8]) -> i64 {
+        value::bytes_from_slice(bytes)
     }
 
     fn list(items: &[i64]) -> i64 {

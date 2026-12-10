@@ -1192,7 +1192,7 @@ mod unix {
             let missing_text = missing.to_string_lossy().into_owned();
             let _ = std::fs::remove_file(&missing);
             with_roots(&[text(&missing_text)], "read_history_file");
-            assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+            assert_eq!(exc::pending_tag(), crate::exc::FILE_NOT_FOUND_ERROR as i64);
             exc::clear();
 
             call("set_history_length", &[text("x")]);

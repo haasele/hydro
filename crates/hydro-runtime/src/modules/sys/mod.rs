@@ -271,6 +271,9 @@ fn constant(name: &str) -> Option<i64> {
         // permanently empty (and identity-stable, like `sys.path`).
         "path_hooks" => Some(sys_path_hooks()),
         "argv" => Some(argv_list()),
+        // `sys.warnoptions`: warning filters from `PYTHONWARNINGS`, as a
+        // stable list so callers that inspect or restore it share identity.
+        "warnoptions" => Some(sys_warnoptions()),
         // Runtime module registry (identity-stable for repeated reads).
         "path" => Some(crate::modules::sys_path()),
         "path_importer_cache" => Some(crate::modules::sys_path_importer_cache()),
@@ -798,6 +801,28 @@ fn sys_path_hooks() -> i64 {
     let hooks = value::list_new(Vec::new());
     globals::registry_set(KEY, hooks);
     hooks
+}
+
+/// `sys.warnoptions`: the warning filter strings requested through
+/// `PYTHONWARNINGS`, split on commas. The cached list keeps CPython's stable
+/// identity and is an ordinary, mutable `list`.
+fn sys_warnoptions() -> i64 {
+    const KEY: &str = "sys.warnoptions";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let options = value::list_new(Vec::new());
+    if let Ok(configured) = std::env::var("PYTHONWARNINGS") {
+        for option in configured.split(',') {
+            if option.is_empty() {
+                continue;
+            }
+            let item = value::str_alloc(option.to_string());
+            container::list_append(options, item);
+        }
+    }
+    globals::registry_set(KEY, options);
+    options
 }
 
 /// Shared `sys.stdin`/`stdout`/`stderr` value.

@@ -65,6 +65,17 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         },
     ),
     (
+        "StringIO.__init__",
+        stdlib::FunctionSpec {
+            name: "StringIO.__init__",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::None,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
         "StringIO.write",
         stdlib::FunctionSpec {
             name: "StringIO.write",
@@ -203,6 +214,17 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
             min_args: 4,
             max_args: 4,
             ret: hydro_ir::Type::Bool,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BytesIO.__init__",
+        stdlib::FunctionSpec {
+            name: "BytesIO.__init__",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::None,
             params: &[],
             dynamic_keywords: false,
         },
@@ -489,6 +511,17 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
             min_args: 1,
             max_args: 1,
             ret: hydro_ir::Type::Bool,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "TextIOWrapper.fileno",
+        stdlib::FunctionSpec {
+            name: "TextIOWrapper.fileno",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Int,
             params: &[],
             dynamic_keywords: false,
         },

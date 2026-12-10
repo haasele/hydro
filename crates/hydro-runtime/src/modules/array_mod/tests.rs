@@ -360,3 +360,123 @@ fn module_constants() {
     assert_eq!(value::class_display_name(class), Some("array"));
     assert_eq!(constant("nope"), None);
 }
+
+#[test]
+fn class_method_native_names_resolve_to_their_specs() {
+    exc::init();
+    let class = array_class();
+    // (qualified native name, min args, max args), all including `self`.
+    let expected: &[(&str, usize, usize)] = &[
+        ("array.__init__", 1, 3),
+        ("array.append", 2, 2),
+        ("array.extend", 2, 2),
+        ("array.insert", 3, 3),
+        ("array.pop", 1, 2),
+        ("array.remove", 2, 2),
+        ("array.count", 2, 2),
+        ("array.index", 2, 4),
+        ("array.reverse", 1, 1),
+        ("array.tobytes", 1, 1),
+        ("array.frombytes", 2, 2),
+        ("array.tolist", 1, 1),
+        ("array.fromlist", 2, 2),
+        ("array.tounicode", 1, 1),
+        ("array.fromunicode", 2, 2),
+        ("array.buffer_info", 1, 1),
+        ("array.tofile", 2, 2),
+        ("array.fromfile", 3, 3),
+        ("array.byteswap", 1, 1),
+        ("array.__getitem__", 2, 2),
+        ("array.__setitem__", 3, 3),
+        ("array.__len__", 1, 1),
+        ("array.__iter__", 1, 1),
+        ("array.__contains__", 2, 2),
+        ("array.__repr__", 1, 1),
+        ("array.__eq__", 2, 2),
+        ("array.__ne__", 2, 2),
+        ("array.__lt__", 2, 2),
+        ("array.__le__", 2, 2),
+        ("array.__gt__", 2, 2),
+        ("array.__ge__", 2, 2),
+        ("array.__add__", 2, 2),
+        ("array.__mul__", 2, 2),
+        ("array.__rmul__", 2, 2),
+        ("array.__iadd__", 2, 2),
+        ("array.__imul__", 2, 2),
+        ("array.__copy__", 1, 1),
+        ("array.__deepcopy__", 2, 2),
+        ("array.__reduce_ex__", 2, 2),
+        ("array.__sizeof__", 1, 1),
+    ];
+    let mut seen = vec![false; expected.len()];
+    for (member, function) in value::class_namespace(class) {
+        let Some(function) = value::as_function(function) else {
+            continue;
+        };
+        let (module, native) = match &function.body {
+            value::FunctionBody::Native { module, name } => (*module, *name),
+            _ => continue,
+        };
+        assert_eq!(module, "array", "unexpected module for {member}");
+        let spec = super::specs::function_spec(native)
+            .unwrap_or_else(|| panic!("no supplemental spec for {native}"));
+        let index = expected
+            .iter()
+            .position(|(name, _, _)| *name == native)
+            .unwrap_or_else(|| panic!("{native} is missing from the expected table"));
+        let (_, min, max) = expected[index];
+        assert_eq!(
+            (spec.min_args, spec.max_args),
+            (min, max),
+            "arity mismatch for {native}"
+        );
+        seen[index] = true;
+    }
+    assert!(
+        seen.iter().all(|found| *found),
+        "class method without a native function value: {:?}",
+        expected
+            .iter()
+            .zip(&seen)
+            .filter(|(_, found)| !**found)
+            .map(|((name, _, _), _)| *name)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn class_method_values_call_through_the_native_dispatcher() {
+    exc::init();
+    let class = array_class();
+    let a = new_array("i", Some(value::list_new(vec![int(1)])));
+
+    // `a.append(2)`: the method value carries `array.append`, which the
+    // central resolver must find in the supplemental spec table.
+    let append = value::class_method(class, "append").expect("append method");
+    assert_eq!(crate::builtins::call(append, 2, [a, int(2)].as_ptr()), NONE);
+    assert!(!exc::pending());
+
+    let len = value::class_method(class, "__len__").expect("__len__ method");
+    assert_eq!(
+        value::as_integer(crate::builtins::call(len, 1, [a].as_ptr())),
+        Some(2)
+    );
+    let repr = value::class_method(class, "__repr__").expect("__repr__ method");
+    assert_eq!(
+        text_of(crate::builtins::call(repr, 1, [a].as_ptr())),
+        "array('i', [1, 2])"
+    );
+    let getitem = value::class_method(class, "__getitem__").expect("__getitem__ method");
+    assert_eq!(
+        value::as_integer(crate::builtins::call(getitem, 2, [a, int(0)].as_ptr())),
+        Some(1)
+    );
+    let tobytes = value::class_method(class, "tobytes").expect("tobytes method");
+    assert_eq!(
+        value::as_bytes(crate::builtins::call(tobytes, 1, [a].as_ptr()))
+            .expect("bytes")
+            .to_vec(),
+        vec![1, 0, 0, 0, 2, 0, 0, 0]
+    );
+    assert!(!exc::pending());
+}

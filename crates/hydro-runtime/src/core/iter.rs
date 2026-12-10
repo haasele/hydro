@@ -1,19 +1,22 @@
 //! Runtime iterators for `for ... in` over lists, strings, dicts, tuples,
-//! sets, ranges, text files and `csv.reader` snapshots (ARCHITECTURE §3.2),
-//! plus the callable iterator built by `iter(callable, sentinel)`.
+//! sets, ranges, text files, standard streams and `csv.reader` snapshots
+//! (ARCHITECTURE §3.2), plus the callable iterator built by
+//! `iter(callable, sentinel)`.
 //!
 //! Container iterators are index-based: the target is not copied, so mutations
 //! made during the loop are observed. Iterating a string yields one-character
 //! strings by Unicode scalar value; dicts yield keys in insertion order.
 //! Iterating a file yields its lines (each value keeps its trailing `\n`:
 //! `str` for a text file, `bytes` for a binary file), reading one line per
-//! step through the file's own cursor. A CSV reader yields a freshly built
-//! list (or dict for `DictReader`) per parsed row. A callable iterator invokes
-//! its zero-argument callable once per step and stops as soon as the result
-//! equals the sentinel (`==`).
+//! step through the file's own cursor. `sys.stdin` yields one line per step
+//! from descriptor 0 and stops at end of file. A CSV reader yields a freshly
+//! built list (or dict for `DictReader`) per parsed row. A callable
+//! iterator invokes its zero-argument callable once per step and stops as
+//! soon as the result equals the sentinel (`==`).
 
 use crate::exc::{self, TYPE_ERROR};
 use crate::value;
+use std::io::BufRead;
 
 /// Whether `obj` implements the iteration protocol. A failed `__iter__`
 /// lookup is cleared so callers can fall back to their own operator error.
@@ -144,6 +147,7 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
         || value::as_namespace(obj).is_some()
         || value::as_range(obj).is_some()
         || value::as_file(obj).is_some()
+        || value::as_std_stream(obj).is_some()
         || value::as_csv_reader(obj).is_some()
         || generator
     {
@@ -488,6 +492,23 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
                 return 0;
             }
         }
+    } else if let Some(stream) = value::as_std_stream(target) {
+        // `for line in sys.stdin` yields one line per step, including its
+        // trailing newline, through the live descriptor rather than a
+        // snapshot. The output streams are not readable, so stepping them
+        // raises CPython's `io.UnsupportedOperation` (`OSError`).
+        if stream.fd() != 0 {
+            exc::raise_with_message(exc::OS_ERROR, "not readable");
+            return 0;
+        }
+        match read_stdin_line() {
+            Ok(Some(line)) => Some(value::str_alloc(line)),
+            Ok(None) => None,
+            Err(error) => {
+                exc::raise_with_message(exc::OS_ERROR, &format!("readline: {error}"));
+                return 0;
+            }
+        }
     } else if value::as_csv_reader(target).is_some() {
         // The snapshot is native; a fresh list/dict is built per yielded row.
         crate::csv::reader_item(target)
@@ -608,6 +629,29 @@ fn generator_next(generator: i64, out: *mut i64) -> i64 {
         *out = (*ptr).yielded;
     }
     1
+}
+
+/// Reads one line (including its newline, if any) from `reader` for
+/// `for line in sys.stdin`.
+///
+/// `None` is returned at end of file, and only then is the line empty, so a
+/// blank line decodes to `"\n"`. Invalid UTF-8 is replaced rather than
+/// reported, matching `TextIOWrapper.readline`; valid text is moved out of the
+/// line buffer without a copy. Only the line itself is returned.
+fn read_stream_line<R: BufRead>(reader: &mut R) -> std::io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    if reader.read_until(b'\n', &mut bytes)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    }))
+}
+
+/// Reads one line from the process's standard input.
+fn read_stdin_line() -> std::io::Result<Option<String>> {
+    read_stream_line(&mut std::io::stdin().lock())
 }
 
 #[cfg(test)]
@@ -1057,5 +1101,54 @@ mod tests {
         assert_eq!(next_value(instance, int(-1), true), value::NONE);
         assert_eq!(exc::pending_tag(), crate::exc::VALUE_ERROR as i64);
         assert_eq!(value::to_string(exc::pending_value()), "boom");
+    }
+
+    #[test]
+    fn stdin_lines_keep_newlines_and_end_at_eof() {
+        let mut input = std::io::Cursor::new(b"a\n\nb".to_vec());
+        assert_eq!(
+            read_stream_line(&mut input).unwrap().as_deref(),
+            Some("a\n")
+        );
+        assert_eq!(read_stream_line(&mut input).unwrap().as_deref(), Some("\n"));
+        assert_eq!(read_stream_line(&mut input).unwrap().as_deref(), Some("b"));
+        assert_eq!(read_stream_line(&mut input).unwrap(), None);
+        // End of file stays at end of file.
+        assert_eq!(read_stream_line(&mut input).unwrap(), None);
+    }
+
+    #[test]
+    fn std_stream_iteration_accepts_stdin_and_rejects_output() {
+        exc::init();
+        let iterator = iter_new(value::std_stream_new(0));
+        assert_eq!(value::type_name(iterator), "iterator");
+        assert!(!exc::pending());
+
+        for fd in [1, 2] {
+            exc::init();
+            let iterator = iter_new(value::std_stream_new(fd));
+            let mut out = 0;
+            assert_eq!(iter_next(iterator, &mut out), 0);
+            assert_eq!(exc::pending_tag(), exc::OS_ERROR as i64);
+            assert_eq!(value::to_string(exc::pending_value()), "not readable");
+        }
+    }
+
+    #[test]
+    fn standard_streams_report_the_text_io_wrapper_class() {
+        exc::init();
+        let stdin = value::std_stream_new(0);
+        let class = crate::modules::io_file_class(value::FileClass::TextIOWrapper);
+        assert_eq!(value::type_class(stdin), class);
+        assert_eq!(value::type_name(stdin), "TextIOWrapper");
+        // `isinstance` walks the real `io` hierarchy through that class.
+        let text_io_base = value::class_mro(class)
+            .into_iter()
+            .find(|&candidate| value::class_display_name(candidate) == Some("TextIOBase"))
+            .expect("TextIOBase in the TextIOWrapper MRO");
+        assert_eq!(
+            crate::core::builtins::isinstance(stdin, text_io_base),
+            value::TRUE
+        );
     }
 }

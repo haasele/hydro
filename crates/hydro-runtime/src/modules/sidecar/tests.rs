@@ -574,7 +574,10 @@ fn spawn_and_handshake_failures_raise_without_leaking_a_handle() {
         "/nonexistent/hydro-sidecar-program".to_string(),
     )];
     assert_eq!(spawn(&missing), NONE);
-    assert_eq!(exc::pending_tag(), i64::from(OS_ERROR));
+    assert_eq!(
+        exc::pending_tag(),
+        i64::from(crate::exc::FILE_NOT_FOUND_ERROR)
+    );
     assert!(pending_message().contains("spawn failed"));
     exc::clear();
 

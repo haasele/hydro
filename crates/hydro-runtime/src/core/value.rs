@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::{BigInt, Sign};
@@ -1463,7 +1463,7 @@ impl FileEncoding {
         Some(match normalized.as_str() {
             "utf_8" | "utf8" | "u8" | "cp65001" => FileEncoding::Utf8,
             "utf_8_sig" | "utf8_sig" => FileEncoding::Utf8Sig,
-            "ascii" | "us_ascii" | "us" | "646" | "ansi_x3.4.1968" => FileEncoding::Ascii,
+            "ascii" | "us_ascii" | "us" | "646" | "ansi_x3.4_1968" => FileEncoding::Ascii,
             "latin_1" | "latin1" | "latin" | "iso8859_1" | "iso_8859_1" | "iso_latin_1" | "l1"
             | "cp819" | "8859" | "819" | "iso8859" | "cp28591" => FileEncoding::Latin1,
             "utf_16" | "utf16" | "u16" | "unicodelittleunmarked" => FileEncoding::Utf16,
@@ -1479,7 +1479,41 @@ impl FileEncoding {
         })
     }
 
-    fn name(self) -> &'static str {
+    /// Stable small integer identifying the codec, for native objects that
+    /// must remember a resolved encoding without re-parsing its name.
+    pub(crate) fn code(self) -> i64 {
+        match self {
+            FileEncoding::Utf8 => 0,
+            FileEncoding::Utf8Sig => 1,
+            FileEncoding::Utf16 => 2,
+            FileEncoding::Utf16Le => 3,
+            FileEncoding::Utf16Be => 4,
+            FileEncoding::Utf32 => 5,
+            FileEncoding::Utf32Le => 6,
+            FileEncoding::Utf32Be => 7,
+            FileEncoding::Latin1 => 8,
+            FileEncoding::Ascii => 9,
+        }
+    }
+
+    /// Recovers a codec stored by [`FileEncoding::code`].
+    pub(crate) fn from_code(code: i64) -> Option<FileEncoding> {
+        Some(match code {
+            0 => FileEncoding::Utf8,
+            1 => FileEncoding::Utf8Sig,
+            2 => FileEncoding::Utf16,
+            3 => FileEncoding::Utf16Le,
+            4 => FileEncoding::Utf16Be,
+            5 => FileEncoding::Utf32,
+            6 => FileEncoding::Utf32Le,
+            7 => FileEncoding::Utf32Be,
+            8 => FileEncoding::Latin1,
+            9 => FileEncoding::Ascii,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             FileEncoding::Utf8 => "utf-8",
             FileEncoding::Utf8Sig => "utf-8-sig",
@@ -1599,7 +1633,7 @@ fn encode_failure(encoding: FileEncoding, code: u32, position: usize) -> FileErr
 }
 
 /// Encodes `text` with a concrete codec (the BOM is written separately).
-fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec<u8>, FileError> {
+pub(crate) fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec<u8>, FileError> {
     let encoding = encoding.native();
     let mut out = Vec::with_capacity(encoding.byte_len(text));
     match encoding {
@@ -1675,7 +1709,7 @@ fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec<u8>, FileE
 
 /// Decodes `bytes` with a concrete codec. Any BOM has already been stripped
 /// by the caller.
-fn decode_file_text(bytes: &[u8], encoding: FileEncoding) -> Result<String, FileError> {
+pub(crate) fn decode_file_text(bytes: &[u8], encoding: FileEncoding) -> Result<String, FileError> {
     match encoding.native() {
         FileEncoding::Utf8 | FileEncoding::Utf8Sig => match std::str::from_utf8(bytes) {
             Ok(text) => Ok(text.to_string()),
@@ -1795,6 +1829,12 @@ enum FileBody {
     ReadWrite(std::fs::File),
     /// Live child-process pipe (`Popen.stdout`/`stderr`).
     Pipe(std::io::BufReader<std::process::ChildStdout>),
+    /// Unbuffered read stream over an owned descriptor (`io.FileIO`, an
+    /// `io.open(fd, 'rb', buffering=0)` stream and `os.fdopen` with
+    /// `buffering=0`). Reads go straight to the descriptor, so bytes past the
+    /// requested count stay in the kernel and `select()` keeps reporting the
+    /// descriptor readable, like CPython's raw `FileIO`.
+    Raw(std::process::ChildStdout),
 }
 
 /// Native `io` class a file object currently reports.
@@ -1929,6 +1969,56 @@ impl FileState {
         }
     }
 
+    /// Wraps an owned read-only OS descriptor as a live pipe-backed stream.
+    ///
+    /// The descriptor must be open and unique to the returned state (callers
+    /// duplicate a caller-owned fd first). Reads block in the OS like the
+    /// native subprocess pipes; nothing is snapshotted at construction.
+    ///
+    /// `buffered` selects the representation CPython uses for the same
+    /// constructor: a `BufReader` for the buffered wrappers, which may read
+    /// ahead, and the bare descriptor for a raw (`buffering=0`) stream, which
+    /// must not consume past the requested byte count.
+    #[cfg(unix)]
+    fn new_fd_read(
+        path: String,
+        mode: char,
+        fd: std::os::unix::io::RawFd,
+        binary: bool,
+        encoding: FileEncoding,
+        buffered: bool,
+    ) -> FileState {
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        // SAFETY: the caller transfers ownership of a valid open descriptor.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let reader = std::process::ChildStdout::from(owned);
+        let body = if buffered {
+            FileBody::Pipe(std::io::BufReader::new(reader))
+        } else {
+            FileBody::Raw(reader)
+        };
+        let class = if !buffered {
+            FileClass::FileIO
+        } else if binary {
+            FileClass::BufferedReader
+        } else {
+            FileClass::TextIOWrapper
+        };
+        FileState {
+            inner: Arc::new(Mutex::new(FileInner {
+                body: Some(body),
+                cursor: 0,
+                resolved: encoding.native(),
+                bom: 0,
+            })),
+            path,
+            mode,
+            binary,
+            encoding,
+            class: AtomicU8::new(class.tag()),
+        }
+    }
+
     fn new_write(
         path: String,
         mode: char,
@@ -2046,6 +2136,21 @@ impl FileState {
         self.binary
     }
 
+    /// Whether this object reads a live, non-seekable stream.
+    ///
+    /// `FileBody::Pipe` covers pipes and every buffered descriptor wrapped by
+    /// `io.open(fd, ...)`; `FileBody::Raw` covers the unbuffered form. Those
+    /// cannot be repositioned, so text wrappers consume them incrementally
+    /// instead of reading to end: reading a single line must stop at the
+    /// newline, not wait for the writer to close.
+    pub(crate) fn is_pipe(&self) -> bool {
+        let inner = self.lock();
+        matches!(
+            inner.body.as_ref(),
+            Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_))
+        )
+    }
+
     /// Native `io` class this object currently reports.
     pub(crate) fn class(&self) -> FileClass {
         FileClass::from_tag(self.class.load(std::sync::atomic::Ordering::Relaxed))
@@ -2084,6 +2189,17 @@ impl FileState {
                     Err(FileError::Os("fileno is unsupported".to_string()))
                 }
             }
+            Some(FileBody::Raw(reader)) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd as _;
+                    Ok(reader.as_raw_fd())
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(FileError::Os("fileno is unsupported".to_string()))
+                }
+            }
             Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => {
                 #[cfg(unix)]
                 {
@@ -2098,6 +2214,39 @@ impl FileState {
             Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) => {
                 Err(FileError::Os("Bad file descriptor".to_string()))
             }
+            None => Err(FileError::Closed),
+        }
+    }
+
+    /// Whether the stream refers to a terminal.
+    ///
+    /// Snapshot read bodies have no live descriptor (CPython's regular file
+    /// objects still hold one, but they always answer `False` here); a closed
+    /// stream raises like `fileno` does.
+    pub(crate) fn isatty(&self) -> Result<bool, FileError> {
+        let inner = self.lock();
+        match &inner.body {
+            #[cfg(unix)]
+            Some(FileBody::Pipe(reader)) => {
+                use std::os::unix::io::AsRawFd as _;
+                // SAFETY: `isatty` only inspects the descriptor.
+                Ok(unsafe { libc::isatty(reader.get_ref().as_raw_fd()) } == 1)
+            }
+            #[cfg(unix)]
+            Some(FileBody::Raw(reader)) => {
+                use std::os::unix::io::AsRawFd as _;
+                // SAFETY: `isatty` only inspects the descriptor.
+                Ok(unsafe { libc::isatty(reader.as_raw_fd()) } == 1)
+            }
+            #[cfg(unix)]
+            Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => {
+                use std::os::unix::io::AsRawFd as _;
+                // SAFETY: `isatty` only inspects the descriptor.
+                Ok(unsafe { libc::isatty(file.as_raw_fd()) } == 1)
+            }
+            Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) => Ok(false),
+            #[cfg(not(unix))]
+            Some(_) => Ok(false),
             None => Err(FileError::Closed),
         }
     }
@@ -2122,7 +2271,11 @@ impl FileState {
         } = &mut *inner;
         if let Some(FileBody::Pipe(reader)) = body {
             let bytes = pipe_read(reader, limit, false)?;
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+            return pipe_text(&bytes, *resolved);
+        }
+        if let Some(FileBody::Raw(reader)) = body {
+            let bytes = raw_read(reader, limit)?;
+            return pipe_text(&bytes, *resolved);
         }
         if let Some(FileBody::ReadWrite(file)) = body {
             if self.binary {
@@ -2197,6 +2350,9 @@ impl FileState {
         if let Some(FileBody::Pipe(reader)) = body {
             return pipe_read(reader, limit, false);
         }
+        if let Some(FileBody::Raw(reader)) = body {
+            return raw_read(reader, limit);
+        }
         if let Some(FileBody::ReadWrite(file)) = body {
             if !self.binary {
                 return Err(FileError::Value(
@@ -2254,7 +2410,14 @@ impl FileState {
             if bytes.is_empty() {
                 return Ok(None);
             }
-            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+            return Ok(Some(pipe_text(&bytes, *resolved)?));
+        }
+        if let Some(FileBody::Raw(reader)) = body {
+            let bytes = raw_read_line(reader, limit)?;
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(pipe_text(&bytes, *resolved)?));
         }
         if let Some(FileBody::ReadWrite(file)) = body {
             if self.binary {
@@ -2346,6 +2509,10 @@ impl FileState {
         let FileInner { body, cursor, .. } = &mut *inner;
         if let Some(FileBody::Pipe(reader)) = body {
             let bytes = pipe_read(reader, limit, true)?;
+            return Ok(if bytes.is_empty() { None } else { Some(bytes) });
+        }
+        if let Some(FileBody::Raw(reader)) = body {
+            let bytes = raw_read_line(reader, limit)?;
             return Ok(if bytes.is_empty() { None } else { Some(bytes) });
         }
         if let Some(FileBody::ReadWrite(file)) = body {
@@ -2558,9 +2725,10 @@ impl FileState {
         let mut inner = self.lock();
         let FileInner { body, .. } = &mut *inner;
         match body {
-            Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) | Some(FileBody::Pipe(_)) => {
-                Ok(())
-            }
+            Some(FileBody::Read(_))
+            | Some(FileBody::ReadBytes(_))
+            | Some(FileBody::Pipe(_))
+            | Some(FileBody::Raw(_)) => Ok(()),
             Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => {
                 use std::io::Write as _;
                 file.flush()
@@ -2635,25 +2803,176 @@ fn pipe_read(
     limit: Option<i64>,
     line: bool,
 ) -> Result<Vec<u8>, FileError> {
-    use std::io::{BufRead as _, Read as _};
-    let mut data = Vec::new();
-    let result = if line {
-        reader.read_until(b'\n', &mut data)
-    } else {
-        match limit {
-            Some(n) if n >= 0 => reader.take(n as u64).read_to_end(&mut data),
-            _ => reader.read_to_end(&mut data),
-        }
-    };
-    result.map_err(|error| FileError::Os(error.to_string()))?;
+    use std::io::Read as _;
     if line {
-        if let Some(limit) = limit {
-            if limit >= 0 && data.len() > limit as usize {
-                data.truncate(limit as usize);
+        return pipe_read_line(reader, limit);
+    }
+    let mut data = Vec::new();
+    match limit {
+        Some(n) if n >= 0 => reader.take(n as u64).read_to_end(&mut data),
+        _ => reader.read_to_end(&mut data),
+    }
+    .map_err(|error| FileError::Os(error.to_string()))?;
+    Ok(data)
+}
+
+/// Reads one line from a live pipe, consuming at most `limit` bytes.
+///
+/// `BufRead::read_until` would consume the whole line and then truncate it,
+/// losing the tail. `fill_buf`/`consume` stops exactly at the limit so a later
+/// read sees the rest.
+fn pipe_read_line(
+    reader: &mut std::io::BufReader<std::process::ChildStdout>,
+    limit: Option<i64>,
+) -> Result<Vec<u8>, FileError> {
+    use std::io::BufRead as _;
+    let max = limit.and_then(|limit| {
+        if limit < 0 {
+            None
+        } else {
+            Some(usize::try_from(limit).unwrap_or(usize::MAX))
+        }
+    });
+    let mut data = Vec::new();
+    loop {
+        if max.is_some_and(|max| data.len() >= max) {
+            break;
+        }
+        let (end, newline) = {
+            let available = reader
+                .fill_buf()
+                .map_err(|error| FileError::Os(error.to_string()))?;
+            if available.is_empty() {
+                break;
             }
+            let remaining = max.map_or(usize::MAX, |max| max - data.len());
+            let take = available.len().min(remaining);
+            let mut end = take;
+            let mut newline = false;
+            if let Some(position) = available[..take].iter().position(|byte| *byte == b'\n') {
+                end = position + 1;
+                newline = true;
+            }
+            data.extend_from_slice(&available[..end]);
+            (end, newline)
+        };
+        reader.consume(end);
+        if newline {
+            break;
         }
     }
     Ok(data)
+}
+
+/// Largest buffer a single raw `read(2)` fills before returning; also the
+/// chunk size used when a raw read runs to end of file.
+const RAW_READ_CHUNK: usize = 8192;
+
+/// Reads from a raw (unbuffered) descriptor.
+///
+/// A sized read issues exactly one `read(2)` for at most `limit` bytes and
+/// never consumes more, so bytes past the requested count stay in the kernel
+/// (`select()` keeps reporting the descriptor readable). A negative or absent
+/// limit reads to end of file.
+fn raw_read(
+    reader: &mut std::process::ChildStdout,
+    limit: Option<i64>,
+) -> Result<Vec<u8>, FileError> {
+    use std::io::Read as _;
+    let max = match limit {
+        Some(n) if n >= 0 => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+        _ => None,
+    };
+    match max {
+        Some(0) => Ok(Vec::new()),
+        Some(max) => {
+            // A short read is legal for a raw stream, so allocate exactly the
+            // requested size and report whatever the single syscall filled.
+            let mut data: Vec<u8> = Vec::new();
+            if data.try_reserve_exact(max).is_err() {
+                return Err(FileError::Os("out of memory".to_string()));
+            }
+            data.resize(max, 0);
+            loop {
+                match reader.read(&mut data) {
+                    Ok(0) => {
+                        data.clear();
+                        return Ok(data);
+                    }
+                    Ok(read) => {
+                        data.truncate(read);
+                        return Ok(data);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(FileError::Os(error.to_string())),
+                }
+            }
+        }
+        None => {
+            let mut data = Vec::new();
+            let mut buffer = [0u8; RAW_READ_CHUNK];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => return Ok(data),
+                    Ok(read) => data.extend_from_slice(&buffer[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(FileError::Os(error.to_string())),
+                }
+            }
+        }
+    }
+}
+
+/// Reads one line from a raw descriptor without consuming past the newline.
+///
+/// The bytes are fetched one at a time, like CPython's raw `FileIO.readline`,
+/// so a later read of the same descriptor sees everything after the line.
+fn raw_read_line(
+    reader: &mut std::process::ChildStdout,
+    limit: Option<i64>,
+) -> Result<Vec<u8>, FileError> {
+    use std::io::Read as _;
+    let max = limit.and_then(|limit| {
+        if limit < 0 {
+            None
+        } else {
+            Some(usize::try_from(limit).unwrap_or(usize::MAX))
+        }
+    });
+    let mut data = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if max.is_some_and(|max| data.len() >= max) {
+            break;
+        }
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                data.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(FileError::Os(error.to_string())),
+        }
+    }
+    Ok(data)
+}
+
+/// Decodes text read from a live descriptor stream ([`FileBody::Pipe`] or
+/// [`FileBody::Raw`]).
+///
+/// Native subprocess pipes keep their historical lossy UTF-8 decoding; an
+/// fd-backed stream created with another `encoding` uses the strict file
+/// decoder so the requested codec is honoured.
+fn pipe_text(bytes: &[u8], encoding: FileEncoding) -> Result<String, FileError> {
+    match encoding {
+        FileEncoding::Utf8 | FileEncoding::Utf8Sig => {
+            Ok(String::from_utf8_lossy(bytes).into_owned())
+        }
+        _ => decode_file_text(bytes, encoding),
+    }
 }
 
 fn read_chars(body: &mut Option<FileBody>) -> Result<&mut Vec<char>, FileError> {
@@ -2666,7 +2985,7 @@ fn read_chars(body: &mut Option<FileBody>) -> Result<&mut Vec<char>, FileError> 
         Some(FileBody::ReadWrite(_)) => Err(FileError::Os(
             "file not open for reading as text".to_string(),
         )),
-        Some(FileBody::Pipe(_)) => Err(FileError::Value(
+        Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) => Err(FileError::Value(
             "cannot read binary pipe as text".to_string(),
         )),
         None => Err(FileError::Closed),
@@ -2683,7 +3002,7 @@ fn read_bytes_body(body: &mut Option<FileBody>) -> Result<&mut Vec<u8>, FileErro
         Some(FileBody::ReadWrite(_)) => Err(FileError::Os(
             "file not open for reading as bytes".to_string(),
         )),
-        Some(FileBody::Pipe(_)) => Err(FileError::Value(
+        Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) => Err(FileError::Value(
             "cannot read text file as bytes".to_string(),
         )),
         None => Err(FileError::Closed),
@@ -2723,7 +3042,9 @@ fn body_len(
                 .map_err(|error| FileError::Os(error.to_string()))?;
             Ok(content.chars().count())
         }
-        Some(FileBody::Pipe(_)) => Err(FileError::Os("file is not seekable".to_string())),
+        Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) => {
+            Err(FileError::Os("file is not seekable".to_string()))
+        }
         None => Err(FileError::Closed),
     }
 }
@@ -2731,9 +3052,10 @@ fn body_len(
 fn write_file(body: &mut Option<FileBody>) -> Result<&mut std::fs::File, FileError> {
     match body {
         Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => Ok(file),
-        Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) | Some(FileBody::Pipe(_)) => {
-            Err(FileError::Os("file not open for writing".to_string()))
-        }
+        Some(FileBody::Read(_))
+        | Some(FileBody::ReadBytes(_))
+        | Some(FileBody::Pipe(_))
+        | Some(FileBody::Raw(_)) => Err(FileError::Os("file not open for writing".to_string())),
         None => Err(FileError::Closed),
     }
 }
@@ -9247,6 +9569,74 @@ pub(crate) fn function_annotations(function: i64) -> Option<i64> {
     as_function(function).and_then(|func| func.metadata.lock().annotations)
 }
 
+/// Attribute dictionaries shared by every evaluation of the same generated
+/// function value.
+///
+/// A `FunctionRef` expression materialises a fresh `FunctionObj` each time it
+/// is evaluated, so an attribute assigned through one reference
+/// (`patch.object = ...`) would otherwise be invisible to the next one.
+/// CPython has one function object per definition whose `__dict__` persists;
+/// keying the dictionary by the generated wrapper reproduces that without
+/// sharing the function's parameter metadata. Closures are excluded: every
+/// closure instance is a distinct function object.
+static SHARED_FUNCTION_ATTRS: LazyLock<Mutex<HashMap<usize, i64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn shared_function_entry(function: i64) -> Option<usize> {
+    let func = as_function(function)?;
+    let FunctionBody::Wrapper { entry, captures } = &func.body else {
+        return None;
+    };
+    if captures.is_empty() {
+        Some(*entry)
+    } else {
+        None
+    }
+}
+
+/// Reads the existing shared attribute dictionary without creating one.
+fn shared_function_attr_dict_existing(function: i64) -> Option<i64> {
+    let entry = shared_function_entry(function)?;
+    SHARED_FUNCTION_ATTRS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&entry)
+        .copied()
+}
+
+/// The shared attribute dictionary for a non-closure generated function,
+/// created on first use and rooted for the life of the program run.
+fn shared_function_attr_dict(function: i64) -> Option<i64> {
+    let entry = shared_function_entry(function)?;
+    {
+        let shared = SHARED_FUNCTION_ATTRS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(dictionary) = shared.get(&entry) {
+            return Some(*dictionary);
+        }
+    }
+    let dictionary = dict_new(Vec::new());
+    // Root before publishing: a collection may run before the map insert.
+    crate::heap::add_global_root(dictionary);
+    let mut shared = SHARED_FUNCTION_ATTRS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = shared.get(&entry) {
+        return Some(*existing);
+    }
+    shared.insert(entry, dictionary);
+    Some(dictionary)
+}
+
+/// Drops the shared function attribute dictionaries at program reset.
+pub(crate) fn clear_shared_function_attributes() {
+    SHARED_FUNCTION_ATTRS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
 /// Reads `name` from a function's attribute dictionary.
 ///
 /// Builtin type spellings (`int`, `tuple`, `dict`, `object`, ...) additionally
@@ -9271,6 +9661,14 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
             ) {
                 return Some(FALSE);
             }
+        }
+    }
+    if let Some(dictionary) = shared_function_attr_dict_existing(function) {
+        if let Some(value) = as_dict(dictionary)?
+            .iter()
+            .find_map(|(key, item)| (as_str(*key) == Some(name)).then_some(*item))
+        {
+            return Some(value);
         }
     }
     let dictionary = as_function(function)?.metadata.lock().dict;
@@ -9318,23 +9716,30 @@ pub(crate) fn function_attribute_names(function: i64) -> Vec<String> {
     let Some(func) = as_function(function) else {
         return Vec::new();
     };
-    let dictionary = func.metadata.lock().dict;
+    let mut names = Vec::new();
+    let shared = shared_function_attr_dict_existing(function);
+    let dictionary = shared.unwrap_or_else(|| func.metadata.lock().dict);
     if dictionary == NONE {
-        return Vec::new();
+        return names;
     }
-    as_dict(dictionary)
-        .map(|pairs| {
-            pairs
-                .iter()
-                .filter_map(|(key, _)| as_str(*key).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    if let Some(pairs) = as_dict(dictionary) {
+        for (key, _) in pairs {
+            if let Some(name) = as_str(*key) {
+                if !names.iter().any(|existing| existing == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names
 }
 
 /// The live function attribute dictionary (`__dict__`), created on first
 /// access so `f.__dict__[...] = value` and `f.__dict__.update(...)` persist.
 pub(crate) fn function_dict(function: i64) -> Option<i64> {
+    if let Some(dictionary) = shared_function_attr_dict(function) {
+        return Some(dictionary);
+    }
     let func = as_function(function)?;
     let existing = func.metadata.lock().dict;
     if existing != NONE {
@@ -9391,8 +9796,16 @@ pub(crate) fn function_setattr(function: i64, name: &str, new_value: i64) -> boo
             if as_dict(new_value).is_none() {
                 return false;
             }
-            func.metadata.lock().dict = new_value;
-            crate::heap::write_barrier_edge(function, new_value);
+            if let Some(entry) = shared_function_entry(function) {
+                crate::heap::add_global_root(new_value);
+                SHARED_FUNCTION_ATTRS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(entry, new_value);
+            } else {
+                func.metadata.lock().dict = new_value;
+                crate::heap::write_barrier_edge(function, new_value);
+            }
             true
         }
         _ => {
@@ -9621,6 +10034,73 @@ pub(crate) fn file_new_pipe(reader: std::process::ChildStdout, binary: bool) -> 
     alloc(
         KIND_FILE,
         ObjData::File(FileState::new_pipe(reader, binary)),
+    )
+}
+
+/// Allocates a read-only file object around an owned OS descriptor.
+///
+/// The state takes ownership of `fd`: closing the file closes it. Callers that
+/// must leave a caller-owned descriptor open duplicate it first. A `buffered`
+/// stream wraps the descriptor in a `BufReader`; the raw form reads the
+/// descriptor directly and never consumes past a requested byte count.
+/// Nothing is read at construction, so `readline` blocks on a live pipe or
+/// terminal.
+#[cfg(unix)]
+pub(crate) fn file_new_fd_read(
+    path: String,
+    fd: std::os::unix::io::RawFd,
+    mode: char,
+    binary: bool,
+    encoding: FileEncoding,
+    buffered: bool,
+) -> i64 {
+    alloc(
+        KIND_FILE,
+        ObjData::File(FileState::new_fd_read(
+            path, mode, fd, binary, encoding, buffered,
+        )),
+    )
+}
+
+/// Allocates a write/append-mode fd-backed file object.
+///
+/// The state takes ownership of `fd`; see [`file_new_fd_read`].
+#[cfg(unix)]
+pub(crate) fn file_new_fd_write(
+    path: String,
+    fd: std::os::unix::io::RawFd,
+    mode: char,
+    binary: bool,
+    encoding: FileEncoding,
+) -> i64 {
+    use std::os::unix::io::FromRawFd as _;
+    // SAFETY: the caller transfers ownership of a valid open descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    alloc(
+        KIND_FILE,
+        ObjData::File(FileState::new_write(path, mode, file, binary, encoding)),
+    )
+}
+
+/// Allocates a read/write (`+` mode) fd-backed file object.
+///
+/// The state takes ownership of `fd`; see [`file_new_fd_read`].
+#[cfg(unix)]
+pub(crate) fn file_new_fd_read_write(
+    path: String,
+    fd: std::os::unix::io::RawFd,
+    mode: char,
+    binary: bool,
+    encoding: FileEncoding,
+) -> i64 {
+    use std::os::unix::io::FromRawFd as _;
+    // SAFETY: the caller transfers ownership of a valid open descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    alloc(
+        KIND_FILE,
+        ObjData::File(FileState::new_read_write(
+            path, mode, file, binary, encoding,
+        )),
     )
 }
 
@@ -10792,6 +11272,12 @@ pub(crate) fn type_class(v: i64) -> i64 {
     if let Some(file) = as_file(v) {
         return crate::modules::io_file_class(file.class());
     }
+    // The standard streams are text streams over descriptor 0/1/2: report the
+    // same cached class object as `io.TextIOWrapper` so `type(sys.stdin)` is
+    // that class and `isinstance(sys.stdin, io.TextIOBase)` holds.
+    if as_std_stream(v).is_some() {
+        return crate::modules::io_file_class(FileClass::TextIOWrapper);
+    }
     // A `functools.partial` value is stored as a function value, but it is an
     // instance of `functools.partial`, not of `function`.
     if let Some(function) = as_function(v) {
@@ -11175,14 +11661,36 @@ pub(crate) fn to_string(v: i64) -> String {
                 ObjDataRef::MemoryView(state) => memoryview_repr(state),
                 ObjDataRef::DictView(state) => dict_view_repr(state, v),
                 ObjDataRef::Super(state) => super_repr(state),
-                // `str(exception instance)` is its message, or the original
-                // extension object's `str()` when it came from a C extension.
-                ObjDataRef::ExcInstance(state) => match state.data.object {
-                    Some(object) => crate::capi::object_str(
-                        ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
-                    ),
-                    None => state.data.msg.clone(),
-                },
+                // `str(exception instance)` is a user subclass's `__str__`
+                // when it defines one (subprocess.TimeoutExpired formats its
+                // timeout that way); otherwise it is the exception message or
+                // the original extension object's `str()`.
+                ObjDataRef::ExcInstance(state) => {
+                    if !crate::exc::pending() {
+                        if let Some(ClassEntry::Method(hydro_ir::MethodKind::Normal, function)) =
+                            class_lookup(state.class, "__str__")
+                        {
+                            // `object.__str__` is the universal fallback, not
+                            // an exception message; using it would recurse or
+                            // dispatch a builtin slot that does not exist for
+                            // exception payloads. Only a real override wins.
+                            if function_native_name(function) != Some("__object_str__") {
+                                let result = call_instance_dunder(v, function);
+                                if !crate::exc::pending() {
+                                    if let Some(text) = as_str(result) {
+                                        return text.to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    match state.data.object {
+                        Some(object) => crate::capi::object_str(
+                            ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
+                        ),
+                        None => state.data.msg.clone(),
+                    }
+                }
                 ObjDataRef::Descriptor(state) => descriptor_repr(state),
                 ObjDataRef::Float(f) => format_float(f),
                 ObjDataRef::BigInt(n) => n.to_string(),
@@ -11515,6 +12023,24 @@ fn repr_depth(v: i64) -> String {
         return super_repr(state);
     }
     if let Some(state) = as_exc_instance(v) {
+        // A user exception subclass that defines `__repr__` owns the
+        // rendering; the default `BaseException.__repr__` is not stored in the
+        // class namespace, so `class_lookup` only finds an override here.
+        if !crate::exc::pending() {
+            if let Some(ClassEntry::Method(hydro_ir::MethodKind::Normal, function)) =
+                class_lookup(state.class, "__repr__")
+            {
+                // The inherited `object.__repr__` is not an exception repr.
+                if function_native_name(function) != Some("__object_repr__") {
+                    let result = call_instance_dunder(v, function);
+                    if !crate::exc::pending() {
+                        if let Some(text) = as_str(result) {
+                            return text.to_string();
+                        }
+                    }
+                }
+            }
+        }
         return exc_instance_repr(state);
     }
     if let Some(state) = as_descriptor(v) {
@@ -11990,6 +12516,35 @@ mod tests {
 
         let nested = list_new(vec![list_new(vec![one, encode_int(2).unwrap()]), dict]);
         assert_eq!(to_string(nested), "[[1, 2], {'k': 1}]");
+    }
+
+    #[test]
+    fn container_subclass_instances_expose_their_own_attributes() {
+        crate::exc::init();
+        // `class L(list): pass`, allocated with the list payload the class
+        // call installs.
+        let class = class_new("L".to_string(), native_class("list"), Vec::new());
+        let payload = list_new(vec![encode_int(1).unwrap()]);
+        let instance = instance_new(class);
+        instance_set_container_payload(instance, payload);
+        assert_eq!(container_payload(instance), Some(payload));
+        assert_eq!(as_list(instance).map(|items| items.len()), Some(1));
+        assert_eq!(type_class(instance), class);
+
+        // Setting and reading an ordinary attribute leaves the payload alone,
+        // and `__dict__` exposes the attribute without the reserved entry.
+        assert_eq!(instance_attr(instance, "x"), None);
+        let five = encode_int(5).unwrap();
+        instance_setattr(instance, "x".to_string(), five);
+        assert_eq!(instance_attr(instance, "x"), Some(five));
+        assert_eq!(as_list(instance).map(|items| items.len()), Some(1));
+        let mapping = instance_dict(instance).expect("container subclass instance dict");
+        let mapping_pairs = as_dict(mapping)
+            .map(|pairs| pairs.to_vec())
+            .expect("instance dict");
+        assert_eq!(mapping_pairs.len(), 1);
+        assert_eq!(as_str(mapping_pairs[0].0), Some("x"));
+        assert_eq!(mapping_pairs[0].1, five);
     }
 
     #[test]
