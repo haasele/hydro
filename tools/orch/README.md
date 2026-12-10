@@ -46,6 +46,53 @@ touches the tree and removes it on exit, including on exceptions. A second
 `run` in the same worktree is refused with a clear message while the lock's
 pid is alive; a stale lock (dead pid, or unreadable contents) is replaced.
 
+## Coordination (build slots and message board)
+
+Agents share one machine, so heavy cargo work is queued machine-wide instead
+of relying on agents to cooperate. The dispatcher prepends `tools/orch/shims`
+(resolved absolute) to PATH for every harness run and gate stage and sets
+`HYDRO_ORCH_TASK` (task id) and `HYDRO_ORCH_LANE` (`lane/<N>` when the
+repository is `<parent>/lanes/<N>/hydro`, else `main`). Coordination state
+lives in `${XDG_RUNTIME_DIR:-/tmp}/hydro-orch/` (`0700`).
+
+- `shims/cargo` resolves the real cargo as the next `cargo` on PATH after the
+  shim directory, falling back to `~/.cargo/bin/cargo`. Light subcommands
+  (`fmt`, `metadata`, `tree`, `add`, `--version`, ...) pass straight through.
+  Heavy ones (`build`/`b`, `check`/`c`, `clippy`, `test`/`t`, `nextest`,
+  `run`/`r`, `doc`, `bench`, `install`, also `cargo +toolchain build`) first
+  take one of N slots, then run cargo as a child and release the slot.
+- Slots are `slots/<N>.lock` files, N = `HYDRO_BUILD_SLOTS` (default 2),
+  guarded with `fcntl.flock`. The kernel drops the lock when a holder exits,
+  so a crashed or killed build never blocks the machine. While waiting the
+  shim prints one line to stderr immediately and every 30 s, naming the
+  holder (`cargo: waiting for a build slot (held by lane/2 task C3d: cargo
+  clippy --workspace, 4m12s)`); the wait never times out and is interruptible
+  (SIGINT/SIGTERM remove the waiter and exit `130`/`143`).
+- Holder details (`pid`, `cwd`, task, lane, command, start time) sit in
+  `slots/<N>.holder.json` next to the lock and are removed on release;
+  waiters are visible as `waiters/<pid>.json` while they block; waiter files
+  of dead pids are ignored.
+- The board is append-only `board.jsonl` with one JSON object per line
+  (`ts`, `lane`, `task`, `kind` in `note|build|test|warn`, `text`). The shim
+  posts `build started` / `build finished (exit N, duration)`. The file
+  rotates to `board.jsonl.1` once it exceeds 1 MB.
+- `orch.py with-slot -- <cmd>` runs any command while holding one slot; the
+  `official`/`regress` triage stages use it automatically (in a coordinated
+  environment) so CPython runs never overlap with other agents' builds beyond
+  the slot limit.
+
+```bash
+uv run --python 3.14.9 tools/orch/orch.py board          # last 30 entries + slot holders
+uv run --python 3.14.9 tools/orch/orch.py say "text" [--kind K]
+uv run --python 3.14.9 tools/orch/orch.py slots          # holders and waiters
+uv run --python 3.14.9 tools/orch/orch.py with-slot -- <cmd...>
+```
+
+`say` takes the lane and task from `HYDRO_ORCH_LANE`/`HYDRO_ORCH_TASK`. The
+harness prompt ends with a short `Coordination:` block that tells agents a
+wait is normal, to never kill/retry queued cargo commands or start parallel
+cargo runs, and to use `board`/`slots`/`say`.
+
 ## Lanes
 
 A lane is a self-contained pair of git worktrees so several dispatcher runs
@@ -154,6 +201,11 @@ dashboard by default, `--tui`, or `--once` for a text snapshot). It reads
 `.hydro/orch/*/result.json`, the harness streams, `ledger.jsonl`,
 `tests/orch/baseline.json` and `tests/orch/relevant.json`.
 
+The coordination panel (text and HTML, also in `/api/state` under `coord`)
+shows the build slot holders and waiters and the last 10 board entries. It
+only reads `${XDG_RUNTIME_DIR:-/tmp}/hydro-orch`; a missing runtime directory
+or malformed files simply render `n/a`.
+
 The monitor reads the `.hydro/orch` of the repository it is pointed at; it
 does not aggregate lanes. Run it with `--repo <lane hydro>` for one lane, or
 use `orch.py lane status` for every lane's results in one table (see
@@ -252,9 +304,14 @@ uv run --python 3.14.9 -m unittest discover tools/orch/tests
 uv run --python 3.14.9 -m unittest discover tools/orch/monitor/tests
 ```
 
-The suites build throwaway git repositories, use fake `omp` scripts on
-`PATH`, and never run cargo or a real harness. The lane tests create canonical
-`hydro`/`tea` repositories in a temporary directory and exercise worktree
-creation, removal, sync, merge and lane-scoped runs on them. The monitor tests
-include a trimmed excerpt of a real omp stream
-(`monitor/tests/fixtures/omp_excerpt.jsonl`).
+The suites build throwaway git repositories, use fake `omp` and fake `cargo`
+scripts on `PATH`, and never run cargo or a real harness. The lane tests create
+canonical `hydro`/`tea` repositories in a temporary directory and exercise
+worktree creation, removal, sync, merge and lane-scoped runs on them. The
+coordination tests use a temporary `XDG_RUNTIME_DIR` and fake cargo to cover
+slot acquire/release, waiting messages and interruption, SIGKILL crash
+recovery, board append/rotation, the `board`/`say`/`slots`/`with-slot`
+commands and the PATH/task/lane wiring in harness and gate environments. The
+monitor tests include a trimmed excerpt of a real omp stream
+(`monitor/tests/fixtures/omp_excerpt.jsonl`) and cover the read-only
+coordination panel, including HTML escaping of board text.

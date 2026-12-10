@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from orchlib.harness import (
+    COORDINATION_SECTION,
     PROMPT_FILE_LIMIT,
     build_command,
     build_fix_prompt,
@@ -107,6 +108,26 @@ class PromptTests(unittest.TestCase):
         """Test footer renders empty gate."""
         footer = build_footer(make_task("cmd", gate=[]))
         self.assertIn("commands pass: none.", footer)
+
+    def test_prompt_appends_coordination_section(self):
+        """Both harness prompts explain the machine-wide cargo slots."""
+        for harness_name in ("omp", "cmd"):
+            with self.subTest(harness=harness_name):
+                prompt = build_prompt(make_task(harness_name))
+                self.assertIn("Coordination:", prompt)
+                self.assertIn(COORDINATION_SECTION.strip(), prompt)
+                self.assertIn("build-slot shim", prompt)
+                self.assertIn("Do not kill or retry", prompt)
+                self.assertIn("parallel", prompt)
+                self.assertIn("orch.py board", prompt)
+                self.assertIn("orch.py slots", prompt)
+                self.assertIn("orch.py say", prompt)
+
+    def test_coordination_section_stays_short(self):
+        """The coordination block stays under twelve lines."""
+        lines = COORDINATION_SECTION.strip().splitlines()
+        self.assertLessEqual(len(lines), 11)
+        self.assertGreaterEqual(len(lines), 3)
 
     def test_fix_prompt_contains_stage_and_log(self):
         """Test fix prompt contains stage and log."""

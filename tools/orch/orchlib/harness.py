@@ -11,7 +11,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import gate, guards
+from . import coord, gate, guards
 from .task import Task
 
 PROMPT_FILE_LIMIT = 100 * 1024
@@ -34,6 +34,16 @@ OMP_USAGE_KEYS = {
     "total_tokens": "totalTokens",
 }
 ASSISTANT_MESSAGE_EVENTS = ("message_end", "turn_end")
+COORDINATION_SECTION = (
+    "Coordination:\n"
+    "- Cargo commands are queued machine-wide by a build-slot shim; a wait is\n"
+    "  normal. Do not kill or retry queued commands, and do not start parallel\n"
+    "  cargo runs yourself.\n"
+    "- `uv run --python 3.14.9 tools/orch/orch.py board` shows recent notes and\n"
+    "  current slot holders; `orch.py slots` shows holders and waiters.\n"
+    "- Post notes others should know with `orch.py say \"text\"` (for example\n"
+    "  \"changed shared crate X API\"); use `--kind warn` for warnings.\n"
+)
 
 
 @dataclass
@@ -92,8 +102,26 @@ def build_prompt(task: Task, repo_root: Path | None = None) -> str:
     body_part = body + "\n\n" if body else ""
     if task.harness == "omp":
         note = "Subagents edit only; you run the gate once at the end of each phase.\n\n"
-        return "orchestrate\n\n" + body_part + note + footer
-    return body_part + footer
+        prompt = "orchestrate\n\n" + body_part + note + footer
+    else:
+        prompt = body_part + footer
+    return prompt + "\n" + COORDINATION_SECTION
+
+
+def harness_env(
+    task: Task, repo_root: Path, base: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Return the harness child environment with coordination enabled.
+
+    An explicit ``base`` is used verbatim (tests and callers keep control);
+    without one the harness gets the cargo shim first on PATH plus the lane
+    and task ids, so every cargo command it starts is queued machine-wide.
+    """
+    if base is not None:
+        return dict(base)
+    return coord.apply_child_env(
+        None, task=task.id, lane=coord.lane_name(repo_root)
+    )
 
 
 def build_fix_prompt(
@@ -443,6 +471,7 @@ def run_harness(
 ) -> HarnessRun:
     """Run the harness once with a hard timeout and file-captured output."""
     command = build_command(task, prompt_arg, effort)
+    child_env = harness_env(task, repo_root, env)
     suffix = "" if round_no == 0 else f".fix{round_no}"
     out_path = Path(task_dir) / f"{task.harness}{suffix}.out.jsonl"
     err_path = Path(task_dir) / f"{task.harness}{suffix}.err.log"
@@ -462,7 +491,7 @@ def run_harness(
                     stderr=err_handle,
                     text=True,
                     start_new_session=True,
-                    env=env,
+                    env=child_env,
                 )
             except OSError as exc:
                 err_handle.write(f"cannot start harness: {exc}\n")

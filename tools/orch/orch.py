@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from orchlib import coord
 from orchlib import lane as lane_module
 from orchlib import run as runner
 
@@ -82,6 +83,28 @@ def build_parser() -> argparse.ArgumentParser:
         "merge-lane", parents=[repo_parent], help="merge lane N into main"
     )
     merge_lane.add_argument("number", metavar="N", help="lane name")
+    subparsers.add_parser(
+        "board", help="show recent board entries and current slot holders"
+    )
+    say_parser = subparsers.add_parser(
+        "say", help="append a note for the other agents to the board"
+    )
+    say_parser.add_argument("text", help="note text")
+    say_parser.add_argument(
+        "--kind",
+        choices=coord.BOARD_KINDS,
+        default="note",
+        help="entry kind (default: note)",
+    )
+    subparsers.add_parser("slots", help="show build slot holders and waiters")
+    with_slot = subparsers.add_parser(
+        "with-slot", help="run a command while holding one build slot"
+    )
+    with_slot.add_argument(
+        "argv",
+        nargs=argparse.REMAINDER,
+        help="command to run after --",
+    )
     return parser
 
 
@@ -111,6 +134,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"unknown lane command: {args.lane_command}")
     if args.command == "merge-lane":
         return lane_module.cmd_merge_lane(args.number, args.repo)
+    if args.command == "board":
+        return coord.cmd_board()
+    if args.command == "say":
+        return coord.cmd_say(args.text, args.kind)
+    if args.command == "slots":
+        return coord.cmd_slots()
+    if args.command == "with-slot":
+        return coord.with_slot_main(list(args.argv))
     parser.error(f"unknown command: {args.command}")
     return 2
 

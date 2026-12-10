@@ -13,6 +13,7 @@ import sources
 MONITOR = monhelpers.MONITOR_DIR / "monitor.py"
 
 SECTION_HEADINGS = [
+    "== COORDINATION",
     "== AGENTS",
     "== DISPATCHER TASKS",
     "== LIVE ACTIVITY",

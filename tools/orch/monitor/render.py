@@ -140,6 +140,49 @@ def _tasks_text(state: dict) -> list[str]:
     return lines
 
 
+def _coord_holder_text(holder: dict) -> str:
+    """Render one slot holder or waiter as a single line."""
+    lane = holder.get("lane") or "main"
+    task = holder.get("task")
+    who = lane + (f" task {task}" if task else "")
+    command = holder.get("command") or "n/a"
+    age = holder.get("age_text") or "n/a"
+    pid = holder.get("pid")
+    suffix = f"pid {pid}" if pid else "no pid"
+    return f"{who}: {command} ({age}, {suffix})"
+
+
+def _coord_text(state: dict) -> list[str]:
+    """Render the build slots, waiters and board section of the text view."""
+    coord = state.get("coord") or {}
+    lines = ["== COORDINATION"]
+    if not coord.get("available"):
+        lines.append("  n/a (no build slots or board yet)")
+        return lines
+    for slot in coord.get("slots") or []:
+        holder = slot.get("holder")
+        if holder:
+            lines.append(f"  slot {slot.get('index')}: {_coord_holder_text(holder)}")
+        else:
+            lines.append(f"  slot {slot.get('index')}: free")
+    waiters = coord.get("waiters") or []
+    for waiter in waiters:
+        lines.append(f"  waiting: {_coord_holder_text(waiter)}")
+    board = coord.get("board") or []
+    lines.append(f"  board (last {len(board)}):")
+    if not board:
+        lines.append("    n/a")
+    for entry in board:
+        who = str(entry.get("lane") or "main")
+        if entry.get("task"):
+            who += f"/{entry['task']}"
+        lines.append(
+            f"    {entry.get('ts', '?')}  {who:<14} [{entry.get('kind', 'note')}] "
+            f"{entry.get('text', '')}"
+        )
+    return lines
+
+
 def _now_text(state: dict) -> list[str]:
     """Render the top "what is happening now" block of the text view."""
     items = state.get("now") or []
@@ -314,6 +357,7 @@ def render_text(state: dict, show_all: bool = False) -> str:
     for section in (
         _now_text,
         _alerts_text,
+        _coord_text,
         _agents_text,
         _tasks_text,
         _streams_text,
@@ -458,6 +502,56 @@ def _html_tasks(state: dict) -> str:
         )
     else:
         parts.append('<p class="muted">no ledger entries</p>')
+    return "".join(parts)
+
+
+def _html_coord(state: dict) -> str:
+    """Render the build slots, waiters and board panel HTML."""
+    coord = state.get("coord") or {}
+    if not coord.get("available"):
+        return '<p class="muted">n/a (no build slots or board yet)</p>'
+    parts = ['<ul class="slots">']
+    for slot in coord.get("slots") or []:
+        holder = slot.get("holder")
+        if holder:
+            parts.append(
+                f'<li><b>slot {_esc(slot.get("index"))}</b> held by '
+                f'{_esc(_coord_holder_text(holder))}</li>'
+            )
+        else:
+            parts.append(f'<li><b>slot {_esc(slot.get("index"))}</b> free</li>')
+    parts.append("</ul>")
+    waiters = coord.get("waiters") or []
+    if waiters:
+        parts.append(
+            '<p class="muted">waiting: '
+            + "; ".join(_esc(_coord_holder_text(waiter)) for waiter in waiters)
+            + "</p>"
+        )
+    board = coord.get("board") or []
+    parts.append(f'<h3>board (last {len(board)})</h3>')
+    if not board:
+        parts.append('<p class="muted">n/a</p>')
+        return "".join(parts)
+    rows = []
+    for entry in board:
+        who = str(entry.get("lane") or "main")
+        if entry.get("task"):
+            who += f"/{entry['task']}"
+        rows.append(
+            "<tr>"
+            f"<td>{_esc(entry.get('ts'))}</td>"
+            f"<td>{_esc(who)}</td>"
+            f"<td>{_esc(entry.get('kind'))}</td>"
+            f"<td>{_esc(entry.get('text'))}</td>"
+            "</tr>"
+        )
+    parts.append(
+        '<table class="board"><thead><tr><th>ts</th><th>lane/task</th>'
+        "<th>kind</th><th>note</th></tr></thead><tbody>"
+        + "".join(rows)
+        + "</tbody></table>"
+    )
     return "".join(parts)
 
 
@@ -1248,8 +1342,46 @@ function renderSystem(root, state) {
   add(line, 'b', null, value(system.disk_text));
 }
 
+function coordHolderText(holder) {
+  const who = value(holder.lane) + (holder.task ? ' task ' + holder.task : '');
+  return who + ': ' + value(holder.command) + ' (' + value(holder.age_text) + ')';
+}
+
+function renderCoord(root, state) {
+  const coord = state.coord || {};
+  if (!coord.available) { add(root, 'p', 'muted', 'n/a (no build slots or board yet)'); return; }
+  for (const slot of coord.slots || []) {
+    if (slot.holder) {
+      const line = add(root, 'p');
+      add(line, 'b', null, 'slot ' + value(slot.index));
+      add(line, 'span', null, ' held by ' + coordHolderText(slot.holder));
+    } else {
+      add(root, 'p', 'muted', 'slot ' + value(slot.index) + ': free');
+    }
+  }
+  for (const waiter of coord.waiters || []) {
+    add(root, 'p', 'muted', 'waiting: ' + coordHolderText(waiter));
+  }
+  const board = coord.board || [];
+  add(root, 'h3', null, 'board (last ' + board.length + ')');
+  if (!board.length) { add(root, 'p', 'muted', 'n/a'); return; }
+  const table = add(root, 'table', 'board');
+  const head = add(table, 'thead');
+  const row = add(head, 'tr');
+  for (const name of ['ts', 'lane/task', 'kind', 'note']) add(row, 'th', null, name);
+  const body = add(table, 'tbody');
+  for (const entry of board) {
+    const tr = add(body, 'tr');
+    add(tr, 'td', null, value(entry.ts));
+    add(tr, 'td', null, value(entry.lane) + (entry.task ? '/' + entry.task : ''));
+    add(tr, 'td', null, value(entry.kind));
+    add(tr, 'td', null, value(entry.text));
+  }
+}
+
 const SECTIONS = {
   now: renderNow,
+  coord: renderCoord,
   agents: renderAgents,
   tasks: renderTasks,
   streams: renderStreams,
@@ -1411,6 +1543,7 @@ details.blocks pre { margin: 4px 0 4px 16px; white-space: pre-wrap; word-break: 
 </header>
 <div id="now">__NOW__</div>
 <div id="banner">__BANNER__</div>
+<section><h2>Coordination</h2><div id="coord">__COORD__</div></section>
 <section><h2>Agents</h2><div id="agents">__AGENTS__</div></section>
 <section><h2>Dispatcher tasks</h2><div id="tasks">__TASKS__</div></section>
 <section><h2>Live activity</h2><div id="streams">__STREAMS__</div></section>
@@ -1455,6 +1588,7 @@ def render_page(state: dict) -> str:
         "__UPDATED__": _esc(state.get("generated")),
         "__NOW__": _html_now(state),
         "__BANNER__": _html_alerts(state),
+        "__COORD__": _html_coord(state),
         "__AGENTS__": _html_agents(state),
         "__TASKS__": _html_tasks(state),
         "__STREAMS__": _html_streams(state),

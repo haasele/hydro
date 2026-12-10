@@ -6,11 +6,12 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from . import guards
+from . import coord, guards
 from . import task as task_module
 from .task import Task
 
@@ -67,32 +68,53 @@ class GateOutcome:
     violations: list[dict] = field(default_factory=list)
 
 
-def gate_env(override: dict[str, str] | None = None) -> dict[str, str]:
-    """Return the environment for gate commands with cargo on PATH."""
+def gate_env(
+    override: dict[str, str] | None = None,
+    task: Task | None = None,
+    lane: str | None = None,
+) -> dict[str, str]:
+    """Return the environment for gate commands with cargo on PATH.
+
+    Without an override the child gets the cargo shim first on PATH and the
+    coordination variables; an explicit override is used verbatim so tests
+    and callers keep full control of the environment.
+    """
     if override is not None:
         return dict(override)
     env = dict(os.environ)
     cargo_bin = os.path.expanduser("~/.cargo/bin")
     env["PATH"] = cargo_bin + os.pathsep + env.get("PATH", "")
-    return env
+    return coord.apply_child_env(
+        env, task=task.id if task is not None else None, lane=lane
+    )
 
 
 def stage_env(
-    stage: str, repo_root: Path, override: dict[str, str] | None = None
+    stage: str,
+    repo_root: Path,
+    override: dict[str, str] | None = None,
+    task: Task | None = None,
 ) -> dict[str, str]:
     """Return the stage environment, pinning HYDRO_BIN for triage stages.
 
     The official/regress stages must exercise the Hydro binary built from the
     tree under test.  In a lane layout ``../tea`` is the lane's own Tea
     worktree, so its release binary is pinned via HYDRO_BIN; without a sibling
-    Tea checkout the environment is left untouched.
+    Tea checkout the environment is left untouched.  Without an override the
+    environment also carries the cargo shim and lane/task coordination vars.
     """
-    env = gate_env(override)
+    env = gate_env(override, task, coord.lane_name(repo_root))
     if stage in OFFICIAL_STAGES:
         tea = tea_repo(repo_root)
         if tea.is_dir():
             env["HYDRO_BIN"] = str(tea / "target" / "release" / "tea")
     return env
+
+
+def with_slot_command(argv: list[str]) -> list[str]:
+    """Wrap a command so it holds a build slot via ``orch.py with-slot``."""
+    orch_py = Path(__file__).resolve().parents[1] / "orch.py"
+    return [sys.executable, str(orch_py), "with-slot", "--", *argv]
 
 
 def scope_args(task: Task) -> list[str]:
@@ -465,6 +487,7 @@ def apply_fmt(
     task_dir: Path,
     stage_timeout: float = STAGE_TIMEOUT_SECONDS,
     env: dict[str, str] | None = None,
+    task: Task | None = None,
 ) -> StageResult:
     """Run cargo fmt --all so agents are not penalised for formatting."""
     task_dir = Path(task_dir)
@@ -475,7 +498,7 @@ def apply_fmt(
         [["cargo", "fmt", "--all"]],
         Path(repo_root),
         stage_timeout,
-        gate_env(env),
+        stage_env("fmt", repo_root, env, task),
     )
     duration = round(time.monotonic() - started, 3)
     chunks.append(f"# stage: fmt-apply\n# status: {status}\n# exit: {exit_code}\n")
@@ -523,11 +546,15 @@ def run_stage(
         return StageResult(stage, "fail", None, 0.0, str(log_path), note)
     previous = read_official_lines(repo_root) if stage in OFFICIAL_STAGES else []
     started = time.monotonic()
+    stage_environment = stage_env(stage, repo_root, env, task)
+    commands = stage_commands(stage, task, repo_root)
+    if stage in OFFICIAL_STAGES and coord.env_uses_shims(stage_environment):
+        commands = [with_slot_command(argv) for argv in commands]
     status, exit_code, chunks, note = _run_commands(
-        stage_commands(stage, task, repo_root),
+        commands,
         Path(repo_root),
         stage_timeout,
-        stage_env(stage, repo_root, env),
+        stage_environment,
     )
     if status == "pass" and stage in OFFICIAL_STAGES:
         records = read_official_records(repo_root, previous)
@@ -552,7 +579,7 @@ def run_gate(
     """Run the task's gate stages and return results plus guard violations."""
     outcome = GateOutcome()
     if "fmt" in task.gate:
-        applied = apply_fmt(Path(repo_root), task_dir, stage_timeout, env)
+        applied = apply_fmt(Path(repo_root), task_dir, stage_timeout, env, task)
         outcome.results.append(applied)
         if applied.status in ("fail", "error"):
             return outcome

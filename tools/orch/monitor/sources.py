@@ -7,12 +7,21 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
 
 import streams
+
+ORCH_PARENT = Path(__file__).resolve().parents[1]
+if str(ORCH_PARENT) not in sys.path:
+    sys.path.insert(0, str(ORCH_PARENT))
+try:
+    from orchlib import coord
+except ImportError:  # pragma: no cover - monitor stays usable without orchlib
+    coord = None
 
 ORCH_REL = Path(".hydro/orch")
 OFFICIAL_REL = Path(".hydro/official/results.jsonl")
@@ -58,6 +67,7 @@ GIT_TTL_SECONDS = 2.0
 CMD_TIMEOUT = 5.0
 TRANSCRIPT_MAX_AGE = 24 * 3600
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
+COORD_BOARD_LINES = 10
 
 _GIT_CACHE: dict[str, tuple[float, dict]] = {}
 _GIT_LOCK = threading.Lock()
@@ -132,6 +142,68 @@ def _cost_text(value: object) -> str:
     """Format a cost value as dollars or n/a."""
     number = _number(value)
     return f"${number:.4f}" if number is not None else "n/a"
+
+
+def _coord_holder(holder: object) -> dict | None:
+    """Summarize one slot holder or waiter for the monitor state."""
+    if coord is None or not isinstance(holder, dict):
+        return None
+    summary = coord.summarize_holder(holder)
+    summary["cwd"] = str(summary.get("cwd") or "")
+    return summary
+
+
+def collect_coordination() -> dict:
+    """Read build slots, waiters and the recent board; never raises.
+
+    The monitor is read-only: it never creates the runtime directory, slot
+    files or waiter records, and a missing runtime directory is simply
+    reported as unavailable.
+    """
+    data = {
+        "available": False,
+        "dir": None,
+        "slots": [],
+        "waiters": [],
+        "board": [],
+    }
+    if coord is None:
+        return data
+    try:
+        runtime = coord.runtime_dir()
+        exists = runtime.is_dir()
+        states = coord.slot_states(create=False) if exists else []
+        waiters = coord.read_waiters() if exists else []
+        board = coord.read_board(COORD_BOARD_LINES) if exists else []
+    except Exception:
+        return data
+    data["dir"] = str(runtime)
+    data["slots"] = [
+        {
+            "index": state.get("index"),
+            "held": bool(state.get("held")),
+            "holder": _coord_holder(state.get("holder")),
+        }
+        for state in states
+    ]
+    data["waiters"] = [
+        summary
+        for summary in (_coord_holder(waiter) for waiter in waiters)
+        if summary is not None
+    ]
+    data["board"] = [
+        {
+            "ts": str(entry.get("ts") or ""),
+            "lane": str(entry.get("lane") or "main"),
+            "task": entry.get("task"),
+            "kind": str(entry.get("kind") or "note"),
+            "text": " ".join(str(entry.get("text") or "").split())[:300],
+        }
+        for entry in board
+        if isinstance(entry, dict)
+    ]
+    data["available"] = exists and bool(states or waiters or board)
+    return data
 
 
 def read_json(path: Path) -> dict | None:
@@ -1467,8 +1539,19 @@ def collect(repo: Path | None, extra_streams: list[Path] | None = None) -> dict:
             "disk_free_gb": None,
             "disk_text": "n/a",
         },
+        "coord": {
+            "available": False,
+            "dir": None,
+            "slots": [],
+            "waiters": [],
+            "board": [],
+        },
         "alerts": [],
     }
+    try:
+        state["coord"] = collect_coordination()
+    except Exception:
+        pass
     if repo is None:
         state["alerts"] = [{"level": "warn", "text": "repository root not found (n/a)"}]
         return state

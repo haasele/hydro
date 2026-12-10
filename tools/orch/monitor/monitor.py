@@ -87,6 +87,13 @@ def gather(repo: Path | None, streams: list[Path]) -> dict:
                 },
             },
             "system": {},
+            "coord": {
+                "available": False,
+                "dir": None,
+                "slots": [],
+                "waiters": [],
+                "board": [],
+            },
             "alerts": [{"level": "warn", "text": f"state collection failed: {exc}"}],
         }
 
