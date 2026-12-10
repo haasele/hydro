@@ -305,6 +305,9 @@ enum ArgKind {
     /// `str` or `None` (the latter meaning Unicode whitespace).
     StrOrNone,
     Bytes,
+    /// `bytes.split`/`rsplit` take an optional separator: either a
+    /// bytes-like object or `None` (ASCII whitespace).
+    BytesOrNone,
     Int,
     /// `dict.update` operand: a mapping or any iterable of key/value pairs.
     /// The static checks cannot tell a dict from a list of pairs, so every
@@ -329,6 +332,7 @@ impl ArgKind {
             ArgKind::Str => got == Type::Str,
             ArgKind::StrOrNone => matches!(got, Type::Str | Type::None),
             ArgKind::Bytes => got == Type::Bytes,
+            ArgKind::BytesOrNone => matches!(got, Type::Bytes | Type::None),
             ArgKind::Int => got == Type::Int || got == Type::BigInt || got == Type::Bool,
             // Detailed hashability is checked on the expression itself so
             // tuples with unhashable elements are rejected recursively.
@@ -352,6 +356,7 @@ impl ArgKind {
             ArgKind::Str => "str",
             ArgKind::StrOrNone => "str or None",
             ArgKind::Bytes => "bytes",
+            ArgKind::BytesOrNone => "bytes or None",
             ArgKind::Int => "int",
             ArgKind::MappingOrPairs => "mapping or iterable of pairs",
             ArgKind::Hashable => "hashable",
@@ -366,7 +371,7 @@ impl ArgKind {
             ArgKind::Str => Some(Type::Str),
             // `None` is also valid, so an unresolved argument cannot be
             // narrowed to `str`.
-            ArgKind::StrOrNone => None,
+            ArgKind::StrOrNone | ArgKind::BytesOrNone => None,
             ArgKind::Bytes => Some(Type::Bytes),
             ArgKind::Int => Some(Type::Int),
             // A mapping and a pair iterable are both accepted, so an
@@ -471,11 +476,11 @@ const STR_METHODS: &[(&str, MethodSig)] = &[
     ("islower", MethodSig::new(0, 0, &[], Type::Bool)),
     (
         "split",
-        MethodSig::new(0, 2, &[ArgKind::Str, ArgKind::Int], Type::List),
+        MethodSig::new(0, 2, &[ArgKind::StrOrNone, ArgKind::Int], Type::List),
     ),
     (
         "rsplit",
-        MethodSig::new(0, 2, &[ArgKind::Str, ArgKind::Int], Type::List),
+        MethodSig::new(0, 2, &[ArgKind::StrOrNone, ArgKind::Int], Type::List),
     ),
     (
         "partition",
@@ -620,7 +625,14 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
             Type::Bytes,
         ),
     ),
-    ("split", MethodSig::new(1, 1, &[ArgKind::Bytes], Type::List)),
+    (
+        "split",
+        MethodSig::new(0, 2, &[ArgKind::BytesOrNone, ArgKind::Int], Type::List),
+    ),
+    (
+        "rsplit",
+        MethodSig::new(0, 2, &[ArgKind::BytesOrNone, ArgKind::Int], Type::List),
+    ),
     (
         "splitlines",
         MethodSig::new(0, 1, &[ArgKind::Any], Type::List),

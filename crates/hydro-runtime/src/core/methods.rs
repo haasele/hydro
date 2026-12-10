@@ -456,6 +456,21 @@ pub(crate) fn call(
             _ => attribute_error(obj, &method),
         };
     }
+    // Generic attribute call on a callable value: CPython evaluates
+    // `f.method(...)` as `getattr(f, "method")(...)`. Generated functions are
+    // not covered by the native method tables above, but their attribute
+    // surface is (`unittest.mock` publishes `patch.object` and friends this
+    // way).
+    if value::as_function(obj).is_some() {
+        let callee = getattr(obj, method.as_ptr(), method.len());
+        if exc::pending() {
+            return NONE;
+        }
+        let roots = crate::heap::root_values(&args);
+        let result = crate::builtins::call(callee, args.len(), args.as_ptr());
+        crate::heap::release_roots(roots);
+        return result;
+    }
     attribute_error(obj, &method)
 }
 
@@ -7141,6 +7156,120 @@ fn find_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Finds the last occurrence of `needle` in `haystack`.
+fn rfind_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(haystack.len());
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+/// Whether `byte` is one of the ASCII whitespace bytes `bytes.split` uses.
+fn bytes_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// `bytes.split(None, maxsplit)` / `bytes.rsplit(None, maxsplit)` semantics.
+///
+/// Leading (or trailing, for `rsplit`) whitespace is skipped, fields are
+/// separated by whitespace runs, and the remainder after `maxsplit` splits
+/// keeps the side of the data the split direction leaves unsplit.
+fn split_bytes_whitespace(data: &[u8], maxsplit: i64, from_right: bool) -> Vec<Vec<u8>> {
+    let limit = if maxsplit < 0 {
+        usize::MAX
+    } else {
+        usize::try_from(maxsplit).unwrap_or(usize::MAX)
+    };
+    let mut parts = Vec::new();
+    if from_right {
+        let mut end = data.len();
+        loop {
+            while end > 0 && bytes_whitespace(data[end - 1]) {
+                end -= 1;
+            }
+            if end == 0 {
+                break;
+            }
+            if parts.len() == limit {
+                parts.push(data[..end].to_vec());
+                break;
+            }
+            let mut start = end;
+            while start > 0 && !bytes_whitespace(data[start - 1]) {
+                start -= 1;
+            }
+            parts.push(data[start..end].to_vec());
+            end = start;
+        }
+        parts.reverse();
+    } else {
+        let mut index = 0;
+        loop {
+            while index < data.len() && bytes_whitespace(data[index]) {
+                index += 1;
+            }
+            if index == data.len() {
+                break;
+            }
+            if parts.len() == limit {
+                parts.push(data[index..].to_vec());
+                break;
+            }
+            let start = index;
+            while index < data.len() && !bytes_whitespace(data[index]) {
+                index += 1;
+            }
+            parts.push(data[start..index].to_vec());
+        }
+    }
+    parts
+}
+
+/// `bytes.split(sep, maxsplit)` / `bytes.rsplit(sep, maxsplit)` semantics
+/// with a non-empty separator; `maxsplit == 0` returns the whole value.
+fn split_bytes_separator(
+    data: &[u8],
+    separator: &[u8],
+    maxsplit: i64,
+    from_right: bool,
+) -> Vec<Vec<u8>> {
+    if maxsplit == 0 {
+        return vec![data.to_vec()];
+    }
+    let mut parts = Vec::new();
+    if from_right {
+        let mut end = data.len();
+        let mut splits = 0i64;
+        while maxsplit < 0 || splits < maxsplit {
+            let Some(at) = rfind_sub(&data[..end], separator) else {
+                break;
+            };
+            parts.push(data[at + separator.len()..end].to_vec());
+            end = at;
+            splits += 1;
+        }
+        parts.push(data[..end].to_vec());
+        parts.reverse();
+    } else {
+        let mut pos = 0usize;
+        let mut splits = 0i64;
+        while maxsplit < 0 || splits < maxsplit {
+            let Some(offset) = find_sub(&data[pos..], separator) else {
+                break;
+            };
+            let at = pos + offset;
+            parts.push(data[pos..at].to_vec());
+            pos = at + separator.len();
+            splits += 1;
+        }
+        parts.push(data[pos..].to_vec());
+    }
+    parts
+}
+
 fn count_sub(haystack: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() {
         return haystack.len() + 1;
@@ -7726,7 +7855,8 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             };
             ops::int_result(position)
         }
-        "startswith" | "endswith" | "replace" | "split" | "strip" | "lstrip" | "rstrip" => {
+        "startswith" | "endswith" | "replace" | "split" | "rsplit" | "strip" | "lstrip"
+        | "rstrip" => {
             match method {
                 "startswith" | "endswith" => {
                     if let Some(err) = check_arity("bytes", method, args.len(), 1, 3) {
@@ -7789,28 +7919,22 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                         None => exc::raise_with_message(OVERFLOW_ERROR, "integer overflow"),
                     }
                 }
-                "split" => {
-                    if let Some(err) = check_arity("bytes", method, args.len(), 0, 1) {
+                "split" | "rsplit" => {
+                    if let Some(err) = check_arity("bytes", method, args.len(), 0, 2) {
                         return err;
                     }
-                    let mut parts: Vec<Vec<u8>> = Vec::new();
-                    if args.is_empty() || args[0] == NONE {
-                        // Whitespace split drops empty fields.
-                        let mut start = None;
-                        for (index, &byte) in data.iter().enumerate() {
-                            let whitespace =
-                                matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
-                            if whitespace {
-                                if let Some(begin) = start.take() {
-                                    parts.push(data[begin..index].to_vec());
-                                }
-                            } else if start.is_none() {
-                                start = Some(index);
-                            }
-                        }
-                        if let Some(begin) = start {
-                            parts.push(data[begin..].to_vec());
-                        }
+                    let maxsplit = match args.get(1) {
+                        Some(arg) => match int_arg(*arg) {
+                            Ok(n) => n,
+                            Err(err) => return err,
+                        },
+                        None => -1,
+                    };
+                    let from_right = method == "rsplit";
+                    let parts = if args.is_empty() || args[0] == NONE {
+                        // Whitespace split drops empty fields; a negative
+                        // maxsplit means "no limit".
+                        split_bytes_whitespace(&data, maxsplit, from_right)
                     } else {
                         let separator = match bytes_arg(method, 1, args[0]) {
                             Ok(bytes) => bytes,
@@ -7819,14 +7943,8 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                         if separator.is_empty() {
                             return exc::raise_with_message(VALUE_ERROR, "empty separator");
                         }
-                        let mut pos = 0;
-                        while let Some(offset) = find_sub(&data[pos..], &separator) {
-                            let at = pos + offset;
-                            parts.push(data[pos..at].to_vec());
-                            pos = at + separator.len();
-                        }
-                        parts.push(data[pos..].to_vec());
-                    }
+                        split_bytes_separator(&data, &separator, maxsplit, from_right)
+                    };
                     bytes_list(parts)
                 }
                 _ => {
@@ -11409,6 +11527,7 @@ mod tests {
         let _heap_guard = crate::heap::heap_reset_test_guard();
         crate::exc::init();
         crate::heap::reset();
+        value::clear_shared_function_attributes();
     }
 
     fn invoke(obj: i64, name: &str, args: &[i64]) -> i64 {
@@ -11833,6 +11952,83 @@ mod tests {
             value::as_bytes(invoke(data, "expandtabs", &[int(-1)])),
             Some(&b"abcd\ne\rf"[..])
         );
+    }
+
+    fn bytes_parts(result: i64) -> Vec<Vec<u8>> {
+        value::as_list(result)
+            .expect("split returns a list")
+            .iter()
+            .map(|&item| {
+                value::as_bytes(item)
+                    .expect("split items are bytes")
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    /// `bytes.split`/`rsplit` default to ASCII whitespace, accept an optional
+    /// `maxsplit`, and keep the unsplit remainder on the side the direction
+    /// leaves untouched.
+    #[test]
+    fn bytes_split_and_rsplit_match_cpython() {
+        reset();
+        let data = value::bytes_new(b" a b c ".to_vec());
+        assert_eq!(
+            bytes_parts(invoke(data, "split", &[])),
+            vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]
+        );
+        assert_eq!(
+            bytes_parts(invoke(data, "split", &[NONE, int(1)])),
+            vec![b"a".to_vec(), b"b c ".to_vec()]
+        );
+        assert_eq!(
+            bytes_parts(invoke(data, "split", &[NONE, int(0)])),
+            vec![b"a b c ".to_vec()]
+        );
+        assert_eq!(
+            bytes_parts(invoke(data, "rsplit", &[NONE, int(1)])),
+            vec![b" a b".to_vec(), b"c".to_vec()]
+        );
+        assert_eq!(
+            bytes_parts(invoke(data, "rsplit", &[NONE, int(0)])),
+            vec![b" a b c".to_vec()]
+        );
+
+        let commas = value::bytes_new(b"a,b,c".to_vec());
+        let sep = value::bytes_new(b",".to_vec());
+        assert_eq!(
+            bytes_parts(invoke(commas, "split", &[sep, int(1)])),
+            vec![b"a".to_vec(), b"b,c".to_vec()]
+        );
+        assert_eq!(
+            bytes_parts(invoke(commas, "split", &[sep, int(0)])),
+            vec![b"a,b,c".to_vec()]
+        );
+        assert_eq!(
+            bytes_parts(invoke(commas, "rsplit", &[sep, int(1)])),
+            vec![b"a,b".to_vec(), b"c".to_vec()]
+        );
+        assert_eq!(
+            bytes_parts(invoke(commas, "rsplit", &[sep, int(0)])),
+            vec![b"a,b,c".to_vec()]
+        );
+
+        // A repeated separator is consumed non-overlapping from the right.
+        let aaa = value::bytes_new(b"aaa".to_vec());
+        let aa = value::bytes_new(b"aa".to_vec());
+        assert_eq!(
+            bytes_parts(invoke(aaa, "rsplit", &[aa])),
+            vec![b"a".to_vec(), b"".to_vec()]
+        );
+        assert_eq!(
+            bytes_parts(invoke(value::bytes_new(Vec::new()), "rsplit", &[sep])),
+            vec![b"".to_vec()]
+        );
+
+        crate::exc::clear();
+        invoke(commas, "split", &[value::bytes_new(Vec::new())]);
+        assert_eq!(error_tag(), crate::exc::VALUE_ERROR as i64);
+        assert_eq!(message(), "empty separator");
     }
 
     /// `bytes.hex`/`bytearray.hex` follow CPython's separator rules: positive
@@ -16099,5 +16295,26 @@ mod tests {
             "__class__ assignment only supported for mutable types or ModuleType subclasses"
         );
         crate::exc::clear();
+    }
+
+    #[test]
+    fn function_attributes_persist_across_function_ref_evaluations() {
+        reset();
+        // Every `FunctionRef` evaluation materialises a new FunctionObj, so
+        // the attribute dictionary has to be keyed by the generated wrapper:
+        // `mock.patch.object = ...` must be visible through the next
+        // evaluation of `mock.patch`.
+        let entry = 0x00d1_57ab_usize;
+        let first = value::function_new(entry, 0, "probe".to_string());
+        let second = value::function_new(entry, 0, "probe".to_string());
+        assert_ne!(first, second);
+        setattr(first, b"object".as_ptr(), 6, int(42));
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(getattr(second, b"object".as_ptr(), 6), int(42));
+
+        // `__dict__` is the same dictionary for every reference.
+        let left = value::function_dict(first).expect("first function dictionary");
+        let right = value::function_dict(second).expect("second function dictionary");
+        assert_eq!(left, right);
     }
 }

@@ -629,3 +629,32 @@ fn file_io_closefd_true_closes_an_integer_fd() {
     method(file, "close", &[]);
     assert!(!fd_is_open(read_end));
 }
+
+/// `from io import BytesIO`/`StringIO` binds the cached class, so calling that
+/// value (rather than the module dispatch) must still honour the initial
+/// value through the class `__init__` slot.
+#[test]
+fn in_memory_class_constructor_honours_initial_value() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+
+    let bytes_class = get("io", "BytesIO");
+    let initial = value::bytes_new(b"payload".to_vec());
+    let args = [initial];
+    let bytes_instance = crate::builtins::call(bytes_class, 1, args.as_ptr());
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_bytes(method(bytes_instance, "getvalue", &[])),
+        Some(&b"payload"[..])
+    );
+
+    let text_class = get("io", "StringIO");
+    let initial = string("text");
+    let args = [initial];
+    let text_instance = crate::builtins::call(text_class, 1, args.as_ptr());
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_str(method(text_instance, "getvalue", &[])),
+        Some("text")
+    );
+}

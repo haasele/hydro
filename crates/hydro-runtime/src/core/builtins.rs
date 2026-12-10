@@ -492,12 +492,12 @@ pub(crate) fn to_int(v: i64) -> i64 {
         // `int()` truncates toward zero.
         return ops::int_result(f.trunc() as i64);
     }
-    if let Some(s) = value::as_str(v) {
-        return match value::parse_decimal_int(s.trim()) {
+    if let Some((text, display)) = int_literal_text(v) {
+        return match value::parse_decimal_int(text.trim()) {
             Some(n) => value::bigint_new(n),
             None => exc::raise_with_message(
                 VALUE_ERROR,
-                &format!("invalid literal for int() with base 10: '{s}'"),
+                &format!("invalid literal for int() with base 10: {display}"),
             ),
         };
     }
@@ -525,6 +525,25 @@ pub(crate) fn to_int(v: i64) -> i64 {
     )
 }
 
+/// The text operand of `int(string_or_bytes, base)` and the repr CPython
+/// embeds in `invalid literal` messages.
+///
+/// Bytes-like input must decode as UTF-8 to form digits; invalid UTF-8 is
+/// returned as empty text so the caller reports the `b'...'` repr as an
+/// invalid literal, exactly like CPython. A `bytearray` operand is formatted
+/// as `b'...'` too (CPython never prints `bytearray(...)` here).
+fn int_literal_text(v: i64) -> Option<(String, String)> {
+    if let Some(text) = value::as_str(v) {
+        return Some((text.to_string(), value::repr(v)));
+    }
+    let bytes = value::as_bytes(v)?;
+    let display = value::repr(value::bytes_new(bytes.to_vec()));
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some((text.to_string(), display)),
+        Err(_) => Some((String::new(), display)),
+    }
+}
+
 /// `int(string, base)` for an explicit base (2..36, or 0 with prefixes).
 fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
     if base_arg == NONE {
@@ -540,10 +559,10 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
         );
     };
     if base == 10 {
-        // An explicit base only accepts strings (CPython:
+        // An explicit base only accepts strings and bytes (CPython:
         // "int() can't convert non-string with explicit base"); in particular
         // it never runs the `__int__`/`__index__` protocol.
-        if value::as_str(value_arg).is_some() {
+        if int_literal_text(value_arg).is_some() {
             return to_int(value_arg);
         }
         return exc::raise_with_message(
@@ -554,7 +573,7 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
     if !(base == 0 || (2..=36).contains(&base)) {
         return exc::raise_with_message(VALUE_ERROR, "int() base must be >= 2 and <= 36, or 0");
     }
-    let Some(text) = value::as_str(value_arg) else {
+    let Some((text, display)) = int_literal_text(value_arg) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             "int() can't convert non-string with explicit base",
@@ -602,14 +621,14 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
     if digits.is_empty() {
         return exc::raise_with_message(
             VALUE_ERROR,
-            &format!("invalid literal for int() with base {base}: '{text}'"),
+            &format!("invalid literal for int() with base {base}: {display}"),
         );
     }
     for ch in digits.chars() {
         if ch.to_digit(radix).is_none() {
             return exc::raise_with_message(
                 VALUE_ERROR,
-                &format!("invalid literal for int() with base {base}: '{text}'"),
+                &format!("invalid literal for int() with base {base}: {display}"),
             );
         }
     }
@@ -619,7 +638,7 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
         Some(n) => value::bigint_new(n),
         None => exc::raise_with_message(
             VALUE_ERROR,
-            &format!("invalid literal for int() with base {base}: '{text}'"),
+            &format!("invalid literal for int() with base {base}: {display}"),
         ),
     }
 }
@@ -9556,6 +9575,34 @@ mod tests {
         assert_eq!(
             rendered(exc::pending_value()),
             "invalid literal for int() with base 10: '4x'"
+        );
+
+        // Bytes-like operands parse as ASCII text and report their `b'...'`
+        // repr in the invalid-literal message.
+        exc::init();
+        assert_eq!(
+            value::as_integer(to_int(value::bytes_new(b" 42 ".to_vec()))),
+            Some(42)
+        );
+        assert_eq!(
+            value::as_integer(to_int(value::bytearray_new(b"-7".to_vec()))),
+            Some(-7)
+        );
+        exc::init();
+        assert_eq!(to_int(value::bytes_new(b"4x".to_vec())), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(
+            rendered(exc::pending_value()),
+            "invalid literal for int() with base 10: b'4x'"
+        );
+        exc::init();
+        assert_eq!(
+            value::as_integer(to_int_base(value::bytes_new(b"0xa".to_vec()), int(16))),
+            Some(10)
+        );
+        assert_eq!(
+            value::as_integer(to_int_base(value::bytes_new(b"101".to_vec()), int(2))),
+            Some(5)
         );
 
         exc::init();

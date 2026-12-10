@@ -1970,6 +1970,16 @@ pub(crate) fn static_if_branch(test: &ast::Expr, dunder_name: &str) -> Option<bo
     }
 }
 
+/// Truth value of a literal `True`/`False` guard, for import collection.
+fn static_literal_bool_branch(test: &ast::Expr) -> Option<bool> {
+    if let ast::Expr::Constant(constant) = test {
+        if let ast::Constant::Bool(value) = &constant.value {
+            return Some(*value);
+        }
+    }
+    None
+}
+
 /// Truth value of a guard decided by the host platform alone.
 ///
 /// Every shape names `sys.platform` or `os.name` directly and compares it
@@ -2622,6 +2632,13 @@ pub struct Lowerer<'a> {
     /// importers, and mirroring every assignment would add a global store to
     /// each top-level loop iteration.
     mirror_all_globals: bool,
+    /// Resolve module-level function bindings through the unit's runtime
+    /// global table at use time. Imported units enable this because another
+    /// module can monkeypatch them through the module object (`pty.select =
+    /// mock`); a statically linked `ModuleCall`/`Callee::Function` would not
+    /// observe the replacement. The entry module keeps static linking (except
+    /// its existing decorated/global paths).
+    dynamic_module_bindings: bool,
     /// `from __future__ import annotations`: annotations are stored as their
     /// source text in `__annotations__` instead of being evaluated eagerly,
     /// matching CPython's stringified-annotation mode. This is what makes
@@ -2843,6 +2860,7 @@ impl<'a> Lowerer<'a> {
             used_globals: HashSet::new(),
             mutated_globals: HashSet::new(),
             mirror_all_globals: false,
+            dynamic_module_bindings: false,
             future_annotations: false,
             session_mode: false,
             session_globals: HashSet::new(),
@@ -2945,6 +2963,53 @@ impl<'a> Lowerer<'a> {
     /// `collect_function_read_globals`).
     pub fn set_mirror_all_globals(&mut self, enabled: bool) {
         self.mirror_all_globals = enabled;
+    }
+
+    /// Resolves module-level function bindings through the unit's runtime
+    /// global table at use time. Imported units enable this because a module
+    /// can be monkeypatched through its module object between calls; the entry
+    /// module keeps static linking.
+    pub fn set_dynamic_module_bindings(&mut self, enabled: bool) {
+        self.dynamic_module_bindings = enabled;
+    }
+
+    /// Whether `name` is a module-level binding that must be re-read from the
+    /// runtime global table at use time when [`Self::dynamic_module_bindings`]
+    /// is enabled. Module aliases are excluded: calling a module stays a
+    /// compile-time diagnostic. Only *top-level* imports qualify: a nested
+    /// import is a function-local binding and keeps its static link.
+    fn dynamic_module_binding(&self, name: &str) -> bool {
+        if !self.dynamic_module_bindings {
+            return false;
+        }
+        if self.module_aliases.contains_key(name)
+            || self.user_module_aliases.contains_key(name)
+            || self.extension_aliases.contains_key(name)
+        {
+            return false;
+        }
+        // Module-level definitions and values of this unit are mirrored.
+        if self.fn_ids.contains_key(name) || self.global_names.contains(name) {
+            return true;
+        }
+        // Only a top-level import is a module attribute; a nested import is a
+        // function-local binding and keeps its static/local link.
+        if !self.top_level_imports.contains(name) {
+            return false;
+        }
+        // A member of a module that is still initializing is read late from
+        // the *source* module's global table (the importer never stores it),
+        // so keep the existing `imported_user_global_expr` late read.
+        if let Some((module, _)) = self.imported_user_globals.get(name) {
+            if self.late_modules.contains(module) || self.pending_modules.contains(module) {
+                return false;
+            }
+        }
+        self.imported_user_functions.contains_key(name)
+            || self.imported_user_globals.contains_key(name)
+            || self.imported_functions.contains_key(name)
+            || self.imported_constants.contains_key(name)
+            || self.imported_extension_members.contains_key(name)
     }
 
     /// Compiles this unit as a REPL/session fragment.
@@ -5165,7 +5230,8 @@ impl<'a> Lowerer<'a> {
                 }
                 ast::Stmt::ImportFrom(s) => self.collect_import_from(s, false, ImportScope::Module),
                 ast::Stmt::If(s) => {
-                    let branch = static_if_branch(&s.test, &self.dunder_name);
+                    let branch = static_if_branch(&s.test, &self.dunder_name)
+                        .or_else(|| static_literal_bool_branch(&s.test));
                     match branch {
                         Some(true) => self.collect_top_imports(&s.body),
                         Some(false) => self.collect_top_imports(&s.orelse),
@@ -5262,7 +5328,8 @@ impl<'a> Lowerer<'a> {
                     self.collect_nested_imports(&s.body, false, ImportScope::Class)
                 }
                 ast::Stmt::If(s) => {
-                    let branch = static_if_branch(&s.test, &self.dunder_name);
+                    let branch = static_if_branch(&s.test, &self.dunder_name)
+                        .or_else(|| static_literal_bool_branch(&s.test));
                     match branch {
                         Some(true) => self.collect_nested_imports(&s.body, false, scope),
                         Some(false) => self.collect_nested_imports(&s.orelse, false, scope),
@@ -5317,27 +5384,34 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Records the import bindings of the platform branch that never runs.
+    /// Records the import bindings of the branch that never runs.
     ///
-    /// Folding a platform `if` keeps the dead branch out of the HIR, but
-    /// CPython still compiles it, so an `import` there binds the name in its
-    /// scope. A live read of that name — `test.support.os_helper` references
-    /// `msvcrt` in a `finally:` that only the dead Windows branch arms — must
-    /// therefore resolve instead of becoming a compile error. Nothing is
-    /// linked and no statement is emitted: the binding is deferred, so
-    /// evaluating it raises the runtime import error rather than fabricating a
-    /// module.
+    /// Folding a statically decidable `if` keeps the dead branch out of the
+    /// HIR, but CPython still compiles it, so an `import` there binds the name
+    /// in its scope. A live read of that name — `test.support.os_helper`
+    /// references `msvcrt` in a `finally:` that only the dead Windows branch
+    /// arms — must therefore resolve instead of becoming a compile error.
+    /// Nothing is linked and no statement is emitted: the binding is deferred,
+    /// so evaluating it raises the runtime import error rather than
+    /// fabricating a module.
     ///
-    /// Only host-platform guards are honoured; a `TYPE_CHECKING` or
-    /// `__name__ == "__main__"` dead branch binds nothing at runtime, so a
-    /// read of a name imported there stays a diagnostic.
+    /// Host-platform guards and literal `True`/`False` guards are honoured; a
+    /// `TYPE_CHECKING` or `__name__ == "__main__"` dead branch binds nothing
+    /// at runtime, so a read of a name imported there stays a diagnostic.
     fn collect_dead_platform_imports(
         &mut self,
         test: &ast::Expr,
         body: &[ast::Stmt],
         orelse: &[ast::Stmt],
     ) {
-        let Some(runs) = static_platform_condition(test) else {
+        let runs = if let Some(runs) = static_platform_condition(test) {
+            runs
+        } else if let ast::Expr::Constant(constant) = test {
+            match &constant.value {
+                ast::Constant::Bool(value) => *value,
+                _ => return,
+            }
+        } else {
             return;
         };
         let dead = if runs { orelse } else { body };
@@ -5856,6 +5930,20 @@ impl<'a> Lowerer<'a> {
                     // already claimed the same spelling; the local binding
                     // shadows that module alias at the use site.
                 } else if !self.claim_import_binding(binding, nested) {
+                    continue;
+                }
+                // A member that names a linked pure-Python submodule of the
+                // native package (`from unittest import mock`) is the compiled
+                // module, not the native constant the parent spec declares
+                // under the same name. Binding it as a module alias makes
+                // `mock.patch(...)` resolve the linked unit's exports; the
+                // native constant would materialise an empty placeholder
+                // module value.
+                let submodule = format!("{imported}.{member}");
+                if self.user_modules.contains_key(&submodule) {
+                    self.forget_module_binding(binding);
+                    self.user_module_aliases
+                        .insert(binding.to_string(), submodule);
                     continue;
                 }
                 match module_member(module, member) {
@@ -18430,6 +18518,20 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     }
+                } else if self.dynamic_module_bindings && self.dynamic_module_binding(name) {
+                    // An imported unit's binding may be monkeypatched through
+                    // the module object, so the read goes through the runtime
+                    // global table.
+                    self.used_globals.insert(name.to_string());
+                    HExpr {
+                        kind: HExprKind::GlobalGet {
+                            module: self.dunder_name.clone(),
+                            name: name.to_string(),
+                        },
+                        ty: Ty::Concrete(Type::Any),
+                        line,
+                        col,
+                    }
                 } else if let Some(&id) = self.imported_user_functions.get(name) {
                     HExpr {
                         kind: HExprKind::FunctionRef(id),
@@ -21500,6 +21602,45 @@ impl<'a> Lowerer<'a> {
             // The decorator may have replaced the function with any callable,
             // so the call goes through the module global and the runtime call
             // protocol (keywords included).
+            self.used_globals.insert(name.to_string());
+            let (callee_line, callee_col) = self.span(name_expr.range);
+            let callee = HExpr {
+                kind: HExprKind::GlobalGet {
+                    module: self.dunder_name.clone(),
+                    name: name.to_string(),
+                },
+                ty: Ty::Concrete(Type::Any),
+                line: callee_line,
+                col: callee_col,
+            };
+            if call_has_dynamic_arguments(call) {
+                return self.lower_dynamic_call(call, fs, line, col);
+            }
+            if !call.keywords.is_empty() {
+                let Some(result) = self.call_kw_expr(callee, call, fs, line, col) else {
+                    return self.error_expr(call.range);
+                };
+                return result;
+            }
+            let Some(args) = self.plain_call_args(call, fs) else {
+                return self.error_expr(call.range);
+            };
+            return HExpr {
+                kind: HExprKind::IndirectCall {
+                    callee: Box::new(callee),
+                    args,
+                    star: None,
+                },
+                ty: self.infer.fresh(),
+                line,
+                col,
+            };
+        }
+
+        if self.dynamic_module_bindings && self.dynamic_module_binding(name) {
+            // An imported unit's binding may be monkeypatched through the
+            // module object, so the call re-reads the runtime global table and
+            // goes through the runtime call protocol (keywords included).
             self.used_globals.insert(name.to_string());
             let (callee_line, callee_col) = self.span(name_expr.range);
             let callee = HExpr {

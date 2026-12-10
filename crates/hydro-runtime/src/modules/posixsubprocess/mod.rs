@@ -29,10 +29,12 @@
 //! cannot run before the runtime's fork bookkeeping is rebuilt. The child
 //! calls [`crate::process::child_after_fork`] (which resets the collector and
 //! thread registries) *before* invoking the callable. Nothing before that
-//! point allocates; from there on, allocation can only happen through the
-//! preexec callback itself, and the final descriptor sweep and `execve` are
-//! raw libc calls again. A raised exception is reported as `SubprocessError`
-//! exactly like CPython, without stringifying it in the child.
+//! point allocates; the reset is followed by publishing the callable as a
+//! collector root (the one GC interaction in the child), and after that only
+//! the callback itself can allocate. The final descriptor sweep and `execve`
+//! are raw libc calls again. A raised exception is reported as
+//! `SubprocessError` exactly like CPython, without stringifying it in the
+//! child.
 //!
 //! # Tracing GC
 //!
@@ -267,59 +269,80 @@ fn environment_cstrings(items: &[i64]) -> Result<Vec<CString>, i64> {
     }
 }
 
-/// How an integral id argument classifies against CPython's `uid_t`/`gid_t`
-/// converters, which accept `-1` as "unset".
+/// Failure modes of CPython's `_Py_Uid_Converter` / `_Py_Gid_Converter`.
 #[cfg(unix)]
-enum IdValue {
-    Unset,
-    Value(u64),
-    Negative,
-    TooLarge,
+enum IdError {
     NotInteger,
+    Underflow,
+    Overflow,
 }
 
+/// CPython's `_Py_Uid_Converter` / `_Py_Gid_Converter`, including their
+/// slightly surprising wording split: a positive value that truncates when
+/// cast to the id type is an *underflow* because the converter's
+/// `(long)value != result` check fails. `-1` is a valid id meaning "unset"
+/// (the caller turns it into `(uid_t)-1` / `(gid_t)-1`).
 #[cfg(unix)]
-fn classify_id(argument: i64) -> IdValue {
-    if let Some(number) = value::as_integer(argument) {
-        return if number == -1 {
-            IdValue::Unset
-        } else if number < 0 {
-            IdValue::Negative
-        } else {
-            IdValue::Value(number as u64)
-        };
-    }
-    if let Some(number) = value::as_bigint(argument) {
-        if number.sign() == num_bigint::Sign::Minus {
-            return if *number == BigInt::from(-1) {
-                IdValue::Unset
-            } else {
-                IdValue::Negative
-            };
+fn convert_id(argument: i64, maximum: u64) -> Result<Option<u64>, IdError> {
+    let Some(number) = value::to_bigint(argument) else {
+        return Err(IdError::NotInteger);
+    };
+    let id_bits = (u64::BITS - maximum.leading_zeros()) as usize;
+    let id_mask = (1u128 << id_bits) - 1;
+    let long_bits = std::mem::size_of::<libc::c_long>() * 8;
+    let long_min = libc::c_long::MIN as i128;
+    let long_max = libc::c_long::MAX as i128;
+
+    if let Some(result) = number.to_i128() {
+        if result >= long_min && result <= long_max {
+            let value = (result as u128 & id_mask) as u64;
+            if result == -1 {
+                // The converter succeeds with `(id_t)-1`; `child_exec` then
+                // skips the set*id call, so represent it as "unset".
+                return Ok(None);
+            }
+            if result < 0 {
+                return Err(IdError::Underflow);
+            }
+            // `sizeof(id_t) < sizeof(long) && (long)value != result`.
+            if id_bits < long_bits && value as i128 != result {
+                return Err(IdError::Underflow);
+            }
+            return Ok(Some(value));
         }
-        return match number.to_u64() {
-            Some(number) => IdValue::Value(number),
-            None => IdValue::TooLarge,
-        };
     }
-    IdValue::NotInteger
+    if number < BigInt::from(long_min) {
+        return Err(IdError::Underflow);
+    }
+    // `PyLong_AsUnsignedLong` rejects anything above `ULONG_MAX`.
+    let Some(unsigned) = number.to_u128() else {
+        return Err(IdError::Overflow);
+    };
+    if unsigned > libc::c_ulong::MAX as u128 {
+        return Err(IdError::Overflow);
+    }
+    let value = (unsigned & id_mask) as u64;
+    if value == maximum {
+        return Err(IdError::Overflow);
+    }
+    // `sizeof(id_t) < sizeof(long) && (unsigned long)value != uresult`.
+    if id_bits < long_bits && value as u128 != unsigned {
+        return Err(IdError::Overflow);
+    }
+    Ok(Some(value))
 }
 
 /// CPython's `_Py_Uid_Converter` / `_Py_Gid_Converter` result for `gid`/`uid`.
 #[cfg(unix)]
 fn id_argument(argument: i64, what: &str, maximum: u64) -> Result<Option<u64>, i64> {
-    match classify_id(argument) {
-        IdValue::Unset => Ok(None),
-        IdValue::Value(number) if number > maximum => Err(overflow_error(&format!(
-            "{what} is greater than maximum"
-        ))),
-        IdValue::Value(number) => Ok(Some(number)),
-        IdValue::Negative => Err(overflow_error(&format!("{what} is less than minimum"))),
-        IdValue::TooLarge => Err(overflow_error(&format!("{what} is greater than maximum"))),
-        IdValue::NotInteger => Err(type_error(&format!(
+    match convert_id(argument, maximum) {
+        Ok(value) => Ok(value),
+        Err(IdError::NotInteger) => Err(type_error(&format!(
             "{what} should be integer, not {}",
             value::type_name(argument)
         ))),
+        Err(IdError::Underflow) => Err(overflow_error(&format!("{what} is less than minimum"))),
+        Err(IdError::Overflow) => Err(overflow_error(&format!("{what} is greater than maximum"))),
     }
 }
 
@@ -339,13 +362,14 @@ fn extra_groups_argument(argument: i64) -> Result<Option<Vec<libc::gid_t>>, i64>
     let maximum = libc::gid_t::MAX as u64;
     let mut groups = Vec::with_capacity(items.len());
     for &item in items {
-        match classify_id(item) {
-            IdValue::Unset => groups.push(libc::gid_t::MAX),
-            IdValue::Value(number) if number <= maximum => groups.push(number as libc::gid_t),
+        match convert_id(item, maximum) {
+            Ok(value) => groups.push(value.unwrap_or(maximum) as libc::gid_t),
             // CPython checks `PyLong_Check` before the converter and reports
             // anything else (including index-like instances) as a TypeError.
-            IdValue::NotInteger => return Err(type_error("extra_groups must be integers")),
-            _ => return Err(value_error("invalid group id")),
+            Err(IdError::NotInteger) => {
+                return Err(type_error("extra_groups must be integers"))
+            }
+            Err(_) => return Err(value_error("invalid group id")),
         }
     }
     Ok(Some(groups))
@@ -378,13 +402,16 @@ fn maximum_groups() -> usize {
 }
 
 /// The largest fd the child brute-force close loop considers.
+///
+/// CPython's `safe_get_max_fd` falls back to 256 when the query fails and
+/// clamps the success path to `INT_MAX` (`Py_MIN(..., INT_MAX)`).
 #[cfg(unix)]
 unsafe fn maximum_fd() -> libc::c_int {
     // SAFETY: `sysconf` with a valid name is a pure query and is
     // async-signal-safe; the caller is the post-fork child.
     let value = libc::sysconf(SC_OPEN_MAX);
-    if value > 0 && value <= i64::from(libc::c_int::MAX) {
-        value as libc::c_int
+    if value > 0 {
+        value.min(i64::from(libc::c_int::MAX)) as libc::c_int
     } else {
         256
     }
@@ -519,7 +546,13 @@ fn fork_exec(args: &[i64]) -> i64 {
         None
     } else {
         match id_argument(args[17], "gid", libc::gid_t::MAX as u64) {
-            Ok(value) => value.map(|gid| gid as libc::gid_t),
+            // `child_exec` skips `setregid` when the converted value has the
+            // bit pattern of `(gid_t)-1`. On 64-bit targets the converter
+            // accepts the distinct integer spelling `gid_t::MAX` too; both
+            // mean "leave the gid alone", so normalize it to `None` here.
+            Ok(value) => value
+                .map(|gid| gid as libc::gid_t)
+                .filter(|&gid| gid != libc::gid_t::MAX),
             Err(error) => return error,
         }
     };
@@ -527,7 +560,10 @@ fn fork_exec(args: &[i64]) -> i64 {
         None
     } else {
         match id_argument(args[19], "uid", libc::uid_t::MAX as u64) {
-            Ok(value) => value.map(|uid| uid as libc::uid_t),
+            // Same `(uid_t)-1` sentinel as `setregid` above.
+            Ok(value) => value
+                .map(|uid| uid as libc::uid_t)
+                .filter(|&uid| uid != libc::uid_t::MAX),
             Err(error) => return error,
         }
     };
@@ -801,11 +837,17 @@ unsafe fn close_open_fds(kept: &[libc::c_int]) {
             return;
         }
     }
+    // `_close_range_except` passes the last fd to `_brute_force_closer`
+    // inclusively, so a descriptor opened above a since-lowered
+    // `RLIMIT_NOFILE` at exactly `sysconf(_SC_OPEN_MAX)` is closed too.
     let maximum = maximum_fd();
     let mut fd: libc::c_int = 3;
-    while fd < maximum {
+    while fd <= maximum {
         if !fd_is_kept(fd, kept) {
             libc::close(fd);
+        }
+        if fd == maximum {
+            break;
         }
         fd += 1;
     }

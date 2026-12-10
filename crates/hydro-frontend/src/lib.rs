@@ -4140,6 +4140,10 @@ fn lower_modules(
         // mirrors only the names its own functions read (see
         // `Lowerer::collect_function_read_globals`).
         lowerer.set_mirror_all_globals(index != entry_index);
+        // Imported units can be monkeypatched through their module object, so
+        // their module-level function bindings resolve through the runtime
+        // global table at use time. The entry module keeps static linking.
+        lowerer.set_dynamic_module_bindings(index != entry_index);
         lowerer.set_imported_classes(class_registry.clone(), function_registry.clone());
         if index != entry_index {
             lowerer.set_dunder_name(&unit.name);
@@ -4702,6 +4706,39 @@ mod tests {
     }
 
     #[test]
+    fn from_native_package_submodule_calls_the_linked_module() {
+        // `from unittest import mock` names a vendored submodule of a native
+        // package. The binding must be the linked module value, not a native
+        // constant placeholder, so `mock.patch(...)` links the unit's
+        // function instead of dispatching an unknown native member.
+        let dir = TestDir::new("from-native-submodule");
+        let main = dir.write(
+            "main.py",
+            "from unittest import mock\n\nresult = mock.patch('subprocess._fork_exec')\n",
+        );
+
+        let program = program(&main);
+        assert!(
+            initializer_names(&program).contains(&"unittest.mock.<module>"),
+            "the submodule must initialize: {:?}",
+            initializer_names(&program)
+        );
+        let patch = function_id(&program, "unittest.mock.patch");
+        let main_fn = program.main_function();
+        let mut found = false;
+        for stmt in &main_fn.body {
+            if let hydro_ir::StmtKind::Assign { value, .. } = &stmt.kind {
+                found |= calls_function(value, patch);
+            }
+        }
+        assert!(
+            found,
+            "mock.patch must link the compiled module's function: {:?}",
+            main_fn.body
+        );
+    }
+
+    #[test]
     fn hydro_stdlib_lib_dynload_is_not_linked_but_extension_path_is() {
         // A CPython-shaped `lib-dynload` named only through the removed
         // CPython `Lib` variable is no longer on the extension search path;
@@ -5024,11 +5061,24 @@ mod tests {
         for stmt in &helper_fn.body {
             if let StmtKind::Return(Some(expr)) = &stmt.kind {
                 if let ExprKind::Bin { lhs, .. } = &expr.kind {
-                    found = calls_function(lhs, inc);
+                    found = calls_function(lhs, inc)
+                        || matches!(
+                            &lhs.kind,
+                            ExprKind::IndirectCall { callee, .. }
+                                | ExprKind::CallKw { callee, .. }
+                                if matches!(
+                                    &callee.kind,
+                                    ExprKind::GlobalGet { module, name }
+                                        if module == "helper" && name == "inc"
+                                )
+                        );
                 }
             }
         }
-        assert!(found, "helper.add must call base.inc directly");
+        assert!(
+            found,
+            "helper.add must call the imported inc through helper's global table"
+        );
     }
 
     #[test]
@@ -5105,15 +5155,24 @@ mod tests {
             "the conditional dependency initializes before its importer"
         );
 
-        // `pkg.exported` calls the linked `core.value` directly.
+        // `pkg.exported` re-reads the top-level import binding from the
+        // package's global table, so a later monkeypatch is observed.
+        use hydro_ir::ExprKind;
         let exported = function_id(&program, "pkg.exported");
+        let returned = returned_expression(&program, exported);
         assert!(
-            calls_function(
-                returned_expression(&program, exported),
-                function_id(&program, "pkg.core.value"),
+            matches!(
+                &returned.kind,
+                ExprKind::IndirectCall { callee, .. }
+                    | ExprKind::CallKw { callee, .. }
+                    if matches!(
+                        &callee.kind,
+                        ExprKind::GlobalGet { module, name }
+                            if module == "pkg" && name == "value"
+                    )
             ),
-            "the else branch must link core.value: {:?}",
-            returned_expression(&program, exported).kind
+            "the else branch must read pkg.value through pkg's global table: {:?}",
+            returned.kind
         );
 
         // The absent branch module never becomes a unit.
@@ -5243,12 +5302,26 @@ mod tests {
             callee.kind
         );
 
-        // The eager edge `a` -> `b` keeps its direct function link.
+        // The eager edge `a` -> `b` still initializes `b` before `a` runs its
+        // body, but the top-level import binding now also re-reads `a`'s
+        // global table at call time, so a later monkeypatch of `a.g` is
+        // observed.
         let f = function_id(&program, "a.f");
-        let g_id = function_id(&program, "b.g");
+        let (ExprKind::IndirectCall { callee, .. } | ExprKind::CallKw { callee, .. }) =
+            &returned_expression(&program, f).kind
+        else {
+            panic!(
+                "a.f must call the imported b.g through the global table, got {:?}",
+                returned_expression(&program, f).kind
+            );
+        };
         assert!(
-            calls_function(returned_expression(&program, f), g_id),
-            "a.f must call b.g directly"
+            matches!(
+                &callee.kind,
+                ExprKind::GlobalGet { module, name } if module == "a" && name == "g"
+            ),
+            "the eager edge must read a.g through a's global table: {:?}",
+            callee.kind
         );
     }
 
@@ -5690,9 +5763,12 @@ mod tests {
                 _ => None,
             })
             .expect("pkg.sub.value must return");
+        // The package member is copied into the submodule's globals at import
+        // time and re-read there, so monkeypatching `pkg.sub.VALUE` is
+        // observed.
         assert!(matches!(
             &returned.kind,
-            ExprKind::GlobalGet { module, name } if module == "pkg" && name == "VALUE"
+            ExprKind::GlobalGet { module, name } if module == "pkg.sub" && name == "VALUE"
         ));
 
         // Both `sub.value()` and the imported `value()` link directly.
@@ -5742,7 +5818,7 @@ mod tests {
         let call = function_id(&program, "pkg.helper.call");
         assert_eq!(printed_call(&program), call);
         let value = function_id(&program, "pkg.sub.value");
-        use hydro_ir::StmtKind;
+        use hydro_ir::{ExprKind, StmtKind};
         for name in ["pkg.helper.call", "pkg.helper.call_sub"] {
             let function = program.function(function_id(&program, name));
             let returned = function
@@ -5753,9 +5829,20 @@ mod tests {
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("{name} must return"));
+            let calls_value = calls_function(returned, value)
+                || matches!(
+                    &returned.kind,
+                    ExprKind::IndirectCall { callee, .. } | ExprKind::CallKw { callee, .. }
+                        if matches!(
+                            &callee.kind,
+                            ExprKind::GlobalGet { module, name }
+                                if module == "pkg.helper" && name == "value"
+                        )
+                );
             assert!(
-                calls_function(returned, value),
-                "{name} must call pkg.sub.value"
+                calls_value,
+                "{name} must call pkg.sub.value, got {:?}",
+                returned.kind
             );
         }
     }

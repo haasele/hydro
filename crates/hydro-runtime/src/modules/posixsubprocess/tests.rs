@@ -66,6 +66,35 @@ impl Pipe {
     }
 }
 
+fn write_bytes(fd: libc::c_int, mut data: &[u8]) {
+    while !data.is_empty() {
+        let written = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        if written < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            panic!("write failed: {error}");
+        }
+        if written == 0 {
+            break;
+        }
+        data = &data[written as usize..];
+    }
+}
+
+/// A unique scratch path for tests that need a temporary file or directory.
+fn scratch_path(label: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "hydro-posixsubprocess-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ))
+}
+
 fn read_all(fd: libc::c_int) -> Vec<u8> {
     let mut result = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -706,4 +735,434 @@ fn embedded_null_in_env_is_rejected_with_cpythons_message() {
     assert_eq!(result, NONE);
     assert_eq!(exc::pending_tag(), i64::from(exc::VALUE_ERROR));
     assert_eq!(message(), "embedded null byte");
+}
+
+#[test]
+fn stdin_stdout_and_stderr_redirection_with_cwd_and_env() {
+    let directory = scratch_path("redirect");
+    std::fs::create_dir_all(&directory).expect("scratch directory");
+    let canonical = std::fs::canonicalize(&directory).expect("canonical path");
+
+    let input = Pipe::new();
+    let output = Pipe::new();
+    let errors = Pipe::new();
+    let errpipe = Pipe::new();
+    let mut args = spawn_args(
+        &["/bin/cat"],
+        &["/bin/cat"],
+        text(canonical.to_str().expect("utf-8 temp path")),
+        bytes_list(&[&b"HYDRO_REDIRECT=1"[..]]),
+        output.write,
+        (errpipe.read, errpipe.write),
+        &[],
+    );
+    args[6] = int(input.read as i64); // p2cread -> fd 0
+    args[11] = int(errors.write as i64); // errwrite -> fd 2
+
+    write_bytes(input.write, b"through stdin\n");
+    input.close_write();
+
+    let pid = launch(&args);
+    input.close_read();
+    output.close_write();
+    errors.close_write();
+    errpipe.close_write();
+
+    let captured = read_all(output.read);
+    output.close_read();
+    let child_errors = read_all(errors.read);
+    errors.close_read();
+    let child_error = read_all(errpipe.read);
+    errpipe.close_read();
+    let status = wait_child(pid);
+    let _ = std::fs::remove_dir_all(&directory);
+
+    assert!(child_error.is_empty(), "{child_error:?}");
+    assert!(child_errors.is_empty(), "{child_errors:?}");
+    assert_eq!(status, 0);
+    assert_eq!(captured, b"through stdin\n");
+}
+
+#[test]
+fn stderr_is_redirected_through_errwrite() {
+    let output = Pipe::new();
+    let errors = Pipe::new();
+    let errpipe = Pipe::new();
+    let missing = "/nonexistent/hydro-posixsubprocess-stderr";
+    let mut args = spawn_args(
+        &["/bin/cat", missing],
+        &["/bin/cat"],
+        NONE,
+        NONE,
+        output.write,
+        (errpipe.read, errpipe.write),
+        &[],
+    );
+    args[11] = int(errors.write as i64); // errwrite -> fd 2
+
+    let pid = launch(&args);
+    output.close_write();
+    errors.close_write();
+    errpipe.close_write();
+
+    let captured = read_all(output.read);
+    output.close_read();
+    let child_errors = read_all(errors.read);
+    errors.close_read();
+    let child_error = read_all(errpipe.read);
+    errpipe.close_read();
+    let status = wait_child_status(pid);
+
+    assert!(child_error.is_empty(), "{child_error:?}");
+    assert!(captured.is_empty(), "{captured:?}");
+    // `cat` writes its strerror()-based diagnostic here; assert only that the
+    // redirection carried it, not the (localised) text.
+    assert!(!child_errors.is_empty(), "stderr was not redirected");
+    assert!(libc::WIFEXITED(status));
+    assert_ne!(libc::WEXITSTATUS(status), 0);
+}
+
+#[test]
+fn pass_fds_survive_exec_and_can_be_opened_by_the_child() {
+    let payload = Pipe::new();
+    let output = Pipe::new();
+    let errpipe = Pipe::new();
+    write_bytes(payload.write, b"inherited fd\n");
+    payload.close_write();
+
+    // Only an inherited descriptor has a `/dev/fd/<n>` entry after exec, so
+    // reading it succeeds exactly when pass_fds skipped both CLOEXEC and the
+    // close sweep.
+    let inherited = format!("/dev/fd/{}", payload.read);
+    let args = spawn_args(
+        &["/bin/cat", inherited.as_str()],
+        &["/bin/cat"],
+        NONE,
+        NONE,
+        output.write,
+        (errpipe.read, errpipe.write),
+        &[payload.read],
+    );
+    let pid = launch(&args);
+    payload.close_read();
+    output.close_write();
+    errpipe.close_write();
+
+    let captured = read_all(output.read);
+    output.close_read();
+    let child_error = read_all(errpipe.read);
+    errpipe.close_read();
+    let status = wait_child(pid);
+
+    assert!(child_error.is_empty(), "{child_error:?}");
+    assert_eq!(status, 0);
+    assert_eq!(captured, b"inherited fd\n");
+}
+
+#[test]
+fn preexec_fn_exception_is_reported_as_subprocess_error() {
+    let errpipe = Pipe::new();
+    let mut args = spawn_args(
+        &["/bin/true"],
+        &["/bin/true"],
+        NONE,
+        NONE,
+        -1,
+        (errpipe.read, errpipe.write),
+        &[],
+    );
+    // `next()` without an argument raises TypeError inside the child.
+    args[21] = value::builtin_function_new(hydro_ir::Builtin::Next);
+
+    let pid = launch(&args);
+    errpipe.close_write();
+    let child_error = read_all(errpipe.read);
+    errpipe.close_read();
+    let status = wait_child(pid);
+
+    assert_eq!(
+        child_error,
+        b"SubprocessError:0:Exception occurred in preexec_fn."
+    );
+    assert_eq!(status, 255);
+}
+
+#[test]
+fn exec_reports_the_first_non_missing_error_across_the_executable_list() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = scratch_path("eacces-first.sh");
+    std::fs::write(&script, b"#!/bin/sh\nexit 0\n").expect("script");
+    let mut permissions = std::fs::metadata(&script)
+        .expect("script metadata")
+        .permissions();
+    permissions.set_mode(0o644);
+    std::fs::set_permissions(&script, permissions).expect("script permissions");
+    let executable = script.to_str().expect("utf-8 temp path");
+    let missing = "/nonexistent/hydro-posixsubprocess-second";
+
+    let errpipe = Pipe::new();
+    let args = spawn_args(
+        &[executable],
+        &[executable, missing],
+        NONE,
+        NONE,
+        -1,
+        (errpipe.read, errpipe.write),
+        &[],
+    );
+    let pid = launch(&args);
+    errpipe.close_write();
+
+    let child_error = read_all(errpipe.read);
+    errpipe.close_read();
+    let status = wait_child(pid);
+    let _ = std::fs::remove_file(&script);
+
+    // The later ENOENT is ignored: the first error that is neither ENOENT nor
+    // ENOTDIR is the one reported.
+    assert_eq!(
+        child_error,
+        format!("OSError:{:x}:", libc::EACCES).into_bytes()
+    );
+    assert_eq!(status, 255);
+}
+
+#[test]
+fn exec_reports_the_last_missing_path_error_when_every_attempt_misses() {
+    let file = scratch_path("not-a-directory");
+    std::fs::write(&file, b"").expect("regular file");
+    let through_file = format!("{}/child", file.to_str().expect("utf-8 temp path"));
+    let missing = "/nonexistent/hydro-posixsubprocess-first";
+
+    let errpipe = Pipe::new();
+    let args = spawn_args(
+        &[missing],
+        &[missing, through_file.as_str()],
+        NONE,
+        NONE,
+        -1,
+        (errpipe.read, errpipe.write),
+        &[],
+    );
+    let pid = launch(&args);
+    errpipe.close_write();
+
+    let child_error = read_all(errpipe.read);
+    errpipe.close_read();
+    let status = wait_child(pid);
+    let _ = std::fs::remove_file(&file);
+
+    // No attempt produced a non-missing-path error, so the last attempt's
+    // ENOTDIR (not the first ENOENT) is reported.
+    assert_eq!(
+        child_error,
+        format!("OSError:{:x}:", libc::ENOTDIR).into_bytes()
+    );
+    assert_eq!(status, 255);
+}
+
+#[test]
+fn restore_signals_resets_sigxfsz_to_default() {
+    let ignored = IgnoredSignal::ignore(libc::SIGXFSZ);
+
+    let spawn = |restore_signals: bool| -> libc::c_int {
+        let errpipe = Pipe::new();
+        let mut args = spawn_args(
+            &["/bin/sh", "-c", "kill -s XFSZ $$"],
+            &["/bin/sh"],
+            NONE,
+            NONE,
+            -1,
+            (errpipe.read, errpipe.write),
+            &[],
+        );
+        args[14] = if restore_signals {
+            value::TRUE
+        } else {
+            value::FALSE
+        };
+        let pid = launch(&args);
+        errpipe.close_write();
+        let child_error = read_all(errpipe.read);
+        errpipe.close_read();
+        assert!(child_error.is_empty(), "{child_error:?}");
+        wait_child_status(pid)
+    };
+
+    let restored = spawn(true);
+    assert!(
+        libc::WIFSIGNALED(restored),
+        "restore_signals=True must reset SIGXFSZ to SIG_DFL; status {restored:#x}"
+    );
+    assert_eq!(libc::WTERMSIG(restored), libc::SIGXFSZ);
+
+    let inherited = spawn(false);
+    assert!(
+        libc::WIFEXITED(inherited),
+        "restore_signals=False must inherit the ignored SIGXFSZ; status {inherited:#x}"
+    );
+    assert_eq!(libc::WEXITSTATUS(inherited), 0);
+
+    drop(ignored);
+}
+
+#[test]
+fn close_fds_false_still_closes_the_parent_pipe_ends_in_the_child() {
+    let p2cwrite = Pipe::new();
+    let c2pread = Pipe::new();
+    let errread = Pipe::new();
+    // Inheritable so only the explicit child-side closes can remove them;
+    // otherwise CLOEXEC would hide a missing close.
+    clear_close_on_exec(p2cwrite.write);
+    clear_close_on_exec(c2pread.read);
+    clear_close_on_exec(errread.read);
+
+    let errpipe = Pipe::new();
+    let script = format!(
+        "test ! -e /dev/fd/{} && test ! -e /dev/fd/{} && test ! -e /dev/fd/{}",
+        p2cwrite.write, c2pread.read, errread.read
+    );
+    let mut args = spawn_args(
+        &["/bin/sh", "-c", script.as_str()],
+        &["/bin/sh"],
+        NONE,
+        NONE,
+        -1,
+        (errpipe.read, errpipe.write),
+        &[],
+    );
+    args[2] = value::FALSE; // close_fds
+    args[7] = int(p2cwrite.write as i64);
+    args[8] = int(c2pread.read as i64);
+    args[10] = int(errread.read as i64);
+
+    let pid = launch(&args);
+    p2cwrite.close_write();
+    c2pread.close_read();
+    errread.close_read();
+    errpipe.close_write();
+
+    let child_error = read_all(errpipe.read);
+    errpipe.close_read();
+    let status = wait_child(pid);
+
+    assert!(child_error.is_empty(), "{child_error:?}");
+    assert_eq!(status, 0, "a parent pipe end leaked into the child");
+}
+
+#[test]
+fn env_entries_must_be_bytes() {
+    let mut args = spawn_args(
+        &["/bin/true"],
+        &["/bin/true"],
+        NONE,
+        NONE,
+        -1,
+        (4, 5),
+        &[],
+    );
+    args[5] = list_new(vec![text("FOO=bar")]);
+    exc::init();
+    let result = call("fork_exec", &args);
+    assert_eq!(result, NONE);
+    assert_eq!(exc::pending_tag(), i64::from(exc::TYPE_ERROR));
+    assert_eq!(message(), "expected bytes, str found");
+}
+
+#[test]
+fn gid_and_uid_conversion_errors_use_cpythons_messages() {
+    // Non-integer gid.
+    let mut args = spawn_args(
+        &["/bin/true"],
+        &["/bin/true"],
+        NONE,
+        NONE,
+        -1,
+        (4, 5),
+        &[],
+    );
+    args[17] = text("wheel");
+    exc::init();
+    assert_eq!(call("fork_exec", &args), NONE);
+    assert_eq!(exc::pending_tag(), i64::from(exc::TYPE_ERROR));
+    assert_eq!(message(), "gid should be integer, not str");
+
+    // Negative uid other than the -1 sentinel.
+    let mut args = spawn_args(
+        &["/bin/true"],
+        &["/bin/true"],
+        NONE,
+        NONE,
+        -1,
+        (4, 5),
+        &[],
+    );
+    args[19] = int(-2);
+    exc::init();
+    assert_eq!(call("fork_exec", &args), NONE);
+    assert_eq!(exc::pending_tag(), i64::from(exc::OVERFLOW_ERROR));
+    assert_eq!(message(), "uid is less than minimum");
+
+    // gid beyond the values `_Py_Gid_Converter` can represent.
+    let mut args = spawn_args(
+        &["/bin/true"],
+        &["/bin/true"],
+        NONE,
+        NONE,
+        -1,
+        (4, 5),
+        &[],
+    );
+    args[17] = value::bigint_new(num_bigint::BigInt::from(u64::MAX));
+    exc::init();
+    assert_eq!(call("fork_exec", &args), NONE);
+    assert_eq!(exc::pending_tag(), i64::from(exc::OVERFLOW_ERROR));
+    assert_eq!(message(), "gid is greater than maximum");
+
+    // A group id outside `gid_t` is reported with the groups-specific text.
+    let mut args = spawn_args(
+        &["/bin/true"],
+        &["/bin/true"],
+        NONE,
+        NONE,
+        -1,
+        (4, 5),
+        &[],
+    );
+    args[18] = list_new(vec![int(-2)]);
+    exc::init();
+    assert_eq!(call("fork_exec", &args), NONE);
+    assert_eq!(exc::pending_tag(), i64::from(exc::VALUE_ERROR));
+    assert_eq!(message(), "invalid group id");
+}
+
+#[test]
+fn restore_signals_leaves_other_dispositions_alone() {
+    let ignored = IgnoredSignal::ignore(libc::SIGUSR1);
+
+    let errpipe = Pipe::new();
+    let mut args = spawn_args(
+        &["/bin/sh", "-c", "kill -s USR1 $$"],
+        &["/bin/sh"],
+        NONE,
+        NONE,
+        -1,
+        (errpipe.read, errpipe.write),
+        &[],
+    );
+    args[14] = value::TRUE;
+    let pid = launch(&args);
+    errpipe.close_write();
+    let child_error = read_all(errpipe.read);
+    errpipe.close_read();
+    let status = wait_child_status(pid);
+
+    assert!(child_error.is_empty(), "{child_error:?}");
+    // `_Py_RestoreSignals` only resets SIGPIPE/SIGXFSZ; an ignored SIGUSR1
+    // stays ignored (and the shell reports the self-kill as success).
+    assert!(libc::WIFEXITED(status), "status {status:#x}");
+    assert_eq!(libc::WEXITSTATUS(status), 0);
+
+    drop(ignored);
 }

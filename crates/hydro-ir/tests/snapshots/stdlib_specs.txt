@@ -6673,4 +6673,4 @@ module _hydro_sidecar
   const PROTOCOL_VERSION ty=Int
   const MAX_FRAME ty=Int
 module _posixsubprocess
-  fn fork_exec min=22 max=22 ret=Int params=[] dynamic_keywords=false
+  fn fork_exec min=0 max=18446744073709551615 ret=Int params=[] dynamic_keywords=false

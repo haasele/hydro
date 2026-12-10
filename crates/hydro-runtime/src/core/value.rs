@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::{BigInt, Sign};
@@ -9358,6 +9358,74 @@ pub(crate) fn function_annotations(function: i64) -> Option<i64> {
     as_function(function).and_then(|func| func.metadata.lock().annotations)
 }
 
+/// Attribute dictionaries shared by every evaluation of the same generated
+/// function value.
+///
+/// A `FunctionRef` expression materialises a fresh `FunctionObj` each time it
+/// is evaluated, so an attribute assigned through one reference
+/// (`patch.object = ...`) would otherwise be invisible to the next one.
+/// CPython has one function object per definition whose `__dict__` persists;
+/// keying the dictionary by the generated wrapper reproduces that without
+/// sharing the function's parameter metadata. Closures are excluded: every
+/// closure instance is a distinct function object.
+static SHARED_FUNCTION_ATTRS: LazyLock<Mutex<HashMap<usize, i64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn shared_function_entry(function: i64) -> Option<usize> {
+    let func = as_function(function)?;
+    let FunctionBody::Wrapper { entry, captures } = &func.body else {
+        return None;
+    };
+    if captures.is_empty() {
+        Some(*entry)
+    } else {
+        None
+    }
+}
+
+/// Reads the existing shared attribute dictionary without creating one.
+fn shared_function_attr_dict_existing(function: i64) -> Option<i64> {
+    let entry = shared_function_entry(function)?;
+    SHARED_FUNCTION_ATTRS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&entry)
+        .copied()
+}
+
+/// The shared attribute dictionary for a non-closure generated function,
+/// created on first use and rooted for the life of the program run.
+fn shared_function_attr_dict(function: i64) -> Option<i64> {
+    let entry = shared_function_entry(function)?;
+    {
+        let shared = SHARED_FUNCTION_ATTRS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(dictionary) = shared.get(&entry) {
+            return Some(*dictionary);
+        }
+    }
+    let dictionary = dict_new(Vec::new());
+    // Root before publishing: a collection may run before the map insert.
+    crate::heap::add_global_root(dictionary);
+    let mut shared = SHARED_FUNCTION_ATTRS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = shared.get(&entry) {
+        return Some(*existing);
+    }
+    shared.insert(entry, dictionary);
+    Some(dictionary)
+}
+
+/// Drops the shared function attribute dictionaries at program reset.
+pub(crate) fn clear_shared_function_attributes() {
+    SHARED_FUNCTION_ATTRS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
 /// Reads `name` from a function's attribute dictionary.
 ///
 /// Builtin type spellings (`int`, `tuple`, `dict`, `object`, ...) additionally
@@ -9382,6 +9450,14 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
             ) {
                 return Some(FALSE);
             }
+        }
+    }
+    if let Some(dictionary) = shared_function_attr_dict_existing(function) {
+        if let Some(value) = as_dict(dictionary)?
+            .iter()
+            .find_map(|(key, item)| (as_str(*key) == Some(name)).then_some(*item))
+        {
+            return Some(value);
         }
     }
     let dictionary = as_function(function)?.metadata.lock().dict;
@@ -9429,23 +9505,30 @@ pub(crate) fn function_attribute_names(function: i64) -> Vec<String> {
     let Some(func) = as_function(function) else {
         return Vec::new();
     };
-    let dictionary = func.metadata.lock().dict;
+    let mut names = Vec::new();
+    let shared = shared_function_attr_dict_existing(function);
+    let dictionary = shared.unwrap_or_else(|| func.metadata.lock().dict);
     if dictionary == NONE {
-        return Vec::new();
+        return names;
     }
-    as_dict(dictionary)
-        .map(|pairs| {
-            pairs
-                .iter()
-                .filter_map(|(key, _)| as_str(*key).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    if let Some(pairs) = as_dict(dictionary) {
+        for (key, _) in pairs {
+            if let Some(name) = as_str(*key) {
+                if !names.iter().any(|existing| existing == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names
 }
 
 /// The live function attribute dictionary (`__dict__`), created on first
 /// access so `f.__dict__[...] = value` and `f.__dict__.update(...)` persist.
 pub(crate) fn function_dict(function: i64) -> Option<i64> {
+    if let Some(dictionary) = shared_function_attr_dict(function) {
+        return Some(dictionary);
+    }
     let func = as_function(function)?;
     let existing = func.metadata.lock().dict;
     if existing != NONE {
@@ -9502,8 +9585,16 @@ pub(crate) fn function_setattr(function: i64, name: &str, new_value: i64) -> boo
             if as_dict(new_value).is_none() {
                 return false;
             }
-            func.metadata.lock().dict = new_value;
-            crate::heap::write_barrier_edge(function, new_value);
+            if let Some(entry) = shared_function_entry(function) {
+                crate::heap::add_global_root(new_value);
+                SHARED_FUNCTION_ATTRS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(entry, new_value);
+            } else {
+                func.metadata.lock().dict = new_value;
+                crate::heap::write_barrier_edge(function, new_value);
+            }
             true
         }
         _ => {

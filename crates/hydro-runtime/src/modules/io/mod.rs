@@ -703,6 +703,10 @@ fn string_io_class() -> i64 {
         io_base_class("TextIOBase"),
         vec![
             (
+                "__init__".to_string(),
+                value::native_function_new("io", "StringIO.__init__", 2),
+            ),
+            (
                 "write".to_string(),
                 value::native_function_new("io", "StringIO.write", 2),
             ),
@@ -763,6 +767,10 @@ fn bytes_io_class() -> i64 {
         "BytesIO",
         io_base_class("BufferedIOBase"),
         vec![
+            (
+                "__init__".to_string(),
+                value::native_function_new("io", "BytesIO.__init__", 2),
+            ),
             (
                 "write".to_string(),
                 value::native_function_new("io", "BytesIO.write", 2),
@@ -997,6 +1005,10 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
         return exc::raise_with_message(TYPE_ERROR, &format!("StringIO.{method}() missing self"));
     };
     match method {
+        // Constructing the cached class directly (`from io import StringIO`)
+        // runs this slot with `[instance, initial_value]`; the module-level
+        // constructor path uses `string_io_new` instead.
+        "__init__" => string_io_init(instance, args.get(1).copied()),
         "write" => {
             if let Some(error) = io_open_check(instance) {
                 return error;
@@ -1142,6 +1154,10 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
         return exc::raise_with_message(TYPE_ERROR, &format!("BytesIO.{method}() missing self"));
     };
     match method {
+        // Constructing the cached class directly (`from io import BytesIO`)
+        // runs this slot with `[instance, initial_value]`; the module-level
+        // constructor path uses `bytes_io_new` instead.
+        "__init__" => bytes_io_init(instance, args.get(1).copied()),
         "write" => {
             if let Some(error) = io_open_check(instance) {
                 return error;
