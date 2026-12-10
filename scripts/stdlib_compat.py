@@ -614,14 +614,9 @@ def main(argv: list[str] | None = None) -> int:
     env = dict(os.environ)
     env["BROWSER"] = "true"  # keep `import antigravity` from opening a browser
     env.setdefault("NO_COLOR", "1")
-    # Compare against the pinned CPython's own Lib tree, not whatever default
-    # the toolchain would otherwise select. This is the differential the
-    # matrix reports: can Hydro import the module CPython ships?
-    if "HYDRO_STDLIB" not in env:
-        minor = ".".join(TARGET_PYTHON.split(".")[:2])
-        stdlib = cpython.parent.parent / "lib" / f"python{minor}"
-        if stdlib.is_dir():
-            env["HYDRO_STDLIB"] = str(stdlib)
+    # Hydro ignores HYDRO_STDLIB and resolves its standard library from the
+    # vendored ``stdlib/py`` tree, so the matrix compares against that tree;
+    # the CPython oracle still uses its own stdlib.
     # A statically-linked CPython (uv builds) ships many extension modules
     # inside the interpreter binary instead of lib-dynload. Hydro can only
     # load shared objects, so fall back to the host's ABI-compatible CPython
