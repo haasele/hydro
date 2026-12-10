@@ -140,6 +140,7 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_safepoint,
         hydro_frame_leave,
         hydro_gc_frame_push,
+        hydro_gc_frame_push_sp,
         hydro_gc_frame_pop,
         hydro_gc_frame_used,
         hydro_gc_scope_push,

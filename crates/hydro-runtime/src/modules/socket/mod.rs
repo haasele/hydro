@@ -1099,6 +1099,176 @@ fn construct(args: &[i64]) -> i64 {
     construct_kind(family, raw_type, proto, timeout)
 }
 
+/// `socket.fromfd(fd, family, type, proto=0)`.
+///
+/// CPython's Python-level wrapper duplicates `fd` with close-on-exec (like
+/// `os.dup`) and wraps the duplicate in a socket object, so the caller keeps
+/// ownership of its own descriptor. The duplicate is validated with
+/// `getsockopt(SO_TYPE)`, which is also what CPython does when a socket is
+/// constructed from an existing descriptor: a pipe or regular file reports
+/// `ENOTSOCK` instead of masquerading as an unconnected stream socket.
+fn fromfd(args: &[i64]) -> i64 {
+    let Some(&fd_value) = args.first() else {
+        return type_error("fromfd() missing required argument 'fd'");
+    };
+    let fd = match int_argument(fd_value, "fd") {
+        Ok(fd) => fd,
+        Err(err) => return err,
+    };
+    let family = match args.get(1) {
+        Some(&value) => match int_argument(value, "family") {
+            Ok(family) => family,
+            Err(err) => return err,
+        },
+        None => return type_error("fromfd() missing required argument 'family'"),
+    };
+    let raw_type = match args.get(2) {
+        Some(&value) => match int_argument(value, "type") {
+            Ok(kind) => kind,
+            Err(err) => return err,
+        },
+        None => return type_error("fromfd() missing required argument 'type'"),
+    };
+    if let Err(err) = optional_int(args, 3, "proto", 0) {
+        return err;
+    }
+    if fd < 0 {
+        return exc::raise_with_message(VALUE_ERROR, "negative file descriptor");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+
+        let Ok(descriptor) = libc::c_int::try_from(fd) else {
+            return exc::raise_with_message(
+                crate::exc::OVERFLOW_ERROR,
+                "Python int too large to convert to C int",
+            );
+        };
+        // `os.dup()` duplicates close-on-exec so a spawned process does not
+        // inherit a descriptor the caller never marked inheritable.
+        // SAFETY: `dup` only reads the descriptor number; failure is reported
+        // through errno.
+        let duplicate = unsafe { libc::dup(descriptor) };
+        if duplicate < 0 {
+            return io_error(io::Error::last_os_error());
+        }
+        // SAFETY: setting close-on-exec on the duplicate this function owns.
+        unsafe {
+            libc::fcntl(duplicate, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let mut kernel_type: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `duplicate` is open and both out-parameters are valid for a
+        // SOL_SOCKET/SO_TYPE query.
+        let queried = unsafe {
+            libc::getsockopt(
+                duplicate,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                &mut kernel_type as *mut libc::c_int as *mut libc::c_void,
+                &mut length,
+            )
+        };
+        if queried != 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: the duplicate is owned here and was not adopted.
+            unsafe { libc::close(duplicate) };
+            return io_error(error);
+        }
+        // `SOCK_NONBLOCK`/`SOCK_CLOEXEC` may be OR-ed into the type; only the
+        // non-blocking bit changes the runtime state, as a zero timeout.
+        let requested = raw_type & 0xF;
+        let base_type = if requested == 0 {
+            i64::from(kernel_type)
+        } else {
+            requested
+        };
+        let timeout = if raw_type & 0o4000 != 0 {
+            Some(Duration::ZERO)
+        } else {
+            default_timeout()
+        };
+        let state = match base_type {
+            // SAFETY: `duplicate` is an owned socket descriptor of this kind.
+            SOCK_STREAM => unsafe {
+                SocketState::stream(TcpStream::from_raw_fd(duplicate), family, timeout)
+            },
+            SOCK_DGRAM => unsafe {
+                SocketState::datagram(Some(UdpSocket::from_raw_fd(duplicate)), family, timeout)
+            },
+            _ => {
+                // SAFETY: the duplicate was not adopted; close what we made.
+                unsafe { libc::close(duplicate) };
+                return os_error("[Errno 93] Protocol not supported");
+            }
+        };
+        allocate_socket(state)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (family, raw_type);
+        os_error("[Errno 95] Operation not supported")
+    }
+}
+
+/// `socket.CMSG_SPACE(length)`/`socket.CMSG_LEN(length)`.
+///
+/// CPython computes both with the platform `CMSG_*` macros and rejects
+/// lengths outside the `socklen_t` range with `OverflowError`. Using the
+/// libc macros keeps the padding rules of each platform (for example
+/// Darwin's 4-byte alignment) exactly right.
+#[cfg(unix)]
+fn cmsg_size(args: &[i64], space: bool) -> i64 {
+    let name = if space { "CMSG_SPACE" } else { "CMSG_LEN" };
+    let Some(&length_value) = args.first() else {
+        return type_error(&format!("{name}() missing required argument 'length'"));
+    };
+    let Some(length) = value::as_integer(length_value) else {
+        return type_error(&format!(
+            "{name}() argument must be an integer, not {}",
+            value::type_name(length_value)
+        ));
+    };
+    // CPython's `SOCKLEN_T_LIMIT` (socketmodule.c): the largest value the C
+    // socket API accepts for a `socklen_t`.
+    const SOCKLEN_T_LIMIT: u64 = i32::MAX as u64;
+    // The header plus one data byte (or the header alone for `CMSG_LEN`) is
+    // reserved first so a length that would overflow `socklen_t` is rejected
+    // before the macro runs.
+    // SAFETY: both macros are pure arithmetic on their argument.
+    let reserved = unsafe {
+        if space {
+            libc::CMSG_SPACE(1)
+        } else {
+            libc::CMSG_LEN(0)
+        }
+    } as u64;
+    if length < 0 || length as u64 > SOCKLEN_T_LIMIT - reserved {
+        return cmsg_overflow(name);
+    }
+    // SAFETY: `length` is in the range the macros accept.
+    let result = unsafe {
+        if space {
+            libc::CMSG_SPACE(length as libc::c_uint)
+        } else {
+            libc::CMSG_LEN(length as libc::c_uint)
+        }
+    } as u64;
+    if result > SOCKLEN_T_LIMIT || result < length as u64 {
+        return cmsg_overflow(name);
+    }
+    encode_int(result as i64)
+}
+
+#[cfg(unix)]
+fn cmsg_overflow(name: &str) -> i64 {
+    exc::raise_with_message(
+        crate::exc::OVERFLOW_ERROR,
+        &format!("{name}() argument out of range"),
+    )
+}
+
 /// `socket.create_connection(address, timeout=_GLOBAL_DEFAULT_TIMEOUT,
 /// source_address=None)`. A non-`None` `source_address` binds the local
 /// endpoint before connecting, exactly like CPython's implementation.
@@ -1920,6 +2090,11 @@ pub(crate) fn call(module: &str, function: &str, args: &[i64]) -> i64 {
         "setdefaulttimeout" => setdefaulttimeout(args),
         "create_connection" => create_connection(args),
         "create_server" => create_server(args),
+        "fromfd" => fromfd(args),
+        #[cfg(unix)]
+        "CMSG_SPACE" => cmsg_size(args, true),
+        #[cfg(unix)]
+        "CMSG_LEN" => cmsg_size(args, false),
         "gethostname" => value::str_alloc(gethostname()),
         "socketpair" => socketpair(args),
         "getaddrinfo" => getaddrinfo(args),
@@ -2069,6 +2244,10 @@ pub(crate) fn call_kw(
             ("create_connection", "address") => 0,
             ("create_connection", "timeout") => 1,
             ("getfqdn", "name") => 0,
+            ("fromfd", "fd") => 0,
+            ("fromfd", "family") => 1,
+            ("fromfd", "type") => 2,
+            ("fromfd", "proto") => 3,
             _ => {
                 return type_error(&format!(
                     "{module}.{function}() got an unexpected keyword argument '{name}'"

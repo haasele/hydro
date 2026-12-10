@@ -4,14 +4,17 @@
 //! `pairwise`, `accumulate`, `starmap`, `compress`, `batched` and
 //! `zip_longest`) are lazy iterators implemented by `core::iter`; each step
 //! pulls only what the caller asked for, so an infinite source stays usable
-//! and `islice(count(), 3)` terminates. The bounded/combinadic helpers
+//! and `islice(count(), 3)` terminates. `tee` shares the same laziness: a
+//! cursor pulls from the source only when it catches up with its saved-items
+//! buffer, so `tee(count())` is created without consuming anything and one
+//! source step is observed by every cursor. The bounded/combinadic helpers
 //! (`permutations`, `combinations`, `product`, `groupby`, `takewhile`,
-//! `dropwhile`, `tee`, `repeat`, `count` and `islice`) materialise their
-//! result into a list (a single pass for `cycle`'s saved items; `repeat`
-//! without a count is capped at [`REPEAT_WITHOUT_TIMES`] items).
+//! `dropwhile`, `repeat`, `count` and `islice`) materialise their result into
+//! a list (a single pass for `cycle`'s saved items; `repeat` without a count
+//! is capped at [`REPEAT_WITHOUT_TIMES`] items).
 //!
 //! Deliberate limitations, all visible in the returned value:
-//! * `islice`, `tee`, `takewhile`, `dropwhile`, `groupby` and the combinadic
+//! * `islice`, `takewhile`, `dropwhile`, `groupby` and the combinadic
 //!   families still return lists rather than lazy CPython objects;
 //! * `repeat` without a count is capped at [`REPEAT_WITHOUT_TIMES`] items.
 
@@ -20,7 +23,7 @@ use super::ModuleDef;
 use crate::builtins;
 use crate::container;
 use crate::core::globals;
-use crate::exc::{self, ATTRIBUTE_ERROR, TYPE_ERROR, VALUE_ERROR};
+use crate::exc::{self, ATTRIBUTE_ERROR, RUNTIME_ERROR, TYPE_ERROR, VALUE_ERROR};
 use crate::heap;
 use crate::iter;
 use crate::ops;
@@ -65,30 +68,6 @@ fn optional_argument(function: &str, position: &str, v: i64) -> Result<Option<i6
         return Ok(None);
     }
     integer_argument(function, position, v).map(Some)
-}
-
-/// Materialises an iterable into a rooted list.
-///
-/// Every element is appended through [`push_item`], so a collection triggered
-/// by a later step still traces the elements accumulated so far.
-fn collect(iterable: i64) -> Result<i64, i64> {
-    let iterator = iter::iter_of(iterable);
-    if exc::pending() {
-        return Err(NONE);
-    }
-    let result = value::list_new(Vec::new());
-    loop {
-        let mut item = NONE;
-        let status = iter::iter_next(iterator, &mut item);
-        if exc::pending() {
-            return Err(NONE);
-        }
-        if status == 0 {
-            break;
-        }
-        push_item(result, item);
-    }
-    Ok(result)
 }
 
 /// Appends `item` to `list`, recording the GC edge.
@@ -469,12 +448,302 @@ fn accumulate_from_args(args: &[i64]) -> i64 {
     iter::iter_new_accumulate(function, iterable, initial)
 }
 
-/// `tee(iterable, n=2)`: `n` independent iterators over a shared snapshot.
-fn tee(args: &[i64]) -> i64 {
-    let snapshot_list = match collect(args[0]) {
-        Ok(snapshot_list) => snapshot_list,
-        Err(error) => return error,
+/// Hidden per-cursor slot: the list `[shared state, next index]`.
+///
+/// A shallow copy (or a `type(cursor)(cursor)` call) shares the state list but
+/// gets its own cell, which is exactly CPython's "same dataobject, same
+/// position" copy of a `_tee` object.
+const TEE_CELL_ATTR: &str = "\u{0}tee_cell";
+/// The shared source iterator in a tee state list.
+const TEE_SOURCE: usize = 0;
+/// The shared saved-items list in a tee state list; every cursor reads from it.
+const TEE_SAVED: usize = 1;
+/// Whether the shared source has signalled exhaustion (no pending exception).
+const TEE_DONE: usize = 2;
+/// The lock held while one cursor steps the shared source.
+const TEE_LOCK: usize = 3;
+
+fn tee_param(name: &str) -> ParamMeta {
+    ParamMeta {
+        name: name.to_string(),
+        kind: ParamKind::PosOnly,
+        default: None,
+    }
+}
+
+/// A native callable occupying one `_tee` class slot (signature, so the shared
+/// binder binds the receiver, plus the uniform full-argv entry).
+fn tee_native(name: &'static str, params: &[&str], entry: usize) -> i64 {
+    let function = value::native_function_new("itertools", name, params.len());
+    value::function_set_signature(function, params.iter().copied().map(tee_param).collect());
+    value::function_set_full_entry(function, entry);
+    function
+}
+
+extern "C" fn tee_init_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return type_error("_tee.__init__() received no arguments");
+    }
+    // SAFETY: the binder passes one value per declared parameter (`self`,
+    // `iterable`).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    tee_init(args[0], args[1])
+}
+
+extern "C" fn tee_next_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return type_error("_tee.__next__() received no arguments");
+    }
+    // SAFETY: the binder passes the bound receiver.
+    let args = unsafe { std::slice::from_raw_parts(argv, 1) };
+    tee_next(args[0])
+}
+
+extern "C" fn tee_iter_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return type_error("_tee.__iter__() received no arguments");
+    }
+    // SAFETY: the binder passes the bound receiver.
+    let args = unsafe { std::slice::from_raw_parts(argv, 1) };
+    args[0]
+}
+
+/// Identity-stable `itertools._tee` class backing every `tee()` cursor, so
+/// `type(a)(iterable)`, `copy.copy(a)` and `weakref` behave like CPython's
+/// `_tee` objects.
+fn tee_class() -> i64 {
+    const KEY: &str = "itertools._tee.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let methods = vec![
+        (
+            "__init__".to_string(),
+            tee_native(
+                "_tee_init",
+                &["self", "iterable"],
+                tee_init_entry as *const () as usize,
+            ),
+            MethodKind::Normal,
+        ),
+        (
+            "__iter__".to_string(),
+            tee_native("_tee_iter", &["self"], tee_iter_entry as *const () as usize),
+            MethodKind::Normal,
+        ),
+        (
+            "__next__".to_string(),
+            tee_native("_tee_next", &["self"], tee_next_entry as *const () as usize),
+            MethodKind::Normal,
+        ),
+    ];
+    let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
+    let method_roots = heap::root_values(&method_values);
+    let class = value::class_new_full("_tee".to_string(), NONE, methods, Vec::new());
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    // CPython's `_tee.__copy__` returns a cursor at the same position sharing
+    // the saved items, which is exactly what constructing the class from a
+    // cursor does (`tee_fromiterable`'s fast path). Classes are not callable
+    // values the native ABI dispatches unbound, so `copy.copy`, which calls
+    // `type(x).__copy__(x)`, must find the constructor itself here.
+    value::class_set_attr(class, "__copy__".to_string(), class);
+    globals::registry_set(KEY, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(method_roots);
+    class
+}
+
+/// Reads `[state, index]` from a cursor cell.
+fn tee_cell_slots(cell: i64) -> Option<(i64, i64)> {
+    let items = value::as_list(cell)?;
+    Some((
+        items.first().copied().unwrap_or(NONE),
+        items.get(1).copied().unwrap_or(NONE),
+    ))
+}
+
+/// Reads `[source, saved, done, lock]` from a tee state list.
+fn tee_state_slots(state: i64) -> Option<(i64, i64, i64, i64)> {
+    let items = value::as_list(state)?;
+    if items.len() <= TEE_LOCK {
+        return None;
+    }
+    Some((
+        items[TEE_SOURCE],
+        items[TEE_SAVED],
+        items[TEE_DONE],
+        items[TEE_LOCK],
+    ))
+}
+
+/// Overwrites one slot of a list, doing nothing when the list shrank.
+fn tee_replace_slot(list: i64, position: usize, item: i64) {
+    let Some(mut items) = value::list_items_mut(list) else {
+        return;
     };
+    let Some(slot) = items.get_mut(position) else {
+        return;
+    };
+    *slot = item;
+}
+
+/// Stores a new cursor index in its cell, publishing the GC edge.
+fn tee_store_index(cell: i64, index: usize) {
+    let encoded = ops::int_result(index as i64);
+    tee_replace_slot(cell, 1, encoded);
+    heap::write_barrier_edge(cell, encoded);
+}
+
+/// Stores a shared-state slot (currently only the exhaustion flag).
+fn tee_store_state(state: i64, slot: usize, item: i64) {
+    tee_replace_slot(state, slot, item);
+    heap::write_barrier_edge(state, item);
+}
+
+/// Releases the shared step lock even when a step raises or the source
+/// propagates an exception back through the cursor.
+struct TeeStepLock(&'static value::LockState);
+
+impl Drop for TeeStepLock {
+    fn drop(&mut self) {
+        let _ = self.0.release();
+    }
+}
+
+/// `_tee.__init__(iterable)`: shares an existing cursor's state (CPython's
+/// `tee_fromiterable` fast path) or starts a fresh shared state over
+/// `iter(iterable)` without consuming it.
+fn tee_init(instance: i64, iterable: i64) -> i64 {
+    let source = iter::iter_of(iterable);
+    if exc::pending() {
+        return NONE;
+    }
+    let roots = heap::root_values(&[instance, source]);
+    // `iter(cursor)` is the cursor itself. CPython's `_tee(iterable)` copies a
+    // `_tee` argument at its current position instead of creating a new
+    // dataobject, so `type(a)(a)`, `tee(a)` and `copy.copy(a)` all see the
+    // same saved items from the same index.
+    let existing = value::instance_attr(source, TEE_CELL_ATTR).and_then(tee_cell_slots);
+    if let Some((state, index)) = existing {
+        let cell_roots = heap::root_values(&[state, index]);
+        let new_cell = value::list_new(vec![state, index]);
+        let new_cell_roots = heap::root_values(&[new_cell]);
+        value::instance_setattr(instance, TEE_CELL_ATTR.to_string(), new_cell);
+        heap::release_roots(new_cell_roots);
+        heap::release_roots(cell_roots);
+        heap::release_roots(roots);
+        return NONE;
+    }
+    let saved = value::list_new(Vec::new());
+    let saved_roots = heap::root_values(&[saved]);
+    let lock = value::lock_new();
+    let lock_roots = heap::root_values(&[lock]);
+    let state = value::list_new(vec![source, saved, value::FALSE, lock]);
+    let state_roots = heap::root_values(&[state]);
+    let cell = value::list_new(vec![state, ops::int_result(0)]);
+    let cell_roots = heap::root_values(&[cell]);
+    value::instance_setattr(instance, TEE_CELL_ATTR.to_string(), cell);
+    heap::release_roots(cell_roots);
+    heap::release_roots(state_roots);
+    heap::release_roots(lock_roots);
+    heap::release_roots(saved_roots);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// Allocates a cursor and initialises it over `iterable`.
+fn new_tee_cursor(iterable: i64) -> i64 {
+    let instance = value::instance_new(tee_class());
+    let roots = heap::root_values(&[instance]);
+    let _ = tee_init(instance, iterable);
+    heap::release_roots(roots);
+    if exc::pending() {
+        NONE
+    } else {
+        instance
+    }
+}
+
+/// An independent cursor sharing `cursor`'s saved items at the same position.
+///
+/// `tee(iterable, n)` uses this for every cursor after the first; `_tee(cursor)`
+/// and `copy.copy(cursor)` reach the same fast path through [`tee_init`].
+fn tee_copy_cursor(cursor: i64) -> i64 {
+    let Some(cell) = value::instance_attr(cursor, TEE_CELL_ATTR) else {
+        return type_error("'_tee' object is not initialized");
+    };
+    let Some((state, index)) = tee_cell_slots(cell) else {
+        return type_error("'_tee' object is not initialized");
+    };
+    let roots = heap::root_values(&[cell, state, index]);
+    let instance = value::instance_new(tee_class());
+    let instance_roots = heap::root_values(&[instance]);
+    let new_cell = value::list_new(vec![state, index]);
+    let new_cell_roots = heap::root_values(&[new_cell]);
+    value::instance_setattr(instance, TEE_CELL_ATTR.to_string(), new_cell);
+    heap::release_roots(new_cell_roots);
+    heap::release_roots(instance_roots);
+    heap::release_roots(roots);
+    instance
+}
+
+/// `_tee.__next__`: returns the next saved item, or pulls exactly one item
+/// from the shared source when this cursor has caught up with the buffer.
+///
+/// The saved list grows with the *lead* cursor, so a lagging cursor is served
+/// from memory and never asks the source for items another cursor already
+/// consumed. A concurrent (or reentrant) step on the same tee raises
+/// `RuntimeError`, matching CPython's `cannot re-enter the tee iterator`.
+fn tee_next(cursor: i64) -> i64 {
+    let Some(cell) = value::instance_attr(cursor, TEE_CELL_ATTR) else {
+        return type_error("'_tee' object is not initialized");
+    };
+    let Some((state, index)) = tee_cell_slots(cell) else {
+        return type_error("'_tee' object is not initialized");
+    };
+    let Some((source, saved, done, lock)) = tee_state_slots(state) else {
+        return type_error("'_tee' object is not initialized");
+    };
+    let Some(lock_state) = value::as_lock(lock) else {
+        return type_error("'_tee' object is not initialized");
+    };
+    if !lock_state.acquire(false) {
+        return exc::raise_with_message(RUNTIME_ERROR, "cannot re-enter the tee iterator");
+    }
+    let _step = TeeStepLock(lock_state);
+    let index = value::as_integer(index).unwrap_or(0).max(0) as usize;
+    let saved_len = value::as_list(saved).map_or(0, |items| items.len());
+    if index < saved_len {
+        let item = value::as_list(saved)
+            .and_then(|items| items.get(index).copied())
+            .unwrap_or(NONE);
+        tee_store_index(cell, index + 1);
+        return item;
+    }
+    if done == value::TRUE {
+        exc::raise_stop_iteration(NONE);
+        return NONE;
+    }
+    let mut item = NONE;
+    if iter::iter_next(source, &mut item) == 0 {
+        if exc::pending() {
+            return NONE;
+        }
+        tee_store_state(state, TEE_DONE, value::TRUE);
+        exc::raise_stop_iteration(NONE);
+        return NONE;
+    }
+    push_item(saved, item);
+    tee_store_index(cell, index + 1);
+    item
+}
+
+/// `tee(iterable, n=2)`: `n` independent lazy cursors sharing one source.
+///
+/// Nothing is pulled from `iterable` here; each cursor pulls on demand, so an
+/// unbounded source is usable (`tee(count())`) and a source whose `__next__`
+/// blocks is only touched by the cursor being advanced.
+fn tee(args: &[i64]) -> i64 {
     let count = match args.get(1) {
         Some(&count) => match optional_argument("tee", "n", count) {
             Ok(count) => count.unwrap_or(2),
@@ -483,17 +752,29 @@ fn tee(args: &[i64]) -> i64 {
         None => 2,
     };
     if count < 0 {
-        return value_error("tee() n must not be negative");
+        return value_error("n must be >= 0");
     }
-    let iterators = value::list_new(Vec::new());
+    let cursors = value::list_new(Vec::new());
+    let roots = heap::root_values(&[cursors]);
+    // `n == 0` does not validate the iterable in CPython, so build no cursor.
+    let mut first = None;
     for _ in 0..count {
-        let iterator = iter::iter_of(snapshot_list);
+        let cursor = match first {
+            Some(previous) => tee_copy_cursor(previous),
+            None => new_tee_cursor(args[0]),
+        };
         if exc::pending() {
+            heap::release_roots(roots);
             return NONE;
         }
-        push_item(iterators, iterator);
+        if first.is_none() {
+            first = Some(cursor);
+        }
+        push_item(cursors, cursor);
     }
-    value::tuple_new(snapshot(iterators))
+    let result = value::tuple_new(snapshot(cursors));
+    heap::release_roots(roots);
+    result
 }
 
 /// `batched(iterable, n, *, strict=False)`: validates `n` and builds the lazy

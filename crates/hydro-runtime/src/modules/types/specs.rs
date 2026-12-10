@@ -16,6 +16,20 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         },
     ),
     (
+        // `types.MethodType(function, instance)`: the bound-method
+        // constructor. Both parameters are positional-only, like CPython's
+        // `method` type, so no keyword names are declared.
+        "MethodType",
+        stdlib::FunctionSpec {
+            name: "MethodType",
+            min_args: 2,
+            max_args: 2,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
         "ModuleType.__init__",
         stdlib::FunctionSpec {
             name: "ModuleType.__init__",

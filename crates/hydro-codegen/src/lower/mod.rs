@@ -71,6 +71,17 @@ pub(crate) fn build_isa(pic: bool) -> Result<OwnedTargetIsa, CodegenError> {
     flag_builder
         .set("opt_level", "speed")
         .map_err(|e| CodegenError::new(format!("invalid cranelift flag opt_level: {e}")))?;
+    // Every generated prologue reports its exact native frame extent to the
+    // collector, so a preserved frame pointer is required: the caller's stack
+    // pointer at the call is `frame_pointer + 2 * word_size` on the supported
+    // ABIs (saved frame pointer and return address/link register).
+    flag_builder
+        .set("preserve_frame_pointers", "true")
+        .map_err(|e| {
+            CodegenError::new(format!(
+                "invalid cranelift flag preserve_frame_pointers: {e}"
+            ))
+        })?;
     // Alias analysis is part of the `speed` tier; keep it explicit so a
     // future Cranelift default change cannot silently lose redundant-load
     // elimination on the typed-int fast paths.
@@ -264,8 +275,10 @@ struct Runtime {
     frame_bind: FuncId,
     safepoint: FuncId,
     frame_leave: FuncId,
-    /// Precise shadow frame for locals/return/temporaries.
-    gc_frame_push: FuncId,
+    /// Precise shadow frame for locals/return/temporaries. The `_sp` variant
+    /// also records the exact native stack extent of the generated frame so
+    /// the conservative scan can skip its (possibly stale) spill slots.
+    gc_frame_push_sp: FuncId,
     gc_frame_pop: FuncId,
     /// Narrows the scanned prefix of the innermost precise frame.
     gc_frame_used: FuncId,
@@ -775,11 +788,17 @@ impl Runtime {
             // it by name; the JIT binds it in `backend::jit::register_runtime_symbols`.
             safepoint: declare_runtime(module, "hydro_safepoint", &[], None)?,
             frame_leave: declare_runtime(module, "hydro_frame_leave", &[], None)?,
-            // Precise roots: `frame_push(base, capacity)` zero-fills the
-            // shadow frame, `frame_pop(token)` unregisters it, and
+            // Precise roots: `frame_push_sp(base, capacity, sp, stack_high)`
+            // zero-fills the shadow frame and records the generated frame's
+            // native stack extent, `frame_pop(token)` unregisters it, and
             // `frame_used(token, used)` sets the scanned prefix. Stack arrays
             // are registered with `scope_push(base, count)`/`scope_pop(token)`.
-            gc_frame_push: declare_runtime(module, "hydro_gc_frame_push", &[ptr, ptr], Some(ptr))?,
+            gc_frame_push_sp: declare_runtime(
+                module,
+                "hydro_gc_frame_push_sp",
+                &[ptr, ptr, ptr, ptr],
+                Some(ptr),
+            )?,
             gc_frame_pop: declare_runtime(module, "hydro_gc_frame_pop", &[ptr], None)?,
             gc_frame_used: declare_runtime(module, "hydro_gc_frame_used", &[ptr, ptr], None)?,
             gc_scope_push: declare_runtime(module, "hydro_gc_scope_push", &[ptr, ptr], Some(ptr))?,
@@ -1146,7 +1165,20 @@ fn wrapper_frame<M: Module>(
         builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
     let base = builder.ins().stack_addr(ptr_ty, slot, 0);
     let cap = builder.ins().iconst(ptr_ty, capacity as i64);
-    let token = call_val_extern(module, builder, runtime.gc_frame_push, &[base, cap]);
+    // Same frame extent as a lowered body (see `Lower::native_frame_extent`):
+    // the wrapper is generated code too, so its spill slots must not be
+    // conservatively scanned either.
+    let sp = builder.ins().get_stack_pointer(ptr_ty);
+    let frame_pointer = builder.ins().get_frame_pointer(ptr_ty);
+    let up = builder
+        .ins()
+        .iadd_imm(frame_pointer, 2 * i64::from(ptr_ty.bytes()));
+    let token = call_val_extern(
+        module,
+        builder,
+        runtime.gc_frame_push_sp,
+        &[base, cap, sp, up],
+    );
     Ok(WrapperRoots {
         slot,
         token,
@@ -2136,7 +2168,7 @@ struct Lower<'a, 'b, M: Module> {
     needs_handler_unwind: bool,
     /// Explicit, 8-byte-aligned stack slot backing the precise shadow frame.
     root_slot: StackSlot,
-    /// Token returned by `hydro_gc_frame_push`; valid until the epilogue.
+    /// Token returned by `hydro_gc_frame_push_sp`; valid until the epilogue.
     root_token: Variable,
     /// Last line number reported to the runtime. Loops execute the same
     /// static statement repeatedly; comparing against this cache avoids a
@@ -2290,7 +2322,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .builder
             .ins()
             .stack_addr(self.ptr_ty, self.root_slot, 0);
-        let token = self.call_rt(self.runtime.gc_frame_push, &[base, capacity])?;
+        let (sp, stack_high) = self.native_frame_extent();
+        let token = self.call_rt(
+            self.runtime.gc_frame_push_sp,
+            &[base, capacity, sp, stack_high],
+        )?;
         self.builder.declare_var(self.root_token, self.ptr_ty);
         self.builder.def_var(self.root_token, token);
 
@@ -2376,6 +2412,28 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
     fn none(&mut self) -> Value {
         self.builder.ins().iconst(types::I64, NONE_TAG)
+    }
+
+    /// The generated function's exact native stack extent: its own lowered
+    /// stack pointer and the caller's stack pointer at the call that entered
+    /// it.
+    ///
+    /// With `preserve_frame_pointers` enabled (see [`build_isa`]), Cranelift
+    /// puts the standard frame record at the top of the frame: the saved
+    /// frame pointer at `fp` and the return address (x86_64) or link
+    /// register (AArch64) at `fp + word_size`. The caller's stack pointer
+    /// before that call is therefore `fp + 2 * word_size` on both ABIs, so
+    /// `[sp, up)` covers exactly this frame and its call linkage. Bytes
+    /// outside it belong to the Rust caller's frame and stay conservatively
+    /// scanned.
+    fn native_frame_extent(&mut self) -> (Value, Value) {
+        let sp = self.builder.ins().get_stack_pointer(self.ptr_ty);
+        let frame_pointer = self.builder.ins().get_frame_pointer(self.ptr_ty);
+        let up = self
+            .builder
+            .ins()
+            .iadd_imm(frame_pointer, 2 * i64::from(self.ptr_ty.bytes()));
+        (sp, up)
     }
 
     fn tagged_int(&mut self, value: i64) -> Value {
@@ -3151,7 +3209,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// activation so `sys._getframe` can observe live locals.
     ///
     /// The slot base is the same shadow frame registered by
-    /// `hydro_gc_frame_push`; the names blob is a NUL-separated UTF-8 list in
+    /// `hydro_gc_frame_push_sp`; the names blob is a NUL-separated UTF-8 list in
     /// local-slot order. Both live in stack slots for the activation's
     /// lifetime and are only decoded if frame introspection materialises the
     /// record.
@@ -4260,7 +4318,67 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.emit_exc_check()?;
 
         self.lower_comp_level(clauses, 0, result_var, emit)?;
+        // CPython runs an eager comprehension in its own frame, so its target
+        // variables die when the comprehension finishes. Here the targets are
+        // synthetic `$compN` locals of the enclosing function; clearing them
+        // keeps the last iterated element from staying rooted until this
+        // function returns (which would retain a whole object cycle).
+        let none = self.none();
+        for clause in clauses {
+            self.clear_comp_target(&clause.target, none)?;
+        }
         Ok(self.builder.use_var(result_var))
+    }
+
+    /// Overwrite every synthetic local bound by a comprehension target with
+    /// tagged `None`, recursing through sequence targets.
+    ///
+    /// Only [`CompTarget::Name`]/[`UnpackTarget::Name`] refer to the
+    /// implicitly created `$compN` slots. Attribute/subscript targets bind
+    /// through the runtime and own no local, so nothing is cleared for them.
+    fn clear_comp_target(
+        &mut self,
+        target: &'a CompTarget,
+        none: Value,
+    ) -> Result<(), CodegenError> {
+        match target {
+            CompTarget::Name(id) => {
+                let var = self.local_var(*id)?;
+                self.define_var(var, none)?;
+            }
+            CompTarget::Unpack(targets) => {
+                for target in targets {
+                    self.clear_unpack_target(target, none)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursive half of [`Self::clear_comp_target`].
+    fn clear_unpack_target(
+        &mut self,
+        target: &'a UnpackTarget,
+        none: Value,
+    ) -> Result<(), CodegenError> {
+        match target {
+            UnpackTarget::Name(id) => {
+                let var = self.local_var(*id)?;
+                self.define_var(var, none)?;
+            }
+            UnpackTarget::Star(inner) => self.clear_unpack_target(inner, none)?,
+            UnpackTarget::Nested(targets) => {
+                for target in targets {
+                    self.clear_unpack_target(target, none)?;
+                }
+            }
+            UnpackTarget::Cell(_) | UnpackTarget::Global { .. } => {
+                // A comprehension target never binds a cell or a module
+                // global; keep the match explicit for future IR variants.
+            }
+            UnpackTarget::Attr { .. } | UnpackTarget::Subscript { .. } => {}
+        }
+        Ok(())
     }
 
     /// Lower one `for target in iterable if ...` level of a comprehension.
@@ -4345,6 +4463,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // The comprehension's last yielded element lived only in the output
         // slot; clear the dead copy before the enclosing expression continues.
         self.clear_stack_array(out_slot, 1)?;
+        // The exhausted iterator still references the source sequence (which
+        // may itself reference the last element); clear it so an eager
+        // comprehension releases its loop state when it finishes, like
+        // CPython's comprehension frame.
+        let none = self.none();
+        self.define_var(iter_var, none)?;
         Ok(())
     }
 
@@ -9052,7 +9176,7 @@ mod tests {
             1,
         ));
         let object = crate::compile_object(&program).expect("module call must lower");
-        assert!(runtime_call_sites(&object, "hydro_gc_frame_push") > 0);
+        assert!(runtime_call_sites(&object, "hydro_gc_frame_push_sp") > 0);
         assert!(runtime_call_sites(&object, "hydro_gc_frame_pop") > 0);
         // The activation publishes its locals and module for frame
         // introspection.
@@ -12344,5 +12468,42 @@ mod tests {
                 "{symbol} was not called"
             );
         }
+    }
+
+    /// Compiles and runs source through the frontend and the JIT. An `assert`
+    /// in the program must hold; a failing one raises and returns exit code 1.
+    fn run_source(source: &str) {
+        let program = hydro_frontend::check_source(source, "comprehension_gc.py")
+            .expect("frontend must accept the program");
+        let code = crate::run_jit(&program).expect("jit");
+        assert_eq!(code, 0, "the program raised: {source}");
+    }
+
+    #[test]
+    fn comprehension_target_is_cleared_before_collection() {
+        // CPython evaluates an eager comprehension in its own frame, so the
+        // target binding disappears when the comprehension ends. The last
+        // iterated object must therefore be collectable by a `gc.collect()`
+        // in the *enclosing* function; if the synthetic `$compN` local kept
+        // it, its `__del__` would never run here.
+        run_source(
+            "\
+import gc
+finalized = []
+
+class Marker:
+    def __del__(self):
+        finalized.append(1)
+
+def probe():
+    markers = [Marker()]
+    empty = [x for x in markers if False]
+    markers = None
+    gc.collect()
+    return len(finalized)
+
+assert probe() >= 1, 'the comprehension target kept the last element alive'
+",
+        );
     }
 }

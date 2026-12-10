@@ -624,11 +624,13 @@ pub(crate) fn super_proxy(obj: i64, argc: usize, argv: *const i64) -> i64 {
     if args.len() != 1 {
         return type_error("super() takes at most 1 argument here".to_string());
     }
-    let class = args[0];
+    // The class operand may be a builtin type spelling (`super(int, ...)`),
+    // which names the cached class in this runtime.
+    let class = value::normalize_class_base(args[0]);
     if value::as_class(class).is_none() {
         return type_error(format!(
             "super() argument 1 must be a type, not '{}'",
-            value::type_name(class)
+            value::type_name(args[0])
         ));
     }
     if !value::class_mro(start).contains(&class) {
@@ -1047,7 +1049,11 @@ fn is_data_descriptor(entry: &value::ClassEntry) -> bool {
 /// Returns `None` when the entry is not a data descriptor (the instance
 /// dictionary then wins) and `Some(NONE)` when it is one without `__get__`
 /// (CPython raises `AttributeError` for that shape).
-fn data_descriptor_get(instance: i64, owner: i64, entry: &value::ClassEntry) -> Option<i64> {
+pub(crate) fn data_descriptor_get(
+    instance: i64,
+    owner: i64,
+    entry: &value::ClassEntry,
+) -> Option<i64> {
     match entry {
         value::ClassEntry::Method(MethodKind::Property, function) => {
             // A property getter takes exactly the instance: the descriptor
@@ -1620,10 +1626,12 @@ fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) 
     if method == "__repr__" && cached_repr_type_name(class).is_some() {
         return builtins::call_builtin(hydro_ir::Builtin::Repr, argc, argv);
     }
-    if method == "__new__"
-        && value::class_lookup(class, "__new__").is_none()
-        && !metaclass_defines_new(class)
-    {
+    // The default allocator is `object.__new__`, whether it is reached through
+    // the class's own MRO (once `object`'s protocol slots are visible to
+    // `class_lookup`) or inherited implicitly by a class without bases.
+    let default_new =
+        value::class_lookup_owner(class, "__new__").is_none_or(value::is_object_class);
+    if method == "__new__" && default_new && !metaclass_defines_new(class) {
         // `Cls.__new__(Cls)` allocates without running `__init__` when the
         // class (and its metaclass) define no custom `__new__`. The first
         // argument is the class to allocate, so `Base.__new__(Sub)` creates a
@@ -1887,7 +1895,15 @@ fn call_user_method_kw(
             }
         }
     }
-    let receiver_count = hidden + usize::from(kind != MethodKind::Staticmethod);
+    // The receiver is already seeded into the `*args` slot (or into the first
+    // explicit parameter) above, so it is not part of the argument stream the
+    // caller supplied. A vararg wrapper therefore starts binding at the
+    // explicit parameters after the hidden prefix, not one slot later.
+    let receiver_count = if receiver_vararg.is_some() {
+        hidden
+    } else {
+        hidden + usize::from(kind != MethodKind::Staticmethod)
+    };
 
     let mut next_positional = 0usize;
     let mut vararg_items: Vec<i64> = receiver_vararg.into_iter().collect();
@@ -1964,11 +1980,19 @@ fn call_user_method_kw(
         .iter()
         .position(|param| param.kind == ParamKind::KwArg);
     if let Some(index) = kwargs_index {
-        let pairs = extra_keywords
-            .iter()
-            .map(|(name, value)| (value::str_alloc(name.clone()), *value))
-            .collect();
+        // The keyword names are freshly allocated, and `extra_keywords` is
+        // native memory the collector cannot scan: root each name (and its
+        // value) before the next allocation, then release the whole batch.
+        let mark = crate::heap::root_values(&[]);
+        let mut pairs: Vec<(i64, i64)> = Vec::with_capacity(extra_keywords.len());
+        for (name, item) in &extra_keywords {
+            let name_value = value::str_alloc(name.clone());
+            crate::heap::root_values(std::slice::from_ref(&name_value));
+            crate::heap::root_values(std::slice::from_ref(item));
+            pairs.push((name_value, *item));
+        }
         slots[index] = Some(value::dict_new(pairs));
+        crate::heap::release_roots(mark);
     }
 
     // Fill every unbound slot from its default. This includes the hidden
@@ -2649,7 +2673,13 @@ pub(crate) fn method_star_kw(
     let roots = crate::heap::root_values(&roots_source);
     let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
     for (keyword, item) in &keywords {
-        pairs.push(value::str_alloc(keyword.clone()));
+        let name_value = value::str_alloc(keyword.clone());
+        // Root the freshly allocated name immediately: `pairs` is native
+        // memory the collector cannot scan, and the next allocation may
+        // collect this one before the dispatcher sees the pair. The single
+        // release below covers these roots because they start after `roots`.
+        crate::heap::root_values(std::slice::from_ref(&name_value));
+        pairs.push(name_value);
         pairs.push(*item);
     }
     let result = call_kw(
@@ -3061,6 +3091,7 @@ fn builtin_type_method_names(name: &str) -> Option<&'static [&'static str]> {
             "__setitem__",
         ],
         "range" => &[
+            "count",
             "index",
             "__contains__",
             "__getitem__",
@@ -3286,16 +3317,35 @@ fn call_reduction_hook(hook: i64) -> i64 {
     builtins::call(hook, 0, std::ptr::null())
 }
 
+/// Calls a user-overridden `__getstate__`, if any.
+///
+/// Resolving the hook through the class (rather than always taking the
+/// attribute) distinguishes a real override from `object`'s cached default,
+/// which must answer through [`object_getstate_entry`] so `__slots__` state
+/// and classes that do not record `object` in their linearization both work.
+fn user_getstate_override(obj: i64) -> Option<i64> {
+    let default = class_reduce_function(value::object_class(), "__getstate__")?;
+    let class = value::type_class(obj);
+    if class_reduce_function(class, "__getstate__")? == default {
+        return None;
+    }
+    let hook = optional_attribute(obj, "__getstate__")?;
+    Some(call_reduction_hook(hook))
+}
+
 /// The state CPython's default `__reduce__` stores: the value of the user's
-/// `__getstate__` (the native default returns the instance dictionary only
-/// when it is non-empty), with a missing hook falling back to `__dict__`.
+/// `__getstate__` (the native default returns the instance dictionary and any
+/// `__slots__` values), with a missing hook falling back to `__dict__`.
 fn default_reduce_state(obj: i64) -> i64 {
-    if let Some(getstate) = optional_attribute(obj, "__getstate__") {
-        let state = call_reduction_hook(getstate);
+    if let Some(state) = user_getstate_override(obj) {
         return if exc::pending() { NONE } else { state };
     }
     if exc::pending() {
         return NONE;
+    }
+    if value::instance_class_value(obj).is_some() {
+        let arguments = [obj];
+        return object_getstate_entry(arguments.as_ptr());
     }
     match optional_attribute(obj, "__dict__") {
         Some(dictionary) if value::as_dict(dictionary).is_some_and(|pairs| !pairs.is_empty()) => {
@@ -3367,7 +3417,10 @@ fn reduce_container_iterator(self_value: i64) -> i64 {
     if value::as_list(self_value).is_some() {
         return value::iter_new(self_value);
     }
-    if let Some(pairs) = value::as_dict(self_value) {
+    // A `dict` subclass keeps its contents in the reserved native mapping
+    // storage rather than as a plain `dict` value; `mapping_pairs` resolves
+    // both spellings.
+    if let Some(pairs) = value::mapping_pairs(self_value) {
         let pair_source: Vec<i64> = pairs.iter().flat_map(|(key, item)| [*key, *item]).collect();
         let roots = crate::heap::root_values(&pair_source);
         let items: Vec<i64> = pairs
@@ -3418,13 +3471,16 @@ fn default_reduce(obj: i64, protocol: i64) -> i64 {
         return NONE;
     };
     let roots = crate::heap::root_values(&[newobj, args, state]);
-    let listiter = if value::as_list(obj).is_some() {
+    // A native container subclass keeps its contents in a reserved payload,
+    // so look through it before deciding which item iterators to emit.
+    let container = value::container_payload(obj).unwrap_or(obj);
+    let listiter = if value::as_list(container).is_some() {
         value::iter_new(obj)
     } else {
         NONE
     };
     let list_root = crate::heap::root_values(std::slice::from_ref(&listiter));
-    let dictiter = if value::as_dict(obj).is_some() {
+    let dictiter = if value::mapping_pairs(obj).is_some() {
         reduce_container_iterator(obj)
     } else {
         NONE
@@ -3501,9 +3557,17 @@ pub(crate) extern "C" fn object_init_entry(argv: *const i64) -> i64 {
     {
         return NONE;
     }
+    // CPython's `object_init` reports the `object.__init__` wording when the
+    // type overrides `tp_init` (an explicit `super().__init__(*args)` call
+    // from its own `__init__`), and the class-name diagnostic otherwise.
+    if value::class_has_custom_init(class) {
+        return type_error(
+            "object.__init__() takes exactly one argument (the instance to initialize)".to_string(),
+        );
+    }
     let name = value::class_display_name(class).unwrap_or("object");
     type_error(format!(
-        "{name}.__init__() takes exactly one argument (the instance to initialize)"
+        "{name}() takes exactly one argument ({count} given)"
     ))
 }
 
@@ -3512,6 +3576,34 @@ pub(crate) extern "C" fn object_reduce_entry(argv: *const i64) -> i64 {
     // SAFETY: the slot is registered with arity 1.
     let receiver = unsafe { *argv };
     default_reduce(receiver, 0)
+}
+
+/// The function a class resolves `name` to, honoring a runtime class
+/// assignment (`Class.__reduce__ = f`) as well as a method.
+fn class_reduce_function(class: i64, name: &str) -> Option<i64> {
+    match value::class_lookup(class, name)? {
+        value::ClassEntry::Method(_, function) => Some(function),
+        // A runtime class assignment stores a plain attribute; a function is
+        // bound by attribute lookup, and a non-callable override still has to
+        // be reported by the call, exactly like CPython.
+        value::ClassEntry::Attr(item) => Some(item),
+    }
+}
+
+/// Calls a user-overridden `__reduce__`, if the receiver's class resolves the
+/// name to anything but `object`'s cached default.
+///
+/// CPython's `object.__reduce_ex__` dispatches through `self.__reduce__()`
+/// when the type overrides it, and falls back to the protocol-specific default
+/// reduction otherwise.
+fn user_reduce_override(receiver: i64) -> Option<i64> {
+    let default = class_reduce_function(value::object_class(), "__reduce__")?;
+    let class = value::type_class(receiver);
+    if class_reduce_function(class, "__reduce__")? == default {
+        return None;
+    }
+    let hook = optional_attribute(receiver, "__reduce__")?;
+    Some(call_reduction_hook(hook))
 }
 
 /// `object.__reduce_ex__(protocol=0)`.
@@ -3528,22 +3620,104 @@ pub(crate) extern "C" fn object_reduce_ex_entry(argv: *const i64) -> i64 {
     } else {
         0
     };
+    if let Some(result) = user_reduce_override(receiver) {
+        return result;
+    }
     default_reduce(receiver, protocol)
 }
 
+/// The attribute name a raw `__slots__` entry is stored under, applying
+/// CPython's private-name mangling (`copyreg._slotnames`).
+fn slot_attribute_name(class: &str, slot: &str) -> String {
+    if slot.starts_with("__") && !slot.ends_with("__") {
+        let stripped = class.trim_start_matches('_');
+        if !stripped.is_empty() {
+            return format!("_{stripped}{slot}");
+        }
+    }
+    slot.to_string()
+}
+
 /// `object.__getstate__()`.
+///
+/// CPython 3.14's default state is the non-empty instance dictionary, or a
+/// `(dictionary_or_None, slots_dict_or_None)` tuple when the class (or an
+/// ancestor) declares `__slots__` with a value set. Slot names follow
+/// `copyreg._slotnames`: every class in the MRO contributes its declarations,
+/// `__dict__`/`__weakref__` are skipped, and private names are mangled.
 pub(crate) extern "C" fn object_getstate_entry(argv: *const i64) -> i64 {
     // SAFETY: the slot is registered with arity 1.
     let receiver = unsafe { *argv };
-    if value::instance_class_value(receiver).is_some() {
-        if let Some(dictionary) = value::instance_dict(receiver) {
-            if value::as_dict(dictionary).is_some_and(|pairs| !pairs.is_empty()) {
-                return dictionary;
+    let Some(class) = value::instance_class_value(receiver) else {
+        return NONE;
+    };
+    // Slot names come from every class in the MRO, mangled like
+    // `copyreg._slotnames`.
+    let mut slot_names: Vec<String> = Vec::new();
+    for ancestor in value::class_mro(class) {
+        let Some(class_state) = value::as_class(ancestor) else {
+            continue;
+        };
+        for raw in &class_state.slots {
+            if raw == "__dict__" || raw == "__weakref__" {
+                continue;
+            }
+            let name = slot_attribute_name(&class_state.name, raw);
+            if !slot_names.iter().any(|existing| existing == &name) {
+                slot_names.push(name);
             }
         }
-        return NONE;
     }
-    NONE
+    // Hydro stores slot values in the same attribute table as instance
+    // dictionary entries, so a slots-only class must not be materialised as a
+    // live `__dict__` (CPython has no instance dictionary there), and a class
+    // with both must report the slot values only in the slots mapping.
+    let dictionary = if class_has_instance_dict(class) {
+        value::instance_dict(receiver).and_then(|dictionary| {
+            let pairs = value::as_dict(dictionary)?;
+            if slot_names.is_empty() {
+                return (!pairs.is_empty()).then_some(dictionary);
+            }
+            let visible: Vec<(i64, i64)> = pairs
+                .iter()
+                .filter(|(key, _)| {
+                    let name = value::as_str(*key);
+                    !slot_names.iter().any(|slot| name == Some(slot.as_str()))
+                })
+                .copied()
+                .collect();
+            if visible.is_empty() {
+                None
+            } else {
+                Some(value::dict_new(visible))
+            }
+        })
+    } else {
+        None
+    };
+    let state = dictionary.unwrap_or(NONE);
+    // Keep the receiver and the materialised state alive while the slot names
+    // (and their freshly allocated keys) are built.
+    let mark = crate::heap::root_values(&[receiver, state]);
+    let mut slots: Vec<(i64, i64)> = Vec::new();
+    for name in slot_names {
+        let Some(slot_value) = value::instance_attr(receiver, &name) else {
+            continue;
+        };
+        let key = value::str_alloc(name);
+        // The pair vector is native memory; root the key before the next
+        // allocation.
+        crate::heap::root_values(std::slice::from_ref(&key));
+        slots.push((key, slot_value));
+    }
+    if slots.is_empty() {
+        crate::heap::release_roots(mark);
+        return state;
+    }
+    let slot_dict = value::dict_new(slots);
+    let result = value::tuple_new(vec![state, slot_dict]);
+    crate::heap::release_roots(mark);
+    result
 }
 
 /// `object.__subclasshook__(subclass)`: the structural default that leaves the
@@ -3988,6 +4162,15 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 }
                 _ => {}
             },
+            // Async generators are driven through the async iteration
+            // protocol; `methods::call` implements these in
+            // `async_generator_method`.
+            crate::fiber::FiberKind::AsyncGenerator => match attr {
+                "__aiter__" | "__anext__" | "asend" | "athrow" | "aclose" => {
+                    return value::bound_method_new(obj, attr.to_string())
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -4108,10 +4291,14 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             match attr {
                 "__dict__" => return value::type_namespace(obj),
                 "__annotations__" => return value::type_annotations(),
+                //  `type.__flags__` describes the metatype itself.
+                "__flags__" => return ops::int_result(class_flags(value::native_type_class())),
+                // `type.__setattr__`/`type.__delattr__` are the metaclass's
+                // unbound slot wrappers used by `abc`/`enum` and by
+                // `test_class`'s `type.__setattr__(A, name, value)`.
                 "__new__" | "__call__" | "__subclasscheck__" | "__instancecheck__" | "__hash__"
-                | "__repr__" | "__prepare__" | "__getattribute__" | "mro" => {
-                    return value::bound_method_new(obj, attr.to_string())
-                }
+                | "__repr__" | "__prepare__" | "__getattribute__" | "__setattr__"
+                | "__delattr__" | "mro" => return value::bound_method_new(obj, attr.to_string()),
                 _ => {}
             }
         }
@@ -4197,15 +4384,46 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 }
                 "keywords" => {
                     let mark = crate::heap::root_values(&[]);
-                    let pairs: Vec<(i64, i64)> = keywords
-                        .iter()
-                        .map(|(name, item)| (value::str_alloc(name.clone()), *item))
-                        .collect();
+                    let mut pairs: Vec<(i64, i64)> = Vec::with_capacity(keywords.len());
+                    for (name, item) in keywords {
+                        let name_value = value::str_alloc(name.clone());
+                        // The key lives in native memory until `dict_new`
+                        // publishes the pairs; root it before allocating the
+                        // next one.
+                        crate::heap::root_values(std::slice::from_ref(&name_value));
+                        pairs.push((name_value, *item));
+                    }
                     let result = value::dict_new(pairs);
                     crate::heap::release_roots(mark);
                     return result;
                 }
                 _ => {}
+            }
+        }
+        // Every builtin type spelling is a real type object in CPython, so it
+        // reports the metatype's `__flags__` and the inherited object
+        // attribute-protocol slot wrappers (`object.__setattr__`).
+        if let Some(native) = value::builtin_type_class(obj) {
+            if attr == "__flags__" {
+                return ops::int_result(class_flags(native));
+            }
+            if matches!(attr, "__setattr__" | "__delattr__" | "__getattribute__") {
+                if let Some(value::ClassEntry::Method(_, function)) =
+                    value::class_lookup(native, attr)
+                {
+                    return function;
+                }
+            }
+            // `super.__init__` is the unbound native initializer slot; the
+            // tests re-initialise an existing proxy through it
+            // (`super.__init__(sp, int, i)`), which the method-call shortcut
+            // in [`call`] accepts as well.
+            if attr == "__init__" && value::class_display_name(native) == Some("super") {
+                if let Some(value::ClassEntry::Method(_, function)) =
+                    value::class_lookup(native, attr)
+                {
+                    return function;
+                }
             }
         }
         // A builtin type spelling exposes its documented class methods as
@@ -4320,7 +4538,12 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             }
             _ => match value::function_attribute(obj, attr) {
                 Some(attribute) => attribute,
-                None => attribute_error(obj, attr),
+                // A builtin type spelling is a real type object in CPython,
+                // so a missing name reports the type-object wording.
+                None => match value::builtin_type_class(obj) {
+                    Some(native) => class_attribute_error(native, attr),
+                    None => attribute_error(obj, attr),
+                },
             },
         };
     }
@@ -4540,18 +4763,42 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         return attribute_error(obj, attr);
     }
     if let Some(class) = value::instance_class_value(obj) {
+        // `type(obj).__flags__`: the flags of the instance's class. CPython
+        // exposes the value on the type object; reporting it here as well
+        // keeps the managed-dict/inline-values relationship observable from
+        // the instance without a separate lookup.
+        if attr == "__flags__" {
+            // An instance attribute of the same name wins, exactly like every
+            // other non-descriptor name (CPython has no instance-level
+            // `__flags__`, so a plain assignment must remain visible).
+            if let Some(attribute) = value::instance_attr(obj, attr) {
+                return attribute;
+            }
+            return ops::int_result(class_flags(class));
+        }
         if attr == "__dict__" {
             if !class_has_instance_dict(class) {
                 return attribute_error(obj, attr);
             }
+            // The live mapping is materialised on first access: the attribute
+            // table is the storage until Python asks for the dict.
             return match value::instance_dict(obj) {
                 Some(mapping) => mapping,
                 None => attribute_error(obj, attr),
             };
         }
         // `__class__` is a data descriptor on every Python object, so it wins
-        // over an instance attribute of the same name.
+        // over an instance attribute of the same name. A class-body (or later
+        // class-level) assignment of `__class__` shadows that descriptor, as
+        // in CPython: `class X: __class__ = 413` makes `X().__class__` report
+        // 413 while `type(x)` and `super()` keep using the real class.
         if attr == "__class__" {
+            if let Some(item) = class_namespace_attribute(class, "__class__") {
+                if let Some(result) = descriptor_get(item, obj, class) {
+                    return result;
+                }
+                return item;
+            }
             return class;
         }
         let entry = value::class_lookup(class, attr);
@@ -4698,6 +4945,12 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             "__base__" => return class.bases.first().copied().unwrap_or(NONE),
             "__mro__" => return value::tuple_new(value::class_mro(obj)),
             "__class__" => return value::type_class(obj),
+            // `PyTypeObject.tp_flags`. The managed-dict/inline-values bits are
+            // derived from the class layout: a heap class with an instance
+            // `__dict__` manages one, and a fixed-size layout stores its
+            // values inline while a variable-sized builtin base (a `tuple`
+            // subclass) does not.
+            "__flags__" => return ops::int_result(class_flags(obj)),
             "__dict__" => {
                 let pairs = value::class_namespace(obj);
                 let dict = value::dict_new(Vec::new());
@@ -4711,7 +4964,13 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             }
             _ => {}
         }
-        if attr == "__new__" && value::class_lookup(obj, "__new__").is_none() {
+        // `Cls.__new__` resolves to a bound default allocator only when no
+        // class in the MRO (including `object`) overrides it. Once `object`'s
+        // protocol slots are visible through `class_lookup`, an owner that is
+        // `object` still means the default path.
+        if attr == "__new__"
+            && value::class_lookup_owner(obj, "__new__").is_none_or(value::is_object_class)
+        {
             return value::bound_method_new(obj, attr.to_string());
         }
         // `types.CodeType.__init__` is a wrapper descriptor in CPython, and
@@ -4817,7 +5076,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             let subclasses = value::native_function_new("abc", "ABCMeta.__subclasses__", 1);
             return value::partial_new(subclasses, vec![obj]);
         }
-        return attribute_error(obj, attr);
+        return class_attribute_error(obj, attr);
     }
     if value::as_super(obj).is_some() {
         if let Some(result) = super_getattr(obj, attr) {
@@ -4997,14 +5256,19 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             _ => attribute_error(obj, attr),
         };
     }
-    if value::as_range(obj).is_some() {
-        if matches!(
-            attr,
-            "index" | "__contains__" | "__getitem__" | "__iter__" | "__len__"
-        ) {
-            return value::bound_method_new(obj, attr.to_string());
+    if let Some((start, stop, step)) = value::as_range(obj) {
+        // `range.start`/`stop`/`step` are read-only data attributes on
+        // CPython's range type; assignment falls through to AttributeError.
+        match attr {
+            "start" => return ops::int_result(start),
+            "stop" => return ops::int_result(stop),
+            "step" => return ops::int_result(step),
+            "__class__" => return value::type_class(obj),
+            "count" | "index" | "__contains__" | "__getitem__" | "__iter__" | "__len__" => {
+                return value::bound_method_new(obj, attr.to_string())
+            }
+            _ => return attribute_error(obj, attr),
         }
-        return attribute_error(obj, attr);
     }
     // Every Python object answers `__class__`, including immediate
     // singletons such as `NotImplemented`, `None` and booleans.
@@ -5193,11 +5457,32 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             "__code__" => {
                 let freevars = value::code_freevars(new_value);
                 if let Some(freevars) = freevars {
-                    if freevars != value::function_freevar_count(obj) {
+                    let closure = value::function_freevar_count(obj);
+                    if freevars != closure {
                         return exc::raise_with_message(
                             VALUE_ERROR,
-                            "__code__ with different numbers of free vars should not be possible",
+                            &format!(
+                                "{}() requires a code object with {closure} free vars, not {freevars}",
+                                value::function_name(obj)
+                            ),
                         );
+                    }
+                }
+                // CPython 3.14 warns (but still installs) when the new code
+                // object changes the function kind: generator, coroutine or
+                // async generator. The bits are `code.co_flags`'
+                // CO_GENERATOR/CO_COROUTINE/CO_ASYNC_GENERATOR.
+                const CODE_KIND_MASK: u32 = 0x0020 | 0x0080 | 0x0200;
+                let old_flags = value::function_code_state(obj).flags;
+                let new_flags = value::as_code(new_value).map_or(old_flags, |code| code.flags);
+                if old_flags & CODE_KIND_MASK != new_flags & CODE_KIND_MASK {
+                    crate::modules::warnings::warn_category(
+                        "Assigning a code object of non-matching type is deprecated \
+                         (e.g., from a generator to a plain function)",
+                        exc::DEPRECATION_WARNING,
+                    );
+                    if exc::pending() {
+                        return NONE;
                     }
                 }
                 if value::function_set_code(obj, new_value) {
@@ -5326,20 +5611,34 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             }
         }
         if !class_allows_instance_attr(class, attr) {
-            let name = value::instance_class_name(obj).unwrap_or("object");
-            return exc::raise_with_message(
-                ATTRIBUTE_ERROR,
-                &format!("'{name}' object has no attribute '{attr}'"),
-            );
+            return instance_setattr_missing(obj, class, attr);
+        }
+        if !class_has_instance_dict(class) && !class_defines_slot(class, attr) {
+            // A slots-only class cannot shadow a class-body attribute: there
+            // is no instance dictionary to hold the value, so CPython reports
+            // the existing class attribute as read-only.
+            if class_defines_attribute(class, attr) {
+                return instance_read_only_attribute(obj, attr);
+            }
+            return instance_setattr_missing(obj, class, attr);
         }
         value::instance_setattr(obj, attr.to_string(), new_value);
         return NONE;
     }
-    if let Some(class) = value::as_class(obj) {
+    if value::as_class(obj).is_some() {
         // `Cls.__class__` is the metatype's descriptor; CPython only rebinds
         // the class of mutable heap instances, never of a type object.
         if attr == "__class__" {
             return immutable_class_error();
+        }
+        // `type.__flags__` is a read-only getset descriptor on the metatype.
+        if attr == "__flags__" {
+            return exc::raise_with_message(ATTRIBUTE_ERROR, "readonly attribute");
+        }
+        // The cached native type objects (`int`, `object`, ...) have an
+        // immutable namespace in CPython.
+        if value::is_cached_type_class(obj) {
+            return immutable_type_attribute_error(obj, attr);
         }
         // `Cls.__name__`/`Cls.__qualname__` accept only strings, like
         // `type.__name__`'s setter.
@@ -5349,9 +5648,99 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
         if value::class_set_attr(obj, attr.to_string(), new_value) {
             return NONE;
         }
-        return type_error(format!("cannot set attributes of class '{}'", class.name));
+        return class_attribute_error(obj, attr);
     }
     attribute_error(obj, attr)
+}
+
+/// CPython's `Py_TPFLAGS_INLINE_VALUES`: the type stores instance attribute
+/// values inline in the object (a fixed-size layout with a managed dict).
+const PY_TPFLAGS_INLINE_VALUES: i64 = 1 << 2;
+/// CPython's `Py_TPFLAGS_MANAGED_DICT`: the type has a managed instance
+/// dictionary rather than a `tp_dictoffset` slot.
+const PY_TPFLAGS_MANAGED_DICT: i64 = 1 << 4;
+/// CPython's `Py_TPFLAGS_HEAPTYPE`: the type object itself is heap-allocated.
+const PY_TPFLAGS_HEAPTYPE: i64 = 1 << 9;
+
+/// `type.__flags__` for `class`.
+///
+/// The managed-dict bit follows the instance layout, and inline values need
+/// both a managed dict and a fixed-size instance layout: a subclass of a
+/// variable-sized builtin (`class T(tuple)`) manages a dict but cannot store
+/// its values inline.
+fn class_flags(class: i64) -> i64 {
+    let mut flags = if value::is_cached_type_class(class) {
+        0
+    } else {
+        PY_TPFLAGS_HEAPTYPE
+    };
+    if class_has_instance_dict(class) {
+        flags |= PY_TPFLAGS_MANAGED_DICT;
+        if !class_has_variable_size_base(class) {
+            flags |= PY_TPFLAGS_INLINE_VALUES;
+        }
+    }
+    flags
+}
+
+/// Whether a variable-sized builtin type appears in the class's base chain.
+///
+/// Inline attribute values live in a fixed-size object tail, so a subclass of
+/// a variable-sized builtin (`tuple`, `str`, `int`, ...) cannot use them.
+fn class_has_variable_size_base(class: i64) -> bool {
+    value::class_mro(class).iter().any(|&ancestor| {
+        value::is_cached_type_class(ancestor)
+            && value::class_display_name(ancestor).is_some_and(|name| {
+                matches!(
+                    name,
+                    "dict"
+                        | "list"
+                        | "tuple"
+                        | "set"
+                        | "frozenset"
+                        | "str"
+                        | "bytes"
+                        | "bytearray"
+                        | "memoryview"
+                        | "range"
+                        | "int"
+                )
+            })
+    })
+}
+
+/// The value `class` (or an ancestor) stores as a plain class attribute.
+///
+/// Only a `ClassEntry::Attr` counts: a method of the same name keeps its
+/// method semantics. The cached native `object` is skipped, so its protocol
+/// descriptors never shadow a class-body value.
+fn class_namespace_attribute(class: i64, name: &str) -> Option<i64> {
+    for &ancestor in value::class_mro(class).iter() {
+        if value::is_object_class(ancestor) {
+            continue;
+        }
+        if let Some(value::ClassEntry::Attr(item)) = value::class_own_lookup(ancestor, name) {
+            return Some(item);
+        }
+    }
+    None
+}
+
+/// Whether `class` or an ancestor declares `name` in `__slots__`.
+fn class_defines_slot(class: i64, name: &str) -> bool {
+    value::class_mro(class).iter().any(|&ancestor| {
+        value::as_class(ancestor).is_some_and(|state| state.slots.iter().any(|slot| slot == name))
+    })
+}
+
+/// Whether a class-body attribute or method of a slots-only class owns `name`.
+///
+/// Such a name is a read-only class attribute for instances: without an
+/// instance dictionary there is nowhere to store the shadowing value.
+fn class_defines_attribute(class: i64, name: &str) -> bool {
+    value::class_mro(class).iter().any(|&ancestor| {
+        !value::is_object_class(ancestor) && value::class_own_lookup(ancestor, name).is_some()
+    })
 }
 
 /// Whether `class` or a non-`object` ancestor gives instances an attribute
@@ -5609,6 +5998,15 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
         if attr == "__class__" {
             return type_error("can't delete __class__ attribute".to_string());
         }
+        // `del obj.__dict__` detaches the managed dictionary: the visible
+        // attributes are discarded and a later access materialises a fresh
+        // empty mapping (CPython's lookup then misses every prior name).
+        if attr == "__dict__" {
+            if !class_has_instance_dict(class) || !value::instance_delete_dict(obj) {
+                return attribute_error(obj, attr);
+            }
+            return NONE;
+        }
         if let Some(value::ClassEntry::Attr(descriptor)) = value::class_lookup(class, attr) {
             if let Some(state) = value::as_descriptor(descriptor) {
                 let deleter = state.fdel();
@@ -5630,19 +6028,30 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
         if attr == "cell_contents" && value::instance_class_name(obj) == Some("CellType") {
             return NONE;
         }
+        // A class-body name on a slots-only class has no instance storage to
+        // delete: CPython reports it as a read-only class attribute.
+        if !class_has_instance_dict(class)
+            && !class_defines_slot(class, attr)
+            && class_defines_attribute(class, attr)
+        {
+            return instance_read_only_attribute(obj, attr);
+        }
         return attribute_error(obj, attr);
     }
-    if let Some(class) = value::as_class(obj) {
+    if value::as_class(obj).is_some() {
+        if attr == "__flags__" {
+            return exc::raise_with_message(ATTRIBUTE_ERROR, "readonly attribute");
+        }
+        if value::is_cached_type_class(obj) {
+            return immutable_type_attribute_error(obj, attr);
+        }
         // CPython keeps a deleted abstract name in `__abstractmethods__`
         // until `update_abstractmethods` recomputes the class.
         crate::modules::abc::note_class_deletion(obj, attr);
         if value::class_delete_attr(obj, attr) {
             return NONE;
         }
-        return type_error(format!(
-            "cannot delete attribute '{}' of class '{}'",
-            attr, class.name
-        ));
+        return class_attribute_error(obj, attr);
     }
     attribute_error(obj, attr)
 }
@@ -5820,6 +6229,56 @@ fn attribute_error(obj: i64, method: &str) -> i64 {
             value::type_name_of(obj),
             method
         ),
+    )
+}
+
+/// `AttributeError` for a missing attribute of a class object.
+///
+/// CPython reports the receiver as `type object 'A'`; the instance wording
+/// (`'A' object ...`) belongs to an instance of the class.
+fn class_attribute_error(class: i64, attr: &str) -> i64 {
+    exc::raise_with_message(
+        ATTRIBUTE_ERROR,
+        &format!(
+            "type object '{}' has no attribute '{}'",
+            value::class_display_name(class).unwrap_or("type"),
+            attr
+        ),
+    )
+}
+
+/// `AttributeError` for a missing instance attribute of a slots-only class.
+///
+/// CPython appends the "no `__dict__`" clause only when the receiver's type
+/// uses the generic `tp_setattro`; a class that overrides `__setattr__` (so
+/// the receiver type's slot is the generic dispatcher) reports the plain
+/// wording even when the assignment reaches `object.__setattr__` through
+/// `super()`.
+fn instance_setattr_missing(obj: i64, class: i64, attr: &str) -> i64 {
+    let name = value::instance_class_name(obj).unwrap_or("object");
+    let generic_setattr =
+        value::class_lookup_owner(class, "__setattr__").is_none_or(value::is_object_class);
+    if !class_has_instance_dict(class) && generic_setattr {
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!(
+                "'{name}' object has no attribute '{attr}' and no __dict__ for setting new attributes"
+            ),
+        );
+    }
+    exc::raise_with_message(
+        ATTRIBUTE_ERROR,
+        &format!("'{name}' object has no attribute '{attr}'"),
+    )
+}
+
+/// `AttributeError` for a class-body attribute a slots-only instance cannot
+/// shadow (`'B' object attribute 'y' is read-only`).
+fn instance_read_only_attribute(obj: i64, attr: &str) -> i64 {
+    let name = value::instance_class_name(obj).unwrap_or("object");
+    exc::raise_with_message(
+        ATTRIBUTE_ERROR,
+        &format!("'{name}' object attribute '{attr}' is read-only"),
     )
 }
 
@@ -6293,8 +6752,70 @@ fn type_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, 
             };
             getattr(class, name.as_ptr(), name.len())
         }
+        // `type.__setattr__(cls, name, value)`: the metaclass's assignment
+        // slot. A heap class stores the value in its runtime overlay; the
+        // cached native type objects are immutable in CPython.
+        "__setattr__" => {
+            if args.len() != 3 {
+                return type_error(format!(
+                    "__setattr__ expected 2 arguments, got {}",
+                    args.len().saturating_sub(1)
+                ));
+            }
+            if let Some(err) = reject_slot_keywords(method, keywords) {
+                return err;
+            }
+            let Some(class) = type_slot_operand(args[0], method) else {
+                return NONE;
+            };
+            let Some(name) = value::as_str(args[1]) else {
+                return type_error(format!(
+                    "attribute name must be string, not '{}'",
+                    value::type_name(args[1])
+                ));
+            };
+            if value::is_cached_type_class(class) {
+                return immutable_type_attribute_error(class, name);
+            }
+            setattr_named(class, name, args[2])
+        }
+        // `type.__delattr__(cls, name)`: CPython reports the immutable-type
+        // error with "set" wording for both operations.
+        "__delattr__" => {
+            if args.len() != 2 {
+                return type_error(format!(
+                    "expected 1 argument, got {}",
+                    args.len().saturating_sub(1)
+                ));
+            }
+            if let Some(err) = reject_slot_keywords(method, keywords) {
+                return err;
+            }
+            let Some(class) = type_slot_operand(args[0], method) else {
+                return NONE;
+            };
+            let Some(name) = value::as_str(args[1]) else {
+                return type_error(format!(
+                    "attribute name must be string, not '{}'",
+                    value::type_name(args[1])
+                ));
+            };
+            if value::is_cached_type_class(class) {
+                return immutable_type_attribute_error(class, name);
+            }
+            delete_attr_named(class, name)
+        }
         _ => attribute_error(obj, method),
     }
+}
+
+/// `TypeError` for an assignment to a cached native type object, whose
+/// attributes are immutable in CPython.
+fn immutable_type_attribute_error(class: i64, name: &str) -> i64 {
+    type_error(format!(
+        "cannot set '{name}' attribute of immutable type '{}'",
+        value::class_display_name(class).unwrap_or("type")
+    ))
 }
 
 /// Resolves a `type` class-method operand to a class, reporting CPython's
@@ -7333,7 +7854,14 @@ fn iter_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("iterator", method, args.len(), 0, 0) {
                 return err;
             }
-            ops::int_result(crate::core::iter::length_hint(obj).unwrap_or(0) as i64)
+            // A hint may exceed `Py_ssize_t` (a reversed range over
+            // `range(i64::MIN, i64::MAX)` reports up to `2^64 - 1`), so spill
+            // to a heap `BigInt` instead of wrapping the tagged integer.
+            let hint = crate::core::iter::length_hint(obj).unwrap_or(0);
+            match i64::try_from(hint) {
+                Ok(hint) => ops::int_result(hint),
+                Err(_) => value::bigint_new(BigInt::from(hint as u128)),
+            }
         }
         "__setstate__" => {
             if let Some(err) = check_arity("iterator", method, args.len(), 1, 1) {
@@ -7365,6 +7893,16 @@ fn iter_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             };
             let target = state.target;
             let index = ops::int_result(state.index as i64);
+            // A reversed range iterator rebuilds through `reversed(range)`;
+            // `iter(target)` would rebuild the forward iterator over its
+            // internal state list instead.
+            if let Some(range) = crate::core::iter::reversed_range_source(obj) {
+                return value::tuple_new(vec![
+                    value::native_function_new("builtins", "reversed", 1),
+                    value::tuple_new(vec![range]),
+                    index,
+                ]);
+            }
             // `(iter, (target,), state)`; `iter(target)` rebuilds the iterator
             // and `__setstate__` restores the position.
             value::tuple_new(vec![
@@ -9632,23 +10170,73 @@ fn dict_view_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 
 // range
 
-/// Raises CPython's `ValueError` for a `range.index` miss
-/// (`3 is not in range`).
-fn range_value_error(needle: i64) -> i64 {
-    exc::raise_with_message(
-        VALUE_ERROR,
-        &format!("{} is not in range", value::repr(needle)),
-    )
+/// CPython's `range.index` miss (`range.index(x): x not in range`).
+fn range_index_value_error() -> i64 {
+    exc::raise_with_message(VALUE_ERROR, "range.index(x): x not in range")
+}
+
+/// CPython's `_PySequence_IterSearch(INDEX)` miss for a non-integer needle
+/// (`3.0 is not in sequence`).
+fn range_sequence_index_error() -> i64 {
+    exc::raise_with_message(VALUE_ERROR, "sequence.index(x): x not in sequence")
+}
+
+/// Encodes a non-negative position as a Python int, spilling to a heap
+/// `BigInt` beyond `i64` (a range can hold more than `i64::MAX` members).
+fn integer_from_u128(n: u128) -> i64 {
+    match i64::try_from(n) {
+        Ok(n) => ops::int_result(n),
+        Err(_) => value::bigint_new(BigInt::from(n)),
+    }
+}
+
+/// Walks a range with `_PySequence_IterSearch` semantics, calling `on_match`
+/// for every position whose member equals `needle` and stopping when it
+/// returns `true`.
+///
+/// CPython uses this element-wise search only for values that are not exact
+/// integers (a float, an `int` subclass instance, a custom equality object);
+/// the range is walked lazily so no members are materialised. `None` reports
+/// a pending exception raised by a user `__eq__`.
+fn range_search(
+    first: i64,
+    last: i64,
+    step: i64,
+    needle: i64,
+    on_match: &mut dyn FnMut(u128) -> bool,
+) -> Option<()> {
+    let length = value::range_length_u128(first, last, step);
+    let mut position: u128 = 0;
+    while position < length {
+        let Ok(index) = usize::try_from(position) else {
+            break;
+        };
+        let Some(item) = value::range_item(first, last, step, index) else {
+            break;
+        };
+        // `range_item` returns the raw integer; tag it before the comparison
+        // or a raw 1/3/… collides with a special value. `ops::rich_equals` is
+        // `PyObject_RichCompareBool`, so an `int` subclass's overridden
+        // `__eq__` decides membership exactly as in CPython.
+        if ops::rich_equals(ops::int_result(item), needle) && on_match(position) {
+            return Some(());
+        }
+        if exc::pending() {
+            return None;
+        }
+        position += 1;
+    }
+    Some(())
 }
 
 /// Methods of a lazy `range` object.
 ///
-/// `index` is CPython's one-argument `METH_O` method. Integer values use the
-/// membership arithmetic instead of iterating: the value must lie on the
-/// range's progression, and the result is its 0-based step count. Non-integer
-/// values fall back to a sequence search comparing members with `==`, so
-/// `range(10).index(3.0)` reports position 3 and custom equality objects
-/// participate exactly as in CPython.
+/// `index`/`count` are CPython's one-argument `METH_O` methods. Exact integer
+/// values use the membership arithmetic instead of iterating: the value must
+/// lie on the range's progression, and the result is its 0-based step count.
+/// Every other value falls back to a sequence search comparing members with
+/// `==`, so `range(10).index(3.0)` reports position 3 and custom equality
+/// objects participate exactly as in CPython.
 fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     let Some((first, last, step)) = value::as_range(obj) else {
         return attribute_error(obj, method);
@@ -9658,7 +10246,16 @@ fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("range", method, args.len(), 0, 0) {
                 return err;
             }
-            ops::int_result(value::range_len(first, last, step))
+            // `len(range(...))` converts the exact length to `Py_ssize_t`, so
+            // a range longer than `sys.maxsize` raises; its members remain
+            // reachable through indexing and slicing.
+            match i64::try_from(value::range_length_u128(first, last, step)) {
+                Ok(length) => ops::int_result(length),
+                Err(_) => exc::raise_with_message(
+                    OVERFLOW_ERROR,
+                    "Python int too large to convert to C ssize_t",
+                ),
+            }
         }
         "__getitem__" => {
             if let Some(err) = check_arity("range", method, args.len(), 1, 1) {
@@ -9678,38 +10275,55 @@ fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             value::iter_new(obj)
         }
+        "count" => {
+            if let Some(err) = check_arity("range", method, args.len(), 1, 1) {
+                return err;
+            }
+            let needle = args[0];
+            if !value::is_exact_integer(needle) {
+                let mut count: i64 = 0;
+                let done = range_search(first, last, step, needle, &mut |_: u128| {
+                    count += 1;
+                    false
+                });
+                if done.is_none() {
+                    return NONE;
+                }
+                return ops::int_result(count);
+            }
+            // An arithmetic membership hit can occur at most once.
+            let found = ops::binop(ops::OP_IN, needle, obj);
+            if exc::pending() {
+                return NONE;
+            }
+            ops::int_result(if value::truthy(found) { 1 } else { 0 })
+        }
         "index" => {
             if let Some(err) = check_arity("range", method, args.len(), 1, 1) {
                 return err;
             }
             let needle = args[0];
-            let length = value::range_len(first, last, step);
-            let Some(number) = value::as_integer(needle) else {
-                if value::is_bigint(needle) {
-                    // Cannot equal any tagged member, so no search needed.
-                    return range_value_error(needle);
-                }
+            if !value::is_exact_integer(needle) {
                 // CPython falls back to a sequence search for values that are
                 // not exact integers; equality only decides membership, and
                 // the reported result is the member's position.
-                for position in 0..length {
-                    let Ok(index) = usize::try_from(position) else {
-                        break;
-                    };
-                    let Some(item) = value::range_item(first, last, step, index) else {
-                        break;
-                    };
-                    // `range_item` returns the raw integer; tag it before the
-                    // comparison or a raw 1/3/… collides with a special value.
-                    let matched = container::equals(ops::int_result(item), needle);
-                    if exc::pending() {
-                        return NONE;
-                    }
-                    if matched {
-                        return ops::int_result(position);
-                    }
+                let mut found: Option<u128> = None;
+                let done = range_search(first, last, step, needle, &mut |position: u128| {
+                    found = Some(position);
+                    true
+                });
+                if done.is_none() {
+                    return NONE;
                 }
-                return range_value_error(needle);
+                return match found {
+                    Some(position) => integer_from_u128(position),
+                    None => range_sequence_index_error(),
+                };
+            }
+            // An exact integer too large for `i64` cannot equal any member of
+            // an `i64`-bounded range.
+            let Some(number) = value::as_integer(needle) else {
+                return range_index_value_error();
             };
             // Compare in `i128` so `value - first` cannot overflow the tagged
             // integer width before the divisibility check.
@@ -9718,7 +10332,7 @@ fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             let last_i = last as i128;
             let step_i = step as i128;
             if step_i == 0 {
-                return range_value_error(needle);
+                return range_index_value_error();
             }
             let inside = if step_i > 0 {
                 value_i >= first_i && value_i < last_i
@@ -9726,13 +10340,14 @@ fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 value_i <= first_i && value_i > last_i
             };
             if !inside || (value_i - first_i) % step_i != 0 {
-                return range_value_error(needle);
+                return range_index_value_error();
             }
             let position = (value_i - first_i) / step_i;
-            if position < 0 || position >= length as i128 {
-                return range_value_error(needle);
+            let length = value::range_length_u128(first, last, step) as i128;
+            if position < 0 || position >= length {
+                return range_index_value_error();
             }
-            ops::int_result(position as i64)
+            integer_from_u128(position as u128)
         }
         _ => attribute_error(obj, method),
     }
@@ -12142,58 +12757,74 @@ fn file_count(method: &str, arg: Option<i64>) -> Result<Option<i64>, i64> {
     }
 }
 
-/// Materialises the argument of `writelines` as owned strings. Lists, tuples
-/// and sets are the only iterables the runtime exposes generically; a `str`
-/// yields its characters (each a one-character string), like CPython.
+/// Materialises the argument of `writelines` as owned strings. Every iterable
+/// is consumed through the generic iterator protocol (a `dict` yields its
+/// keys, a user class through `__iter__`); a `str` yields its characters,
+/// each a one-character string, like CPython.
 fn file_lines(v: i64) -> Result<Vec<String>, i64> {
     if let Some(text) = value::as_str(v) {
         return Ok(text.chars().map(|ch| ch.to_string()).collect());
     }
-    let items = value::as_list(v)
-        .or_else(|| value::as_tuple(v))
-        .or_else(|| value::as_set(v));
-    let Some(items) = items else {
-        return Err(type_error(format!(
-            "writelines() argument must be an iterable of strings, not {}",
-            value::type_name(v)
-        )));
-    };
-    let mut lines = Vec::with_capacity(items.len());
-    for &item in items {
+    let iterator = crate::iter::iter_of(v);
+    if exc::pending() {
+        return Err(value::NONE);
+    }
+    let roots = crate::heap::root_values(&[iterator]);
+    let mut lines = Vec::new();
+    loop {
+        let mut item = value::NONE;
+        let status = crate::iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            crate::heap::release_roots(roots);
+            return Err(value::NONE);
+        }
+        if status == 0 {
+            break;
+        }
         let Some(text) = value::as_str(item) else {
+            crate::heap::release_roots(roots);
             return Err(type_error(format!(
-                "writelines() argument must be an iterable of strings, not {}",
+                "write() argument must be str, not {}",
                 value::type_name(item)
             )));
         };
         lines.push(text.to_string());
     }
+    crate::heap::release_roots(roots);
     Ok(lines)
 }
 
-/// Materialises the argument of `writelines` for a binary file. Lists, tuples
-/// and sets of `bytes` are the supported iterables; strings and individual
-/// `str` elements are rejected, like CPython.
+/// Materialises the argument of `writelines` for a binary file. Every
+/// iterable is consumed through the generic iterator protocol, and each item
+/// must be `bytes` (or a `bytearray`, which shares the byte accessor),
+/// exactly like `BinaryIO.writelines`.
 fn file_byte_lines(v: i64) -> Result<Vec<Vec<u8>>, i64> {
-    let items = value::as_list(v)
-        .or_else(|| value::as_tuple(v))
-        .or_else(|| value::as_set(v));
-    let Some(items) = items else {
-        return Err(type_error(format!(
-            "writelines() argument must be an iterable of bytes, not {}",
-            value::type_name(v)
-        )));
-    };
-    let mut lines = Vec::with_capacity(items.len());
-    for &item in items {
+    let iterator = crate::iter::iter_of(v);
+    if exc::pending() {
+        return Err(value::NONE);
+    }
+    let roots = crate::heap::root_values(&[iterator]);
+    let mut lines = Vec::new();
+    loop {
+        let mut item = value::NONE;
+        let status = crate::iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            crate::heap::release_roots(roots);
+            return Err(value::NONE);
+        }
+        if status == 0 {
+            break;
+        }
         let Some(data) = value::as_bytes(item) else {
+            crate::heap::release_roots(roots);
             return Err(type_error(format!(
-                "writelines() argument must be an iterable of bytes, not {}",
+                "a bytes-like object is required, not '{}'",
                 value::type_name(item)
             )));
         };
         lines.push(data.to_vec());
     }
+    crate::heap::release_roots(roots);
     Ok(lines)
 }
 
@@ -16722,13 +17353,11 @@ mod tests {
         assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
         crate::exc::clear();
 
-        // Deleting a name that the class never had raises TypeError.
+        // Deleting a name that the class never had reports CPython's
+        // type-object AttributeError.
         assert_eq!(delete_attr(class, "value".as_ptr(), 5), NONE);
-        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
-        assert_eq!(
-            message(),
-            "cannot delete attribute 'value' of class 'Thing'"
-        );
+        assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
+        assert_eq!(message(), "type object 'Thing' has no attribute 'value'");
         crate::exc::clear();
 
         // Non-instance receivers report AttributeError.
@@ -17806,5 +18435,404 @@ mod tests {
         invoke(lock, "_at_fork_reinit", &[int(1)]);
         assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
         crate::exc::clear();
+    }
+
+    #[test]
+    fn range_protocol_attributes_count_and_index() {
+        reset();
+        let range = value::range_new(-2, 3, 1);
+        for (name, expected) in [("start", -2), ("stop", 3), ("step", 1)] {
+            let attr = getattr(range, name.as_ptr(), name.len());
+            assert_eq!(value::as_integer(attr), Some(expected), "{name}");
+            assert!(!crate::exc::pending(), "{name}");
+        }
+        // `count`/`index` use the membership arithmetic for exact ints.
+        assert_eq!(invoke(range, "count", &[int(0)]), int(1));
+        assert_eq!(invoke(range, "index", &[int(0)]), int(2));
+        assert_eq!(invoke(range, "count", &[int(-2)]), int(1));
+        assert_eq!(invoke(range, "index", &[int(-2)]), int(0));
+        assert_eq!(invoke(range, "count", &[int(3)]), int(0));
+        assert!(!crate::exc::pending(), "{}", message());
+        // A miss reports CPython's `range.index` wording.
+        invoke(range, "index", &[int(3)]);
+        assert_eq!(error_tag(), crate::exc::VALUE_ERROR as i64);
+        assert_eq!(message(), "range.index(x): x not in range");
+        crate::exc::clear();
+        // `.start` is a read-only data attribute.
+        super::setattr(range, b"start".as_ptr(), 5, int(0));
+        assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
+        crate::exc::clear();
+
+        // `len(range(...))` converts to `Py_ssize_t` and overflows instead of
+        // wrapping (2**64 - 2 members here).
+        let huge = value::range_new(-i64::MAX, i64::MAX, 1);
+        invoke(huge, "__len__", &[]);
+        assert_eq!(error_tag(), crate::exc::OVERFLOW_ERROR as i64);
+        assert_eq!(message(), "Python int too large to convert to C ssize_t");
+        crate::exc::clear();
+    }
+
+    #[test]
+    fn object_getstate_reports_slots_including_inherited_and_mangled() {
+        reset();
+        let base = value::class_new_multi(
+            "C".to_string(),
+            Vec::new(),
+            NONE,
+            Vec::new(),
+            vec![(
+                "__slots__".to_string(),
+                list(&[string("foo"), string("__private")]),
+            )],
+        );
+        let subclass =
+            value::class_new_multi("D".to_string(), vec![base], NONE, Vec::new(), Vec::new());
+        let instance = value::instance_new(subclass);
+        value::instance_setattr(instance, "foo".to_string(), int(7));
+        // The compiler mangles `self.__private` to `_C__private`.
+        value::instance_setattr(instance, "_C__private".to_string(), int(9));
+        let arguments = [instance];
+        let state = super::object_getstate_entry(arguments.as_ptr());
+        assert!(!crate::exc::pending(), "{}", message());
+        let items = value::as_tuple(state).expect("slots produce a (dict, slots) tuple");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], NONE);
+        let slots = value::as_dict(items[1]).expect("slot mapping");
+        assert!(slots
+            .iter()
+            .any(|(key, value)| value::as_str(*key) == Some("foo") && *value == int(7)));
+        assert!(slots
+            .iter()
+            .any(|(key, value)| value::as_str(*key) == Some("_C__private") && *value == int(9)));
+        // A slots-only class has no instance dictionary at all: the state is
+        // `(None, slots)` even for a set slot, so `_reconstruct` never tries
+        // `y.__dict__`.
+        let slots_only = value::instance_new(base);
+        value::instance_setattr(slots_only, "foo".to_string(), int(5));
+        let arguments = [slots_only];
+        let items = value::as_tuple(super::object_getstate_entry(arguments.as_ptr()))
+            .expect("slots-only state is a tuple");
+        assert_eq!(items[0], NONE);
+        let slots = value::as_dict(items[1]).expect("slot mapping");
+        assert!(slots
+            .iter()
+            .any(|(key, value)| value::as_str(*key) == Some("foo") && *value == int(5)));
+        // No slot was set: the state is just the (empty) instance dict.
+        let empty = value::instance_new(subclass);
+        let arguments = [empty];
+        assert_eq!(
+            super::object_getstate_entry(arguments.as_ptr()),
+            NONE,
+            "an empty state without set slots stays None"
+        );
+    }
+
+    #[test]
+    fn reduce_ex_honours_a_user_reduce_override() {
+        reset();
+        extern "C" fn marker(_argv: *const i64) -> i64 {
+            encode_int(77).expect("representable")
+        }
+        let hook = value::function_new(marker as *const () as usize, 1, "__reduce__".to_string());
+        let class = value::class_new_multi(
+            "R".to_string(),
+            Vec::new(),
+            NONE,
+            vec![("__reduce__".to_string(), hook, MethodKind::Normal)],
+            Vec::new(),
+        );
+        let instance = value::instance_new(class);
+        // `object.__reduce_ex__` is a varargs slot: tagged count first.
+        let arguments = [int(2), instance, int(4)];
+        assert_eq!(super::object_reduce_ex_entry(arguments.as_ptr()), int(77));
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    #[test]
+    fn default_reduce_includes_container_subclass_contents() {
+        reset();
+        // A `dict` subclass keeps its mapping in the reserved native storage.
+        let dict_subclass = value::class_new_multi(
+            "DictSub".to_string(),
+            vec![value::dict_class()],
+            NONE,
+            Vec::new(),
+            Vec::new(),
+        );
+        let mapping = value::instance_new(dict_subclass);
+        let storage = value::native_dict_data(mapping, true).expect("dict storage");
+        container::dict_set(storage, string("k"), int(1));
+        value::instance_setattr(mapping, "tag".to_string(), int(2));
+        let reduced = super::default_reduce(mapping, 4);
+        assert!(!crate::exc::pending(), "{}", message());
+        let items = value::as_tuple(reduced).expect("protocol 2 reduce tuple");
+        assert_eq!(items.len(), 5);
+        let state = value::as_dict(items[2]).expect("instance state");
+        assert!(state
+            .iter()
+            .any(|(key, value)| value::as_str(*key) == Some("tag") && *value == int(2)));
+        assert_ne!(items[4], NONE, "dict subclass contributes a dictiter");
+        let pair = crate::iter::next_value(items[4], NONE, true);
+        let pair = value::as_tuple(pair).expect("dict iterator yields pairs");
+        assert_eq!(pair, [string("k"), int(1)].as_slice());
+
+        // A `list` subclass keeps its elements in the reserved payload.
+        let list_subclass = value::class_new(
+            "ListSub".to_string(),
+            value::native_class("list"),
+            Vec::new(),
+        );
+        let sequence = value::instance_new(list_subclass);
+        value::instance_set_container_payload(sequence, list(&[int(3)]));
+        let reduced = super::default_reduce(sequence, 4);
+        assert!(!crate::exc::pending(), "{}", message());
+        let items = value::as_tuple(reduced).expect("protocol 2 reduce tuple");
+        assert_ne!(items[3], NONE, "list subclass contributes a listiter");
+        assert_eq!(
+            crate::iter::next_value(items[3], NONE, true),
+            int(3),
+            "list iterator yields the payload element"
+        );
+    }
+
+    thread_local! {
+        /// Slots a native full-entry test function received.
+        static RECORDED_SLOTS: std::cell::RefCell<Vec<i64>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    extern "C" fn record_two_slots(argv: *const i64) -> i64 {
+        // SAFETY: the test binds a two-parameter signature, so the binder
+        // passes exactly two slots.
+        let slots = unsafe { std::slice::from_raw_parts(argv, 2) };
+        RECORDED_SLOTS.with(|cell| *cell.borrow_mut() = slots.to_vec());
+        NONE
+    }
+
+    #[test]
+    fn bound_vararg_method_keeps_receiver_out_of_explicit_args() {
+        reset();
+        let class = value::class_new_full("Wrapper".to_string(), NONE, Vec::new(), Vec::new());
+        let instance = value::instance_new(class);
+        // A decorator wrapper stores its captured values in the hidden prefix
+        // and collects every explicit argument in `*args`.
+        let function = value::function_new_with_flags(0, 2, "wrapper".to_string(), 0);
+        value::function_set_signature(
+            function,
+            vec![
+                value::ParamMeta {
+                    name: "\u{0}capture".to_string(),
+                    kind: ParamKind::Positional,
+                    default: Some(int(9)),
+                },
+                value::ParamMeta {
+                    name: "args".to_string(),
+                    kind: ParamKind::VarArg,
+                    default: None,
+                },
+            ],
+        );
+        value::function_set_full_entry(function, record_two_slots as *const () as usize);
+        let result = super::call_user_method(
+            instance,
+            class,
+            MethodKind::Normal,
+            function,
+            "__getattr__",
+            &[int(1), int(2)],
+            &[],
+        );
+        assert_eq!(result, NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+        RECORDED_SLOTS.with(|cell| {
+            let slots = cell.borrow();
+            assert_eq!(slots.len(), 2);
+            assert_eq!(slots[0], int(9), "hidden capture keeps its default");
+            assert_eq!(
+                value::as_tuple(slots[1]).expect("varargs tuple"),
+                [instance, int(1), int(2)].as_slice()
+            );
+        });
+    }
+
+    #[test]
+    fn class_flags_derive_managed_dict_and_inline_values() {
+        reset();
+        let plain = value::class_new_full("Plain".to_string(), NONE, Vec::new(), Vec::new());
+        let flags =
+            value::as_integer(getattr(plain, b"__flags__".as_ptr(), 9)).expect("integer flags");
+        assert_eq!(flags & (1 << 4), 1 << 4, "managed dictionary");
+        assert_eq!(flags & (1 << 2), 1 << 2, "inline values");
+        // The instance reports its class's layout.
+        let instance = value::instance_new(plain);
+        assert_eq!(
+            value::as_integer(getattr(instance, b"__flags__".as_ptr(), 9)),
+            Some(flags)
+        );
+
+        let slotted = value::class_new_full(
+            "NoManagedDict".to_string(),
+            NONE,
+            Vec::new(),
+            vec![("__slots__".to_string(), list(&[string("a"), string("b")]))],
+        );
+        let slotted_flags =
+            value::as_integer(getattr(slotted, b"__flags__".as_ptr(), 9)).expect("integer flags");
+        assert_eq!(slotted_flags & (1 << 4), 0);
+        assert_eq!(slotted_flags & (1 << 2), 0);
+
+        // A subclass of a variable-sized builtin manages a dictionary but
+        // cannot store its values inline.
+        let derived = value::class_new_full(
+            "VarSizedSubclass".to_string(),
+            value::native_class("tuple"),
+            Vec::new(),
+            Vec::new(),
+        );
+        let derived_flags =
+            value::as_integer(getattr(derived, b"__flags__".as_ptr(), 9)).expect("integer flags");
+        assert_eq!(derived_flags & (1 << 4), 1 << 4);
+        assert_eq!(derived_flags & (1 << 2), 0);
+    }
+
+    #[test]
+    fn deleting_instance_dict_detaches_and_rematerialises() {
+        reset();
+        let class = value::class_new_full("Foo".to_string(), NONE, Vec::new(), Vec::new());
+        let instance = value::instance_new(class);
+        setattr(instance, b"attr".as_ptr(), 4, int(1));
+        let dictionary = getattr(instance, b"__dict__".as_ptr(), 8);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(value::as_dict(dictionary).expect("live dict").len(), 1);
+
+        assert_eq!(delete_attr(instance, b"__dict__".as_ptr(), 8), NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+        let fresh = getattr(instance, b"__dict__".as_ptr(), 8);
+        assert!(
+            value::as_dict(fresh)
+                .expect("rematerialised dict")
+                .is_empty(),
+            "deleting __dict__ discards the visible attributes"
+        );
+        assert_eq!(getattr(instance, b"attr".as_ptr(), 4), NONE);
+        assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
+        crate::exc::clear();
+
+        // Later assignments re-materialise storage on the fresh mapping.
+        setattr(instance, b"attr".as_ptr(), 4, int(3));
+        assert_eq!(getattr(instance, b"attr".as_ptr(), 4), int(3));
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    #[test]
+    fn class_and_slots_attribute_errors_match_cpython() {
+        reset();
+        let class = value::class_new_full("A".to_string(), NONE, Vec::new(), Vec::new());
+        getattr(class, b"x".as_ptr(), 1);
+        assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
+        assert_eq!(message(), "type object 'A' has no attribute 'x'");
+        crate::exc::clear();
+        delete_attr(class, b"x".as_ptr(), 1);
+        assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
+        assert_eq!(message(), "type object 'A' has no attribute 'x'");
+        crate::exc::clear();
+
+        let slotted = value::class_new_full(
+            "B".to_string(),
+            NONE,
+            Vec::new(),
+            vec![
+                ("y".to_string(), int(0)),
+                ("__slots__".to_string(), list(&[string("z")])),
+            ],
+        );
+        let instance = value::instance_new(slotted);
+        getattr(instance, b"x".as_ptr(), 1);
+        assert_eq!(message(), "'B' object has no attribute 'x'");
+        crate::exc::clear();
+        setattr(instance, b"x".as_ptr(), 1, int(0));
+        assert_eq!(
+            message(),
+            "'B' object has no attribute 'x' and no __dict__ for setting new attributes"
+        );
+        crate::exc::clear();
+        setattr(instance, b"y".as_ptr(), 1, int(0));
+        assert_eq!(message(), "'B' object attribute 'y' is read-only");
+        crate::exc::clear();
+        delete_attr(instance, b"y".as_ptr(), 1);
+        assert_eq!(message(), "'B' object attribute 'y' is read-only");
+        crate::exc::clear();
+        // A declared slot still accepts a value.
+        setattr(instance, b"z".as_ptr(), 1, int(5));
+        assert_eq!(getattr(instance, b"z".as_ptr(), 1), int(5));
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    #[test]
+    fn class_body_class_attribute_overrides_instance_class_lookup() {
+        reset();
+        let class = value::class_new_full(
+            "X".to_string(),
+            NONE,
+            Vec::new(),
+            vec![("__class__".to_string(), int(413))],
+        );
+        let instance = value::instance_new(class);
+        assert_eq!(getattr(instance, b"__class__".as_ptr(), 9), int(413));
+        assert_eq!(value::type_class(instance), class);
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    #[test]
+    fn type_setattr_and_delattr_operate_on_class_namespaces() {
+        reset();
+        let type_builtin = value::builtin_function_new(hydro_ir::Builtin::Type);
+        assert!(
+            value::as_function(getattr(type_builtin, b"__setattr__".as_ptr(), 11)).is_some(),
+            "type.__setattr__ is a bound callable"
+        );
+        let class = value::class_new_full("A".to_string(), NONE, Vec::new(), Vec::new());
+        let target = value::function_new(0, 1, "add".to_string());
+        invoke(
+            type_builtin,
+            "__setattr__",
+            &[class, string("__add__"), target],
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(getattr(class, b"__add__".as_ptr(), 7), target);
+
+        invoke(type_builtin, "__delattr__", &[class, string("__add__")]);
+        assert!(!crate::exc::pending(), "{}", message());
+        getattr(class, b"__add__".as_ptr(), 7);
+        assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
+        assert_eq!(message(), "type object 'A' has no attribute '__add__'");
+        crate::exc::clear();
+
+        // A non-string name is rejected before any lookup.
+        invoke(
+            type_builtin,
+            "__setattr__",
+            &[class, value::bytes_new(b"x".to_vec()), NONE],
+        );
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(message(), "attribute name must be string, not 'bytes'");
+        crate::exc::clear();
+    }
+
+    #[test]
+    fn assigning_a_code_object_of_another_kind_still_installs_it() {
+        reset();
+        let plain = value::function_new(0, 0, "plain".to_string());
+        let generator = value::function_new_with_flags(
+            0,
+            0,
+            "generator".to_string(),
+            value::FUNCTION_FLAG_GENERATOR,
+        );
+        let code = getattr(generator, b"__code__".as_ptr(), 8);
+        assert!(!crate::exc::pending(), "{}", message());
+        setattr(plain, b"__code__".as_ptr(), 8, code);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(getattr(plain, b"__code__".as_ptr(), 8), code);
     }
 }

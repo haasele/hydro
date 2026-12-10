@@ -2,8 +2,10 @@
 
 use super::super::prelude::*;
 
-/// `itertools`: combinators materialised as lists (see the runtime module for
-/// the documented limitations).
+/// `itertools`: native iterator combinators. Stream combinators (including
+/// `tee`) are lazy; the combinadic families and a few helpers still
+/// materialise their result (see the runtime module for the documented
+/// limitations).
 pub static ITERTOOLS: ModuleSpec = ModuleSpec {
     name: "itertools",
     functions: &[

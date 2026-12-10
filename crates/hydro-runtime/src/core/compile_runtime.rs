@@ -931,14 +931,24 @@ impl Interp {
             ast::Stmt::Expr(node) => {
                 let item = self.eval(&node.value)?;
                 if self.single {
+                    // CPython's interactive/`single` mode compiles an
+                    // expression statement to `PRINT_EXPR`, which calls
+                    // `sys.displayhook(value)` -- for every expression,
+                    // `None` included. The hook is resolved on each call, so
+                    // a program that rebinds `sys.displayhook` (or redirects
+                    // the `sys.stdout` the default hook writes through, as
+                    // doctest's capture does) observes its own setting.
                     self.roots.push(item);
-                    if item != value::NONE {
-                        let text = value::str_alloc(value::repr(item));
-                        self.roots.push(text);
-                        let _ = runtime_builtins::print(1, &text);
-                        if exc::pending() {
-                            return Err(Flow::Raise);
-                        }
+                    let hook = modules::module_get_by_name("sys", "displayhook");
+                    if exc::pending() {
+                        return Err(Flow::Raise);
+                    }
+                    let hook_roots = heap::root_values(std::slice::from_ref(&hook));
+                    let arguments = [item];
+                    let _ = runtime_builtins::call(hook, 1, arguments.as_ptr());
+                    heap::release_roots(hook_roots);
+                    if exc::pending() {
+                        return Err(Flow::Raise);
                     }
                     self.last_value = item;
                 }
@@ -3042,5 +3052,83 @@ pub(crate) fn builtin_eval(args: &[i64]) -> i64 {
     match result {
         Ok(item) | Err(Flow::Return(item)) => item,
         Err(_) => value::NONE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::{encode_int, NONE};
+
+    thread_local! {
+        /// Values the test's `sys.displayhook` observed, in call order.
+        static DISPLAYED: std::cell::RefCell<Vec<i64>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    extern "C" fn record_display(args: *const i64) -> i64 {
+        // SAFETY: called with `(value,)` for a one-argument hook.
+        let values = unsafe { std::slice::from_raw_parts(args, 1) };
+        DISPLAYED.with(|seen| seen.borrow_mut().push(values[0]));
+        NONE
+    }
+
+    fn string(text: &str) -> i64 {
+        value::str_from_bytes(text.as_bytes())
+    }
+
+    fn take_displayed() -> Vec<i64> {
+        DISPLAYED.with(|seen| std::mem::take(&mut *seen.borrow_mut()))
+    }
+
+    fn pending_message() -> String {
+        value::to_string(exc::pending_value())
+    }
+
+    /// Compiles `source` exactly like doctest does (`compile(..., 'single')`)
+    /// and runs the code object against `namespace`.
+    fn exec_single(source: &str, namespace: i64) {
+        let code = builtin_compile(&[string(source), string("<doctest>"), string("single")]);
+        assert!(!exc::pending(), "{}", pending_message());
+        let _ = builtin_exec(&[code, namespace]);
+        assert!(!exc::pending(), "{}", pending_message());
+    }
+
+    #[test]
+    fn single_mode_examples_share_a_namespace_and_use_sys_displayhook() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        globals::reset();
+        take_displayed();
+        let hook = value::function_new(
+            record_display as *const () as usize,
+            1,
+            "displayhook".to_string(),
+        );
+        globals::set_attribute_override("sys", "displayhook", hook);
+
+        // Doctest compiles every example separately and passes the same globs
+        // dict, so a later example must observe an earlier assignment.
+        let namespace = value::dict_new(Vec::new());
+        exec_single("a = 5\n", namespace);
+        exec_single("a\n", namespace);
+        // PRINT_EXPR runs for every expression statement, `None` included,
+        // and for expression statements nested in a compound statement.
+        exec_single("None\n", namespace);
+        exec_single("for i in range(2):\n    i\n", namespace);
+
+        let displayed = take_displayed();
+        assert_eq!(
+            displayed,
+            vec![
+                encode_int(5).unwrap(),
+                NONE,
+                encode_int(0).unwrap(),
+                encode_int(1).unwrap()
+            ]
+        );
+
+        globals::remove_attribute_override("sys", "displayhook");
+        assert!(!exc::pending());
     }
 }

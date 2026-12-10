@@ -59,6 +59,10 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 /// * `low`/`high` are the half-open byte range of the slot array
 ///   (`low = base as usize`, `high = low + capacity * 8`). They let the
 ///   collector and debuggers validate a frame without recomputing the extent.
+/// * `sp`/`stack_high` are the half-open byte range of the owning generated
+///   function's native stack frame, recorded by [`frame_push_sp`]. `sp == 0`
+///   marks a Rust-side frame (interpreter, tests) with no native extent: its
+///   stack bytes stay conservatively scanned.
 #[derive(Clone, Copy, Debug)]
 pub struct RootFrame {
     /// First slot. Valid for `capacity` `i64`s until the matching pop.
@@ -71,6 +75,13 @@ pub struct RootFrame {
     pub low: usize,
     /// One past the last slot byte (`low + capacity * 8`).
     pub high: usize,
+    /// Bottom of the generated function's native stack frame, or `0` when the
+    /// push came from Rust code that owns no generated frame (see
+    /// [`frame_push_sp`]).
+    pub sp: usize,
+    /// One past the generated function's native stack frame (the caller's
+    /// stack pointer at the call that entered it), or `0` when unknown.
+    pub stack_high: usize,
 }
 
 /// One registered array of tagged values owned by the caller (`argv`, a
@@ -223,9 +234,48 @@ fn lock_published() -> MutexGuard<'static, HashMap<u64, PublishedRoots>> {
 /// cover all locals, temporaries and return-value slots of the frame; the
 /// scanned prefix can later be narrowed with [`frame_used`].
 ///
+/// This is the Rust-side entry point: it records no native stack extent, so
+/// the conservatively scanned stack around the caller is unchanged. Generated
+/// code uses [`frame_push_sp`].
+///
 /// Allocates no Hydro objects and takes no heap lock.
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: generated code owns `base..base+capacity` slots.
 pub fn frame_push(base: *mut i64, capacity: usize) -> usize {
+    push_frame(base, capacity, 0, 0)
+}
+
+/// Registers a shadow frame plus the exact native stack extent of the
+/// generated function that owns its slots.
+///
+/// `sp` is the generated function's lowered stack pointer and `stack_high`
+/// the caller's stack pointer at the call that entered it, so `sp..stack_high`
+/// is exactly the generated frame and its call linkage. The collector skips
+/// that range in its conservative scan; the frame's live values are already
+/// rooted precisely, while its spill slots may retain tagged temporaries the
+/// shadow frame has forgotten. `sp == 0` disables the extent (Rust-side
+/// frame).
+///
+/// # Panics
+///
+/// Debug builds assert that a non-zero extent is well formed (`sp != 0`,
+/// `stack_high > sp`) and that stamped generated frames are pushed strictly
+/// down the same native stack.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: generated code owns `base..base+capacity` slots.
+pub fn frame_push_sp(base: *mut i64, capacity: usize, sp: usize, stack_high: usize) -> usize {
+    debug_assert!(
+        sp != 0 && stack_high > sp,
+        "hydro_gc_frame_push_sp: invalid frame extent {sp:#x}..{stack_high:#x}"
+    );
+    if sp == 0 || stack_high <= sp {
+        // Never publish a malformed extent: dereferencing it during a scan
+        // could read outside the stack mapping.
+        return push_frame(base, capacity, 0, 0);
+    }
+    push_frame(base, capacity, sp, stack_high)
+}
+
+/// Shared registration path for both pushes.
+fn push_frame(base: *mut i64, capacity: usize, sp: usize, stack_high: usize) -> usize {
     debug_assert!(
         !base.is_null() || capacity == 0,
         "hydro_gc_frame_push: NULL slot array for a non-empty frame"
@@ -244,6 +294,21 @@ pub fn frame_push(base: *mut i64, capacity: usize) -> usize {
         }
     }
     with_active(|roots| {
+        if sp != 0 {
+            // Generated frames are pushed in call order on one native stack
+            // (a fiber's frames use that fiber's own saved root set), so each
+            // stamped frame lies strictly below the previous one.
+            debug_assert!(
+                roots
+                    .frames
+                    .iter()
+                    .rev()
+                    .find(|frame| frame.sp != 0)
+                    .is_none_or(|frame| sp < frame.sp),
+                "hydro_gc_frame_push_sp: generated frame at {sp:#x} does not \
+                 nest below the previous generated frame"
+            );
+        }
         let token = roots.fresh_token();
         roots.frames.push(RootFrame {
             base,
@@ -251,6 +316,8 @@ pub fn frame_push(base: *mut i64, capacity: usize) -> usize {
             used: capacity,
             low: base as usize,
             high: base as usize + capacity * std::mem::size_of::<i64>(),
+            sp,
+            stack_high,
         });
         roots.frame_tokens.push(token);
         debug_assert_eq!(roots.frames.len(), roots.frame_tokens.len());

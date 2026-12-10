@@ -2023,14 +2023,17 @@ fn aclosing_exit(closer: i64) -> i64 {
         );
     };
     let roots = heap::root_values(&[thing]);
-    let aclose = crate::core::methods::getattr(thing, b"aclose".as_ptr(), 6);
-    if exc::pending() {
-        heap::release_roots(roots);
-        return NONE;
-    }
-    let close_roots = heap::root_values(&[aclose]);
-    let result = crate::core::builtins::call(aclose, 0, std::ptr::null());
-    heap::release_roots(close_roots);
+    // `await thing.aclose()`: resolve and call the method through the shared
+    // method-call path. Looking the callable up as an attribute first would
+    // materialise a bound method, which an async generator's native `aclose`
+    // does not expose; the method path dispatches by receiver kind instead.
+    let result = crate::core::methods::call(
+        thing,
+        b"aclose".as_ptr(),
+        6,
+        0,
+        std::ptr::null(),
+    );
     if exc::pending() {
         heap::release_roots(roots);
         return NONE;
@@ -2324,6 +2327,12 @@ fn is_stop_iteration(value: i64) -> bool {
 /// `_AsyncGeneratorContextManager.__aexit__(exc_type, exc, tb)`: CPython's
 /// async throw protocol, including the StopAsyncIteration and PEP 479
 /// RuntimeError cases.
+///
+/// An exception the generator lets escape is a propagation, not a source-level
+/// `raise` (`__aexit__`'s bare `raise` is a RERAISE), so it is published
+/// unchanged: an explicit `__context__ = None` set inside the generator
+/// survives even though `__aexit__` itself runs inside the caller's `except`
+/// arm.
 fn async_manager_exit(manager: i64, exc_type: i64, exception: i64, traceback: i64) -> i64 {
     let _ = traceback;
     let exception = if exception == NONE && exc_type != NONE {
@@ -2382,13 +2391,16 @@ fn async_manager_exit(manager: i64, exc_type: i64, exception: i64, traceback: i6
             if is_stop_iteration(exception) && caused_by_thrown {
                 FALSE
             } else {
-                exc::raise_value(pending)
+                // CPython's bare `raise` reaches here (RERAISE): the escaping
+                // object propagates with exactly the context it was raised
+                // with, never re-chained to the caller's active handler.
+                exc::raise_value_unchained(pending)
             }
         }
     } else if same_exception(pending, exception) {
         FALSE
     } else {
-        exc::raise_value(pending)
+        exc::raise_value_unchained(pending)
     };
     heap::release_roots(pending_roots);
     heap::release_roots(roots);

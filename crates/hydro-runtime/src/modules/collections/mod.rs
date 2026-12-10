@@ -849,6 +849,47 @@ fn userlist_receiver(method: &str, args: &[i64]) -> Result<i64, i64> {
     Ok(obj)
 }
 
+/// CPython's `UserList.__cast`: a `UserList` operand is replaced by its
+/// backing list, any other operand compares as itself, so a plain list on
+/// either side takes part in the comparison too. `None` means the operand is
+/// a `UserList` whose `__init__` never ran.
+fn userlist_compare_operand(other: i64) -> Option<i64> {
+    if userlist_instance(other) {
+        userlist_data(other)
+    } else {
+        Some(other)
+    }
+}
+
+/// `UserList.__lt__`/`__le__`/`__gt__`/`__ge__`.
+///
+/// CPython's `UserList` compares lexicographically through its backing list
+/// (`self.data < self.__cast(other)`), which is also what makes two wrappers
+/// whose data contain each other raise `RecursionError` (the runtime's
+/// sequence-ordering guard) instead of descending forever.
+fn userlist_order(args: &[i64], op: u32) -> i64 {
+    let name = match op {
+        ops::OP_LT => "__lt__",
+        ops::OP_LE => "__le__",
+        ops::OP_GT => "__gt__",
+        _ => "__ge__",
+    };
+    let obj = match userlist_receiver(name, args) {
+        Ok(obj) => obj,
+        Err(error) => return error,
+    };
+    let Some(data) = userlist_data(obj) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let Some(&other) = args.get(1) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    match userlist_compare_operand(other) {
+        Some(other) => ops::binop(op, data, other),
+        None => value::NOT_IMPLEMENTED,
+    }
+}
+
 /// `UserList.__init__(self, initlist=None)`.
 extern "C" fn userlist_init_entry(argv: *const i64) -> i64 {
     // SAFETY: the method binder passes the signature's two slots.
@@ -958,17 +999,22 @@ fn userlist_method(name: &str, args: &[i64]) -> i64 {
             let Some(&other) = args.get(1) else {
                 return value::NOT_IMPLEMENTED;
             };
-            let other_data = if userlist_instance(other) {
-                match userlist_data(other) {
-                    Some(other_data) => other_data,
-                    None => return value::NOT_IMPLEMENTED,
-                }
-            } else if value::as_list(other).is_some() {
-                other
-            } else {
-                return value::NOT_IMPLEMENTED;
+            // CPython's `UserList.__eq__` is `self.data == self.__cast(other)`,
+            // so the comparison (and any reflected `__eq__` of a non-list
+            // operand) runs against the backing list.
+            match userlist_compare_operand(other) {
+                Some(other) => ops::binop(ops::OP_EQ, data, other),
+                None => value::NOT_IMPLEMENTED,
+            }
+        }
+        "__lt__" | "__le__" | "__gt__" | "__ge__" => {
+            let op = match name {
+                "__lt__" => ops::OP_LT,
+                "__le__" => ops::OP_LE,
+                "__gt__" => ops::OP_GT,
+                _ => ops::OP_GE,
             };
-            value::bool_value(container::equals(data, other_data))
+            userlist_order(args, op)
         }
         "__add__" | "__radd__" => {
             let Some(&other) = args.get(1) else {
@@ -1222,6 +1268,10 @@ pub(crate) fn userlist_class() -> i64 {
         ("__setitem__", 3),
         ("__delitem__", 2),
         ("__eq__", 2),
+        ("__lt__", 2),
+        ("__le__", 2),
+        ("__gt__", 2),
+        ("__ge__", 2),
         ("__add__", 2),
         ("__radd__", 2),
         ("__iadd__", 2),
@@ -1268,6 +1318,10 @@ fn userlist_native_name(name: &str) -> &'static str {
         "__setitem__" => "UserList.__setitem__",
         "__delitem__" => "UserList.__delitem__",
         "__eq__" => "UserList.__eq__",
+        "__lt__" => "UserList.__lt__",
+        "__le__" => "UserList.__le__",
+        "__gt__" => "UserList.__gt__",
+        "__ge__" => "UserList.__ge__",
         "__add__" => "UserList.__add__",
         "__radd__" => "UserList.__radd__",
         "__iadd__" => "UserList.__iadd__",
@@ -5915,15 +5969,29 @@ mod specs;
 /// only member outside `deque`; the central spec table has no entry for it.
 static USERSTRING_HASH_SPEC: stdlib::FunctionSpec = native_member("UserString.__hash__", 1, 1);
 
+/// `UserList`'s ordering methods.
+///
+/// Like the comparison operators on `deque`, the operator machinery calls the
+/// class's native function value through the module dispatcher instead of the
+/// class binder, so each body needs an arity entry the central spec table does
+/// not carry.
+static USERLIST_ORDER_SPECS: &[stdlib::FunctionSpec] = &[
+    native_member("UserList.__lt__", 2, 2),
+    native_member("UserList.__le__", 2, 2),
+    native_member("UserList.__gt__", 2, 2),
+    native_member("UserList.__ge__", 2, 2),
+];
+
 /// `ModuleDef.function_spec` for `collections`: native bodies implemented in
-/// this file (`deque`'s whole surface and `UserString.__hash__`) first, then
-/// the supplemental table in `specs`.
+/// this file (`deque`'s whole surface, `UserString.__hash__` and `UserList`'s
+/// ordering methods) first, then the supplemental table in `specs`.
 fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {
     if name == USERSTRING_HASH_SPEC.name {
         return Some(&USERSTRING_HASH_SPEC);
     }
-    DEQUE_SPECS
+    USERLIST_ORDER_SPECS
         .iter()
+        .chain(DEQUE_SPECS)
         .find(|spec| spec.name == name)
         .or_else(|| specs::function_spec(name))
 }

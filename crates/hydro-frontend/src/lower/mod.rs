@@ -2665,7 +2665,10 @@ pub struct Lowerer<'a> {
     mutated_globals: HashSet<String>,
     /// Mirror every module-level assignment and class definition into the
     /// global table. Enabled for imported units, whose globals are read by
-    /// other compilation units. The entry module leaves it off: it has no
+    /// other compilation units, and for an entry unit that publishes
+    /// doctest/unittest metadata (`__test__`, `doctest.testmod()` or
+    /// `unittest.main()`), because that tooling reads the namespace directly.
+    /// An ordinary entry module leaves it off: it has no
     /// importers, and mirroring every assignment would add a global store to
     /// each top-level loop iteration.
     mirror_all_globals: bool,
@@ -3191,9 +3194,9 @@ fn mangle_private_names(module: &ast::ModModule) -> ast::ModModule {
         .expect("private-name mangling is infallible")
 }
 
-/// Whether the module calls `unittest.main()`, including inside its
-/// `if __name__ == "__main__":` block.
-fn calls_unittest_main(body: &[ast::Stmt]) -> bool {
+/// Whether the module calls `module.function(...)` at module level,
+/// including inside its `if __name__ == "__main__":` block.
+fn calls_module_function(body: &[ast::Stmt], module: &str, function: &str) -> bool {
     body.iter().any(|stmt| match stmt {
         ast::Stmt::Expr(stmt) => {
             let ast::Expr::Call(call) = &*stmt.value else {
@@ -3202,14 +3205,38 @@ fn calls_unittest_main(body: &[ast::Stmt]) -> bool {
             let ast::Expr::Attribute(attribute) = &*call.func else {
                 return false;
             };
-            attribute.attr.as_str() == "main"
-                && matches!(&*attribute.value, ast::Expr::Name(name) if name.id.as_str() == "unittest")
+            attribute.attr.as_str() == function
+                && matches!(&*attribute.value, ast::Expr::Name(name) if name.id.as_str() == module)
         }
         ast::Stmt::If(stmt) => {
-            calls_unittest_main(&stmt.body) || calls_unittest_main(&stmt.orelse)
+            calls_module_function(&stmt.body, module, function)
+                || calls_module_function(&stmt.orelse, module, function)
         }
         _ => false,
     })
+}
+
+/// Whether the module calls `unittest.main()`, including inside its
+/// `if __name__ == "__main__":` block.
+fn calls_unittest_main(body: &[ast::Stmt]) -> bool {
+    calls_module_function(body, "unittest", "main")
+}
+
+/// Whether the unit exposes doctest/unittest metadata that test tooling reads
+/// from the module object.
+///
+/// `doctest` builds each example's globals from the module `__dict__`, and
+/// `unittest.main()` loads the tests from the module namespace, so a unit that
+/// publishes `__test__`, calls `doctest.testmod()` or calls
+/// `unittest.main()` must mirror every module-level binding (see
+/// [`Lowerer::lower_module`]).
+fn module_publishes_test_metadata(body: &[ast::Stmt]) -> bool {
+    if calls_unittest_main(body) || calls_module_function(body, "doctest", "testmod") {
+        return true;
+    }
+    let mut globals = HashSet::new();
+    collect_global_names(body, &mut globals);
+    globals.contains("__test__")
 }
 
 impl<'a> Lowerer<'a> {
@@ -3374,7 +3401,10 @@ impl<'a> Lowerer<'a> {
     /// runtime global table. Imported units enable this because an importer
     /// may read any exported name. The entry module leaves it disabled: only
     /// the names its own functions read are mirrored (see
-    /// `collect_function_read_globals`).
+    /// `collect_function_read_globals`), unless it publishes doctest/unittest
+    /// metadata (`__test__`, `doctest.testmod()` or `unittest.main()`);
+    /// [`Self::lower_module`] enables the mirror for such a unit because the
+    /// tooling reads its namespace directly.
     pub fn set_mirror_all_globals(&mut self, enabled: bool) {
         self.mirror_all_globals = enabled;
     }
@@ -3537,8 +3567,9 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Whether module-level bindings must be mirrored into the runtime global
-    /// table even when no static read was seen: imported units and units that
-    /// expose their namespace through `globals()`/`vars()`.
+    /// table even when no static read was seen: imported units, units that
+    /// expose their namespace through `globals()`/`vars()`, and units whose
+    /// doctest/unittest metadata makes that namespace an input to the tooling.
     fn mirrors_module_globals(&self) -> bool {
         self.mirror_all_globals || self.dynamic_module_globals
     }
@@ -3619,6 +3650,16 @@ impl<'a> Lowerer<'a> {
         } else {
             module
         };
+        // doctest resolves each example's globals from the module namespace and
+        // `unittest.main()` loads the tests from it, so a unit that publishes
+        // `__test__`, calls `doctest.testmod()` or calls `unittest.main()` must
+        // mirror every module-level binding like an imported unit: otherwise
+        // its imports, functions and classes are absent from the namespace the
+        // tooling inspects and every example raises `NameError`. Ordinary
+        // entry programs keep the cheaper used-globals policy.
+        if self.dunder_name == "__main__" && module_publishes_test_metadata(&module.body) {
+            self.mirror_all_globals = true;
+        }
         // A lowerer compiles exactly one unit. Only the session table seeded by
         // `set_session_globals` may survive into this unit's global-name set:
         // names left behind by a previous compilation would otherwise turn
@@ -4232,7 +4273,7 @@ impl<'a> Lowerer<'a> {
                 }
                 ast::Stmt::ClassDef(c) => {
                     let name = c.name.to_string();
-                    let plan = self.register_class(c);
+                    let plan = self.register_class(c, top_level);
                     self.class_defs.insert(start, plan);
                     if !top_level {
                         // The class object is created only when the enclosing
@@ -4999,8 +5040,9 @@ impl<'a> Lowerer<'a> {
     /// initializing when the importer is lowered (an ancestor package, or a
     /// module reached by a deferred import that closes a cycle). Those members
     /// are read by name from the module's global table, whose function entries
-    /// this statement creates. Only imported units mirror, because only they
-    /// have importers.
+    /// this statement creates. Imported units mirror because they have
+    /// importers; an entry unit that exposes doctest/unittest metadata does too
+    /// (see [`Self::mirrors_module_globals`]).
     ///
     /// A PEP 695 generic function is mirrored unconditionally: its parameter
     /// list has runtime values that must be published as `__type_params__` on
@@ -5134,7 +5176,8 @@ impl<'a> Lowerer<'a> {
         let self_imported_docstring =
             docstring_source.is_some_and(|(module, _)| module == &self.dunder_name);
 
-        // Imported units publish the metadata globals CPython installs on
+        // Imported units (and an entry unit that mirrors its namespace for
+        // doctest/unittest) publish the metadata globals CPython installs on
         // every module, so an importer can read `pkg.mod.__spec__` without the
         // unit ever naming it. REPL fragments are not imported and keep the
         // conditional binding.
@@ -5226,10 +5269,15 @@ impl<'a> Lowerer<'a> {
             inits.push(self.dunder_global_set("__file__", local, Ty::Concrete(Type::Str)));
         }
 
-        // Only imported units register in the runtime module registry. The
-        // entry module and REPL fragments are `__main__` and have no importer,
-        // so they keep the historical conditional binding.
-        let registers_module = self.mirror_all_globals && self.dunder_name != "__main__";
+        // Imported units register in the runtime module registry so an
+        // importer can resolve them, including empty submodules. The entry
+        // program registers too once it mirrors its namespace: the registry
+        // discovers compiled units from the globals they publish, and CPython
+        // always has `sys.modules["__main__"]`. A `__main__` session fragment
+        // shares one global table and is not a module, so it keeps the
+        // conditional binding.
+        let registers_module =
+            self.mirror_all_globals && (!self.session_mode || self.dunder_name != "__main__");
         if registers_module || self.dunder_loads(body, "__name__") {
             let local = self.dunder_local(module_locals, "__name__", Ty::Concrete(Type::Str));
             let value = Self::dunder_const(Const::Str(self.dunder_name.clone()));
@@ -8801,7 +8849,12 @@ impl<'a> Lowerer<'a> {
     /// or with a runtime method decorator always takes that runtime path. The
     /// returned plan is used to lower the class statement and its method
     /// bodies later.
-    fn register_class<'s>(&mut self, s: &'s ast::StmtClassDef) -> ClassPlan {
+    ///
+    /// Only a `module_level` class registers its `__init__` under the bare
+    /// name for the static constructor binder: a class nested in a function or
+    /// class body is shadowed by the enclosing scope's binding, so its
+    /// signature could only mis-bind unrelated module-level calls.
+    fn register_class<'s>(&mut self, s: &'s ast::StmtClassDef, module_level: bool) -> ClassPlan {
         let class = s.name.to_string();
         self.class_names.insert(class.clone());
         // `@dataclass` and `@dataclass(...)` are consumed at compile time: the
@@ -9219,6 +9272,11 @@ impl<'a> Lowerer<'a> {
             });
         }
 
+        // A class nested in a function or class body is shadowed by its local
+        // slot (or class-body binding), so its constructor signature could only
+        // ever be used by the static binder when the class itself is module
+        // level; registering it under the bare name leaks the nested class's
+        // shape into unrelated module-level constructor calls.
         // Constructor calls of this unit bind keywords and omitted defaults
         // against the registered `__init__` signature. `fid_base` is added so
         // `call_signature` resolves the id in multi-module programs too.
@@ -9233,11 +9291,13 @@ impl<'a> Lowerer<'a> {
             })
             .map(|method| method.function)
         {
-            let init = self.fid_base + init;
-            self.class_inits.insert(class.clone(), init);
-            if let Some(signature) = self.call_signature(init) {
-                self.class_signatures
-                    .insert(class.clone(), (init, signature));
+            if module_level {
+                let init = self.fid_base + init;
+                self.class_inits.insert(class.clone(), init);
+                if let Some(signature) = self.call_signature(init) {
+                    self.class_signatures
+                        .insert(class.clone(), (init, signature));
+                }
             }
         }
 
@@ -9272,7 +9332,7 @@ impl<'a> Lowerer<'a> {
                     if self.class_defs.contains_key(&start) {
                         continue;
                     }
-                    let plan = self.register_class(c);
+                    let plan = self.register_class(c, false);
                     self.class_defs.insert(start, plan);
                 }
                 ast::Stmt::FunctionDef(_) | ast::Stmt::AsyncFunctionDef(_) => {}
@@ -10665,9 +10725,11 @@ impl<'a> Lowerer<'a> {
     /// be decided while lowering a dependency. The entry module (and a
     /// single-source check) has no importers and only mirrors the names its own
     /// functions read, keeping top-level loops free of a global store per
-    /// iteration. Module-protocol names ([`is_module_protocol_name`], for
-    /// example `__test__` or a `__name__` reassignment) are always mirrored
-    /// because tooling reads them from the module namespace.
+    /// iteration — unless it exposes doctest/unittest metadata, which mirrors
+    /// the whole namespace (see [`Self::mirrors_module_globals`]).
+    /// Module-protocol names ([`is_module_protocol_name`], for example
+    /// `__test__` or a `__name__` reassignment) are always mirrored because
+    /// tooling reads them from the module namespace.
     /// The global store reads the just-assigned local, so the
     /// right-hand side is evaluated exactly once even when it has side effects.
     /// Compound module-level blocks (`if`, `for`, `try`, ...) lower through
@@ -14755,7 +14817,7 @@ impl<'a> Lowerer<'a> {
             .map(|(name, local)| (name.clone(), fs.is_cell(*local)))
             .collect();
         let saved_scope = self.method_capture_scope.replace(scope);
-        let plan = self.register_class(s);
+        let plan = self.register_class(s, false);
         self.method_capture_scope = saved_scope;
         // Lower the method bodies of this class and of any class nested in its
         // body now; the module-level pass never reaches them. The class body's

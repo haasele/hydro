@@ -603,14 +603,36 @@ fn current_call_scope() -> Option<i64> {
     CALL_SCOPES.with(|scopes| scopes.borrow().last().copied())
 }
 
+/// The effective qualname of the Python function whose body is executing,
+/// when that body is a real function scope.
+///
+/// The module body itself executes as a generated wrapper (or an interpreter
+/// function) named `<module>`; that is not a lexically enclosing Python
+/// function, so a module-level `def`/`class` must not be qualified against it
+/// (`global_function.__qualname__ == "global_function"`). Exec-compiled bodies
+/// likewise are not function scopes.
+fn executing_definition_scope() -> Option<String> {
+    let current = current_call_scope()?;
+    let function = as_function(current)?;
+    if !matches!(
+        &function.body,
+        FunctionBody::Wrapper { .. } | FunctionBody::Host { .. }
+    ) {
+        return None;
+    }
+    let name = &function.name;
+    if name == "<module>" || name.ends_with(".<module>") {
+        return None;
+    }
+    let qualified = function_qualname(current);
+    (!qualified.is_empty()).then_some(qualified)
+}
+
 /// Defining scope of a value being created: the innermost executing function's
 /// effective qualname, else the running frame's code qualname.
 fn definition_scope() -> Option<String> {
-    if let Some(current) = current_call_scope() {
-        let qualified = function_qualname(current);
-        if !qualified.is_empty() {
-            return Some(qualified);
-        }
+    if let Some(qualified) = executing_definition_scope() {
+        return Some(qualified);
     }
     crate::exc::current_definition_scope()
 }
@@ -629,9 +651,7 @@ fn definition_qualname(name: &str) -> Option<String> {
 /// fallback to the caller's frame would wrongly qualify `exec("class C: ...")`
 /// as a nested class.
 fn class_definition_scope() -> Option<String> {
-    let current = current_call_scope()?;
-    let qualified = function_qualname(current);
-    (!qualified.is_empty()).then_some(qualified)
+    executing_definition_scope()
 }
 
 /// Whether `function` is bound directly to module global `name`.
@@ -3308,6 +3328,18 @@ impl Attributes {
         crate::heap::release_roots(roots);
     }
 
+    /// Detaches `obj.__dict__` (`del obj.__dict__`).
+    ///
+    /// The live mapping and every visible entry are dropped; reserved
+    /// (`\0`-prefixed) runtime entries and their GC edges stay. The next
+    /// `instance_dict` call materialises a fresh empty mapping, like CPython's
+    /// managed dict being re-created on demand after the deletion.
+    fn delete_live_dict(&self) {
+        let mut entries = self.lock();
+        entries.retain(|(name, _)| name.starts_with('\u{0}'));
+        self.live.store(0, std::sync::atomic::Ordering::Release);
+    }
+
     /// Refreshes the entries mirror from the live mapping so reflection
     /// (`dir`, `gc.get_objects`) sees direct `obj.__dict__` mutations.
     ///
@@ -3360,6 +3392,11 @@ pub(crate) struct ClassState {
     pub(crate) metaclass: i64,
     pub(crate) methods: Vec<(String, i64, MethodKind)>,
     pub(crate) attrs: Vec<(String, i64)>,
+    /// The frozen body namespace in publication order (attribute names in
+    /// the order the class statement evaluated them, followed by method names
+    /// the namespace did not already carry). Both the metaclass namespace and
+    /// `Cls.__dict__` iterate this one list, so their orders never diverge.
+    pub(crate) definition_order: Vec<String>,
     /// Attributes assigned through `Cls.name = value` after creation.
     pub(crate) overlay: Attributes,
     /// Names removed through `del Cls.name` after creation.
@@ -4608,6 +4645,20 @@ pub(crate) fn bigint_to_f64(n: &BigInt) -> Option<f64> {
     }
 }
 
+/// `n` as an `i128`, saturating at the `i128` bounds.
+///
+/// Sequence indexing only needs to compare an arbitrary-precision index with
+/// a length of at most `2^64 - 1`, so saturation past `i128::MAX` (or below
+/// `i128::MIN`) preserves the only observable fact: the index is outside any
+/// reachable position.
+pub(crate) fn bigint_to_i128_saturating(n: &BigInt) -> i128 {
+    i128::try_from(n.clone()).unwrap_or(if n.sign() == Sign::Minus {
+        i128::MIN
+    } else {
+        i128::MAX
+    })
+}
+
 /// Truncates a finite float toward zero into an exact integer.
 pub(crate) fn bigint_from_f64_trunc(f: f64) -> Option<BigInt> {
     BigInt::from_f64(f.trunc())
@@ -4948,12 +4999,24 @@ pub(crate) fn as_dict_view(v: i64) -> Option<&'static DictViewState> {
 }
 
 /// Borrows the payload of a `super` proxy.
+///
+/// A user class may derive from the native `super` class (`class mysuper(
+/// super)`), in which case its instances keep the created proxy in a reserved
+/// attribute; they behave like the proxy they wrap, while `type(x)` and
+/// `isinstance(x, mysuper)` keep the subclass identity.
 pub(crate) fn as_super(v: i64) -> Option<&'static SuperState> {
     if !is_heap(v) {
         return None;
     }
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
+    if obj.kind == KIND_INSTANCE {
+        if !class_carries_marker(instance_class_value(v)?, SUPER_CLASS_MARKER) {
+            return None;
+        }
+        let payload = instance_attr(v, SUPER_PAYLOAD_ATTR)?;
+        return as_super(payload);
+    }
     if obj.kind != KIND_SUPER {
         return None;
     }
@@ -5518,17 +5581,51 @@ pub(crate) fn class_own_lookup(class: i64, name: &str) -> Option<ClassEntry> {
 ///
 /// A class declared without a base (`class Sentinel:`) records no ancestors,
 /// so its linearization never reaches the cached `object` class — yet CPython
-/// still inherits `__setattr__`/`__getattribute__`/`__delattr__` from it, and
-/// `super().__setattr__(...)` inside such a class must resolve to the native
-/// slot. Only these three names fall back: `__init__`/`__new__` must keep
-/// their "absent means the default construction path" meaning.
+/// still inherits the whole `object` surface from it: the
+/// `__setattr__`/`__getattribute__`/`__delattr__` protocol *and* the default
+/// slots (`__reduce_ex__`, `__getstate__`, `__hash__`, `__eq__`, ...) that
+/// `copy`, `copyreg` and `pickle` probe through `getattr`.
+///
+/// Every other name falls back to `object`'s own namespace, including the
+/// constructor slots `__init__`/`__new__`: CPython exposes them as ordinary
+/// class attributes (`object.__init__`, `C.__init__` introspection), and the
+/// construction path recognises those cached entries as the *default* ones
+/// (see `is_object_init`/`is_object_new`) instead of relying on their absence
+/// from the lookup.
 fn object_protocol_slot(name: &str) -> Option<ClassEntry> {
-    match name {
-        "__setattr__" | "__getattribute__" | "__delattr__" => {
-            class_own_lookup(object_class(), name)
-        }
-        _ => None,
+    // Only the names `object` actually defines reach the cached class. This
+    // guard matters during a collection: `class_lookup` probes arbitrary
+    // names (notably `__del__` from the finalizer classifier), and
+    // materialising `object` then re-enters the heap bookkeeping that the
+    // collector already holds.
+    if !matches!(
+        name,
+        "__new__"
+            | "__init__"
+            | "__init_subclass__"
+            | "__str__"
+            | "__repr__"
+            | "__format__"
+            | "__eq__"
+            | "__ne__"
+            | "__lt__"
+            | "__le__"
+            | "__gt__"
+            | "__ge__"
+            | "__hash__"
+            | "__dir__"
+            | "__sizeof__"
+            | "__reduce_ex__"
+            | "__reduce__"
+            | "__getstate__"
+            | "__subclasshook__"
+            | "__getattribute__"
+            | "__setattr__"
+            | "__delattr__"
+    ) {
+        return None;
     }
+    class_own_lookup(object_class(), name)
 }
 
 /// Looks up `name` on `class` and its ancestors in C3 linearization order.
@@ -5621,7 +5718,7 @@ pub(crate) fn class_lookup_after_owner(
     // linearization (or is the receiver): CPython's `super()` starts after the
     // named class, and `object` has nothing after it.
     if class != object_class() && !state.mro.contains(&object_class()) {
-        return class_own_lookup(object_class(), name).map(|entry| (object_class(), entry));
+        return object_protocol_slot(name).map(|entry| (object_class(), entry));
     }
     object_protocol_slot(name).map(|entry| (object_class(), entry))
 }
@@ -5778,17 +5875,59 @@ pub(crate) fn class_delete_attr(class: i64, name: &str) -> bool {
     false
 }
 
+/// One ordered name list for a class body's frozen namespace.
+///
+/// The compiler hands the runtime the frozen attribute table and the method
+/// table separately; each keeps its own source order. This merges them into
+/// the single order both consumers use, resolving a name that appears in both
+/// tables in favour of the attribute the class statement inserted last.
+fn class_definition_order(
+    methods: &[(String, i64, MethodKind)],
+    attrs: &[(String, i64)],
+) -> Vec<String> {
+    let mut order: Vec<String> = Vec::with_capacity(methods.len() + attrs.len());
+    for (name, _) in attrs {
+        if !order.iter().any(|existing| existing == name) {
+            order.push(name.clone());
+        }
+    }
+    for (name, _, _) in methods {
+        if !order.iter().any(|existing| existing == name) {
+            order.push(name.clone());
+        }
+    }
+    order
+}
+
+/// Value the frozen namespace publishes for `name`: the attribute table wins
+/// over the method table because the class statement inserts it last.
+fn class_body_value(
+    name: &str,
+    methods: &[(String, i64, MethodKind)],
+    attrs: &[(String, i64)],
+) -> Option<i64> {
+    if let Some((_, value)) = attrs.iter().find(|(existing, _)| existing == name) {
+        return Some(*value);
+    }
+    methods
+        .iter()
+        .find(|(existing, _, _)| existing == name)
+        .map(|(_, function, _)| *function)
+}
+
 /// Snapshot of a class namespace for `Cls.__dict__`/`vars(Cls)`.
 ///
 /// Returns `(name, value)` pairs in definition order: the frozen body
 /// namespace first, then runtime assignments, with deleted names removed. The
-/// snapshot owns its names, so the caller may allocate afterwards.
+/// snapshot owns its names, so the caller may allocate afterwards. The frozen
+/// part iterates [`ClassState::definition_order`], the same list the metaclass
+/// namespace is built from, so the two views agree.
 pub(crate) fn class_namespace(class: i64) -> Vec<(String, i64)> {
     let Some(state) = as_class(class) else {
         return Vec::new();
     };
     let deleted = state.lock_deleted().clone();
-    let mut pairs: Vec<(String, i64)> = Vec::new();
+    let mut pairs: Vec<(String, i64)> = Vec::with_capacity(state.definition_order.len());
     let mut push = |name: &str, value: i64| {
         if deleted.iter().any(|existing| existing.as_str() == name) {
             return;
@@ -5799,11 +5938,14 @@ pub(crate) fn class_namespace(class: i64) -> Vec<(String, i64)> {
             pairs.push((name.to_string(), value));
         }
     };
-    for (name, value) in &state.attrs {
-        push(name, *value);
-    }
-    for (name, function, _) in &state.methods {
-        push(name, *function);
+    for name in &state.definition_order {
+        // `__classcell__` is dropped from the frozen namespace `type.__new__`
+        // stores, so a name in the publication order may no longer resolve.
+        if let Some(value) = state.attr(name) {
+            push(name, value);
+        } else if let Some((_, function)) = state.method(name) {
+            push(name, function);
+        }
     }
     for (name, value) in state.overlay.snapshot() {
         push(&name, value);
@@ -5865,9 +6007,10 @@ pub(crate) fn class_has_custom_new(class: i64) -> bool {
     !is_object_new(function)
 }
 
-/// The function value a class namespace resolves `__new__`/`__init__` to.
+/// The function value `class` resolves `__new__`/`__init__` to, following the
+/// base chain (and the implicit `object` fallback of a base-less class).
 fn class_slot_function(class: i64, name: &str) -> Option<i64> {
-    match class_own_lookup(class, name)? {
+    match class_lookup(class, name)? {
         ClassEntry::Method(_, function) => Some(function),
         ClassEntry::Attr(item) => Some(descriptor_target(item)),
     }
@@ -5931,6 +6074,19 @@ pub(crate) fn instance_set_dict(instance: i64, mapping: i64) -> bool {
         return false;
     }
     attrs.adopt_live_dict(instance, mapping);
+    true
+}
+
+/// `del obj.__dict__`: detaches the instance's live mapping (and its visible
+/// entries) while keeping reserved runtime attributes. A later
+/// [`instance_dict`] call lazily materialises a fresh empty mapping.
+///
+/// Returns `false` when `instance` has no instance attribute table.
+pub(crate) fn instance_delete_dict(instance: i64) -> bool {
+    let Some(attrs) = instance_attributes(instance) else {
+        return false;
+    };
+    attrs.delete_live_dict();
     true
 }
 
@@ -7274,12 +7430,25 @@ pub(crate) fn annotations_descriptor_new() -> i64 {
 }
 
 /// Borrows a built-in descriptor payload.
+///
+/// A user class may derive from the native `property` class (`class P(
+/// property)`); such an instance stores the property descriptor it represents
+/// in a reserved attribute and answers the descriptor protocol through it, so
+/// `p.fget`, `p.getter(...)`, `__set_name__`, `__doc__` and class-body use all
+/// keep working while `type(p)` is the subclass.
 pub(crate) fn as_descriptor(v: i64) -> Option<&'static DescriptorState> {
     if !is_heap(v) {
         return None;
     }
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
+    if obj.kind == KIND_INSTANCE {
+        if !class_carries_marker(instance_class_value(v)?, PROPERTY_CLASS_MARKER) {
+            return None;
+        }
+        let payload = instance_attr(v, PROPERTY_PAYLOAD_ATTR)?;
+        return as_descriptor(payload);
+    }
     if obj.kind != KIND_DESCRIPTOR {
         return None;
     }
@@ -7472,7 +7641,10 @@ pub(crate) fn builtin_type_name(v: i64) -> Option<&'static str> {
 /// Whether `builtin` spells one of Python's builtin types.
 ///
 /// The set matches [`normalize_class_base`]'s base spellings plus `bool`
-/// (a type, but final: it cannot be subclassed) and `memoryview`.
+/// (a type, but final: it cannot be subclassed) and `memoryview`. `property`,
+/// `enumerate` and `super` are real types in CPython and are subclassable, so
+/// their spellings resolve to cached native classes too (see the native class
+/// builders in this module).
 pub(crate) fn is_builtin_type(builtin: &hydro_ir::Builtin) -> bool {
     matches!(
         builtin,
@@ -7490,6 +7662,9 @@ pub(crate) fn is_builtin_type(builtin: &hydro_ir::Builtin) -> bool {
             | hydro_ir::Builtin::Range
             | hydro_ir::Builtin::MemoryView
             | hydro_ir::Builtin::Type
+            | hydro_ir::Builtin::Enumerate
+            | hydro_ir::Builtin::Property
+            | hydro_ir::Builtin::Super
     )
 }
 
@@ -7948,6 +8123,13 @@ fn create_class(
     keywords: &[(String, i64)],
 ) -> i64 {
     let metaclass = normalize_class_base(metaclass);
+    // Normalize every base here too: the class statement's namespace path and
+    // `type.__new__` reach this point with the source spelling of a builtin
+    // type (`class mysuper(super)`), which must resolve to the cached native
+    // class before validation and the C3 merge. Re-normalizing an already
+    // resolved class is a no-op.
+    let bases: Vec<i64> = bases.into_iter().map(normalize_class_base).collect();
+    let definition_order = class_definition_order(&methods, &attrs);
     for &base in &bases {
         if as_class(base).is_some() {
             continue;
@@ -8068,8 +8250,11 @@ fn create_class(
         && class_member(resolved, "__new__").is_some_and(|(_, function)| {
             !function_signature(function).is_empty() && function_full_entry(function) != 0
         });
+    // `object.__init__` is inherited by every metaclass now that the protocol
+    // slots are visible; it is the no-op default, not a hook the metaclass
+    // declares, so do not allocate the class-creation arguments for it.
     let init_hook = if run_hooks && resolved != NONE {
-        class_member(resolved, "__init__")
+        class_member(resolved, "__init__").filter(|(_, function)| !is_object_init(*function))
     } else {
         None
     };
@@ -8108,17 +8293,15 @@ fn create_class(
         dict_new(Vec::new())
     };
     let namespace_root = crate::heap::root_values(&[namespace]);
-    for (method_name, function, _) in &methods {
-        let key = str_alloc(method_name.clone());
-        crate::container::subscript_set(namespace, key, *function);
-        if crate::exc::pending() {
-            crate::heap::release_roots(namespace_root);
-            return NONE;
-        }
-    }
-    for (attr_name, value) in &attrs {
-        let key = str_alloc(attr_name.clone());
-        crate::container::subscript_set(namespace, key, *value);
+    // Publish the frozen body in the single definition order shared with
+    // `Cls.__dict__`; an attribute wins over a same-named method because the
+    // class statement inserted it last.
+    for body_name in &definition_order {
+        let Some(value) = class_body_value(body_name, &methods, &attrs) else {
+            continue;
+        };
+        let key = str_alloc(body_name.clone());
+        crate::container::subscript_set(namespace, key, value);
         if crate::exc::pending() {
             crate::heap::release_roots(namespace_root);
             return NONE;
@@ -8174,6 +8357,7 @@ fn create_class(
             class_attrs,
             slots,
             has_dict,
+            definition_order,
         );
         if let Some(cell) = class_cell {
             cell_set(cell, created);
@@ -8560,6 +8744,7 @@ fn allocate_class(
     attrs: Vec<(String, i64)>,
     slots: Vec<String>,
     has_dict: bool,
+    definition_order: Vec<String>,
 ) -> i64 {
     let class = alloc(
         KIND_CLASS,
@@ -8571,6 +8756,7 @@ fn allocate_class(
             metaclass,
             methods,
             attrs,
+            definition_order,
             overlay: Attributes::new(),
             deleted: Mutex::new(Vec::new()),
             slots,
@@ -9645,6 +9831,22 @@ pub(crate) fn function_name(function: i64) -> String {
     }
 }
 
+/// Owner spelling for a partial's first bound operand: the class itself, or
+/// the class of an instance receiver.
+fn bound_receiver_owner(value: i64) -> Option<String> {
+    if as_class(value).is_some() {
+        return class_qualname(value)
+            .map(str::to_string)
+            .or_else(|| builtin_type_name(value).map(str::to_string));
+    }
+    if as_instance(value).is_some() {
+        return instance_class_value(value)
+            .and_then(class_qualname)
+            .map(str::to_string);
+    }
+    None
+}
+
 /// The Python-visible qualified name of a function value.
 ///
 /// An assigned `__qualname__` wins. Otherwise the lexical name captured at
@@ -9690,20 +9892,67 @@ pub(crate) fn function_qualname(function: i64) -> String {
         }
         return qualified;
     }
-    let (assigned, definition) = {
-        let state = func.metadata.lock();
-        (state.qualname.clone(), state.definition_qualname.clone())
-    };
-    if let Some(qualified) = assigned {
-        return qualified;
-    }
-    if let Some(qualified) = definition {
-        if qualified.contains("<locals>") && function_is_module_global(function, &func.name) {
+    if let FunctionBody::Partial {
+        function: target,
+        args,
+        ..
+    } = &func.body
+    {
+        if let Some(assigned) = func.metadata.lock().qualname.clone() {
+            return assigned;
+        }
+        let forwarded = function_qualname(*target);
+        // A Python-defined target already carries the class-qualified name the
+        // enclosing `class` statement installed; a native/bound-method target
+        // does not, so fill in the owner the partial binds.
+        let target_is_native = as_function(*target).is_some_and(|target| {
+            matches!(
+                &target.body,
+                FunctionBody::BoundMethod { .. }
+                    | FunctionBody::Native { .. }
+                    | FunctionBody::Builtin(_)
+            )
+        });
+        if forwarded.is_empty() {
             return func.name.clone();
         }
-        return qualified;
+        let Some(owner) = args.first().and_then(|bound| bound_receiver_owner(*bound)) else {
+            return forwarded;
+        };
+        if forwarded.starts_with(&format!("{owner}.")) {
+            return forwarded;
+        }
+        // A Python-defined target keeps its own (possibly bare) qualname: the
+        // enclosing class statement is the authority for its spelling.
+        if !target_is_native && !forwarded.contains('.') {
+            return forwarded;
+        }
+        // A target that is a native method may be recorded against a private
+        // receiver class (`dict.fromkeys` lives on the unbound dict-method
+        // class); keep only its leaf name.
+        let leaf = if target_is_native || forwarded.contains('.') {
+            forwarded.rsplit('.').next().unwrap_or(forwarded.as_str())
+        } else {
+            forwarded.as_str()
+        };
+        let leaf = if leaf.is_empty() { &func.name } else { leaf };
+        format!("{owner}.{leaf}")
+    } else {
+        let (assigned, definition) = {
+            let state = func.metadata.lock();
+            (state.qualname.clone(), state.definition_qualname.clone())
+        };
+        if let Some(qualified) = assigned {
+            return qualified;
+        }
+        if let Some(qualified) = definition {
+            if qualified.contains("<locals>") && function_is_module_global(function, &func.name) {
+                return func.name.clone();
+            }
+            return qualified;
+        }
+        func.name.clone()
     }
-    func.name.clone()
 }
 
 /// The `__doc__` slot: `None` when the program has not assigned a docstring.
@@ -10834,11 +11083,15 @@ pub(crate) fn csv_writer_new(file: i64, fieldnames: Option<Vec<String>>) -> i64 
 
 // Python-visible semantics
 
-/// Number of values in `range(start, stop, step)`, saturating at `i64::MAX`.
+/// Exact number of values in `range(start, stop, step)`.
 ///
-/// The computation is done in `i128` so no intermediate can overflow; a
-/// degenerate `step == 0` is treated as an empty range.
-pub(crate) fn range_len(start: i64, stop: i64, step: i64) -> i64 {
+/// `i64` bounds allow a length up to `2^64 - 1` (`range(i64::MIN,
+/// i64::MAX)`), which `i64` cannot represent. The computation is done in
+/// `i128` so no intermediate can overflow; a degenerate `step == 0` is
+/// treated as an empty range. Use this when the exact count is observable —
+/// `len()` overflow, indexing/slicing, reversed iteration and range equality
+/// — and [`range_len`] when a clamped hint is enough.
+pub(crate) fn range_length_u128(start: i64, stop: i64, step: i64) -> u128 {
     if step == 0 {
         return 0;
     }
@@ -10854,7 +11107,27 @@ pub(crate) fn range_len(start: i64, stop: i64, step: i64) -> i64 {
     } else {
         (start - stop + (-step) - 1) / (-step)
     };
-    i64::try_from(length).unwrap_or(i64::MAX)
+    // A length is non-negative, so the `i128 -> u128` cast cannot wrap.
+    length as u128
+}
+
+/// Number of values in `range(start, stop, step)`, saturating at `i64::MAX`.
+///
+/// This is the historical length view used where Python's `__len__` protocol
+/// cannot represent the value either; see [`range_length_u128`] for the exact
+/// count.
+pub(crate) fn range_len(start: i64, stop: i64, step: i64) -> i64 {
+    i64::try_from(range_length_u128(start, stop, step)).unwrap_or(i64::MAX)
+}
+
+/// Whether `v` is an exact `int`, including `bool`.
+///
+/// CPython's `range.__contains__`/`count`/`index` take the arithmetic
+/// membership path only for exact `PyLong`s; every other object (a float, an
+/// `int` subclass instance, `test.support.ALWAYS_EQ`) is compared
+/// element-wise so its own `__eq__` decides.
+pub(crate) fn is_exact_integer(v: i64) -> bool {
+    is_int(v) || v == TRUE || v == FALSE
 }
 
 /// The `index`-th value of `range(start, stop, step)`, or `None` when the
@@ -11093,6 +11366,17 @@ pub(crate) fn native_class(name: &str) -> i64 {
             Vec::new(),
             Vec::new(),
         )
+    } else if name == "property" {
+        // `type(property(...))`, the base of `class P(property)` and the
+        // `builtins.property` spelling share this class.
+        property_native_class()
+    } else if name == "enumerate" {
+        // The base of `class MyEnum(enumerate)`; its subclass instances carry
+        // the enumerate state and iterate/next through native slots.
+        enumerate_native_class()
+    } else if name == "super" {
+        // The base of `class mysuper(super)`.
+        super_native_class()
     } else {
         class_new(name.to_string(), NONE, Vec::new())
     };
@@ -11140,6 +11424,23 @@ const SCALAR_CLASS_MARKER: &str = "\u{0}hydro_native_scalar";
 /// user subclass, which inherits no own attributes), so a frozen set is
 /// recognized from the class payload alone rather than a thread-local cache.
 const FROZENSET_CLASS_MARKER: &str = "\u{0}hydro_native_frozenset";
+/// Reserved instance attribute holding the property descriptor payload of a
+/// `property` subclass instance (`class P(property)`). Invisible to Python
+/// attribute access and traced by the collector like any other instance edge.
+const PROPERTY_PAYLOAD_ATTR: &str = "\u{0}hydro_property_payload";
+/// Reserved instance attribute holding the super-proxy payload of a `super`
+/// subclass instance (`class mysuper(super)`).
+const SUPER_PAYLOAD_ATTR: &str = "\u{0}hydro_super_payload";
+/// Reserved instance attributes of an `enumerate` (subclass) instance: the
+/// secondary iterator and the next index to report.
+const ENUMERATE_SOURCE_ATTR: &str = "\u{0}hydro_enumerate_source";
+const ENUMERATE_INDEX_ATTR: &str = "\u{0}hydro_enumerate_index";
+/// Marker attribute carried by the native `property`/`super` classes (and
+/// inherited by their subclasses), so the descriptor/super unwrapping in
+/// [`as_descriptor`]/[`as_super`] only locks the attribute table for the rare
+/// instance subclasses instead of every ordinary object.
+const PROPERTY_CLASS_MARKER: &str = "\u{0}hydro_native_property";
+const SUPER_CLASS_MARKER: &str = "\u{0}hydro_native_super";
 
 /// The native `dict` class, as `type({})` reports it.
 pub(crate) fn dict_class() -> i64 {
@@ -11479,6 +11780,501 @@ fn container_native_class(name: &str) -> i64 {
     class
 }
 
+// -------------------------------------------------------------------------
+// Native `property` / `enumerate` / `super` classes
+// -------------------------------------------------------------------------
+//
+// CPython's `property`, `enumerate` and `super` are real types: they can be
+// subclassed (`class MyEnum(enumerate)`, `class P(property)`,
+// `class mysuper(super)`) and their subclass instances still behave like the
+// builtin objects. Hydro has no dedicated object kinds for them, so a
+// subclass instance carries the builtin payload of its base in a reserved
+// attribute: a `property` descriptor, a `super` proxy, or the enumerate state
+// (secondary iterator plus next index). [`as_descriptor`] and [`as_super`]
+// unwrap it, so the whole descriptor/super protocol keeps working while
+// `type(x)` reports the user class.
+//
+// The classes are built here (not in `builtins`) because they are cached
+// native classes: `type(property(...))`, class-statement bases and the
+// `builtins` spellings must all resolve to one class object per heap
+// generation.
+
+/// Whether `class` or one of its ancestors carries the own class attribute
+/// `marker`.
+///
+/// Used to recognise the native-class subclass instances that unwrap a
+/// builtin payload, without paying an attribute-table lock on every ordinary
+/// instance.
+fn class_carries_marker(class: i64, marker: &str) -> bool {
+    let Some(state) = as_class(class) else {
+        return false;
+    };
+    if state.attr(marker).is_some() {
+        return true;
+    }
+    state
+        .mro
+        .iter()
+        .any(|&ancestor| as_class(ancestor).is_some_and(|state| state.attr(marker).is_some()))
+}
+
+/// Python-visible class operand of a native constructor slot: a class value or
+/// the builtin function value that names the same type.
+fn class_operand(v: i64) -> Option<i64> {
+    if as_class(v).is_some() {
+        Some(v)
+    } else {
+        builtin_type_class(v)
+    }
+}
+
+/// One native method value for a cached class: a wrapper entry with the full
+/// parameter metadata so the shared binder fills defaults and keywords and
+/// `call_user_method` (used by class instantiation and `iter`/`next`) reaches
+/// [`function_set_full_entry`].
+fn native_signature_method(
+    name: &str,
+    entry: extern "C" fn(*const i64) -> i64,
+    signature: Vec<ParamMeta>,
+) -> i64 {
+    let arity = signature.len();
+    let function = function_new(entry as *const () as usize, arity, name.to_string());
+    function_set_signature(function, signature);
+    function_set_full_entry(function, entry as *const () as usize);
+    function
+}
+
+fn param(name: &str) -> ParamMeta {
+    ParamMeta {
+        name: name.to_string(),
+        kind: ParamKind::Positional,
+        default: None,
+    }
+}
+
+fn default_param(name: &str, default: i64) -> ParamMeta {
+    ParamMeta {
+        name: name.to_string(),
+        kind: ParamKind::Positional,
+        default: Some(default),
+    }
+}
+
+/// `property` subclass instance payload and its installation helper.
+fn set_property_payload(instance: i64, payload: i64) {
+    let roots = crate::heap::root_values(&[instance, payload]);
+    instance_setattr(instance, PROPERTY_PAYLOAD_ATTR.to_string(), payload);
+    crate::heap::release_roots(roots);
+}
+
+/// `enumerate` subclass instance state (secondary iterator, next index).
+fn enumerate_state(instance: i64) -> Option<(i64, i64)> {
+    let source = instance_attr(instance, ENUMERATE_SOURCE_ATTR)?;
+    let index = instance_attr(instance, ENUMERATE_INDEX_ATTR)?;
+    Some((source, index))
+}
+
+fn set_enumerate_state(instance: i64, source: i64, index: i64) {
+    let roots = crate::heap::root_values(&[instance, source, index]);
+    instance_setattr(instance, ENUMERATE_SOURCE_ATTR.to_string(), source);
+    instance_setattr(instance, ENUMERATE_INDEX_ATTR.to_string(), index);
+    crate::heap::release_roots(roots);
+}
+
+/// `PyNumber_Index`-style conversion of the `start` argument.
+fn enumerate_start_value(v: i64) -> Option<i64> {
+    if let Some(i) = as_integer(v) {
+        return Some(crate::ops::int_result(i));
+    }
+    if as_bigint(v).is_some() {
+        return Some(v);
+    }
+    match crate::container::index_or_none(v) {
+        Some(i) => Some(crate::ops::int_result(i)),
+        None => {
+            if crate::exc::pending() {
+                return None;
+            }
+            crate::exc::raise_with_message(
+                crate::exc::TYPE_ERROR,
+                &format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    type_name_of(v)
+                ),
+            );
+            None
+        }
+    }
+}
+
+/// `property.__new__(cls)`: an instance of `cls` representing a blank
+/// property descriptor. The constructor body (`__init__`) fills the payload
+/// when the class call runs; a direct `__new__` call leaves it blank, exactly
+/// like CPython's `property.__new__(pro)`.
+extern "C" fn property_new_entry(argv: *const i64) -> i64 {
+    let cls = unsafe { *argv };
+    let native = native_class("property");
+    let Some(class) = class_operand(cls) else {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            &format!(
+                "property.__new__() argument 1 must be a type, not '{}'",
+                type_name_of(cls)
+            ),
+        );
+    };
+    if class != native && !class_mro(class).contains(&native) {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            &format!(
+                "property.__new__({}): {} is not a subtype of property",
+                class_display_name(class).unwrap_or("type"),
+                class_display_name(class).unwrap_or("type")
+            ),
+        );
+    }
+    let payload = property_new(NONE, NONE, NONE);
+    let roots = crate::heap::root_values(std::slice::from_ref(&payload));
+    let instance = instance_new(class);
+    set_property_payload(instance, payload);
+    crate::heap::release_roots(roots);
+    instance
+}
+
+/// `property.__init__(self, fget=None, fset=None, fdel=None, doc=None)` of a
+/// `property` subclass instance: stores the descriptor payload (and the
+/// explicit doc string) on the existing instance.
+extern "C" fn property_init_entry(argv: *const i64) -> i64 {
+    let slots = unsafe { std::slice::from_raw_parts(argv, 5) };
+    let (this, fget, fset, fdel, doc) = (slots[0], slots[1], slots[2], slots[3], slots[4]);
+    let payload = property_new(fget, fset, fdel);
+    let roots = crate::heap::root_values(&[payload, doc]);
+    if doc != NONE {
+        if let Some(state) = as_descriptor(payload) {
+            state.set_attr(payload, "__doc__".to_string(), doc);
+        }
+    }
+    set_property_payload(this, payload);
+    crate::heap::release_roots(roots);
+    NONE
+}
+
+/// `property.__set_name__(owner, name)` of a `property` subclass instance.
+///
+/// The class allocator probes the *subclass* namespace for a `__set_name__`
+/// method (`_PyObject_LookupSpecial` on the type), so the native property
+/// class declares the slot; the actual call is intercepted by the descriptor
+/// dispatch ([`as_descriptor`] unwraps the payload) exactly like a plain
+/// `property` value.
+extern "C" fn property_set_name_entry(argv: *const i64) -> i64 {
+    let slots = unsafe { std::slice::from_raw_parts(argv, 3) };
+    let (this, owner, name) = (slots[0], slots[1], slots[2]);
+    if as_str(name).is_none() {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            "attribute name must be string",
+        );
+    }
+    if let Some(state) = as_descriptor(this) {
+        state.set_attr(this, "__name__".to_string(), name);
+    }
+    crate::modules::abc::materialize_abstract_methods(owner);
+    NONE
+}
+
+/// `super.__init__(self, type, object=...)` of a `super` subclass instance:
+/// validates the operands like the two-argument builtin and stores the proxy.
+///
+/// The `type` operand accepts the builtin spellings (`int`, `list`, ...) the
+/// same way `builtins::super_two_arg` does, and the `object`
+/// operand accepts any value whose type is a subtype of `type` (CPython's
+/// `supercheck` uses `Py_TYPE(object)`, so `super.__init__(sp, int, 0)` is
+/// valid even though the payload is a scalar, not a class instance).
+extern "C" fn super_init_entry(argv: *const i64) -> i64 {
+    let slots = unsafe { std::slice::from_raw_parts(argv, 3) };
+    let (this, cls, object) = (slots[0], slots[1], slots[2]);
+    let Some(class) = class_operand(normalize_class_base(cls)) else {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            &format!(
+                "super() argument 1 must be a type, not '{}'",
+                type_name(cls)
+            ),
+        );
+    };
+    let proxy = if object == NONE {
+        super_new(class, NONE)
+    } else {
+        // A class operand starts the search at itself; a builtin type spelling
+        // denotes the same class; every other value reports `Py_TYPE(object)`.
+        let start = match instance_class_value(object) {
+            Some(start) => start,
+            None if as_class(object).is_some() => object,
+            None => builtin_type_class(object).unwrap_or_else(|| type_class(object)),
+        };
+        if as_class(start).is_none() || !class_mro(start).contains(&class) {
+            return crate::exc::raise_with_message(
+                crate::exc::TYPE_ERROR,
+                "super(type, obj): obj must be an instance or subtype of type",
+            );
+        }
+        super_new(class, object)
+    };
+    let roots = crate::heap::root_values(&[this, proxy]);
+    instance_setattr(this, SUPER_PAYLOAD_ATTR.to_string(), proxy);
+    crate::heap::release_roots(roots);
+    NONE
+}
+
+/// `enumerate.__new__(cls, iterable, start=0)`: allocates a subclass instance
+/// carrying the secondary iterator and the next index.
+extern "C" fn enumerate_new_entry(argv: *const i64) -> i64 {
+    let slots = unsafe { std::slice::from_raw_parts(argv, 3) };
+    let (cls, iterable, start) = (slots[0], slots[1], slots[2]);
+    let Some(class) = class_operand(cls) else {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            &format!(
+                "enumerate.__new__() argument 1 must be a type, not '{}'",
+                type_name_of(cls)
+            ),
+        );
+    };
+    let source = crate::iter::iter_new(iterable);
+    if crate::exc::pending() {
+        return NONE;
+    }
+    let source_root = crate::heap::root_values(std::slice::from_ref(&source));
+    let Some(index) = enumerate_start_value(start) else {
+        crate::heap::release_roots(source_root);
+        return NONE;
+    };
+    let roots = crate::heap::root_values(&[source, index]);
+    let instance = instance_new(class);
+    set_enumerate_state(instance, source, index);
+    crate::heap::release_roots(roots);
+    crate::heap::release_roots(source_root);
+    instance
+}
+
+/// `enumerate.__init__(self, iterable, start=0)` for subclass construction.
+extern "C" fn enumerate_init_entry(argv: *const i64) -> i64 {
+    let slots = unsafe { std::slice::from_raw_parts(argv, 3) };
+    let (this, iterable, start) = (slots[0], slots[1], slots[2]);
+    let source = crate::iter::iter_new(iterable);
+    if crate::exc::pending() {
+        return NONE;
+    }
+    let source_root = crate::heap::root_values(std::slice::from_ref(&source));
+    let Some(index) = enumerate_start_value(start) else {
+        crate::heap::release_roots(source_root);
+        return NONE;
+    };
+    set_enumerate_state(this, source, index);
+    crate::heap::release_roots(source_root);
+    NONE
+}
+
+/// `enumerate.__iter__`: the object is its own iterator.
+extern "C" fn enumerate_iter_entry(argv: *const i64) -> i64 {
+    unsafe { *argv }
+}
+
+/// `enumerate.__next__`: `(index, next(source))`, then advance the index.
+extern "C" fn enumerate_next_entry(argv: *const i64) -> i64 {
+    let this = unsafe { *argv };
+    let Some((source, index)) = enumerate_state(this) else {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            "'enumerate' object is not initialized",
+        );
+    };
+    let roots = crate::heap::root_values(&[this, source, index]);
+    let mut item = NONE;
+    let produced = crate::iter::iter_next(source, &mut item);
+    if crate::exc::pending() {
+        crate::heap::release_roots(roots);
+        return NONE;
+    }
+    if produced == 0 {
+        crate::heap::release_roots(roots);
+        return crate::exc::raise_stop_iteration(NONE);
+    }
+    let item_root = crate::heap::root_values(&[item]);
+    let pair = tuple_new(vec![index, item]);
+    crate::heap::push_scoped_root(pair);
+    crate::heap::release_roots(item_root);
+    let next = crate::ops::binop(crate::ops::OP_ADD, index, crate::ops::int_result(1));
+    if crate::exc::pending() {
+        crate::heap::release_roots(roots);
+        return NONE;
+    }
+    set_enumerate_state(this, source, next);
+    crate::heap::release_roots(roots);
+    pair
+}
+
+/// `enumerate.__length_hint__`: the remaining count of the secondary iterator
+/// (CPython's enumerate has no slot, but the count is well-defined and lets
+/// `operator.length_hint` avoid over-allocating).
+extern "C" fn enumerate_length_hint_entry(argv: *const i64) -> i64 {
+    let this = unsafe { *argv };
+    let Some((source, _)) = enumerate_state(this) else {
+        return crate::ops::int_result(0);
+    };
+    match crate::iter::length_hint(source) {
+        Some(hint) => match i64::try_from(hint) {
+            Ok(hint) => crate::ops::int_result(hint),
+            Err(_) => bigint_new(BigInt::from(hint)),
+        },
+        None => crate::ops::int_result(0),
+    }
+}
+
+/// `enumerate.__reduce__`: `(type(self), (secondary_iterator, next_index))`.
+extern "C" fn enumerate_reduce_entry(argv: *const i64) -> i64 {
+    let this = unsafe { *argv };
+    let Some(class) = instance_class_value(this) else {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            "'enumerate' object is not initialized",
+        );
+    };
+    let Some((source, index)) = enumerate_state(this) else {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            "'enumerate' object is not initialized",
+        );
+    };
+    let roots = crate::heap::root_values(&[this, source, index]);
+    let state = tuple_new(vec![source, index]);
+    crate::heap::push_scoped_root(state);
+    let result = tuple_new(vec![class, state]);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// Native `property` class: the base for `class P(property)`.
+fn property_native_class() -> i64 {
+    let new = native_signature_method("property.__new__", property_new_entry, vec![param("cls")]);
+    let init = native_signature_method(
+        "property.__init__",
+        property_init_entry,
+        vec![
+            param("self"),
+            default_param("fget", NONE),
+            default_param("fset", NONE),
+            default_param("fdel", NONE),
+            default_param("doc", NONE),
+        ],
+    );
+    let set_name = native_signature_method(
+        "property.__set_name__",
+        property_set_name_entry,
+        vec![param("self"), param("owner"), param("name")],
+    );
+    let methods = vec![
+        ("__new__".to_string(), new, MethodKind::Staticmethod),
+        ("__init__".to_string(), init, MethodKind::Normal),
+        ("__set_name__".to_string(), set_name, MethodKind::Normal),
+    ];
+    let root = crate::heap::root_values(&[new, init, set_name]);
+    let class = class_new_multi(
+        "property".to_string(),
+        vec![object_class()],
+        NONE,
+        methods,
+        vec![(PROPERTY_CLASS_MARKER.to_string(), TRUE)],
+    );
+    crate::heap::release_roots(root);
+    class
+}
+
+/// Native `enumerate` class: the base for `class MyEnum(enumerate)`.
+fn enumerate_native_class() -> i64 {
+    let new = native_signature_method(
+        "enumerate.__new__",
+        enumerate_new_entry,
+        vec![
+            param("cls"),
+            param("iterable"),
+            default_param("start", crate::ops::int_result(0)),
+        ],
+    );
+    let init = native_signature_method(
+        "enumerate.__init__",
+        enumerate_init_entry,
+        vec![
+            param("self"),
+            param("iterable"),
+            default_param("start", crate::ops::int_result(0)),
+        ],
+    );
+    let iter = native_signature_method(
+        "enumerate.__iter__",
+        enumerate_iter_entry,
+        vec![param("self")],
+    );
+    let next = native_signature_method(
+        "enumerate.__next__",
+        enumerate_next_entry,
+        vec![param("self")],
+    );
+    let length_hint = native_signature_method(
+        "enumerate.__length_hint__",
+        enumerate_length_hint_entry,
+        vec![param("self")],
+    );
+    let reduce = native_signature_method(
+        "enumerate.__reduce__",
+        enumerate_reduce_entry,
+        vec![param("self")],
+    );
+    let values = [new, init, iter, next, length_hint, reduce];
+    let methods = vec![
+        ("__new__".to_string(), new, MethodKind::Staticmethod),
+        ("__init__".to_string(), init, MethodKind::Normal),
+        ("__iter__".to_string(), iter, MethodKind::Normal),
+        ("__next__".to_string(), next, MethodKind::Normal),
+        (
+            "__length_hint__".to_string(),
+            length_hint,
+            MethodKind::Normal,
+        ),
+        ("__reduce__".to_string(), reduce, MethodKind::Normal),
+    ];
+    let root = crate::heap::root_values(&values);
+    let class = class_new_multi(
+        "enumerate".to_string(),
+        vec![object_class()],
+        NONE,
+        methods,
+        Vec::new(),
+    );
+    crate::heap::release_roots(root);
+    class
+}
+
+/// Native `super` class: the base for `class mysuper(super)`.
+fn super_native_class() -> i64 {
+    let init = native_signature_method(
+        "super.__init__",
+        super_init_entry,
+        vec![param("self"), param("type"), default_param("object", NONE)],
+    );
+    let methods = vec![("__init__".to_string(), init, MethodKind::Normal)];
+    let root = crate::heap::root_values(&[init]);
+    let class = class_new_multi(
+        "super".to_string(),
+        vec![object_class()],
+        NONE,
+        methods,
+        vec![(SUPER_CLASS_MARKER.to_string(), TRUE)],
+    );
+    crate::heap::release_roots(root);
+    class
+}
+
 /// Field names CPython's code objects expose, in `dir()` order.
 ///
 /// `unittest.mock`'s `AsyncMockMixin` derives its fake `__code__` from
@@ -11523,6 +12319,16 @@ fn code_native_class() -> i64 {
     let class = class_new_full("code".to_string(), NONE, methods, attrs);
     crate::heap::release_roots(root);
     class
+}
+
+/// `object.__lt__`/`__le__`/`__gt__`/`__ge__`: CPython's `object_richcompare`
+/// leaves every ordering operator to the reflected operand by returning
+/// `NotImplemented`. The runtime's rich-comparison dispatch models that default
+/// itself (an `object`-owned slot counts as absent), but the slot wrappers
+/// still have to exist and be callable: `object.__lt__`, `obj.__lt__` and a
+/// subclass's inherited lookup (`test_class`'s predefined-attribute check).
+extern "C" fn object_ordering_not_implemented_entry(_argv: *const i64) -> i64 {
+    NOT_IMPLEMENTED
 }
 
 /// Native `object` class with the universal dunder surface CPython's
@@ -11589,6 +12395,42 @@ fn object_native_class() -> i64 {
         (
             "__ne__".to_string(),
             native_function_new("builtins", "__object_ne__", usize::MAX),
+            MethodKind::Normal,
+        ),
+        (
+            "__lt__".to_string(),
+            function_new(
+                object_ordering_not_implemented_entry as *const () as usize,
+                2,
+                "__lt__".to_string(),
+            ),
+            MethodKind::Normal,
+        ),
+        (
+            "__le__".to_string(),
+            function_new(
+                object_ordering_not_implemented_entry as *const () as usize,
+                2,
+                "__le__".to_string(),
+            ),
+            MethodKind::Normal,
+        ),
+        (
+            "__gt__".to_string(),
+            function_new(
+                object_ordering_not_implemented_entry as *const () as usize,
+                2,
+                "__gt__".to_string(),
+            ),
+            MethodKind::Normal,
+        ),
+        (
+            "__ge__".to_string(),
+            function_new(
+                object_ordering_not_implemented_entry as *const () as usize,
+                2,
+                "__ge__".to_string(),
+            ),
             MethodKind::Normal,
         ),
         (
@@ -11933,12 +12775,26 @@ pub(crate) fn partial_class() -> i64 {
 /// `type(value)`: the class object for instances, otherwise a cached native
 /// class named after the value's runtime type. `type` itself maps to a cached
 /// class object named `type`.
-/// `type(value)` under Hydro's model: scalar/container types use the same
-/// canonical builtin value as their source spelling, so `type(1) is int`.
+///
+/// CPython's `type(x)` is always a real class: `type([])` is the `list` class,
+/// not the builtin function that source code names. The runtime has both
+/// spellings, so this returns the cached native class; `is` and `==` coalesce
+/// the two spellings by type name ([`builtin_type_token`]), keeping
+/// `type([]) is list` and dict dispatch tables keyed by the source spelling
+/// working.
 pub(crate) fn type_reference(v: i64) -> i64 {
-    if let Some(builtin) = hydro_ir::Builtin::from_name(&type_name_of(v)) {
+    // Instances (including scalar/container subclass instances and frozen
+    // sets) already report their real class; a user class named after a
+    // builtin must not resolve to the native type.
+    let named = (as_instance(v).is_none()
+        && as_class(v).is_none()
+        && as_exc_instance(v).is_none()
+        && as_file(v).is_none())
+    .then(|| hydro_ir::Builtin::from_name(&type_name_of(v)))
+    .flatten();
+    if let Some(builtin) = named {
         if is_builtin_type(&builtin) && !matches!(builtin, hydro_ir::Builtin::Type) {
-            return builtin_function_new(builtin);
+            return native_class(builtin.name());
         }
     }
     type_class(v)
@@ -13868,5 +14724,395 @@ mod tests {
             as_class(fresh).map(|state| state.name.as_str()),
             Some("int")
         );
+    }
+
+    /// A base-less class (`class C:`) has an empty linearization, but CPython
+    /// still inherits the whole `object` surface, which `copy`/`copyreg`/
+    /// `pickle` probe through `getattr`, including the constructor slots that
+    /// the class-call default path recognises as `object.__init__`/`__new__`.
+    #[test]
+    fn base_less_classes_inherit_object_slots() {
+        crate::exc::init();
+        let class = class_new("BaseLess".to_string(), NONE, Vec::new());
+        assert!(as_class(class)
+            .map(|state| state.mro.is_empty())
+            .unwrap_or(false));
+        for name in [
+            "__reduce_ex__",
+            "__reduce__",
+            "__getstate__",
+            "__setattr__",
+            "__getattribute__",
+            "__delattr__",
+            "__eq__",
+            "__hash__",
+        ] {
+            assert!(class_lookup(class, name).is_some(), "missing {name}");
+            assert_eq!(
+                class_lookup_owner(class, name),
+                Some(object_class()),
+                "wrong owner for {name}"
+            );
+        }
+        // The constructor slots are ordinary inherited attributes. They keep
+        // pointing at the cached `object` wrappers so the class-call default
+        // path recognises them as `object.__init__`/`object.__new__`.
+        assert!(class_lookup(class, "__init__").is_some());
+        assert!(class_lookup(class, "__new__").is_some());
+        assert_eq!(class_lookup_owner(class, "__init__"), Some(object_class()));
+        assert_eq!(class_lookup_owner(class, "__new__"), Some(object_class()));
+        assert!(is_object_init(
+            class_slot_function(class, "__init__").expect("inherited __init__")
+        ));
+        assert!(is_object_new(
+            class_slot_function(class, "__new__").expect("inherited __new__")
+        ));
+        // `super()` after the base-less class still reaches `object`'s slots,
+        // including the constructors.
+        assert!(class_lookup_after(class, class, "__init__").is_some());
+    }
+
+    /// `property`, `enumerate` and `super` are real, subclassable types: their
+    /// builtin spellings resolve to the cached native class.
+    #[test]
+    fn builtin_type_spellings_resolve_to_native_classes() {
+        crate::exc::init();
+        for builtin in [
+            hydro_ir::Builtin::Property,
+            hydro_ir::Builtin::Enumerate,
+            hydro_ir::Builtin::Super,
+        ] {
+            let spelling = builtin_function_new(builtin);
+            let class = native_class(builtin.name());
+            assert_eq!(builtin_type_class(spelling), Some(class));
+            assert_eq!(builtin_type_token(spelling), Some(builtin.name()));
+            assert!(is_cached_type_class(class));
+            assert_eq!(class_display_name(class), Some(builtin.name()));
+        }
+    }
+
+    /// `type(x)` returns a real class for builtin values (`type([])` is the
+    /// `list` class, not the builtin function spelling).
+    #[test]
+    fn type_reference_returns_cached_native_classes() {
+        crate::exc::init();
+        assert_eq!(type_reference(list_new(Vec::new())), native_class("list"));
+        assert_eq!(
+            type_reference(encode_int(1).expect("representable")),
+            native_class("int")
+        );
+        assert_eq!(type_reference(str_from_bytes(b"x")), native_class("str"));
+        assert_eq!(type_reference(dict_new(Vec::new())), native_class("dict"));
+        let frozen = frozenset_from_set(set_new(vec![encode_int(1).unwrap()]));
+        assert_eq!(type_reference(frozen), frozenset_class());
+    }
+
+    extern "C" fn test_getter_entry(_argv: *const i64) -> i64 {
+        encode_int(1).expect("representable")
+    }
+
+    /// `class P(property)` constructs instances that hold the descriptor
+    /// payload and still answer the descriptor surface.
+    #[test]
+    fn property_subclass_instances_hold_the_descriptor_payload() {
+        crate::exc::init();
+        let native = native_class("property");
+        let subclass = class_new_multi(
+            "PropertySub".to_string(),
+            vec![native],
+            NONE,
+            Vec::new(),
+            Vec::new(),
+        );
+        let getter = function_new(
+            test_getter_entry as *const () as usize,
+            1,
+            "getter".to_string(),
+        );
+        let doc = str_from_bytes(b"getter doc");
+        let args = [getter, NONE, NONE, doc];
+        let instance = crate::core::builtins::call(subclass, args.len(), args.as_ptr());
+        assert!(!crate::exc::pending());
+        assert_eq!(instance_class_value(instance), Some(subclass));
+        let state = as_descriptor(instance).expect("descriptor payload");
+        assert_eq!(state.fget(), getter);
+        assert_eq!(state.attr("__doc__"), Some(doc));
+        assert_eq!(type_reference(instance), subclass);
+    }
+
+    /// `class MyEnum(enumerate)` constructs an iterator that yields
+    /// `(index, item)` pairs and reduces to its state.
+    #[test]
+    fn enumerate_subclass_constructs_and_iterates() {
+        crate::exc::init();
+        let native = native_class("enumerate");
+        let subclass = class_new_multi(
+            "MyEnum".to_string(),
+            vec![native],
+            NONE,
+            Vec::new(),
+            Vec::new(),
+        );
+        let a = str_from_bytes(b"a");
+        let b = str_from_bytes(b"b");
+        let source = list_new(vec![a, b]);
+        let args = [source];
+        let instance = crate::core::builtins::call(subclass, 1, args.as_ptr());
+        assert!(!crate::exc::pending(), "MyEnum(seq) raised");
+        assert_eq!(instance_class_value(instance), Some(subclass));
+        assert_eq!(crate::iter::iter_of(instance), instance);
+
+        let pair = crate::iter::next_value(instance, NONE, false);
+        assert!(!crate::exc::pending());
+        let items = as_tuple(pair).expect("pair");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], encode_int(0).expect("representable"));
+        assert!(crate::container::equals(items[1], a), "first item");
+        let pair = crate::iter::next_value(instance, NONE, false);
+        assert!(!crate::exc::pending());
+        let items = as_tuple(pair).expect("pair");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], encode_int(1).expect("representable"));
+        assert!(crate::container::equals(items[1], b), "second item");
+        let value = crate::iter::next_value(instance, NONE, false);
+        assert_eq!(value, NONE);
+        assert_eq!(
+            crate::exc::pending_tag(),
+            i64::from(crate::exc::STOP_ITERATION)
+        );
+        crate::exc::clear();
+
+        // The reduce tuple rebuilds the same subclass with the state.
+        let reduce = class_method(subclass, "__reduce__").expect("__reduce__");
+        let reduced = crate::core::builtins::call(reduce, 1, [instance].as_ptr());
+        let Some(items) = as_tuple(reduced) else {
+            panic!("reduce did not return a tuple");
+        };
+        assert_eq!(items[0], subclass);
+        assert!(as_tuple(items[1]).is_some());
+        assert!(!crate::exc::pending());
+    }
+
+    /// `class mysuper(super)` constructs an instance that behaves as the super
+    /// proxy it wraps while `type(x)` stays the subclass.
+    #[test]
+    fn super_subclass_constructs_a_proxy() {
+        crate::exc::init();
+        let base = class_new("SuperBase".to_string(), NONE, Vec::new());
+        let child = class_new_multi(
+            "SuperChild".to_string(),
+            vec![base],
+            NONE,
+            Vec::new(),
+            Vec::new(),
+        );
+        let receiver = instance_new(child);
+        let native = native_class("super");
+        let subclass = class_new_multi(
+            "mysuper".to_string(),
+            vec![native],
+            NONE,
+            Vec::new(),
+            Vec::new(),
+        );
+        let args = [child, receiver];
+        let proxy = crate::core::builtins::call(subclass, args.len(), args.as_ptr());
+        assert!(!crate::exc::pending(), "mysuper(C, obj) raised");
+        assert_eq!(instance_class_value(proxy), Some(subclass));
+        let state = as_super(proxy).expect("super payload");
+        assert_eq!(state.class, child);
+        assert_eq!(state.object, receiver);
+        assert_eq!(type_reference(proxy), subclass);
+    }
+
+    /// `super.__init__(sp, int, 0)` accepts the builtin type spelling and a
+    /// scalar second operand, because CPython's `supercheck` uses
+    /// `Py_TYPE(obj)` (`test_super`'s `test_super_init_leaks`).
+    #[test]
+    fn super_init_accepts_builtin_type_spelling_and_scalar_objects() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let native = native_class("super");
+        let subclass = class_new_multi(
+            "mysuper".to_string(),
+            vec![native],
+            NONE,
+            Vec::new(),
+            Vec::new(),
+        );
+        let receiver = instance_new(subclass);
+        let spelling = builtin_function_new(hydro_ir::Builtin::Int);
+        let zero = encode_int(0).expect("representable");
+        let slots = [receiver, spelling, zero];
+        let root = crate::heap::root_values(&slots);
+        let result = super_init_entry(slots.as_ptr());
+        crate::heap::release_roots(root);
+        assert_eq!(result, NONE);
+        assert!(!crate::exc::pending());
+        let state = as_super(receiver).expect("super payload");
+        assert_eq!(state.class, native_class("int"));
+        assert_eq!(state.object, zero);
+
+        // The wrong type operand keeps CPython's argument-1 wording.
+        crate::exc::init();
+        let bad = [receiver, encode_int(42).expect("representable"), zero];
+        let root = crate::heap::root_values(&bad);
+        assert_eq!(super_init_entry(bad.as_ptr()), NONE);
+        crate::heap::release_roots(root);
+        assert_eq!(crate::exc::pending_tag(), i64::from(crate::exc::TYPE_ERROR));
+        let message = exception_data(crate::exc::pending_value())
+            .map(crate::exc::exception_message)
+            .unwrap_or_default();
+        assert!(
+            message.contains("super() argument 1 must be a type"),
+            "{message}"
+        );
+        crate::exc::clear();
+    }
+
+    /// `del obj.__dict__` detaches the managed mapping while keeping reserved
+    /// runtime entries; the next access materialises a fresh empty mapping.
+    #[test]
+    fn instance_delete_dict_detaches_and_rematerialises_empty() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let class = class_new("DictOwner".to_string(), NONE, Vec::new());
+        let instance = instance_new(class);
+        let one = encode_int(1).expect("representable");
+        let two = encode_int(2).expect("representable");
+        instance_setattr(instance, "x".to_string(), one);
+        instance_setattr(instance, "\u{0}reserved".to_string(), two);
+        let mapping = instance_dict(instance).expect("live dict");
+        let _mapping_root = crate::heap::root_values(&[mapping]);
+        assert_eq!(instance_attr(instance, "x"), Some(one));
+
+        assert!(instance_delete_dict(instance));
+        assert_eq!(instance_attr(instance, "x"), None);
+        assert_eq!(instance_attr(instance, "\u{0}reserved"), Some(two));
+
+        let fresh = instance_dict(instance).expect("fresh dict");
+        assert_ne!(fresh, mapping);
+        assert!(as_dict(fresh).is_some_and(<[(i64, i64)]>::is_empty));
+        assert!(!instance_delete_dict(NONE));
+    }
+
+    /// A class statement publishes its frozen body in one order that both the
+    /// metaclass namespace and `Cls.__dict__` share: the attributes the body
+    /// evaluated, then the method names it did not already carry.
+    #[test]
+    fn class_definition_order_is_shared_by_namespace_and_dict() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let method = native_function_new("value_tests", "_ordered_method", 1);
+        let b = encode_int(2).expect("representable");
+        let a = encode_int(1).expect("representable");
+        let class = class_new_multi(
+            "Ordered".to_string(),
+            Vec::new(),
+            NONE,
+            vec![("m".to_string(), method, MethodKind::Normal)],
+            vec![("b".to_string(), b), ("a".to_string(), a)],
+        );
+        assert!(!crate::exc::pending());
+        let names: Vec<String> = class_namespace(class)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["b", "a", "m"]);
+        let state = as_class(class).expect("class value");
+        assert_eq!(state.definition_order, ["b", "a", "m"]);
+    }
+
+    /// `class mysuper(super)` passes the builtin spelling of `super` to class
+    /// creation; the allocator resolves it to the cached native class before
+    /// validating the bases.
+    #[test]
+    fn create_class_normalizes_a_builtin_base_spelling() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let spelling = builtin_function_new(hydro_ir::Builtin::Super);
+        let class = create_class(
+            "mysuper".to_string(),
+            vec![spelling],
+            NONE,
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+            &[],
+        );
+        assert!(!crate::exc::pending());
+        let state = as_class(class).expect("class value");
+        assert_eq!(state.bases.first().copied(), Some(native_class("super")));
+    }
+
+    /// CPython's `object` ordering slots exist and answer `NotImplemented`,
+    /// leaving the decision to the reflected operand.
+    #[test]
+    fn object_ordering_slots_return_not_implemented() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let object = object_class();
+        for name in ["__lt__", "__le__", "__gt__", "__ge__"] {
+            let function = match class_lookup(object, name) {
+                Some(ClassEntry::Method(_, function)) => function,
+                _ => panic!("object.{name} is not a method"),
+            };
+            let args = [instance_new(object), instance_new(object)];
+            let result = crate::core::builtins::call(function, args.len(), args.as_ptr());
+            assert_eq!(result, NOT_IMPLEMENTED, "object.{name}");
+            assert!(!crate::exc::pending(), "object.{name} raised");
+        }
+    }
+
+    /// The module body's generated wrapper is not a lexically enclosing Python
+    /// function, so a module-level `def`/`class` reports its bare name while a
+    /// definition inside a real function keeps the `<locals>` chain.
+    #[test]
+    fn module_scope_does_not_qualify_definitions() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let module = function_new(
+            object_ordering_not_implemented_entry as *const () as usize,
+            0,
+            "<module>".to_string(),
+        );
+        {
+            let _scope = enter_call_scope(module).expect("module wrapper executes");
+            assert_eq!(definition_qualname("global_function"), None);
+            assert_eq!(class_definition_scope(), None);
+        }
+        let outer = function_new(
+            object_ordering_not_implemented_entry as *const () as usize,
+            0,
+            "outer".to_string(),
+        );
+        {
+            let _scope = enter_call_scope(outer).expect("function wrapper executes");
+            assert_eq!(
+                definition_qualname("inner"),
+                Some("outer.<locals>.inner".to_string())
+            );
+        }
+    }
+
+    /// A classmethod binding is a partial over the method target; a native
+    /// target gets the bound class spelling while a Python function keeps the
+    /// class-qualified name the class statement installed.
+    #[test]
+    fn partial_qualname_uses_the_bound_receiver() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let class = class_new("dict".to_string(), NONE, Vec::new());
+        let native = native_function_new("value_tests", "fromkeys", 1);
+        let bound = partial_new(native, vec![class]);
+        assert_eq!(function_qualname(bound), "dict.fromkeys");
+        let python = function_new(
+            object_ordering_not_implemented_entry as *const () as usize,
+            1,
+            "make".to_string(),
+        );
+        let bound = partial_new(python, vec![class]);
+        assert_eq!(function_qualname(bound), "make");
     }
 }

@@ -790,6 +790,78 @@ mod user_sequence_tests {
         assert!(!exc::pending());
     }
 
+    /// `UserList` compares like its backing list, and a wrapper whose data
+    /// contain the other wrapper raises `RecursionError` for every operator
+    /// instead of descending forever (CPython's `test_richcmp.test_recursion`).
+    #[test]
+    fn userlist_rich_comparisons_delegate_to_the_backing_list() {
+        exc::init();
+        let left = make_list(&[int(1), int(2)]);
+        let right = make_list(&[int(1), int(3)]);
+        assert_eq!(ops::binop(ops::OP_LT, left, right), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_LE, left, right), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_EQ, left, right), value::FALSE);
+        assert_eq!(ops::binop(ops::OP_NE, left, right), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_GT, left, right), value::FALSE);
+        assert_eq!(ops::binop(ops::OP_GE, left, right), value::FALSE);
+        assert_eq!(ops::binop(ops::OP_GT, right, left), value::TRUE);
+        assert_eq!(lmethod(left, "__lt__", &[right]), value::TRUE);
+        assert_eq!(lmethod(right, "__lt__", &[left]), value::FALSE);
+        assert_eq!(
+            ops::binop(ops::OP_EQ, left, make_list(&[int(1), int(2)])),
+            value::TRUE
+        );
+
+        // A plain list is the `__cast` operand on either side, exactly like
+        // CPython's `self.data < other`.
+        let plain = value::list_new(vec![int(1), int(2)]);
+        assert_eq!(ops::binop(ops::OP_EQ, left, plain), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_EQ, plain, left), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_LE, plain, left), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_LT, plain, right), value::TRUE);
+
+        // Ordering against a non-sequence reports the backing list's type
+        // error, not a `UserList` one.
+        ops::binop(ops::OP_LT, left, int(1));
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "'<' not supported between instances of 'list' and 'int'"
+        );
+        exc::clear();
+    }
+
+    #[test]
+    fn userlist_ordering_of_recursive_wrappers_raises_recursion_error() {
+        exc::init();
+        let first = make_list(&[]);
+        let second = make_list(&[]);
+        lmethod(first, "append", &[second]);
+        lmethod(second, "append", &[first]);
+        for op in [
+            ops::OP_EQ,
+            ops::OP_NE,
+            ops::OP_LT,
+            ops::OP_LE,
+            ops::OP_GT,
+            ops::OP_GE,
+        ] {
+            ops::binop(op, first, second);
+            assert_eq!(
+                exc::pending_tag(),
+                crate::exc::RECURSION_ERROR as i64,
+                "operator {op} did not report recursion"
+            );
+            exc::clear();
+        }
+        // The recursion guards unwind, so ordinary comparisons keep working
+        // after the aborted ones.
+        let small = make_list(&[int(1)]);
+        let large = make_list(&[int(2)]);
+        assert_eq!(ops::binop(ops::OP_LT, small, large), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_EQ, small, small), value::TRUE);
+    }
+
     #[test]
     fn userstring_wraps_text_and_delegates_string_methods() {
         exc::init();

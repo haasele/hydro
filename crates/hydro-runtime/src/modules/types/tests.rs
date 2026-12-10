@@ -108,6 +108,139 @@ extern "C" fn returns_seven(_argv: *const i64) -> i64 {
     value::encode_int(7).expect("tagged int")
 }
 
+extern "C" fn returns_first_argument(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper calling convention passes at least one argument.
+    unsafe { *argv }
+}
+
+/// `types.MethodType(function, instance)` produces a callable bound method
+/// whose `__func__`/`__self__` are the inputs and whose call prepends the
+/// instance, on both construction paths (the class call the compiler emits and
+/// the module-call arm).
+#[test]
+fn method_type_constructs_bound_methods() {
+    exc::init();
+    let function = value::function_new(
+        returns_first_argument as *const () as usize,
+        1,
+        "probe".to_string(),
+    );
+    let receiver_class = value::class_new("Receiver".to_string(), NONE, Vec::new());
+    let receiver = value::instance_new(receiver_class);
+    let roots = crate::heap::root_values(&[function, receiver]);
+    let class = method_type_class();
+    assert_eq!(constant("MethodType"), class);
+
+    // The `types.MethodType(...)` call the compiler emits is a class call.
+    let method = crate::builtins::call(class, 2, [function, receiver].as_ptr());
+    assert!(!exc::pending(), "MethodType class call raised");
+    assert_eq!(value::type_class(method), class);
+    assert_eq!(value::instance_attr(method, "__func__"), Some(function));
+    assert_eq!(value::instance_attr(method, "__self__"), Some(receiver));
+    assert_eq!(
+        crate::builtins::call(method, 0, std::ptr::null()),
+        receiver
+    );
+    assert!(!exc::pending());
+
+    // The module-call arm builds the same value.
+    let direct = call("MethodType", &[function, receiver]);
+    let method_roots = crate::heap::root_values(&[method, direct]);
+    assert!(!exc::pending(), "MethodType module call raised");
+    assert_eq!(value::type_class(direct), class);
+    assert_eq!(value::instance_attr(direct, "__func__"), Some(function));
+    assert_eq!(value::instance_attr(direct, "__self__"), Some(receiver));
+
+    // `__get__` returns the method itself in both descriptor slots.
+    let get_args = [receiver, value::object_class()];
+    let got = methods::call(method, b"__get__".as_ptr(), 7, 2, get_args.as_ptr());
+    assert_eq!(got, method);
+    assert!(!exc::pending());
+
+    // Equal functions and the identical receiver compare equal and hash
+    // equally.
+    let equal = crate::core::ops::binop(crate::core::ops::OP_EQ, method, direct);
+    assert_eq!(equal, value::TRUE);
+    let method_hash = crate::builtins::hash(method);
+    let direct_hash = crate::builtins::hash(direct);
+    assert!(!exc::pending(), "hash raised");
+    assert_eq!(method_hash, direct_hash);
+    // A different bound receiver is not equal.
+    let other = value::instance_new(receiver_class);
+    let other_roots = crate::heap::root_values(&[other]);
+    let other_method = call("MethodType", &[function, other]);
+    assert!(!exc::pending());
+    let unequal = crate::core::ops::binop(crate::core::ops::OP_EQ, method, other_method);
+    assert_eq!(unequal, value::FALSE);
+    heap::release_roots(other_roots);
+    heap::release_roots(method_roots);
+
+    heap::release_roots(roots);
+}
+
+#[test]
+fn method_type_attributes_are_read_only() {
+    exc::init();
+    let function = value::native_function_new("builtins", "id", 1);
+    let receiver = value::instance_new(value::class_new("Receiver".to_string(), NONE, Vec::new()));
+    let roots = crate::heap::root_values(&[function, receiver]);
+    let method = call("MethodType", &[function, receiver]);
+    assert!(!exc::pending());
+
+    // Unknown reads forward to the underlying function and report its
+    // AttributeError.
+    let missing = methods::getattr(method, b"unknown_attr".as_ptr(), 12);
+    assert_eq!(missing, NONE);
+    assert_eq!(exc::pending_tag(), ATTRIBUTE_ERROR as i64);
+    exc::clear();
+    // `__name__` forwards too.
+    let name = methods::getattr(method, b"__name__".as_ptr(), 8);
+    assert!(!exc::pending());
+    assert_eq!(value::as_str(name), Some("id"));
+
+    // Assignment and deletion of any attribute raise AttributeError, as do
+    // attempts to rebind the metadata slots.
+    for attribute in ["unknown_attr", "__func__", "__self__"] {
+        let result = methods::setattr(
+            method,
+            attribute.as_ptr(),
+            attribute.len(),
+            value::encode_int(2).unwrap_or(NONE),
+        );
+        assert_eq!(result, NONE);
+        assert_eq!(exc::pending_tag(), ATTRIBUTE_ERROR as i64);
+        exc::clear();
+        let result = methods::delete_attr(method, attribute.as_ptr(), attribute.len());
+        assert_eq!(result, NONE);
+        assert_eq!(exc::pending_tag(), ATTRIBUTE_ERROR as i64);
+        exc::clear();
+    }
+
+    heap::release_roots(roots);
+}
+
+#[test]
+fn method_type_rejects_non_callables_and_none_receivers() {
+    exc::init();
+    let receiver = value::instance_new(value::class_new("Receiver".to_string(), NONE, Vec::new()));
+    let not_callable = value::encode_int(3).unwrap_or(NONE);
+    let roots = crate::heap::root_values(&[receiver, not_callable]);
+    assert_eq!(call("MethodType", &[not_callable, receiver]), NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert!(value::to_string(exc::pending_value()).contains("first argument must be callable"));
+    exc::clear();
+
+    let function = value::native_function_new("builtins", "id", 1);
+    let roots2 = crate::heap::root_values(&[function]);
+    assert_eq!(call("MethodType", &[function, NONE]), NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert!(value::to_string(exc::pending_value()).contains("instance must not be None"));
+    exc::clear();
+
+    heap::release_roots(roots2);
+    heap::release_roots(roots);
+}
+
 #[test]
 fn new_class_defaults_create_an_empty_class() {
     exc::init();
@@ -535,4 +668,28 @@ fn coroutine_keeps_generator_functions_and_rejects_non_callables() {
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     assert!(value::to_string(exc::pending_value()).contains("expects a callable"));
     exc::clear();
+}
+
+/// `types.CapsuleType` is CPython's C-only `PyCapsule_Type`: a real class and
+/// the exact object `type(capsule)` reports.
+///
+/// The class is the cached `PyCapsule` class rather than a dedicated predicate
+/// function, so identity checks hold and the module member has a type
+/// (`isinstance(types.CapsuleType, type)`) like in CPython.
+#[test]
+fn capsule_type_is_the_cached_pycapsule_class() {
+    exc::init();
+    let capsule = value::capsule_new(0x1234, Some("probe.capsule".to_string()));
+    let class = capsule_type_class();
+    assert_eq!(value::type_class(capsule), class);
+    assert_eq!(
+        as_class(class).map(|state| state.name.as_str()),
+        Some("PyCapsule")
+    );
+    assert_eq!(attribute("CapsuleType"), Some(class));
+    assert_eq!(attribute("CapsuleType"), Some(value::type_class(capsule)));
+    // Generated by `attribute` rather than the central spec table, but still
+    // advertised by `types.__all__`.
+    assert!(names().contains(&"CapsuleType"));
+    assert!(!exc::pending());
 }

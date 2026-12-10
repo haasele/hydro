@@ -312,7 +312,7 @@ pub(crate) static IO_FUNCTIONS: [FunctionSpec; 18] = [
     f("open_code", 1, 1, Type::Any),
 ];
 
-pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 19] = [
+pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 22] = [
     // The runtime binds these keyword names itself, so the spec keeps the
     // parameter list empty (the frontend still validates the arity).
     kw_dynamic("socket", 0, 3, Type::Any, &[]),
@@ -330,6 +330,21 @@ pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 19] = [
     // runtime binds the keyword-only options itself, like
     // `create_connection`.
     kw_dynamic("create_server", 1, 1, Type::Any, &[]),
+    // `fromfd(fd, family, type, proto=0)`: socket.py's descriptor wrapper.
+    // The runtime duplicates the descriptor (close-on-exec) and adopts the
+    // duplicate, so the socket and `_socket` spellings stay interchangeable.
+    kw(
+        "fromfd",
+        3,
+        4,
+        Type::Any,
+        &["fd", "family", "type", "proto"],
+    ),
+    // `CMSG_SPACE(length)`/`CMSG_LEN(length)`: ancillary-data buffer sizes
+    // computed by the platform's cmsg macros. `multiprocessing.reduction`
+    // passes `CMSG_SPACE(bytes_size)` to `recvmsg`.
+    f("CMSG_SPACE", 1, 1, Type::Int),
+    f("CMSG_LEN", 1, 1, Type::Int),
     f("gethostname", 0, 0, Type::Str),
     // `sethostname(name)`: sets the host name (str or bytes) and returns
     // `None`. CPython exposes it from the `_socket` C module.

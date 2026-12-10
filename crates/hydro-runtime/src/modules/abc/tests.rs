@@ -585,3 +585,34 @@ fn subclasses_reports_live_direct_subclasses() {
     assert!(!items.contains(&other));
     assert!(!items.contains(&parent));
 }
+
+/// The `test_registration_builtins` shape, through the native metaclass: a
+/// base ABC registers `int`, then a real ABC subclass registers the native
+/// `str` spelling, and both instance and subclass checks see the edge from the
+/// ancestor (including a real subclass of `str`).
+#[test]
+fn registration_of_builtin_types_through_a_subclass_is_visible() {
+    let _guard = guard();
+    reset();
+    let a = abc_class_named("A");
+    let int_builtin = value::builtin_function_new(Builtin::Int);
+    assert_eq!(call("ABCMeta.register", &[a, int_builtin]), int_builtin);
+    assert!(is_virtual_instance(ops::int_result(42), a));
+
+    let b = class_new("B".to_string(), a, Vec::new());
+    let str_builtin = value::builtin_function_new(Builtin::Str);
+    assert_eq!(call("ABCMeta.register", &[b, str_builtin]), str_builtin);
+    let empty = str_alloc(String::new());
+    assert!(is_virtual_instance(empty, a));
+    assert!(is_virtual_subclass(value::native_class("str"), a));
+    assert_eq!(
+        builtins::issubclass(value::native_class("str"), a),
+        value::TRUE
+    );
+
+    // `class C(str)` is covered by the `str` registration recorded under B,
+    // which is itself a real subclass of A.
+    let c = class_new("C".to_string(), value::native_class("str"), Vec::new());
+    assert!(is_virtual_subclass(c, a));
+    assert_eq!(builtins::issubclass(c, a), value::TRUE);
+}

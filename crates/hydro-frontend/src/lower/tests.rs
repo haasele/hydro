@@ -8440,6 +8440,27 @@ class Point(NamedTuple):
 }
 
 #[test]
+fn function_local_namedtuple_does_not_leak_a_module_constructor_signature() {
+    // The nested `B` is shadowed by the method's local slot, so its
+    // synthesized `__init__` must never bind the module-level `B()` call:
+    // that call names the unrelated module class and goes through the
+    // runtime class value.
+    let source = "\
+from typing import NamedTuple
+class B:
+    pass
+class C:
+    def f(self):
+        class B(NamedTuple):
+            x: int
+        return B(1)
+B()
+";
+    let (_, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
 fn future_annotations_and_dynamic_annotations_are_accepted() {
     let source = "\
 from __future__ import annotations
@@ -21163,6 +21184,92 @@ fn module_protocol_assignments_are_mirrored_in_the_entry_unit() {
         .collect();
     assert!(mirrored.contains(&"__test__"), "{mirrored:?}");
     assert!(mirrored.contains(&"__name__"), "{mirrored:?}");
+}
+
+#[test]
+fn doctest_modules_mirror_every_module_global() {
+    // doctest resolves each example's globals from the module namespace, so a
+    // unit that publishes `__test__` must publish everything else too: its
+    // imports, functions and classes are the names the examples use, even
+    // when none of the unit's own functions reads them. `__name__` also
+    // registers `__main__` in the runtime module registry, which discovers
+    // compiled modules from the globals they publish.
+    let source = "\
+import unittest
+from collections import defaultdict
+
+class A:
+    pass
+
+def helper():
+    return 1
+
+B = defaultdict(int)
+__test__ = {'A': 'A'}
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = &hir.functions[0].body;
+    for name in [
+        "unittest",
+        "defaultdict",
+        "A",
+        "helper",
+        "B",
+        "__test__",
+        "__name__",
+        "__file__",
+    ] {
+        assert!(
+            global_set_value(body, name).is_some(),
+            "{name} must be published into the module namespace: {body:?}"
+        );
+    }
+}
+
+#[test]
+fn unittest_main_modules_mirror_every_module_global() {
+    // `unittest.main()` loads the tests from the module namespace, so the test
+    // classes and their imported base module must be published even though the
+    // entry unit's own functions read neither.
+    let source = "\
+import unittest
+
+class T(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+if __name__ == '__main__':
+    unittest.main()
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = &hir.functions[0].body;
+    for name in ["unittest", "T", "__name__"] {
+        assert!(
+            global_set_value(body, name).is_some(),
+            "{name} must be published into the module namespace: {body:?}"
+        );
+    }
+}
+
+#[test]
+fn plain_entry_modules_keep_selective_global_mirroring() {
+    // Only tooling modules pay for a full namespace mirror. An ordinary entry
+    // program still mirrors the names its functions read (none here), so a
+    // top-level loop keeps its per-iteration work local.
+    let source = "\
+import math
+value = math.pi
+unused = 1
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    assert!(
+        !has_global_set(&hir.functions[0].body),
+        "an ordinary entry module must not mirror unused globals: {:?}",
+        hir.functions[0].body
+    );
 }
 
 #[test]

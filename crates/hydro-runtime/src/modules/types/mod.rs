@@ -29,6 +29,10 @@
 //!   `AttributeError` (unless the getter is abstract, in which case the
 //!   descriptor itself is returned), and `getter`/`setter`/`deleter` return
 //!   updated copies. `inspect.getmembers` relies on this behaviour.
+//! * `MethodType(function, instance)` builds a bound method value carrying
+//!   `__func__`/`__self__` (both read-only); calling it prepends `instance`,
+//!   and equality/hash follow CPython's method objects. The module value is
+//!   the cached class, so `type(method) is types.MethodType` holds.
 //!
 //! `SimpleNamespace(...)` accepts one optional mapping and returns the native
 //! namespace object used by `argparse`, so attribute reads work immediately.
@@ -87,7 +91,6 @@ const CLASSES: &[&str] = &[
     "MappingProxyType",
     "MemberDescriptorType",
     "MethodDescriptorType",
-    "MethodType",
     "MethodWrapperType",
     "NoneType",
     "TracebackType",
@@ -115,6 +118,9 @@ pub(crate) fn constant(name: &str) -> i64 {
         // initialiser, so subclasses (`six._LazyModule`) can call
         // `super().__init__(name)`.
         "ModuleType" => module_type_class(),
+        // `types.MethodType` is CPython's `method` type: the class of the
+        // values the constructor below produces.
+        "MethodType" => method_type_class(),
         "NoneType" => value::type_class(NONE),
         // `types.GenericAlias` is the class every parameterized alias is an
         // instance of; CPython serves it from the `typing` machinery.
@@ -217,6 +223,424 @@ fn cell_type_new(args: &[i64]) -> i64 {
     instance
 }
 
+/// The cached `types.MethodType` class.
+///
+/// CPython exposes `method` as `types.MethodType`; the values it produces
+/// carry `__func__`/`__self__` and prepend the bound instance when called.
+/// Hydro has no native method-constructor body, so this class provides the
+/// equivalent surface through `__init__`/`__call__` and the metadata getset
+/// hooks. It is cached so `type(types.MethodType(f, obj)) is
+/// types.MethodType` holds.
+pub(crate) fn method_type_class() -> i64 {
+    const KEY: &str = "types.MethodType.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    // Each native method is rooted as it is built: the following
+    // allocations may reach a collection safepoint.
+    let mut entries: Vec<(String, i64, MethodKind)> = Vec::with_capacity(10);
+    let mut marks: Vec<usize> = Vec::with_capacity(10);
+
+    let init = value::native_function_new("types", "MethodType.__init__", usize::MAX);
+    value::function_set_signature(
+        init,
+        vec![
+            self_parameter(),
+            value::ParamMeta {
+                name: "function".to_string(),
+                kind: ParamKind::PosOnly,
+                default: None,
+            },
+            value::ParamMeta {
+                name: "instance".to_string(),
+                kind: ParamKind::PosOnly,
+                default: None,
+            },
+        ],
+    );
+    value::function_set_full_entry(init, method_type_init as *const () as usize);
+    marks.push(heap::root_values(std::slice::from_ref(&init)));
+    entries.push(("__init__".to_string(), init, MethodKind::Normal));
+
+    let call = value::native_function_new("types", "MethodType.__call__", usize::MAX);
+    value::function_set_signature(
+        call,
+        vec![
+            self_parameter(),
+            value::ParamMeta {
+                name: "args".to_string(),
+                kind: ParamKind::VarArg,
+                default: None,
+            },
+            value::ParamMeta {
+                name: "kwargs".to_string(),
+                kind: ParamKind::KwArg,
+                default: Some(NONE),
+            },
+        ],
+    );
+    value::function_set_full_entry(call, method_type_call as *const () as usize);
+    marks.push(heap::root_values(std::slice::from_ref(&call)));
+    entries.push(("__call__".to_string(), call, MethodKind::Normal));
+
+    let getattr = value::native_function_new("types", "MethodType.__getattr__", usize::MAX);
+    value::function_set_signature(
+        getattr,
+        vec![
+            self_parameter(),
+            value::ParamMeta {
+                name: "name".to_string(),
+                kind: ParamKind::PosOnly,
+                default: None,
+            },
+        ],
+    );
+    value::function_set_full_entry(getattr, method_type_getattr as *const () as usize);
+    marks.push(heap::root_values(std::slice::from_ref(&getattr)));
+    entries.push(("__getattr__".to_string(), getattr, MethodKind::Normal));
+
+    let eq = method_type_comparison("__eq__", method_type_eq);
+    marks.push(heap::root_values(std::slice::from_ref(&eq)));
+    entries.push(("__eq__".to_string(), eq, MethodKind::Normal));
+
+    let ne = method_type_comparison("__ne__", method_type_ne);
+    marks.push(heap::root_values(std::slice::from_ref(&ne)));
+    entries.push(("__ne__".to_string(), ne, MethodKind::Normal));
+
+    let hash = value::native_function_new("types", "MethodType.__hash__", usize::MAX);
+    value::function_set_signature(hash, vec![self_parameter()]);
+    value::function_set_full_entry(hash, method_type_hash as *const () as usize);
+    marks.push(heap::root_values(std::slice::from_ref(&hash)));
+    entries.push(("__hash__".to_string(), hash, MethodKind::Normal));
+
+    let get = value::native_function_new("types", "MethodType.__get__", usize::MAX);
+    value::function_set_signature(
+        get,
+        vec![
+            self_parameter(),
+            value::ParamMeta {
+                name: "instance".to_string(),
+                kind: ParamKind::PosOnly,
+                default: None,
+            },
+            value::ParamMeta {
+                name: "owner".to_string(),
+                kind: ParamKind::PosOnly,
+                default: Some(NONE),
+            },
+        ],
+    );
+    value::function_set_full_entry(get, method_type_get as *const () as usize);
+    marks.push(heap::root_values(std::slice::from_ref(&get)));
+    entries.push(("__get__".to_string(), get, MethodKind::Normal));
+
+    let setattr = method_type_attribute_hook("__setattr__", method_type_setattr, 2);
+    marks.push(heap::root_values(std::slice::from_ref(&setattr)));
+    entries.push(("__setattr__".to_string(), setattr, MethodKind::Normal));
+
+    let delattr = method_type_attribute_hook("__delattr__", method_type_delattr, 1);
+    marks.push(heap::root_values(std::slice::from_ref(&delattr)));
+    entries.push(("__delattr__".to_string(), delattr, MethodKind::Normal));
+
+    let repr = value::native_function_new("types", "MethodType.__repr__", usize::MAX);
+    value::function_set_signature(repr, vec![self_parameter()]);
+    value::function_set_full_entry(repr, method_type_repr as *const () as usize);
+    marks.push(heap::root_values(std::slice::from_ref(&repr)));
+    entries.push(("__repr__".to_string(), repr, MethodKind::Normal));
+
+    let class = value::class_new_full("method".to_string(), NONE, entries, Vec::new());
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    heap::release_roots(class_roots);
+    for mark in marks.into_iter().rev() {
+        heap::release_roots(mark);
+    }
+    class
+}
+
+/// A native `__eq__`/`__ne__` method for [`method_type_class`].
+fn method_type_comparison(
+    name: &'static str,
+    entry: extern "C" fn(*const i64) -> i64,
+) -> i64 {
+    let function = value::native_function_new("types", name, usize::MAX);
+    value::function_set_signature(
+        function,
+        vec![
+            self_parameter(),
+            value::ParamMeta {
+                name: "other".to_string(),
+                kind: ParamKind::PosOnly,
+                default: None,
+            },
+        ],
+    );
+    value::function_set_full_entry(function, entry as *const () as usize);
+    function
+}
+
+/// A native `__setattr__`/`__delattr__` method taking `arity` forwarded
+/// arguments after `self`.
+fn method_type_attribute_hook(
+    name: &'static str,
+    entry: extern "C" fn(*const i64) -> i64,
+    arity: usize,
+) -> i64 {
+    let mut signature = vec![self_parameter()];
+    if arity >= 1 {
+        signature.push(value::ParamMeta {
+            name: "name".to_string(),
+            kind: ParamKind::PosOnly,
+            default: None,
+        });
+    }
+    if arity >= 2 {
+        signature.push(value::ParamMeta {
+            name: "value".to_string(),
+            kind: ParamKind::PosOnly,
+            default: None,
+        });
+    }
+    let function = value::native_function_new("types", name, usize::MAX);
+    value::function_set_signature(function, signature);
+    value::function_set_full_entry(function, entry as *const () as usize);
+    function
+}
+
+/// `types.MethodType(function, instance)` through the module-call path.
+///
+/// Routes through the class call so the constructor logic (validation and the
+/// metadata slots) lives in one place.
+fn method_type_new(args: &[i64]) -> i64 {
+    let function = args.first().copied().unwrap_or(NONE);
+    let instance = args.get(1).copied().unwrap_or(NONE);
+    let call_args = [function, instance];
+    crate::builtins::call(method_type_class(), call_args.len(), call_args.as_ptr())
+}
+
+/// Validates and stores the bound-method slots on `method`.
+fn method_type_bind(method: i64, function: i64, instance: i64) -> i64 {
+    if !method_type_is_callable(function) {
+        return exc::raise_with_message(TYPE_ERROR, "first argument must be callable");
+    }
+    if instance == NONE {
+        return exc::raise_with_message(TYPE_ERROR, "instance must not be None");
+    }
+    value::instance_setattr(method, "__func__".to_string(), function);
+    value::instance_setattr(method, "__self__".to_string(), instance);
+    NONE
+}
+
+/// Whether `value` is callable for the `types.MethodType` constructor: the
+/// same shapes `builtins::call` can invoke.
+fn method_type_is_callable(value: i64) -> bool {
+    if value::as_function(value).is_some()
+        || value::as_class(value).is_some()
+        || value::as_ext_function(value).is_some()
+        || crate::modules::extension::ext_object_is_callable(value)
+    {
+        return true;
+    }
+    if value::as_instance(value)
+        .is_some_and(|state| value::class_lookup(state.class, "__call__").is_some())
+    {
+        return true;
+    }
+    value::as_descriptor(value)
+        .is_some_and(|state| state.kind == value::DescriptorKind::Staticmethod)
+}
+
+extern "C" fn method_type_init(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`, `function` and `instance`.
+    let method = unsafe { *argv };
+    let function = unsafe { *argv.add(1) };
+    let instance = unsafe { *argv.add(2) };
+    let roots = heap::root_values(&[method, function, instance]);
+    let result = method_type_bind(method, function, instance);
+    heap::release_roots(roots);
+    result
+}
+
+/// `method(*args, **kwargs)`: call `__func__` with `__self__` prepended.
+extern "C" fn method_type_call(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`, the `*args` list and the `**kwargs`
+    // dict.
+    let method = unsafe { *argv };
+    let args = unsafe { *argv.add(1) };
+    let kwargs = unsafe { *argv.add(2) };
+    let Some(function) = value::instance_attr(method, "__func__") else {
+        return exc::raise_with_message(TYPE_ERROR, "method has no __func__");
+    };
+    let receiver = value::instance_attr(method, "__self__").unwrap_or(NONE);
+    let roots = heap::root_values(&[method, function, receiver, args, kwargs]);
+    let mut positional = Vec::with_capacity(
+        value::as_list(args).map(|items| items.len() + 1).unwrap_or(1),
+    );
+    positional.push(receiver);
+    if let Some(items) = value::as_list(args) {
+        positional.extend_from_slice(items);
+    }
+    let mut pairs: Vec<i64> = Vec::new();
+    if let Some(mapping) = value::as_dict(kwargs) {
+        for (key, item) in mapping.iter() {
+            pairs.push(*key);
+            pairs.push(*item);
+        }
+    }
+    let pair_roots = heap::root_values(&pairs);
+    let result = if pairs.is_empty() {
+        crate::builtins::call(function, positional.len(), positional.as_ptr())
+    } else {
+        crate::builtins::call_kw(
+            function,
+            positional.len(),
+            positional.as_ptr(),
+            pairs.len() / 2,
+            pairs.as_ptr(),
+        )
+    };
+    heap::release_roots(pair_roots);
+    heap::release_roots(roots);
+    result
+}
+
+/// `method.name` for names the method's own surface does not define: CPython
+/// forwards them to the underlying function.
+extern "C" fn method_type_getattr(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self` and the attribute name.
+    let method = unsafe { *argv };
+    let name = unsafe { *argv.add(1) };
+    let Some(attribute) = value::as_str(name) else {
+        return exc::raise_with_message(TYPE_ERROR, "attribute name must be string");
+    };
+    let Some(function) = value::instance_attr(method, "__func__") else {
+        return exc::raise_with_message(TYPE_ERROR, "method has no __func__");
+    };
+    let roots = heap::root_values(&[method, function, name]);
+    let result = methods::getattr(function, attribute.as_ptr(), attribute.len());
+    heap::release_roots(roots);
+    result
+}
+
+/// `method == other`: equal functions and the identical bound instance.
+///
+/// CPython's `method_richcompare` compares the functions with `==` and the
+/// instances by identity; anything that is not a method yields
+/// `NotImplemented`.
+extern "C" fn method_type_eq(argv: *const i64) -> i64 {
+    method_type_compare(argv, true)
+}
+
+extern "C" fn method_type_ne(argv: *const i64) -> i64 {
+    method_type_compare(argv, false)
+}
+
+fn method_type_compare(argv: *const i64, equality: bool) -> i64 {
+    // SAFETY: the binder passes `self` and `other`.
+    let method = unsafe { *argv };
+    let other = unsafe { *argv.add(1) };
+    if value::instance_class_value(other) != Some(method_type_class()) {
+        return value::NOT_IMPLEMENTED;
+    }
+    let (Some(function), Some(receiver)) = (
+        value::instance_attr(method, "__func__"),
+        value::instance_attr(method, "__self__"),
+    ) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let (Some(other_function), Some(other_receiver)) = (
+        value::instance_attr(other, "__func__"),
+        value::instance_attr(other, "__self__"),
+    ) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let roots = heap::root_values(&[method, other]);
+    let equal = crate::core::ops::rich_equals(function, other_function)
+        && receiver == other_receiver;
+    heap::release_roots(roots);
+    if exc::pending() {
+        return NONE;
+    }
+    value::bool_value(equal == equality)
+}
+
+/// `hash(method)`: CPython hashes the bound instance by identity and the
+/// function with `hash()`, then XORs the two.
+extern "C" fn method_type_hash(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`.
+    let method = unsafe { *argv };
+    let Some(function) = value::instance_attr(method, "__func__") else {
+        return exc::raise_with_message(TYPE_ERROR, "method has no __func__");
+    };
+    let receiver = value::instance_attr(method, "__self__").unwrap_or(NONE);
+    let roots = heap::root_values(&[method, function, receiver]);
+    let identity = crate::core::ops::int_result(
+        (crate::container::identity_hash(receiver) >> 4) as i64,
+    );
+    let function_hash = crate::builtins::hash(function);
+    let result = if exc::pending() {
+        NONE
+    } else {
+        crate::core::ops::binop(crate::core::ops::OP_BIT_XOR, identity, function_hash)
+    };
+    heap::release_roots(roots);
+    result
+}
+
+/// `method.__get__(instance, owner=None)`: like CPython's 3.14 `method`
+/// descriptor, the method returns itself.
+extern "C" fn method_type_get(argv: *const i64) -> i64 {
+    // SAFETY: `self` is the method being retrieved.
+    unsafe { *argv }
+}
+
+/// `method.attr = value`: method objects have no writable attributes.
+extern "C" fn method_type_setattr(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`, the attribute name and the value.
+    let name = unsafe { *argv.add(1) };
+    method_type_readonly(name)
+}
+
+/// `del method.attr`: method objects have no deletable attributes.
+extern "C" fn method_type_delattr(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self` and the attribute name.
+    let name = unsafe { *argv.add(1) };
+    method_type_readonly(name)
+}
+
+fn method_type_readonly(name: i64) -> i64 {
+    let Some(attribute) = value::as_str(name) else {
+        return exc::raise_with_message(TYPE_ERROR, "attribute name must be string");
+    };
+    if matches!(attribute, "__func__" | "__self__") {
+        return exc::raise_with_message(ATTRIBUTE_ERROR, "readonly attribute");
+    }
+    exc::raise_with_message(
+        ATTRIBUTE_ERROR,
+        &format!(
+            "'method' object has no attribute '{attribute}' and no __dict__ for setting new attributes"
+        ),
+    )
+}
+
+/// `repr(method)`: CPython renders `<bound method NAME of RECEIVER>`, using
+/// the callable's `__qualname__` and falling back to `__name__`.
+extern "C" fn method_type_repr(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`.
+    let method = unsafe { *argv };
+    let function = value::instance_attr(method, "__func__").unwrap_or(NONE);
+    let receiver = value::instance_attr(method, "__self__").unwrap_or(NONE);
+    let roots = heap::root_values(&[method, function, receiver]);
+    let name = try_getattr(function, "__qualname__")
+        .and_then(value::as_str)
+        .map(str::to_string)
+        .or_else(|| try_getattr(function, "__name__").and_then(value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "?".to_string());
+    let rendered = format!("<bound method {name} of {}>", value::repr(receiver));
+    heap::release_roots(roots);
+    value::str_alloc(rendered)
+}
+
 /// Dispatches a native `types` function. Arity is enforced by the central spec.
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     if let Some(result) = dynamic_class_attribute_method(function, args) {
@@ -230,6 +654,8 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         // sufficient for the `tomllib` immutable-table construction.
         "MappingProxyType" => args.first().copied().unwrap_or(NONE),
         "ModuleType.__init__" => module_type_init(args),
+        // `types.MethodType(function, instance)`.
+        "MethodType" => method_type_new(args),
         // `types.FunctionType(code, globals, ...)`.
         "FunctionType" => function_type_new(args),
         // `types.UnionType[a, b, ...]` through the module-call path (the
@@ -1461,13 +1887,19 @@ pub(crate) fn type_check_target(value_arg: i64, name: &str) -> Option<bool> {
     match name {
         "FunctionType" => Some(value::as_function(value_arg).is_some()),
         "UnionType" => Some(is_union(value_arg)),
-        // `types.CapsuleType` is the C-level `PyCapsule` type; capsules only
-        // reach Python as opaque extension handles.
-        "CapsuleType" => Some(
-            value::ext_object_type_name(value_arg) == Some("PyCapsule"),
-        ),
         _ => None,
     }
+}
+
+/// The cached `PyCapsule` class, the value `type(capsule)` reports.
+///
+/// `types.CapsuleType` is CPython's `PyCapsule_Type`: a real type, identical
+/// to the type of every capsule object. Capsules created through the C API
+/// reach Python as `KIND_CAPSULE` values whose `type_name` is `PyCapsule`, so
+/// the cached class of that name is exactly the right object; the identity
+/// `type(capsule) is types.CapsuleType` then holds like in CPython.
+pub(crate) fn capsule_type_class() -> i64 {
+    value::native_class("PyCapsule")
 }
 
 /// The cached `function` class.
@@ -2004,20 +2436,13 @@ fn attribute(name: &str) -> Option<i64> {
         // types.GenericAlias)` and `class Sub(types.GenericAlias)` need).
         "GenericAlias" => Some(crate::modules::typing::generic_alias_class_value()),
         // The vendored `Lib/types.py` adapter class and the C-only capsule
-        // type. `CapsuleType` is exposed as the native predicate function so
-        // `isinstance(capsule, types.CapsuleType)` reaches
-        // [`type_check_target`].
+        // type. `CapsuleType` is the real `PyCapsule` class, identical to
+        // `type(capsule)`, matching CPython's C-only `PyCapsule_Type`.
         "_GeneratorWrapper" => Some(generator_wrapper_class()),
-        "CapsuleType" => Some(capsule_type_value()),
+        "CapsuleType" => Some(capsule_type_class()),
         "__all__" => Some(all_names_list()),
         _ => None,
     }
-}
-
-/// `types.CapsuleType` as a native function value: `isinstance` resolves it
-/// through [`type_check_target`], matching CPython's C-only capsule type.
-fn capsule_type_value() -> i64 {
-    value::native_function_new("types", "CapsuleType", 1)
 }
 
 /// `types.__all__`: the exported type names, in CPython's order.

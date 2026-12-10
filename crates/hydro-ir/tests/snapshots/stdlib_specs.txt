@@ -2003,6 +2003,9 @@ module socket
   fn setdefaulttimeout min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn create_connection min=1 max=3 ret=Any params=["address", "timeout", "source_address"] dynamic_keywords=true
   fn create_server min=1 max=1 ret=Any params=[] dynamic_keywords=true
+  fn fromfd min=3 max=4 ret=Any params=["fd", "family", "type", "proto"] dynamic_keywords=false
+  fn CMSG_SPACE min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn CMSG_LEN min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn gethostname min=0 max=0 ret=Str params=[] dynamic_keywords=false
   fn sethostname min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn socketpair min=0 max=3 ret=Any params=[] dynamic_keywords=false
@@ -2029,6 +2032,8 @@ module socket
   const SO_REUSEADDR ty=Int
   const SO_REUSEPORT ty=Int
   const SO_ERROR ty=Int
+  const SCM_RIGHTS ty=Int
+  const SCM_CREDENTIALS ty=Int
   const IPPROTO_IP ty=Int
   const IPPROTO_TCP ty=Int
   const IPPROTO_UDP ty=Int
@@ -2074,6 +2079,9 @@ module _socket
   fn setdefaulttimeout min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn create_connection min=1 max=3 ret=Any params=["address", "timeout", "source_address"] dynamic_keywords=true
   fn create_server min=1 max=1 ret=Any params=[] dynamic_keywords=true
+  fn fromfd min=3 max=4 ret=Any params=["fd", "family", "type", "proto"] dynamic_keywords=false
+  fn CMSG_SPACE min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn CMSG_LEN min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn gethostname min=0 max=0 ret=Str params=[] dynamic_keywords=false
   fn sethostname min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn socketpair min=0 max=3 ret=Any params=[] dynamic_keywords=false
@@ -2100,6 +2108,8 @@ module _socket
   const SO_REUSEADDR ty=Int
   const SO_REUSEPORT ty=Int
   const SO_ERROR ty=Int
+  const SCM_RIGHTS ty=Int
+  const SCM_CREDENTIALS ty=Int
   const IPPROTO_IP ty=Int
   const IPPROTO_TCP ty=Int
   const IPPROTO_UDP ty=Int

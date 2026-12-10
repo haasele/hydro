@@ -36,7 +36,39 @@ fn render_args(argv: &[i64]) -> String {
     out
 }
 
-/// `print(*argv)`: space-separated `str()` output plus a newline, flushed.
+/// Writes `text` to the current `sys.stdout`, falling back to the process
+/// stream when the module value is missing or `None`.
+///
+/// CPython's `print` writes through the object bound to `sys.stdout`, so a
+/// program (or `contextlib.redirect_stdout`/doctest) that rebinds it captures
+/// the output. `flush=True` calls the same object's `flush`.
+fn write_sys_stdout(text: &str, flush: bool) -> i64 {
+    let stdout = modules::module_get_by_name("sys", "stdout");
+    if stdout == NONE {
+        let stdio = std::io::stdout();
+        let mut stdio = stdio.lock();
+        let _ = stdio.write_all(text.as_bytes());
+        if flush {
+            let _ = stdio.flush();
+        }
+        return NONE;
+    }
+    let written = value::str_alloc(text.to_string());
+    let roots = crate::heap::root_values(&[stdout, written]);
+    let arguments = [written];
+    let result = crate::methods::call(stdout, b"write".as_ptr(), 5, 1, arguments.as_ptr());
+    if exc::pending() {
+        crate::heap::release_roots(roots);
+        return result;
+    }
+    if flush {
+        let _ = crate::methods::call(stdout, b"flush".as_ptr(), 5, 0, std::ptr::null());
+    }
+    crate::heap::release_roots(roots);
+    NONE
+}
+
+/// `print(*argv)`: space-separated `str()` output plus a newline.
 /// Returns `None`.
 pub(crate) fn print(argc: usize, argv: *const i64) -> i64 {
     let args: &[i64] = if argc == 0 || argv.is_null() {
@@ -47,11 +79,7 @@ pub(crate) fn print(argc: usize, argv: *const i64) -> i64 {
     };
     let mut text = render_args(args);
     text.push('\n');
-    let stdout = std::io::stdout();
-    let mut stdout = stdout.lock();
-    let _ = stdout.write_all(text.as_bytes());
-    let _ = stdout.flush();
-    NONE
+    write_sys_stdout(&text, false)
 }
 
 /// `print(*args, sep=..., end=..., file=..., flush=...)`.
@@ -118,13 +146,9 @@ pub(crate) fn print_with_keywords(
     }
     text.push_str(&end);
     if file == NONE {
-        let stdout = std::io::stdout();
-        let mut stdout = stdout.lock();
-        let _ = stdout.write_all(text.as_bytes());
-        // The existing positional `print` always flushes; keep that behaviour
-        // (and honour an explicit `flush=True`).
-        let _ = stdout.flush();
-        return NONE;
+        // `file` defaults to the current `sys.stdout`, which a program may
+        // have rebound (doctest and `contextlib.redirect_stdout` do).
+        return write_sys_stdout(&text, flush);
     }
     let written = value::str_alloc(text);
     let arguments = [written];
@@ -373,7 +397,16 @@ pub(crate) fn len(v: i64) -> i64 {
         return ops::int_result(pairs.len() as i64);
     }
     if let Some((start, stop, step)) = value::as_range(v) {
-        return ops::int_result(value::range_len(start, stop, step));
+        // CPython's `sq_length` converts the arbitrary-precision length with
+        // `PyLong_AsSsize_t`: a range longer than `sys.maxsize` raises even
+        // though its members and slices stay usable.
+        let Ok(len) = i64::try_from(value::range_length_u128(start, stop, step)) else {
+            return exc::raise_with_message(
+                exc::OVERFLOW_ERROR,
+                "Python int too large to convert to C ssize_t",
+            );
+        };
+        return ops::int_result(len);
     }
     if let Some(instance) = value::as_instance(v) {
         if let Some(value::ClassEntry::Method(MethodKind::Normal, function)) =
@@ -776,6 +809,16 @@ pub(crate) fn abs(v: i64) -> i64 {
     if let Some(f) = value::as_float(v) {
         return value::float_new(f.abs());
     }
+    // CPython's `PyNumber_Absolute` gives `__abs__` first refusal for every
+    // non-numeric value. `NotImplemented` falls through to the operand error.
+    if let Some(result) = ops::instance_method_call(v, "__abs__", &[v]) {
+        if exc::pending() {
+            return NONE;
+        }
+        if result != value::NOT_IMPLEMENTED {
+            return result;
+        }
+    }
     exc::raise_with_message(
         TYPE_ERROR,
         &format!("bad operand type for abs(): '{}'", value::type_name(v)),
@@ -906,36 +949,6 @@ pub(crate) fn callable(v: i64) -> i64 {
             || value::as_ext_function(v).is_some()
             || modules::extension::ext_object_is_callable(v),
     )
-}
-
-/// Python truthiness including a user class's `__bool__` (or `__len__`)
-/// fallback, which [`value::truthy`] cannot see for plain instances.
-pub(crate) fn truthy_value(v: i64) -> bool {
-    if let Some(instance) = value::as_instance(v) {
-        if value::class_lookup(instance.class, "__bool__").is_some() {
-            let result = methods::call(
-                v,
-                b"__bool__".as_ptr(),
-                "__bool__".len(),
-                0,
-                std::ptr::null(),
-            );
-            if exc::pending() {
-                return false;
-            }
-            return value::truthy(result);
-        }
-        if value::class_lookup(instance.class, "__len__").is_some() {
-            let length = len(v);
-            if exc::pending() {
-                return false;
-            }
-            if let Some(n) = value::as_integer(length) {
-                return n != 0;
-            }
-        }
-    }
-    value::truthy(v)
 }
 
 /// Decodes a `range()` argument, raising the Python `TypeError` for
@@ -1901,29 +1914,84 @@ pub(crate) fn zip_strict(argc: usize, argv: *const i64, strict: bool) -> i64 {
 /// is not accepted: Hydro has no unbound-super protocol surface, so a bad
 /// second argument reports CPython's message.
 fn super_two_arg(class: i64, object: i64) -> i64 {
-    if value::as_class(class).is_none() {
+    // The first argument is a type; a builtin type spelling (`int`, `list`)
+    // names the cached class in this runtime.
+    let class = if value::as_class(class).is_some() {
+        class
+    } else {
+        match value::builtin_type_class(class) {
+            Some(mapped) => mapped,
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "super() argument 1 must be a type, not {}",
+                        value::type_name(class)
+                    ),
+                )
+            }
+        }
+    };
+    // CPython's `supercheck`: a class receiver must be a subtype of `class`;
+    // an instance receiver qualifies through its real type, or through a
+    // `__class__` different from the real one (a proxy).
+    // A builtin type spelling (`list`, `int`, ...) is a function value in this
+    // runtime but a type object in CPython, so `super(cls, list)` treats it as
+    // one.
+    let object_class = if value::as_class(object).is_some() {
+        Some(object)
+    } else {
+        value::builtin_type_class(object)
+    };
+    let mut start = None;
+    if let Some(object_class) = object_class {
+        if value::class_mro(object_class).contains(&class) {
+            start = Some(object_class);
+        }
+    }
+    if start.is_none() {
+        // `Py_TYPE(obj)`: a type operand reports its metaclass.
+        let real = match object_class {
+            Some(object_class) => value::type_class(object_class),
+            None => value::type_class(object),
+        };
+        if value::as_class(real).is_some() && value::class_mro(real).contains(&class) {
+            start = Some(real);
+        } else {
+            match python_class_of(object) {
+                Ok(Some(declared)) => {
+                    let declared = value::builtin_type_class(declared).unwrap_or(declared);
+                    if declared != real
+                        && value::as_class(declared).is_some()
+                        && value::class_mro(declared).contains(&class)
+                    {
+                        start = Some(declared);
+                    }
+                }
+                Ok(None) => {}
+                // A raising `__class__` lookup keeps its exception.
+                Err(()) => return NONE,
+            }
+        }
+    }
+    if start.is_none() {
+        let (type_or_instance, object_name) = match object_class {
+            Some(object_class) => (
+                "type",
+                value::class_display_name(object_class)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| value::type_name_of(object)),
+            ),
+            None => ("instance of", value::type_name_of(object)),
+        };
+        let class_name = value::class_display_name(class)
+            .map(str::to_string)
+            .unwrap_or_else(|| value::type_name_of(class));
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
-                "super() argument 1 must be a type, not '{}'",
-                value::type_name(class)
+                "super(type, obj): obj ({type_or_instance} {object_name}) is not an instance or subtype of type ({class_name})."
             ),
-        );
-    }
-    let start = match value::instance_class_value(object) {
-        Some(start) => start,
-        None if value::as_class(object).is_some() => object,
-        None => {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                "super(type, obj): obj must be an instance or subtype of type",
-            )
-        }
-    };
-    if !value::class_mro(start).contains(&class) {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            "super(type, obj): obj must be an instance or subtype of type",
         );
     }
     value::super_new(class, object)
@@ -1934,15 +2002,22 @@ fn super_two_arg(class: i64, object: i64) -> i64 {
 /// Attribute access on an unbound proxy has no receiver, so it raises
 /// `AttributeError`; the value itself only exists for signature parity.
 fn super_unbound(class: i64) -> i64 {
-    if value::as_class(class).is_none() {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "super() argument 1 must be a type, not '{}'",
-                value::type_name(class)
-            ),
-        );
-    }
+    let class = if value::as_class(class).is_some() {
+        class
+    } else {
+        match value::builtin_type_class(class) {
+            Some(mapped) => mapped,
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "super() argument 1 must be a type, not {}",
+                        value::type_name(class)
+                    ),
+                )
+            }
+        }
+    };
     value::super_new(class, NONE)
 }
 
@@ -2700,7 +2775,13 @@ pub(crate) fn call_star_kw(
     let roots = crate::heap::root_values(&roots_source);
     let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
     for (keyword, item) in &keywords {
-        pairs.push(value::str_alloc(keyword.clone()));
+        let name_value = value::str_alloc(keyword.clone());
+        // Root the freshly allocated name immediately: `pairs` is native
+        // memory the collector cannot scan, and the next name allocation may
+        // collect this one before the dispatcher sees the pair. The single
+        // release below covers these roots because they start after `roots`.
+        crate::heap::root_values(std::slice::from_ref(&name_value));
+        pairs.push(name_value);
         pairs.push(*item);
     }
     let result = call_kw(
@@ -2869,7 +2950,11 @@ pub(crate) fn call_kw(
             return result;
         }
         let instance = value::instance_new(class);
-        let Some((kind, init)) = value::class_member(class, "__init__") else {
+        let init_slot = constructor_slot(class, "__init__", instance);
+        if exc::pending() {
+            return NONE;
+        }
+        let Some((kind, init)) = init_slot else {
             if !args.is_empty() || !keywords.is_empty() {
                 let name = value::class_display_name(class)
                     .unwrap_or("class")
@@ -2898,6 +2983,19 @@ pub(crate) fn call_kw(
             }
             return instance;
         };
+        // CPython's `object.__init__`: it accepts no arguments unless the
+        // allocator already consumed them (a custom `__new__`), exactly like
+        // the positional class-call path.
+        if value::is_object_init(init) {
+            if args.is_empty() && keywords.is_empty() {
+                return instance;
+            }
+            if methods::class_has_custom_new(class) {
+                return instance;
+            }
+            let name = value::class_display_name(class).unwrap_or("class");
+            return exc::raise_with_message(TYPE_ERROR, &format!("{name}() takes no arguments"));
+        }
         if value::function_signature(init).is_empty() || value::function_full_entry(init) == 0 {
             // A native class constructor (for example `pickle.Unpickler`,
             // whose class is a native value and whose inherited `__init__` is
@@ -4773,6 +4871,44 @@ extern "C" fn code_init_entry(_argv: *const i64) -> i64 {
     NONE
 }
 
+/// Resolves a class-call constructor slot (`__init__`/`__new__`) through the
+/// class namespace.
+///
+/// [`value::class_member`] drops `ClassEntry::Attr` entries, so a class body
+/// that assigns a descriptor (`__init__ = property(getter)`) would look like a
+/// class without an initializer. CPython's `type.__call__` reads the slot
+/// through the type and runs the descriptor; `instance` is the receiver it
+/// binds to (`NONE` for `__new__`, which is read before allocation). A
+/// descriptor that raises leaves the pending exception set, and callers check
+/// [`exc::pending`] before treating the `None` as a missing slot.
+fn constructor_slot(class: i64, name: &str, instance: i64) -> Option<(MethodKind, i64)> {
+    match value::class_lookup(class, name)? {
+        value::ClassEntry::Method(kind, function) => Some((kind, function)),
+        value::ClassEntry::Attr(item) => match value::as_descriptor(item) {
+            Some(descriptor) => match descriptor.kind {
+                value::DescriptorKind::Classmethod => {
+                    Some((MethodKind::Classmethod, descriptor.target))
+                }
+                value::DescriptorKind::Staticmethod => {
+                    Some((MethodKind::Staticmethod, descriptor.target))
+                }
+                value::DescriptorKind::Property | value::DescriptorKind::TypeAnnotations => {
+                    let entry = value::ClassEntry::Attr(item);
+                    let result = methods::data_descriptor_get(instance, class, &entry)?;
+                    if exc::pending() {
+                        return None;
+                    }
+                    Some((MethodKind::Normal, result))
+                }
+            },
+            // A plain function assigned after class creation binds like a
+            // normal method; a non-callable value reaches the call and reports
+            // the usual "not callable" TypeError.
+            None => Some((MethodKind::Normal, item)),
+        },
+    }
+}
+
 /// Runs a compiled `__new__` override for a class call.
 ///
 /// CPython's `type.__call__` invokes `cls.__new__(cls, *args, **kwargs)`
@@ -4784,7 +4920,11 @@ extern "C" fn code_init_entry(_argv: *const i64) -> i64 {
 /// returns an instance of `class`, its `__init__` runs with the same
 /// arguments; any other result is returned unchanged, as in CPython.
 fn call_user_new(class: i64, args: &[i64], keywords: &[(String, i64)]) -> Option<i64> {
-    let (_kind, new) = value::class_member(class, "__new__")?;
+    let slot = constructor_slot(class, "__new__", NONE);
+    if exc::pending() {
+        return Some(NONE);
+    }
+    let (_kind, new) = slot?;
     if value::function_signature(new).is_empty() || value::function_full_entry(new) == 0 {
         return None;
     }
@@ -4815,7 +4955,11 @@ fn call_user_new(class: i64, args: &[i64], keywords: &[(String, i64)]) -> Option
         return Some(NONE);
     }
     if instance_of(result, class) {
-        if let Some((kind, init)) = value::class_member(class, "__init__") {
+        let init_slot = constructor_slot(class, "__init__", result);
+        if exc::pending() {
+            return Some(NONE);
+        }
+        if let Some((kind, init)) = init_slot {
             if !value::function_signature(init).is_empty() && value::function_full_entry(init) != 0
             {
                 let _defining_guard = value::class_lookup_owner(class, "__init__")
@@ -5106,7 +5250,11 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         // A user `__init__` runs on the exception instance with `self` bound,
         // so `class E(Exception): def __init__(self, extra): self.extra = extra`
         // keeps working alongside the exception payload.
-        if let Some((kind, init)) = value::class_member(class, "__init__") {
+        let init_slot = constructor_slot(class, "__init__", instance);
+        if exc::pending() {
+            return NONE;
+        }
+        if let Some((kind, init)) = init_slot {
             if !value::function_signature(init).is_empty() && value::function_full_entry(init) != 0
             {
                 let args = if argc == 0 {
@@ -5149,7 +5297,11 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         if exc::pending() {
             return NONE;
         }
-        let Some((kind, init)) = value::class_member(class, "__init__") else {
+        let init_slot = constructor_slot(class, "__init__", created);
+        if exc::pending() {
+            return NONE;
+        }
+        let Some((kind, init)) = init_slot else {
             return created;
         };
         // The inherited default initializer (`object.__init__`, the slot the
@@ -5196,7 +5348,11 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
             None => value::instance_new(class),
         }
     };
-    let Some((kind, init)) = value::class_member(class, "__init__") else {
+    let init_slot = constructor_slot(class, "__init__", instance);
+    if exc::pending() {
+        return NONE;
+    }
+    let Some((kind, init)) = init_slot else {
         if argc > 0 {
             return exc::raise_with_message(TYPE_ERROR, &format!("{name}() takes no arguments"));
         }
@@ -7119,7 +7275,17 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         },
         Builtin::Bool => match args {
             [] => value::FALSE,
-            [value] => value::bool_value(truthy_value(*value)),
+            [value] => {
+                // `bool(x)` runs the `__bool__`/`__len__` protocol, which can
+                // raise (a `__bool__` returning a non-bool); the infallible
+                // truthiness helpers would silently coerce it.
+                let truth = methods::truth_test(*value);
+                if exc::pending() {
+                    NONE
+                } else {
+                    value::bool_value(truth)
+                }
+            }
             _ => builtin_arity_error("bool", "at most 1", argc),
         },
         Builtin::Type => match args {
@@ -7131,7 +7297,12 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
             [class, object] => super_two_arg(*class, *object),
             [class] => super_unbound(*class),
             [] => exc::raise_with_message(RUNTIME_ERROR, "super(): no arguments"),
-            _ => builtin_arity_error("super", "at most 2", argc),
+            // CPython's `super_init` wording (`test_super_argcount` matches
+            // "expected at most").
+            _ => exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("super() expected at most 2 arguments, got {argc}"),
+            ),
         },
         Builtin::Reversed => match args {
             [value] => reversed(*value),
@@ -7759,12 +7930,16 @@ fn extremum_keywords(
 ///
 /// CPython asks the type's `__reversed__` first (`collections.deque` provides
 /// one); a list gets a live backwards iterator (appends ignored, shrinking
-/// below the cursor ends it); tuples, ranges, strings and bytes are reversed
-/// into a snapshot iterator; any other iterable keeps the previous permissive
-/// materialisation.
+/// below the cursor ends it); a range gets a lazy backwards walk over the
+/// range payload (`reversed(range(i64::MIN, i64::MAX))` must not allocate);
+/// tuples, strings and bytes are reversed into a snapshot iterator; any other
+/// iterable keeps the previous permissive materialisation.
 fn reversed(value: i64) -> i64 {
     if value::as_list(value).is_some() {
         return crate::iter::iter_new_reversed_list(value);
+    }
+    if value::as_range(value).is_some() {
+        return crate::iter::iter_new_reversed_range(value);
     }
     if value::as_instance(value).is_some() || value::as_class(value).is_some() {
         let method = methods::getattr(value, b"__reversed__".as_ptr(), "__reversed__".len());
@@ -7788,27 +7963,6 @@ fn reversed(value: i64) -> i64 {
             .iter()
             .map(|byte| ops::int_result(i64::from(*byte)))
             .collect()
-    } else if let Some((start, stop, step)) = value::as_range(value) {
-        let mut items = Vec::new();
-        let mut current = start;
-        if step > 0 {
-            while current < stop {
-                items.push(ops::int_result(current));
-                current = match current.checked_add(step) {
-                    Some(next) => next,
-                    None => break,
-                };
-            }
-        } else if step < 0 {
-            while current > stop {
-                items.push(ops::int_result(current));
-                current = match current.checked_add(step) {
-                    Some(next) => next,
-                    None => break,
-                };
-            }
-        }
-        items
     } else {
         let iterator = crate::iter::iter_new(value);
         if exc::pending() {
@@ -8136,8 +8290,9 @@ fn invalid_format_spec(spec: &str) -> Option<String> {
 }
 
 /// `isinstance(value, target)`: `target` is a native type (an `int`, `float`,
-/// `str`, ... builtin value), `None` for `NoneType`, a class, or a tuple of
-/// those. Anything else is a `TypeError`.
+/// `str`, ... builtin value), `None` for `NoneType`, a class, a tuple or PEP
+/// 604 union of those, or CPython's non-class class protocol (an object whose
+/// `__class__` walks a tuple `__bases__`). Anything else is a `TypeError`.
 ///
 /// Built-in exception classes participate in the CPython hierarchy:
 /// `isinstance(ValueError(), Exception)` and
@@ -8164,7 +8319,9 @@ pub(crate) fn isinstance(value: i64, target: i64) -> i64 {
 /// The check follows the CPython hierarchy for exception classes
 /// (`issubclass(SyntaxError, Exception)`), walks the base chain of
 /// user-defined classes, and treats every class as a subclass of the cached
-/// `object` class. Non-class arguments raise `TypeError`, matching CPython.
+/// `object` class. An operand that is not a class is legal when it exposes a
+/// tuple `__bases__` (CPython's `abstract_issubclass` walk); otherwise the
+/// corresponding `TypeError` is raised.
 pub(crate) fn issubclass(subclass: i64, class: i64) -> i64 {
     let checked = subclass_check(subclass, class);
     // A metaclass `__subclasscheck__` that raised keeps its own exception.
@@ -8190,21 +8347,37 @@ enum SubclassError {
 }
 
 thread_local! {
-    /// Nesting depth of metaclass type-check hooks. A hook that calls
-    /// `isinstance`/`issubclass` again — `ABCMeta`'s native hooks delegate
-    /// back to the builtin, and a user hook calls `super().__subclasscheck__`,
-    /// which resolves to the native `type` slot — must see the default answer
-    /// instead of re-entering itself.
-    static TYPE_CHECK_HOOK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Active metaclass type-check hooks, as `(class, is_subclasscheck)`
+    /// pairs.
+    ///
+    /// A hook may call `isinstance`/`issubclass` again: `_py_abc.ABCMeta`'s
+    /// `__instancecheck__` delegates to the class's own `__subclasscheck__`,
+    /// and `__subclasscheck__` recursively checks registered ABCs (whose own
+    /// hooks must still run). CPython suppresses only the exact same
+    /// class-and-hook pair being re-entered, so the active set is precise
+    /// rather than a global nesting counter.
+    static ACTIVE_TYPE_CHECK_HOOKS: std::cell::RefCell<Vec<(i64, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Decrements [`TYPE_CHECK_HOOK_DEPTH`] when dropped, including on unwind and
-/// on an early return from a raising hook.
-struct TypeCheckHookGuard;
+/// Removes the hook pair published by [`metaclass_type_hook`] when dropped,
+/// including on unwind and on an early return from a raising hook.
+struct TypeCheckHookGuard {
+    class: i64,
+    subclass_check: bool,
+}
 
 impl Drop for TypeCheckHookGuard {
     fn drop(&mut self) {
-        TYPE_CHECK_HOOK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        ACTIVE_TYPE_CHECK_HOOKS.with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(position) = active
+                .iter()
+                .rposition(|&(class, check)| class == self.class && check == self.subclass_check)
+            {
+                active.remove(position);
+            }
+        });
     }
 }
 
@@ -8214,7 +8387,8 @@ impl Drop for TypeCheckHookGuard {
 /// `type(class).__subclasscheck__` and `type(class).__instancecheck__`, so a
 /// metaclass (`test_typechecks.py`'s `ABC`) decides for the classes it builds.
 /// The native `type` default is skipped — it is this very function — and so is
-/// a nested call from inside a hook.
+/// re-entering the exact same `(class, hook)` pair from inside that hook;
+/// other classes' hooks still run while one is active.
 ///
 /// Returns `None` when the class has no custom hook; a raising hook leaves its
 /// exception pending and also yields `None`.
@@ -8243,23 +8417,61 @@ fn metaclass_type_hook(class: i64, name: &str, operand: i64) -> Option<bool> {
     ) {
         return None;
     }
-    if TYPE_CHECK_HOOK_DEPTH.with(|depth| depth.get()) > 0 {
+    let subclass_check = name == "__subclasscheck__";
+    if ACTIVE_TYPE_CHECK_HOOKS.with(|active| {
+        active
+            .borrow()
+            .iter()
+            .any(|&(active_class, check)| active_class == class && check == subclass_check)
+    }) {
         return None;
     }
+    ACTIVE_TYPE_CHECK_HOOKS.with(|active| active.borrow_mut().push((class, subclass_check)));
+    let _guard = TypeCheckHookGuard {
+        class,
+        subclass_check,
+    };
     // Reading the slot on the class binds it to the class, exactly like the
     // direct `Cls.__subclasscheck__(obj)` spelling.
     let hook = methods::getattr(class, name.as_ptr(), name.len());
     if exc::pending() {
         return None;
     }
-    TYPE_CHECK_HOOK_DEPTH.with(|depth| depth.set(depth.get() + 1));
-    let _guard = TypeCheckHookGuard;
     let args = [operand];
     let result = call(hook, 1, args.as_ptr());
     if exc::pending() {
         return None;
     }
     Some(value::truthy(result))
+}
+
+/// CPython's `recursive_issubclass`: the slow path for an operand that is not
+/// a class object. `check_class` validates both operands through `__bases__`
+/// (a missing or non-tuple attribute is the corresponding argument `TypeError`,
+/// while any other exception stays pending), then `abstract_issubclass` walks
+/// the derived value's bases.
+fn recursive_issubclass(derived: i64, class: i64) -> Result<bool, SubclassError> {
+    if value::as_class(derived).is_none() && value::builtin_type_class(derived).is_none() {
+        match abstract_bases(derived) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(SubclassError::Subclass),
+            Err(()) => return Ok(false),
+        }
+    }
+    if value::as_class(class).is_none()
+        && value::builtin_type_class(class).is_none()
+        && !crate::modules::types::is_union(class)
+    {
+        match abstract_bases(class) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(SubclassError::Class),
+            Err(()) => return Ok(false),
+        }
+    }
+    match abstract_issubclass(derived, class) {
+        Ok(result) => Ok(result),
+        Err(()) => Ok(false),
+    }
 }
 
 /// Tri-state check for `issubclass`, with the offending argument on failure.
@@ -8274,20 +8486,10 @@ fn subclass_check(subclass: i64, class: i64) -> Result<bool, SubclassError> {
     let subclass = value::builtin_type_class(subclass).unwrap_or(subclass);
     let class = value::builtin_type_class(class).unwrap_or(class);
     if let Some(types) = value::as_tuple(class) {
-        if value::as_class(subclass).is_none()
-            && !value::as_ext_object(subclass)
-                .is_some_and(|extension| crate::capi::object_is_type(extension.object))
-        {
-            return Err(SubclassError::Subclass);
-        }
+        // CPython's `object_issubclass` recurses per member, so nested tuples
+        // (and a non-class member) are validated by their own check; an empty
+        // tuple is simply False.
         for &candidate in types {
-            if value::as_class(candidate).is_none()
-                && value::builtin_type_class(candidate).is_none()
-                && !value::as_ext_object(candidate)
-                    .is_some_and(|extension| crate::capi::object_is_type(extension.object))
-            {
-                return Err(SubclassError::Class);
-            }
             if subclass_check(subclass, candidate)? {
                 return Ok(true);
             }
@@ -8300,12 +8502,6 @@ fn subclass_check(subclass: i64, class: i64) -> Result<bool, SubclassError> {
     // not a class; a parameterized generic member (`list[int] | int`) has no
     // class meaning and keeps the arg-2 `TypeError`.
     if crate::modules::types::is_union(class) {
-        if value::as_class(subclass).is_none()
-            && !value::as_ext_object(subclass)
-                .is_some_and(|extension| crate::capi::object_is_type(extension.object))
-        {
-            return Err(SubclassError::Subclass);
-        }
         let Some(members) = value::instance_attr(class, "__args__").and_then(value::as_tuple)
         else {
             return Err(SubclassError::Class);
@@ -8316,13 +8512,9 @@ fn subclass_check(subclass: i64, class: i64) -> Result<bool, SubclassError> {
             } else {
                 candidate
             };
-            if value::as_class(candidate).is_none()
-                && value::builtin_type_class(candidate).is_none()
-                && !value::as_ext_object(candidate)
-                    .is_some_and(|extension| crate::capi::object_is_type(extension.object))
-            {
-                return Err(SubclassError::Class);
-            }
+            // As in a tuple target, each member runs its own recursive check;
+            // a member with no class meaning (`list[int] | int`) then raises
+            // the arg-2 `TypeError` from that check.
             if subclass_check(subclass, candidate)? {
                 return Ok(true);
             }
@@ -8376,7 +8568,10 @@ fn subclass_check(subclass: i64, class: i64) -> Result<bool, SubclassError> {
         {
             return Ok(true);
         }
-        return Err(SubclassError::Subclass);
+        // A non-class `derived` is legal when it exposes a tuple `__bases__`
+        // (the abstract classes of `test_isinstance.py`); CPython validates it
+        // before answering through the bases walk.
+        return recursive_issubclass(subclass, class);
     }
     if value::is_object_class(class) {
         // Every class is a subclass of `object`.
@@ -8394,7 +8589,10 @@ fn subclass_check(subclass: i64, class: i64) -> Result<bool, SubclassError> {
         }));
     }
     if value::as_class(class).is_none() {
-        return Err(SubclassError::Class);
+        // A non-class `class` operand must at least expose a tuple
+        // `__bases__`; `recursive_issubclass` reports the arg-2 `TypeError`
+        // (or propagates the attribute error) accordingly.
+        return recursive_issubclass(subclass, class);
     }
     // An `ABCMeta` class's `__subclasshook__` decides before the real and
     // registered edges (CPython's `__subclasscheck__` calls it first), even
@@ -8492,6 +8690,185 @@ fn enter_type_check() -> bool {
     true
 }
 
+/// CPython's `abstract_get_bases` for a value that is not a class: reads
+/// `value.__bases__` through the attribute protocol.
+///
+/// `Ok(None)` covers both a missing attribute and a non-tuple value; CPython's
+/// `check_class` reports the same `TypeError` for both. Any other exception
+/// stays pending and yields `Err(())`.
+fn abstract_bases(value: i64) -> Result<Option<Vec<i64>>, ()> {
+    let bases = methods::getattr(value, b"__bases__".as_ptr(), 9);
+    if exc::pending() {
+        if exc::pending_tag() == i64::from(ATTRIBUTE_ERROR) {
+            exc::clear();
+            return Ok(None);
+        }
+        return Err(());
+    }
+    Ok(value::as_tuple(bases).map(|items| items.to_vec()))
+}
+
+/// CPython's `abstract_issubclass`: identity first, then the `__bases__` walk
+/// for a non-class `derived`. A real class answers through its C3
+/// linearization, which is the same base chain CPython walks.
+///
+/// The recursive multi-base case charges [`enter_type_check`], so a cyclic
+/// `__bases__` raises `RecursionError` instead of overflowing the stack.
+fn abstract_issubclass(derived: i64, class: i64) -> Result<bool, ()> {
+    if !enter_type_check() {
+        return Ok(false);
+    }
+    let _guard = TypeCheckDepthGuard;
+    let derived = value::builtin_type_class(derived).unwrap_or(derived);
+    let class = value::builtin_type_class(class).unwrap_or(class);
+    let mut derived = derived;
+    loop {
+        if derived == class {
+            return Ok(true);
+        }
+        if value::as_class(derived).is_some() {
+            return Ok(value::class_mro(derived).contains(&class));
+        }
+        let bases = match abstract_bases(derived) {
+            Ok(Some(bases)) => bases,
+            Ok(None) => return Ok(false),
+            Err(()) => return Err(()),
+        };
+        match bases.len() {
+            0 => return Ok(false),
+            // Single inheritance is a loop in CPython: no recursive call.
+            1 => derived = value::builtin_type_class(bases[0]).unwrap_or(bases[0]),
+            _ => {
+                for base in bases {
+                    if abstract_issubclass(base, class)? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+        }
+    }
+}
+
+/// CPython's `PyObject_GetOptionalAttr(value, "__class__")` as used by
+/// `object_isinstance`: `Ok(None)` when the attribute is absent (an
+/// `AttributeError` is cleared), `Err(())` when another exception is pending.
+fn python_class_of(value: i64) -> Result<Option<i64>, ()> {
+    // `object.__class__` is a getset descriptor, but a class body may shadow it
+    // with its own `__class__` entry (`test_isinstance.py` does). The runtime's
+    // attribute fast path reports the real class without consulting such an
+    // entry, so resolve a shadowing entry here; a `__getattribute__` override
+    // still goes through `getattr`.
+    if let Some(class) = value::instance_class_value(value) {
+        let overridden_getattribute = value::class_lookup_owner(class, "__getattribute__")
+            .is_some_and(|owner| !value::is_object_class(owner));
+        let shadowed = value::class_lookup_owner(class, "__class__")
+            .is_some_and(|owner| !value::is_object_class(owner));
+        if shadowed && !overridden_getattribute {
+            if let Some(entry) = value::class_lookup(class, "__class__") {
+                let result = match entry {
+                    // A property assigned in the class body is kept as an
+                    // attribute descriptor; binding it is a getter call.
+                    value::ClassEntry::Attr(item) => match value::as_descriptor(item) {
+                        Some(descriptor) => match descriptor.kind {
+                            value::DescriptorKind::Property => {
+                                let getter = descriptor.fget();
+                                if getter == NONE {
+                                    return Ok(None);
+                                }
+                                let arguments = [value];
+                                call(getter, 1, arguments.as_ptr())
+                            }
+                            value::DescriptorKind::Classmethod => {
+                                value::partial_new(descriptor.target, vec![class])
+                            }
+                            value::DescriptorKind::Staticmethod => descriptor.target,
+                            value::DescriptorKind::TypeAnnotations => item,
+                        },
+                        None => item,
+                    },
+                    value::ClassEntry::Method(MethodKind::Property, function) => {
+                        let arguments = [value];
+                        call(function, 1, arguments.as_ptr())
+                    }
+                    value::ClassEntry::Method(MethodKind::Normal, function) => {
+                        value::partial_new(function, vec![value])
+                    }
+                    value::ClassEntry::Method(MethodKind::Classmethod, function) => {
+                        value::partial_new(function, vec![class])
+                    }
+                    value::ClassEntry::Method(MethodKind::Staticmethod, function) => function,
+                };
+                if exc::pending() {
+                    // A property getter that raises AttributeError makes the
+                    // attribute absent for `PyObject_GetOptionalAttr`.
+                    if exc::pending_tag() == i64::from(ATTRIBUTE_ERROR) {
+                        exc::clear();
+                        return Ok(None);
+                    }
+                    return Err(());
+                }
+                return Ok(Some(result));
+            }
+        }
+    }
+    let result = methods::getattr(value, b"__class__".as_ptr(), 9);
+    if exc::pending() {
+        if exc::pending_tag() == i64::from(ATTRIBUTE_ERROR) {
+            exc::clear();
+            return Ok(None);
+        }
+        return Err(());
+    }
+    Ok(Some(result))
+}
+
+/// Origin type of a bare `typing` container alias used as an `isinstance`
+/// target: CPython's `typing.List` is a `_SpecialGenericAlias` whose
+/// `__instancecheck__` delegates to `list`, but this runtime spells it as a
+/// placeholder class, so the membership test has to substitute the origin.
+///
+/// Only the cached placeholder compares equal to the module constant, keeping
+/// a user class that merely shares the name out of this path.
+fn typing_alias_class(class: i64) -> Option<i64> {
+    let name = value::class_display_name(class)?;
+    let origin = match name {
+        "List" => Builtin::List,
+        "Dict" => Builtin::Dict,
+        "Set" => Builtin::Set,
+        "FrozenSet" => Builtin::Frozenset,
+        "Tuple" => Builtin::Tuple,
+        "Type" => Builtin::Type,
+        _ => return None,
+    };
+    if crate::modules::typing::constant(name) != class {
+        return None;
+    }
+    value::builtin_type_class(value::builtin_function_new(origin))
+}
+
+/// CPython's `object_isinstance` for a class operand: the direct type test,
+/// then the `__class__` retry (`PyObject_GetOptionalAttr(inst, "__class__")`)
+/// when the real type does not match. `None` keeps a pending exception.
+fn instance_of_via_class(value: i64, class: i64) -> Option<bool> {
+    if instance_of(value, class) {
+        return Some(true);
+    }
+    match python_class_of(value) {
+        Err(()) => None,
+        Ok(None) => Some(false),
+        Ok(Some(declared)) => {
+            let real = value::type_class(value);
+            let declared = value::builtin_type_class(declared).unwrap_or(declared);
+            Some(
+                declared != real
+                    && value::as_class(declared).is_some()
+                    && value::class_mro(declared).contains(&class),
+            )
+        }
+    }
+}
+
 fn type_check(value: i64, target: i64) -> Option<bool> {
     if !enter_type_check() {
         return None;
@@ -8538,6 +8915,11 @@ fn type_check(value: i64, target: i64) -> Option<bool> {
         return Some(result == value::bool_value(true));
     }
     if value::as_class(target).is_some() {
+        // A bare `typing.List`/`Dict`/`Tuple` alias answers through its origin
+        // type (`isinstance([], typing.List)`).
+        if let Some(origin) = typing_alias_class(target) {
+            return instance_of_via_class(value, origin);
+        }
         // The concrete `collections.abc` mapping-view classes are structural
         // in CPython: the native dict views satisfy KeysView/ItemsView/
         // ValuesView without being registered as virtual subclasses.
@@ -8563,7 +8945,7 @@ fn type_check(value: i64, target: i64) -> Option<bool> {
         if let Some(result) = metaclass_type_hook(target, "__instancecheck__", value) {
             return Some(result);
         }
-        return Some(instance_of(value, target));
+        return instance_of_via_class(value, target);
     }
     if let Some(function) = value::as_function(target) {
         match &function.body {
@@ -8571,13 +8953,18 @@ fn type_check(value: i64, target: i64) -> Option<bool> {
                 if let Some(result) = descriptor_type_check(value, *builtin) {
                     return Some(result);
                 }
-                if *builtin == Builtin::Tuple {
-                    return Some(instance_of(
-                        value,
-                        value::type_class(value::tuple_new(Vec::new())),
-                    ));
+                // A definite named answer still needs CPython's `__class__`
+                // retry at the class level (`isinstance(proxy, bool)`), so a
+                // `False` goes through the cached class of the same name.
+                if let Some(result) = named_type_check(value, builtin.name()) {
+                    if !result {
+                        if let Some(class) = value::builtin_type_class(target) {
+                            return instance_of_via_class(value, class);
+                        }
+                    }
+                    return Some(result);
                 }
-                return named_type_check(value, builtin.name());
+                return None;
             }
             // `types.FunctionType` and `types.UnionType` are declared as
             // module functions so `types.FunctionType(...)` compiles; the
@@ -8607,17 +8994,25 @@ fn type_check(value: i64, target: i64) -> Option<bool> {
                     return descriptor_type_check(value, builtin);
                 }
                 let class = value::builtin_type_class(target)?;
-                if let Some(result) =
-                    value::class_display_name(class).and_then(|name| named_type_check(value, name))
-                {
-                    return Some(result);
-                }
-                return Some(instance_of(value, class));
+                return instance_of_via_class(value, class);
             }
             _ => {}
         }
     }
-    None
+    // CPython's `object_isinstance` slow path for a non-type target: the
+    // target must expose a tuple `__bases__` (a missing or non-tuple one is
+    // the `TypeError` the caller raises), then the value's `__class__` is
+    // walked against it. `test_isinstance.py`'s abstract classes rely on it.
+    match abstract_bases(target) {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(()) => return None,
+    }
+    let declared = match python_class_of(value) {
+        Ok(Some(declared)) => declared,
+        Ok(None) => return Some(false),
+        Err(()) => return None,
+    };
+    abstract_issubclass(declared, target).ok()
 }
 
 /// Whether `class` ultimately derives from the runtime `typing.Protocol`
@@ -8675,6 +9070,14 @@ fn named_type_check(value: i64, name: &str) -> Option<bool> {
         "bytes" => value::as_bytearray(value).is_none() && value::as_bytes(value).is_some(),
         "bytearray" => value::as_bytearray(value).is_some(),
         "memoryview" => value::as_memoryview(value).is_some(),
+        // `types.CapsuleType` is the cached `PyCapsule` class. A capsule is
+        // its own runtime kind; an extension object whose C type is
+        // `PyCapsule` (an opaque handle the extension allocates itself)
+        // reports the same type name.
+        "PyCapsule" => {
+            value::as_capsule(value).is_some()
+                || value::ext_object_type_name(value) == Some("PyCapsule")
+        }
         // `type(range(3))` is the `range` spelling itself, so `isinstance(r,
         // type(r))` resolves the name here.
         "range" => value::as_range(value).is_some(),
@@ -9734,6 +10137,109 @@ mod tests {
             TRUE
         );
         assert!(!exc::pending(), "{}", pending_message());
+    }
+
+    thread_local! {
+        static NESTED_HOOK_TARGET: std::cell::Cell<i64> = const { std::cell::Cell::new(NONE) };
+    }
+
+    #[test]
+    fn nested_metaclass_hooks_of_other_classes_still_run() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+
+        // Outer hook: asks whether the operand is a subclass of another ABC
+        // whose own hook must run even though the outer hook is active.
+        extern "C" fn reenter(argv: *const i64) -> i64 {
+            // A bound method of the class receives `(cls, subclass)`.
+            let operand = unsafe { *argv.add(1) };
+            let target = NESTED_HOOK_TARGET.with(|target| target.get());
+            issubclass(operand, target)
+        }
+        extern "C" fn returns_true(_argv: *const i64) -> i64 {
+            TRUE
+        }
+        let type_builtin = value::builtin_function_new(Builtin::Type);
+        let inner_meta = value::class_new_multi(
+            "InnerMeta".to_string(),
+            vec![type_builtin],
+            NONE,
+            vec![(
+                "__subclasscheck__".to_string(),
+                value::function_new(
+                    returns_true as *const () as usize,
+                    2,
+                    "__subclasscheck__".to_string(),
+                ),
+                MethodKind::Normal,
+            )],
+            Vec::new(),
+        );
+        let inner = value::class_new_multi(
+            "Inner".to_string(),
+            Vec::new(),
+            inner_meta,
+            Vec::new(),
+            Vec::new(),
+        );
+        let outer_meta = value::class_new_multi(
+            "OuterMeta".to_string(),
+            vec![type_builtin],
+            NONE,
+            vec![(
+                "__subclasscheck__".to_string(),
+                value::function_new(
+                    reenter as *const () as usize,
+                    2,
+                    "__subclasscheck__".to_string(),
+                ),
+                MethodKind::Normal,
+            )],
+            Vec::new(),
+        );
+        let outer = value::class_new_multi(
+            "Outer".to_string(),
+            Vec::new(),
+            outer_meta,
+            Vec::new(),
+            Vec::new(),
+        );
+        NESTED_HOOK_TARGET.with(|target| target.set(inner));
+
+        // The old global nesting counter suppressed `Inner`'s hook here and
+        // reported False; only the re-entered `(class, hook)` pair may be
+        // suppressed.
+        assert_eq!(
+            issubclass(value::builtin_function_new(Builtin::Float), outer),
+            TRUE
+        );
+        assert!(!exc::pending(), "{}", pending_message());
+    }
+
+    #[test]
+    fn capsule_predicate_matches_capsules() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let capsule = value::capsule_new(0x1234, Some("demo".to_string()));
+        assert_eq!(named_type_check(capsule, "PyCapsule"), Some(true));
+        assert_eq!(named_type_check(string("x"), "PyCapsule"), Some(false));
+    }
+
+    #[test]
+    fn print_writes_to_the_current_sys_stdout() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let stream = crate::modules::call_native("io", "StringIO", 0, std::ptr::null());
+        assert!(!exc::pending(), "{}", pending_message());
+        let previous = crate::modules::module_get_by_name("sys", "stdout");
+        crate::core::globals::set_attribute_override("sys", "stdout", stream);
+        let args = [string("captured")];
+        print(1, args.as_ptr());
+        crate::core::globals::set_attribute_override("sys", "stdout", previous);
+        assert!(!exc::pending(), "{}", pending_message());
+        let result = methods::call(stream, b"getvalue".as_ptr(), 8, 0, std::ptr::null());
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(value::as_str(result), Some("captured\n"));
     }
 
     #[test]
@@ -11557,19 +12063,28 @@ mod tests {
             );
         }
         // `super()` asks for the next attribute in the real linearization,
-        // which ends at `object`; `class_lookup` keeps the construction
-        // fallback narrow, so a missing `__init__` still means "no
-        // initializer" for ordinary instance construction.
+        // which ends at `object`; the constructor slots are inherited like
+        // every other `object` entry, and the class-call path recognises them
+        // as the default (`is_object_init`) rather than looking for absence.
         assert!(matches!(
             value::class_lookup_after(class, class, "__init__"),
             Some(value::ClassEntry::Method(MethodKind::Normal, _))
         ));
         assert_eq!(
             value::class_lookup_owner(class, "__init__"),
-            None,
-            "the construction path must not synthesize object.__init__"
+            Some(value::object_class()),
+            "object.__init__ is the inherited default initializer"
         );
-        assert!(value::class_lookup(class, "__init__").is_none());
+        assert!(matches!(
+            value::class_lookup(class, "__init__"),
+            Some(value::ClassEntry::Method(MethodKind::Normal, function))
+                if value::is_object_init(function)
+        ));
+        assert!(matches!(
+            value::class_lookup(class, "__new__"),
+            Some(value::ClassEntry::Method(MethodKind::Staticmethod, function))
+                if value::is_object_new(function)
+        ));
 
         // The `sentinel.__init__` body (`self._name = name` through the
         // overridden `__setattr__`) forwards to `super().__setattr__`, which
@@ -11601,6 +12116,35 @@ mod tests {
         );
         assert!(!exc::pending(), "{}", pending_message());
         assert_eq!(value::instance_attr(instance, "_name"), None);
+    }
+
+    /// `class I: __init__ = property(getter)` makes the class call evaluate
+    /// the property getter (CPython's `type.__call__` reads the type's
+    /// `__init__` slot through the descriptor); a raised `AttributeError`
+    /// propagates unchanged, as `test_class`'s
+    /// `testForExceptionsRaisedInInstanceGetattr2` requires.
+    #[test]
+    fn class_call_reads_a_property_init_descriptor() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        extern "C" fn raising_getter(_argv: *const i64) -> i64 {
+            exc::raise_with_message(ATTRIBUTE_ERROR, "booh")
+        }
+        let getter =
+            value::function_new(raising_getter as *const () as usize, 1, "booh".to_string());
+        let descriptor = value::property_new(getter, NONE, NONE);
+        let root = crate::heap::root_values(&[descriptor]);
+        let class = value::class_new_full(
+            "I".to_string(),
+            NONE,
+            Vec::new(),
+            vec![("__init__".to_string(), descriptor)],
+        );
+        crate::heap::release_roots(root);
+        assert_eq!(call(class, 0, std::ptr::null()), NONE);
+        assert_eq!(exc::pending_tag(), ATTRIBUTE_ERROR as i64);
+        assert_eq!(pending_message(), "booh");
+        exc::clear();
     }
 
     #[test]
@@ -13857,5 +14401,313 @@ mod tests {
         let plain = crate::modules::call_native("builtins", "__scalar_new__", 2, args.as_ptr());
         assert!(value::is_int(plain));
         assert_eq!(value::as_integer(plain), Some(3));
+    }
+
+    #[test]
+    fn bool_uses_the_bool_protocol() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        extern "C" fn returns_none(_argv: *const i64) -> i64 {
+            NONE
+        }
+        extern "C" fn returns_false(_argv: *const i64) -> i64 {
+            FALSE
+        }
+        let bad = value::class_new(
+            "BadBool".to_string(),
+            NONE,
+            vec![(
+                "__bool__".to_string(),
+                value::function_new(
+                    returns_none as *const () as usize,
+                    1,
+                    "__bool__".to_string(),
+                ),
+            )],
+        );
+        assert_eq!(
+            builtin_call(Builtin::Bool, &[value::instance_new(bad)]),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert!(pending_message().contains("__bool__ should return bool"));
+        exc::init();
+
+        let falsey = value::class_new(
+            "Falsey".to_string(),
+            NONE,
+            vec![(
+                "__bool__".to_string(),
+                value::function_new(
+                    returns_false as *const () as usize,
+                    1,
+                    "__bool__".to_string(),
+                ),
+            )],
+        );
+        assert_eq!(
+            builtin_call(Builtin::Bool, &[value::instance_new(falsey)]),
+            FALSE
+        );
+        assert!(!exc::pending());
+
+        // Plain values keep using their inherent truth value.
+        assert_eq!(
+            builtin_call(Builtin::Bool, &[value::list_new(Vec::new())]),
+            FALSE
+        );
+        assert_eq!(builtin_call(Builtin::Bool, &[int(3)]), TRUE);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn abs_uses_the_abs_protocol() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        extern "C" fn returns_seven(_argv: *const i64) -> i64 {
+            int(7)
+        }
+        extern "C" fn declines(_argv: *const i64) -> i64 {
+            value::NOT_IMPLEMENTED
+        }
+        let positive = value::class_new(
+            "Positive".to_string(),
+            NONE,
+            vec![(
+                "__abs__".to_string(),
+                value::function_new(
+                    returns_seven as *const () as usize,
+                    1,
+                    "__abs__".to_string(),
+                ),
+            )],
+        );
+        assert_eq!(abs(value::instance_new(positive)), int(7));
+        assert!(!exc::pending());
+
+        let undecided = value::class_new(
+            "Undecided".to_string(),
+            NONE,
+            vec![(
+                "__abs__".to_string(),
+                value::function_new(declines as *const () as usize, 1, "__abs__".to_string()),
+            )],
+        );
+        assert_eq!(abs(value::instance_new(undecided)), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(pending_message(), "bad operand type for abs(): 'Undecided'");
+        exc::init();
+
+        // The scalar fast paths still answer before the protocol.
+        assert_eq!(abs(int(-4)), int(4));
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn isinstance_walks_abstract_bases() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+
+        // `target.__bases__` is an empty tuple: it is a valid non-type class
+        // operand, but nothing derives from it.
+        fn knob(bases: i64) -> i64 {
+            let class = value::class_new_full(
+                "Knob".to_string(),
+                NONE,
+                Vec::new(),
+                vec![("__bases__".to_string(), bases)],
+            );
+            value::instance_new(class)
+        }
+        let target = knob(value::tuple_new(Vec::new()));
+        let mid = knob(value::tuple_new(vec![target]));
+        // `leaf.__class__` is the non-class `mid`, whose `__bases__` names
+        // `target`: exactly CPython's `abstract_issubclass` walk.
+        let holder = value::class_new_full(
+            "Holder".to_string(),
+            NONE,
+            Vec::new(),
+            vec![("__class__".to_string(), mid)],
+        );
+        let leaf = value::instance_new(holder);
+        assert_eq!(isinstance(leaf, target), TRUE);
+        assert!(!exc::pending());
+
+        // A non-type operand with no tuple `__bases__` is a TypeError.
+        let plain = value::instance_new(value::class_new("Plain".to_string(), NONE, Vec::new()));
+        assert_eq!(isinstance(leaf, plain), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        exc::init();
+
+        // A non-tuple `__bases__` is the same argument error.
+        let malformed = value::instance_new(value::class_new_full(
+            "Malformed".to_string(),
+            NONE,
+            Vec::new(),
+            vec![("__bases__".to_string(), int(3))],
+        ));
+        assert_eq!(isinstance(leaf, malformed), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        exc::init();
+
+        // A proxy whose `__class__` is a class derived from the target matches
+        // through CPython's slow `object_isinstance` retry.
+        let base = value::class_new("Base".to_string(), NONE, Vec::new());
+        let derived = value::class_new("Derived".to_string(), base, Vec::new());
+        let proxy_class = value::class_new_full(
+            "Proxy".to_string(),
+            NONE,
+            Vec::new(),
+            vec![("__class__".to_string(), derived)],
+        );
+        assert_eq!(isinstance(value::instance_new(proxy_class), base), TRUE);
+        assert!(!exc::pending());
+
+        // `issubclass` validates the derived operand through `__bases__` too.
+        assert_eq!(
+            issubclass(mid, target),
+            TRUE,
+            "{}",
+            if exc::pending() {
+                pending_message()
+            } else {
+                String::new()
+            }
+        );
+        assert!(!exc::pending());
+        exc::init();
+    }
+
+    #[test]
+    fn isinstance_propagates_non_attribute_class_errors() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        extern "C" fn raises(_argv: *const i64) -> i64 {
+            exc::raise_with_message(RUNTIME_ERROR, "class lookup failed")
+        }
+        let getter = value::function_new(raises as *const () as usize, 1, "__class__".to_string());
+        let class = value::class_new_full(
+            "RaisingClass".to_string(),
+            NONE,
+            Vec::new(),
+            vec![(
+                "__class__".to_string(),
+                value::property_new(getter, NONE, NONE),
+            )],
+        );
+        let instance = value::instance_new(class);
+        assert_eq!(
+            isinstance(instance, value::builtin_function_new(Builtin::Bool)),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
+        assert_eq!(pending_message(), "class lookup failed");
+        exc::init();
+    }
+
+    #[test]
+    fn issubclass_reports_cyclic_bases_as_recursion_error() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let cycle = value::instance_new(value::class_new("Cycle".to_string(), NONE, Vec::new()));
+        let roots = crate::heap::root_values(&[cycle]);
+        let bases = value::tuple_new(vec![cycle, cycle, cycle]);
+        value::instance_setattr(cycle, "__bases__".to_string(), bases);
+        assert_eq!(
+            issubclass(cycle, value::builtin_function_new(Builtin::Int)),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), exc::RECURSION_ERROR as i64);
+        crate::heap::release_roots(roots);
+        exc::init();
+    }
+
+    #[test]
+    fn issubclass_accepts_nested_tuples_and_empty_tuples() {
+        exc::init();
+        let int_type = value::builtin_function_new(Builtin::Int);
+        let str_type = value::builtin_function_new(Builtin::Str);
+        assert_eq!(
+            issubclass(
+                int_type,
+                value::tuple_new(vec![str_type, value::tuple_new(vec![int_type])])
+            ),
+            TRUE
+        );
+        assert!(!exc::pending());
+        // CPython answers an empty tuple without validating the derived operand.
+        assert_eq!(issubclass(int(1), value::tuple_new(Vec::new())), FALSE);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn super_arity_and_supercheck_messages_match_cpython() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let int_type = value::builtin_function_new(Builtin::Int);
+        assert_eq!(
+            builtin_call(Builtin::Super, &[int_type, int_type, int_type]),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "super() expected at most 2 arguments, got 3"
+        );
+        exc::init();
+
+        let c_class = value::class_new("C".to_string(), NONE, Vec::new());
+        let c = value::instance_new(c_class);
+        assert_eq!(builtin_call(Builtin::Super, &[int_type, c]), NONE);
+        assert_eq!(
+            pending_message(),
+            "super(type, obj): obj (instance of C) is not an instance or subtype of type (int)."
+        );
+        exc::init();
+
+        let c_type = c_class;
+        let list_type = value::builtin_function_new(Builtin::List);
+        assert_eq!(builtin_call(Builtin::Super, &[c_type, list_type]), NONE);
+        assert_eq!(
+            pending_message(),
+            "super(type, obj): obj (type list) is not an instance or subtype of type (C)."
+        );
+        exc::init();
+    }
+
+    #[test]
+    fn isinstance_accepts_bare_typing_container_aliases() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let list_alias = crate::modules::typing::constant("List");
+        let tuple_alias = crate::modules::typing::constant("Tuple");
+        assert_eq!(isinstance(value::list_new(Vec::new()), list_alias), TRUE);
+        assert_eq!(isinstance(value::tuple_new(Vec::new()), tuple_alias), TRUE);
+        assert_eq!(isinstance(int(2), list_alias), FALSE);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn reversed_range_is_lazy() {
+        exc::init();
+        // `range(-2**32, 2**32)` has 2**33 members. Materialising them (the
+        // old `reversed` implementation) aborted with an 8 GiB allocation;
+        // the range path must stay a lazy backwards iterator.
+        let range = value::range_new(-(1i64 << 32), 1i64 << 32, 1);
+        let iterator = reversed(range);
+        assert_eq!(value::type_name(iterator), "iterator");
+        assert!(!exc::pending(), "{}", pending_message());
+        let mut out = 0;
+        assert_eq!(crate::iter::iter_next(iterator, &mut out), 1);
+        assert_eq!(value::as_integer(out), Some((1i64 << 32) - 1));
+        assert!(!exc::pending(), "{}", pending_message());
+
+        // A list keeps its snapshot (live reverse) iterator.
+        let list = value::list_new(vec![int(1), int(2)]);
+        let iterator = reversed(list);
+        let mut out = 0;
+        assert_eq!(crate::iter::iter_next(iterator, &mut out), 1);
+        assert_eq!(value::as_integer(out), Some(2));
+        assert!(!exc::pending(), "{}", pending_message());
     }
 }

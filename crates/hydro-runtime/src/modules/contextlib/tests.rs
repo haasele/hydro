@@ -737,3 +737,93 @@ fn contextlib_async_exitstack_exposes_the_base_exit_stack_surface() {
         Some("AsyncExitStack")
     );
 }
+
+/// Async-generator body: yield once, then let an exception escape after
+/// clearing its context (`my_cm`'s `finally: exc.__context__ = None`).
+extern "C" fn am_raise_with_empty_context(_argv: *const i64) -> i64 {
+    crate::fiber::yield_value(int(1));
+    // The thrown exception reaches the suspension point as the pending
+    // exception; the body discards it and raises its own instead.
+    if exc::pending() {
+        let _ = exc::clear();
+    }
+    exc::raise_with_message(exc::VALUE_ERROR, "escaped");
+    let escaped = exc::pending_value();
+    let _ = crate::core::methods::setattr(escaped, b"__context__".as_ptr(), 11, NONE);
+    NONE
+}
+
+#[test]
+fn async_contextmanager_exit_preserves_an_explicit_empty_context() {
+    exc::init();
+    let generator = value::fiber_async_generator_new(
+        am_raise_with_empty_context as *const () as usize,
+        "agen".to_string(),
+        Vec::new(),
+    )
+    .expect("async generator stack");
+    let manager = value::instance_new(async_context_manager_class());
+    value::instance_setattr(manager, "gen".to_string(), generator);
+    assert_eq!(as_int(crate::fiber::async_generator_next(generator)), 1);
+    assert!(!exc::pending());
+
+    // `__aexit__` runs inside the caller's `except` arm: the block's
+    // IndexError is the handled exception at that moment.
+    let handled = exception(exc::INDEX_ERROR, "block");
+    let thrown = exception(exc::INDEX_ERROR, "thrown");
+    exc::handler_push(handled);
+    let outcome = method(
+        manager,
+        "__aexit__",
+        &[exc::exception_class(exc::INDEX_ERROR), thrown, NONE],
+    );
+    exc::handler_pop();
+
+    // The generator's own exception escapes (Python's bare `raise`), so it
+    // must keep the empty context it was given rather than being re-chained
+    // to the block exception the caller is handling.
+    assert_eq!(outcome, NONE);
+    assert!(exc::pending());
+    assert_eq!(exc::pending_tag(), exc::VALUE_ERROR as i64);
+    assert_eq!(
+        exc::exception_attr(exc::pending_value(), "__context__"),
+        Some(NONE)
+    );
+}
+
+thread_local! {
+    /// Set by [`am_record_aclose`] once the injected `GeneratorExit` unwound
+    /// the body, proving `aclosing.__aexit__` reached `aclose`.
+    static ACLOSE_RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+extern "C" fn am_record_aclose(_argv: *const i64) -> i64 {
+    crate::fiber::yield_value(int(1));
+    if exc::pending() {
+        let _ = exc::clear();
+    }
+    ACLOSE_RAN.with(|ran| ran.set(true));
+    NONE
+}
+
+#[test]
+fn contextlib_aclosing_dispatches_aclose_on_an_async_generator() {
+    exc::init();
+    ACLOSE_RAN.with(|ran| ran.set(false));
+    let generator = value::fiber_async_generator_new(
+        am_record_aclose as *const () as usize,
+        "agen".to_string(),
+        Vec::new(),
+    )
+    .expect("async generator stack");
+    assert_eq!(as_int(crate::fiber::async_generator_next(generator)), 1);
+    assert!(!exc::pending());
+    assert!(!ACLOSE_RAN.with(|ran| ran.get()));
+
+    let closer = call("contextlib", "aclosing", &[generator]);
+    assert!(!exc::pending());
+    assert_eq!(method(closer, "__aexit__", &[NONE, NONE, NONE]), FALSE);
+    assert!(!exc::pending());
+    assert!(ACLOSE_RAN.with(|ran| ran.get()));
+    assert!(crate::fiber::is_done(generator));
+}

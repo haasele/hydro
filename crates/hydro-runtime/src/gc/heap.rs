@@ -590,7 +590,8 @@ static MARKING: AtomicBool = AtomicBool::new(false);
 //
 // * did the target survive the last collection (`target != 0`),
 // * does a live reference to a target exist (`getweakrefcount`/`getweakrefs`),
-// * and may a resolving call return the target (`weakref_target`).
+// * may a resolving call return the target (`weakref_target`),
+// * and what hash was cached for the reference (`weakref_cached_hash`).
 //
 // Entries are pruned and targets cleared while the world is stopped at the
 // end of marking (shared mode) or after the mark phase (local mode), before
@@ -607,6 +608,17 @@ struct WeakEntry {
     /// the reference object (stored both here and in its `__callback__`
     /// attribute) and is taken out exactly once when the target is cleared.
     callback: i64,
+    /// Raw (untagged) hash cached by the first `hash(reference)` call, or
+    /// `None`.
+    ///
+    /// CPython caches a weak reference's hash when it is first computed and
+    /// keeps returning it after the referent dies, which is what lets a
+    /// mapping keyed by weak references delete the dead key (for example
+    /// `WeakKeyDictionary`'s removal callback). A reference that was never
+    /// hashed while its target was alive cannot be hashed after the target is
+    /// cleared. The value is stored unboxed, exactly like CPython's
+    /// `Py_hash_t`, so the side table never owns a collectable integer.
+    hash: Option<i64>,
     /// Whether the owning reference belongs to the process-wide (shared) heap.
     shared: bool,
 }
@@ -1026,6 +1038,7 @@ pub(crate) fn weakref_register_with_callback(reference: i64, target: i64, callba
         WeakEntry {
             target: target_addr,
             callback,
+            hash: None,
             shared: shared(),
         },
     );
@@ -1108,6 +1121,43 @@ pub(crate) fn weakref_target_raw(reference: i64) -> Option<i64> {
     } else {
         (entry.target as i64) | crate::value::TAG_HEAP
     })
+}
+
+/// The raw hash cached on `reference` by an earlier `hash(reference)` call.
+///
+/// CPython caches a weak reference's hash on first use and keeps returning it
+/// after the referent is collected. `None` means the reference is not
+/// registered or its hash has never been computed. The value is the unboxed
+/// hash; the caller re-encodes it as a Python integer.
+pub(crate) fn weakref_cached_hash(reference: i64) -> Option<i64> {
+    if reference & crate::value::TAG_MASK != crate::value::TAG_HEAP {
+        return None;
+    }
+    let ref_addr = (reference & !crate::value::TAG_MASK) as usize;
+    if ref_addr == 0 {
+        return None;
+    }
+    lock_weak().refs.get(&ref_addr).and_then(|entry| entry.hash)
+}
+
+/// Records `hash` as the cached raw hash of `reference`.
+///
+/// The first computation wins, mirroring CPython's `weakref_hash`: a referent
+/// whose `__hash__` changes later does not change an already hashed weak
+/// reference. Unknown references are ignored.
+pub(crate) fn weakref_cache_hash(reference: i64, hash: i64) {
+    if reference & crate::value::TAG_MASK != crate::value::TAG_HEAP {
+        return;
+    }
+    let ref_addr = (reference & !crate::value::TAG_MASK) as usize;
+    if ref_addr == 0 {
+        return;
+    }
+    if let Some(entry) = lock_weak().refs.get_mut(&ref_addr) {
+        if entry.hash.is_none() {
+            entry.hash = Some(hash);
+        }
+    }
 }
 
 /// Resolves `reference` for a call, exactly like CPython's `weakref.__call__`.
@@ -3503,33 +3553,50 @@ fn snapshot_roots(registry: &HashMap<i64, Arc<ThreadGc>>) -> Option<Vec<RootSnap
     Some(snapshots)
 }
 
-/// Byte extents of the precise frames/ranges in `snapshots`, sorted and
-/// merged.
+/// Byte extents of the precise frames/ranges in `snapshots`, plus the native
+/// stack extents of generated frames, sorted and merged.
 ///
 /// Conservative stack scans skip these bytes: the precise slots are marked
 /// exactly, so scanning their raw words again would only resurrect stale
 /// values that the precise shadow stack has already forgotten (a slot reused
-/// for a dead temporary). Merging makes the exclusion check a single linear
-/// pass alongside the scan cursor.
+/// for a dead temporary). Generated frames report `sp..stack_high`, which
+/// covers their spill slots too: those are not precise roots, but every live
+/// tagged value in the frame also has a precise slot, so the whole frame is
+/// exclusively precise and a conservative pass over it is pure liability.
+/// Rust-side frames (interpreter, tests) report no extent and stay scanned.
+///
+/// Merging makes the exclusion check a single linear pass alongside the scan
+/// cursor.
 fn precise_exclusions(snapshots: &[RootSnapshot]) -> Vec<(usize, usize)> {
     let mut extents: Vec<(usize, usize)> = Vec::new();
-    let mut push = |precise: &PublishedRoots| {
-        for frame in precise.frames() {
-            if frame.high > frame.low {
-                extents.push((frame.low, frame.high));
-            }
-        }
-        for range in precise.ranges() {
-            let low = range.base as usize;
-            let high = low.saturating_add(range.count.saturating_mul(8));
-            if high > low {
-                extents.push((low, high));
-            }
-        }
-    };
     for snapshot in snapshots {
-        push(&snapshot.precise);
+        push_precise_extents(&snapshot.precise, &mut extents);
     }
+    merge_extents(extents)
+}
+
+/// Adds one root set's precise slot arrays, scope ranges and generated-frame
+/// extents to `extents`.
+fn push_precise_extents(precise: &PublishedRoots, extents: &mut Vec<(usize, usize)>) {
+    for frame in precise.frames() {
+        if frame.high > frame.low {
+            extents.push((frame.low, frame.high));
+        }
+        if frame.sp != 0 && frame.stack_high > frame.sp {
+            extents.push((frame.sp, frame.stack_high));
+        }
+    }
+    for range in precise.ranges() {
+        let low = range.base as usize;
+        let high = low.saturating_add(range.count.saturating_mul(8));
+        if high > low {
+            extents.push((low, high));
+        }
+    }
+}
+
+/// Sorts and coalesces half-open byte extents for [`scan_stack_excluding`].
+fn merge_extents(mut extents: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     extents.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(extents.len());
     for (low, high) in extents {
@@ -4159,27 +4226,8 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
         Vec::new()
     } else {
         let mut extents: Vec<(usize, usize)> = Vec::new();
-        for frame in precise.frames() {
-            if frame.high > frame.low {
-                extents.push((frame.low, frame.high));
-            }
-        }
-        for range in precise.ranges() {
-            let low = range.base as usize;
-            let high = low.saturating_add(range.count.saturating_mul(8));
-            if high > low {
-                extents.push((low, high));
-            }
-        }
-        extents.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(extents.len());
-        for (low, high) in extents {
-            match merged.last_mut() {
-                Some(last) if low <= last.1 => last.1 = last.1.max(high),
-                _ => merged.push((low, high)),
-            }
-        }
-        merged
+        push_precise_extents(&precise, &mut extents);
+        merge_extents(extents)
     };
     let strict = precise_mode();
     {
@@ -5284,6 +5332,62 @@ mod tests {
     }
 
     #[test]
+    fn generated_frame_extent_is_excluded_from_the_conservative_scan() {
+        // A dead tagged value that survives only in a generated frame's spill
+        // area. The frame also registers its precise shadow slots, so the only
+        // difference between the two scans below is the native extent record.
+        let tagged = allocate(KIND_STR, ObjData::Str(String::from("dead-spill-tag")));
+        let address = cell_address(tagged);
+        let mut frame = [crate::value::NONE; 8];
+        frame[3] = tagged;
+        let sp = frame.as_ptr() as usize;
+        let high = sp + std::mem::size_of_val(&frame);
+        let mut slots = [crate::value::NONE; 1];
+        let token = roots::frame_push_sp(slots.as_mut_ptr(), slots.len(), sp, high);
+        let precise = roots::snapshot_current();
+        let record = precise.frames().last().expect("the frame was registered");
+        assert_eq!(record.sp, sp);
+        assert_eq!(record.stack_high, high);
+        assert_eq!(record.used, 1);
+
+        let mut addresses: AddressSet = AddressSet::default();
+        addresses.insert(address);
+
+        // Control: without the exclusions the raw spill word is a root.
+        mark_cell(tagged, WHITE);
+        clear_local_worklist();
+        scan_stack_excluding(sp, high, &addresses, &[]);
+        assert_eq!(
+            color(tagged),
+            GREY,
+            "the conservative scan must see a raw tagged word"
+        );
+        mark_cell(tagged, WHITE);
+        clear_local_worklist();
+
+        // The generated frame extent covers the whole frame, spill slots
+        // included, so the scan skips the stale word.
+        let mut extents = Vec::new();
+        push_precise_extents(&precise, &mut extents);
+        let exclusions = merge_extents(extents);
+        assert!(
+            exclusions
+                .iter()
+                .any(|&(low, stop)| low <= sp && high <= stop),
+            "the generated frame extent is missing from the exclusions"
+        );
+        scan_stack_excluding(sp, high, &addresses, &exclusions);
+        assert_eq!(
+            color(tagged),
+            WHITE,
+            "a dead tagged spill word was resurrected by the conservative scan"
+        );
+
+        roots::frame_pop(token);
+        clear_local_worklist();
+    }
+
+    #[test]
     fn module_values_have_no_children_and_survive_collection() {
         let _guard = stats_test_guard();
         let module = crate::value::module_value(String::from("unittest"));
@@ -5428,6 +5532,7 @@ mod tests {
             WeakEntry {
                 target: target_addr,
                 callback: crate::value::NONE,
+                hash: None,
                 shared: false,
             },
         );

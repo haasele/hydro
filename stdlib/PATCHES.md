@@ -22,6 +22,7 @@ identical to the CPython 3.14.9 `LICENSE`.
 
 | Path | Reason | Upstream file |
 | --- | --- | --- |
+| `doctest.py` | Replacement for two `re` features Hydro's engine lacks: the look-around assertions (`(?!...)`, `(?=...)`) in the example parser, the indentation helpers and the blank-line output check become equivalent look-around-free expressions (explicit alternatives, a consuming `\S`, and a matched-and-restored newline); the blank-or-comment test uses `fullmatch` with an optional trailing newline, standing in for CPython's `$`, which also matches just before a final newline (Hydro matches `$` only at the end of the string). Semantics are unchanged: parsed examples are identical to upstream over all 11817 stdlib docstrings, and CPython's own `test_doctest` (72 tests) passes with the patched module. | `Lib/doctest.py` |
 | `enum.py` | `EnumDict` is a composition-backed mapping instead of a `dict` subclass (Hydro cannot subclass native containers); `_is_descriptor` recognises Python functions and `staticmethod`/`classmethod`; member creation avoids unsupported `object.__new__` paths. | `Lib/enum.py` |
 | `hmac.py` | CPython-behaviour fix: one `_select_blocksize()` helper with the correct warning `stacklevel` for both `HMAC` and `digest()`, carrying the upstream 3.14.10 refactor. | `Lib/hmac.py` |
 | `http/cookiejar.py` | CPython-behaviour fix: reject cookies with a negative `version` attribute instead of silently skipping domain checks. | `Lib/http/cookiejar.py` |

@@ -57,10 +57,23 @@ fn overflow() -> i64 {
 
 /// Python `is`: tagged identity, except that two opaque extension handles use
 /// the identity of the underlying extension pointer.
+///
+/// A builtin type has two runtime spellings — the cached native class
+/// `type(x)` returns and the function value source code names (`list`,
+/// `int`, ...). They denote one Python type object, so `type([]) is list`
+/// must hold exactly like `int is int`; known type names therefore compare
+/// equal here. Two different names (`list is dict`) and user values named like
+/// a builtin (which are not cached type classes) keep ordinary identity.
 fn identical(a: i64, b: i64) -> bool {
+    if a == b {
+        return true;
+    }
     match value::ext_objects_identical(a, b) {
         Some(identical) => identical,
-        None => a == b,
+        None => match (value::builtin_type_token(a), value::builtin_type_token(b)) {
+            (Some(left), Some(right)) => left == right,
+            _ => false,
+        },
     }
 }
 
@@ -493,6 +506,22 @@ pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
     }
 }
 
+/// `PyObject_RichCompareBool(a, b, Py_EQ)`: an identity shortcut first, then
+/// the rich comparison (which gives an `int` subclass's overridden `__eq__`
+/// CPython's subclass-first dispatch). A raised exception stays pending and
+/// the result is `false`.
+///
+/// Container membership walks use this instead of the structural
+/// [`container::equals`] so a range's element-wise fallback observes the same
+/// rich-comparison rules as CPython's `_PySequence_IterSearch`.
+pub(crate) fn rich_equals(a: i64, b: i64) -> bool {
+    if a == b {
+        return true;
+    }
+    let result = binop(OP_EQ, a, b);
+    !exc::pending() && value::truthy(result)
+}
+
 /// `&`, `|`, `^` on integers and booleans.
 ///
 /// Two booleans keep the boolean result type (Python's `bool` is an `int`
@@ -712,7 +741,11 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
         }
         container::set_contains(items, left)
     } else if let Some((start, stop, step)) = value::as_range(right) {
-        range_contains(start, stop, step, left)
+        match range_contains(start, stop, step, left) {
+            Some(found) => found,
+            // A user `__eq__` raised during the element-wise fallback.
+            None => return value::NONE,
+        }
     } else if value::as_instance(right).is_some() {
         // A class `__contains__` decides the membership, even when it is the
         // `None` sentinel: CPython's `sq_contains` slot then raises instead of
@@ -791,25 +824,24 @@ fn iter_search_contains(haystack: i64, needle: i64) -> Option<bool> {
     }
 }
 
-/// `needle in range(start, stop, step)` with Python semantics: only integral
-/// numbers can be members, everything else is simply absent.
-fn range_contains(start: i64, stop: i64, step: i64, needle: i64) -> bool {
-    if step == 0 {
-        return false;
+/// `needle in range(start, stop, step)` with Python semantics.
+///
+/// Only exact `int`s (including `bool`) take CPython's arithmetic membership
+/// path; every other object — a float, an `int` subclass instance, an
+/// `ALWAYS_EQ`-style probe — is compared with the members element-wise by
+/// rich equality, exactly like CPython's `_PySequence_IterSearch` fallback.
+/// `None` means a comparison raised and the exception is pending.
+fn range_contains(start: i64, stop: i64, step: i64, needle: i64) -> Option<bool> {
+    if !value::is_exact_integer(needle) {
+        return range_iter_search_contains(start, stop, step, needle);
     }
-    let candidate = match value::num_of(needle) {
-        Some(Num::Int(n)) => n,
-        Some(Num::Float(f)) => {
-            if !f.is_finite() || f.fract() != 0.0 {
-                return false;
-            }
-            let n = f as i64;
-            if n as f64 != f {
-                return false;
-            }
-            n
-        }
-        None => return false,
+    if step == 0 {
+        return Some(false);
+    }
+    // An exact `int` that does not fit `i64` cannot equal any member of an
+    // `i64`-bounded range.
+    let Some(candidate) = value::as_integer(needle) else {
+        return Some(false);
     };
     let (start, stop, candidate) = (start as i128, stop as i128, candidate as i128);
     let in_bounds = if step > 0 {
@@ -817,7 +849,34 @@ fn range_contains(start: i64, stop: i64, step: i64, needle: i64) -> bool {
     } else {
         candidate <= start && candidate > stop
     };
-    in_bounds && (candidate - start) % (step as i128) == 0
+    Some(in_bounds && (candidate - start) % (step as i128) == 0)
+}
+
+/// `_PySequence_IterSearch(..., PY_ITERSEARCH_CONTAINS)` over a range.
+///
+/// The range is walked lazily, so no members are materialised; `None` reports
+/// a pending exception from a user `__eq__`.
+fn range_iter_search_contains(start: i64, stop: i64, step: i64, needle: i64) -> Option<bool> {
+    let length = value::range_length_u128(start, stop, step);
+    let mut position: u128 = 0;
+    while position < length {
+        let Ok(index) = usize::try_from(position) else {
+            break;
+        };
+        let Some(item) = value::range_item(start, stop, step, index) else {
+            break;
+        };
+        // `PyObject_RichCompareBool(item, needle, Py_EQ)`: an `int` subclass's
+        // overridden `__eq__` decides, exactly as in CPython's search.
+        if rich_equals(int_result(item), needle) {
+            return Some(true);
+        }
+        if exc::pending() {
+            return None;
+        }
+        position += 1;
+    }
+    Some(false)
 }
 
 /// Calls `a.__op__(b)` (or `b.__rop__(a)` when the left operand has no
@@ -1897,9 +1956,157 @@ pub(crate) fn instance_comparison(op: u32, a: i64, b: i64) -> Option<i64> {
     instance_comparison_raw(op, a, b).map(|result| value::bool_value(value::truthy(result)))
 }
 
+/// Identity of the callable a bound-method value wraps.
+///
+/// A `FunctionBody::BoundMethod` names its method instead of storing the
+/// function, so the name is resolved through the receiver's class when
+/// possible. Two name spellings of one function (`g = f` in the class body)
+/// then compare equal, matching CPython's `im_func` comparison; a name that no
+/// longer resolves falls back to the name itself.
+pub(crate) enum BoundTarget<'a> {
+    Function(i64),
+    Name(&'a str),
+}
+
+impl BoundTarget<'_> {
+    /// CPython compares the underlying functions by equality (identity for
+    /// functions) and never mixes a resolved function with a bare name.
+    pub(crate) fn equal(&self, other: &BoundTarget<'_>) -> bool {
+        match (self, other) {
+            (BoundTarget::Function(left), BoundTarget::Function(right)) => left == right,
+            (BoundTarget::Name(left), BoundTarget::Name(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+/// Underlying function a class stores for `method`, if it is directly a
+/// function.
+///
+/// Deliberately avoids `methods::bound_method_function`: that resolves a
+/// descriptor by calling its `__get__`, while equality and hashing must stay
+/// side-effect free (and a dict hash may run under a container lock). A
+/// descriptor entry therefore falls back to the method name.
+fn stored_method_function(receiver: i64, method: &str) -> Option<i64> {
+    let class = if value::as_class(receiver).is_some() {
+        receiver
+    } else {
+        value::instance_class_value(receiver)?
+    };
+    match value::class_lookup(class, method)? {
+        value::ClassEntry::Method(MethodKind::Property, _) => None,
+        value::ClassEntry::Method(_, function) => Some(function),
+        value::ClassEntry::Attr(item) if value::as_function(item).is_some() => Some(item),
+        _ => None,
+    }
+}
+
+/// Splits a bound-method value into its receiver and underlying callable.
+///
+/// Two spellings denote a bound method in the runtime: a native
+/// `FunctionBody::BoundMethod`, and the `functools.partial` that binds a
+/// method resolved through `super()` or a classmethod descriptor (exactly one
+/// leading positional argument, no keywords). Both participate in method
+/// equality and hashing; a plain partial with several arguments stays an
+/// ordinary callable.
+pub(crate) fn bound_method_parts(v: i64) -> Option<(i64, BoundTarget<'static>)> {
+    let function = value::as_function(v)?;
+    match &function.body {
+        value::FunctionBody::BoundMethod { receiver, method } => {
+            let target = stored_method_function(*receiver, method)
+                .map(BoundTarget::Function)
+                .unwrap_or(BoundTarget::Name(method.as_str()));
+            Some((*receiver, target))
+        }
+        value::FunctionBody::Partial {
+            function: target,
+            args,
+            keywords,
+        } if keywords.is_empty() && args.len() == 1 && value::as_function(*target).is_some() => {
+            Some((args[0], BoundTarget::Function(*target)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `plain` is the stored function a class-bound partial denotes.
+///
+/// CPython's `super(C, E).name` (a class receiver, normal method) yields the
+/// unbound method descriptor, which the runtime spells as the class function
+/// itself (`E.__reduce__`). A classmethod bound through `super()` shares the
+/// partial shape but stays a distinct method object; only a class function
+/// that is not itself a method value qualifies here, and the target must be
+/// that exact function.
+fn class_bound_partial_matches(method: i64, plain: i64) -> bool {
+    let Some(function) = value::as_function(plain) else {
+        return false;
+    };
+    if matches!(
+        &function.body,
+        value::FunctionBody::Partial { .. } | value::FunctionBody::BoundMethod { .. }
+    ) {
+        return false;
+    }
+    match value::as_function(method).map(|function| &function.body) {
+        Some(value::FunctionBody::Partial {
+            function: target,
+            args,
+            keywords,
+        }) if keywords.is_empty() && args.len() == 1 && value::as_class(args[0]).is_some() => {
+            *target == plain
+        }
+        _ => false,
+    }
+}
+
+/// Structural equality of two bound-method values; `None` when either side is
+/// not a bound method.
+pub(crate) fn bound_method_parts_equal(a: i64, b: i64) -> Option<bool> {
+    let (left, left_target) = bound_method_parts(a)?;
+    let (right, right_target) = bound_method_parts(b)?;
+    Some(left == right && left_target.equal(&right_target))
+}
+
+/// Bound-method equality for `==`/`!=`; `None` keeps the generic fallback.
+fn bound_method_equality(a: i64, b: i64) -> Option<bool> {
+    if let Some(equal) = bound_method_parts_equal(a, b) {
+        return Some(equal);
+    }
+    if class_bound_partial_matches(a, b) || class_bound_partial_matches(b, a) {
+        return Some(true);
+    }
+    None
+}
+
+/// Compares two closure cells by contents; an empty cell orders below every
+/// non-empty one and two empty cells are equal (CPython's `cell_richcompare`).
+fn compare_cells(op: u32, a: i64, b: i64) -> i64 {
+    let a_contents = value::cell_get(a);
+    let b_contents = value::cell_get(b);
+    match (a_contents == value::NONE, b_contents == value::NONE) {
+        (true, true) => ordered_result(op, Some(Ordering::Equal)),
+        (true, false) => ordered_result(op, Some(Ordering::Less)),
+        (false, true) => ordered_result(op, Some(Ordering::Greater)),
+        (false, false) => compare(op, a_contents, b_contents),
+    }
+}
+
 fn compare(op: u32, a: i64, b: i64) -> i64 {
     if let Some(result) = instance_comparison_raw(op, a, b) {
         return result;
+    }
+    // Closure cells compare by their contents, with an empty cell below every
+    // non-empty one (test_funcattrs CellTest.test_comparison).
+    if value::is_cell(a) && value::is_cell(b) {
+        return compare_cells(op, a, b);
+    }
+    // Bound methods compare by receiver identity and underlying callable, not
+    // by handle: two accesses of `a1.f` are equal, `a1.f` and `A.f` are not.
+    // Ordering stays unsupported (the generic TypeError below).
+    if matches!(op, OP_EQ | OP_NE) {
+        if let Some(equal) = bound_method_equality(a, b) {
+            return value::bool_value(if op == OP_EQ { equal } else { !equal });
+        }
     }
     if needs_bigint(a, b) {
         if let (Some(x), Some(y)) = (big_operand(a), big_operand(b)) {
@@ -2066,6 +2273,7 @@ fn is_container(v: i64) -> bool {
         || value::as_iter(v).is_some()
         || value::as_tuple(v).is_some()
         || value::as_set(v).is_some()
+        || value::as_range(v).is_some()
 }
 
 fn cmp_symbol(op: u32) -> &'static str {
@@ -3683,5 +3891,156 @@ mod tests {
             pending_message(),
             "unsupported operand type(s) for |: 'str' and 'int'"
         );
+    }
+
+    /// The cached native class `type(x)` returns and the builtin function
+    /// spelling source code names denote one Python type object, so `is` and
+    /// `is not` must agree (`type([]) is list`). Different type names and
+    /// user values keep ordinary identity.
+    #[test]
+    fn builtin_type_spellings_share_identity() {
+        exc::init();
+        let list_spelling = value::builtin_function_new(hydro_ir::Builtin::List);
+        let list_class = value::native_class("list");
+        assert_eq!(binop(OP_IS, list_class, list_spelling), TRUE);
+        assert_eq!(binop(OP_IS_NOT, list_class, list_spelling), FALSE);
+        assert_eq!(binop(OP_IS, list_class, list_class), TRUE);
+
+        let dict_spelling = value::builtin_function_new(hydro_ir::Builtin::Dict);
+        assert_eq!(binop(OP_IS, list_spelling, dict_spelling), FALSE);
+        assert_eq!(binop(OP_IS_NOT, list_spelling, dict_spelling), TRUE);
+
+        // A user class named after a builtin is not the cached type.
+        let impostor = value::class_new("list".to_string(), value::NONE, Vec::new());
+        assert_eq!(binop(OP_IS, impostor, list_spelling), FALSE);
+        assert!(!exc::pending());
+    }
+
+    /// Two accesses of `a.f` are one bound method even though they are distinct
+    /// handles: equality uses receiver identity plus the class function, and
+    /// the hash stays consistent for equal methods (test_class
+    /// `testHashComparisonOfMethods`).
+    #[test]
+    fn bound_methods_compare_by_receiver_and_function() {
+        exc::init();
+        let method = value::function_new(0, 1, "f".to_string());
+        let other = value::function_new(0, 1, "g".to_string());
+        let class = value::class_new(
+            "A".to_string(),
+            NONE,
+            vec![
+                ("f".to_string(), method),
+                ("alias".to_string(), method),
+                ("g".to_string(), other),
+            ],
+        );
+        let receiver = value::instance_new(class);
+        let neutral = value::instance_new(class);
+
+        let first = value::bound_method_new(receiver, "f".to_string());
+        let second = value::bound_method_new(receiver, "f".to_string());
+        assert_ne!(first, second);
+        assert_eq!(binop(OP_EQ, first, second), TRUE);
+        assert_eq!(binop(OP_NE, first, second), FALSE);
+        assert_eq!(
+            crate::container::key_hash(first),
+            crate::container::key_hash(second)
+        );
+
+        // A second class name bound to the same function is the same method;
+        // a different receiver or a different class function is not.
+        let aliased = value::bound_method_new(receiver, "alias".to_string());
+        assert_eq!(binop(OP_EQ, first, aliased), TRUE);
+        assert_eq!(
+            crate::container::key_hash(first),
+            crate::container::key_hash(aliased)
+        );
+        assert_eq!(
+            binop(
+                OP_EQ,
+                first,
+                value::bound_method_new(neutral, "f".to_string())
+            ),
+            FALSE
+        );
+        assert_eq!(
+            binop(
+                OP_EQ,
+                first,
+                value::bound_method_new(receiver, "g".to_string())
+            ),
+            FALSE
+        );
+
+        // A plain class function is not the bound method.
+        assert_eq!(binop(OP_EQ, method, first), FALSE);
+
+        // Method ordering stays unsupported, exactly like CPython.
+        exc::init();
+        assert_eq!(binop(OP_LT, first, second), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    }
+
+    /// `super()` and classmethod descriptors bind a method through
+    /// `functools.partial`; that spelling is the same bound method
+    /// (test_super `test_special_methods`/`test_deep_copying`).
+    #[test]
+    fn partial_bound_methods_match_the_bound_method_spelling() {
+        exc::init();
+        let function = value::function_new(0, 1, "f".to_string());
+        let class = value::class_new("P".to_string(), NONE, vec![("f".to_string(), function)]);
+        let receiver = value::instance_new(class);
+        let bound = value::bound_method_new(receiver, "f".to_string());
+        let partial = value::partial_new(function, vec![receiver]);
+        assert_eq!(binop(OP_EQ, bound, partial), TRUE);
+        assert_eq!(binop(OP_EQ, partial, bound), TRUE);
+        assert_eq!(
+            crate::container::key_hash(bound),
+            crate::container::key_hash(partial)
+        );
+
+        // A plain partial with extra arguments is an ordinary callable, not a
+        // bound method: distinct handles stay unequal.
+        let plain = value::partial_new(function, vec![receiver, int(1)]);
+        let same_shape = value::partial_new(function, vec![receiver, int(1)]);
+        assert_eq!(binop(OP_EQ, plain, same_shape), FALSE);
+        assert_eq!(binop(OP_NE, plain, same_shape), TRUE);
+
+        // `super(C, E).__reduce__` binds a normal method to the *class*
+        // receiver; the runtime spells `E.__reduce__` as the class function
+        // itself, so both spellings of that stored function are equal.
+        let class_bound = value::partial_new(function, vec![class]);
+        assert_eq!(binop(OP_EQ, class_bound, function), TRUE);
+        assert_eq!(binop(OP_EQ, function, class_bound), TRUE);
+        let other = value::function_new(0, 1, "g".to_string());
+        assert_eq!(
+            binop(OP_EQ, value::partial_new(other, vec![class]), function),
+            FALSE
+        );
+    }
+
+    /// Cells compare by contents; an empty cell orders below every non-empty
+    /// one (test_funcattrs `CellTest.test_comparison`).
+    #[test]
+    fn cells_compare_by_contents_with_empty_first() {
+        exc::init();
+        let empty = value::cell_new(NONE);
+        let another_empty = value::cell_new(NONE);
+        let two = value::cell_new(int(2));
+        let three = value::cell_new(int(3));
+        let text = value::cell_new(value::str_from_bytes(b"saturday"));
+        let negative = value::cell_new(int(-36));
+        let negative_float = value::cell_new(value::float_new(-36.0));
+        let truth = value::cell_new(TRUE);
+
+        assert_eq!(binop(OP_LT, two, three), TRUE);
+        assert_eq!(binop(OP_GT, three, two), TRUE);
+        assert_eq!(binop(OP_LT, empty, text), TRUE);
+        assert_eq!(binop(OP_GT, truth, empty), TRUE);
+        assert_eq!(binop(OP_EQ, empty, another_empty), TRUE);
+        assert_eq!(binop(OP_EQ, negative, negative_float), TRUE);
+        assert_eq!(binop(OP_NE, two, three), TRUE);
+        assert_eq!(binop(OP_GE, two, two), TRUE);
+        assert!(!exc::pending());
     }
 }

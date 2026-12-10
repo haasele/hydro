@@ -24,6 +24,22 @@
 use crate::exc::{self, TYPE_ERROR};
 use crate::value;
 
+/// Whether `class` defines a callable `__next__` (CPython's `tp_iternext`
+/// slot): `__next__ = None` leaves the slot empty.
+fn class_has_next(class: i64) -> bool {
+    match value::class_lookup(class, "__next__") {
+        Some(value::ClassEntry::Method(_, function)) => function != value::NONE,
+        Some(value::ClassEntry::Attr(item)) => item != value::NONE,
+        None => false,
+    }
+}
+
+/// The type name CPython reports for a non-iterator `__iter__` result: the
+/// user-visible class name for an instance, otherwise the runtime type name.
+fn iterator_result_type_name(value: i64) -> &'static str {
+    value::instance_class_name(value).unwrap_or_else(|| value::type_name(value))
+}
+
 /// Whether `obj` implements the iteration protocol. A failed `__iter__`
 /// lookup is cleared so callers can fall back to their own operator error.
 pub(crate) fn is_iterable(obj: i64) -> bool {
@@ -73,14 +89,16 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
                 if value::as_iter(result).is_some() || value::as_fiber(result).is_some() {
                     return result;
                 }
-                if value::as_instance(result).is_some() {
-                    return value::iter_new(result);
+                if let Some(inner) = value::as_instance(result) {
+                    if class_has_next(inner.class) {
+                        return result;
+                    }
                 }
                 return exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
                         "iter() returned non-iterator of type '{}'",
-                        value::type_name(result)
+                        iterator_result_type_name(result)
                     ),
                 );
             }
@@ -135,18 +153,20 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
             }
             // An instance returned by `__iter__` is already an iterator when
             // it defines `__next__`; return it unchanged (CPython's
-            // `iter(obj) is obj` for self-returning iterators).
+            // `iter(obj) is obj` for self-returning iterators). Anything else
+            // is not an iterator: CPython never re-enters `iter()` on the
+            // result, so a self-returning class without `__next__` raises
+            // instead of recursing.
             if let Some(inner) = value::as_instance(result) {
-                if value::class_lookup(inner.class, "__next__").is_some() {
+                if class_has_next(inner.class) {
                     return result;
                 }
-                return value::iter_new(result);
             }
             return exc::raise_with_message(
                 TYPE_ERROR,
                 &format!(
                     "iter() returned non-iterator of type '{}'",
-                    value::type_name(result)
+                    iterator_result_type_name(result)
                 ),
             );
         }
@@ -243,6 +263,13 @@ const TRACK_ZIP_LONGEST: usize = 17;
 const TRACK_CHAIN_FROM: usize = 18;
 /// Lazy `itertools.product` iterator.
 const TRACK_PRODUCT: usize = 19;
+/// `reversed(range(...))`: a lazy backwards walk over the range payload.
+///
+/// CPython's `reversed(range)` is a `range_iterator` over a rebased range;
+/// Hydro keeps the source `range` value in the iterator state and yields
+/// `range_item(len - 1 - index)` per step. Nothing is materialised, so a range
+/// with billions of members starts instantly.
+pub(crate) const TRACK_RANGE_REVERSED: usize = 20;
 
 /// One step of a native lazy iterator.
 enum Step {
@@ -390,6 +417,28 @@ pub(crate) fn iter_new_reversed_list(target: i64) -> i64 {
     iter_new_tracked(target, TRACK_LIST_REVERSED)
 }
 
+/// `reversed(range(...))`: a lazy backwards walk.
+///
+/// The source range lives in the iterator's state list (so the collector
+/// traces it); each step computes the exact remaining length and reads the
+/// member at `length - 1 - index`. No value is ever materialised, matching
+/// CPython's laziness for ranges of any size.
+pub(crate) fn iter_new_reversed_range(range: i64) -> i64 {
+    new_native_iterator(TRACK_RANGE_REVERSED, vec![range])
+}
+
+/// The source range of a `reversed(range(...))` iterator.
+///
+/// `__reduce__` uses it to rebuild the iterator through `reversed(range)` at
+/// the recorded position; `None` for every other iterator kind.
+pub(crate) fn reversed_range_source(iter: i64) -> Option<i64> {
+    let state = value::as_iter(iter)?;
+    if state.mutation_kind != TRACK_RANGE_REVERSED {
+        return None;
+    }
+    Some(state_slot(state.target, 0))
+}
+
 /// Iterator over a deque; `reversed` walks it backwards. The target is the
 /// deque itself so every step can compare the deque's mutation version
 /// (`collections::deque_iter_version`), and `expected_len` stores that
@@ -448,6 +497,15 @@ pub(crate) fn length_hint(iter: i64) -> Option<usize> {
         let len = value::as_integer(len).unwrap_or(0).max(0) as usize;
         return Some(len.saturating_sub(state.index));
     }
+    // A reversed range iterator reports the exact number of members it has
+    // left; the count may exceed `i64::MAX` for `range(i64::MIN, i64::MAX)`,
+    // and the caller turns it into a (heap) integer.
+    if state.mutation_kind == TRACK_RANGE_REVERSED {
+        let (start, stop, step) = value::as_range(state_slot(state.target, 0))?;
+        let length = value::range_length_u128(start, stop, step);
+        let remaining = length.saturating_sub(state.index as u128);
+        return Some(usize::try_from(remaining).unwrap_or(usize::MAX));
+    }
     // Every other lazy combinator has no length hint.
     if state.mutation_kind > TRACK_SEQUENCE {
         return None;
@@ -493,7 +551,9 @@ pub(crate) fn length_hint(iter: i64) -> Option<usize> {
     } else if let Some(pairs) = value::as_namespace(target) {
         pairs.len()
     } else if let Some((start, stop, step)) = value::as_range(target) {
-        value::range_len(start, stop, step) as usize
+        // Forward range iterators report the exact remaining count, which may
+        // exceed `i64::MAX` for `range(i64::MIN, i64::MAX)`.
+        usize::try_from(value::range_length_u128(start, stop, step)).unwrap_or(usize::MAX)
     } else {
         return None;
     };
@@ -806,7 +866,9 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     } else if let Some(items) = value::as_set(target) {
         items.get(state.index).copied()
     } else if let Some((start, stop, step)) = value::as_range(target) {
-        value::range_item(start, stop, step, state.index).and_then(value::encode_int)
+        // A member may lie outside the tagged-integer range (`i64` bounds are
+        // stored exactly), so promote it instead of ending the iteration.
+        value::range_item(start, stop, step, state.index).map(crate::ops::int_result)
     } else if let Some(file) = value::as_file(target) {
         // `for line in f` yields each line including its trailing newline:
         // `bytes` for a binary file, `str` for a text file.
@@ -1279,6 +1341,7 @@ fn native_next(iter: i64, kind: usize, target: i64, exhausted: bool, out: *mut i
         TRACK_CYCLE => cycle_step(target),
         TRACK_PAIRWISE => pairwise_step(target),
         TRACK_PRODUCT => product_step(target),
+        TRACK_RANGE_REVERSED => reversed_range_step(iter, target),
         _ => {
             exc::raise_with_message(TYPE_ERROR, "'iterator' object is not an iterator");
             return 0;
@@ -1332,6 +1395,35 @@ fn sequence_step(iter: i64, sequence: i64) -> Step {
         return Step::Failed;
     }
     Step::Item(result)
+}
+
+/// One step of a `reversed(range(...))` iterator.
+///
+/// The state list holds the source range in slot 0; the iterator's `index`
+/// counts the members already produced. The position of the next member is
+/// `length - 1 - index`, computed from the exact length so a range with more
+/// than `i64::MAX` members still walks correctly.
+fn reversed_range_step(iter: i64, state: i64) -> Step {
+    let Some((start, stop, step)) = value::as_range(state_slot(state, 0)) else {
+        exc::raise_with_message(TYPE_ERROR, "'iterator' object is not an iterator");
+        return Step::Failed;
+    };
+    let length = value::range_length_u128(start, stop, step);
+    let index = value::as_iter(iter).map_or(0, |state| state.index) as u128;
+    if index >= length {
+        return Step::Exhausted;
+    }
+    // `index < length`, so the count of members still to produce fits the
+    // remaining length; on the supported 64-bit targets every position fits
+    // `usize` because `length <= 2^64 - 1`.
+    let Ok(position) = usize::try_from(length - 1 - index) else {
+        exc::raise_with_message(exc::OVERFLOW_ERROR, "iter index too large");
+        return Step::Failed;
+    };
+    match value::range_item(start, stop, step, position) {
+        Some(item) => Step::Item(crate::ops::int_result(item)),
+        None => Step::Exhausted,
+    }
 }
 
 /// Shared body of the lazy combinators' state slots.
@@ -2286,6 +2378,52 @@ mod tests {
     }
 
     #[test]
+    fn self_returning_iter_without_next_is_rejected() {
+        exc::init();
+        // CPython's slot_tp_iter returns `__iter__`'s result unchanged;
+        // `iter()` then reports it as a non-iterator instead of re-entering
+        // `iter()` (which would recurse for a self-returning class).
+        let class = value::class_new(
+            "IterClass".to_string(),
+            value::NONE,
+            vec![(
+                "__iter__".to_string(),
+                user_method(user_iter_entry, "__iter__"),
+            )],
+        );
+        let instance = value::instance_new(class);
+        assert_eq!(iter_new(instance), value::NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "iter() returned non-iterator of type 'IterClass'"
+        );
+        exc::clear();
+
+        // `__next__ = None` leaves the iterator slot empty, so the class stays
+        // non-iterable even though the name resolves.
+        let disabled = value::class_new(
+            "DisabledNext".to_string(),
+            value::NONE,
+            vec![
+                (
+                    "__iter__".to_string(),
+                    user_method(user_iter_entry, "__iter__"),
+                ),
+                ("__next__".to_string(), value::NONE),
+            ],
+        );
+        let disabled_instance = value::instance_new(disabled);
+        assert_eq!(iter_new(disabled_instance), value::NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "iter() returned non-iterator of type 'DisabledNext'"
+        );
+        exc::clear();
+    }
+
+    #[test]
     fn next_propagates_user_instance_exceptions() {
         exc::init();
         let class = value::class_new(
@@ -2658,6 +2796,98 @@ mod tests {
         let selectors = value::list_new(vec![int(1), int(0), int(1)]);
         let compressed = iter_new_compress(data, selectors);
         assert_eq!(take_all(compressed), vec![int(1), int(3)]);
+        assert!(!exc::pending());
+    }
+
+    // Range iterators.
+
+    #[test]
+    fn forward_range_promotes_members_beyond_the_tagged_integer_range() {
+        exc::init();
+        let start = -(1i64 << 62);
+        let range = value::range_new(start, start + 3, 1);
+        let values = take_all(iter_new(range));
+        assert_eq!(values.len(), 3);
+        for (offset, value) in values.iter().enumerate() {
+            let expected = num_bigint::BigInt::from(start + offset as i64);
+            assert_eq!(value::as_bigint(*value), Some(&expected), "member {offset}");
+        }
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn reversed_range_is_lazy_and_exact_for_huge_bounds() {
+        exc::init();
+        // 2**33 members: materialising them (the old `reversed` bug) needs
+        // 64 GiB. The lazy walk must start instantly and yield the last
+        // member first.
+        let range = value::range_new(-(1i64 << 32), 1i64 << 32, 1);
+        let iterator = iter_new_reversed_range(range);
+        assert_eq!(length_hint(iterator), Some(2usize << 32));
+        let mut out = 0;
+        assert_eq!(iter_next(iterator, &mut out), 1);
+        assert_eq!(value::as_integer(out), Some((1i64 << 32) - 1));
+        assert_eq!(iter_next(iterator, &mut out), 1);
+        assert_eq!(value::as_integer(out), Some((1i64 << 32) - 2));
+        assert!(!exc::pending());
+
+        // `__setstate__` repositions the walk (CPython's `reversed(range)`
+        // reduce restores the same index).
+        if let Some(state) = value::iter_state_mut(iterator) {
+            state.index = 3;
+        }
+        assert_eq!(length_hint(iterator), Some((2usize << 32) - 3));
+        assert_eq!(iter_next(iterator, &mut out), 1);
+        assert_eq!(value::as_integer(out), Some((1i64 << 32) - 4));
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn reversed_range_handles_lengths_beyond_i64() {
+        exc::init();
+        let range = value::range_new(i64::MIN, i64::MAX, 1);
+        let iterator = iter_new_reversed_range(range);
+        // `2**64 - 1` members, exactly `usize::MAX`: the hint saturates on the
+        // `usize` conversion while the walk itself stays exact.
+        assert_eq!(length_hint(iterator), Some(usize::MAX));
+        let mut out = 0;
+        assert_eq!(iter_next(iterator, &mut out), 1);
+        // The last member is `i64::MAX - 1`, outside the tagged range.
+        let expected = num_bigint::BigInt::from(i64::MAX - 1);
+        assert_eq!(value::as_bigint(out), Some(&expected));
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn reversed_range_pickle_roundtrip_keeps_the_position() {
+        exc::init();
+        let range = value::range_new(10, 20, 2);
+        let iterator = iter_new_reversed_range(range);
+        let mut out = 0;
+        assert_eq!(iter_next(iterator, &mut out), 1);
+        assert_eq!(value::as_integer(out), Some(18));
+        let bytes = crate::serialize::encode(iterator, false).expect("encodable");
+        let restored = crate::serialize::decode(&bytes, false).expect("valid payload");
+        assert_eq!(
+            value::as_range(reversed_range_source(restored).expect("reversed range")),
+            Some((10, 20, 2))
+        );
+        // The decoded iterator resumes at the second member, lazily.
+        assert_eq!(length_hint(restored), Some(4));
+        assert_eq!(take_all(restored), vec![int(16), int(14), int(12), int(10)]);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn reversed_range_setstate_matches_cpython() {
+        exc::init();
+        // `test_range.test_iterator_setstate`: reversed(range(10, 20, 2))
+        // positioned at 3 yields 12, 10.
+        let iterator = iter_new_reversed_range(value::range_new(10, 20, 2));
+        if let Some(state) = value::iter_state_mut(iterator) {
+            state.index = 3;
+        }
+        assert_eq!(take_all(iterator), vec![int(12), int(10)]);
         assert!(!exc::pending());
     }
 }

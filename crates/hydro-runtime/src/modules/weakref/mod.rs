@@ -9,8 +9,9 @@
 //!
 //! Implemented here:
 //!
-//! * `ref`/`ReferenceType` — callable, equality by target, `__hash__` when the
-//!   target is hashable, `__repr__`;
+//! * `ref`/`ReferenceType` — callable, equality by target, `__hash__` computed
+//!   from the target and cached on first use (so a dead reference can still be
+//!   removed from a mapping keyed by it), `__repr__`;
 //! * `proxy`/`ProxyType`/`CallableProxyType` — the callable proxy form (calls
 //!   forward to the target, and a collected target raises `ReferenceError`);
 //! * `getweakrefcount`, `getweakrefs`, `_remove_dead_weakref`;
@@ -25,10 +26,6 @@
 //! * A non-callable `proxy` cannot forward attribute reads without a
 //!   dedicated attribute-dispatch hook, so `proxy(non_callable)` raises
 //!   `NotImplementedError` instead of pretending to proxy.
-//! * `hash(ref)` goes through the instance identity hash because `hash()` in
-//!   this runtime does not dispatch `__hash__`; the correct target hash (and
-//!   `TypeError` for unhashable targets) is available through
-//!   `ref.__hash__()`.
 //! * Pure `weakref.KeyedRef` relies on `__new__` to attach its `key`, and the
 //!   runtime's generic `__new__` ignores that; its callback therefore cannot
 //!   remove `WeakValueDictionary` entries (the callback is reported and
@@ -331,16 +328,43 @@ fn reference_eq(args: &[i64], invert: bool) -> i64 {
     value::bool_value(if invert { !equal } else { equal })
 }
 
-/// `ReferenceType.__hash__(self)`: the target's hash, or `TypeError` once the
-/// reference is dead. `builtins::hash` raises `TypeError` for unhashable
-/// targets, so only hashable targets produce a value.
+/// `ReferenceType.__hash__(self)`: the target's hash, cached on first use.
+///
+/// CPython computes a weak reference's hash from the referent the first time
+/// it is needed and caches it; the cached value stays valid after the referent
+/// is collected, so a dead reference can still be used to delete itself from a
+/// mapping (the callback `WeakKeyDictionary`/`WeakValueDictionary` install).
+/// A reference whose hash was never computed while the target was alive
+/// raises `TypeError` once the target is gone, exactly like CPython.
+///
+/// `builtins::hash` raises `TypeError` for an unhashable target, so only
+/// hashable targets produce a cacheable value.
 fn reference_hash(args: &[i64]) -> i64 {
     let Some(&reference) = args.first() else {
         return exc::raise_with_message(TYPE_ERROR, "weak reference object is dead");
     };
+    if let Some(hash) = heap::weakref_cached_hash(reference) {
+        return crate::ops::int_result(hash);
+    }
     match heap::weakref_target_raw(reference) {
-        Some(target) if target != NONE => crate::builtins::hash(target),
-        _ => exc::raise_with_message(TYPE_ERROR, "weak reference object is dead"),
+        Some(target) if target != NONE => {
+            // The target is a bare Rust local while `hash` may allocate, so it
+            // must be rooted for strict-mode collections.
+            let roots = heap::root_values(std::slice::from_ref(&target));
+            let hash = crate::builtins::hash(target);
+            heap::release_roots(roots);
+            // Cache only an unboxed value: the side table owns no collectable
+            // integer. An unhashable target raised; never cache a failure.
+            if !exc::pending() {
+                if let Some(raw) = value::as_integer(hash) {
+                    heap::weakref_cache_hash(reference, raw);
+                }
+            }
+            hash
+        }
+        Some(_) => exc::raise_with_message(TYPE_ERROR, "weak object has gone away"),
+        // Never initialised, or not a registered weak reference.
+        None => exc::raise_with_message(TYPE_ERROR, "weak reference object is dead"),
     }
 }
 

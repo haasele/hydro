@@ -2057,8 +2057,30 @@ pub extern "C" fn hydro_gc_frame_push(base: *mut i64, capacity: usize) -> usize 
     roots::frame_push(base, capacity)
 }
 
+/// Registers a precise shadow frame together with the native stack extent of
+/// the generated frame that owns it, and returns its token (never `0`).
+///
+/// Same contract as [`hydro_gc_frame_push`], plus `sp` (the generated
+/// function's lowered stack pointer) and `stack_high` (the caller's stack
+/// pointer immediately before the call that entered it). The collector skips
+/// `[sp, stack_high)` in its conservative scan: the frame's live values are
+/// rooted precisely, while its spill slots may still hold tagged temporaries
+/// that were overwritten with `None` in the shadow frame. Rust caller frames
+/// lie above `stack_high` and stay conservatively scanned. The call allocates
+/// no Hydro objects and takes no heap lock.
+#[no_mangle]
+pub extern "C" fn hydro_gc_frame_push_sp(
+    base: *mut i64,
+    capacity: usize,
+    sp: usize,
+    stack_high: usize,
+) -> usize {
+    roots::frame_push_sp(base, capacity, sp, stack_high)
+}
+
 /// Unregisters the innermost shadow frame pushed by
-/// [`hydro_gc_frame_push`]. Tokens must be popped in LIFO order.
+/// [`hydro_gc_frame_push`] or [`hydro_gc_frame_push_sp`]. Tokens must be
+/// popped in LIFO order.
 #[no_mangle]
 pub extern "C" fn hydro_gc_frame_pop(token: usize) {
     roots::frame_pop(token);

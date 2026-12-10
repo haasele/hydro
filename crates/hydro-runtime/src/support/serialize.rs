@@ -84,7 +84,12 @@ const TAG_SLICE: u8 = 17;
 /// callable and the lazy combinators) round-trippable through one tag.
 const TAG_ITER: u8 = 18;
 /// Largest iterator mutation kind this format restores.
-const MAX_ITER_KIND: u32 = 18;
+///
+/// Must cover every lazy native iterator kind, including
+/// `core::iter::TRACK_RANGE_REVERSED` (20); decoding reuses the recorded
+/// kind, position and target, so a `reversed(range(...))` iterator resumes
+/// lazily after a pickle round-trip without materialising its members.
+const MAX_ITER_KIND: u32 = 20;
 /// A `super(type, obj)` proxy: the starting class and the receiver, each
 /// encoded recursively. CPython pickles supers through
 /// `super.__reduce__`/`__getstate__`; the runtime stores exactly those two
@@ -101,6 +106,12 @@ const TAG_MEMO_REF: u8 = 21;
 /// (`__reconstructor__`/`__newobj__`): the decoder allocates the instance
 /// without running `__init__`, then applies the state.
 const TAG_REDUCED_NEW: u8 = 22;
+/// A plain user instance encoded by class reference (`__module__` /
+/// `__qualname__`) and state (the `__getstate__` result, or the instance
+/// dictionary). The decoder allocates through the class without running
+/// `__init__` and applies the state, the same shape the default
+/// `object.__reduce__` produces but without consulting the reduction hooks.
+const TAG_INSTANCE: u8 = 23;
 const ITER_FROM_CALLABLE: u8 = 1;
 const ITER_EXHAUSTED: u8 = 2;
 
@@ -447,6 +458,23 @@ fn encode_value(
             crate::heap::release_roots(roots);
             return result;
         }
+        // Fallback for a class whose `__reduce__` is missing or returns a
+        // shape this transport does not understand: a plain instance is fully
+        // described by its class reference plus its pickled state.
+        if let Some(parts) = direct_instance_parts(value) {
+            let roots = crate::heap::root_values(std::slice::from_ref(&parts.state));
+            let result = (|| -> Result<(), PickleError> {
+                memo_define(value, memo, out)?;
+                out.push(TAG_INSTANCE);
+                write_len(out, parts.module.len())?;
+                out.extend_from_slice(parts.module.as_bytes());
+                write_len(out, parts.qualname.len())?;
+                out.extend_from_slice(parts.qualname.as_bytes());
+                encode_value(parts.state, depth + 1, spawn, memo, out)
+            })();
+            crate::heap::release_roots(roots);
+            return result;
+        }
     }
     Err(PickleError::Unsupported(value::type_name(value)))
 }
@@ -527,6 +555,64 @@ fn reduced_instance_parts(value: i64) -> Option<ReducedInstanceParts> {
     })();
     crate::heap::release_roots(roots);
     parts
+}
+
+/// The parts of a plain instance encoded without its reduction hooks.
+struct DirectInstanceParts {
+    module: String,
+    qualname: String,
+    state: i64,
+}
+
+/// Resolves the class reference and state of a plain instance.
+///
+/// The class is named by `__module__`/`__qualname__` exactly like the
+/// `TAG_SUPER` class reference, so the decoder resolves it through the
+/// module's namespace. The state is `__getstate__()` (the default object hook
+/// reports the non-empty instance dictionary) or the live instance dictionary
+/// when the class has no such hook.
+fn direct_instance_parts(value: i64) -> Option<DirectInstanceParts> {
+    let class = value::instance_class_value(value)?;
+    let module =
+        qualified_class_part(class, "__module__", 10).unwrap_or_else(|| "builtins".to_string());
+    let qualname = qualified_class_part(class, "__qualname__", 12)
+        .or_else(|| value::class_display_name(class).map(str::to_owned))?;
+    if module.len() > MAX_NAME || qualname.len() > MAX_NAME {
+        return None;
+    }
+    let state = direct_instance_state(value)?;
+    Some(DirectInstanceParts {
+        module,
+        qualname,
+        state,
+    })
+}
+
+/// The state CPython's default pickling stores for `value`.
+fn direct_instance_state(value: i64) -> Option<i64> {
+    let state = crate::core::methods::getattr(value, b"__getstate__".as_ptr(), 12);
+    if crate::exc::pending() {
+        let missing = crate::exc::pending_tag() == crate::exc::ATTRIBUTE_ERROR as i64;
+        crate::exc::clear();
+        if !missing {
+            return None;
+        }
+        // A class whose linearization lacks `object` has no default hook;
+        // its instance dictionary is the state.
+        return value::instance_dict(value).or(Some(NONE));
+    }
+    if state == NONE {
+        // An explicit `__getstate__ = None` disables the state.
+        return Some(NONE);
+    }
+    value::as_function(state)?;
+    let function = state;
+    let state = crate::core::builtins::call(function, 0, std::ptr::null());
+    if crate::exc::pending() {
+        crate::exc::clear();
+        return None;
+    }
+    Some(state)
 }
 
 /// Reads a string-valued class attribute (`__module__`, `__qualname__`).
@@ -816,6 +902,7 @@ fn decode_value(
         }
         TAG_REDUCED => decode_reduced(reader, depth, spawn, memo, None, false),
         TAG_REDUCED_NEW => decode_reduced(reader, depth, spawn, memo, None, true),
+        TAG_INSTANCE => decode_instance(reader, depth, spawn, memo, None),
         TAG_MEMO => decode_memo(reader, depth, spawn, memo),
         TAG_MEMO_REF => {
             let slot = reader.u32()? as usize;
@@ -903,6 +990,7 @@ fn decode_memo(
         }
         TAG_REDUCED => decode_reduced(reader, depth, spawn, memo, Some(slot), false),
         TAG_REDUCED_NEW => decode_reduced(reader, depth, spawn, memo, Some(slot), true),
+        TAG_INSTANCE => decode_instance(reader, depth, spawn, memo, Some(slot)),
         _ => Err(PickleError::Corrupt),
     }
 }
@@ -999,6 +1087,96 @@ fn decode_reduced(
         }
     }
     Ok(instance)
+}
+
+/// Decodes a `TAG_INSTANCE` plain instance: resolve the class reference,
+/// allocate without running `__init__`, reserve the memo slot (state may
+/// back-reference the instance), then apply the decoded state.
+fn decode_instance(
+    reader: &mut Reader<'_>,
+    depth: usize,
+    spawn: bool,
+    memo: &mut Vec<i64>,
+    slot: Option<usize>,
+) -> Result<i64, PickleError> {
+    if spawn {
+        return Err(PickleError::Corrupt);
+    }
+    let module_name = reader.string()?;
+    let qualname = reader.string()?;
+    let module_value = value::str_alloc(module_name);
+    let module_roots = crate::heap::root_values(&[module_value]);
+    let module = crate::modules::builtins::import_from_core(&[module_value]);
+    if crate::exc::pending() {
+        crate::heap::release_roots(module_roots);
+        return Err(PickleError::Unsupported("class"));
+    }
+    let Some(class) = resolve_qualified(module, &qualname) else {
+        crate::heap::release_roots(module_roots);
+        return Err(PickleError::Corrupt);
+    };
+    let instance = value::instance_new(class);
+    if let Some(slot) = slot {
+        if slot != memo.len() {
+            crate::heap::release_roots(module_roots);
+            return Err(PickleError::Corrupt);
+        }
+        memo.push(instance);
+    }
+    // Drop the module reference before rooting the instance: markers are LIFO,
+    // so a later release must not truncate the instance's own root.
+    crate::heap::release_roots(module_roots);
+    crate::heap::push_scoped_root(instance);
+    let state = decode_value(reader, depth + 1, spawn, memo)?;
+    apply_instance_state(instance, state)?;
+    Ok(instance)
+}
+
+/// Applies a decoded plain-instance state: a user `__setstate__` wins, then
+/// CPython's default dictionary update (and the `(dict, slots)` tuple shape).
+fn apply_instance_state(instance: i64, state: i64) -> Result<(), PickleError> {
+    if state == NONE {
+        return Ok(());
+    }
+    let setstate = crate::core::methods::getattr(instance, b"__setstate__".as_ptr(), 12);
+    if crate::exc::pending() {
+        crate::exc::clear();
+    } else if setstate != NONE {
+        let roots = crate::heap::root_values(std::slice::from_ref(&state));
+        let args = [state];
+        let _ = crate::core::builtins::call(setstate, 1, args.as_ptr());
+        crate::heap::release_roots(roots);
+        if crate::exc::pending() {
+            crate::exc::clear();
+            return Err(PickleError::Unsupported("instance state"));
+        }
+        return Ok(());
+    }
+    if apply_state_mapping(instance, state) {
+        return Ok(());
+    }
+    // The default reduction stores `(instance_dict, slot_dict)` when the class
+    // declares `__slots__`; both halves restore through attribute assignment.
+    if let Some(items) = value::as_tuple(state) {
+        if items.len() == 2 {
+            apply_state_mapping(instance, items[0]);
+            apply_state_mapping(instance, items[1]);
+        }
+    }
+    Ok(())
+}
+
+/// Writes every string-keyed pair of a state dictionary onto `instance`.
+fn apply_state_mapping(instance: i64, state: i64) -> bool {
+    let Some(pairs) = value::as_dict(state) else {
+        return false;
+    };
+    for &(key, item) in pairs {
+        if let Some(name) = value::as_str(key) {
+            value::instance_setattr(instance, name.to_string(), item);
+        }
+    }
+    true
 }
 
 /// Resolves a dotted `__qualname__` below an already imported module/class.
@@ -1471,6 +1649,51 @@ mod tests {
         let state = value::as_super(decoded).expect("super proxy");
         assert_eq!(state.class, class);
         assert_eq!(state.object, value::NONE);
+    }
+
+    #[test]
+    fn plain_instances_roundtrip_by_class_and_state() {
+        crate::exc::init();
+        let name = "SerializedPlainInstance";
+        let class = value::class_new(name.to_string(), value::NONE, Vec::new());
+        let module = value::str_alloc("__main__".to_string());
+        let qualname = value::str_alloc(name.to_string());
+        let roots = crate::heap::root_values(&[module, qualname]);
+        crate::core::methods::setattr(class, b"__module__".as_ptr(), 10, module);
+        assert!(!crate::exc::pending());
+        crate::core::methods::setattr(class, b"__qualname__".as_ptr(), 12, qualname);
+        assert!(!crate::exc::pending());
+        crate::core::globals::set("__main__", name, class);
+        crate::heap::release_roots(roots);
+
+        let instance = value::instance_new(class);
+        value::instance_setattr(instance, "__reduce__".to_string(), NONE);
+        value::instance_setattr(
+            instance,
+            "number".to_string(),
+            value::encode_int(7).unwrap(),
+        );
+        value::instance_setattr(
+            instance,
+            "name".to_string(),
+            value::str_alloc("hydro".to_string()),
+        );
+
+        let bytes = encode(instance, false).expect("plain instance is encodable");
+        // The instance starts a memo slot, then names its class by reference.
+        assert_eq!(bytes[5], TAG_MEMO);
+        assert_eq!(bytes[10], TAG_INSTANCE);
+        let decoded = decode(&bytes, false).expect("valid payload");
+        assert_ne!(decoded, instance, "decoding builds a fresh instance");
+        assert_eq!(value::instance_class_value(decoded), Some(class));
+        assert_eq!(
+            value::instance_attr(decoded, "number").and_then(value::as_integer),
+            Some(7)
+        );
+        assert_eq!(
+            value::instance_attr(decoded, "name").and_then(value::as_str),
+            Some("hydro")
+        );
     }
 
     #[test]

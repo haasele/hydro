@@ -3844,7 +3844,7 @@ impl<'a> Checker<'a> {
                         line,
                         col,
                         codes::CALL,
-                        format!("super() takes at most 2 arguments ({count} given)"),
+                        format!("super() expected at most 2 arguments, got {count}"),
                     );
                     return;
                 }

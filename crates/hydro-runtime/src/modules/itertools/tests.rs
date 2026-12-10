@@ -17,7 +17,7 @@ fn integers(v: i64) -> Vec<i64> {
     let list = if as_list(v).is_some() {
         v
     } else {
-        super::collect(v).unwrap_or_else(|_| value::list_new(Vec::new()))
+        super::itertools_collect(v).unwrap_or_else(|_| value::list_new(Vec::new()))
     };
     as_list(list)
         .expect("list result")
@@ -81,7 +81,8 @@ fn zip_longest_fills_with_none() {
     exc::init();
     let first = list_of(vec![int(1), int(2)]);
     let second = list_of(vec![int(3)]);
-    let result = super::collect(super::call("zip_longest", &[first, second])).expect("collect");
+    let zipped = super::call("zip_longest", &[first, second]);
+    let result = super::itertools_collect(zipped).expect("collect");
     let rows = as_list(result).expect("rows");
     assert_eq!(rows.len(), 2);
     let first_row = value::as_tuple(rows[0]).expect("tuple row");
@@ -98,7 +99,7 @@ fn pairwise_yields_adjacent_overlapping_pairs() {
     exc::init();
     let source = list_of(vec![int(1), int(2), int(3)]);
     let result = super::call("pairwise", &[source]);
-    let rows = as_list(super::collect(result).expect("collect")).expect("list result");
+    let rows = as_list(super::itertools_collect(result).expect("collect")).expect("list result");
     assert_eq!(rows.len(), 2);
     let first = value::as_tuple(rows[0]).expect("tuple pair");
     assert_eq!(as_integer(first[0]), Some(1));
@@ -111,7 +112,7 @@ fn pairwise_yields_adjacent_overlapping_pairs() {
     for items in [Vec::new(), vec![int(7)]] {
         let pairs = super::call("pairwise", &[list_of(items)]);
         assert!(
-            as_list(super::collect(pairs).expect("collect"))
+            as_list(super::itertools_collect(pairs).expect("collect"))
                 .is_some_and(|items| items.is_empty()),
             "fewer than two elements produce no pairs"
         );
@@ -135,9 +136,9 @@ fn repeat_yields_a_fixed_number_of_copies() {
     exc::init();
     let value = int(7);
     // `repeat` is an iterator, so materialise it before comparing.
-    let three = super::collect(super::call("repeat", &[value, int(3)])).unwrap();
+    let three = super::itertools_collect(super::call("repeat", &[value, int(3)])).unwrap();
     assert_eq!(integers(three), vec![7, 7, 7]);
-    let none = super::collect(super::call("repeat", &[value, int(0)])).unwrap();
+    let none = super::itertools_collect(super::call("repeat", &[value, int(0)])).unwrap();
     assert_eq!(integers(none), Vec::<i64>::new());
     assert!(!exc::pending());
 }
@@ -631,7 +632,7 @@ fn tuple_ints(list: i64) -> Vec<Vec<i64>> {
     let list = if value::as_list(list).is_some() {
         list
     } else {
-        super::collect(list).unwrap_or_else(|_| value::list_new(Vec::new()))
+        super::itertools_collect(list).unwrap_or_else(|_| value::list_new(Vec::new()))
     };
     value::as_list(list)
         .unwrap_or_default()
@@ -644,4 +645,154 @@ fn tuple_ints(list: i64) -> Vec<Vec<i64>> {
                 .collect()
         })
         .collect()
+}
+
+/// `tee` must obtain `iter(iterable)` but never pull from it: a cursor that
+/// has caught up pulls exactly one source item, and every other cursor reads
+/// that item from the shared saved buffer.
+#[test]
+fn tee_is_lazy_and_shares_saved_items() {
+    exc::init();
+    let source = list_of(vec![int(1), int(2), int(3)]);
+    let cursors = super::call("tee", &[source]);
+    let cursors = value::as_tuple(cursors).expect("tee tuple");
+    assert_eq!(cursors.len(), 2);
+
+    // Construction only stores the source iterator; nothing was consumed.
+    let cell = value::instance_attr(cursors[0], super::TEE_CELL_ATTR).expect("cursor cell");
+    let state = super::tee_cell_slots(cell).expect("cell slots").0;
+    let saved = super::tee_state_slots(state).expect("state slots").1;
+    assert!(
+        value::as_list(saved).is_some_and(|items| items.is_empty()),
+        "tee() must not materialise its source"
+    );
+
+    // The first cursor pulls from the shared source...
+    let first = iter::next_value(cursors[0], NONE, false);
+    assert_eq!(as_integer(first), Some(1));
+    // ...and the second cursor reads the same item from the saved buffer
+    // instead of asking the (already advanced) source again.
+    assert_eq!(
+        as_integer(iter::next_value(cursors[1], NONE, false)),
+        Some(1)
+    );
+
+    // Interleaved draining keeps both cursors complete and independent.
+    assert_eq!(
+        as_integer(iter::next_value(cursors[1], NONE, false)),
+        Some(2)
+    );
+    assert_eq!(
+        as_integer(iter::next_value(cursors[0], NONE, false)),
+        Some(2)
+    );
+    assert_eq!(
+        as_integer(iter::next_value(cursors[0], NONE, false)),
+        Some(3)
+    );
+    assert_eq!(
+        as_integer(iter::next_value(cursors[1], NONE, false)),
+        Some(3)
+    );
+
+    // Once the shared source is exhausted every cursor stops; a default
+    // swallows the StopIteration without corrupting the shared state.
+    assert_eq!(
+        iter::next_value(cursors[0], int(99), true),
+        int(99),
+        "caught-up cursor stops at the end of the shared source"
+    );
+    assert_eq!(iter::next_value(cursors[1], int(99), true), int(99));
+    assert!(!exc::pending());
+}
+
+/// A tee over an unbounded source must be constructible and usable: the old
+/// eager `collect` consumed the whole source before returning, which never
+/// terminated for `count()`.
+#[test]
+fn tee_over_an_unbounded_source_does_not_materialise_it() {
+    exc::init();
+    let counter = super::call("count", &[]);
+    let cursors = super::call("tee", &[counter]);
+    assert!(!exc::pending());
+    let cursors = value::as_tuple(cursors).expect("tee tuple");
+    assert_eq!(cursors.len(), 2);
+    for expected in [0, 1, 2] {
+        assert_eq!(
+            as_integer(iter::next_value(cursors[0], NONE, false)),
+            Some(expected)
+        );
+    }
+    // The trailing cursor replays the saved prefix, then pulls the next fresh
+    // source item itself.
+    for expected in [0, 1, 2, 3] {
+        assert_eq!(
+            as_integer(iter::next_value(cursors[1], NONE, false)),
+            Some(expected)
+        );
+    }
+    assert!(!exc::pending());
+}
+
+/// `n` handling and the CPython copy protocol: `n == 0` returns an empty tuple
+/// without validating the iterable, a negative `n` raises `ValueError`, a
+/// non-iterable source is rejected, and calling the cursor type with a cursor
+/// copies its position.
+#[test]
+fn tee_validates_its_arguments_and_copies_cursors() {
+    exc::init();
+    let empty = super::call("tee", &[int(3), int(0)]);
+    assert!(!exc::pending(), "n == 0 does not iterate the source");
+    assert_eq!(value::as_tuple(empty).map(|items| items.len()), Some(0));
+
+    let source = list_of(vec![int(1)]);
+    super::call("tee", &[source, int(-1)]);
+    assert_eq!(exc::pending_tag(), i64::from(VALUE_ERROR));
+    assert_eq!(message(), "n must be >= 0");
+    exc::clear();
+
+    super::call("tee", &[int(3)]);
+    assert_eq!(exc::pending_tag(), i64::from(TYPE_ERROR));
+    exc::clear();
+
+    let pair = super::call("tee", &[list_of(vec![int(10), int(20)])]);
+    let pair = value::as_tuple(pair).expect("tee tuple");
+    assert_eq!(as_integer(iter::next_value(pair[0], NONE, false)), Some(10));
+    let class = value::instance_class_value(pair[0]).expect("cursor class");
+    // `copy.copy` looks up `type(x).__copy__` and calls it with the cursor;
+    // the constructor is that copier (see `tee_class`).
+    assert_eq!(support::attribute(class, "__copy__"), class);
+    let copied = crate::builtins::call(class, 1, std::slice::from_ref(&pair[0]).as_ptr());
+    assert!(!exc::pending());
+    // The copy shares the saved buffer at the cursor's current position.
+    assert_eq!(as_integer(iter::next_value(copied, NONE, false)), Some(20));
+    assert_eq!(as_integer(iter::next_value(pair[1], NONE, false)), Some(10));
+    assert!(!exc::pending());
+}
+
+/// A step on one cursor owns the shared source while it runs: a second
+/// cursor (another thread, or a reentrant `next` from the source) must raise
+/// instead of pulling the source concurrently.
+#[test]
+fn tee_rejects_a_concurrent_step_on_the_same_state() {
+    exc::init();
+    let cursors = super::call("tee", &[list_of(vec![int(1), int(2)])]);
+    let cursors = value::as_tuple(cursors).expect("tee tuple");
+    let cell = value::instance_attr(cursors[0], super::TEE_CELL_ATTR).expect("cursor cell");
+    let state = super::tee_cell_slots(cell).expect("cell slots").0;
+    let lock = super::tee_state_slots(state).expect("state slots").3;
+    let lock_state = value::as_lock(lock).expect("tee lock");
+    // Stand in for the cursor that is inside the source's `__next__`.
+    assert!(lock_state.acquire(false), "test takes the shared step lock");
+    assert_eq!(iter::next_value(cursors[1], NONE, false), NONE);
+    assert_eq!(exc::pending_tag(), i64::from(RUNTIME_ERROR));
+    assert_eq!(message(), "cannot re-enter the tee iterator");
+    assert!(lock_state.release());
+    exc::clear();
+    // Releasing the step lets the other cursor continue normally.
+    assert_eq!(
+        as_integer(iter::next_value(cursors[1], NONE, false)),
+        Some(1)
+    );
+    assert!(!exc::pending());
 }
