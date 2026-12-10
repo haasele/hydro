@@ -44,6 +44,7 @@ class RepoOptionTests(unittest.TestCase):
             git(repo, "add", "-A")
             git(repo, "commit", "-m", "task")
             base = git(repo, "rev-parse", "HEAD")
+            (repo / "allowed.txt").write_text("base\nchanged\n", encoding="utf-8")
             elsewhere = root / "elsewhere"
             elsewhere.mkdir()
             bin_dir = root / "bin"

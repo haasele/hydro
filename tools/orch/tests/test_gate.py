@@ -13,7 +13,6 @@ sys.path.insert(0, str(TESTS_DIR.parent))
 sys.path.insert(0, str(TESTS_DIR))
 
 from orchlib.gate import (
-    TEA_SKIP_NOTE,
     check_relevance,
     evaluate_official,
     load_baseline,
@@ -26,6 +25,7 @@ from orchlib.gate import (
     run_gate,
     run_stage,
     stage_commands,
+    stage_env,
     tea_skip_reason,
     triage_command,
 )
@@ -111,8 +111,8 @@ class StageCommandTests(unittest.TestCase):
             [["cargo", "build", "--release", "--manifest-path", "../tea/Cargo.toml"]],
         )
 
-    def test_tea_is_skipped_in_a_worktree_or_without_checkout(self):
-        """Test tea only builds in the canonical <tea>/../hydro checkout."""
+    def test_tea_runs_whenever_a_sibling_checkout_exists(self):
+        """Test tea is skipped only without a sibling <repo>/../tea checkout."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tea = root / "tea"
@@ -122,32 +122,37 @@ class StageCommandTests(unittest.TestCase):
             self.assertIsNone(tea_skip_reason(canonical))
             worktree = root / "hydro-wt"
             worktree.mkdir()
-            self.assertEqual(tea_skip_reason(worktree), TEA_SKIP_NOTE)
-            self.assertIn("tea builds against ../hydro", TEA_SKIP_NOTE)
+            self.assertIsNone(tea_skip_reason(worktree))
+            lane = root / "lanes" / "1"
+            (lane / "tea").mkdir(parents=True)
+            (lane / "hydro").mkdir()
+            self.assertIsNone(tea_skip_reason(lane / "hydro"))
         with tempfile.TemporaryDirectory() as tmp:
             lone = Path(tmp) / "solo"
             lone.mkdir()
             self.assertIn("no Tea checkout", tea_skip_reason(lone))
 
-    def test_tea_stage_skips_in_a_worktree(self):
-        """Test run_stage skips the tea build outside the canonical checkout."""
+    def test_tea_stage_runs_with_a_sibling_checkout(self):
+        """Test run_stage builds the sibling Tea checkout next to the repo."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "tea").mkdir()
-            (root / "hydro").mkdir()
-            worktree = root / "hydro-wt"
-            worktree.mkdir()
+            hydro = root / "lanes" / "1" / "hydro"
+            hydro.mkdir(parents=True)
+            (hydro.parent / "tea").mkdir()
+            bin_dir = root / "bin"
+            make_cargo(bin_dir)
             result = run_stage(
                 "tea",
                 make_task(gate=["tea"]),
-                worktree,
-                worktree / "state",
-                env={"PATH": "/nonexistent"},
+                hydro,
+                hydro / "state",
+                env={"PATH": str(bin_dir)},
             )
-            self.assertEqual(result.status, "skipped")
-            self.assertEqual(result.note, TEA_SKIP_NOTE)
+            self.assertEqual(result.status, "pass")
+            self.assertIsNone(result.note)
             log = Path(result.log).read_text(encoding="utf-8")
-            self.assertIn("tea builds against ../hydro", log)
+            self.assertIn("--manifest-path ../tea/Cargo.toml", log)
+            self.assertIn("fake-cargo", log)
 
     def test_official_command(self):
         """Test official command."""
@@ -277,6 +282,44 @@ class StageCommandTests(unittest.TestCase):
             "+++\n"
         )
         self.assertEqual(parse_task_text(text).gate, ["build", "tea"])
+
+
+class StageEnvTests(unittest.TestCase):
+    """Triage stages pin HYDRO_BIN to the sibling Tea binary."""
+
+    def test_official_stage_sets_hydro_bin_from_the_sibling_tea(self):
+        """Test official and regress use <repo>/../tea/target/release/tea."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hydro = root / "lanes" / "1" / "hydro"
+            hydro.mkdir(parents=True)
+            tea = hydro.parent / "tea"
+            tea.mkdir()
+            expected = str(tea / "target" / "release" / "tea")
+            for stage in ("official", "regress"):
+                env = stage_env(stage, hydro, None)
+                self.assertEqual(env["HYDRO_BIN"], expected)
+            override = stage_env("official", hydro, {"PATH": "/custom"})
+            self.assertEqual(override["PATH"], "/custom")
+            self.assertEqual(override["HYDRO_BIN"], expected)
+
+    def test_official_stage_keeps_env_without_a_sibling_tea(self):
+        """Test an ad-hoc worktree without ../tea leaves HYDRO_BIN untouched."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            solo = root / "solo"
+            solo.mkdir()
+            self.assertEqual(stage_env("official", solo, {"PATH": "/custom"}), {"PATH": "/custom"})
+
+    def test_other_stages_do_not_set_hydro_bin(self):
+        """Test fmt, clippy and nextest keep the caller environment."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tea").mkdir()
+            hydro = root / "hydro"
+            hydro.mkdir()
+            for stage in ("fmt", "clippy", "nextest", "build", "tea"):
+                self.assertNotIn("HYDRO_BIN", stage_env(stage, hydro, {"PATH": "/custom"}))
 
 
 class OfficialEvaluationTests(unittest.TestCase):

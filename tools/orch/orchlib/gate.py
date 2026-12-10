@@ -30,7 +30,7 @@ OFFICIAL_RESULTS = Path(".hydro/official/results.jsonl")
 BASELINE_PATH = Path("tests/orch/baseline.json")
 RELEVANT_PATH = Path("tests/orch/relevant.json")
 REGRESS_SAMPLE_SIZE = 12
-TEA_SKIP_NOTE = "tea builds against ../hydro"
+OFFICIAL_STAGES = ("official", "regress")
 # Higher is worse.  ``expected_fail``/``cpython_fail`` are absent on purpose:
 # those tests are excluded from triage and never compared.  ``error`` and
 # ``memkill`` are harness/host failures and never trusted, in the record or in
@@ -77,6 +77,24 @@ def gate_env(override: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def stage_env(
+    stage: str, repo_root: Path, override: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Return the stage environment, pinning HYDRO_BIN for triage stages.
+
+    The official/regress stages must exercise the Hydro binary built from the
+    tree under test.  In a lane layout ``../tea`` is the lane's own Tea
+    worktree, so its release binary is pinned via HYDRO_BIN; without a sibling
+    Tea checkout the environment is left untouched.
+    """
+    env = gate_env(override)
+    if stage in OFFICIAL_STAGES:
+        tea = tea_repo(repo_root)
+        if tea.is_dir():
+            env["HYDRO_BIN"] = str(tea / "target" / "release" / "tea")
+    return env
+
+
 def scope_args(task: Task) -> list[str]:
     """Return cargo scope arguments for the task's crates."""
     if not task.crates:
@@ -111,16 +129,13 @@ def tea_repo(repo_root: Path) -> Path:
 def tea_skip_reason(repo_root: Path) -> str | None:
     """Return why the Tea build must be skipped here, or None to build it.
 
-    Tea's Cargo.toml depends on ``../hydro``.  In a git worktree that path
-    points at the canonical Hydro checkout, not the worktree under test, so
-    building Tea there would silently validate the wrong tree.
+    A lane keeps ``tea`` and ``hydro`` as siblings exactly like the canonical
+    checkout, so the stage runs whenever a sibling Tea checkout exists next
+    to the repository under test.  An ad-hoc worktree without one is skipped.
     """
     tea = tea_repo(repo_root)
     if not tea.is_dir():
         return f"no Tea checkout at {tea}"
-    canonical = (tea.parent / "hydro").resolve()
-    if Path(repo_root).resolve() != canonical:
-        return TEA_SKIP_NOTE
     return None
 
 
@@ -468,9 +483,6 @@ def apply_fmt(
     return StageResult("fmt-apply", status, exit_code, duration, str(log_path), note)
 
 
-OFFICIAL_STAGES = ("official", "regress")
-
-
 def _stage_tests(stage: str, task: Task, repo_root: Path) -> list[str]:
     """Return the test names one official-style stage evaluates."""
     if stage == "official":
@@ -515,7 +527,7 @@ def run_stage(
         stage_commands(stage, task, repo_root),
         Path(repo_root),
         stage_timeout,
-        gate_env(env),
+        stage_env(stage, repo_root, env),
     )
     if status == "pass" and stage in OFFICIAL_STAGES:
         records = read_official_records(repo_root, previous)

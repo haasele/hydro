@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from orchlib import lane as lane_module
 from orchlib import run as runner
 
 
@@ -52,6 +53,35 @@ def build_parser() -> argparse.ArgumentParser:
     ledger_parser.add_argument(
         "--last", type=int, default=10, help="number of entries to show (default 10)"
     )
+    lane_parser = subparsers.add_parser(
+        "lane", help="manage parallel lane worktrees"
+    )
+    lane_sub = lane_parser.add_subparsers(dest="lane_command", required=True)
+    lane_create = lane_sub.add_parser(
+        "create", parents=[repo_parent], help="create lane N worktrees"
+    )
+    lane_create.add_argument("number", metavar="N", help="lane name")
+    lane_sub.add_parser("list", parents=[repo_parent], help="list lanes")
+    lane_remove = lane_sub.add_parser(
+        "remove", parents=[repo_parent], help="remove lane N worktrees"
+    )
+    lane_remove.add_argument("number", metavar="N", help="lane name")
+    lane_remove.add_argument(
+        "--force",
+        action="store_true",
+        help="remove despite changes or a running dispatcher",
+    )
+    lane_sync = lane_sub.add_parser(
+        "sync", parents=[repo_parent], help="merge main into lane N"
+    )
+    lane_sync.add_argument("number", metavar="N", help="lane name")
+    lane_sub.add_parser(
+        "status", parents=[repo_parent], help="combined lane result table"
+    )
+    merge_lane = subparsers.add_parser(
+        "merge-lane", parents=[repo_parent], help="merge lane N into main"
+    )
+    merge_lane.add_argument("number", metavar="N", help="lane name")
     return parser
 
 
@@ -67,6 +97,20 @@ def main(argv: list[str] | None = None) -> int:
         return runner.cmd_guards(args.task, args.base, args.repo)
     if args.command == "ledger":
         return runner.cmd_ledger(args.last, args.repo)
+    if args.command == "lane":
+        if args.lane_command == "create":
+            return lane_module.cmd_lane_create(args.number, args.repo)
+        if args.lane_command == "list":
+            return lane_module.cmd_lane_list(args.repo)
+        if args.lane_command == "remove":
+            return lane_module.cmd_lane_remove(args.number, args.force, args.repo)
+        if args.lane_command == "sync":
+            return lane_module.cmd_lane_sync(args.number, args.repo)
+        if args.lane_command == "status":
+            return lane_module.cmd_lane_status(args.repo)
+        parser.error(f"unknown lane command: {args.lane_command}")
+    if args.command == "merge-lane":
+        return lane_module.cmd_merge_lane(args.number, args.repo)
     parser.error(f"unknown command: {args.command}")
     return 2
 
