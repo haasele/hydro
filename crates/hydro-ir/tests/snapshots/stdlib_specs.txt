@@ -1624,6 +1624,10 @@ module _thread
   const TIMEOUT_MAX ty=Float
 module threading
   fn Thread min=0 max=5 ret=Any params=["target", "args", "name", "daemon", "kwargs"] dynamic_keywords=false
+  fn Timer min=2 max=4 ret=Any params=["interval", "function", "args", "kwargs"] dynamic_keywords=false
+  fn _timer_init min=1 max=5 ret=None params=["self", "interval", "function", "args", "kwargs"] dynamic_keywords=true
+  fn _timer_run min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn _timer_cancel min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn Lock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn RLock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn Event min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -3527,7 +3531,7 @@ module importlib.abc
   const TraversableResources ty=Any
   const __all__ ty=List
 module warnings
-  fn warn min=1 max=3 ret=None params=["message", "category", "stacklevel"] dynamic_keywords=true
+  fn warn min=1 max=4 ret=None params=["message", "category", "stacklevel", "source"] dynamic_keywords=true
   fn warn_explicit min=4 max=7 ret=None params=["message", "category", "filename", "lineno", "module", "registry", "module_globals"] dynamic_keywords=false
   fn filterwarnings min=1 max=6 ret=None params=["action", "message", "category", "module", "lineno", "append"] dynamic_keywords=false
   fn simplefilter min=1 max=4 ret=None params=["action", "category", "lineno", "append"] dynamic_keywords=false
@@ -3546,7 +3550,7 @@ module warnings
   const EncodingWarning ty=Any
   const WarningMessage ty=Any
 module _warnings
-  fn warn min=1 max=3 ret=None params=["message", "category", "stacklevel"] dynamic_keywords=true
+  fn warn min=1 max=4 ret=None params=["message", "category", "stacklevel", "source"] dynamic_keywords=true
   fn warn_explicit min=4 max=7 ret=None params=["message", "category", "filename", "lineno", "module", "registry", "module_globals"] dynamic_keywords=false
   fn filterwarnings min=1 max=6 ret=None params=["action", "message", "category", "module", "lineno", "append"] dynamic_keywords=false
   fn simplefilter min=1 max=4 ret=None params=["action", "category", "lineno", "append"] dynamic_keywords=false

@@ -862,23 +862,25 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
     } else if let Some(attribute) = value::instance_attr(obj, method) {
         return builtins::call(attribute, argc, argv);
     }
-    // A `frozenset` (and every subclass of it) is an instance of the native
-    // container class: the elements live in the set container payload while
-    // the class namespace only carries the shared container slots (`copy`,
-    // `__new__`). A name the subclass does not override dispatches through
-    // the native set surface, exactly like a real `set`.
-    if value::is_frozen_set(obj)
-        && builtin_type_method_names("frozenset").is_some_and(|names| names.contains(&method))
-    {
-        let native = value::frozenset_class();
-        if value::class_lookup_owner(class, method).is_none_or(|owner| owner == native) {
+    // A class instance deriving from a native container inherits that
+    // container's method surface (`class L(list); L().append(x)`). The methods
+    // run against the payload the instance carries; a name the class (or a
+    // non-native ancestor) defines itself keeps the ordinary class path, and
+    // the native container class's own wrapper slot (`copy`) is redirected
+    // here so it cannot delegate back into the same instance.
+    if let Some(type_name) = container_subclass_type_name(obj) {
+        let inherited =
+            value::class_lookup_owner(class, method).is_none_or(value::is_cached_type_class);
+        if inherited
+            && builtin_type_method_names(type_name).is_some_and(|names| names.contains(&method))
+        {
             let args = if argc == 0 {
                 Vec::new()
             } else {
                 // SAFETY: checked above; caller contract.
                 unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
             };
-            return set_method(obj, method, &args);
+            return container_method(type_name, obj, method, &args);
         }
     }
     let Some(entry) = entry else {
@@ -2837,8 +2839,18 @@ fn builtin_type_method_names(name: &str) -> Option<&'static [&'static str]> {
             "zfill",
         ],
         "list" => &[
-            "append", "clear", "copy", "count", "extend", "index", "insert", "pop", "remove",
-            "reverse", "sort",
+            "append",
+            "clear",
+            "copy",
+            "count",
+            "extend",
+            "index",
+            "insert",
+            "pop",
+            "remove",
+            "reverse",
+            "sort",
+            "__setitem__",
         ],
         "tuple" => &["count", "index"],
         "set" => &[
@@ -3234,38 +3246,45 @@ fn function_doc_attribute(obj: i64) -> i64 {
     }
 }
 
+/// Whether `obj` is an instance carrying a builtin-container payload, so its
+/// own attribute table answers reads rather than the plain container shortcut.
+///
+/// The exact native `frozenset` is carried as an instance too, but it has no
+/// instance dictionary and keeps the plain collection's surface.
+fn has_instance_container_payload(obj: i64) -> bool {
+    value::container_payload(obj).is_some() && !value::is_exact_frozenset(obj)
+}
+
+/// Native container type whose method surface an instance inherits through its
+/// builtin-container payload (`class L(list)` -> `"list"`).
+fn container_subclass_type_name(obj: i64) -> Option<&'static str> {
+    value::container_payload(obj)?;
+    if value::is_frozen_set(obj) {
+        Some("frozenset")
+    } else if value::as_list(obj).is_some() {
+        Some("list")
+    } else if value::as_tuple(obj).is_some() {
+        Some("tuple")
+    } else if value::as_set(obj).is_some() {
+        Some("set")
+    } else {
+        None
+    }
+}
+
+/// Runs an inherited native container method against the receiver, whose
+/// payload supplies the real container (`list.append`, `set.add`, ...).
+fn container_method(type_name: &str, receiver: i64, method: &str, args: &[i64]) -> i64 {
+    match type_name {
+        "list" => list_method(receiver, method, args),
+        "tuple" => tuple_method(receiver, method, args),
+        _ => set_method(receiver, method, args),
+    }
+}
+
 /// The default attribute lookup: data descriptors, the instance dictionary,
 /// class attributes and every native receiver kind.
 fn getattr_named(obj: i64, attr: &str) -> i64 {
-    // A subclass of a native container (`class L(list): data = []`) keeps its
-    // class attributes and overrides ahead of the builtin container methods.
-    if value::as_list(obj).is_some()
-        || value::as_dict(obj).is_some()
-        || value::as_tuple(obj).is_some()
-        || value::as_set(obj).is_some()
-        || value::as_str(obj).is_some()
-        || value::as_bytes(obj).is_some()
-    {
-        if let Some(class) = value::instance_class_value(obj) {
-            if let Some(entry) = value::class_lookup(class, attr) {
-                match entry {
-                    value::ClassEntry::Attr(item) => return item,
-                    value::ClassEntry::Method(kind, function) => {
-                        return match kind {
-                            hydro_ir::MethodKind::Normal => value::partial_new(function, vec![obj]),
-                            hydro_ir::MethodKind::Classmethod => {
-                                value::partial_new(function, vec![class])
-                            }
-                            hydro_ir::MethodKind::Staticmethod => function,
-                            hydro_ir::MethodKind::Property => {
-                                crate::builtins::call(function, 1, &obj as *const i64)
-                            }
-                        };
-                    }
-                }
-            }
-        }
-    }
     if attr == "__class__" {
         // A builtin type spelling (`int`, `str`, `object`, ...) is a function
         // value in the runtime but names a real class in Python, so its type
@@ -3531,6 +3550,10 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             return obj;
         }
         return match attr {
+            // Every function value is callable; `hasattr(f, "__call__")` and
+            // `f.__call__(...)` drive `callable`-style dispatch in the
+            // standard library (`unittest.mock._try_iter`).
+            "__call__" => obj,
             "__name__" => value::str_alloc(value::function_name(obj)),
             "__qualname__" => value::str_alloc(value::function_qualname(obj)),
             // `str.__doc__`/`str.__module__` describe the type, not a plain
@@ -3586,7 +3609,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     if value::as_std_stream(obj).is_some() {
         return std_stream_attr(obj, attr);
     }
-    if value::as_list(obj).is_some() {
+    if !has_instance_container_payload(obj) && value::as_list(obj).is_some() {
         if matches!(
             attr,
             "append"
@@ -3600,12 +3623,13 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 | "count"
                 | "index"
                 | "sort"
+                | "__setitem__"
         ) {
             return value::bound_method_new(obj, attr.to_string());
         }
         return attribute_error(obj, attr);
     }
-    if value::as_dict(obj).is_some() {
+    if !has_instance_container_payload(obj) && value::as_dict(obj).is_some() {
         if matches!(
             attr,
             "get"
@@ -3627,7 +3651,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
         return attribute_error(obj, attr);
     }
-    if value::as_set(obj).is_some() {
+    if !has_instance_container_payload(obj) && value::as_set(obj).is_some() {
         // Native bound method values let set methods be passed as callbacks
         // (`_SINGLE_CELLS.issuperset` in rich) as well as called.
         if matches!(
@@ -3769,6 +3793,14 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
         // 3. Class attributes, non-data descriptors and methods.
         let Some(entry) = entry else {
+            // A builtin-container subclass instance inherits the wrapped
+            // container's method surface (`class L(list); L().append`), with
+            // the bound method still naming the instance as its receiver.
+            if let Some(type_name) = container_subclass_type_name(obj) {
+                if builtin_type_method_names(type_name).is_some_and(|names| names.contains(&attr)) {
+                    return value::bound_method_new(obj, attr.to_string());
+                }
+            }
             // A scalar subclass instance inherits the wrapped builtin's
             // attribute surface (`class S(str): pass; S('a').upper`).
             if let Some(payload) = value::scalar_payload(obj) {
@@ -4658,7 +4690,66 @@ fn std_stream_attr(obj: i64, attr: &str) -> i64 {
         "encoding" => value::str_alloc("utf-8".to_string()),
         "errors" => value::str_alloc(stream.errors()),
         "line_buffering" => value::bool_value(false),
+        "buffer" => std_stream_buffer(stream.fd()),
         _ => attribute_error(obj, attr),
+    }
+}
+
+/// Binary buffer behind a standard stream (`sys.stdout.buffer`).
+///
+/// CPython's standard streams are text wrappers over a binary buffer; tests
+/// and libraries write encoded bytes through `sys.stdout.buffer` /
+/// `sys.stdin.buffer`. Hydro's standard streams write directly to the
+/// descriptor, so the buffer is a binary file over a duplicated descriptor
+/// (writes reach the same stream). The object is cached per descriptor, like
+/// `sys.stdout` itself, so repeated reads return the same value.
+fn std_stream_buffer(fd: i32) -> i64 {
+    let (key, path) = match fd {
+        0 => ("sys.stdin.buffer", "<stdin>"),
+        1 => ("sys.stdout.buffer", "<stdout>"),
+        _ => ("sys.stderr.buffer", "<stderr>"),
+    };
+    if let Some(cached) = crate::core::globals::registry_get(key) {
+        return cached;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `dup` has no memory-safety preconditions; a failure returns
+        // -1, which is reported instead of constructing an invalid file.
+        let duplicated = unsafe { libc::dup(fd) };
+        if duplicated < 0 {
+            return exc::raise_with_message(
+                OS_ERROR,
+                "buffer: cannot duplicate the standard stream descriptor",
+            );
+        }
+        let buffer = if fd == 0 {
+            value::file_new_fd_read(
+                path.to_string(),
+                duplicated,
+                'r',
+                true,
+                value::FileEncoding::Utf8,
+            )
+        } else {
+            value::file_new_fd_write(
+                path.to_string(),
+                duplicated,
+                'w',
+                true,
+                value::FileEncoding::Utf8,
+            )
+        };
+        crate::core::globals::registry_set(key, buffer);
+        buffer
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        exc::raise_with_message(
+            exc::NOT_IMPLEMENTED_ERROR,
+            "standard stream buffers are not available on this platform",
+        )
     }
 }
 
@@ -8644,6 +8735,12 @@ fn list_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             NONE
         }
+        "__setitem__" => {
+            if let Some(err) = check_arity("list", method, args.len(), 2, 2) {
+                return err;
+            }
+            container::subscript_set(obj, args[0], args[1])
+        }
         "insert" => {
             if let Some(err) = check_arity("list", method, args.len(), 2, 2) {
                 return err;
@@ -10629,13 +10726,26 @@ fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             if file.binary() {
-                let Some(data) = value::as_bytes(args[0]) else {
-                    return type_error(format!(
-                        "write() argument must be bytes, not {}",
-                        value::type_name(args[0])
-                    ));
+                // The binary write accepts every bytes-like exporter the
+                // runtime models; a memoryview is materialised in view order.
+                let data = match value::as_bytes(args[0]) {
+                    Some(data) => std::borrow::Cow::Borrowed(data),
+                    None => match value::as_memoryview(args[0]) {
+                        Some(view) => match value::memoryview_bytes(view) {
+                            Ok(data) => std::borrow::Cow::Owned(data),
+                            Err(message) => {
+                                return exc::raise_with_message(VALUE_ERROR, message);
+                            }
+                        },
+                        None => {
+                            return type_error(format!(
+                                "a bytes-like object is required, not '{}'",
+                                value::type_name(args[0])
+                            ));
+                        }
+                    },
                 };
-                match file.write_bytes(data) {
+                match file.write_bytes(&data) {
                     Ok(count) => ops::int_result(i64::try_from(count).unwrap_or(value::MAX_INT)),
                     Err(error) => value::raise_file_error(error),
                 }
@@ -10797,13 +10907,23 @@ fn file_byte_lines(v: i64) -> Result<Vec<Vec<u8>>, i64> {
     };
     let mut lines = Vec::with_capacity(items.len());
     for &item in items {
-        let Some(data) = value::as_bytes(item) else {
-            return Err(type_error(format!(
-                "writelines() argument must be an iterable of bytes, not {}",
-                value::type_name(item)
-            )));
-        };
-        lines.push(data.to_vec());
+        if let Some(data) = value::as_bytes(item) {
+            lines.push(data.to_vec());
+            continue;
+        }
+        if let Some(view) = value::as_memoryview(item) {
+            match value::memoryview_bytes(view) {
+                Ok(data) => {
+                    lines.push(data);
+                    continue;
+                }
+                Err(message) => return Err(exc::raise_with_message(VALUE_ERROR, message)),
+            }
+        }
+        return Err(type_error(format!(
+            "writelines() argument must be an iterable of bytes, not {}",
+            value::type_name(item)
+        )));
     }
     Ok(lines)
 }
@@ -12389,6 +12509,98 @@ mod tests {
         assert_eq!(*items(xs).last().unwrap(), int(7));
         invoke(xs, "insert", &[int(-1), int(8)]);
         assert_eq!(items(xs)[items(xs).len() - 2], int(8));
+    }
+
+    #[test]
+    fn list_subclass_instances_keep_attributes_and_native_methods() {
+        reset();
+        // `class L(list): pass`
+        let native_list = value::native_class("list");
+        let subclass = value::class_new("L".to_string(), native_list, Vec::new());
+        let instance = value::instance_new(subclass);
+        value::instance_set_container_payload(instance, list(&[int(1), int(2)]));
+        assert_eq!(crate::builtins::isinstance(instance, native_list), TRUE);
+        assert_eq!(value::type_class(instance), subclass);
+        assert_eq!(crate::builtins::len(instance), int(2));
+
+        // Plain instance attributes live beside the container payload.
+        assert_eq!(setattr(instance, b"x".as_ptr(), 1, int(5)), NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(getattr(instance, b"x".as_ptr(), 1), int(5));
+        assert_eq!(value::instance_attr(instance, "x"), Some(int(5)));
+        let namespace = getattr(instance, b"__dict__".as_ptr(), 8);
+        assert!(!crate::exc::pending(), "{}", message());
+        let namespace_pairs = value::as_dict(namespace)
+            .map(|pairs| pairs.to_vec())
+            .expect("instance namespace");
+        assert_eq!(namespace_pairs.len(), 1);
+        assert_eq!(value::as_str(namespace_pairs[0].0), Some("x"));
+        assert_eq!(namespace_pairs[0].1, int(5));
+
+        // A bound list method mutates the payload and keeps the instance as
+        // its receiver.
+        let append = getattr(instance, b"append".as_ptr(), 6);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(getattr(append, b"__self__".as_ptr(), 8), instance);
+        let appended = [int(3)];
+        assert_eq!(crate::builtins::call(append, 1, appended.as_ptr()), NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(items(instance), vec![int(1), int(2), int(3)]);
+
+        let extend = getattr(instance, b"extend".as_ptr(), 6);
+        let extension = [list(&[int(4), int(5)])];
+        assert_eq!(crate::builtins::call(extend, 1, extension.as_ptr()), NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(
+            items(instance),
+            vec![int(1), int(2), int(3), int(4), int(5)]
+        );
+
+        let setitem = getattr(instance, b"__setitem__".as_ptr(), 11);
+        assert!(!crate::exc::pending(), "{}", message());
+        let item_args = [int(0), int(9)];
+        assert_eq!(crate::builtins::call(setitem, 2, item_args.as_ptr()), NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(items(instance)[0], int(9));
+
+        // The unbound type spelling takes the instance as its first argument.
+        let list_builtin = value::builtin_function_new(hydro_ir::Builtin::List);
+        let unbound_append = getattr(list_builtin, b"append".as_ptr(), 6);
+        assert!(!crate::exc::pending(), "{}", message());
+        let unbound_args = [instance, int(6)];
+        assert_eq!(
+            crate::builtins::call(unbound_append, 2, unbound_args.as_ptr()),
+            NONE
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(*items(instance).last().unwrap(), int(6));
+
+        let unbound_setitem = getattr(list_builtin, b"__setitem__".as_ptr(), 11);
+        assert!(!crate::exc::pending(), "{}", message());
+        let unbound_item_args = [instance, int(1), int(8)];
+        assert_eq!(
+            crate::builtins::call(unbound_setitem, 3, unbound_item_args.as_ptr()),
+            NONE
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(items(instance)[1], int(8));
+
+        let unbound_extend = getattr(list_builtin, b"extend".as_ptr(), 6);
+        assert!(!crate::exc::pending(), "{}", message());
+        let unbound_extension = [instance, list(&[int(10)])];
+        assert_eq!(
+            crate::builtins::call(unbound_extend, 2, unbound_extension.as_ptr()),
+            NONE
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(*items(instance).last().unwrap(), int(10));
+
+        // The inherited `copy` slot copies the payload instead of recursing
+        // back into the subclass instance.
+        let copy = invoke(instance, "copy", &[]);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(items(copy), items(instance));
+        assert_eq!(value::type_class(copy), native_list);
     }
 
     #[test]
@@ -14750,6 +14962,22 @@ mod tests {
     }
 
     #[test]
+    fn function_values_expose_a_callable_dunder_call() {
+        reset();
+        let (_, function, _) = method("identity", 1, MethodKind::Normal);
+        let call = getattr(function, b"__call__".as_ptr(), 8);
+        assert_eq!(call, function);
+        assert!(!crate::exc::pending(), "{}", message());
+        let argument = [int(7)];
+        assert_eq!(
+            crate::builtins::call(call, 1, argument.as_ptr()),
+            int(7),
+            "`f.__call__(x)` invokes `f(x)`"
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    #[test]
     fn builtin_types_expose_builtin_metadata() {
         reset();
         // Class view (`value.__class__`): `__module__` is `builtins` for the
@@ -15097,6 +15325,21 @@ mod tests {
             Some("strict")
         );
         assert!(!crate::exc::pending());
+
+        // `sys.stdout.buffer` is the binary view over the same descriptor;
+        // repeated reads return the same cached object and it is writable.
+        let buffer = getattr(stdout, b"buffer".as_ptr(), 6);
+        assert!(!crate::exc::pending());
+        let buffer_file = value::as_file(buffer).expect("binary buffer");
+        assert!(buffer_file.binary());
+        assert_eq!(buffer_file.mode(), 'w');
+        assert_eq!(buffer_file.path(), "<stdout>");
+        assert_eq!(getattr(stdout, b"buffer".as_ptr(), 6), buffer);
+        let stdin_buffer = getattr(value::std_stream_new(0), b"buffer".as_ptr(), 6);
+        let stdin_file = value::as_file(stdin_buffer).expect("binary stdin buffer");
+        assert!(stdin_file.binary());
+        assert_eq!(stdin_file.mode(), 'r');
+        assert_eq!(stdin_file.path(), "<stdin>");
 
         // The keyword binder pads omitted slots with `NONE`; `errors` is
         // recorded and observable through the attribute.

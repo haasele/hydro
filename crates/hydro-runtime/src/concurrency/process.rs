@@ -97,7 +97,7 @@ pub(crate) fn set_jit_source(path: PathBuf) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
 }
 
-fn jit_source() -> Option<PathBuf> {
+pub(crate) fn jit_source() -> Option<PathBuf> {
     JIT_SOURCE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

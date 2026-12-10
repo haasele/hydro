@@ -585,16 +585,17 @@ pub(crate) static STAT_CONSTANTS: [ConstantSpec; 75] = [
 ];
 
 pub(crate) static WARNING_FUNCTIONS: [FunctionSpec; 13] = [
-    // `warn(message, category=None, stacklevel=1, *, skip_file_prefixes=())`:
-    // the three positional-or-keyword parameters keep their slots, while the
-    // keyword-only `skip_file_prefixes` is bound by the runtime (`dynamic`
-    // keywords), which validates the tuple and rejects unknown names.
+    // `warn(message, category=None, stacklevel=1, source=None, *,
+    // skip_file_prefixes=())`: the four positional-or-keyword parameters keep
+    // their slots, while the keyword-only `skip_file_prefixes` is bound by the
+    // runtime (`dynamic` keywords), which validates the tuple and rejects
+    // unknown names.
     kw_dynamic(
         "warn",
         1,
-        3,
+        4,
         Type::None,
-        &["message", "category", "stacklevel"],
+        &["message", "category", "stacklevel", "source"],
     ),
     kw(
         "warn_explicit",

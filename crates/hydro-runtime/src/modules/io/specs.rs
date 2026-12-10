@@ -516,6 +516,17 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         },
     ),
     (
+        "TextIOWrapper.fileno",
+        stdlib::FunctionSpec {
+            name: "TextIOWrapper.fileno",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Int,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
         "TextIOWrapper.detach",
         stdlib::FunctionSpec {
             name: "TextIOWrapper.detach",

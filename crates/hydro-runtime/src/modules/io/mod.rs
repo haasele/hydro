@@ -1281,6 +1281,7 @@ fn text_io_wrapper_class() -> i64 {
         ("writable".to_string(), native("TextIOWrapper.writable", 1)),
         ("seekable".to_string(), native("TextIOWrapper.seekable", 1)),
         ("isatty".to_string(), native("TextIOWrapper.isatty", 1)),
+        ("fileno".to_string(), native("TextIOWrapper.fileno", 1)),
         ("detach".to_string(), native("TextIOWrapper.detach", 1)),
         (
             "__enter__".to_string(),
@@ -1394,6 +1395,44 @@ fn tw_check_open(instance: i64) -> Option<i64> {
         ));
     }
     None
+}
+
+/// Raises `class(message)` and returns the `None` dummy value.
+fn tw_raise_class(class: i64, message: &str) -> i64 {
+    let message = value::str_alloc(message.to_string());
+    let roots = heap::root_values(&[message, class]);
+    let instance = crate::builtins::call(class, 1, &message as *const i64);
+    if exc::pending() {
+        heap::release_roots(roots);
+        return NONE;
+    }
+    let instance_roots = heap::root_values(&[instance]);
+    let result = exc::raise_value(instance);
+    heap::release_roots(instance_roots);
+    heap::release_roots(roots);
+    result
+}
+
+/// `TextIOWrapper.fileno()`: the wrapped buffer's descriptor. A snapshot
+/// buffer has no live descriptor, so its `OSError` propagates; a `BytesIO`
+/// sink raises `UnsupportedOperation`, like CPython.
+fn tw_fileno(instance: i64) -> i64 {
+    if let Some(error) = tw_check_open(instance) {
+        return error;
+    }
+    let Some(buffer) = tw_buffer(instance) else {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    };
+    if bytes_io_instance(buffer).is_some() {
+        return tw_raise_class(io_unsupported_operation_class(), "fileno");
+    }
+    match value::as_file(buffer) {
+        Some(file) => match file.fileno() {
+            Ok(fd) => encode_int(i64::from(fd)),
+            Err(error) => value::raise_file_error(error),
+        },
+        None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
+    }
 }
 
 /// `io.TextIOWrapper(buffer, encoding=None, errors=None, newline=None,
@@ -2086,8 +2125,77 @@ fn tw_limit(args: &[i64], index: usize) -> Result<i64, i64> {
     }
 }
 
+/// `TextIOWrapper.read(size)` over a live pipe.
+///
+/// A pipe cannot be read to end and repositioned, so `read(n)` consumes at
+/// most the requested bytes while `read()` waits for end of file. For the
+/// ASCII/UTF-8 streams `subprocess` uses, the byte count and the character
+/// count coincide.
+fn tw_stream_read(instance: i64, limit: i64) -> i64 {
+    if let Some(error) = tw_check_open(instance) {
+        return error;
+    }
+    let Some(file) = tw_file(instance) else {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    };
+    let data = match file.read_bytes(if limit < 0 { None } else { Some(limit) }) {
+        Ok(data) => data,
+        Err(error) => return value::raise_file_error(error),
+    };
+    let text = match tw_decode(instance, &data) {
+        Ok(text) => text,
+        Err(error) => return error,
+    };
+    let text: String = if limit < 0 {
+        text
+    } else {
+        text.chars()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect()
+    };
+    let newline = tw_newline(instance);
+    tw_record_newlines(instance, &text);
+    value::str_alloc(tw_translate_read(&text, newline.as_deref()))
+}
+
+/// `TextIOWrapper.readline(size)` over a live pipe.
+///
+/// `readline` must stop at the newline (or the byte limit) instead of reading
+/// the stream to end: the writer stays open while the reader consumes one
+/// line at a time.
+fn tw_stream_readline(instance: i64, limit: i64) -> i64 {
+    if let Some(error) = tw_check_open(instance) {
+        return error;
+    }
+    let Some(file) = tw_file(instance) else {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    };
+    let data = match file.readline_bytes(if limit < 0 { None } else { Some(limit) }) {
+        Ok(Some(data)) => data,
+        Ok(None) => return value::str_from_bytes(b""),
+        Err(error) => return value::raise_file_error(error),
+    };
+    let text = match tw_decode(instance, &data) {
+        Ok(text) => text,
+        Err(error) => return error,
+    };
+    let text: String = if limit < 0 {
+        text
+    } else {
+        text.chars()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect()
+    };
+    let newline = tw_newline(instance);
+    tw_record_newlines(instance, &text);
+    value::str_alloc(tw_translate_read(&text, newline.as_deref()))
+}
+
 /// `TextIOWrapper.read(size=-1)`.
 fn tw_read(instance: i64, limit: i64) -> i64 {
+    if tw_file(instance).is_some_and(|file| file.is_pipe()) {
+        return tw_stream_read(instance, limit);
+    }
     let read = match tw_read_remaining(instance) {
         Ok(read) => read,
         Err(error) => return error,
@@ -2118,6 +2226,9 @@ fn tw_read(instance: i64, limit: i64) -> i64 {
 
 /// `TextIOWrapper.readline(size=-1)`.
 fn tw_readline(instance: i64, limit: i64) -> i64 {
+    if tw_file(instance).is_some_and(|file| file.is_pipe()) {
+        return tw_stream_readline(instance, limit);
+    }
     let read = match tw_read_remaining(instance) {
         Ok(read) => read,
         Err(error) => return error,
@@ -2388,6 +2499,7 @@ fn text_io_wrapper_method(method: &str, args: &[i64]) -> i64 {
             }
             FALSE
         }
+        "fileno" => tw_fileno(instance),
         "detach" => {
             let Some(buffer) = tw_buffer(instance) else {
                 return exc::raise_with_message(VALUE_ERROR, "underlying buffer has been detached");
@@ -2727,7 +2839,15 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
 
 /// Raises `OSError` for a failed `open`, naming the path.
 fn os_failure(path: &str, error: &std::io::Error) -> i64 {
-    exc::raise_with_message(OS_ERROR, &format!("{error}: '{path}'"))
+    let text = error.to_string();
+    let detail = text.split(" (os error").next().unwrap_or(text.as_str());
+    match error.raw_os_error() {
+        Some(code) => exc::raise_with_message(
+            OS_ERROR,
+            &format!("[Errno {code}] {detail}: '{path}'"),
+        ),
+        None => exc::raise_with_message(OS_ERROR, &format!("{detail}: '{path}'")),
+    }
 }
 
 /// Parsed `io.open` mode string.

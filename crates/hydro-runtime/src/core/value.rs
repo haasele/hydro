@@ -2116,6 +2116,17 @@ impl FileState {
         self.binary
     }
 
+    /// Whether this object reads a live, non-seekable stream.
+    ///
+    /// `FileBody::Pipe` covers pipes and every descriptor wrapped by
+    /// `io.open(fd, ...)`. Those cannot be repositioned, so text wrappers
+    /// consume them incrementally instead of reading to end: reading a single
+    /// line must stop at the newline, not wait for the writer to close.
+    pub(crate) fn is_pipe(&self) -> bool {
+        let inner = self.lock();
+        matches!(inner.body.as_ref(), Some(FileBody::Pipe(_)))
+    }
+
     /// Native `io` class this object currently reports.
     pub(crate) fn class(&self) -> FileClass {
         FileClass::from_tag(self.class.load(std::sync::atomic::Ordering::Relaxed))
@@ -2732,22 +2743,62 @@ fn pipe_read(
     limit: Option<i64>,
     line: bool,
 ) -> Result<Vec<u8>, FileError> {
-    use std::io::{BufRead as _, Read as _};
-    let mut data = Vec::new();
-    let result = if line {
-        reader.read_until(b'\n', &mut data)
-    } else {
-        match limit {
-            Some(n) if n >= 0 => reader.take(n as u64).read_to_end(&mut data),
-            _ => reader.read_to_end(&mut data),
-        }
-    };
-    result.map_err(|error| FileError::Os(error.to_string()))?;
+    use std::io::Read as _;
     if line {
-        if let Some(limit) = limit {
-            if limit >= 0 && data.len() > limit as usize {
-                data.truncate(limit as usize);
+        return pipe_read_line(reader, limit);
+    }
+    let mut data = Vec::new();
+    match limit {
+        Some(n) if n >= 0 => reader.take(n as u64).read_to_end(&mut data),
+        _ => reader.read_to_end(&mut data),
+    }
+    .map_err(|error| FileError::Os(error.to_string()))?;
+    Ok(data)
+}
+
+/// Reads one line from a live pipe, consuming at most `limit` bytes.
+///
+/// `BufRead::read_until` would consume the whole line and then truncate it,
+/// losing the tail. `fill_buf`/`consume` stops exactly at the limit so a later
+/// read sees the rest.
+fn pipe_read_line(
+    reader: &mut std::io::BufReader<std::process::ChildStdout>,
+    limit: Option<i64>,
+) -> Result<Vec<u8>, FileError> {
+    use std::io::BufRead as _;
+    let max = limit.and_then(|limit| {
+        if limit < 0 {
+            None
+        } else {
+            Some(usize::try_from(limit).unwrap_or(usize::MAX))
+        }
+    });
+    let mut data = Vec::new();
+    loop {
+        if max.is_some_and(|max| data.len() >= max) {
+            break;
+        }
+        let (end, newline) = {
+            let available = reader
+                .fill_buf()
+                .map_err(|error| FileError::Os(error.to_string()))?;
+            if available.is_empty() {
+                break;
             }
+            let remaining = max.map_or(usize::MAX, |max| max - data.len());
+            let take = available.len().min(remaining);
+            let mut end = take;
+            let mut newline = false;
+            if let Some(position) = available[..take].iter().position(|byte| *byte == b'\n') {
+                end = position + 1;
+                newline = true;
+            }
+            data.extend_from_slice(&available[..end]);
+            (end, newline)
+        };
+        reader.consume(end);
+        if newline {
+            break;
         }
     }
     Ok(data)
@@ -11439,14 +11490,36 @@ pub(crate) fn to_string(v: i64) -> String {
                 ObjDataRef::MemoryView(state) => memoryview_repr(state),
                 ObjDataRef::DictView(state) => dict_view_repr(state, v),
                 ObjDataRef::Super(state) => super_repr(state),
-                // `str(exception instance)` is its message, or the original
-                // extension object's `str()` when it came from a C extension.
-                ObjDataRef::ExcInstance(state) => match state.data.object {
-                    Some(object) => crate::capi::object_str(
-                        ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
-                    ),
-                    None => state.data.msg.clone(),
-                },
+                // `str(exception instance)` is a user subclass's `__str__`
+                // when it defines one (subprocess.TimeoutExpired formats its
+                // timeout that way); otherwise it is the exception message or
+                // the original extension object's `str()`.
+                ObjDataRef::ExcInstance(state) => {
+                    if !crate::exc::pending() {
+                        if let Some(ClassEntry::Method(hydro_ir::MethodKind::Normal, function)) =
+                            class_lookup(state.class, "__str__")
+                        {
+                            // `object.__str__` is the universal fallback, not
+                            // an exception message; using it would recurse or
+                            // dispatch a builtin slot that does not exist for
+                            // exception payloads. Only a real override wins.
+                            if function_native_name(function) != Some("__object_str__") {
+                                let result = call_instance_dunder(v, function);
+                                if !crate::exc::pending() {
+                                    if let Some(text) = as_str(result) {
+                                        return text.to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    match state.data.object {
+                        Some(object) => crate::capi::object_str(
+                            ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
+                        ),
+                        None => state.data.msg.clone(),
+                    }
+                }
                 ObjDataRef::Descriptor(state) => descriptor_repr(state),
                 ObjDataRef::Float(f) => format_float(f),
                 ObjDataRef::BigInt(n) => n.to_string(),
@@ -11779,6 +11852,24 @@ fn repr_depth(v: i64) -> String {
         return super_repr(state);
     }
     if let Some(state) = as_exc_instance(v) {
+        // A user exception subclass that defines `__repr__` owns the
+        // rendering; the default `BaseException.__repr__` is not stored in the
+        // class namespace, so `class_lookup` only finds an override here.
+        if !crate::exc::pending() {
+            if let Some(ClassEntry::Method(hydro_ir::MethodKind::Normal, function)) =
+                class_lookup(state.class, "__repr__")
+            {
+                // The inherited `object.__repr__` is not an exception repr.
+                if function_native_name(function) != Some("__object_repr__") {
+                    let result = call_instance_dunder(v, function);
+                    if !crate::exc::pending() {
+                        if let Some(text) = as_str(result) {
+                            return text.to_string();
+                        }
+                    }
+                }
+            }
+        }
         return exc_instance_repr(state);
     }
     if let Some(state) = as_descriptor(v) {
@@ -12254,6 +12345,35 @@ mod tests {
 
         let nested = list_new(vec![list_new(vec![one, encode_int(2).unwrap()]), dict]);
         assert_eq!(to_string(nested), "[[1, 2], {'k': 1}]");
+    }
+
+    #[test]
+    fn container_subclass_instances_expose_their_own_attributes() {
+        crate::exc::init();
+        // `class L(list): pass`, allocated with the list payload the class
+        // call installs.
+        let class = class_new("L".to_string(), native_class("list"), Vec::new());
+        let payload = list_new(vec![encode_int(1).unwrap()]);
+        let instance = instance_new(class);
+        instance_set_container_payload(instance, payload);
+        assert_eq!(container_payload(instance), Some(payload));
+        assert_eq!(as_list(instance).map(|items| items.len()), Some(1));
+        assert_eq!(type_class(instance), class);
+
+        // Setting and reading an ordinary attribute leaves the payload alone,
+        // and `__dict__` exposes the attribute without the reserved entry.
+        assert_eq!(instance_attr(instance, "x"), None);
+        let five = encode_int(5).unwrap();
+        instance_setattr(instance, "x".to_string(), five);
+        assert_eq!(instance_attr(instance, "x"), Some(five));
+        assert_eq!(as_list(instance).map(|items| items.len()), Some(1));
+        let mapping = instance_dict(instance).expect("container subclass instance dict");
+        let mapping_pairs = as_dict(mapping)
+            .map(|pairs| pairs.to_vec())
+            .expect("instance dict");
+        assert_eq!(mapping_pairs.len(), 1);
+        assert_eq!(as_str(mapping_pairs[0].0), Some("x"));
+        assert_eq!(mapping_pairs[0].1, five);
     }
 
     #[test]

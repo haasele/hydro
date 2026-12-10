@@ -56,6 +56,8 @@ use super::ModuleDef;
 
 #[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 
 #[cfg(unix)]
 use num_bigint::BigInt;
@@ -238,6 +240,152 @@ fn filesystem_cstrings(items: &[i64]) -> Result<Vec<CString>, i64> {
         Some(error) => Err(error),
         None => Ok(converted),
     }
+}
+
+/// Rebuilds a CPython-style interpreter invocation of the running Hydro CLI
+/// in the CLI's native form.
+///
+/// `sys.executable` is the `tea` launcher, whose own syntax is
+/// `tea infuse <file>` / `tea -c <code>`. Code that re-executes
+/// `sys.executable` the way CPython's own tests do (`[exe, "-E", script]`,
+/// `[exe, "-W", "ignore", "-c", code]`, `[exe, script]`) must still run the
+/// requested program. Only a re-execution of the current JIT launcher is
+/// translated, only CPython interpreter options are consumed, and only an
+/// existing script file turns a bare argument into `infuse`; native `tea`
+/// subcommands and every other executable keep their exact argv.
+#[cfg(unix)]
+pub(crate) fn hydro_launcher_argv(exec: &[CString], argv: &[CString]) -> Option<Vec<CString>> {
+    if exec.len() != 1 || argv.is_empty() {
+        return None;
+    }
+    // An AOT binary has no JIT source and no compiler to re-enter.
+    crate::concurrency::process::jit_source()?;
+    let current = std::env::current_exe().ok()?;
+    if exec[0].as_bytes() != current.as_os_str().as_bytes() {
+        return None;
+    }
+    translate_python_launcher_argv(argv)
+}
+
+/// The argv half of [`hydro_launcher_argv`], independent of the running
+/// executable so it can be unit-tested without touching process state.
+#[cfg(unix)]
+fn translate_python_launcher_argv(argv: &[CString]) -> Option<Vec<CString>> {
+    if argv.is_empty() {
+        return None;
+    }
+    let argument = |index: usize| argv.get(index).map(|argument| argument.as_bytes());
+    let mut index = 1;
+    loop {
+        let option = argument(index)?;
+        if option == b"--" {
+            index += 1;
+            break;
+        }
+        if option == b"-c" {
+            let code = argv.get(index + 1)?.clone();
+            let mut translated = Vec::with_capacity(argv.len());
+            translated.push(argv[0].clone());
+            translated.push(CString::new(b"-c".to_vec()).ok()?);
+            translated.push(code);
+            translated.extend(argv[index + 2..].iter().cloned());
+            return Some(translated);
+        }
+        // Tea has no module or stdin execution mode; let it report the native
+        // usage error rather than pretending to support them.
+        if option == b"-m" || option == b"-" {
+            return None;
+        }
+        if matches!(
+            option,
+            b"-E"
+                | b"-I"
+                | b"-s"
+                | b"-S"
+                | b"-B"
+                | b"-u"
+                | b"-O"
+                | b"-OO"
+                | b"-b"
+                | b"-bb"
+                | b"-q"
+                | b"-R"
+                | b"-d"
+                | b"-v"
+                | b"-x"
+                | b"-P"
+        ) {
+            index += 1;
+            continue;
+        }
+        if matches!(option, b"-W" | b"-X" | b"--check-hash-based-pycs") {
+            index += 2;
+            continue;
+        }
+        if option.starts_with(b"-W")
+            || option.starts_with(b"-X")
+            || option.starts_with(b"--check-hash-based-pycs=")
+        {
+            index += 1;
+            continue;
+        }
+        if option.starts_with(b"-") {
+            return None;
+        }
+        break;
+    }
+    let script = argv.get(index)?;
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(script.as_bytes()));
+    if !path.is_file() {
+        return None;
+    }
+    let mut translated = Vec::with_capacity(argv.len() + 2);
+    translated.push(argv[0].clone());
+    translated.push(CString::new(b"infuse".to_vec()).ok()?);
+    translated.push(CString::new(b"--color=never".to_vec()).ok()?);
+    translated.extend(argv[index..].iter().cloned());
+    Some(translated)
+}
+
+/// Whether a bare PATH command has no executable candidate at all.
+///
+/// `subprocess.py` turns a command without a directory component into the
+/// `os.get_exec_path()` candidate list and leaves the final `execve` failure
+/// to the child. When every candidate is `ENOENT` and no per-child setup can
+/// change that, the parent can report the same `FileNotFoundError` without a
+/// fork; the official suite's fd-leak check performs 1024 such calls.
+#[cfg(unix)]
+fn missing_bare_command(command: &CString, candidates: &[CString]) -> bool {
+    if command.as_bytes().contains(&b'/') || candidates.is_empty() {
+        return false;
+    }
+    for candidate in candidates {
+        // SAFETY: `candidate` is a NUL-terminated path.
+        if unsafe { libc::access(candidate.as_ptr(), libc::X_OK) } == 0 {
+            return false;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Raises the `FileNotFoundError` the child would have reported for a bare
+/// command that no `PATH` candidate provides.
+#[cfg(unix)]
+fn raise_missing_bare_command(command: &CString) -> i64 {
+    let name = String::from_utf8_lossy(command.as_bytes()).into_owned();
+    let errno = value::encode_int(i64::from(libc::ENOENT)).unwrap_or(NONE);
+    let text = value::str_alloc("No such file or directory".to_string());
+    let filename = value::str_alloc(name);
+    // The original objects stay reachable through the payload; root them
+    // across the construction and the publish.
+    let roots = crate::heap::root_values(&[errno, text, filename]);
+    let error = exc::exception_value_from_os_call(OS_ERROR, &[errno, text, filename], &[]);
+    let result = exc::raise_value(error);
+    crate::heap::release_roots(roots);
+    result
 }
 
 /// Converts the `env` list (already `b"NAME=VALUE"` lines) into C strings.
@@ -513,7 +661,12 @@ fn fork_exec(args: &[i64]) -> i64 {
             Err(error) => return error,
         };
         match filesystem_cstrings(&items) {
-            Ok(strings) => Some(CharpArray::new(strings)),
+            Ok(mut strings) => {
+                if let Some(translated) = hydro_launcher_argv(&executable, &strings) {
+                    strings = translated;
+                }
+                Some(CharpArray::new(strings))
+            }
             Err(error) => return error,
         }
     };

@@ -303,7 +303,7 @@ fn missing_file_raises_oserror() {
     assert_error_text(
         error_message(),
         &format!(
-            "No such file or directory (os error 2): '{}'",
+            "[Errno 2] No such file or directory: '{}'",
             temp.path.display()
         ),
     );

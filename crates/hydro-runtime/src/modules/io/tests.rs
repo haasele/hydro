@@ -183,6 +183,75 @@ fn text_io_wrapper_reads_and_writes_file_objects() {
 }
 
 #[test]
+#[cfg(unix)]
+fn text_io_wrapper_exposes_the_buffer_stream_surface() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let (read_end, write_end) = pipe_pair();
+    write_fd(write_end, b"hello\n");
+    close_fd(write_end);
+    let file = call("io", "open", &[int(i64::from(read_end)), string("rb")]);
+    assert!(!exc::pending(), "{}", message());
+    let wrapper = call("io", "TextIOWrapper", &[file]);
+    assert!(!exc::pending(), "{}", message());
+
+    // `selectors` probes `fileno` through attribute lookup, so it must be a
+    // real class method, and the data attributes must be readable.
+    let has_attr = |name: &str| crate::core::methods::hasattr(wrapper, name.as_ptr(), name.len());
+    for name in [
+        "fileno",
+        "closed",
+        "name",
+        "mode",
+        "encoding",
+        "errors",
+        "newlines",
+        "line_buffering",
+        "write_through",
+        "buffer",
+    ] {
+        assert_eq!(has_attr(name), TRUE, "TextIOWrapper.{name}");
+    }
+    assert_eq!(as_int(method(wrapper, "fileno", &[])), i64::from(read_end));
+    assert_eq!(
+        method(wrapper, "fileno", &[]),
+        method(file, "fileno", &[]),
+        "the wrapper reports the buffer's descriptor"
+    );
+    assert_eq!(attribute(wrapper, "buffer"), file);
+    assert_eq!(attribute(wrapper, "closed"), FALSE);
+    assert_eq!(value::as_str(attribute(wrapper, "mode")), Some("rb"));
+    assert_eq!(value::as_str(attribute(wrapper, "encoding")), Some("utf-8"));
+    assert_eq!(value::as_str(attribute(wrapper, "errors")), Some("strict"));
+    assert_eq!(attribute(wrapper, "newlines"), NONE);
+    assert_eq!(attribute(wrapper, "line_buffering"), FALSE);
+    assert_eq!(attribute(wrapper, "write_through"), FALSE);
+    assert!(value::as_str(attribute(wrapper, "name")).is_some());
+
+    // Closing the wrapper marks it closed and rejects `fileno` with the
+    // closed-stream message.
+    method(wrapper, "close", &[]);
+    assert_eq!(attribute(wrapper, "closed"), TRUE);
+    assert_eq!(method(wrapper, "fileno", &[]), NONE);
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    assert_eq!(message(), "I/O operation on closed file.");
+    exc::init();
+
+    // A path-read stream is a snapshot with no live descriptor, so the
+    // buffer's `OSError` propagates.
+    let dir = temp_root("textio-fileno");
+    let path = dir.join("snapshot.bin");
+    std::fs::write(&path, b"abc").unwrap();
+    let path_text = path.to_string_lossy().into_owned();
+    let file = call("io", "open", &[string(&path_text), string("rb")]);
+    assert!(!exc::pending(), "{}", message());
+    let wrapper = call("io", "TextIOWrapper", &[file]);
+    assert_eq!(method(wrapper, "fileno", &[]), NONE);
+    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+    assert!(message().contains("Bad file descriptor"), "{}", message());
+}
+
+#[test]
 fn text_io_wrapper_honors_declared_encodings() {
     let _heap_guard = crate::heap::heap_reset_test_guard();
     exc::init();
@@ -524,6 +593,36 @@ fn io_open_reads_lines_from_integer_fd() {
 
 #[test]
 #[cfg(unix)]
+fn text_io_wrapper_readline_stops_at_newline_on_a_live_pipe() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let (read_end, write_end) = pipe_pair();
+    write_fd(write_end, b"hello\nworld\n");
+    let file = call("io", "open", &[int(i64::from(read_end)), string("rb")]);
+    let wrapper = call("io", "TextIOWrapper", &[file]);
+    assert!(!exc::pending(), "{}", message());
+    // The writer stays open: `readline` must return at the newline instead of
+    // reading the stream to end (which would deadlock the subprocess tests).
+    assert_eq!(
+        value::as_str(method(wrapper, "readline", &[])),
+        Some("hello\n")
+    );
+    // A sized read returns exactly the requested characters from the pipe.
+    assert_eq!(
+        value::as_str(method(wrapper, "read", &[int(5)])),
+        Some("world")
+    );
+    close_fd(write_end);
+    assert_eq!(
+        value::as_str(method(wrapper, "read", &[])),
+        Some("\n"),
+        "a full read after the writer closes sees the remaining text"
+    );
+    method(wrapper, "close", &[]);
+}
+
+#[test]
+#[cfg(unix)]
 fn io_open_writes_through_an_integer_fd() {
     let _heap_guard = crate::heap::heap_reset_test_guard();
     exc::init();
@@ -537,6 +636,31 @@ fn io_open_writes_through_an_integer_fd() {
     // the bytes.
     method(file, "close", &[]);
     assert_eq!(read_fd_bytes(read_end), b"hi");
+    close_fd(read_end);
+}
+
+#[test]
+#[cfg(unix)]
+fn binary_file_write_accepts_memoryview() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let (read_end, write_end) = pipe_pair();
+    let file = call("io", "open", &[int(i64::from(write_end)), string("wb")]);
+    assert!(!exc::pending(), "{}", message());
+    let view = value::memoryview_abi(value::bytes_new(b"abc".to_vec()));
+    assert_eq!(as_int(method(file, "write", &[view])), 3);
+    assert!(!exc::pending(), "{}", message());
+    method(file, "close", &[]);
+    assert_eq!(read_fd_bytes(read_end), b"abc");
+    close_fd(read_end);
+
+    // A text argument is rejected with CPython's bytes-like wording.
+    let (read_end, write_end) = pipe_pair();
+    let file = call("io", "open", &[int(i64::from(write_end)), string("wb")]);
+    assert_eq!(method(file, "write", &[string("text")]), NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert_eq!(message(), "a bytes-like object is required, not 'str'");
+    method(file, "close", &[]);
     close_fd(read_end);
 }
 
@@ -572,6 +696,44 @@ fn io_open_rejects_a_closed_descriptor() {
     assert_eq!(call("io", "open", &[int(-1), string("rb")]), NONE);
     assert_eq!(exc::pending_tag(), OS_ERROR as i64);
     assert!(message().contains("Bad file descriptor"), "{}", message());
+    let error = exc::pending_value();
+    assert_eq!(
+        value::as_integer(exc::exception_attr(error, "errno").expect("errno")),
+        Some(i64::from(libc::EBADF))
+    );
+    assert_eq!(
+        value::as_str(exc::exception_attr(error, "strerror").expect("strerror")),
+        Some("Bad file descriptor")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn io_open_missing_path_raises_a_structured_os_error() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let dir = temp_root("io-open-missing");
+    let path = dir.join("does-not-exist.bin");
+    let path_text = path.to_string_lossy().into_owned();
+    assert_eq!(
+        call("io", "open", &[string(&path_text), string("rb")]),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+    let error = exc::pending_value();
+    assert_eq!(
+        value::as_integer(exc::exception_attr(error, "errno").expect("errno")),
+        Some(2)
+    );
+    assert_eq!(
+        value::as_str(exc::exception_attr(error, "strerror").expect("strerror")),
+        Some("No such file or directory")
+    );
+    assert_eq!(
+        value::as_str(exc::exception_attr(error, "filename").expect("filename")),
+        Some(path_text.as_str())
+    );
+    assert!(message().contains("[Errno 2]"), "{}", message());
 }
 
 #[test]

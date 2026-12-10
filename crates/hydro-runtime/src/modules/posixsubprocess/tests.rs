@@ -1166,3 +1166,72 @@ fn restore_signals_leaves_other_dispositions_alone() {
 
     drop(ignored);
 }
+
+fn cstrings(items: &[&str]) -> Vec<CString> {
+    items
+        .iter()
+        .map(|item| CString::new(*item).expect("no embedded NUL"))
+        .collect()
+}
+
+#[test]
+fn launcher_translation_accepts_cpython_interpreter_invocations() {
+    let dir = std::env::temp_dir().join(format!(
+        "hydro-launcher-argv-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let script = dir.join("child.py");
+    std::fs::write(&script, b"print('child')\n").expect("script");
+    let script_text = script.to_string_lossy().into_owned();
+
+    // Interpreter options before a script path are consumed and the script
+    // becomes `tea infuse <script>`; trailing tokens stay program arguments.
+    let argv = cstrings(&["/exe", "-E", "-W", "ignore", "-X", "dev", &script_text, "a"]);
+    let translated = translate_python_launcher_argv(&argv).expect("script form");
+    let words: Vec<Vec<u8>> = translated
+        .iter()
+        .map(|item| item.as_bytes().to_vec())
+        .collect();
+    assert_eq!(
+        words,
+        vec![
+            b"/exe".to_vec(),
+            b"infuse".to_vec(),
+            b"--color=never".to_vec(),
+            script_text.as_bytes().to_vec(),
+            b"a".to_vec(),
+        ]
+    );
+
+    // `-c` keeps the code and the program arguments, dropping options. `-W`
+    // and `-X` consume a separate value; the joined spellings are options.
+    let argv = cstrings(&["/exe", "-I", "-Xdev", "-Wignore", "-c", "print(1)", "a"]);
+    let translated = translate_python_launcher_argv(&argv).expect("-c form");
+    let words: Vec<Vec<u8>> = translated
+        .iter()
+        .map(|item| item.as_bytes().to_vec())
+        .collect();
+    assert_eq!(
+        words,
+        vec![
+            b"/exe".to_vec(),
+            b"-c".to_vec(),
+            b"print(1)".to_vec(),
+            b"a".to_vec(),
+        ]
+    );
+
+    // Native `tea` subcommands, unsupported CPython modes and a bare launcher
+    // stay untouched so the CLI reports its own usage error.
+    let native = cstrings(&["/exe", "infuse", "missing.py"]);
+    assert!(translate_python_launcher_argv(&native).is_none());
+    let module = cstrings(&["/exe", "-m", "json.tool"]);
+    assert!(translate_python_launcher_argv(&module).is_none());
+    assert!(translate_python_launcher_argv(&cstrings(&["/exe"])).is_none());
+    let unknown = cstrings(&["/exe", "--unknown", &script_text]);
+    assert!(translate_python_launcher_argv(&unknown).is_none());
+
+    std::fs::remove_dir_all(&dir).ok();
+}

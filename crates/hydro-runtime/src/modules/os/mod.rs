@@ -1806,6 +1806,16 @@ fn os_posix_spawn(args: &[i64]) -> i64 {
         };
         argv_strings.push(item);
     }
+    // `os.posix_spawn` is subprocess.py's fast path when no fd shuffling is
+    // needed. Re-executing the Hydro launcher there accepts the same CPython
+    // interpreter options as the `fork_exec` path, so normalize the argv
+    // before it is handed to the C library.
+    if let Some(translated) = crate::modules::posixsubprocess::hydro_launcher_argv(
+        std::slice::from_ref(&path_c),
+        &argv_strings,
+    ) {
+        argv_strings = translated;
+    }
     let mut argv_ptrs: Vec<*mut libc::c_char> = argv_strings
         .iter()
         .map(|item| item.as_ptr() as *mut libc::c_char)
@@ -2435,14 +2445,27 @@ fn os_write(args: &[i64]) -> i64 {
         Ok(fd) => fd,
         Err(err) => return err,
     };
-    let Some(data) = value::as_bytes(args[1]) else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "a bytes-like object is required, not '{}'",
-                value::type_name(args[1])
-            ),
-        );
+    // `subprocess._communicate` passes a `memoryview` slice to `os.write`;
+    // materialise it in view order and accept every other bytes-like exporter.
+    let data = match value::as_bytes(args[1]) {
+        Some(data) => std::borrow::Cow::Borrowed(data),
+        None => match value::as_memoryview(args[1]) {
+            Some(view) => match value::memoryview_bytes(view) {
+                Ok(data) => std::borrow::Cow::Owned(data),
+                Err(message) => {
+                    return exc::raise_with_message(VALUE_ERROR, message);
+                }
+            },
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "a bytes-like object is required, not '{}'",
+                        value::type_name(args[1])
+                    ),
+                );
+            }
+        },
     };
     if data.is_empty() {
         return encode_int(0);
@@ -2482,11 +2505,10 @@ fn os_write(args: &[i64]) -> i64 {
 /// `os.fdopen(fd, mode="r", buffering=-1)`: wraps an existing descriptor in
 /// the runtime's file object.
 ///
-/// Write/append modes hand the descriptor to the file body, so closing the
-/// stream closes the descriptor (CPython's default `closefd=True`). Read modes
-/// have no seekable descriptor body in this runtime: the descriptor is read to
-/// end of file immediately and the returned text/binary file streams that
-/// snapshot, then closes the descriptor.
+/// The stream owns the descriptor, matching CPython's default `closefd=True`:
+/// closing it closes `fd`. Every mode wraps the descriptor lazily, so opening
+/// the read end of a live pipe returns immediately and reads block until the
+/// writer produces data; text reads decode the requested encoding on demand.
 fn os_fdopen(args: &[i64]) -> i64 {
     let fd = match os_fd_argument(args[0]) {
         Ok(fd) => fd,
@@ -2522,36 +2544,64 @@ fn os_fdopen(args: &[i64]) -> i64 {
             );
         }
     }
+    // Slot 3 is `encoding`. The type and binary-mode checks run before the
+    // descriptor is validated, but the codec is resolved only once the fd is
+    // known good, so an unknown name never takes ownership of it.
+    let mut encoding = value::FileEncoding::Utf8;
+    let mut encoding_name = None;
+    if let Some(argument) = args.get(3).copied() {
+        if argument != NONE {
+            if mode.binary {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    "binary mode doesn't take an encoding argument",
+                );
+            }
+            match value::as_str(argument) {
+                Some(name) => encoding_name = Some(name),
+                None => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "fdopen() argument 'encoding' must be str or None, not {}",
+                            value::type_name(argument)
+                        ),
+                    )
+                }
+            }
+        }
+    }
     #[cfg(unix)]
     {
-        use std::io::Read;
-        use std::os::unix::io::FromRawFd;
-        // SAFETY: the caller transfers ownership of `fd` to the stream,
-        // matching `closefd=True`; it must not be used after `fdopen`.
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // Validate before taking ownership: a closed or invalid descriptor
+        // must report EBADF and must not be wrapped in an owned handle.
+        // SAFETY: `F_GETFD` only inspects the descriptor.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+            return os_error_from_io("fdopen", std::io::Error::last_os_error(), None);
+        }
+        if let Some(encoding_name) = encoding_name {
+            match value::FileEncoding::from_name(encoding_name) {
+                Some(found) => encoding = found,
+                None => {
+                    return exc::raise_with_message(
+                        LOOKUP_ERROR,
+                        &format!("unknown encoding: {encoding_name}"),
+                    )
+                }
+            }
+        }
         let name = format!("<fd {fd}>");
-        if mode.base == 'r' && !mode.plus {
-            let mut content = Vec::new();
-            if let Err(error) = file.read_to_end(&mut content) {
-                return os_error_from_io("fdopen", error, None);
+        match (mode.base, mode.plus) {
+            ('r', false) => value::file_new_fd_read(name, fd, mode.base, mode.binary, encoding),
+            (_, true) => {
+                value::file_new_fd_read_write(name, fd, mode.base, mode.binary, encoding)
             }
-            if mode.binary {
-                return value::file_new_read_bytes(name, content);
-            }
-            match String::from_utf8(content) {
-                Ok(text) => value::file_new_read(name, text),
-                Err(error) => exc::raise_with_message(
-                    VALUE_ERROR,
-                    &format!("invalid UTF-8 in input: '{name}': {error}"),
-                ),
-            }
-        } else {
-            value::file_new_write(name, mode.base, file, mode.binary)
+            _ => value::file_new_fd_write(name, fd, mode.base, mode.binary, encoding),
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = (fd, mode);
+        let _ = (fd, mode, encoding, encoding_name);
         exc::raise_with_message(
             exc::NOT_IMPLEMENTED_ERROR,
             "os.fdopen is not supported on this platform",
@@ -4720,11 +4770,14 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
             }
         },
         "chdir" => {
-            let path = if let Some(text) = value::as_str(args[0]) {
-                std::path::PathBuf::from(text)
+            let (path, display) = if let Some(text) = value::as_str(args[0]) {
+                (std::path::PathBuf::from(text), text.to_string())
             } else if let Some(bytes) = value::as_bytes(args[0]) {
                 use std::os::unix::ffi::OsStringExt;
-                std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+                (
+                    std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())),
+                    String::from_utf8_lossy(bytes).into_owned(),
+                )
             } else {
                 return exc::raise_with_message(
                     TYPE_ERROR,
@@ -4736,7 +4789,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
             };
             match std::env::set_current_dir(path) {
                 Ok(()) => NONE,
-                Err(err) => exc::raise_with_message(crate::exc::OS_ERROR, &format!("chdir: {err}")),
+                Err(err) => os_error_from_io("chdir", err, Some(&display)),
             }
         }
         "makedev" | "major" | "minor" => {

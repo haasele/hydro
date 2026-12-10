@@ -828,8 +828,11 @@ use crate::Type;
             assert_eq!(constant(module, "filters").unwrap().ty, Type::List);
         }
         let warn = function("warnings", "warn").unwrap();
-        assert_eq!((warn.min_args, warn.max_args), (1, 3));
-        assert_eq!(warn.params, &["message", "category", "stacklevel"][..]);
+        assert_eq!((warn.min_args, warn.max_args), (1, 4));
+        assert_eq!(
+            warn.params,
+            &["message", "category", "stacklevel", "source"][..]
+        );
         // `skip_file_prefixes` is keyword-only: it is not a positional slot but
         // the runtime keyword binder accepts it (and rejects unknown names).
         assert!(warn.dynamic_keywords, "skip_file_prefixes is a keyword");

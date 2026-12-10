@@ -1563,24 +1563,42 @@ fn sys_implementation() -> i64 {
     implementation
 }
 
-/// Builds `sys.path` from the environment.
+/// Builds `sys.path` from the environment and the running program.
 ///
-/// Order: `HYDRO_SITE_PACKAGES`, the site-packages directories of
-/// `VIRTUAL_ENV` then `CONDA_PREFIX`, `PYTHONPATH` and finally the
-/// pure-Python standard library modules vendored with Hydro (`stdlib/py`, see
-/// [`bundled_stdlib_root`]). The vendored tree comes last so any explicit
+/// The main script's directory comes first, like CPython's `sys.path[0]`.
+/// Official-test helpers such as `test.support.findfile` resolve relative
+/// data files (`subprocessdata/fd_status.py`) against the script directory;
+/// without it they return a relative path that cannot be executed from the
+/// test runner's working directory.
+///
+/// The rest is ordered as before: `HYDRO_SITE_PACKAGES`, the site-packages
+/// directories of `VIRTUAL_ENV` then `CONDA_PREFIX`, `PYTHONPATH` and finally
+/// the pure-Python standard library modules vendored with Hydro (`stdlib/py`,
+/// see [`bundled_stdlib_root`]). The vendored tree comes last so any explicit
 /// environment root shadows it; no other stdlib override variable is
 /// consulted. Empty, missing and non-directory entries are dropped and
 /// duplicates are kept once, so the result is deterministic for a given
 /// environment.
 pub(crate) fn search_path() -> Vec<String> {
-    search_path_from(
+    let mut path = Vec::new();
+    // Only a JIT program has a source file; an AOT binary's argv[0] is the
+    // executable, not a script to resolve imports against.
+    if let Some(source) = crate::concurrency::process::jit_source() {
+        if let Some(directory) = source.parent() {
+            let directory = directory.to_string_lossy().into_owned();
+            if !directory.is_empty() {
+                path.push(directory);
+            }
+        }
+    }
+    path.extend(search_path_from(
         std::env::var_os("HYDRO_SITE_PACKAGES").as_deref(),
         std::env::var_os("PYTHONPATH").as_deref(),
         std::env::var_os("VIRTUAL_ENV").as_deref(),
         std::env::var_os("CONDA_PREFIX").as_deref(),
         bundled_stdlib_root().as_deref(),
-    )
+    ));
+    path
 }
 
 /// Directory of the pure-Python standard library modules vendored with Hydro

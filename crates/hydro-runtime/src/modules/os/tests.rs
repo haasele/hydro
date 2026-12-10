@@ -1436,7 +1436,7 @@ use crate::modules::helpers::test_support::*;
         method(stream, "close", &[]);
         assert_eq!(std::fs::read(&path).expect("read back"), b"xyz");
 
-        // Read mode snapshots the descriptor and decodes it as requested.
+        // Read mode wraps the descriptor lazily and decodes on read.
         let fd = as_int(call(
             "os",
             "open",
@@ -1459,6 +1459,132 @@ use crate::modules::helpers::test_support::*;
             let target = call("os", "readlink", &[string(&link_text)]);
             assert_eq!(value::as_str(target), Some(path_text.as_str()));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_fdopen_wraps_read_descriptors_lazily_and_owns_them() {
+        exc::init();
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is valid storage for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+
+        // A non-blocking read end with no data yet: the eager implementation
+        // read to end-of-file at open time and raised EAGAIN here.
+        let flags = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
+        assert!(flags != -1, "F_GETFL on a fresh pipe");
+        assert_eq!(
+            unsafe { libc::fcntl(read_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let stream = call_kw(
+            "os",
+            "fdopen",
+            &[int(i64::from(read_fd))],
+            &[("mode", string("rb"))],
+        );
+        assert!(!exc::pending(), "{}", message());
+        assert!(value::as_file(stream).is_some());
+
+        // Clear O_NONBLOCK again, then write; closing the writer makes the
+        // lazy read see end-of-file after the payload.
+        assert_eq!(
+            unsafe { libc::fcntl(read_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) },
+            0
+        );
+        let payload = b"pipe-bytes";
+        assert_eq!(
+            unsafe { libc::write(write_fd, payload.as_ptr().cast(), payload.len()) },
+            payload.len() as libc::ssize_t
+        );
+        assert_eq!(unsafe { libc::close(write_fd) }, 0);
+        let data = method(stream, "read", &[]);
+        assert_eq!(value::as_bytes(data), Some(payload.as_slice()));
+        // The stream keeps the caller's descriptor, not a snapshot.
+        assert_eq!(as_int(method(stream, "fileno", &[])), i64::from(read_fd));
+
+        // Closing the stream closes the descriptor (`closefd=True`).
+        method(stream, "close", &[]);
+        assert_eq!(unsafe { libc::fcntl(read_fd, libc::F_GETFD) }, -1);
+
+        // A closed descriptor is rejected before any owned handle is built.
+        exc::init();
+        let rejected = call_kw(
+            "os",
+            "fdopen",
+            &[int(i64::from(read_fd))],
+            &[("mode", string("rb"))],
+        );
+        assert_eq!(rejected, NONE);
+        assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+        exc::init();
+
+        // Text mode decodes the written bytes on read, not at open time.
+        let mut text_fds = [0; 2];
+        // SAFETY: `text_fds` is valid storage for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(text_fds.as_mut_ptr()) }, 0);
+        let expected = "héllo";
+        let bytes = expected.as_bytes();
+        assert_eq!(
+            unsafe { libc::write(text_fds[1], bytes.as_ptr().cast(), bytes.len()) },
+            bytes.len() as libc::ssize_t
+        );
+        assert_eq!(unsafe { libc::close(text_fds[1]) }, 0);
+        let text_stream = call_kw(
+            "os",
+            "fdopen",
+            &[int(i64::from(text_fds[0]))],
+            &[("mode", string("r"))],
+        );
+        assert!(!exc::pending(), "{}", message());
+        assert_eq!(
+            value::as_str(method(text_stream, "read", &[])),
+            Some(expected)
+        );
+        method(text_stream, "close", &[]);
+        assert_eq!(unsafe { libc::fcntl(text_fds[0], libc::F_GETFD) }, -1);
+
+        // An explicit encoding is applied when the text is read.
+        let mut latin_fds = [0; 2];
+        // SAFETY: `latin_fds` is valid storage for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(latin_fds.as_mut_ptr()) }, 0);
+        assert_eq!(
+            unsafe { libc::write(latin_fds[1], b"\xe9".as_ptr().cast(), 1) },
+            1
+        );
+        assert_eq!(unsafe { libc::close(latin_fds[1]) }, 0);
+        let latin_stream = call_kw(
+            "os",
+            "fdopen",
+            &[int(i64::from(latin_fds[0]))],
+            &[("mode", string("r")), ("encoding", string("latin-1"))],
+        );
+        assert!(!exc::pending(), "{}", message());
+        assert_eq!(
+            value::as_str(method(latin_stream, "read", &[])),
+            Some("é")
+        );
+        method(latin_stream, "close", &[]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn os_write_accepts_a_memoryview() {
+        exc::init();
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is valid storage for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let view = value::memoryview_abi(value::bytes_new(b"abc".to_vec()));
+        let written = call("os", "write", &[int(i64::from(fds[1])), view]);
+        assert_eq!(as_int(written), 3);
+        let mut buffer = [0u8; 8];
+        // SAFETY: `buffer` is a valid destination and `fds[0]` is readable.
+        let read = unsafe { libc::read(fds[0], buffer.as_mut_ptr().cast(), buffer.len()) };
+        assert_eq!(read, 3);
+        assert_eq!(&buffer[..3], b"abc");
+        assert_eq!(unsafe { libc::close(fds[0]) }, 0);
+        assert_eq!(unsafe { libc::close(fds[1]) }, 0);
     }
 
     #[test]
@@ -1485,6 +1611,33 @@ use crate::modules::helpers::test_support::*;
         assert!(value::as_instance(sentinel).is_some());
         assert_eq!(get("posixpath", "ALLOW_MISSING"), sentinel);
         assert_eq!(get("ntpath", "ALLOW_MISSING"), sentinel);
+    }
+
+    #[test]
+    fn os_chdir_failure_exposes_cpython_members() {
+        exc::init();
+        let path = "/_this/pa.th/does/not/exist";
+        assert_eq!(call("os", "chdir", &[string(path)]), NONE);
+        assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+        let failure = exc::pending_value();
+        assert_eq!(
+            value::as_integer(exc::exception_attr(failure, "errno").expect("errno")),
+            Some(2)
+        );
+        assert_eq!(
+            value::as_str(exc::exception_attr(failure, "strerror").expect("strerror")),
+            Some("No such file or directory")
+        );
+        assert_eq!(
+            value::as_str(exc::exception_attr(failure, "filename").expect("filename")),
+            Some(path)
+        );
+        assert!(
+            value::to_string(failure).contains("[Errno 2]"),
+            "{}",
+            value::to_string(failure)
+        );
+        exc::init();
     }
 
     #[test]
