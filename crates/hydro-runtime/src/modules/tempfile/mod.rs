@@ -8,8 +8,8 @@
 //!
 //! `mktemp()` is the deprecated name-only helper: it returns a name that does
 //! not exist yet without creating the file. `__file__` reports the Python
-//! source path of the module, which the stdlib tests use to locate the
-//! interpreter's library directory.
+//! source path of the module in the vendored standard library, which the
+//! stdlib tests use to locate that source directory.
 //!
 //! `_TemporaryFileWrapper` mirrors CPython's wrapper class: it stores the
 //! wrapped `file`, the `name` it was created under and the `delete` /
@@ -236,7 +236,7 @@ fn io_error(error: io::Error, path: &Path) -> i64 {
 }
 
 // -------------------------------------------------------------------------
-// Internal helpers mirrored from `Lib/tempfile.py`
+// Internal helpers mirrored from the vendored `tempfile.py`
 // -------------------------------------------------------------------------
 
 /// `tempfile.template`: the prefix `mkstemp`/`mkdtemp` use by default.
@@ -3131,21 +3131,16 @@ fn spooled_temporary_file_class() -> i64 {
 
 /// Source path reported by `tempfile.__file__`.
 ///
-/// Hydro implements `tempfile` natively, but CPython's module is a Python
-/// module: the standard library tree backing this interpreter is where its
-/// source lives, and the stdlib tests derive that directory from this value.
-/// `HYDRO_STDLIB` names the tree when an installation supplies one; the
-/// vendored tree is the fallback root. `"tempfile.py"` is the last resort for
-/// a build with no visible tree at all.
+/// Hydro implements `tempfile` natively, but the module is a Python module:
+/// its source is the copy vendored with Hydro (`stdlib/py`, optionally
+/// overridden by `HYDRO_STDLIB_DIR`), and the stdlib tests derive that
+/// directory from this value. `"tempfile.py"` is the last resort for a build
+/// with no visible vendored tree at all.
 fn module_file() -> String {
-    let root = match std::env::var_os("HYDRO_STDLIB") {
-        Some(stdlib) if !stdlib.is_empty() => PathBuf::from(stdlib),
-        _ => match crate::modules::bundled_stdlib_root() {
-            Some(root) => root.to_path_buf(),
-            None => return "tempfile.py".to_string(),
-        },
-    };
-    root.join("tempfile.py").to_string_lossy().into_owned()
+    match crate::modules::bundled_stdlib_root() {
+        Some(root) => root.join("tempfile.py").to_string_lossy().into_owned(),
+        None => "tempfile.py".to_string(),
+    }
 }
 
 /// Module attributes that are not functions: the module's source path and the

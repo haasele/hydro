@@ -1,0 +1,524 @@
+--- a/tracemalloc.py
++++ b/tracemalloc.py
+@@ -1,15 +1,88 @@
+-from collections.abc import Sequence, Iterable
+-from functools import total_ordering
++# Hydro's pure-Python `tracemalloc` compatibility module.
++#
++# The public object model (`Snapshot`, `Traceback`, `Trace`, `Statistic`,
++# `Filter`, `DomainFilter`) follows CPython 3.14's `Lib/tracemalloc.py`.  The
++# underlying `_tracemalloc` extension does not exist in Hydro, so the vendored
++# `_tracemalloc` module (stdlib/_tracemalloc.py) provides its state API.
++#
++# Hydro's heap does not expose per-block allocation hooks or a live allocated
++# byte counter: `gc.get_stats()` reports cumulative collector counts only.  As
++# a consequence:
++#
++#   * `get_traced_memory()` returns `(0, 0)` while tracing, because zero
++#     blocks are traced (this is not process RSS);
++#   * `_get_traces()` is empty, so `take_snapshot()` returns an empty Snapshot
++#     with the real traceback limit, and `statistics()`/`compare_to()` return
++#     empty lists;
++#   * `get_object_traceback()` returns `None`, CPython's documented result for
++#     an object whose allocation was not traced.
++#
++# No allocation or traceback is fabricated.  All filtering, grouping and
++# formatting code is fully functional for snapshots constructed from raw
++# trace tuples (the format CPython's `_get_traces()` returns), so the object
++# model keeps the CPython semantics even though live tracing is empty.  When
++# `linecache` is unavailable, `Traceback.format()` keeps the `File ...` lines
++# and omits only the source-text lines.
++#
++# Unlike CPython's class definitions, these classes do not use `__slots__` and
++# do not inherit from `collections.abc.Sequence`.  Hydro does not support
++# subclassing native container types, so the sequence protocol is implemented
++# directly (`__len__`, `__getitem__`, `__iter__`, `__contains__`); the
++# observable CPython behavior is unchanged.  `Frame` and `Traceback` provide
++# the comparisons that `functools.total_ordering` would otherwise install.
++#
++# Hydro's built-in `hash()` hashes user-defined instances by identity instead
++# of calling `__hash__`, so equal `Frame`/`Traceback`/`Statistic` objects do not
++# necessarily share a hash in this runtime.  Snapshot grouping keys its
++# internal maps by primitive tuples and strings, which keeps `statistics()`
++# and `compare_to()` correct; the public `__hash__` methods stay in place for
++# CPython-compatible source code.
++#
++# Hydro's `pickle` implements its own HYD1 format and cannot serialize class
++# instances, so `Snapshot.dump()` writes a versioned plain mapping and
++# `Snapshot.load()` rebuilds a Snapshot from it (see the methods).
++
+ import fnmatch
+-import linecache
+-import os.path
+-import pickle
++from os.path import normcase as _normcase
+ 
+-# Import types and functions implemented in C
+-from _tracemalloc import *
+-from _tracemalloc import _get_object_traceback, _get_traces
++try:
++    import linecache
++except ImportError:  # pragma: no cover - only when the CPython tree is absent
++    linecache = None
+ 
++from _tracemalloc import (
++    start,
++    stop,
++    is_tracing,
++    reset_peak,
++    get_traced_memory,
++    get_tracemalloc_memory,
++    get_traceback_limit,
++    set_traceback_limit,
++    clear_traces,
++    _get_traces,
++    _get_object_traceback,
++    _get_traceback_limit,
++    DOMAIN_PYTHON,
++    DOMAIN_DEFAULT,
++)
+ 
++# Hydro's `pickle` implementation speaks its own HYD1 format and cannot
++# serialize user-defined class instances, while CPython's snapshot files are
++# pickled `Snapshot` objects. `Snapshot.dump()` therefore writes a versioned
++# plain mapping (strings, ints, lists and tuples only) and `load()` rebuilds a
++# Snapshot from it. The two file formats are not interchangeable.
++_SNAPSHOT_FORMAT = 'hydro.tracemalloc.snapshot'
++_SNAPSHOT_VERSION = 1
++
++
++def _is_slice(index):
++    # Hydro does not expose the `slice` type as a builtin name, although the
++    # runtime does produce slice objects for `x[a:b]`.  Their class name is
++    # stable, so inspect that instead of `isinstance(index, slice)`.
++    return type(index).__name__ == 'slice'
++
++
+ def _format_size(size, sign):
+     for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+         if abs(size) < 100 and unit != 'B':
+@@ -32,8 +105,6 @@
+     Statistic difference on memory allocations between two Snapshot instance.
+     """
+ 
+-    __slots__ = ('traceback', 'size', 'count')
+-
+     def __init__(self, traceback, size, count):
+         self.traceback = traceback
+         self.size = size
+@@ -72,7 +143,6 @@
+     Statistic difference on memory allocations between an old and a new
+     Snapshot instance.
+     """
+-    __slots__ = ('traceback', 'size', 'size_diff', 'count', 'count_diff')
+ 
+     def __init__(self, traceback, size, size_diff, count, count_diff):
+         self.traceback = traceback
+@@ -119,30 +189,28 @@
+ 
+ def _compare_grouped_stats(old_group, new_group):
+     statistics = []
+-    for traceback, stat in new_group.items():
+-        previous = old_group.pop(traceback, None)
++    for key, stat in new_group.items():
++        previous = old_group.pop(key, None)
+         if previous is not None:
+-            stat = StatisticDiff(traceback,
++            stat = StatisticDiff(stat.traceback,
+                                  stat.size, stat.size - previous.size,
+                                  stat.count, stat.count - previous.count)
+         else:
+-            stat = StatisticDiff(traceback,
++            stat = StatisticDiff(stat.traceback,
+                                  stat.size, stat.size,
+                                  stat.count, stat.count)
+         statistics.append(stat)
+ 
+-    for traceback, stat in old_group.items():
+-        stat = StatisticDiff(traceback, 0, -stat.size, 0, -stat.count)
++    for key, stat in old_group.items():
++        stat = StatisticDiff(stat.traceback, 0, -stat.size, 0, -stat.count)
+         statistics.append(stat)
+     return statistics
+ 
+ 
+-@total_ordering
+ class Frame:
+     """
+     Frame of a traceback.
+     """
+-    __slots__ = ("_frame",)
+ 
+     def __init__(self, frame):
+         # frame is a tuple: (filename: str, lineno: int)
+@@ -166,6 +234,21 @@
+             return NotImplemented
+         return (self._frame < other._frame)
+ 
++    def __le__(self, other):
++        if not isinstance(other, Frame):
++            return NotImplemented
++        return (self._frame <= other._frame)
++
++    def __gt__(self, other):
++        if not isinstance(other, Frame):
++            return NotImplemented
++        return (self._frame > other._frame)
++
++    def __ge__(self, other):
++        if not isinstance(other, Frame):
++            return NotImplemented
++        return (self._frame >= other._frame)
++
+     def __hash__(self):
+         return hash(self._frame)
+ 
+@@ -176,21 +259,18 @@
+         return "<Frame filename=%r lineno=%r>" % (self.filename, self.lineno)
+ 
+ 
+-@total_ordering
+-class Traceback(Sequence):
++class Traceback:
+     """
+     Sequence of Frame instances sorted from the oldest frame
+     to the most recent frame.
+     """
+-    __slots__ = ("_frames", '_total_nframe')
+ 
+     def __init__(self, frames, total_nframe=None):
+-        Sequence.__init__(self)
+         # frames is a tuple of frame tuples: see Frame constructor for the
+         # format of a frame tuple; it is reversed, because _tracemalloc
+         # returns frames sorted from most recent to oldest, but the
+         # Python API expects oldest to most recent
+-        self._frames = tuple(reversed(frames))
++        self._frames = tuple(frames)[::-1]
+         self._total_nframe = total_nframe
+ 
+     @property
+@@ -201,11 +281,15 @@
+         return len(self._frames)
+ 
+     def __getitem__(self, index):
+-        if isinstance(index, slice):
+-            return tuple(Frame(trace) for trace in self._frames[index])
++        if _is_slice(index):
++            frames = self._frames[index.start:index.stop:index.step]
++            return tuple([Frame(trace) for trace in frames])
+         else:
+             return Frame(self._frames[index])
+ 
++    def __iter__(self):
++        return iter([Frame(trace) for trace in self._frames])
++
+     def __contains__(self, frame):
+         return frame._frame in self._frames
+ 
+@@ -222,15 +306,30 @@
+             return NotImplemented
+         return (self._frames < other._frames)
+ 
++    def __le__(self, other):
++        if not isinstance(other, Traceback):
++            return NotImplemented
++        return (self._frames <= other._frames)
++
++    def __gt__(self, other):
++        if not isinstance(other, Traceback):
++            return NotImplemented
++        return (self._frames > other._frames)
++
++    def __ge__(self, other):
++        if not isinstance(other, Traceback):
++            return NotImplemented
++        return (self._frames >= other._frames)
++
+     def __str__(self):
+         return str(self[0])
+ 
+     def __repr__(self):
+-        s = f"<Traceback {tuple(self)}"
++        s = "<Traceback %s" % (tuple(self),)
+         if self._total_nframe is None:
+             s += ">"
+         else:
+-            s += f" total_nframe={self.total_nframe}>"
++            s += " total_nframe=%s>" % self.total_nframe
+         return s
+ 
+     def format(self, limit=None, most_recent_first=False):
+@@ -244,10 +343,12 @@
+             frame_slice = self
+ 
+         if most_recent_first:
+-            frame_slice = reversed(frame_slice)
++            frame_slice = frame_slice[::-1]
+         for frame in frame_slice:
+             lines.append('  File "%s", line %s'
+                          % (frame.filename, frame.lineno))
++            if linecache is None:
++                continue
+             line = linecache.getline(frame.filename, frame.lineno).strip()
+             if line:
+                 lines.append('    %s' % line)
+@@ -260,7 +361,8 @@
+     Return a Traceback instance.
+ 
+     Return None if the tracemalloc module is not tracing memory allocations or
+-    did not trace the allocation of the object.
++    did not trace the allocation of the object.  Hydro does not record
++    allocation tracebacks, so this always returns None.
+     """
+     frames = _get_object_traceback(obj)
+     if frames is not None:
+@@ -273,7 +375,6 @@
+     """
+     Trace of a memory block.
+     """
+-    __slots__ = ("_trace",)
+ 
+     def __init__(self, trace):
+         # trace is a tuple: (domain: int, size: int, traceback: tuple).
+@@ -308,9 +409,8 @@
+                 % (self.domain, _format_size(self.size, False), self.traceback))
+ 
+ 
+-class _Traces(Sequence):
++class _Traces:
+     def __init__(self, traces):
+-        Sequence.__init__(self)
+         # traces is a tuple of trace tuples: see Trace constructor
+         self._traces = traces
+ 
+@@ -318,11 +418,15 @@
+         return len(self._traces)
+ 
+     def __getitem__(self, index):
+-        if isinstance(index, slice):
+-            return tuple(Trace(trace) for trace in self._traces[index])
++        if _is_slice(index):
++            traces = self._traces[index.start:index.stop:index.step]
++            return tuple([Trace(trace) for trace in traces])
+         else:
+             return Trace(self._traces[index])
+ 
++    def __iter__(self):
++        return iter([Trace(trace) for trace in self._traces])
++
+     def __contains__(self, trace):
+         return trace._trace in self._traces
+ 
+@@ -336,7 +440,7 @@
+ 
+ 
+ def _normalize_filename(filename):
+-    filename = os.path.normcase(filename)
++    filename = _normcase(filename)
+     if filename.endswith('.pyc'):
+         filename = filename[:-1]
+     return filename
+@@ -378,11 +482,10 @@
+ 
+     def _match_traceback(self, traceback):
+         if self.all_frames:
+-            if any(self._match_frame_impl(filename, lineno)
+-                   for filename, lineno in traceback):
+-                return self.inclusive
+-            else:
+-                return (not self.inclusive)
++            for filename, lineno in traceback:
++                if self._match_frame_impl(filename, lineno):
++                    return self.inclusive
++            return (not self.inclusive)
+         else:
+             filename, lineno = traceback[0]
+             return self._match_frame(filename, lineno)
+@@ -426,26 +529,50 @@
+     def dump(self, filename):
+         """
+         Write the snapshot into a file.
++
++        Hydro's pickle cannot serialize class instances, so the file holds a
++        versioned plain mapping instead of a pickled Snapshot; `load()` turns
++        it back into a Snapshot. See the module docstring for the limitation.
+         """
++        import pickle
++        payload = {
++            'format': _SNAPSHOT_FORMAT,
++            'version': _SNAPSHOT_VERSION,
++            'traceback_limit': self.traceback_limit,
++            'traces': list(self.traces._traces),
++        }
+         with open(filename, "wb") as fp:
+-            pickle.dump(self, fp, pickle.HIGHEST_PROTOCOL)
++            pickle.dump(payload, fp, pickle.HIGHEST_PROTOCOL)
+ 
+     @staticmethod
+     def load(filename):
+         """
+         Load a snapshot from a file.
++
++        Accepts the plain mapping written by `dump()`. CPython's pickled
++        Snapshot files cannot be read because Hydro's unpickler implements its
++        own HYD1 format; a foreign payload is reported as an invalid snapshot
++        rather than returned as a wrong object.
+         """
++        import pickle
+         with open(filename, "rb") as fp:
+-            return pickle.load(fp)
++            payload = pickle.load(fp)
++        if isinstance(payload, Snapshot):
++            return payload
++        if (isinstance(payload, dict)
++                and payload.get('format') == _SNAPSHOT_FORMAT
++                and payload.get('version') == _SNAPSHOT_VERSION):
++            return Snapshot(payload['traces'], payload['traceback_limit'])
++        raise ValueError("invalid tracemalloc snapshot file")
+ 
+     def _filter_trace(self, include_filters, exclude_filters, trace):
+         if include_filters:
+-            if not any(trace_filter._match(trace)
+-                       for trace_filter in include_filters):
++            if not any([trace_filter._match(trace)
++                        for trace_filter in include_filters]):
+                 return False
+         if exclude_filters:
+-            if any(not trace_filter._match(trace)
+-                   for trace_filter in exclude_filters):
++            if any([not trace_filter._match(trace)
++                    for trace_filter in exclude_filters]):
+                 return False
+         return True
+ 
+@@ -455,13 +582,18 @@
+         is a list of Filter or DomainFilter instances.  If filters is an empty
+         list, return a new Snapshot instance with a copy of the traces.
+         """
+-        if not isinstance(filters, Iterable):
++        # CPython checks `isinstance(filters, Iterable)`. Hydro generators do
++        # not expose `__iter__` as an attribute, so probe iterability with
++        # `iter()` instead.
++        try:
++            iterator = iter(filters)
++        except TypeError:
+             raise TypeError("filters must be a list of filters, not %s"
+                             % type(filters).__name__)
+         if filters:
+             include_filters = []
+             exclude_filters = []
+-            for trace_filter in filters:
++            for trace_filter in iterator:
+                 if trace_filter.inclusive:
+                     include_filters.append(trace_filter)
+                 else:
+@@ -471,7 +603,7 @@
+                                                 exclude_filters,
+                                                 trace)]
+         else:
+-            new_traces = self.traces._traces.copy()
++            new_traces = list(self.traces._traces)
+         return Snapshot(new_traces, self.traceback_limit)
+ 
+     def _group_by(self, key_type, cumulative):
+@@ -479,50 +611,50 @@
+             raise ValueError("unknown key_type: %r" % (key_type,))
+         if cumulative and key_type not in ('lineno', 'filename'):
+             raise ValueError("cumulative mode cannot by used "
+-                             "with key type %r" % key_type)
++                             "with key type %r" % (key_type,))
+ 
+         stats = {}
+         tracebacks = {}
+         if not cumulative:
+             for trace in self.traces._traces:
+                 domain, size, trace_traceback, total_nframe = trace
++                if key_type == 'traceback':
++                    key = trace_traceback
++                elif key_type == 'lineno':
++                    key = trace_traceback[:1]
++                else: # key_type == 'filename':
++                    key = ((trace_traceback[0][0], 0),)
+                 try:
+-                    traceback = tracebacks[trace_traceback]
++                    traceback = tracebacks[key]
+                 except KeyError:
+-                    if key_type == 'traceback':
+-                        frames = trace_traceback
+-                    elif key_type == 'lineno':
+-                        frames = trace_traceback[:1]
+-                    else: # key_type == 'filename':
+-                        frames = ((trace_traceback[0][0], 0),)
+-                    traceback = Traceback(frames)
+-                    tracebacks[trace_traceback] = traceback
++                    traceback = Traceback(key)
++                    tracebacks[key] = traceback
+                 try:
+-                    stat = stats[traceback]
++                    stat = stats[key]
+                     stat.size += size
+                     stat.count += 1
+                 except KeyError:
+-                    stats[traceback] = Statistic(traceback, size, 1)
++                    stats[key] = Statistic(traceback, size, 1)
+         else:
+             # cumulative statistics
+             for trace in self.traces._traces:
+                 domain, size, trace_traceback, total_nframe = trace
+                 for frame in trace_traceback:
++                    if key_type == 'lineno':
++                        key = (frame,)
++                    else: # key_type == 'filename':
++                        key = ((frame[0], 0),)
+                     try:
+-                        traceback = tracebacks[frame]
++                        traceback = tracebacks[key]
+                     except KeyError:
+-                        if key_type == 'lineno':
+-                            frames = (frame,)
+-                        else: # key_type == 'filename':
+-                            frames = ((frame[0], 0),)
+-                        traceback = Traceback(frames)
+-                        tracebacks[frame] = traceback
++                        traceback = Traceback(key)
++                        tracebacks[key] = traceback
+                     try:
+-                        stat = stats[traceback]
++                        stat = stats[key]
+                         stat.size += size
+                         stat.count += 1
+                     except KeyError:
+-                        stats[traceback] = Statistic(traceback, size, 1)
++                        stats[key] = Statistic(traceback, size, 1)
+         return stats
+ 
+     def statistics(self, key_type, cumulative=False):
+@@ -532,7 +664,7 @@
+         """
+         grouped = self._group_by(key_type, cumulative)
+         statistics = list(grouped.values())
+-        statistics.sort(reverse=True, key=Statistic._sort_key)
++        statistics.sort(reverse=True, key=_statistic_sort_key)
+         return statistics
+ 
+     def compare_to(self, old_snapshot, key_type, cumulative=False):
+@@ -544,10 +676,18 @@
+         new_group = self._group_by(key_type, cumulative)
+         old_group = old_snapshot._group_by(key_type, cumulative)
+         statistics = _compare_grouped_stats(old_group, new_group)
+-        statistics.sort(reverse=True, key=StatisticDiff._sort_key)
++        statistics.sort(reverse=True, key=_statistic_diff_sort_key)
+         return statistics
+ 
+ 
++def _statistic_sort_key(stat):
++    return stat._sort_key()
++
++
++def _statistic_diff_sort_key(stat):
++    return stat._sort_key()
++
++
+ def take_snapshot():
+     """
+     Take a snapshot of traces of memory blocks allocated by Python.

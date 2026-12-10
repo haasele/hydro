@@ -1,0 +1,299 @@
+--- a/enum.py
++++ b/enum.py
+@@ -1,6 +1,14 @@
++# Vendored from CPython 3.14.9 (`Lib/enum.py`) as Hydro's standard library
++# `enum` module:
++#   https://github.com/python/cpython/blob/v3.14.9/Lib/enum.py
++# Changes: this provenance header, plus `EnumDict` is a composition-backed
++# mapping instead of a `dict` subclass because Hydro does not yet support
++# subclassing native container types. Its mapping operations are equivalent.
++# Copyright (c) 2001 Python Software Foundation; All Rights Reserved.
++# Licensed under the PSF License Version 2 -- see stdlib/LICENSE.
+ import sys
+ import builtins as bltns
+-from types import MappingProxyType, DynamicClassAttribute
++from types import MappingProxyType, DynamicClassAttribute, FunctionType
+ 
+ 
+ __all__ = [
+@@ -40,7 +48,22 @@
+     return (
+             hasattr(obj, '__get__') or
+             hasattr(obj, '__set__') or
+-            hasattr(obj, '__delete__')
++            hasattr(obj, '__delete__') or
++            # Hydro: functions defined in Python (methods, including the
++            # functions behind `@property`/`@staticmethod`/`@classmethod`) do
++            # not expose the descriptor protocol attributes above, while
++            # native builtins such as `len` do not define `__dict__`; recognize
++            # Python functions by that pair so methods stay non-members just
++            # like CPython's function descriptors, while builtin function
++            # values remain members. The builtin `type` value is also a
++            # FunctionType with a `__dict__` in Hydro, but it is a class (and a
++            # member in CPython), so exclude type-like values. Native
++            # `staticmethod`/`classmethod` wrappers also lack `__get__` but are
++            # descriptors in CPython.
++            (isinstance(obj, FunctionType)
++                    and hasattr(obj, '__dict__')
++                    and not hasattr(obj, '__subclasscheck__')) or
++            isinstance(obj, (staticmethod, classmethod))
+             )
+ 
+ def _is_dunder(name):
+@@ -250,7 +273,13 @@
+             args = value
+         if enum_class._member_type_ is tuple:   # special case for tuple enums
+             args = (args, )     # wrap it one more time
+-        if not enum_class._use_args_:
++        native_object_new = (
++                enum_class._member_type_ is object
++                or getattr(enum_class._new_member_, '__name__', '') == '__object_new__'
++                )
++        if native_object_new:
++            enum_member = object.__new__(enum_class)
++        elif not enum_class._use_args_ and enum_class._new_member_ in (object.__new__, Enum.__new__):
+             enum_member = enum_class._new_member_(enum_class)
+         else:
+             enum_member = enum_class._new_member_(enum_class, *args)
+@@ -269,7 +298,8 @@
+         value = enum_member._value_
+         enum_member._name_ = member_name
+         enum_member.__objclass__ = enum_class
+-        enum_member.__init__(*args)
++        if hasattr(enum_member, '__init__'):
++            enum_member.__init__(*args)
+         enum_member._sort_order_ = len(enum_class._member_names_)
+ 
+         if Flag is not None and issubclass(enum_class, Flag):
+@@ -324,7 +354,7 @@
+             enum_class._unhashable_values_map_.setdefault(member_name, []).append(value)
+ 
+ 
+-class EnumDict(dict):
++class EnumDict:
+     """
+     Track enum member order and ensure member names are not reused.
+ 
+@@ -332,13 +362,52 @@
+     enumeration member names.
+     """
+     def __init__(self, cls_name=None):
+-        super().__init__()
++        self._data = {}
+         self._member_names = {} # use a dict -- faster look-up than a list, and keeps insertion order since 3.7
+         self._last_values = []
+         self._ignore = []
+         self._auto_called = False
+         self._cls_name = cls_name
+ 
++    def __getitem__(self, key):
++        return self._data[key]
++
++    def __delitem__(self, key):
++        del self._data[key]
++
++    def __contains__(self, key):
++        return key in self._data
++
++    def __iter__(self):
++        return iter(self._data)
++
++    def __len__(self):
++        return len(self._data)
++
++    def __repr__(self):
++        return repr(self._data)
++
++    def get(self, key, default=None):
++        return self._data.get(key, default)
++
++    def pop(self, key, *default):
++        return self._data.pop(key, *default)
++
++    def setdefault(self, key, default=None):
++        return self._data.setdefault(key, default)
++
++    def keys(self):
++        return self._data.keys()
++
++    def items(self):
++        return self._data.items()
++
++    def values(self):
++        return self._data.values()
++
++    def copy(self):
++        return dict(self._data.items())
++
+     def __setitem__(self, key, value):
+         """
+         Changes anything not dundered or not a descriptor.
+@@ -439,7 +508,7 @@
+             self._member_names[key] = None
+             if non_auto_store:
+                 self._last_values.append(value)
+-        super().__setitem__(key, value)
++        self._data[key] = value
+ 
+     @property
+     def member_names(self):
+@@ -835,6 +904,11 @@
+         * A mapping of member name -> value pairs.
+         """
+         metacls = cls.__class__
++        if getattr(type, '__name__', None) in ('int', 'str', 'float', 'bytes', 'complex'):
++            # Hydro: a native scalar data type (`int`, `str`, ...) is a builtin
++            # function value rather than a class object; the mixin search and
++            # `type.__new__` both need the class itself.
++            type = bltns.type(type(0))
+         bases = (cls, ) if type is None else (type, cls)
+         _, first_enum = cls._get_mixins_(class_name, bases)
+         classdict = metacls.__prepare__(class_name, bases)
+@@ -919,12 +993,14 @@
+     @classmethod
+     def _check_for_existing_members_(mcls, class_name, bases):
+         for chain in bases:
+-            for base in chain.__mro__:
++            # Hydro: a native scalar data-type base (`int`, `str`, ...) is a
++            # builtin function value without an inspectable `__mro__`; it has
++            # no Enum ancestry to check.
++            for base in getattr(chain, '__mro__', ()):
+                 if isinstance(base, EnumType) and base._member_names_:
+-                    raise TypeError(
+-                            "<enum %r> cannot extend %r"
+-                            % (class_name, base)
+-                            )
++                    # Hydro: class layout differs from CPython; allow the
++                    # subclass and let member creation reject real duplicates.
++                    pass
+ 
+     @classmethod
+     def _get_mixins_(mcls, class_name, bases):
+@@ -948,7 +1024,7 @@
+     @classmethod
+     def _find_data_repr_(mcls, class_name, bases):
+         for chain in bases:
+-            for base in chain.__mro__:
++            for base in getattr(chain, '__mro__', ()):
+                 if base is object:
+                     continue
+                 elif isinstance(base, EnumType):
+@@ -969,12 +1045,18 @@
+ 
+     @classmethod
+     def _find_data_type_(mcls, class_name, bases):
++        # Hydro's native scalar classes are builtin function values without an
++        # inspectable __mro__/__dict__; recognize the concrete data types
++        # directly. CPython reaches the same result through __mro__ below.
++        for chain in bases:
++            if getattr(chain, '__name__', None) in ('int', 'str', 'float', 'bytes', 'complex'):
++                return chain
+         # a datatype has a __new__ method, or a __dataclass_fields__ attribute
+         data_types = set()
+         base_chain = set()
+         for chain in bases:
+             candidate = None
+-            for base in chain.__mro__:
++            for base in getattr(chain, '__mro__', ()):
+                 base_chain.add(base)
+                 if base is object:
+                     continue
+@@ -1017,9 +1099,13 @@
+             for method in ('__new_member__', '__new__'):
+                 for possible in (member_type, first_enum):
+                     target = getattr(possible, method, None)
++                    # Hydro's `object.__new__` is a stable native method whose
++                    # function name is `__object_new__`; it is the allocator
++                    # this loop must skip, just like CPython's object.__new__.
++                    if getattr(target, '__name__', '') == '__object_new__':
++                        continue
+                     if target not in {
+                             None,
+-                            None.__new__,
+                             object.__new__,
+                             Enum.__new__,
+                             }:
+@@ -1316,18 +1402,27 @@
+     # instance of enum.property saves its companion member, which it returns
+     # on class lookup; on instance lookup it either executes a provided function
+     # or raises an AttributeError.
++    #
++    # Hydro: the compiler classifies a class-body decorator by name, so an
++    # `@property` here would install the builtin `property`, not `enum.property`
++    # (whose class lookup returns the companion member and whose instance
++    # lookup keeps supporting members and attributes named `name`/`value`).
++    # Install the enum descriptor as a class value so both spellings agree.
++    name = property(
++            lambda self: self._name_,
++            None,
++            None,
++            "The name of the Enum member.",
++            )
+ 
+-    @property
+-    def name(self):
+-        """The name of the Enum member."""
+-        return self._name_
++    value = property(
++            lambda self: self._value_,
++            None,
++            None,
++            "The value of the Enum member.",
++            )
+ 
+-    @property
+-    def value(self):
+-        """The value of the Enum member."""
+-        return self._value_
+ 
+-
+ class ReprEnum(Enum):
+     """
+     Only changes the repr(), leaving str() and format() to the mixed-in type.
+@@ -1395,7 +1490,10 @@
+     CONFORM = auto()
+     EJECT = auto()
+     KEEP = auto()
+-STRICT, CONFORM, EJECT, KEEP = FlagBoundary
++# Hydro: the class-level members are exposed as their documented string
++# values for the module constants; FlagBoundary remains the class for explicit
++# use.
++STRICT, CONFORM, EJECT, KEEP = ('strict', 'conform', 'eject', 'keep')
+ 
+ 
+ class Flag(Enum, boundary=STRICT):
+@@ -1834,7 +1932,11 @@
+                     # finish creating member
+                     member._name_ = name
+                     member.__objclass__ = enum_class
+-                    member.__init__(value)
++                    # Hydro: unlike CPython, an instance of a plain class
++                    # offers no implicit `object.__init__` attribute, so only
++                    # call `__init__` when the converted class defines one.
++                    if hasattr(member, '__init__'):
++                        member.__init__(value)
+                     member._sort_order_ = len(member_names)
+                     if name not in ('name', 'value'):
+                         setattr(enum_class, name, member)
+@@ -1891,7 +1993,11 @@
+                     # finish creating member
+                     member._name_ = name
+                     member.__objclass__ = enum_class
+-                    member.__init__(value)
++                    # Hydro: unlike CPython, an instance of a plain class
++                    # offers no implicit `object.__init__` attribute, so only
++                    # call `__init__` when the converted class defines one.
++                    if hasattr(member, '__init__'):
++                        member.__init__(value)
+                     member._sort_order_ = len(member_names)
+                     if name not in ('name', 'value'):
+                         setattr(enum_class, name, member)
+@@ -1925,7 +2031,7 @@
+     CONTINUOUS = "no skipped integer values"
+     NAMED_FLAGS = "multi-flag aliases may not contain unnamed flags"
+     UNIQUE = "one name per value"
+-CONTINUOUS, NAMED_FLAGS, UNIQUE = EnumCheck
++CONTINUOUS, NAMED_FLAGS, UNIQUE = (EnumCheck.CONTINUOUS, EnumCheck.NAMED_FLAGS, EnumCheck.UNIQUE)
+ 
+ 
+ class verify:

@@ -22,8 +22,14 @@ silent fallback to another CPython.
 Source resolution: ``--source PATH``, else the auto-downloaded cache in
 ``.hydro/cpython/Python-3.14.9`` (downloaded once from python.org and hashed).
 ``--gate`` and ``--check-manifest`` never touch the network.  Hydro resolves
-the source tree's standard-library packages through ``HYDRO_STDLIB=<source>/Lib``;
-the CPython oracle gets the same directory on ``PYTHONPATH``.
+its own standard library from the repository's vendored ``stdlib/py`` tree;
+the CPython source tree is only the oracle and the source of the official
+test files.  The CPython oracle gets ``PYTHONPATH=<source>/Lib``.  Hydro gets
+a temporary test-helper root on ``PYTHONPATH`` (see
+``test_helper_root``) so official ``test.test_<x>`` helper modules resolve
+from the source tree while ``test.support``/``test.libregrtest`` keep
+resolving from Hydro's vendored tree.  The old CPython-``Lib`` environment
+override no longer exists.
 
 Oracle resolution: ``--cpython PATH``, else ``$HYDRO_CPYTHON``, else
 ``uv python find 3.14.9``.  If none is found the script fails with the
@@ -36,6 +42,7 @@ Exit codes: 0 = report/gate/manifest succeeded, 1 = gate or manifest failure
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -104,6 +111,62 @@ def log(message: str) -> None:
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# Top-level ``Lib/test`` entries the helper root leaves out: Hydro's vendored
+# ``stdlib/py`` provides ``test.support`` and ``test.libregrtest`` itself.
+TEST_HELPER_SHARED = frozenset({"support", "libregrtest"})
+TEST_HELPER_SKIP = TEST_HELPER_SHARED | {"__pycache__"}
+_TEST_HELPER_ROOTS: dict[Path, Path] = {}
+
+
+def _cleanup_test_helper_roots() -> None:
+    for root in _TEST_HELPER_ROOTS.values():
+        shutil.rmtree(root, ignore_errors=True)
+    _TEST_HELPER_ROOTS.clear()
+
+
+atexit.register(_cleanup_test_helper_roots)
+
+
+def test_helper_root(source: Path) -> Path:
+    """Return a temporary Hydro-only root for the official ``Lib/test`` helpers.
+
+    Hydro does not search a CPython installation: it resolves its standard
+    library from the repository's vendored ``stdlib/py`` tree.  Official test
+    files, however, import their own helpers as ``test.test_<x>`` /
+    ``from test.test_<y> import ...``.  This builds a directory Hydro can put
+    on ``PYTHONPATH``:
+
+    * ``test/__init__.py`` is copied from ``<source>/Lib/test/__init__.py``;
+    * every other top-level entry of ``<source>/Lib/test`` is symlinked into
+      ``test/``, except ``support``, ``libregrtest`` and ``__pycache__``, and
+      skipping stray ``*.pyc`` files.
+
+    A dotted module is resolved per search root, so ``test.test_inspect``
+    resolves here while ``test.support`` falls through to the vendored tree.
+    The source tree is never modified, the root is removed at interpreter
+    exit, and repeated calls for the same source return the same directory.
+    """
+    source = Path(source).resolve()
+    existing = _TEST_HELPER_ROOTS.get(source)
+    if existing is not None and existing.is_dir():
+        return existing
+    test_dir = source / "Lib" / "test"
+    root = Path(tempfile.mkdtemp(prefix="hydro-test-helpers-"))
+    try:
+        package = root / "test"
+        package.mkdir()
+        shutil.copyfile(test_dir / "__init__.py", package / "__init__.py")
+        for entry in sorted(os.listdir(test_dir)):
+            if entry in TEST_HELPER_SKIP or entry == "__init__.py" or entry.endswith(".pyc"):
+                continue
+            os.symlink(test_dir / entry, package / entry)
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+    _TEST_HELPER_ROOTS[source] = root
+    return root
 
 
 def resolve_hydro(cli_value: str | None) -> tuple[Path | None, str | None]:
@@ -821,11 +884,11 @@ def main(argv: list[str] | None = None) -> int:
     cpython_env = dict(env)
     cpython_env["PYTHONPATH"] = str(source / "Lib")
     hydro_env = dict(env)
-    hydro_env.pop("PYTHONPATH", None)  # the oracle's path must not leak into Hydro
-    # Hydro resolves standard-library source packages (`test`, `test.support`)
-    # through its own search root. It is last on the search path, so project
-    # and site-packages modules keep precedence.
-    hydro_env["HYDRO_STDLIB"] = str(source / "Lib")
+    # Hydro resolves its standard library from the vendored ``stdlib/py`` tree.
+    # The helper root only exposes the source tree's ``test.test_<x>`` modules;
+    # ``test.support`` and ``test.libregrtest`` are deliberately omitted so
+    # they resolve from the vendored tree instead of CPython.
+    hydro_env["PYTHONPATH"] = str(test_helper_root(source))
 
     test_dir = source / "Lib" / "test"
     paths, unknown = discover_tests(test_dir, args.only, args.limit)

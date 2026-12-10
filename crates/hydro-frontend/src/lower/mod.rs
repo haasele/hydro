@@ -1247,9 +1247,9 @@ fn native_module(name: &str) -> bool {
 /// The search roots and one boolean per module name are kept for the process,
 /// so an attribute read never stats the filesystem more than once per module.
 /// The environment snapshot that selected the roots is part of the cache: when
-/// a caller changes `HYDRO_STDLIB`, `PYTHONPATH` or the site-packages variables
-/// (tests do), the roots and decisions are recomputed instead of reporting a
-/// stale answer.
+/// a caller changes `HYDRO_STDLIB_DIR`, `PYTHONPATH` or the site-packages
+/// variables (tests do), the roots and decisions are recomputed instead of
+/// reporting a stale answer.
 #[derive(Default)]
 struct PythonSourceCache {
     env: Vec<Option<std::ffi::OsString>>,
@@ -1268,7 +1268,7 @@ fn python_source_env() -> Vec<Option<std::ffi::OsString>> {
         "VIRTUAL_ENV",
         "CONDA_PREFIX",
         "PYTHONPATH",
-        "HYDRO_STDLIB",
+        "HYDRO_STDLIB_DIR",
     ]
     .into_iter()
     .map(std::env::var_os)
@@ -1280,10 +1280,9 @@ fn python_source_env() -> Vec<Option<std::ffi::OsString>> {
 /// A module is dynamic when `<root>/<dotted path>.py` or
 /// `<root>/<dotted path>/__init__.py` exists under any root returned by
 /// [`crate::python_source_roots`] (`HYDRO_SITE_PACKAGES`, venv/conda
-/// site-packages, `PYTHONPATH`, the vendored `stdlib/` tree, `HYDRO_STDLIB`
-/// and the pinned `.hydro/cpython/Python-*/Lib` cache). Native modules
-/// ([`native_module`]) keep the compile-time diagnostic, and the answer is
-/// cached per module for the process.
+/// site-packages, `PYTHONPATH`, and the vendored `stdlib/py` tree). Native
+/// modules ([`native_module`]) keep the compile-time diagnostic, and the
+/// answer is cached per module for the process.
 fn python_source_module(name: &str) -> bool {
     if native_module(name) || !crate::is_dotted_identifier(name) {
         return false;
@@ -1562,78 +1561,25 @@ fn find_extension_in_search_dirs(
 
 /// Directories searched by [`find_extension_for_source`], in order.
 ///
-/// The environment-configured roots ([`extension_search_paths_from`]) come
-/// first, followed by the CPython `lib-dynload` directories derived from
-/// `HYDRO_STDLIB` (see [`crate::stdlib_extension_dirs`]). The derivation is
-/// shared with the module loader and mirrors the runtime `sys.path`, so a
-/// standard-library extension is linked and found at run time without a
-/// `PYTHONPATH` entry.
-fn extension_search_paths() -> Vec<PathBuf> {
+/// Only the environment-configured roots ([`extension_search_paths_from`])
+/// participate: `HYDRO_EXTENSION_PATH`, `PYTHONPATH`, `HYDRO_SITE_PACKAGES`,
+/// and the site-packages directories of `VIRTUAL_ENV` and `CONDA_PREFIX`.
+///
+/// `HYDRO_STDLIB` is ignored: no CPython installation directory participates,
+/// so only the environment roots above can introduce extension modules.
+pub(crate) fn extension_search_paths() -> Vec<PathBuf> {
     let hydro_extension_path = std::env::var_os("HYDRO_EXTENSION_PATH");
     let pythonpath = std::env::var_os("PYTHONPATH");
     let hydro_site_packages = std::env::var_os("HYDRO_SITE_PACKAGES");
     let virtual_env = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
     let conda_prefix = std::env::var_os("CONDA_PREFIX").map(PathBuf::from);
-    let mut dirs = extension_search_paths_from(
+    extension_search_paths_from(
         hydro_extension_path.as_deref(),
         pythonpath.as_deref(),
         hydro_site_packages.as_deref(),
         virtual_env.as_deref(),
         conda_prefix.as_deref(),
-    );
-    crate::push_stdlib_extension_dirs(&mut dirs, std::env::var_os("HYDRO_STDLIB").as_deref());
-    // The host interpreter's own extension directories. A run under a system or
-    // uv-managed CPython must discover the same `lib-dynload` extensions the
-    // runtime `sys.path` has, even when `HYDRO_STDLIB` points at a source
-    // checkout whose build never produced them.
-    dirs.extend(host_extension_dirs());
-    dirs
-}
-
-/// Extension directories of the host's own CPython 3.14 installation.
-///
-/// Covers the standard Linux prefixes, a per-user install and uv-managed
-/// interpreters (`$UV_PYTHON_INSTALL_DIR`, or uv's default root). Entries are
-/// returned only when they exist, so this never widens the search path with
-/// phantom directories.
-fn host_extension_dirs() -> Vec<PathBuf> {
-    const VERSION: &str = "python3.14";
-    let mut roots: Vec<PathBuf> = Vec::new();
-    for prefix in ["/usr", "/usr/local"] {
-        let prefix = PathBuf::from(prefix);
-        roots.push(prefix.join("lib").join(VERSION));
-        roots.push(prefix.join("lib64").join(VERSION));
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(home) = &home {
-        roots.push(home.join(".local").join("lib").join(VERSION));
-    }
-    let uv_root = std::env::var_os("UV_PYTHON_INSTALL_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            home.as_ref()
-                .map(|home| home.join(".local").join("share").join("uv").join("python"))
-        });
-    if let Some(uv_root) = uv_root {
-        if let Ok(entries) = fs::read_dir(&uv_root) {
-            let mut interpreters: Vec<PathBuf> = entries
-                .flatten()
-                .map(|entry| entry.path().join("lib").join(VERSION))
-                .filter(|dir| dir.is_dir())
-                .collect();
-            interpreters.sort();
-            roots.extend(interpreters);
-        }
-    }
-    let mut dirs = Vec::new();
-    for root in roots {
-        for candidate in [root.clone(), root.join("lib-dynload")] {
-            if candidate.is_dir() {
-                dirs.push(candidate);
-            }
-        }
-    }
-    dirs
+    )
 }
 
 /// Builds the extension search path from raw environment values.

@@ -10,11 +10,10 @@
 //! `dlopen`s exactly that file, and only when the file is missing, built for a
 //! different CPython ABI or missing a dependency library does it search the
 //! extension roots for another build of the same module. Roots come from
-//! `HYDRO_EXTENSION_PATH`/`PYTHONPATH`/site-packages, the `lib-dynload`
-//! layouts implied by `HYDRO_STDLIB` (installed version root, source-tree
-//! sibling, Debian/uv `lib/pythonX.Y` and source build trees) and the host's
-//! own CPython installations, so a pinned source tree without built extensions
-//! can still use the distribution's ABI-compatible ones. [`import_module`] is
+//! `HYDRO_EXTENSION_PATH`/`PYTHONPATH`/`HYDRO_SITE_PACKAGES` and the
+//! `VIRTUAL_ENV`/`CONDA_PREFIX` site-packages trees, each directory searched
+//! exactly as given, so an explicitly configured environment decides which
+//! ABI-compatible builds are visible. [`import_module`] is
 //! the importer entry point for a module that no source statement names
 //! (`importlib.import_module('_tkinter')`); a name without any artifact stays
 //! unavailable instead of being faked.
@@ -261,59 +260,10 @@ fn push_existing_dir(dir: &Path, roots: &mut Vec<PathBuf>, seen: &mut HashSet<Pa
     }
 }
 
-/// Appends every `lib-dynload` layout implied by `base` to `roots`.
-///
-/// The layouts cover the installations Hydro runs against:
-///
-/// * `base/lib-dynload` — an installed version root (`/usr/lib/python3.14`);
-/// * `base/../lib-dynload` — a CPython source tree's `<cpython>/Lib`;
-/// * `base/lib/pythonX.Y{,/lib-dynload}` and
-///   `base/../lib/pythonX.Y{,/lib-dynload}` — the Debian and uv prefix
-///   layouts (`/usr/lib/python3.14/lib-dynload`,
-///   `<uv-python>/lib/python3.14/lib-dynload`);
-/// * `base/../build/lib.*` — the build products of a compiled CPython source
-///   tree, whose directory name carries the platform and version.
-///
-/// Only existing directories are added, in that order and each once.
-fn push_dynload_layouts(base: &Path, roots: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
-    let versioned = versioned_stdlib_name();
-    let mut candidates = vec![
-        base.join("lib-dynload"),
-        base.join("..").join("lib-dynload"),
-        base.join("lib").join(&versioned),
-        base.join("lib").join(&versioned).join("lib-dynload"),
-        base.join("..").join("lib").join(&versioned),
-        base.join("..")
-            .join("lib")
-            .join(&versioned)
-            .join("lib-dynload"),
-    ];
-    if let Ok(entries) = std::fs::read_dir(base.join("..").join("build")) {
-        let mut builds: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(std::ffi::OsStr::to_str)
-                    .is_some_and(|name| name.starts_with("lib."))
-            })
-            .collect();
-        builds.sort();
-        for build in builds {
-            candidates.push(build.join("lib-dynload"));
-            candidates.push(build);
-        }
-    }
-    for candidate in candidates {
-        push_existing_dir(&normalize_path(&candidate), roots, seen);
-    }
-}
-
-/// Appends `base` itself (an explicit extension directory) and the layouts it
-/// implies.
+/// Appends an explicit extension directory, lexically normalised so a
+/// configured `..` never reaches a diagnostic; non-directories are dropped.
 fn push_extension_root(base: &Path, roots: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
     push_existing_dir(&normalize_path(base), roots, seen);
-    push_dynload_layouts(base, roots, seen);
 }
 
 /// `site-packages` directories of an environment prefix, in deterministic
@@ -335,60 +285,6 @@ fn prefix_site_packages(prefix: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Extension directories of the host's own CPython installations.
-///
-/// Hydro may be pinned to a *source* `Lib` tree that ships no built
-/// extensions, or to a statically linked build that keeps them in the
-/// interpreter binary (uv). The distributions' installed trees are then the
-/// only source of loadable C extensions, so they are searched after every
-/// configured root:
-///
-/// * Debian/Ubuntu and `local` installs:
-///   `/usr/lib/pythonX.Y{,/lib-dynload}`, `/usr/lib64/pythonX.Y...`,
-///   `/usr/local/lib/pythonX.Y...`, `~/.local/lib/pythonX.Y...`;
-/// * uv-managed interpreters: `<uv>/python/*/lib/pythonX.Y{,/lib-dynload}`,
-///   under `$UV_PYTHON_INSTALL_DIR` or `~/.local/share/uv/python`.
-///
-/// The list holds candidates only; the caller filters to existing directories
-/// and every artifact is still validated by ABI tag and by a real `dlopen`, so
-/// an incompatible build is rejected at load time rather than trusted because
-/// of its location.
-fn host_extension_roots() -> Vec<PathBuf> {
-    let versioned = versioned_stdlib_name();
-    let mut roots = Vec::new();
-    for prefix in ["/usr", "/usr/local"] {
-        for lib in ["lib", "lib64"] {
-            let base = Path::new(prefix).join(lib).join(&versioned);
-            roots.push(base.join("lib-dynload"));
-            roots.push(base);
-        }
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(home) = &home {
-        let base = home.join(".local").join("lib").join(&versioned);
-        roots.push(base.join("lib-dynload"));
-        roots.push(base);
-    }
-    let uv_base = std::env::var_os("UV_PYTHON_INSTALL_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            home.as_ref()
-                .map(|home| home.join(".local").join("share").join("uv").join("python"))
-        });
-    if let Some(base) = uv_base {
-        if let Ok(entries) = std::fs::read_dir(base) {
-            let mut installs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-            installs.sort();
-            for install in installs {
-                let base = install.join("lib").join(&versioned);
-                roots.push(base.join("lib-dynload"));
-                roots.push(base);
-            }
-        }
-    }
-    roots
-}
-
 /// Extension search roots for the current process.
 fn extension_roots() -> Vec<PathBuf> {
     extension_roots_from(
@@ -397,28 +293,23 @@ fn extension_roots() -> Vec<PathBuf> {
         std::env::var_os("HYDRO_SITE_PACKAGES").as_deref(),
         std::env::var_os("VIRTUAL_ENV").as_deref(),
         std::env::var_os("CONDA_PREFIX").as_deref(),
-        std::env::var_os("HYDRO_STDLIB").as_deref(),
-        &host_extension_roots(),
     )
 }
 
 /// Builds the extension search roots from raw environment values.
 ///
-/// Order: `HYDRO_EXTENSION_PATH`, `PYTHONPATH`, `HYDRO_SITE_PACKAGES`, the
-/// `VIRTUAL_ENV`/`CONDA_PREFIX` site-packages trees, `HYDRO_STDLIB` and
-/// finally `host_roots`. Explicit directories are searched as given plus the
-/// `lib-dynload` layouts they imply; `HYDRO_STDLIB` contributes only its
-/// `lib-dynload` layouts (a `Lib` source tree itself is not an extension
-/// directory). Missing and non-directory entries are dropped and duplicates
-/// are kept once, so the result is deterministic.
+/// Order: `HYDRO_EXTENSION_PATH`, `PYTHONPATH`, `HYDRO_SITE_PACKAGES`, then the
+/// `VIRTUAL_ENV`/`CONDA_PREFIX` site-packages trees. Every explicit directory
+/// is searched exactly as given: no `lib-dynload`, `pythonX.Y` or build layout
+/// is derived from it, and no host interpreter tree is added. Missing and
+/// non-directory entries are dropped and duplicates are kept once, so the
+/// result is deterministic.
 fn extension_roots_from(
     hydro_extension_path: Option<&OsStr>,
     pythonpath: Option<&OsStr>,
     hydro_site_packages: Option<&OsStr>,
     virtual_env: Option<&OsStr>,
     conda_prefix: Option<&OsStr>,
-    hydro_stdlib: Option<&OsStr>,
-    host_roots: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
@@ -442,17 +333,6 @@ fn extension_roots_from(
             push_extension_root(&site, &mut roots, &mut seen);
         }
     }
-    if let Some(list) = hydro_stdlib {
-        for dir in std::env::split_paths(list) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            push_dynload_layouts(&dir, &mut roots, &mut seen);
-        }
-    }
-    for dir in host_roots {
-        push_extension_root(dir, &mut roots, &mut seen);
-    }
     roots
 }
 
@@ -461,8 +341,9 @@ fn describe_roots(roots: &[PathBuf]) -> String {
     // Keep the message short: the first roots explain an ordinary miss.
     const MAX_ROOTS: usize = 8;
     if roots.is_empty() {
-        return "the extension search path (HYDRO_EXTENSION_PATH, PYTHONPATH and \
-                HYDRO_STDLIB name no existing extension directory)"
+        return "the extension search path (HYDRO_EXTENSION_PATH, PYTHONPATH, \
+                HYDRO_SITE_PACKAGES and the VIRTUAL_ENV/CONDA_PREFIX \
+                site-packages name no existing extension directory)"
             .to_string();
     }
     let mut text = String::new();
@@ -507,8 +388,8 @@ fn not_found_message(name: &str, incompatible: &[PathBuf], roots: &[PathBuf]) ->
 ///
 /// `name` may be dotted (`pkg.sub_ext`), which searches
 /// `<root>/pkg/sub_ext*`. Artifacts are ordered by CPython's precedence first
-/// and by root second, so an explicitly configured root still wins over a host
-/// installation.
+/// and by root second, so an earlier configured root still wins over a later
+/// one.
 fn named_artifacts(name: &str) -> (Vec<Artifact>, Vec<PathBuf>, Vec<PathBuf>) {
     let roots = extension_roots();
     let mut relative = PathBuf::new();
@@ -621,9 +502,9 @@ pub(crate) fn resolve_module(name: &str) -> Result<String, String> {
 /// Every ABI-compatible artifact is tried in precedence order; a build whose
 /// symbols do not match the shim (a statically linked uv interpreter needs
 /// internal `_Py_*` symbols) is skipped in favour of the next build of the same
-/// module, which is how the distribution's `_tkinter` is found for uv's. When
-/// every candidate fails, the first real loader error is reported because it
-/// names the artifact the search path preferred.
+/// module found in the configured roots. When every candidate fails, the first
+/// real loader error is reported because it names the artifact the search path
+/// preferred.
 fn load_named(name: &str) -> Result<(String, u64), LoadFailure> {
     let (loadable, incompatible, roots) = named_artifacts(name);
     if loadable.is_empty() {
@@ -2276,38 +2157,77 @@ mod tests {
     }
 
     #[test]
-    fn extension_roots_cover_explicit_and_derived_lib_dynload_layouts() {
+    fn extension_roots_search_each_explicit_dir_as_given() {
         let root = temp_root("roots");
         let explicit = make_dir(&root.join("explicit"));
-        let stdlib_root = make_dir(&root.join("cpython").join("Lib"));
-        let sibling = make_dir(&root.join("cpython").join("lib-dynload"));
-        let versioned = make_dir(
-            &root
-                .join("installed")
+        let pythonpath_dir = make_dir(&root.join("pythonpath"));
+        let site = make_dir(&root.join("site-packages"));
+        let venv = root.join("venv");
+        let venv_site = make_dir(
+            &venv
                 .join("lib")
-                .join(versioned_stdlib_name()),
+                .join(versioned_stdlib_name())
+                .join("site-packages"),
         );
-        let versioned_dynload = make_dir(&versioned.join("lib-dynload"));
+        let conda = root.join("conda");
+        let conda_site = make_dir(&conda.join("Lib").join("site-packages"));
 
-        // An explicit extension directory is searched as given; a `Lib` tree
-        // contributes its sibling `lib-dynload`; an installed version root
-        // contributes itself and its child `lib-dynload`.
+        // A CPython-like source tree (`Lib` with a sibling `lib-dynload` and a
+        // nested one) contributes only the directory that was named: no layout
+        // is derived from an explicit root.
+        let lib_tree = make_dir(&root.join("cpython").join("Lib"));
+        let _sibling = make_dir(&root.join("cpython").join("lib-dynload"));
+        let _nested = make_dir(&lib_tree.join("lib-dynload"));
+
+        let explicit_path = std::env::join_paths([explicit.as_path(), lib_tree.as_path()])
+            .expect("join explicit roots");
+        // The duplicate `explicit` must disappear.
+        let pythonpath = std::env::join_paths([pythonpath_dir.as_path(), explicit.as_path()])
+            .expect("join PYTHONPATH");
+        let site_packages = std::env::join_paths([site.as_path()]).expect("join site packages");
+
         let roots = extension_roots_from(
-            Some(explicit.as_os_str()),
-            None,
-            None,
-            None,
-            None,
-            Some(stdlib_root.as_os_str()),
-            std::slice::from_ref(&versioned),
+            Some(explicit_path.as_os_str()),
+            Some(pythonpath.as_os_str()),
+            Some(site_packages.as_os_str()),
+            Some(venv.as_os_str()),
+            Some(conda.as_os_str()),
         );
         assert_eq!(
             roots,
-            vec![explicit, sibling, versioned.clone(), versioned_dynload]
+            vec![
+                explicit,
+                lib_tree,
+                pythonpath_dir,
+                site,
+                venv_site,
+                conda_site,
+            ]
         );
 
-        // No environment and no host roots derives nothing.
-        assert!(extension_roots_from(None, None, None, None, None, None, &[]).is_empty());
+        // An empty environment derives nothing.
+        assert!(extension_roots_from(None, None, None, None, None).is_empty());
+
+        // A CPython-like `Lib/lib-dynload` tree named only by the removed
+        // pre-`stdlib/py` override variable contributes no extension root at
+        // all: the variable is ignored.
+        const REMOVED_OVERRIDE: &str = concat!("HYDRO_", "STDLIB");
+        let stdlib_only = root.join("stdlib-only");
+        let stdlib_lib = make_dir(&stdlib_only.join("Lib"));
+        let _stdlib_dynload = make_dir(&stdlib_lib.join("lib-dynload"));
+        let previous = std::env::var_os(REMOVED_OVERRIDE);
+        std::env::set_var(REMOVED_OVERRIDE, &stdlib_lib);
+        let roots = extension_roots_from(None, None, None, None, None);
+        match previous {
+            Some(value) => std::env::set_var(REMOVED_OVERRIDE, value),
+            None => std::env::remove_var(REMOVED_OVERRIDE),
+        }
+        assert!(
+            roots.is_empty(),
+            "the removed override must not name an extension root: {roots:?}"
+        );
+
+        std::fs::remove_dir_all(&root).expect("remove scratch directory");
     }
 
     #[test]

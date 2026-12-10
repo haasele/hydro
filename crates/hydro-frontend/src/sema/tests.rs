@@ -2436,9 +2436,10 @@ fn asyncio_unsupported_members_are_rejected() {
     // reporting an unsupported attribute.
     assert!(check_errors("import asyncio\nasyncio.wait_for(1, 2)\n").is_empty());
 
-    // The nonexistent-member path depends on whether a Python source tree is
-    // visible through HYDRO_STDLIB, which is environment-specific (CI has no
-    // stdlib checkout). The native-member assertion above is deterministic.
+    // The nonexistent-member path no longer depends on a CPython `Lib`
+    // environment override (removed with the CPython-free runtime): the
+    // vendored standard-library tree is environment-independent. The
+    // native-member assertion above is deterministic.
 }
 
 #[test]

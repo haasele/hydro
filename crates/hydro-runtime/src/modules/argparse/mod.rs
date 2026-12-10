@@ -5357,13 +5357,11 @@ fn attribute(name: &str) -> Option<i64> {
     }
     if name == "__file__" {
         // The implementation is native, but the compatibility oracle is the
-        // pinned CPython `argparse.py`; introspection and translation tests
+        // vendored 3.14.9 `argparse.py`; introspection and translation tests
         // read that source.
-        if let Some(root) = std::env::var_os("HYDRO_STDLIB") {
-            let path = std::path::Path::new(&root).join("argparse.py");
-            if path.is_file() {
-                return Some(value::str_alloc(path.to_string_lossy().into_owned()));
-            }
+        let path = crate::modules::bundled_stdlib_root()?.join("argparse.py");
+        if path.is_file() {
+            return Some(value::str_alloc(path.to_string_lossy().into_owned()));
         }
         return None;
     }

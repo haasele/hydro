@@ -11,20 +11,20 @@
 //! the parent package is imported first, then `sys.meta_path` is walked in
 //! order (`BuiltinImporter`, `FrozenImporter`, `PathFinder` and program-defined
 //! finders at their exact positions). Any pure-Python module or package found
-//! on the search roots — including nested packages and the CPython `__hello__`
-//! / `__phello__` source modules — is materialised: a real module object with
-//! the discovered spec's metadata is published in `sys.modules` and, for a
-//! source module, its body is executed through the runtime `compile`/`exec`
-//! evaluator so its bindings are real. A source module compiled into the
-//! program keeps its ahead-of-time body; its loader reports the already-run
-//! module instead of executing it twice.
+//! on the search roots — including nested packages and the vendored
+//! `__hello__` / `__phello__` source modules — is materialised: a real module
+//! object with the discovered spec's metadata is published in `sys.modules`
+//! and, for a source module, its body is executed through the runtime
+//! `compile`/`exec` evaluator so its bindings are real. A source module
+//! compiled into the program keeps its ahead-of-time body; its loader reports
+//! the already-run module instead of executing it twice.
 //!
 //! The dotted submodules live in their own native modules
 //! ([`importlib_util`](crate::modules::importlib_util),
 //! [`importlib_machinery`](crate::modules::importlib_machinery),
 //! [`importlib_metadata`](crate::modules::importlib_metadata) and
 //! [`importlib_resources`](crate::modules::importlib_resources)), so importing
-//! `importlib.metadata` never compiles CPython's package files.
+//! `importlib.metadata` never compiles the vendored package sources.
 //!
 //! `reload` re-imports native modules (the built-in loader's documented
 //! no-op) and reports a precise `ImportError` for compiled Python modules,
@@ -276,7 +276,7 @@ pub(crate) fn import_module(name_arg: i64, package_arg: i64) -> i64 {
         return NONE;
     }
     // A compiled extension module reachable only through the extension roots
-    // (`HYDRO_EXTENSION_PATH`, a site-packages `lib-dynload`, ...).
+    // (`HYDRO_EXTENSION_PATH`, site-packages, ...).
     if let Some(module) = crate::modules::extension::import_module(&name) {
         if module != NONE {
             bind_child(&name, module);

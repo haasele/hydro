@@ -2,9 +2,10 @@
 //!
 //! Distributions are discovered from the `.dist-info` directories on
 //! `sys.path` (`HYDRO_SITE_PACKAGES`, virtualenv/conda site-packages,
-//! `PYTHONPATH`, `HYDRO_STDLIB`). Nothing is downloaded and no build backend
-//! is consulted: `METADATA`, `entry_points.txt`, `RECORD` and
-//! `direct_url.json` are read from disk.
+//! `PYTHONPATH`, and the pure-Python standard library vendored with Hydro,
+//! `stdlib/py`, optionally overridden by `HYDRO_STDLIB_DIR`). Nothing is
+//! downloaded and no build backend is consulted: `METADATA`,
+//! `entry_points.txt`, `RECORD` and `direct_url.json` are read from disk.
 //!
 //! `Distribution` and `EntryPoint` are native class instances with real
 //! values for `name`, `version`, `metadata`, `requires`, `entry_points`,

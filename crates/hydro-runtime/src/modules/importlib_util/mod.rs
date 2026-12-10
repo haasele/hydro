@@ -3,11 +3,11 @@
 //!
 //! Discovery is filesystem based, layered over Hydro's native module table:
 //! a name in `hydro_ir::stdlib` is a built-in module, an installed package is
-//! found exactly where CPython would find it on the live `sys.path` list
-//! (`HYDRO_SITE_PACKAGES`, the `VIRTUAL_ENV`/`CONDA_PREFIX` site directories,
-//! `PYTHONPATH`, `HYDRO_STDLIB` and the pure-Python modules vendored in Hydro's
-//! `stdlib/` seed that list), and a module compiled into the program resolves
-//! through the runtime registry.
+//! found on the live `sys.path` list (`HYDRO_SITE_PACKAGES`, the
+//! `VIRTUAL_ENV`/`CONDA_PREFIX` site directories and `PYTHONPATH`), and the
+//! pure-Python standard library vendored with Hydro (`stdlib/py`, optionally
+//! overridden by `HYDRO_STDLIB_DIR`) seeds that list. A module compiled into
+//! the program resolves through the runtime registry.
 //!
 //! A dotted name is resolved the way `_find_and_load` does it: the parent
 //! package's live `__path__` (which `pkgutil.extend_path`-style code may have

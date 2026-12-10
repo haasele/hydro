@@ -1,0 +1,39 @@
+--- a/http/cookiejar.py
++++ b/http/cookiejar.py
+@@ -1,3 +1,4 @@
++# Vendored from CPython 3.14.10 (Lib/http/cookiejar.py) -- PSF License 2; see stdlib/LICENSE.
+ r"""HTTP cookie handling for web clients.
+ 
+ This module has (now fairly distant) origins in Gisle Aas' Perl module
+@@ -974,6 +975,12 @@
+             _debug("   Set-Cookie2 without version attribute (%s=%s)",
+                    cookie.name, cookie.value)
+             return False
++        if cookie.version < 0:
++            # Neither the Netscape (version 0) nor the RFC 2965 (version > 0)
++            # rules would apply, so the domain checks would all be skipped.
++            _debug("   negative version attribute (%s=%s)",
++                   cookie.name, cookie.value)
++            return False
+         if cookie.version > 0 and not self.rfc2965:
+             _debug("   RFC 2965 cookies are switched off")
+             return False
+@@ -1114,6 +1121,9 @@
+         return True
+ 
+     def return_ok_version(self, cookie, request):
++        if cookie.version < 0:
++            _debug("   negative version attribute")
++            return False
+         if cookie.version > 0 and not self.rfc2965:
+             _debug("   RFC 2965 cookies are switched off")
+             return False
+@@ -1502,6 +1512,8 @@
+                 version = int(version)
+             except ValueError:
+                 return None  # invalid version, ignore cookie
++            if version < 0:
++                return None  # invalid version, ignore cookie
+         secure = standard.get("secure", False)
+         # (discard is also set if expires is Absent)
+         discard = standard.get("discard", False)

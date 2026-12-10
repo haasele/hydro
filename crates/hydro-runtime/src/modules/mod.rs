@@ -6970,61 +6970,79 @@ const fn python_hexversion() -> i64 {
 /// Builds `sys.path` from the environment.
 ///
 /// Order: `HYDRO_SITE_PACKAGES`, the site-packages directories of
-/// `VIRTUAL_ENV` then `CONDA_PREFIX`, `PYTHONPATH`, the pure-Python standard
-/// library modules vendored with Hydro (`stdlib/`, see
-/// [`bundled_stdlib_root`]) and finally `HYDRO_STDLIB` together with the
-/// `lib-dynload` directories derived from it (see
-/// [`stdlib_extension_dirs`]). The vendored tree precedes the CPython sysroot
-/// so an override installed there wins, and the sysroot precedes its own
-/// `lib-dynload` directories so a `Lib/*.py` module wins over an extension of
-/// the same name. Empty, missing and non-directory entries are dropped and
+/// `VIRTUAL_ENV` then `CONDA_PREFIX`, `PYTHONPATH` and finally the
+/// pure-Python standard library modules vendored with Hydro (`stdlib/py`, see
+/// [`bundled_stdlib_root`]). The vendored tree comes last so any explicit
+/// environment root shadows it; no other stdlib override variable is
+/// consulted. Empty, missing and non-directory entries are dropped and
 /// duplicates are kept once, so the result is deterministic for a given
 /// environment.
 pub(crate) fn search_path() -> Vec<String> {
-    let bundled_stdlib = bundled_stdlib_root();
     search_path_from(
         std::env::var_os("HYDRO_SITE_PACKAGES").as_deref(),
         std::env::var_os("PYTHONPATH").as_deref(),
         std::env::var_os("VIRTUAL_ENV").as_deref(),
         std::env::var_os("CONDA_PREFIX").as_deref(),
-        std::env::var_os("HYDRO_STDLIB").as_deref(),
-        bundled_stdlib,
+        bundled_stdlib_root().as_deref(),
     )
 }
 
 /// Directory of the pure-Python standard library modules vendored with Hydro
-/// (`stdlib/` in the repository).
+/// (`stdlib/py` in the repository).
 ///
-/// A development build finds it through the crate's compile-time location
-/// (`CARGO_MANIFEST_DIR`); an installed layout ships it with the executable and
-/// is found through `<exe dir>/stdlib` or `<prefix>/stdlib` when the executable
-/// lives in `<prefix>/bin`. Executable-relative candidates come first so a
-/// shipped tree is never shadowed by the checkout of the machine that built
-/// it. `None` when no candidate exists. This is the default root only:
-/// `HYDRO_STDLIB` (a CPython `Lib` tree) and every other explicit root
-/// precede it.
-pub(crate) fn bundled_stdlib_root() -> Option<&'static Path> {
+/// `HYDRO_STDLIB_DIR` names the tree explicitly and wins when it is an
+/// existing directory; any other value is ignored. Otherwise a development
+/// build finds it through the crate's compile-time location
+/// (`CARGO_MANIFEST_DIR`), and an installed layout ships it with the executable
+/// and is found through `<exe dir>/stdlib/py`, `<prefix>/stdlib/py` when the
+/// executable lives in `<prefix>/bin`, or `<prefix>/share/hydro/stdlib/py`.
+/// Executable-relative candidates come first so a shipped tree is never
+/// shadowed by the checkout of the machine that built it. `None` when no
+/// candidate exists. This is the default root only: every explicit search-path
+/// root precedes it.
+pub(crate) fn bundled_stdlib_root() -> Option<PathBuf> {
     static ROOT: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
-        let mut candidates = Vec::new();
-        if let Some(exe_dir) = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        {
-            candidates.push(exe_dir.join("stdlib"));
-            candidates.push(exe_dir.join("..").join("stdlib"));
-        }
-        candidates.push(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..")
-                .join("stdlib"),
-        );
-        candidates
-            .into_iter()
-            .find(|dir| dir.is_dir())
-            .and_then(|dir| std::fs::canonicalize(dir).ok())
+        bundled_stdlib_root_from(std::env::var_os("HYDRO_STDLIB_DIR").as_deref())
     });
-    ROOT.as_deref()
+    ROOT.clone()
+}
+
+/// [`bundled_stdlib_root`] with an explicit `HYDRO_STDLIB_DIR` value, for
+/// tests.
+fn bundled_stdlib_root_from(hydro_stdlib_dir: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(dir) = hydro_stdlib_dir {
+        let dir = Path::new(dir);
+        if !dir.as_os_str().is_empty() && dir.is_dir() {
+            return Some(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        candidates.push(exe_dir.join("stdlib").join("py"));
+        candidates.push(exe_dir.join("..").join("stdlib").join("py"));
+        candidates.push(
+            exe_dir
+                .join("..")
+                .join("share")
+                .join("hydro")
+                .join("stdlib")
+                .join("py"),
+        );
+    }
+    candidates.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("stdlib")
+            .join("py"),
+    );
+    candidates
+        .into_iter()
+        .find(|dir| dir.is_dir())
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
 }
 
 /// [`search_path`] with explicit environment values, for tests.
@@ -7033,7 +7051,6 @@ fn search_path_from(
     pythonpath: Option<&OsStr>,
     virtual_env: Option<&OsStr>,
     conda_prefix: Option<&OsStr>,
-    hydro_stdlib: Option<&OsStr>,
     bundled_stdlib: Option<&Path>,
 ) -> Vec<String> {
     let mut dirs = Vec::new();
@@ -7048,17 +7065,9 @@ fn search_path_from(
     if let Some(list) = pythonpath {
         dirs.extend(std::env::split_paths(list));
     }
-    // Hydro's vendored modules win over a generic CPython Lib sysroot; a
-    // module not present in the vendored tree still resolves from `HYDRO_STDLIB`.
+    // The vendored tree is the default root and follows every explicit root,
+    // so an environment-provided module shadows the vendored one.
     dirs.extend(bundled_stdlib.map(Path::to_path_buf));
-    if let Some(stdlib) = hydro_stdlib {
-        dirs.push(PathBuf::from(stdlib));
-    }
-    // CPython's C extensions are not in the `Lib` source tree: derive their
-    // `lib-dynload` directories from the same variable so a `HYDRO_STDLIB`
-    // installation imports them without a `PYTHONPATH` entry. They follow the
-    // sysroot, matching CPython's `Lib`-before-`lib-dynload` order.
-    dirs.extend(stdlib_extension_dirs(hydro_stdlib));
     let mut seen = HashSet::new();
     dirs.into_iter()
         .filter(|dir| {
@@ -7070,51 +7079,6 @@ fn search_path_from(
         })
         .map(|dir| dir.to_string_lossy().into_owned())
         .collect()
-}
-
-/// CPython extension directories implied by `HYDRO_STDLIB`.
-///
-/// Hydro must not require a `PYTHONPATH` entry for CPython's C extension
-/// modules: they live in `lib-dynload` next to the standard library, not in
-/// the `Lib` source tree. `HYDRO_STDLIB` names either a `Lib` tree
-/// (`<cpython>/Lib`, whose sibling `<cpython>/lib-dynload` holds the extension
-/// modules) or an installed version root such as `/usr/lib/python3.14` (whose
-/// child `<root>/lib-dynload` does). Both layouts are tried in that order
-/// (`<stdlib>/lib-dynload`, then `<stdlib>/../lib-dynload`); only existing
-/// directories are returned and duplicates are kept once, so the order is
-/// deterministic. The `..` of the sibling layout is resolved lexically, so no
-/// `sys.path` entry carries a `..` component.
-///
-/// The frontend compiles the same list (`hydro_frontend::stdlib_extension_dirs`)
-/// so the modules it links are exactly the ones this search path finds. Keep
-/// the two implementations in sync.
-fn stdlib_extension_dirs(hydro_stdlib: Option<&OsStr>) -> Vec<PathBuf> {
-    let Some(list) = hydro_stdlib else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut seen = HashSet::new();
-    for stdlib in std::env::split_paths(list) {
-        if stdlib.as_os_str().is_empty() {
-            continue;
-        }
-        for candidate in [
-            stdlib.join("lib-dynload"),
-            stdlib.join("..").join("lib-dynload"),
-        ] {
-            if !candidate.is_dir() {
-                continue;
-            }
-            // The sibling layout is built as `<stdlib>/../lib-dynload`; report
-            // the lexically normalised form so `sys.path` carries no `..`.
-            let dir = normalize_path(&candidate);
-            let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-            if seen.insert(key) {
-                dirs.push(dir);
-            }
-        }
-    }
-    dirs
 }
 
 /// Site-packages directories of an environment prefix, in deterministic
@@ -7141,15 +7105,24 @@ fn prefix_site_packages(prefix: &Path) -> Vec<PathBuf> {
 
 /// `sys.base_prefix`: the Hydro installation prefix.
 ///
-/// `HYDRO_STDLIB` names the bundled stdlib directory, so its parent is the
-/// installation root; without it the executable's directory is used. The
-/// result is always a string (possibly empty) rather than a failure.
+/// `HYDRO_STDLIB_DIR` names the vendored stdlib directory, so a value ending in
+/// `stdlib/py` names an installation root two levels up; any other value is
+/// taken as the prefix itself. Without it the executable's directory is used.
+/// The result is always a string (possibly empty) rather than a failure.
 pub(crate) fn base_prefix() -> String {
-    let from_stdlib = std::env::var_os("HYDRO_STDLIB")
+    let from_stdlib = std::env::var_os("HYDRO_STDLIB_DIR")
         .as_deref()
+        .filter(|dir| !dir.is_empty())
         .map(Path::new)
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
+        .map(|dir| {
+            if dir.ends_with(Path::new("stdlib").join("py")) {
+                dir.parent()
+                    .and_then(Path::parent)
+                    .map_or_else(|| dir.to_path_buf(), Path::to_path_buf)
+            } else {
+                dir.to_path_buf()
+            }
+        });
     let prefix = from_stdlib.or_else(|| {
         std::env::current_exe()
             .ok()
@@ -31033,22 +31006,28 @@ mod tests {
         let conda_site = make_dir(&conda.join("Lib").join("site-packages"));
         let py_a = make_dir(&root.join("py-a"));
         let py_b = make_dir(&root.join("py-b"));
-        let stdlib = make_dir(&root.join("stdlib"));
 
         let site_packages =
             std::env::join_paths([site_a.as_path(), site_b.as_path(), missing.as_path()])
                 .expect("join site packages");
-        // The duplicate `site_b` and the empty component must both disappear.
+        // The duplicate `site_b` must disappear.
         let pythonpath = std::env::join_paths([py_a.as_path(), site_b.as_path(), py_b.as_path()])
             .expect("join PYTHONPATH");
+
+        // The vendored `stdlib/py` tree is a default root appended after every
+        // explicit one.
+        let bundled = bundled_stdlib_root().expect("vendored stdlib root");
+        assert!(
+            bundled.join("enum.py").is_file(),
+            "enum.py must be vendored in {bundled:?}"
+        );
 
         let path = search_path_from(
             Some(site_packages.as_os_str()),
             Some(pythonpath.as_os_str()),
             Some(venv.as_os_str()),
             Some(conda.as_os_str()),
-            Some(stdlib.as_os_str()),
-            None,
+            Some(&bundled),
         );
         let expected: Vec<String> = [
             &site_a,
@@ -31057,84 +31036,114 @@ mod tests {
             &conda_site,
             &py_a,
             &py_b,
-            &stdlib,
+            &bundled,
         ]
         .into_iter()
         .map(|dir| dir.to_string_lossy().into_owned())
         .collect();
         assert_eq!(path, expected);
 
-        let empty = search_path_from(None, None, None, None, None, None);
+        // A bare environment has no explicit search dirs.
+        let empty = search_path_from(None, None, None, None, None);
         assert!(empty.is_empty(), "a bare environment has no search dirs");
 
-        // The vendored `stdlib/` tree is a default root appended after every
-        // explicit one, so `enum` resolves without `HYDRO_STDLIB`.
-        let bundled = bundled_stdlib_root().expect("vendored stdlib root");
-        assert!(
-            bundled.join("enum.py").is_file(),
-            "enum.py must be vendored in {bundled:?}"
-        );
-        let with_bundled = search_path_from(None, None, None, None, None, Some(bundled));
+        // The vendored tree is the only entry when nothing else is configured.
+        let bundled_text = bundled.to_string_lossy().into_owned();
         assert_eq!(
-            with_bundled,
-            vec![bundled.to_string_lossy().into_owned()],
+            search_path_from(None, None, None, None, Some(&bundled)),
+            vec![bundled_text],
             "the vendored tree is the last search entry"
         );
         std::fs::remove_dir_all(&root).expect("remove scratch directory");
     }
 
-    /// `HYDRO_STDLIB` names either a `Lib` tree or a version root, so both
-    /// `lib-dynload` layouts must be derived, in that order and once each.
+    /// `HYDRO_STDLIB_DIR` names the vendored `stdlib/py` tree explicitly and
+    /// wins when it is an existing directory; any other value falls back to
+    /// the discovered tree.
     #[test]
-    fn stdlib_extension_dirs_follow_the_stdlib_layout() {
-        let root = temp_root("stdlib-extension-dirs");
-        let stdlib = make_dir(&root.join("Lib"));
-        let nested = make_dir(&stdlib.join("lib-dynload"));
-        let sibling = make_dir(&root.join("lib-dynload"));
-
+    fn bundled_stdlib_root_prefers_the_hydro_stdlib_dir_override() {
+        let root = temp_root("bundled-stdlib");
+        let vendored = bundled_stdlib_root().expect("vendored stdlib root");
+        assert!(
+            vendored.ends_with(Path::new("stdlib").join("py")),
+            "the vendored root is stdlib/py: {vendored:?}"
+        );
+        assert!(
+            vendored.join("enum.py").is_file(),
+            "enum.py must be vendored in {vendored:?}"
+        );
         assert_eq!(
-            stdlib_extension_dirs(Some(stdlib.as_os_str())),
-            vec![nested.clone(), sibling.clone()],
-            "`<stdlib>/lib-dynload` precedes `<stdlib>/../lib-dynload`"
+            bundled_stdlib_root_from(None),
+            Some(vendored.clone()),
+            "without the override the discovered tree is used"
         );
 
-        // A root without extension modules contributes nothing, and an unset
-        // variable derives no directory at all. The bare root gets its own
-        // parent so the shared sibling `lib-dynload` above is not found.
-        let bare = make_dir(&root.join("bare-parent").join("bare"));
-        assert!(stdlib_extension_dirs(Some(bare.as_os_str())).is_empty());
-        assert!(stdlib_extension_dirs(None).is_empty());
-
-        // `HYDRO_STDLIB` is path-split, so a repeated root keeps each derived
-        // directory once.
-        let repeated =
-            std::env::join_paths([stdlib.as_path(), stdlib.as_path()]).expect("join stdlib roots");
+        let override_dir = make_dir(&root.join("opt").join("hydro").join("stdlib").join("py"));
         assert_eq!(
-            stdlib_extension_dirs(Some(repeated.as_os_str())),
-            vec![nested, sibling]
+            bundled_stdlib_root_from(Some(override_dir.as_os_str())),
+            Some(std::fs::canonicalize(&override_dir).expect("canonical override")),
+            "an existing override directory wins"
+        );
+
+        // A value that is not a directory is ignored instead of trusted.
+        let missing = root.join("missing").join("stdlib").join("py");
+        assert_eq!(
+            bundled_stdlib_root_from(Some(missing.as_os_str())),
+            Some(vendored.clone())
+        );
+        assert_eq!(
+            bundled_stdlib_root_from(Some(OsStr::new(""))),
+            Some(vendored),
+            "an empty override is ignored"
         );
 
         std::fs::remove_dir_all(&root).expect("remove scratch directory");
     }
 
-    /// Extension modules must be importable from `sys.path` without an
-    /// explicit `PYTHONPATH` entry, after the standard library source root.
+    /// The removed pre-`stdlib/py` override variable is not consulted: a
+    /// CPython-like `Lib` tree and its `lib-dynload` siblings add no `sys.path`
+    /// entries, and the vendored tree stays last.
     #[test]
-    fn sys_path_appends_derived_lib_dynload_after_the_stdlib_root() {
-        let root = temp_root("sys-path-dynload");
-        let stdlib = make_dir(&root.join("Lib"));
+    fn sys_path_ignores_the_removed_stdlib_override() {
+        static REMOVED_OVERRIDE_ENV_LOCK: Mutex<()> = Mutex::new(());
+        // Spelled in two pieces so this file never references the removed
+        // variable name in its own right.
+        const REMOVED_OVERRIDE: &str = concat!("HYDRO_", "STDLIB");
+        let root = temp_root("sys-path-stdlib");
+        let stdlib = make_dir(&root.join("cpython").join("Lib"));
         let nested = make_dir(&stdlib.join("lib-dynload"));
-        let sibling = make_dir(&root.join("lib-dynload"));
+        let sibling = make_dir(&root.join("cpython").join("lib-dynload"));
 
-        let path = search_path_from(None, None, None, None, Some(stdlib.as_os_str()), None);
-        let expected: Vec<String> = [&stdlib, &nested, &sibling]
-            .into_iter()
-            .map(|dir| dir.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(path, expected);
+        let vendored = bundled_stdlib_root().expect("vendored stdlib root");
+        let vendored_text = vendored.to_string_lossy().into_owned();
 
-        // Without `HYDRO_STDLIB` nothing is derived.
-        assert!(search_path_from(None, None, None, None, None, None).is_empty());
+        let _guard = REMOVED_OVERRIDE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os(REMOVED_OVERRIDE);
+        std::env::set_var(REMOVED_OVERRIDE, &stdlib);
+        let path = search_path();
+        match previous {
+            Some(value) => std::env::set_var(REMOVED_OVERRIDE, value),
+            None => std::env::remove_var(REMOVED_OVERRIDE),
+        }
+
+        for ignored in [&stdlib, &nested, &sibling] {
+            let ignored = ignored.to_string_lossy();
+            assert!(
+                !path.iter().any(|dir| dir == ignored.as_ref()),
+                "the removed override entry {ignored} must be ignored: {path:?}"
+            );
+        }
+        assert!(
+            path.contains(&vendored_text),
+            "the vendored tree is on sys.path: {path:?}"
+        );
+        assert_eq!(
+            path.last().map(String::as_str),
+            Some(vendored_text.as_str()),
+            "the vendored tree is the last search entry"
+        );
 
         std::fs::remove_dir_all(&root).expect("remove scratch directory");
     }

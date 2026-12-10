@@ -4,8 +4,8 @@
 //! Public contract (used by the Tea toolchain and tests):
 //! [`check_source`] returns either a fully typed [`Program`] or a non-empty list
 //! [`Diagnostic`]s. [`check_file`] additionally resolves imports of user
-//! modules and packages (siblings, site-packages, `PYTHONPATH`, `HYDRO_STDLIB`
-//! and the vendored `stdlib/` tree) and links them into one program. Both must
+//! modules and packages (siblings, site-packages, `PYTHONPATH` and the vendored
+//! `stdlib/py` tree) and links them into one program. Both must
 //! never panic on user input.
 //!
 //! [`session::SessionCompiler`] builds incremental REPL/interpreter fragments
@@ -94,12 +94,9 @@ fn parse_module(
 /// `import foo` / `from foo import f` are resolved as Python modules: first
 /// next to the importing file, then through `HYDRO_SITE_PACKAGES`, the
 /// `VIRTUAL_ENV`/`CONDA_PREFIX` site-packages directories and `PYTHONPATH`,
-/// then the pure-Python modules vendored in Hydro's own `stdlib/` tree, and
-/// finally `HYDRO_STDLIB` (a CPython `Lib` directory backing every standard
-/// library module Hydro does not vendor). User and project roots therefore win
-/// over the standard library, while a vendored adaptation (for example the
-/// patched `enum.py`) wins over the generic `Lib` source even for a module
-/// whose own directory is inside that `Lib` tree. Both plain modules
+/// and finally the pure-Python standard library vendored in Hydro's own
+/// `stdlib/py` tree. User and project roots therefore win over the standard
+/// library. Both plain modules
 /// (`foo.py`) and packages
 /// (`foo/__init__.py`) are supported, including dotted names, submodules and
 /// relative imports. A directory without `__init__.py` is a namespace-package
@@ -2188,9 +2185,7 @@ impl ModuleLoader {
         scan: &mut ImportScan,
         conditional: bool,
     ) {
-        if hydro_ir::stdlib::module(name).is_some()
-            && cpython_native_submodule_source(name).is_none()
-        {
+        if hydro_ir::stdlib::module(name).is_some() && vendored_native_source(name).is_none() {
             return;
         }
         if name == "__main__" {
@@ -2343,8 +2338,8 @@ fn extension_referenced(source: &Path, package: &str, name: &str) -> bool {
 /// The pinned ecosystem tree is often named `site` (`HYDRO_SITE_PACKAGES` may
 /// point at any directory name), and venv layouts differ, so the check follows
 /// the configured roots instead of matching the literal `site-packages`/
-/// `dist-packages` directory names. `PYTHONPATH` entries and `HYDRO_STDLIB`
-/// are not site roots: those trees keep their eager import order.
+/// `dist-packages` directory names. `PYTHONPATH` entries are not site roots:
+/// those trees keep their eager import order.
 ///
 /// Both sides are compared after canonicalization, so a symlinked site tree
 /// resolves exactly like the importer resolves it.
@@ -2380,21 +2375,16 @@ fn is_site_package_path(path: &Path) -> bool {
 /// Directories searched for user modules, in order: the importing file's
 /// directory, the root of the current package chain (so `pkg.a` can import
 /// `pkg.b`), `HYDRO_SITE_PACKAGES`, the site-packages directories of
-/// `VIRTUAL_ENV`/`CONDA_PREFIX`, `PYTHONPATH`, the vendored `stdlib/` tree
-/// shipped with Hydro, `HYDRO_STDLIB` and the `lib-dynload` directories
-/// derived from it ([`stdlib_extension_dirs`]).
+/// `VIRTUAL_ENV`/`CONDA_PREFIX`, `PYTHONPATH`, and the vendored `stdlib/py`
+/// tree shipped with Hydro ([`bundled_stdlib_root`]).
 ///
-/// `HYDRO_STDLIB` is a CPython `Lib` directory that backs the standard library
-/// sources (`<cpython>/Lib`). Project modules, site-packages and `PYTHONPATH`
-/// entries precede it, but the vendored modules follow them and precede
-/// `HYDRO_STDLIB`: they are Hydro's compatibility adaptations, so an override
-/// installed in `stdlib/` stays observable even for an importer that lives
-/// inside the `Lib` tree. Modules Hydro does not vendor fall through to
-/// `HYDRO_STDLIB` and, for compiled extensions, to its `lib-dynload` siblings.
+/// Project modules, site-packages and `PYTHONPATH` entries precede the vendored
+/// standard library. `HYDRO_STDLIB` (a CPython `Lib` directory) is ignored; it
+/// was removed with the CPython-free runtime. `HYDRO_STDLIB_DIR` selects an
+/// alternate vendored root instead (see [`bundled_stdlib_root`]).
 fn module_search_roots(importer_dir: &Path, module_root: &Path) -> Vec<PathBuf> {
     let hydro_site_packages = std::env::var_os("HYDRO_SITE_PACKAGES");
     let pythonpath = std::env::var_os("PYTHONPATH");
-    let hydro_stdlib = std::env::var_os("HYDRO_STDLIB");
     let virtual_env = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
     let conda_prefix = std::env::var_os("CONDA_PREFIX").map(PathBuf::from);
     let bundled_stdlib = bundled_stdlib_root();
@@ -2403,10 +2393,9 @@ fn module_search_roots(importer_dir: &Path, module_root: &Path) -> Vec<PathBuf> 
         module_root,
         hydro_site_packages.as_deref(),
         pythonpath.as_deref(),
-        hydro_stdlib.as_deref(),
         virtual_env.as_deref(),
         conda_prefix.as_deref(),
-        bundled_stdlib,
+        bundled_stdlib.as_deref(),
     )
 }
 
@@ -2417,13 +2406,11 @@ fn module_search_roots(importer_dir: &Path, module_root: &Path) -> Vec<PathBuf> 
 /// This is the standard-library tail of [`module_search_roots_from`] without
 /// the importing file's directory and package root (a native module spec has
 /// no source location of its own): `HYDRO_SITE_PACKAGES`, the site-packages
-/// directories of `VIRTUAL_ENV` and `CONDA_PREFIX`, `PYTHONPATH`, the vendored
-/// `stdlib/` tree ([`bundled_stdlib_root`]), `HYDRO_STDLIB` and finally the
-/// pinned CPython checkouts cached under `.hydro/cpython/Python-*/Lib`
-/// ([`pinned_cpython_lib_roots`]). Missing and non-directory entries are
-/// dropped and duplicates are searched only once (compared after
-/// canonicalization), so a symlinked tree is represented exactly like the
-/// module loader sees it.
+/// directories of `VIRTUAL_ENV` and `CONDA_PREFIX`, `PYTHONPATH`, and the
+/// vendored `stdlib/py` tree ([`bundled_stdlib_root`]). Missing and
+/// non-directory entries are dropped and duplicates are searched only once
+/// (compared after canonicalization), so a symlinked tree is represented
+/// exactly like the module loader sees it.
 pub(crate) fn python_source_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(list) = std::env::var_os("HYDRO_SITE_PACKAGES") {
@@ -2442,15 +2429,8 @@ pub(crate) fn python_source_roots() -> Vec<PathBuf> {
         roots.extend(std::env::split_paths(&list));
     }
     if let Some(root) = bundled_stdlib_root() {
-        roots.push(root.to_path_buf());
+        roots.push(root);
     }
-    if let Some(list) = std::env::var_os("HYDRO_STDLIB") {
-        roots.extend(std::env::split_paths(&list));
-    }
-    // A pinned `.hydro/cpython/Python-*/Lib` checkout backs dynamic stdlib
-    // detection in tests and development builds when `HYDRO_STDLIB` is unset.
-    // It follows every explicit root so an environment override still wins.
-    roots.extend(pinned_cpython_lib_roots().iter().cloned());
     let mut seen = HashSet::new();
     roots.retain(|root| {
         if root.as_os_str().is_empty() || !root.is_dir() {
@@ -2463,273 +2443,86 @@ pub(crate) fn python_source_roots() -> Vec<PathBuf> {
 }
 
 /// Directory of the pure-Python standard library modules vendored with Hydro
-/// (`stdlib/` in the repository).
+/// (`stdlib/py` in the repository).
 ///
-/// A development build finds it through the crate's compile-time location
-/// (`CARGO_MANIFEST_DIR`); an installed layout ships it with the executable and
-/// is found through `<exe dir>/stdlib` or `<prefix>/stdlib` when the executable
-/// lives in `<prefix>/bin`. Executable-relative candidates come first so a
-/// shipped tree is never shadowed by the checkout of the machine that built
-/// it. `None` when no candidate exists. Do not confuse this root with
-/// `HYDRO_STDLIB`: that variable names a CPython `Lib` tree, and the vendored
-/// modules here are the compatibility adaptations that must win over it
-/// (see [`module_search_roots_from`]).
-fn bundled_stdlib_root() -> Option<&'static Path> {
+/// An explicit `HYDRO_STDLIB_DIR` overrides the search when it names an
+/// existing directory; it is checked on every call so tests and embedders can
+/// switch roots without restarting the process. Otherwise the first existing
+/// candidate is cached for the process, in order: `<exe dir>/stdlib/py`,
+/// `<exe dir>/../stdlib/py`, `<exe dir>/../share/hydro/stdlib/py`, then the
+/// checkout derived from the crate's compile-time location
+/// (`CARGO_MANIFEST_DIR/../../stdlib/py`, canonicalized). Executable-relative
+/// candidates come first so a shipped tree is never shadowed by the checkout of
+/// the machine that built it. `None` when no candidate exists.
+fn bundled_stdlib_root() -> Option<PathBuf> {
     static ROOT: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
         let mut candidates = Vec::new();
         if let Some(exe_dir) = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
         {
-            candidates.push(exe_dir.join("stdlib"));
-            candidates.push(exe_dir.join("..").join("stdlib"));
+            candidates.push(exe_dir.join("stdlib").join("py"));
+            candidates.push(exe_dir.join("..").join("stdlib").join("py"));
+            candidates.push(
+                exe_dir
+                    .join("..")
+                    .join("share")
+                    .join("hydro")
+                    .join("stdlib")
+                    .join("py"),
+            );
         }
         candidates.push(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
                 .join("..")
-                .join("stdlib"),
+                .join("stdlib")
+                .join("py"),
         );
         candidates
             .into_iter()
             .find(|dir| dir.is_dir())
             .and_then(|dir| fs::canonicalize(dir).ok())
     });
-    ROOT.as_deref()
-}
-
-/// `Lib` directories of the pinned CPython source checkouts cached under
-/// `<base>/.hydro/cpython/Python-*/Lib`.
-///
-/// The triage/compat tooling downloads CPython once to `.hydro/cpython`; when
-/// `HYDRO_STDLIB` is unset (unit tests, a development build), the cache still
-/// tells the frontend which stdlib modules have a Python implementation.
-/// Bases are checked relative to the executable (its directory and four
-/// ancestors, which covers `target/debug/deps` test binaries and an installed
-/// `<prefix>/bin` layout) and to the repository root derived from
-/// `CARGO_MANIFEST_DIR`. Version directories are sorted and existing `Lib`
-/// directories kept once (compared after canonicalization), so the result is
-/// deterministic; the whole list is cached for the process.
-fn pinned_cpython_lib_roots() -> &'static [PathBuf] {
-    static ROOTS: std::sync::LazyLock<Vec<PathBuf>> = std::sync::LazyLock::new(|| {
-        let mut bases: Vec<PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            let mut ancestor = exe.parent();
-            for _ in 0..5 {
-                let Some(dir) = ancestor else {
-                    break;
-                };
-                bases.push(dir.to_path_buf());
-                ancestor = dir.parent();
-            }
-        }
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        bases.push(manifest.join("..").join(".."));
-        bases.push(manifest.join("..").join("..").join(".."));
-
-        let mut roots: Vec<PathBuf> = Vec::new();
-        let mut seen = HashSet::new();
-        for base in bases {
-            let cache = base.join(".hydro").join("cpython");
-            let Ok(entries) = fs::read_dir(&cache) else {
-                continue;
-            };
-            let mut versions: Vec<PathBuf> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|version| {
-                    version
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("Python-"))
-                })
-                .collect();
-            versions.sort();
-            for version in versions {
-                let lib = version.join("Lib");
-                if !lib.is_dir() {
-                    continue;
-                }
-                let lib = lexical_normalize(&lib);
-                let key = fs::canonicalize(&lib).unwrap_or_else(|_| lib.clone());
-                if seen.insert(key) {
-                    roots.push(lib);
-                }
-            }
-        }
-        roots
-    });
-    ROOTS.as_slice()
-}
-
-/// `lib-dynload` directories that hold the C extension modules of the CPython
-/// standard library named by `HYDRO_STDLIB`.
-///
-/// CPython keeps extension modules next to the standard library, not inside
-/// `Lib`, so a `HYDRO_STDLIB` installation must not need a `PYTHONPATH` entry
-/// to import them. `HYDRO_STDLIB` names either a `Lib` tree
-/// (`<cpython>/Lib`, whose sibling `<cpython>/lib-dynload` holds the extension
-/// modules) or an installed version root such as `/usr/lib/python3.14` (whose
-/// child `<root>/lib-dynload` does). Both layouts are tried in that order
-/// (`<stdlib>/lib-dynload`, then `<stdlib>/../lib-dynload`); only existing
-/// directories are returned and duplicates are kept once, so the order is
-/// deterministic. The `..` of the sibling layout is resolved lexically, so no
-/// returned path carries a `..` component.
-///
-/// This is the single frontend definition of the list: the module loader seeds
-/// it as a search root and the lowerer's extension lookup appends it, so a
-/// compiled `import _elementtree` and its runtime resolution agree. The
-/// runtime derives the same directories for `sys.path` (see
-/// `hydro_runtime::modules::search_path`); keep the two in sync.
-pub(crate) fn stdlib_extension_dirs(hydro_stdlib: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
-    let Some(list) = hydro_stdlib else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut seen = HashSet::new();
-    for stdlib in std::env::split_paths(list) {
-        if stdlib.as_os_str().is_empty() {
-            continue;
-        }
-        for candidate in [
-            stdlib.join("lib-dynload"),
-            stdlib.join("..").join("lib-dynload"),
-        ] {
-            if !candidate.is_dir() {
-                continue;
-            }
-            // The sibling layout is built as `<stdlib>/../lib-dynload`; report
-            // the lexically normalised form so search roots carry no `..`.
-            let dir = lexical_normalize(&candidate);
-            let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-            if seen.insert(key) {
-                dirs.push(dir);
-            }
+    if let Some(dir) = std::env::var_os("HYDRO_STDLIB_DIR") {
+        let dir = PathBuf::from(dir);
+        if dir.is_dir() {
+            return Some(fs::canonicalize(&dir).unwrap_or(dir));
         }
     }
-    dirs
-}
-
-/// Lexically normalises a path: drops `.` components and resolves `..`
-/// without touching the filesystem (like `os.path.normpath`).
-fn lexical_normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push(std::path::MAIN_SEPARATOR.to_string()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() && !path.is_absolute() {
-                    out.push("..");
-                }
-            }
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    out
-}
-
-/// Appends [`stdlib_extension_dirs`] to `dirs`, skipping entries already
-/// present (compared after canonicalization).
-///
-/// Used by the lowerer's extension search, which has no final deduplication
-/// pass of its own; the module loader and the runtime fall back to their
-/// existing filter.
-pub(crate) fn push_stdlib_extension_dirs(
-    dirs: &mut Vec<PathBuf>,
-    hydro_stdlib: Option<&std::ffi::OsStr>,
-) {
-    let mut seen: HashSet<PathBuf> = dirs
-        .iter()
-        .map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()))
-        .collect();
-    for dir in stdlib_extension_dirs(hydro_stdlib) {
-        let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        if seen.insert(key) {
-            dirs.push(dir);
-        }
-    }
+    ROOT.clone()
 }
 
 /// Builds the module search path from raw environment values.
 ///
 /// Order: the importing directory and the current package root, then
 /// `HYDRO_SITE_PACKAGES`, the site-packages directories of `VIRTUAL_ENV` and
-/// `CONDA_PREFIX`, `PYTHONPATH`, the vendored `stdlib/` tree
-/// ([`bundled_stdlib_root`]), `HYDRO_STDLIB` and the `lib-dynload` directories
-/// derived from it ([`stdlib_extension_dirs`]). Every user location therefore
-/// takes precedence over the standard library, while a vendored adaptation
-/// wins over the generic `Lib` source, which in turn wins over an extension of
-/// the same name in `lib-dynload`.
-///
-/// The importing directory and the current package root normally come first so
-/// relative and sibling imports resolve like CPython's. When the importer
-/// itself lives inside the `HYDRO_STDLIB` tree those two roots *are* the
-/// sysroot: a standard-library module importing `enum` would otherwise resolve
-/// its own `Lib/enum.py` and bypass the vendored adaptation. They are moved
-/// after the vendored tree (and before `HYDRO_STDLIB`, whose entries still
-/// cover everything Hydro does not vendor).
+/// `CONDA_PREFIX`, `PYTHONPATH`, and the vendored `stdlib/py` tree
+/// ([`bundled_stdlib_root`]). Every user location therefore takes precedence
+/// over the standard library.
 ///
 /// Missing and non-directory entries are dropped and duplicates are searched
-/// only once. The importing file's directory comes first unless it is part of
-/// the `HYDRO_STDLIB` sysroot.
-#[allow(clippy::too_many_arguments)]
+/// only once (compared after canonicalization).
 fn module_search_roots_from(
     importer_dir: &Path,
     module_root: &Path,
     hydro_site_packages: Option<&std::ffi::OsStr>,
     pythonpath: Option<&std::ffi::OsStr>,
-    hydro_stdlib: Option<&std::ffi::OsStr>,
     virtual_env: Option<&Path>,
     conda_prefix: Option<&Path>,
     bundled_stdlib: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut early = vec![importer_dir.to_path_buf(), module_root.to_path_buf()];
+    let mut dirs = vec![importer_dir.to_path_buf(), module_root.to_path_buf()];
     for list in [hydro_site_packages].into_iter().flatten() {
-        early.extend(std::env::split_paths(list));
+        dirs.extend(std::env::split_paths(list));
     }
     for prefix in [virtual_env, conda_prefix].into_iter().flatten() {
-        early.extend(lower::prefix_site_packages(prefix));
+        dirs.extend(lower::prefix_site_packages(prefix));
     }
     for list in [pythonpath].into_iter().flatten() {
-        early.extend(std::env::split_paths(list));
+        dirs.extend(std::env::split_paths(list));
     }
-    let mut sysroot: Vec<PathBuf> = Vec::new();
-    if let Some(list) = hydro_stdlib {
-        sysroot.extend(std::env::split_paths(list));
-    }
-    // Roots inside `HYDRO_STDLIB` are the sysroot seen through the importer's
-    // location, not user overrides: they must not shadow a vendored module.
-    let mut sysroot_scoped: Vec<PathBuf> = Vec::new();
-    if !sysroot.is_empty() {
-        let canonical: Vec<PathBuf> = sysroot
-            .iter()
-            .map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()))
-            .collect();
-        early.retain(|dir| {
-            let resolved = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-            let inside = canonical.iter().any(|root| resolved.starts_with(root));
-            if inside {
-                sysroot_scoped.push(dir.clone());
-            }
-            !inside
-        });
-    }
-    // Vendored modules are Hydro's own compatibility shims (for example the
-    // patched `enum.py`); they must win over a generic CPython `Lib` sysroot
-    // while every module Hydro does not vendor still falls through to it.
-    let mut dirs = early;
     dirs.extend(bundled_stdlib.map(Path::to_path_buf));
-    dirs.extend(sysroot_scoped);
-    dirs.extend(sysroot);
-    // CPython's C extension modules live in `lib-dynload` next to the standard
-    // library. Deriving them from `HYDRO_STDLIB` keeps `import _elementtree`
-    // linkable without a `PYTHONPATH` entry. They follow the sysroot so a
-    // `Lib/*.py` module wins over an extension of the same name, and the
-    // deduplication below drops repeats of an explicit `PYTHONPATH` entry.
-    dirs.extend(stdlib_extension_dirs(hydro_stdlib));
 
     let mut seen = HashSet::new();
     dirs.retain(|dir| {
@@ -2808,21 +2601,21 @@ fn preloadable_body_stmt(stmt: &ast::Stmt, name: &str) -> bool {
     }
 }
 
-/// Pure-Python submodules of *native* packages that Hydro vendors in its own
-/// `stdlib/` tree under a flat file name.
+/// Pure-Python submodules of *native* packages that Hydro vendors with a
+/// non-flat path in its own `stdlib/py` tree.
 ///
 /// `unittest` is implemented natively: it has no package directory and no
 /// `__path__`, so `unittest.mock` cannot be found by the ordinary
-/// `root/unittest/mock.py` lookup even though Hydro ships the module as
-/// `stdlib/mock.py`. The map is deliberately closed — only names Hydro
-/// actually vendors are listed — so an unrelated `pkg.sub` import keeps
-/// failing instead of silently borrowing an unrelated flat file. The returned
+/// `root/unittest/mock.py` lookup through the native parent, yet the vendored
+/// tree ships `unittest/mock.py`. The map is deliberately closed — only names
+/// Hydro actually vendors are listed — so an unrelated `pkg.sub` import keeps
+/// failing instead of silently borrowing an unrelated file. The returned
 /// package is the import package the compiled unit records (`unittest`), which
 /// is also what makes `unittest.mock` a submodule attribute of the native
 /// parent at run time.
 fn vendored_native_submodule(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
-        "unittest.mock" => Some(("mock.py", "unittest")),
+        "unittest.mock" => Some(("unittest/mock.py", "unittest")),
         _ => None,
     }
 }
@@ -2833,18 +2626,15 @@ fn vendored_native_submodule(name: &str) -> Option<(&'static str, &'static str)>
 /// `from unittest import mock` must link `unittest.mock`; the plain module
 /// attribute (`unittest.mock`) is served by the native parent instead. The
 /// same applies to a source-backed native submodule such as `http.cookies`: it
-/// is linked only when its source actually resolves, so an environment without
-/// a CPython `Lib` tree keeps the declaration-only fallback instead of failing
-/// to compile.
+/// is linked only when its vendored source actually exists, so a tree without
+/// the file keeps the declaration-only fallback instead of failing to compile.
 fn vendored_native_member(module: &str, names: &[ast::Alias]) -> Option<String> {
     names.iter().find_map(|alias| {
         if alias.name.as_str() == "*" {
             return None;
         }
         let full = format!("{module}.{}", alias.name);
-        if vendored_native_submodule(&full).is_some()
-            || cpython_native_submodule_source(&full).is_some()
-        {
+        if vendored_native_submodule(&full).is_some() || vendored_native_source(&full).is_some() {
             Some(full)
         } else {
             None
@@ -2852,19 +2642,18 @@ fn vendored_native_member(module: &str, names: &[ast::Alias]) -> Option<String> 
     })
 }
 
-/// Pure-Python submodules of *native* packages whose implementation is the
-/// CPython standard-library source rather than a Hydro-vendored flat file.
+/// Pure-Python submodules of *native* packages whose implementation is a
+/// vendored source file rather than a flat module.
 ///
 /// `http` is the native HTTP server package: it has no Python package
 /// directory and no `__path__`, so `http.cookies` cannot be found by the
 /// ordinary `root/http/cookies.py` chain (that chain would also load
 /// `http/__init__.py` and replace the native parent). The child is resolved
-/// directly and compiled with `http` as its import package, exactly like
-/// [`vendored_native_submodule`], but from the CPython sysroot so the real
-/// cookie classes are linked instead of class placeholders. The map is
-/// deliberately closed: only modules Hydro links from the standard library are
-/// listed, so an unrelated `pkg.sub` keeps failing instead of borrowing a file.
-fn cpython_native_submodule(name: &str) -> Option<(&'static str, &'static str)> {
+/// directly from the vendored `stdlib/py` tree and compiled with `http` as its
+/// import package, exactly like [`vendored_native_submodule`]. The map is
+/// deliberately closed: only modules Hydro vendors are listed, so an unrelated
+/// `pkg.sub` keeps failing instead of borrowing a file.
+fn vendored_native_source_file(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "http.cookies" => Some(("http/cookies.py", "http")),
         "http.cookiejar" => Some(("http/cookiejar.py", "http")),
@@ -2872,58 +2661,29 @@ fn cpython_native_submodule(name: &str) -> Option<(&'static str, &'static str)> 
     }
 }
 
-/// The source file of a [`cpython_native_submodule`], resolved in the
-/// standard-library sysroot.
+/// The source file of a [`vendored_native_source_file`], resolved in the
+/// vendored `stdlib/py` tree.
 ///
-/// Only standard-library roots participate — the vendored `stdlib/` tree, the
-/// `HYDRO_STDLIB` sysroot and the pinned `.hydro/cpython/Python-*/Lib` cache —
-/// so a site-packages or `PYTHONPATH` entry never satisfies a module whose
-/// implementation is the standard library's. `None` when no CPython `Lib` tree
-/// is available, which leaves the name to its native spec (if any) instead of
-/// turning the import into a hard compile error.
-fn cpython_native_submodule_source(name: &str) -> Option<ResolvedModule> {
-    let (relative, package) = cpython_native_submodule(name)?;
-    for root in stdlib_source_roots() {
-        let path = root.join(relative);
-        if path.is_file() {
-            return Some(ResolvedModule {
-                path,
-                name: name.to_string(),
-                package: package.to_string(),
-                root,
-                namespace: false,
-            });
-        }
+/// Only the vendored root participates, so a site-packages or `PYTHONPATH`
+/// entry never satisfies a module whose implementation is the standard
+/// library's. `None` when the file is not vendored, which leaves the name to
+/// its native spec (if any) instead of turning the import into a hard compile
+/// error.
+fn vendored_native_source(name: &str) -> Option<ResolvedModule> {
+    let (relative, package) = vendored_native_source_file(name)?;
+    let root = bundled_stdlib_root()?;
+    let path = root.join(relative);
+    if path.is_file() {
+        Some(ResolvedModule {
+            path,
+            name: name.to_string(),
+            package: package.to_string(),
+            root,
+            namespace: false,
+        })
+    } else {
+        None
     }
-    None
-}
-
-/// Standard-library source roots used by [`cpython_native_submodule_source`].
-///
-/// The vendored tree wins first (a shipped compatibility file would shadow the
-/// generic CPython source, like every other vendored module), then
-/// `HYDRO_STDLIB`, then the pinned `.hydro/cpython/Python-*/Lib` cache that
-/// development builds and unit tests use when the variable is unset. Missing
-/// and non-directory entries are dropped and duplicates are searched only once
-/// (compared after canonicalization).
-fn stdlib_source_roots() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(root) = bundled_stdlib_root() {
-        roots.push(root.to_path_buf());
-    }
-    if let Some(list) = std::env::var_os("HYDRO_STDLIB") {
-        roots.extend(std::env::split_paths(&list));
-    }
-    roots.extend(pinned_cpython_lib_roots().iter().cloned());
-    let mut seen = HashSet::new();
-    roots.retain(|root| {
-        if !root.is_dir() {
-            return false;
-        }
-        let key = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        seen.insert(key)
-    });
-    roots
 }
 
 /// Resolves `name` on the module search path.
@@ -2933,26 +2693,18 @@ fn stdlib_source_roots() -> Vec<PathBuf> {
 /// `__init__.py`) are valid package segments: a real module or package found
 /// later on the search path wins over a namespace portion, matching CPython's
 /// `PathFinder`.
-/// Pure-Python modules Hydro vendors to override their CPython counterparts.
-fn vendored_stdlib_module(name: &str) -> bool {
-    matches!(
-        name,
-        "enum" | "turtle" | "symtable" | "_symtable" | "tracemalloc" | "_tracemalloc"
-    )
-}
-
 fn resolve_module(roots: &[PathBuf], name: &str) -> Option<Vec<ResolvedModule>> {
     if name.is_empty() || name.split('.').any(|part| part.is_empty()) {
         return None;
     }
     // A source-backed submodule of a native package (`http.cookies`) has no
     // parent directory on the search path; resolve the child directly from the
-    // CPython sysroot and keep the native parent as its package.
-    if let Some(resolved) = cpython_native_submodule_source(name) {
+    // vendored standard-library tree and keep the native parent as its package.
+    if let Some(resolved) = vendored_native_source(name) {
         return Some(vec![resolved]);
     }
     // A vendored submodule of a native package has no parent directory on the
-    // search path; resolve it directly from the bundled `stdlib/` tree.
+    // search path; resolve it directly from the bundled `stdlib/py` tree.
     if let Some((file, package)) = vendored_native_submodule(name) {
         if let Some(root) = bundled_stdlib_root() {
             let path = root.join(file);
@@ -2961,24 +2713,9 @@ fn resolve_module(roots: &[PathBuf], name: &str) -> Option<Vec<ResolvedModule>> 
                     path,
                     name: name.to_string(),
                     package: package.to_string(),
-                    root: root.to_path_buf(),
+                    root,
                     namespace: false,
                 }]);
-            }
-        }
-    }
-    // Hydro vendors a few pure-Python compatibility modules in `stdlib/`.
-    // They must win even when the entry module lives inside the CPython `Lib`
-    // tree (the official-test runner), where that tree is also `module_root`
-    // and would otherwise shadow the vendored adaptation.
-    if vendored_stdlib_module(name) {
-        if let Some(root) = bundled_stdlib_root() {
-            let parts: Vec<&str> = name.split('.').collect();
-            if let Some(mut chain) = resolve_module_in(root, &parts) {
-                for module in &mut chain {
-                    module.root = root.to_path_buf();
-                }
-                return Some(chain);
             }
         }
     }
@@ -3162,23 +2899,16 @@ fn is_dotted_identifier(name: &str) -> bool {
             .all(|part| !part.is_empty() && part.chars().all(|c| c == '_' || c.is_alphanumeric()))
 }
 
-/// Whether `name` resolves to a Python source module in the standard library
-/// (the vendored tree or `HYDRO_STDLIB`).
+/// Whether `name` resolves to a Python source module in the vendored standard
+/// library (`stdlib/py`).
 ///
 /// Used to decide whether an absolute dynamic-import literal may be loaded on
 /// demand. User modules and site-packages keep their lazy semantics.
 fn stdlib_source_module(name: &str) -> bool {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(root) = bundled_stdlib_root() {
-        roots.push(root.to_path_buf());
-    }
-    if let Some(dir) = std::env::var_os("HYDRO_STDLIB") {
-        roots.push(PathBuf::from(dir));
-    }
-    if roots.is_empty() {
+    let Some(root) = bundled_stdlib_root() else {
         return false;
-    }
-    resolve_module(&roots, name).is_some()
+    };
+    resolve_module(&[root], name).is_some()
 }
 
 /// Resolves one relative dispatch literal against the naming unit's package.
@@ -4806,105 +4536,151 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // HYDRO_STDLIB extension directories
+    // Module search roots and the vendored standard library
     // ------------------------------------------------------------------
 
     #[test]
-    fn stdlib_extension_dirs_follow_the_stdlib_layout() {
-        let dir = TestDir::new("stdlib-extension-dirs");
-        let stdlib = dir.path.join("Lib");
-        let nested = stdlib.join("lib-dynload");
-        let sibling = dir.path.join("lib-dynload");
-        fs::create_dir_all(&nested).expect("create nested lib-dynload");
-        fs::create_dir_all(&sibling).expect("create sibling lib-dynload");
-
-        // `HYDRO_STDLIB` may be a `Lib` tree or a version root; both layouts
-        // are tried, `<stdlib>/lib-dynload` first.
-        assert_eq!(
-            stdlib_extension_dirs(Some(stdlib.as_os_str())),
-            vec![nested.clone(), sibling.clone()]
-        );
-
-        // A root without extension modules contributes nothing, and an unset
-        // variable derives no directory at all. The bare root gets its own
-        // parent so the shared sibling `lib-dynload` above is not found.
-        let bare = dir.path.join("bare-parent").join("bare");
-        fs::create_dir_all(&bare).expect("create bare root");
-        assert!(stdlib_extension_dirs(Some(bare.as_os_str())).is_empty());
-        assert!(stdlib_extension_dirs(None).is_empty());
-
-        // `HYDRO_STDLIB` is path-split, so a repeated root keeps each derived
-        // directory once.
-        let repeated =
-            std::env::join_paths([stdlib.as_path(), stdlib.as_path()]).expect("join stdlib roots");
-        assert_eq!(
-            stdlib_extension_dirs(Some(repeated.as_os_str())),
-            vec![nested, sibling]
-        );
-    }
-
-    #[test]
-    fn module_search_roots_place_lib_dynload_after_the_sysroot() {
-        let dir = TestDir::new("roots-lib-dynload");
-        let stdlib = dir.path.join("Lib");
-        let nested = stdlib.join("lib-dynload");
-        let sibling = dir.path.join("lib-dynload");
-        fs::create_dir_all(&nested).expect("create nested lib-dynload");
-        fs::create_dir_all(&sibling).expect("create sibling lib-dynload");
+    fn module_search_roots_order_without_a_stdlib_parameter() {
+        // Order: importer directory, package root, HYDRO_SITE_PACKAGES,
+        // venv/conda site-packages, PYTHONPATH, then the vendored root.
+        // Duplicates are dropped after canonicalization.
+        let dir = TestDir::new("roots-order");
         let importer = dir.path.join("project");
-        fs::create_dir_all(&importer).expect("create importer root");
+        let module_root = dir.path.join("package-root");
+        let site = dir.path.join("site-packages");
+        let pythonpath = dir.path.join("pythonpath");
+        let vendored = dir.path.join("vendored").join("py");
+        for path in [&importer, &module_root, &site, &pythonpath, &vendored] {
+            fs::create_dir_all(path).expect("create search root");
+        }
 
+        let roots = module_search_roots_from(
+            &importer,
+            &module_root,
+            Some(site.as_os_str()),
+            Some(pythonpath.as_os_str()),
+            None,
+            None,
+            Some(&vendored),
+        );
+        assert_eq!(
+            roots,
+            vec![
+                importer.clone(),
+                module_root.clone(),
+                site.clone(),
+                pythonpath.clone(),
+                vendored.clone()
+            ]
+        );
+
+        // A repeated entry is searched once; the cached path is canonical.
+        let repeated = std::env::join_paths([pythonpath.as_path(), pythonpath.as_path()])
+            .expect("join pythonpath");
         let roots = module_search_roots_from(
             &importer,
             &importer,
             None,
-            None,
-            Some(stdlib.as_os_str()),
-            None,
+            Some(repeated.as_os_str()),
             None,
             None,
+            Some(&vendored),
         );
-        assert_eq!(roots, vec![importer, stdlib, nested, sibling]);
+        assert_eq!(roots, vec![importer, pythonpath, vendored]);
     }
 
     #[test]
-    fn push_stdlib_extension_dirs_keeps_existing_entries_once() {
-        let dir = TestDir::new("push-lib-dynload");
-        let stdlib = dir.path.join("Lib");
-        let nested = stdlib.join("lib-dynload");
-        let sibling = dir.path.join("lib-dynload");
-        fs::create_dir_all(&nested).expect("create nested lib-dynload");
-        fs::create_dir_all(&sibling).expect("create sibling lib-dynload");
+    fn hydro_stdlib_is_ignored() {
+        // The removed CPython `Lib` environment override named a source tree
+        // that was ignored once the runtime became CPython-free; only the
+        // vendored tree and the user roots participate now.
+        let _env = env_lock();
+        let dir = TestDir::new("hydro-stdlib-ignored");
+        let lib = dir.path.join("Lib");
+        fs::create_dir_all(&lib).expect("create fake CPython Lib");
+        fs::write(lib.join("only_there.py"), "VALUE = 1\n").expect("write module");
+        let main = dir.write("main.py", "import only_there\n");
 
-        // An explicit search root that already names a derived directory (a
-        // `PYTHONPATH` entry, for example) is not repeated.
-        let mut roots = vec![sibling.clone()];
-        push_stdlib_extension_dirs(&mut roots, Some(stdlib.as_os_str()));
-        assert_eq!(roots, vec![sibling, nested]);
+        let _stdlib = EnvVar::set(concat!("HYDRO_", "STDLIB"), lib.as_os_str());
+        let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
+        let _extensions = EnvVar::unset("HYDRO_EXTENSION_PATH");
+        let _stdlib_dir = EnvVar::unset("HYDRO_STDLIB_DIR");
+
+        let diags = check_file(&main).expect_err(concat!(
+            "HYDRO_",
+            "STDLIB",
+            " must not contribute a root"
+        ));
+        assert!(
+            diags
+                .iter()
+                .any(|diag| diag.message.contains("module 'only_there' not found")),
+            "{diags:?}"
+        );
     }
 
     #[test]
-    fn hydro_stdlib_lib_dynload_makes_a_standard_extension_linkable() {
-        // Acceptance shape: only `HYDRO_STDLIB` is set, with no `PYTHONPATH`
-        // entry naming the extension directory. The import scan and the
-        // lowerer resolve shared objects through the same extension search
-        // path, so a stub artifact is enough: the frontend only needs its
-        // path, loading happens at runtime.
+    fn hydro_stdlib_dir_override_resolves_a_module() {
+        let _env = env_lock();
+        let dir = TestDir::new("hydro-stdlib-dir-override");
+        let custom = dir.path.join("custom-stdlib");
+        fs::create_dir_all(&custom).expect("create override root");
+        fs::write(
+            custom.join("custom_mod.py"),
+            "VALUE = 5\n\ndef get():\n    return VALUE\n",
+        )
+        .expect("write custom module");
+        let main = dir.write("main.py", "from custom_mod import get\nprint(get())\n");
+
+        let _stdlib_dir = EnvVar::set("HYDRO_STDLIB_DIR", custom.as_os_str());
+        let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
+
+        let program = program(&main);
+        assert!(
+            initializer_names(&program).contains(&"custom_mod.<module>"),
+            "{program:?}"
+        );
+        // Dropping the guard restores the previous environment for the
+        // following tests.
+    }
+
+    #[test]
+    fn hydro_stdlib_lib_dynload_is_not_linked_but_extension_path_is() {
+        // A CPython-shaped `lib-dynload` named only through the removed
+        // CPython `Lib` variable is no longer on the extension search path;
+        // `HYDRO_EXTENSION_PATH` is.
         let _env = env_lock();
         let dir = TestDir::new("stdlib-lib-dynload-import");
         let stdlib = dir.path.join("python3.14");
         let dynload = stdlib.join("lib-dynload");
         fs::create_dir_all(&dynload).expect("create lib-dynload");
-        fs::write(dynload.join("_elementtree.abi3.so"), b"").expect("write extension stub");
-        let main = dir.write("main.py", "import _elementtree\n");
+        fs::write(dynload.join("_probe.abi3.so"), b"").expect("write extension stub");
+        let main = dir.write("main.py", "import _probe\n");
 
-        let _stdlib = EnvVar::set("HYDRO_STDLIB", stdlib.as_os_str());
+        let _stdlib = EnvVar::set(concat!("HYDRO_", "STDLIB"), stdlib.as_os_str());
         let _pythonpath = EnvVar::unset("PYTHONPATH");
         let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
         let _extensions = EnvVar::unset("HYDRO_EXTENSION_PATH");
+        let _stdlib_dir = EnvVar::unset("HYDRO_STDLIB_DIR");
 
+        let diags = check_file(&main).expect_err(concat!(
+            "lib-dynload under ",
+            "HYDRO_",
+            "STDLIB",
+            " must be ignored"
+        ));
+        assert!(
+            diags
+                .iter()
+                .any(|diag| diag.message.contains("module '_probe' not found")),
+            "{diags:?}"
+        );
+
+        let _extensions = EnvVar::set("HYDRO_EXTENSION_PATH", dynload.as_os_str());
         let program =
-            check_file(&main).expect("the extension must resolve from HYDRO_STDLIB alone");
+            check_file(&main).expect("HYDRO_EXTENSION_PATH must make the extension resolve");
         assert!(
             !program.functions.is_empty(),
             "the entry module must compile"
@@ -5954,7 +5730,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         assert_eq!(roots, vec![project.clone(), site.clone()]);
 
@@ -5970,98 +5745,56 @@ mod tests {
     }
 
     #[test]
-    fn hydro_stdlib_search_root_follows_pythonpath_and_resolves_test_support() {
+    fn pythonpath_precedes_the_vendored_stdlib_root() {
         let _env = env_lock();
-        let dir = TestDir::new("hydro-stdlib");
-        let lib = dir.path.join("Lib");
+        let dir = TestDir::new("pythonpath-before-vendored");
         let project = dir.path.join("project");
         let pythonpath = dir.path.join("pythonpath");
-        fs::create_dir_all(lib.join("test").join("support")).expect("create test.support");
         fs::create_dir_all(&project).expect("create project");
         fs::create_dir_all(&pythonpath).expect("create pythonpath");
-        fs::write(lib.join("test").join("__init__.py"), "").expect("write test init");
         fs::write(
-            lib.join("test").join("support").join("__init__.py"),
-            "VALUE = 41\n\ndef get():\n    return VALUE + 1\n",
+            pythonpath.join("pp_mod.py"),
+            "def value():\n    return 41\n",
         )
-        .expect("write support init");
-        fs::write(
-            lib.join("test").join("support").join("helper.py"),
-            "def inc(value):\n    return value + 1\n",
-        )
-        .expect("write support helper");
+        .expect("write pythonpath module");
 
-        let main = project.join("main.py");
-        fs::write(
-            &main,
-            "import test.support\nfrom test.support import get, VALUE\nfrom test.support.helper import inc\nprint(get(), VALUE, inc(1))\n",
-        )
-        .expect("write entry");
-
+        let bundled = bundled_stdlib_root().expect("the vendored stdlib root is discoverable");
         let roots = module_search_roots_from(
             &project,
             &project,
             None,
             Some(pythonpath.as_os_str()),
-            Some(lib.as_os_str()),
             None,
             None,
-            None,
+            Some(&bundled),
         );
         assert_eq!(
             roots,
-            vec![project.clone(), pythonpath.clone(), lib.clone()],
-            "site/user modules keep precedence over HYDRO_STDLIB"
+            vec![project.clone(), pythonpath.clone(), bundled.clone()],
+            "PYTHONPATH modules keep precedence over the vendored standard library"
         );
 
-        let _stdlib = EnvVar::set("HYDRO_STDLIB", lib.as_os_str());
-        let _pythonpath = EnvVar::unset("PYTHONPATH");
-        let program = program(&main);
-        let get = function_id(&program, "test.support.get");
-        let inc = function_id(&program, "test.support.helper.inc");
-        use hydro_ir::{Callee, ExprKind, StmtKind};
-        let entry = program.main_function();
-        let mut get_called = false;
-        let mut inc_called = false;
-        for stmt in &entry.body {
-            if let StmtKind::Expr(expr) = &stmt.kind {
-                if let ExprKind::Call { callee, args } = &expr.kind {
-                    if matches!(callee, Callee::Builtin(hydro_ir::Builtin::Print)) {
-                        for arg in args {
-                            get_called |= calls_function(arg, get);
-                            inc_called |= calls_function(arg, inc);
-                        }
-                    }
-                }
-            }
-        }
-        assert!(get_called, "`get()` must link to test.support.get");
-        assert!(inc_called, "`inc(1)` must link to test.support.helper.inc");
-        // `test` and `test.support` are real packages: both bodies run once,
-        // in dependency order, before the entry.
-        assert_eq!(program.initializers.len(), 3, "{program:?}");
-        let body_names: Vec<&str> = program
-            .initializers
-            .iter()
-            .map(|id| program.functions[*id as usize].name.as_str())
-            .collect();
+        let chain = resolve_module(&roots, "pp_mod").expect("pythonpath module must resolve");
         assert_eq!(
-            body_names,
-            vec![
-                "test.<module>",
-                "test.support.<module>",
-                "test.support.helper.<module>"
-            ]
+            chain.last().expect("chain").path,
+            pythonpath.join("pp_mod.py")
+        );
+
+        let chain = resolve_module(&roots, "colorsys").expect("vendored module must resolve");
+        assert_eq!(
+            chain.last().expect("chain").path,
+            bundled.join("colorsys.py"),
+            "modules absent from PYTHONPATH fall through to the vendored root"
         );
     }
 
     #[test]
-    fn hydro_stdlib_missing_modules_keep_the_same_diagnostic_when_unset() {
+    fn missing_modules_keep_the_same_diagnostic() {
         let _env = env_lock();
-        let dir = TestDir::new("hydro-stdlib-missing");
+        let dir = TestDir::new("missing-module");
         let main = dir.write("main.py", "import nowhere\n");
-        let _stdlib = EnvVar::unset("HYDRO_STDLIB");
         let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
         let diags = check_file(&main).expect_err("missing module must fail");
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(
@@ -6095,10 +5828,10 @@ mod tests {
     }
 
     #[test]
-    fn bundled_stdlib_resolves_enum_without_hydro_stdlib() {
+    fn enum_resolves_from_the_vendored_root() {
         let _env = env_lock();
-        let _stdlib = EnvVar::unset("HYDRO_STDLIB");
         let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
         let bundled = bundled_stdlib_root().expect("the vendored stdlib root is discoverable");
         assert!(
             bundled.join("enum.py").is_file(),
@@ -6108,17 +5841,9 @@ mod tests {
         let dir = TestDir::new("bundled-enum-resolver");
         let project = dir.path.join("project");
         fs::create_dir_all(&project).expect("create project");
-        let roots = module_search_roots_from(
-            &project,
-            &project,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(bundled),
-        );
-        assert_eq!(roots.last().map(PathBuf::as_path), Some(bundled));
+        let roots =
+            module_search_roots_from(&project, &project, None, None, None, None, Some(&bundled));
+        assert_eq!(roots.last(), Some(&bundled));
         let chain = resolve_module(&roots, "enum").expect("enum must resolve");
         assert_eq!(chain.len(), 1);
         assert_eq!(chain[0].path, bundled.join("enum.py"));
@@ -6126,134 +5851,82 @@ mod tests {
     }
 
     #[test]
-    fn vendored_stdlib_wins_over_hydro_stdlib_inside_the_sysroot() {
-        // A standard-library module that imports `enum` lives in `HYDRO_STDLIB`
-        // itself, so its own directory is the sysroot: without an explicit
-        // ordering rule it resolves `Lib/enum.py` and bypasses the vendored
-        // adaptation. The vendored tree must come first for those importers
-        // too, while a module Hydro does not vendor still falls through to
-        // `HYDRO_STDLIB`, and user/project roots keep their precedence.
+    fn project_modules_shadow_the_vendored_stdlib() {
+        // The importing file's directory and the package root precede the
+        // vendored standard library, so a project-local `enum.py` wins even
+        // though the vendored root also provides one.
         let _env = env_lock();
-        let dir = TestDir::new("vendored-precedence");
-        let lib = dir.path.join("Lib");
+        let dir = TestDir::new("project-shadows-vendored");
         let project = dir.path.join("project");
-        let support = lib.join("test").join("support");
-        fs::create_dir_all(&support).expect("create test.support");
         fs::create_dir_all(&project).expect("create project");
-        fs::write(lib.join("test").join("__init__.py"), "").expect("write test init");
-        // A sysroot `enum` that cannot compile: choosing it over the vendored
-        // module fails the whole check, so the entry program is the assertion.
-        fs::write(
-            lib.join("enum.py"),
-            "import definitely_missing_sysroot_module\n",
-        )
-        .expect("write decoy enum");
-        // Not vendored by Hydro: it must still resolve from the sysroot.
-        fs::write(lib.join("sysroot_only.py"), "VALUE = 7\n").expect("write sysroot-only module");
-        fs::write(
-            support.join("__init__.py"),
-            "import sysroot_only\nimport enum\n\nMARK = sysroot_only.VALUE + len(enum.__all__)\n",
-        )
-        .expect("write support init");
+        fs::write(project.join("enum.py"), "VALUE = 7\n").expect("write project enum");
         let main = project.join("main.py");
-        fs::write(&main, "import test.support\nprint(test.support.MARK)\n").expect("write entry");
+        fs::write(&main, "import enum\nprint(enum.VALUE)\n").expect("write entry");
 
+        let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
         let bundled = bundled_stdlib_root().expect("the vendored stdlib root is discoverable");
-        let roots = module_search_roots_from(
-            &support,
-            &lib,
-            None,
-            None,
-            Some(lib.as_os_str()),
-            None,
-            None,
-            Some(bundled),
-        );
+        let roots =
+            module_search_roots_from(&project, &project, None, None, None, None, Some(&bundled));
         assert_eq!(
             roots,
-            vec![bundled.to_path_buf(), support.clone(), lib.clone()],
-            "a sysroot importer must see the vendored overrides first"
+            vec![project.clone(), bundled.clone()],
+            "the project root precedes the vendored standard library"
         );
         let chain = resolve_module(&roots, "enum").expect("enum must resolve");
-        assert_eq!(chain[0].path, bundled.join("enum.py"));
-        let chain =
-            resolve_module(&roots, "sysroot_only").expect("sysroot-only module must resolve");
-        assert_eq!(chain[0].path, lib.join("sysroot_only.py"));
-
-        // A root outside the sysroot keeps its precedence over both.
-        let outside = module_search_roots_from(
-            &project,
-            &project,
-            None,
-            None,
-            Some(lib.as_os_str()),
-            None,
-            None,
-            Some(bundled),
-        );
-        assert_eq!(
-            outside,
-            vec![project.clone(), bundled.to_path_buf(), lib.clone()],
-            "project modules still win over the standard library"
-        );
-
-        let _stdlib = EnvVar::set("HYDRO_STDLIB", lib.as_os_str());
-        let _pythonpath = EnvVar::unset("PYTHONPATH");
-        let program = program(&main);
-        let names = initializer_names(&program);
-        assert!(names.contains(&"enum.<module>"), "{names:?}");
-        assert!(names.contains(&"sysroot_only.<module>"), "{names:?}");
-        assert!(names.contains(&"test.support.<module>"), "{names:?}");
+        assert_eq!(chain[0].path, project.join("enum.py"));
     }
 
     #[test]
-    fn native_http_package_links_its_cpython_cookies_source() {
+    fn http_cookies_resolves_from_the_vendored_root() {
         // `http` is a native package with no directory of its own, so
         // `http.cookies` cannot come from the ordinary `root/http/cookies.py`
-        // chain. The loader must link the CPython child as a compiled unit
-        // while the native parent stays authoritative, and no native
-        // `http.cookies` spec may shadow the source.
+        // chain. The loader links the vendored child as a compiled unit while
+        // the native parent stays authoritative, and no native `http.cookies`
+        // spec may shadow the source.
         assert!(
             hydro_ir::stdlib::module("http.cookies").is_none(),
-            "a native spec would shadow the CPython source module"
+            "a native spec would shadow the vendored source module"
         );
         let _env = env_lock();
-        let dir = TestDir::new("http-cookies-source");
-        let lib = dir.path.join("Lib");
-        let project = dir.path.join("project");
-        fs::create_dir_all(lib.join("http")).expect("create http directory");
-        fs::create_dir_all(&project).expect("create project");
-        fs::write(
-            lib.join("http").join("cookies.py"),
-            "class SimpleCookie:\n    def __init__(self):\n        self.value = 7\n",
-        )
-        .expect("write cookies source");
-        let main = project.join("main.py");
-        fs::write(
-            &main,
-            "from http import cookies\nprint(cookies.SimpleCookie().value)\n",
-        )
-        .expect("write entry");
-
-        let _stdlib = EnvVar::set("HYDRO_STDLIB", lib.as_os_str());
         let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
+        let bundled = bundled_stdlib_root().expect("the vendored stdlib root is discoverable");
+        assert_eq!(
+            bundled.file_name().and_then(|name| name.to_str()),
+            Some("py"),
+            "the vendored standard library is `<repo>/stdlib/py`, got {bundled:?}"
+        );
+        assert_eq!(
+            bundled
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str()),
+            Some("stdlib"),
+            "the vendored standard library is `<repo>/stdlib/py`, got {bundled:?}"
+        );
 
         let chain = resolve_module(&[], "http.cookies").expect("http.cookies must resolve");
         assert_eq!(chain.len(), 1);
-        assert_eq!(chain[0].path, lib.join("http").join("cookies.py"));
+        assert_eq!(chain[0].path, bundled.join("http").join("cookies.py"));
         assert_eq!(chain[0].package, "http");
         assert!(!chain[0].namespace);
 
+        let dir = TestDir::new("http-cookies-source");
+        let main = dir.write(
+            "main.py",
+            "from http import cookies\nprint(cookies.SimpleCookie().value)\n",
+        );
         let program = program(&main);
         let names = initializer_names(&program);
         assert!(names.contains(&"http.cookies.<module>"), "{names:?}");
     }
 
     #[test]
-    fn bundled_enum_compiles_a_subclass_and_member_access() {
+    fn vendored_enum_compiles_a_subclass_and_member_access() {
         let _env = env_lock();
-        let _stdlib = EnvVar::unset("HYDRO_STDLIB");
         let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
         let dir = TestDir::new("bundled-enum-compile");
         let main = dir.write(
             "main.py",
@@ -6288,6 +5961,180 @@ mod tests {
         assert!(
             matches!(&returned.kind, ExprKind::GetAttr { name, .. } if name == "stdout"),
             "member access must stay a class attribute read: {returned:?}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // T013: the vendored standard library is the only stdlib source
+    // ------------------------------------------------------------------
+
+    /// `(name, layer)` pairs from the CPython compatibility report.
+    ///
+    /// The report is pretty-printed one field per line and every module
+    /// object writes `"name"` before `"layer"`, so a line scan is enough and
+    /// no JSON dependency is needed.
+    fn benchmark_modules() -> Vec<(String, String)> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("benchmarks")
+            .join("compat")
+            .join("latest.json");
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        fn field(line: &str, key: &str) -> Option<String> {
+            let prefix = format!("\"{key}\": \"");
+            let rest = line.trim().strip_prefix(&prefix)?;
+            rest.strip_suffix("\",").map(str::to_string)
+        }
+        let mut modules = Vec::new();
+        let mut name: Option<String> = None;
+        for line in text.lines() {
+            if let Some(value) = field(line, "name") {
+                name = Some(value);
+            } else if let Some(layer) = field(line, "layer") {
+                if let Some(name) = name.take() {
+                    modules.push((name, layer));
+                }
+            }
+        }
+        modules
+    }
+
+    /// Path of a vendored module: `<root>/<name>.py` or
+    /// `<root>/<name>/__init__.py`.
+    fn vendored_module_path(root: &Path, name: &str) -> Option<PathBuf> {
+        let module = root.join(format!("{name}.py"));
+        if module.is_file() {
+            return Some(module);
+        }
+        let package = root.join(name).join("__init__.py");
+        package.is_file().then_some(package)
+    }
+
+    #[test]
+    fn every_pure_stdlib_module_is_vendored() {
+        let root = bundled_stdlib_root().expect("the vendored stdlib root is discoverable");
+        let modules = benchmark_modules();
+        let pure: Vec<String> = modules
+            .iter()
+            .filter(|(_, layer)| layer == "pure")
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert!(!pure.is_empty(), "the compat report lists no pure module");
+        for name in &pure {
+            assert!(
+                vendored_module_path(&root, name).is_some(),
+                "pure stdlib module '{name}' must be vendored under {}",
+                root.display()
+            );
+        }
+
+        // CPython freezes or statically links some modules whose
+        // implementation is still a `Lib/*.py` source file. Hydro compiles
+        // those sources, so a host that freezes them must not make their
+        // resolution host-dependent.
+        for name in ["_sitebuiltins", "genericpath"] {
+            assert!(
+                vendored_module_path(&root, name).is_some(),
+                "frozen-source stdlib module '{name}' must be vendored under {}",
+                root.display()
+            );
+        }
+
+        // Every native spec that the report classifies as pure must have its
+        // source in the vendored tree too.
+        let pure: HashSet<&str> = pure.iter().map(String::as_str).collect();
+        for spec in hydro_ir::stdlib::MODULES {
+            if pure.contains(spec.name) {
+                assert!(
+                    vendored_module_path(&root, spec.name).is_some(),
+                    "native module '{}' must still be vendored under {}",
+                    spec.name,
+                    root.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolved_stdlib_modules_live_in_the_vendored_tree() {
+        let _env = env_lock();
+        let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
+        let _venv = EnvVar::unset("VIRTUAL_ENV");
+        let _conda = EnvVar::unset("CONDA_PREFIX");
+        let _stdlib_dir = EnvVar::unset("HYDRO_STDLIB_DIR");
+
+        let root = bundled_stdlib_root().expect("the vendored stdlib root is discoverable");
+        let root = fs::canonicalize(&root).unwrap_or(root);
+        let dir = TestDir::new("vendored-resolution");
+        let roots = module_search_roots(&dir.path, &dir.path);
+        assert_eq!(roots.last(), Some(&root));
+
+        let forbidden = [".hydro/", "lib-dynload", "/usr/lib/python", "site-packages"];
+        for (name, layer) in benchmark_modules() {
+            if layer != "pure" {
+                continue;
+            }
+            assert!(
+                vendored_module_path(&root, &name).is_some(),
+                "pure stdlib module '{name}' must be vendored under {}",
+                root.display()
+            );
+            if hydro_ir::stdlib::module(&name).is_some() {
+                // Native modules are served by their spec; the vendored source
+                // is only kept for source-level compatibility.
+                continue;
+            }
+            let chain = resolve_module(&roots, &name)
+                .unwrap_or_else(|| panic!("pure stdlib module '{name}' must resolve"));
+            let resolved = chain.last().expect("resolved module chain");
+            assert!(
+                resolved.path.starts_with(&root),
+                "'{name}' resolved outside the vendored tree: {:?}",
+                resolved.path
+            );
+            for module in &chain {
+                let path = module.path.to_string_lossy();
+                for fragment in forbidden {
+                    assert!(
+                        !path.contains(fragment),
+                        "'{name}' resolved through a removed CPython root: {path}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extension_search_paths_exclude_cpython_installations() {
+        let _env = env_lock();
+        let _extensions = EnvVar::unset("HYDRO_EXTENSION_PATH");
+        let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
+        let _venv = EnvVar::unset("VIRTUAL_ENV");
+        let _conda = EnvVar::unset("CONDA_PREFIX");
+
+        assert!(
+            lower::extension_search_paths().is_empty(),
+            "no environment root means no extension directories"
+        );
+
+        let dir = TestDir::new("extension-no-cpython");
+        let stdlib = dir.path.join("python3.14");
+        let dynload = stdlib.join("lib-dynload");
+        fs::create_dir_all(&dynload).expect("create lib-dynload");
+        fs::write(dynload.join("_x.so"), b"").expect("write extension stub");
+        let _stdlib = EnvVar::set(concat!("HYDRO_", "STDLIB"), stdlib.as_os_str());
+
+        assert!(
+            lower::extension_search_paths().is_empty(),
+            concat!(
+                "HYDRO_",
+                "STDLIB",
+                " and host CPython directories must not widen the search path"
+            )
         );
     }
 

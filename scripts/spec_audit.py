@@ -990,8 +990,8 @@ def markdown_report(payload: dict[str, Any]) -> str:
         lines.extend(
             [
                 "These specs shadow a CPython module whose implementation is "
-                "pure Python. Tier 0 can run the original source from",
-                "`HYDRO_STDLIB`/the vendored tree instead of maintaining a "
+                "pure Python. Tier 0 can run the original source from the "
+                "vendored `stdlib/py` tree instead of maintaining a "
                 "fixed native table.",
                 "",
                 "| module | spec | origin |",

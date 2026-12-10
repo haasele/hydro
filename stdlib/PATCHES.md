@@ -1,0 +1,45 @@
+# Vendored stdlib patch policy
+
+`stdlib/py/` is a vendored copy of the pure-Python CPython 3.14.9 standard
+library. A file is preferred **byte-identical** to its upstream counterpart
+(`.hydro/cpython/Python-3.14.9/Lib/<path>`); this is the normal case.
+
+Any deviation from 3.14.9 must be:
+
+1. mirrored as `stdlib/patches/<same relative path>.patch`, a unified diff
+   with `--- a/<rel>` / `+++ b/<rel>` labels (for a new file the source label
+   is `/dev/null`) that transforms the upstream file into the vendored one;
+2. listed in the table below with its reason and upstream file; and
+3. reproducible by applying the patch with `patch -p1` inside a clean 3.14.9
+   `Lib/` copy.
+
+Provenance-only or byte-identical files carry no patch. `unittest/mock.py` is
+byte-identical to `Lib/unittest/mock.py`; only its import path differs, which
+is a resolver concern, not a source deviation. `stdlib/py/LICENSE` is byte-
+identical to the CPython 3.14.9 `LICENSE`.
+
+## Carried patches
+
+| Path | Reason | Upstream file |
+| --- | --- | --- |
+| `enum.py` | `EnumDict` is a composition-backed mapping instead of a `dict` subclass (Hydro cannot subclass native containers); `_is_descriptor` recognises Python functions and `staticmethod`/`classmethod`; member creation avoids unsupported `object.__new__` paths. | `Lib/enum.py` |
+| `hmac.py` | CPython-behaviour fix: one `_select_blocksize()` helper with the correct warning `stacklevel` for both `HMAC` and `digest()`, carrying the upstream 3.14.10 refactor. | `Lib/hmac.py` |
+| `http/cookiejar.py` | CPython-behaviour fix: reject cookies with a negative `version` attribute instead of silently skipping domain checks. | `Lib/http/cookiejar.py` |
+| `symtable.py` | Wrapper for Hydro's pure-Python `_symtable` scanner instead of the parser-backed builtin: plain identity-keyed memo cache and an explicit flag-name table. | `Lib/symtable.py` |
+| `tracemalloc.py` | Object model without `__slots__`/`collections.abc.Sequence` inheritance (native-container and identity-`hash` limitations) over the Hydro `_tracemalloc` state shim; snapshots serialise via a plain mapping. | `Lib/tracemalloc.py` |
+| `turtle.py` | Hydro reimplementation of the public API; CPython's file generates source at import time and requires `tkinter`, which Hydro does not provide. | `Lib/turtle.py` |
+| `_symtable.py` | Hydro-only pure-Python source scanner producing the symbol-table hierarchy that `symtable` consumes. | none (CPython C extension) |
+| `_tracemalloc.py` | Hydro-only pure-Python `_tracemalloc` state shim; the heap exposes no allocation hooks. | none (CPython C extension) |
+
+## Notes
+
+* `turtle.py` is a Hydro reimplementation: no runtime compiler and no
+  `tkinter`; a real Tk screen is used when available, otherwise an in-memory
+  canvas.
+* `symtable` and `tracemalloc` replace CPython modules that are backed there
+  by the parser and allocator respectively; their public object models stay
+  CPython-3.14-shaped.
+* `enum` works around native-container subclassing.
+* `hmac` and `http/cookiejar` carry CPython-behaviour fixes.
+* `_symtable.py` and `_tracemalloc.py` are Hydro-only shims with no upstream
+  `Lib/` file.

@@ -46,6 +46,15 @@ error regexes are imported from ``cpython_compat.py``; this script only adds
 the session-isolated execution, checkpointing, oracle caching and triage
 reports.  The pure cache/relevance helpers live in ``triage_cache.py``.
 
+Hydro resolves its standard library from the repository's vendored
+``stdlib/py`` tree; CPython 3.14.9 is only the differential oracle and the
+source of the official test files/helpers.  The old CPython-``Lib``
+environment override no longer exists.
+The CPython run gets ``PYTHONPATH=<source>/Lib`` and the Hydro run gets the
+temporary test-helper root from ``cpython_compat.test_helper_root`` so
+``test.test_<x>`` modules resolve from the source tree while ``test.support``
+and ``test.libregrtest`` resolve from Hydro's vendored tree.
+
 Smoke test (documented for Main):
 
     python3 scripts/cpython_triage.py --limit 1
@@ -948,8 +957,11 @@ def env_for_runs(source: Path) -> tuple[dict[str, str], dict[str, str]]:
     cpython_env = dict(env)
     cpython_env["PYTHONPATH"] = str(source / "Lib")
     hydro_env = dict(env)
-    hydro_env.pop("PYTHONPATH", None)  # the oracle's path must not leak into Hydro
-    hydro_env["HYDRO_STDLIB"] = str(source / "Lib")
+    # Hydro resolves its standard library from the vendored ``stdlib/py`` tree.
+    # The helper root supplies only the source tree's ``test.test_<x>`` helper
+    # modules; ``test.support``/``test.libregrtest`` come from the vendored
+    # tree.
+    hydro_env["PYTHONPATH"] = str(compat.test_helper_root(source))
     return cpython_env, hydro_env
 
 
