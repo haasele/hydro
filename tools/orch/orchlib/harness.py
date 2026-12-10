@@ -146,6 +146,7 @@ def build_command(task: Task, prompt_arg: str, effort: str = "max") -> list[str]
         str(task.max_turns),
         "--effort",
         effort,
+        *(["--model", task.model] if task.model else []),
     ]
 
 

@@ -35,6 +35,7 @@ class Task:
     max_cost_usd: float = 30.0
     max_files: int = 400
     max_turns: int = 200
+    model: str = ""
     body: str = ""
     path: str = ""
 
@@ -133,6 +134,7 @@ def parse_task_text(text: str, source: str = "<string>") -> Task:
         max_cost_usd=_number(data, "max_cost_usd", 30.0),
         max_files=max_files,
         max_turns=max_turns,
+        model=str(data.get("model", "") or ""),
         body=body,
         path=source,
     )

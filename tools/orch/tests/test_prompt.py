@@ -302,3 +302,13 @@ class HarnessOutputTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModelFieldTest(unittest.TestCase):
+    def test_cmd_model_flag_only_when_set(self):
+        from orchlib.harness import build_command
+
+        base = dict(id="X", title="x", harness="cmd", allowed_paths=["a/"])
+        self.assertNotIn("--model", build_command(Task(**base), "p"))
+        command = build_command(Task(model="meta/muse-ember-1.1:free", **base), "p")
+        self.assertEqual(command[command.index("--model") + 1], "meta/muse-ember-1.1:free")
