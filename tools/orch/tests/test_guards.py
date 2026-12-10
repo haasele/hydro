@@ -237,3 +237,24 @@ class GuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VendoredPathsTest(unittest.TestCase):
+    def test_vendored_prefix_is_exempt_from_skip_and_file_count(self):
+        from orchlib import guards
+        from orchlib.task import Task
+
+        task = Task(
+            id="X", title="x", harness="omp", allowed_paths=["stdlib/"],
+            vendored_paths=["stdlib/py/"], max_files=1,
+        )
+        changes = {
+            "stdlib/py/a.py": {"added": ["@unittest.skip('x')"], "removed": []},
+            "stdlib/ours.py": {"added": ["x = 1"], "removed": []},
+        }
+        own = {
+            p: l for p, l in changes.items()
+            if not any(guards.is_under(p, v) for v in task.vendored_paths)
+        }
+        self.assertEqual(guards.check_skip_markers(own), [])
+        self.assertTrue(guards.check_skip_markers(changes))

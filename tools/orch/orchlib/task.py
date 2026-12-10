@@ -26,6 +26,7 @@ class Task:
     harness: str
     allowed_paths: list[str]
     forbidden_paths: list[str] = field(default_factory=list)
+    vendored_paths: list[str] = field(default_factory=list)
     gate: list[str] = field(default_factory=lambda: list(DEFAULT_GATE))
     crates: list[str] = field(default_factory=list)
     tests: list[str] = field(default_factory=list)
@@ -123,6 +124,7 @@ def parse_task_text(text: str, source: str = "<string>") -> Task:
         harness=harness,
         allowed_paths=_string_list(data, "allowed_paths"),
         forbidden_paths=_string_list(data, "forbidden_paths", []),
+        vendored_paths=_string_list(data, "vendored_paths", []),
         gate=gate,
         crates=_string_list(data, "crates", []),
         tests=_string_list(data, "tests", []),
