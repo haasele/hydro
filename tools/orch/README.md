@@ -7,10 +7,13 @@ via `uv`, standard library only. All state lives in `.hydro/orch/` (ignored).
 ## Commands
 
 ```bash
-uv run --python 3.14.9 tools/orch/orch.py run <task-file> [--merge] [--dry-run] [--repo PATH]
+uv run --python 3.14.9 tools/orch/orch.py run <task-file> [--merge] [--dry-run] [--repo PATH] [--mem-max LIMIT]
 uv run --python 3.14.9 tools/orch/orch.py gate [--task <task-file>] [--base <rev>] [--repo PATH]
 uv run --python 3.14.9 tools/orch/orch.py guards --base <rev> --task <task-file> [--repo PATH]
 uv run --python 3.14.9 tools/orch/orch.py ledger [--last N] [--repo PATH]
+uv run --python 3.14.9 tools/orch/orch.py steer <task-id|lane/N> "message" [--repo PATH]
+uv run --python 3.14.9 tools/orch/orch.py followup <task-id|lane/N> "message" [--repo PATH]
+uv run --python 3.14.9 tools/orch/orch.py abort <task-id|lane/N> [--repo PATH]
 uv run --python 3.14.9 tools/orch/orch.py lane create N [--repo PATH]
 uv run --python 3.14.9 tools/orch/orch.py lane list [--repo PATH]
 uv run --python 3.14.9 tools/orch/orch.py lane remove N [--force] [--repo PATH]
@@ -29,10 +32,13 @@ uv run --python 3.14.9 tools/orch/orch.py merge-lane N [--repo PATH]
   `orch(<id>): <title>` or leaves a `wip(<id>): …` commit on the branch.
   `--merge` fast-forwards the original branch after a green run.
   `--dry-run` prints the harness command and prompt without creating a
-  branch or starting anything.
+  branch or starting anything. `--mem-max LIMIT` sets the per-agent memory
+  limit (see [Memory containment](#memory-containment)).
 - `gate` runs the selected stages (`fmt`, `clippy`, `nextest`, `build`,
   `tea`, `official`, `regress`, `compat`) on the current tree.
 - `guards` prints `rule`, `path`, `detail` for every diff violation.
+- `steer` / `followup` / `abort` act on a *running* omp task through its
+  control channel (see [Steering a running agent](#steering-a-running-agent)).
 - `ledger` shows recent JSONL entries from `.hydro/orch/ledger.jsonl`.
 - `lane` manages parallel lane worktrees (see [Lanes](#lanes)).
 - `merge-lane` merges a lane branch into the canonical `main`.
@@ -83,15 +89,107 @@ lives in `${XDG_RUNTIME_DIR:-/tmp}/hydro-orch/` (`0700`).
 
 ```bash
 uv run --python 3.14.9 tools/orch/orch.py board          # last 30 entries + slot holders
-uv run --python 3.14.9 tools/orch/orch.py say "text" [--kind K]
+uv run --python 3.14.9 tools/orch/orch.py say "text" [--kind K] [--to TASK] [--repo PATH]
 uv run --python 3.14.9 tools/orch/orch.py slots          # holders and waiters
 uv run --python 3.14.9 tools/orch/orch.py with-slot -- <cmd...>
 ```
 
-`say` takes the lane and task from `HYDRO_ORCH_LANE`/`HYDRO_ORCH_TASK`. The
-harness prompt ends with a short `Coordination:` block that tells agents a
-wait is normal, to never kill/retry queued cargo commands or start parallel
-cargo runs, and to use `board`/`slots`/`say`.
+`say` takes the lane and task from `HYDRO_ORCH_LANE`/`HYDRO_ORCH_TASK`.
+`say --to TASK` is the message-board bridge: it steers that running task and
+also appends the same text to the board (the board entry is written even when
+the steer fails, so the note is never lost). The harness prompt ends with a
+short `Coordination:` block that tells agents a wait is normal, to never
+kill/retry queued cargo commands or start parallel cargo runs, and to use
+`board`/`slots`/`say`.
+
+## Steering a running agent
+
+omp harness runs start in RPC mode
+(`omp --mode rpc --no-session --auto-approve --thinking max --max-time …
+--max-cost …`). The dispatcher sends the same `orchestrate` prompt it used in
+print mode, but as one `{"type": "prompt", "message": …}` command on stdin,
+and keeps stdin open. It ends the run on the matching `prompt_result` frame
+(`status` `completed|aborted|error`); when that frame reports
+`sessionSettled: false`, it waits for the following `session_settled` frame so
+queued follow-ups and background subagent work still count. It then closes
+stdin and waits for omp to shut down (30 s grace, process-group kill
+afterwards).
+
+`--max-time` and `--max-cost` keep working in RPC mode: omp arms the agent deadline
+from `--max-time` and the session cost gate from `--max-cost` (a cap hit is
+reported as `prompt_result.error.code = "cost_cap"`). The dispatcher's own
+wall-clock timeout and process-group kill remain as backstop. The full RPC
+stream (including `ready`, `response` and `prompt_result` frames) is still
+written to `<harness>.out.jsonl`, so accounting and the monitor keep working;
+unknown frame types are ignored.
+
+While an omp run is live, a dispatcher thread serves
+`<task_dir>/control` — a Unix socket, mode `0600`. The protocol is one line
+in, one line out:
+
+```text
+steer <text>      -> ok | err: ...
+followup <text>   -> ok | err: ...
+abort             -> ok | err: ...
+```
+
+Each accepted request becomes the matching RPC command (`steer`, `follow_up`,
+`abort`) on the agent's stdin and is appended to
+`<task_dir>/steering.jsonl` (`ts`, `round`, `kind`, `text`, `reply`). Text is
+whitespace-collapsed to stay on one protocol line.
+
+```bash
+uv run --python 3.14.9 tools/orch/orch.py steer T010 "replace the stub with the real parser"
+uv run --python 3.14.9 tools/orch/orch.py followup T010 "then run the gate once"
+uv run --python 3.14.9 tools/orch/orch.py abort T010
+uv run --python 3.14.9 tools/orch/orch.py steer lane/2 "keep the diff under 200 lines"
+```
+
+The first argument is a task id in `<repo>/.hydro/orch`, or a lane name
+(`lane/2` / `lanes/2`) which resolves to the lane hydro worktree's single
+live task. When a lane has several live tasks the command refuses and asks
+for `--repo <lane>/hydro` plus the task id. Fix-round runs (`omp.fixN`) use
+the same channel and round number. `cmd` runs are unchanged and have no
+control channel; steering one reports `not supported` (a finished omp task
+reports "run is not active").
+
+If the socket path is too long for `AF_UNIX` (very deep worktree paths), the
+run log gets a `warning: steering unavailable: …` line and the harness runs
+without a control channel.
+
+## Memory containment
+
+Every harness start — omp and cmd — runs inside a transient systemd user
+scope when user sessions are available:
+
+```text
+systemd-run --user --scope --quiet -p MemoryMax=<limit> -p MemorySwapMax=0 \
+  --unit hydro-orch-<lane>-<task>-<round> -- <harness command>
+```
+
+The limit defaults to `18G` and is set with `--mem-max LIMIT` on `run` or
+`HYDRO_AGENT_MEM_MAX` (CLI wins). Lane `lane/2` and task ids are sanitized to
+systemd unit characters; rounds make the unit unique per harness start.
+
+Availability is probed once per dispatcher process
+(`systemd-run --user --scope -p MemoryMax=1G --quiet true`) and cached. When
+the probe fails the harness runs unwrapped and the run log starts with
+`warning: systemd user scopes unavailable; running without a memory limit
+(HYDRO_AGENT_MEM_MAX=18G not enforced)`. `HYDRO_ORCH_SCOPE=off` forces that
+fallback and `HYDRO_ORCH_SCOPE=on` skips the probe (tests use both).
+
+A scope's processes stay in the harness's session and process group, so the
+existing timeout kill (`killpg`) still works; the kill path additionally runs
+`systemctl --user stop <unit>.scope` to sweep subagents that left the process
+group. Before starting, a leftover *finished* unit of the same name is
+`reset-failed`; an active unit is never stopped (it may belong to another
+dispatcher, and `systemd-run` reports the collision).
+
+After a wrapped run the dispatcher reads the scope's `Result` property once
+(`systemctl --user show <unit>.scope -p Result --value`). `oom-kill` records
+`"oom_killed": true` in that run's `result.json` `harness_runs` entry; any
+other result records `false`, and unwrapped runs record `null` (unknown, not
+zero).
 
 ## Lanes
 
@@ -175,17 +273,21 @@ starts with the word `orchestrate` and mentions the subagent contract.
 ## Artifacts
 
 Per task: `.hydro/orch/<id>/result.json`, `prompt*.txt`, the harness
-stdout/stderr (`<harness>.out.jsonl`, `<harness>.err.log`), and
-`gate-<stage>.log`. A single JSON line per run is appended to
-`.hydro/orch/ledger.jsonl`. `result.json` records status
-(`green|red|rejected|error`), base/head, rounds, stage results, guard
-violations, duration, harness exit code, and cost/token numbers when the
-harness JSON provides them.
+stdout/stderr (`<harness>.out.jsonl`, `<harness>.err.log`),
+`gate-<stage>.log`, and — for omp runs — the `control` socket while the run
+is live and `steering.jsonl` with every accepted steer/followup/abort. A
+single JSON line per run is appended to `.hydro/orch/ledger.jsonl`.
+`result.json` records status (`green|red|rejected|error`), base/head, rounds,
+stage results, guard violations, duration, harness exit code, cost/token
+numbers when the harness JSON provides them, and one entry per harness run
+under `harness_runs` with `oom_killed` (`true`/`false`, or `null` when the
+run had no systemd scope).
 
 Cost accounting reads the harness stream after the run:
 
-- `omp --mode json` emits one assistant message in `message_end` and again
-  in `turn_end` (and every message once more inside `agent_end`). The
+- `omp --mode rpc` emits one assistant message in `message_end` and again
+  in `turn_end` (and every message once more inside `agent_end`); the RPC
+  `ready`/`response`/`prompt_result` frames are ignored by the parser. The
   assistant messages, keyed by `message.responseId` (falling back to the
   timestamp), are counted once; their `message.usage` cost and token fields
   are summed.
@@ -196,10 +298,26 @@ Unknown numbers are always `null`, never `0`.
 
 ## Monitor
 
-`monitor/monitor.py` is a read-only live view of dispatcher runs (HTTP
-dashboard by default, `--tui`, or `--once` for a text snapshot). It reads
-`.hydro/orch/*/result.json`, the harness streams, `ledger.jsonl`,
-`tests/orch/baseline.json` and `tests/orch/relevant.json`.
+`monitor/monitor.py` is a live view of dispatcher runs (HTTP dashboard by
+default, `--tui`, or `--once` for a text snapshot). It reads
+`.hydro/orch/*/result.json`, `steering.jsonl`, the harness streams,
+`ledger.jsonl`, `tests/orch/baseline.json` and `tests/orch/relevant.json`.
+
+The dispatcher task panel lists every task's steering messages (also under
+`tasks.results[].steering` / `tasks.running[].steering` in `/api/state`), and
+every running omp task with a live control socket gets a small input box and
+`steer` button. The button POSTs JSON `{"task": "<id>", "message": "..."}`
+to `/api/steer`, which forwards `steer <text>` through the task's control
+channel and returns `{"ok": true}` or an error.
+
+`/api/steer` is the monitor's only write endpoint; everything else stays
+read-only, and the monitor never creates sockets, logs or runtime state on
+its own. It is localhost-only: the request's `Host` must be
+`127.0.0.1`/`localhost`/`::1` (DNS rebinding defence), and an `Origin`
+header, when present, must be local too. `Content-Type` must be
+`application/json`, the body is capped at 64 KiB, and only task ids are
+accepted. A request that fails the Host/Origin check gets `403`; a task
+without a live control channel answers `409`.
 
 The coordination panel (text and HTML, also in `/api/state` under `coord`)
 shows the build slot holders and waiters and the last 10 board entries. It
@@ -305,13 +423,24 @@ uv run --python 3.14.9 -m unittest discover tools/orch/monitor/tests
 ```
 
 The suites build throwaway git repositories, use fake `omp` and fake `cargo`
-scripts on `PATH`, and never run cargo or a real harness. The lane tests create
-canonical `hydro`/`tea` repositories in a temporary directory and exercise
-worktree creation, removal, sync, merge and lane-scoped runs on them. The
-coordination tests use a temporary `XDG_RUNTIME_DIR` and fake cargo to cover
-slot acquire/release, waiting messages and interruption, SIGKILL crash
-recovery, board append/rotation, the `board`/`say`/`slots`/`with-slot`
-commands and the PATH/task/lane wiring in harness and gate environments. The
-monitor tests include a trimmed excerpt of a real omp stream
-(`monitor/tests/fixtures/omp_excerpt.jsonl`) and cover the read-only
-coordination panel, including HTML escaping of board text.
+scripts on `PATH`, and never run cargo or a real harness. Harness scopes are
+disabled in tests through `HYDRO_ORCH_SCOPE=off`; the memory tests use fake
+`systemd-run`/`systemctl` scripts and assert the scope arguments, the
+unwrapped warning and the recorded `oom_killed` value. The RPC tests use a
+fake omp that speaks the same JSON-lines protocol (`ready`, `response`,
+session events, `prompt_result`) and cover prompt-over-stdin, prompt_result /
+`session_settled` end detection, process exits, timeout kills, and
+steer/followup/abort over the control socket; a captured real RPC stream is
+in `tests/fixtures/omp_rpc_excerpt.jsonl`. The steering tests cover the
+control socket, the `steer`/`followup`/`abort`/`say --to` CLI, lane-name
+targets and the "not supported" cmd path. The lane tests create canonical
+`hydro`/`tea` repositories in a temporary directory and exercise worktree
+creation, removal, sync, merge and lane-scoped runs on them. The coordination
+tests use a temporary `XDG_RUNTIME_DIR` and fake cargo to cover slot
+acquire/release, waiting messages and interruption, SIGKILL crash recovery,
+board append/rotation, the `board`/`say`/`slots`/`with-slot` commands and the
+PATH/task/lane wiring in harness and gate environments. The monitor tests
+include trimmed excerpts of real omp streams
+(`monitor/tests/fixtures/omp_excerpt.jsonl` and the RPC excerpt) and cover the
+coordination panel, steering lists, the `/api/steer` Host/Origin checks and
+HTML escaping of board and steering text.

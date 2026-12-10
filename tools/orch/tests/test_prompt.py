@@ -145,14 +145,19 @@ class PromptTests(unittest.TestCase):
         self.assertNotIn("orchestrate", prompt.lower())
 
     def test_build_command_omp(self):
-        """Test build command omp."""
+        """Test build command omp runs RPC mode with the prompt on stdin."""
         task = make_task("omp")
         command = build_command(task, "the prompt")
         self.assertEqual(command[0], "omp")
+        self.assertEqual(command[command.index("--mode") + 1], "rpc")
+        self.assertIn("--no-session", command)
+        self.assertIn("--auto-approve", command)
+        self.assertEqual(command[command.index("--thinking") + 1], "max")
+        self.assertNotIn("-p", command)
+        self.assertNotIn("the prompt", command)
         self.assertIn("--max-time", command)
         self.assertEqual(command[command.index("--max-time") + 1], "180m")
         self.assertEqual(command[command.index("--max-cost") + 1], "30")
-        self.assertEqual(command[-1], "the prompt")
 
     def test_build_command_cmd(self):
         """Test build command cmd."""

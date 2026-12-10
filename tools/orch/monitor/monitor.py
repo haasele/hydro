@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 
@@ -21,9 +22,18 @@ from urllib.parse import urlsplit
 import render
 import sources
 
+try:
+    from orchlib import control as orch_control
+except ImportError:  # pragma: no cover - monitor stays usable without orchlib
+    orch_control = None
+
 DEFAULT_PORT = 8765
 REFRESH_SECONDS = 3.0
 BIND_HOST = "127.0.0.1"
+STEER_PATH = "/api/steer"
+MAX_STEER_BODY = 64 * 1024
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -120,8 +130,70 @@ def run_tui(
         return 0
 
 
+def _host_name(value: str) -> str:
+    """Return the host part of a Host header (bracketed IPv6 included)."""
+    text = (value or "").strip().lower()
+    if not text:
+        return ""
+    if text.startswith("["):
+        closing = text.find("]")
+        return text[1:closing] if closing > 0 else text[1:]
+    if text.count(":") == 1:
+        return text.rsplit(":", 1)[0]
+    return text
+
+
+def is_local_request(headers) -> bool:
+    """Return True when Host (and any Origin) name this loopback monitor.
+
+    The monitor binds 127.0.0.1, but that alone does not stop DNS rebinding or
+    cross-site requests.  /api/steer therefore accepts only requests whose Host
+    is 127.0.0.1/localhost/::1 and whose Origin (when present) is local too.
+    """
+    if _host_name(headers.get("Host", "")) not in LOCAL_HOSTS:
+        return False
+    origin = headers.get("Origin")
+    if origin is None:
+        return True
+    parsed = urlsplit(origin)
+    return parsed.scheme in ("http", "https") and (
+        parsed.hostname or ""
+    ).lower() in LOCAL_HOSTS
+
+
+def steer_task(
+    repo: Path | None, task: str, message: str, kind: str = "steer"
+) -> tuple[int, dict]:
+    """Forward one steering message to a running task's control socket."""
+    if orch_control is None:
+        return 503, {"ok": False, "error": "orchlib control unavailable"}
+    if repo is None:
+        return 404, {"ok": False, "error": "repository root not found"}
+    if TASK_ID.fullmatch(task or "") is None:
+        return 400, {"ok": False, "error": "invalid task id"}
+    text = orch_control.sanitize_text(message or "")
+    if not text:
+        return 400, {"ok": False, "error": "empty message"}
+    if kind not in ("steer", "followup"):
+        return 400, {"ok": False, "error": "kind must be steer or followup"}
+    task_dir = Path(repo) / ".hydro" / "orch" / task
+    if not task_dir.is_dir():
+        return 404, {"ok": False, "error": f"no task directory for {task}"}
+    if not orch_control.has_control(task_dir):
+        return 409, {"ok": False, "error": f"{task}: no live control channel"}
+    try:
+        reply = orch_control.send(
+            orch_control.control_path(task_dir), f"{kind} {text}"
+        )
+    except orch_control.ControlError as exc:
+        return 502, {"ok": False, "error": str(exc)}
+    if reply != "ok":
+        return 502, {"ok": False, "error": reply}
+    return 200, {"ok": True}
+
+
 class MonitorHandler(BaseHTTPRequestHandler):
-    """Serve the dashboard page and the JSON state endpoint."""
+    """Serve the dashboard page, the JSON state endpoint and /api/steer."""
 
     server_version = "hydro-orch-monitor"
     sys_version = ""
@@ -139,10 +211,18 @@ class MonitorHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_json(self, status: int, payload: dict) -> None:
+        """Send one JSON response."""
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send(status, "application/json; charset=utf-8", body)
+
     def do_GET(self) -> None:
         """Route GET requests to the page or the state endpoint."""
         path = urlsplit(self.path).path
         repo, streams = self.server.monitor_target()  # type: ignore[attr-defined]
+        if path == STEER_PATH:
+            self._send_json(405, {"ok": False, "error": "use POST"})
+            return
         if path == "/api/state":
             state = gather(repo, streams)
             body = json.dumps(state, ensure_ascii=False).encode("utf-8")
@@ -154,6 +234,49 @@ class MonitorHandler(BaseHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", body)
             return
         self._send(404, "text/plain; charset=utf-8", b"not found\n")
+
+    def do_POST(self) -> None:
+        """Handle the one write endpoint: localhost-only task steering."""
+        path = urlsplit(self.path).path
+        if path != STEER_PATH:
+            self._send_json(404, {"ok": False, "error": "not found"})
+            return
+        if not is_local_request(self.headers):
+            self._send_json(403, {"ok": False, "error": "localhost requests only"})
+            return
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+        if content_type.lower() != "application/json":
+            self._send_json(
+                415, {"ok": False, "error": "Content-Type must be application/json"}
+            )
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "missing Content-Length"})
+            return
+        if length <= 0:
+            self._send_json(400, {"ok": False, "error": "empty request body"})
+            return
+        if length > MAX_STEER_BODY:
+            self._send_json(413, {"ok": False, "error": "request body too large"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            self._send_json(400, {"ok": False, "error": "invalid JSON"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"ok": False, "error": "JSON object required"})
+            return
+        repo, _streams = self.server.monitor_target()  # type: ignore[attr-defined]
+        status, reply = steer_task(
+            repo,
+            str(payload.get("task") or ""),
+            str(payload.get("message") or ""),
+            str(payload.get("kind") or "steer"),
+        )
+        self._send_json(status, reply)
 
 
 def make_server(

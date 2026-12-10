@@ -38,6 +38,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--dry-run", action="store_true", help="print the command and prompt, then exit"
     )
+    run_parser.add_argument(
+        "--mem-max",
+        default=None,
+        metavar="LIMIT",
+        help="per-agent memory limit for harness scopes (default HYDRO_AGENT_MEM_MAX or 18G)",
+    )
     gate_parser = subparsers.add_parser(
         "gate", parents=[repo_parent], help="run gate stages on the current tree"
     )
@@ -87,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
         "board", help="show recent board entries and current slot holders"
     )
     say_parser = subparsers.add_parser(
-        "say", help="append a note for the other agents to the board"
+        "say", parents=[repo_parent], help="append a note for the other agents to the board"
     )
     say_parser.add_argument("text", help="note text")
     say_parser.add_argument(
@@ -96,6 +102,26 @@ def build_parser() -> argparse.ArgumentParser:
         default="note",
         help="entry kind (default: note)",
     )
+    say_parser.add_argument(
+        "--to",
+        default=None,
+        metavar="TASK",
+        help="also steer this running omp task (task id or lane/<N>)",
+    )
+    steer_parser = subparsers.add_parser(
+        "steer", parents=[repo_parent], help="steer a running omp task"
+    )
+    steer_parser.add_argument("target", metavar="TASK", help="task id or lane/<N>")
+    steer_parser.add_argument("message", help="steering message")
+    followup_parser = subparsers.add_parser(
+        "followup", parents=[repo_parent], help="queue a follow-up for a running omp task"
+    )
+    followup_parser.add_argument("target", metavar="TASK", help="task id or lane/<N>")
+    followup_parser.add_argument("message", help="follow-up message")
+    abort_parser = subparsers.add_parser(
+        "abort", parents=[repo_parent], help="abort a running omp task"
+    )
+    abort_parser.add_argument("target", metavar="TASK", help="task id or lane/<N>")
     subparsers.add_parser("slots", help="show build slot holders and waiters")
     with_slot = subparsers.add_parser(
         "with-slot", help="run a command while holding one build slot"
@@ -113,7 +139,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "run":
-        return runner.cmd_run(args.task_file, args.merge, args.dry_run, args.repo)
+        return runner.cmd_run(
+            args.task_file, args.merge, args.dry_run, args.repo, args.mem_max
+        )
     if args.command == "gate":
         return runner.cmd_gate(args.task, args.base, args.repo)
     if args.command == "guards":
@@ -137,7 +165,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "board":
         return coord.cmd_board()
     if args.command == "say":
+        if args.to:
+            return runner.cmd_say_steer(args.text, args.to, args.kind, args.repo)
         return coord.cmd_say(args.text, args.kind)
+    if args.command == "steer":
+        return runner.cmd_steer(args.target, args.message, args.repo)
+    if args.command == "followup":
+        return runner.cmd_followup(args.target, args.message, args.repo)
+    if args.command == "abort":
+        return runner.cmd_abort(args.target, args.repo)
     if args.command == "slots":
         return coord.cmd_slots()
     if args.command == "with-slot":

@@ -462,6 +462,7 @@ class EnvWiringTests(CoordFixture):
             "OUT_TASK_FILE": str(task_out),
             "OUT_LANE_FILE": str(lane_out),
             "XDG_RUNTIME_DIR": str(self.runtime),
+            "HYDRO_ORCH_SCOPE": "off",
         }
         with mock.patch.dict(os.environ, extra):
             run = harness.run_harness(
