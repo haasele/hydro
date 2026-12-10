@@ -1,0 +1,3 @@
+names = ["sysconfig"]
+origin = "rust"
+official_tests = ["test_sysconfig"]

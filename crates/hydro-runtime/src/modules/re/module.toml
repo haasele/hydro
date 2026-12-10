@@ -1,0 +1,3 @@
+names = ["re", "re._compiler", "re._constants", "re._parser"]
+origin = "rust"
+official_tests = ["test_re"]

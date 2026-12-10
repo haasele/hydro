@@ -1,0 +1,3 @@
+names = ["unittest", "unittest.util", "unittest.result"]
+origin = "rust"
+official_tests = ["test_unittest"]

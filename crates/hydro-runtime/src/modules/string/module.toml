@@ -1,0 +1,3 @@
+names = ["_string"]
+origin = "rust"
+official_tests = []

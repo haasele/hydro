@@ -1,0 +1,3 @@
+names = ["memcached"]
+origin = "rust"
+official_tests = []

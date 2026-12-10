@@ -1,0 +1,3 @@
+names = ["itertools"]
+origin = "rust"
+official_tests = ["test_itertools"]

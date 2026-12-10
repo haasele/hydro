@@ -1,0 +1,3 @@
+names = ["pyexpat", "pyexpat.errors", "pyexpat.model"]
+origin = "rust"
+official_tests = ["test_pyexpat"]

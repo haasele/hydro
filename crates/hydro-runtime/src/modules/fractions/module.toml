@@ -1,0 +1,3 @@
+names = ["fractions"]
+origin = "rust"
+official_tests = ["test_fractions"]

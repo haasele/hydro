@@ -1,0 +1,3 @@
+names = ["mmap"]
+origin = "rust"
+official_tests = ["test_mmap"]

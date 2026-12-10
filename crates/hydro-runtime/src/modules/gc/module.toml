@@ -1,0 +1,3 @@
+names = ["gc"]
+origin = "rust"
+official_tests = ["test_gc"]

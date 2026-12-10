@@ -1,0 +1,3 @@
+names = ["struct", "_struct"]
+origin = "rust"
+official_tests = ["test_struct"]

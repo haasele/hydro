@@ -1,0 +1,3 @@
+names = ["_tokenize", "token"]
+origin = "rust"
+official_tests = ["test_tokenize"]

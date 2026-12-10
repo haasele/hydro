@@ -1,0 +1,3 @@
+names = ["asyncio", "asyncio.coroutines"]
+origin = "rust"
+official_tests = ["test_asyncio"]

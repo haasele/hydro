@@ -1,0 +1,3 @@
+names = ["_testbuffer"]
+origin = "rust"
+official_tests = ["test_buffer"]

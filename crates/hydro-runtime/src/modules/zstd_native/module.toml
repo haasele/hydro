@@ -1,0 +1,3 @@
+names = ["_zstd"]
+origin = "rust"
+official_tests = []

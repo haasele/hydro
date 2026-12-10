@@ -1,0 +1,3 @@
+names = ["site"]
+origin = "rust"
+official_tests = ["test_site"]

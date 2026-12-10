@@ -1,0 +1,3 @@
+names = ["ast", "_ast"]
+origin = "rust"
+official_tests = ["test_ast"]

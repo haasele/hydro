@@ -1,0 +1,3 @@
+names = ["mimetypes"]
+origin = "rust"
+official_tests = ["test_mimetypes"]

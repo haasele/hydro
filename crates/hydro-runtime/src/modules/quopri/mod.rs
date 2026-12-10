@@ -354,9 +354,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
-    call_kw: None,
-    constant: None,
-    getattr: None,
+    ..ModuleDef::EMPTY
 };
 
 #[cfg(test)]

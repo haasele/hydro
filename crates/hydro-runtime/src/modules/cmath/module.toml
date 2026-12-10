@@ -1,0 +1,3 @@
+names = ["cmath"]
+origin = "rust"
+official_tests = ["test_cmath"]

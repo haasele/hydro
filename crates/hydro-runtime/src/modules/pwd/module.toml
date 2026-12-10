@@ -1,0 +1,3 @@
+names = ["pwd"]
+origin = "rust"
+official_tests = ["test_pwd"]

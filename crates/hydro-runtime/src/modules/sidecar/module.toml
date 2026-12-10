@@ -1,0 +1,3 @@
+names = ["_hydro_sidecar"]
+origin = "rust"
+official_tests = []

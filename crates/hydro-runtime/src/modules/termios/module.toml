@@ -1,0 +1,3 @@
+names = ["termios"]
+origin = "rust"
+official_tests = ["test_termios"]

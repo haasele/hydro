@@ -1,0 +1,3 @@
+names = ["annotationlib"]
+origin = "rust"
+official_tests = ["test_annotationlib"]

@@ -1,0 +1,3 @@
+names = ["codecs", "_codecs"]
+origin = "rust"
+official_tests = ["test_codecs"]

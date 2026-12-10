@@ -1,0 +1,3 @@
+names = ["socket", "_socket", "ssl", "_ssl"]
+origin = "rust"
+official_tests = ["test_socket"]

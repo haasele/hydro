@@ -283,8 +283,8 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     call_kw: Some(call_kw),
-    constant: None,
     getattr: Some(attribute),
+    ..ModuleDef::EMPTY
 };
 
 /// Materialises the canonical native function values `bisect` exposes.

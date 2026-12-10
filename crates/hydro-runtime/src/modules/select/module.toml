@@ -1,0 +1,3 @@
+names = ["select", "selectors"]
+origin = "rust"
+official_tests = ["test_select", "test_selectors"]

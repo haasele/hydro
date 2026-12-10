@@ -193,9 +193,7 @@ fn hsv_to_rgb(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
-    call_kw: None,
-    constant: None,
-    getattr: None,
+    ..ModuleDef::EMPTY
 };
 
 #[cfg(test)]

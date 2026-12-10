@@ -1,0 +1,3 @@
+names = ["ctypes", "_ctypes"]
+origin = "rust"
+official_tests = ["test_ctypes"]

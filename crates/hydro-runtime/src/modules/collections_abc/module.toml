@@ -1,0 +1,3 @@
+names = ["collections.abc", "_collections_abc"]
+origin = "rust"
+official_tests = ["test_collections"]

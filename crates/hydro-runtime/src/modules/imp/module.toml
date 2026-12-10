@@ -1,0 +1,3 @@
+names = ["_imp"]
+origin = "rust"
+official_tests = ["test_imp"]

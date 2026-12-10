@@ -1,0 +1,3 @@
+names = ["hashlib", "_hashlib", "_sha1", "_sha2", "_md5", "_blake2", "_hmac", "_uuid"]
+origin = "rust"
+official_tests = ["test_hashlib"]

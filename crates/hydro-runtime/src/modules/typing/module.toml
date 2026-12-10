@@ -1,0 +1,3 @@
+names = ["typing", "_typing"]
+origin = "rust"
+official_tests = ["test_typing"]

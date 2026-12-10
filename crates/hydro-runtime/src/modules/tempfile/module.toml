@@ -1,0 +1,3 @@
+names = ["tempfile"]
+origin = "rust"
+official_tests = ["test_tempfile"]

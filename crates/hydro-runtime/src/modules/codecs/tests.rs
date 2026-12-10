@@ -1,0 +1,429 @@
+use super::*;
+
+/// Resets the process-wide runtime state and returns the lock that
+/// serialises this module's tests (the global store is shared by all
+/// threads, so resets must not interleave).
+fn init() -> std::sync::MutexGuard<'static, ()> {
+    let guard = crate::heap::heap_reset_test_guard();
+    crate::core::globals::reset();
+    exc::init();
+    guard
+}
+
+fn text(s: &str) -> i64 {
+    value::str_alloc(s.to_string())
+}
+
+fn bytes(data: &[u8]) -> i64 {
+    value::bytes_new(data.to_vec())
+}
+
+fn str_of(v: i64) -> String {
+    value::as_str(v).expect("str value").to_string()
+}
+
+fn bytes_of(v: i64) -> Vec<u8> {
+    value::as_bytes(v).expect("bytes value").to_vec()
+}
+
+/// The Python code points of a string value.
+///
+/// Lone surrogates are stored in the private-use mirror block, so a
+/// payload can never be compared, character by character, against a
+/// literal containing `\udcXX`; `str_codes` inverts the representation.
+fn codes_of(v: i64) -> Vec<u32> {
+    let text = value::as_str(v).expect("str value");
+    value::str_codes(text).collect()
+}
+
+/// A string value built from Python code points (surrogates included).
+fn text_codes(codes: &[u32]) -> i64 {
+    value::str_alloc(value::str_from_codes(codes.iter().copied()))
+}
+
+fn info_entry(name: &str, index: usize) -> i64 {
+    let info = call("lookup", &[text(name)]);
+    assert!(!exc::pending(), "lookup({name}) must not fail");
+    assert_eq!(
+        value::instance_class_value(info),
+        Some(crate::modules::codecs_codecinfo_class()),
+        "{name} entry is a CodecInfo"
+    );
+    let attribute = [
+        "encode",
+        "decode",
+        "streamreader",
+        "streamwriter",
+        "incrementalencoder",
+        "incrementaldecoder",
+        "name",
+        "_is_text_encoding",
+    ][index];
+    value::instance_attr(info, attribute).expect("CodecInfo member")
+}
+
+#[test]
+fn ascii_round_trips_through_names_and_aliases() {
+    let _guard = init();
+    let encoded = call("encode", &[text("abc"), text("ascii")]);
+    assert_eq!(bytes_of(encoded), b"abc");
+    let decoded = call("decode", &[bytes(b"abc"), text("ascii")]);
+    assert_eq!(str_of(decoded), "abc");
+    for alias in ["ascii", "us-ascii", "US_ASCII", "646"] {
+        let encoded = call("encode", &[text("hi"), text(alias)]);
+        assert!(!exc::pending(), "{alias}");
+        assert_eq!(bytes_of(encoded), b"hi");
+        let decoded = call("decode", &[bytes(b"hi"), text(alias)]);
+        assert_eq!(str_of(decoded), "hi", "{alias}");
+    }
+}
+
+#[test]
+fn latin_1_decodes_every_byte_and_answers_aliases() {
+    let _guard = init();
+    for alias in [
+        "latin-1",
+        "latin1",
+        "latin_1",
+        "iso-8859-1",
+        "ISO_8859_1",
+        "l1",
+    ] {
+        let decoded = call("decode", &[bytes(&[0xff, 0x80, 0x00]), text(alias)]);
+        assert!(!exc::pending(), "{alias}");
+        assert_eq!(str_of(decoded), "\u{ff}\u{80}\u{0}", "{alias}");
+    }
+    let decoded = call("decode", &[bytes(&[0xe9]), text("latin-1")]);
+    assert_eq!(str_of(decoded), "é");
+    let encoded = call("encode", &[text("é"), text("latin-1")]);
+    assert_eq!(bytes_of(encoded), vec![0xe9]);
+    // The error-handler name is validated even though Latin-1 decoding
+    // cannot fail.
+    call("decode", &[bytes(&[0xff]), text("latin-1"), text("bogus")]);
+    assert_eq!(exc::pending_tag(), i64::from(LOOKUP_ERROR));
+}
+
+#[test]
+fn ascii_decode_strict_ignore_and_replace() {
+    let _guard = init();
+    call("decode", &[bytes(b"a\xffb"), text("ascii")]);
+    assert_eq!(exc::pending_tag(), i64::from(UNICODE_DECODE_ERROR));
+    assert_eq!(
+        value::to_string(exc::pending_value()),
+        "'ascii' codec can't decode byte 0xff in position 1: ordinal not in range(128)"
+    );
+    exc::clear();
+    let decoded = call("decode", &[bytes(b"a\xffb"), text("ascii"), text("ignore")]);
+    assert_eq!(str_of(decoded), "ab");
+    let decoded = call(
+        "decode",
+        &[bytes(b"a\xffb"), text("ascii"), text("replace")],
+    );
+    assert_eq!(str_of(decoded), "a\u{fffd}b");
+}
+
+#[test]
+fn unrepresentable_characters_raise_and_honour_error_modes() {
+    let _guard = init();
+    call("encode", &[text("aé"), text("ascii")]);
+    assert_eq!(exc::pending_tag(), i64::from(UNICODE_ENCODE_ERROR));
+    assert_eq!(
+        value::to_string(exc::pending_value()),
+        "'ascii' codec can't encode character '\\xe9' in position 1: \
+         ordinal not in range(128)"
+    );
+    exc::clear();
+    assert_eq!(
+        bytes_of(call(
+            "encode",
+            &[text("aéé"), text("ascii"), text("ignore")]
+        )),
+        b"a"
+    );
+    assert_eq!(
+        bytes_of(call(
+            "encode",
+            &[text("aéé"), text("ascii"), text("replace")]
+        )),
+        b"a??"
+    );
+
+    call("encode", &[text("€"), text("latin-1")]);
+    assert_eq!(exc::pending_tag(), i64::from(UNICODE_ENCODE_ERROR));
+    assert_eq!(
+        value::to_string(exc::pending_value()),
+        "'latin-1' codec can't encode character '\\u20ac' in position 0: \
+         ordinal not in range(256)"
+    );
+    exc::clear();
+    assert_eq!(
+        bytes_of(call(
+            "encode",
+            &[text("€"), text("latin-1"), text("replace")]
+        )),
+        b"?"
+    );
+    assert_eq!(
+        bytes_of(call(
+            "encode",
+            &[text("€"), text("latin-1"), text("ignore")]
+        )),
+        b""
+    );
+}
+
+#[test]
+fn stateless_entries_report_input_lengths() {
+    let _guard = init();
+    let encoded = call("ascii_encode", &[text("aé"), text("replace")]);
+    let items = value::as_tuple(encoded).expect("tuple");
+    assert_eq!(bytes_of(items[0]), b"a?");
+    assert_eq!(value::as_integer(items[1]), Some(2));
+
+    let decoded = call("latin_1_decode", &[bytes(&[0xff])]);
+    let items = value::as_tuple(decoded).expect("tuple");
+    assert_eq!(str_of(items[0]), "ÿ");
+    assert_eq!(value::as_integer(items[1]), Some(1));
+
+    // `None` means "strict" for the stateless decoders.
+    let decoded = call("ascii_decode", &[bytes(b"ok"), NONE]);
+    let items = value::as_tuple(decoded).expect("tuple");
+    assert_eq!(str_of(items[0]), "ok");
+    assert_eq!(value::as_integer(items[1]), Some(2));
+}
+
+#[test]
+fn lookup_names_built_in_codecs_and_rejects_unknown_names() {
+    let _guard = init();
+    for (alias, encode_name, decode_name) in [
+        ("utf-8", "utf_8_encode", "utf_8_decode"),
+        ("ascii", "ascii_encode", "ascii_decode"),
+        ("latin_1", "latin_1_encode", "latin_1_decode"),
+        ("iso-8859-1", "latin_1_encode", "latin_1_decode"),
+        ("utf-16be", "utf_16_be_encode", "utf_16_be_decode"),
+        ("utf-32le", "utf_32_le_encode", "utf_32_le_decode"),
+    ] {
+        let encode = info_entry(alias, 0);
+        assert_eq!(
+            value::as_function(encode).map(|function| function.name.as_str()),
+            Some(encode_name),
+            "{alias}"
+        );
+        let decode = info_entry(alias, 1);
+        assert_eq!(
+            value::as_function(decode).map(|function| function.name.as_str()),
+            Some(decode_name),
+            "{alias}"
+        );
+        assert_eq!(info_entry(alias, 2), NONE, "{alias} incremental encoder");
+        assert_eq!(info_entry(alias, 3), NONE, "{alias} incremental decoder");
+    }
+    // Charset codecs are served through the system `iconv`, so `cp1252` is
+    // a real codec now; only a name no table knows is a LookupError.
+    let encode = info_entry("cp1252", 0);
+    assert_eq!(
+        value::as_function(encode).map(|function| function.name.as_str()),
+        Some("cp1252_encode"),
+        "cp1252 charset entry"
+    );
+    call("lookup", &[text("no-such-codec")]);
+    assert_eq!(exc::pending_tag(), i64::from(LOOKUP_ERROR));
+    assert_eq!(
+        value::to_string(exc::pending_value()),
+        "unknown encoding: no-such-codec"
+    );
+}
+
+#[test]
+fn registered_handlers_apply_to_encode_and_decode() {
+    let _guard = init();
+    let handler = call("lookup_error", &[text("ignore")]);
+    assert!(!exc::pending());
+    assert_eq!(call("register_error", &[text("mine"), handler]), NONE);
+    assert_eq!(
+        str_of(call(
+            "decode",
+            &[bytes(b"a\xffb"), text("ascii"), text("mine")]
+        )),
+        "ab"
+    );
+    assert_eq!(
+        bytes_of(call("encode", &[text("aé"), text("ascii"), text("mine")])),
+        b"a"
+    );
+}
+
+#[test]
+fn surrogateescape_decodes_undecodable_bytes_without_raising() {
+    let _guard = init();
+    let decoded = call(
+        "decode",
+        &[bytes(b"f\x80o\xff"), text("utf-8"), text("surrogateescape")],
+    );
+    assert!(!exc::pending());
+    // PEP 383: undecodable byte `b` becomes code point `0xDC00 + b`.
+    assert_eq!(codes_of(decoded), vec![0x66, 0xDC80, 0x6F, 0xDCFF]);
+    assert_eq!(codes_of(decoded).last().copied(), Some(0xDCFF));
+
+    // Every byte in 0x80..=0xff becomes one stand-in (one per byte).
+    let invalid: Vec<u8> = (0x80..=0xff).collect();
+    let decoded = call(
+        "decode",
+        &[bytes(&invalid), text("utf-8"), text("surrogateescape")],
+    );
+    let codes = codes_of(decoded);
+    assert_eq!(codes.len(), invalid.len());
+    assert_eq!(
+        codes,
+        invalid
+            .iter()
+            .map(|byte| 0xDC00 + u32::from(*byte))
+            .collect::<Vec<_>>()
+    );
+
+    // A surrogate encoded as UTF-8 is escaped byte by byte.
+    let decoded = call(
+        "decode",
+        &[
+            bytes(b"\xed\xb0\x80"),
+            text("utf-8"),
+            text("surrogateescape"),
+        ],
+    );
+    assert_eq!(codes_of(decoded), vec![0xDCED, 0xDCB0, 0xDC80]);
+
+    // ASCII takes the same per-byte path.
+    let decoded = call(
+        "decode",
+        &[bytes(b"a\xffb"), text("ascii"), text("surrogateescape")],
+    );
+    assert_eq!(codes_of(decoded), vec![0x61, 0xDCFF, 0x62]);
+}
+
+#[test]
+fn surrogateescape_encodes_the_stand_in_back_to_its_byte() {
+    let _guard = init();
+    let input: &[u8] = b"a\xffb";
+    for codec in ["utf-8", "ascii"] {
+        let decoded = call(
+            "decode",
+            &[bytes(input), text(codec), text("surrogateescape")],
+        );
+        assert!(!exc::pending(), "{codec}");
+        assert_eq!(codes_of(decoded), vec![0x61, 0xDCFF, 0x62], "{codec}");
+        let encoded = call("encode", &[decoded, text(codec), text("surrogateescape")]);
+        assert!(!exc::pending(), "{codec}");
+        assert_eq!(bytes_of(encoded), input, "{codec}");
+    }
+
+    // Latin-1 decodes every byte, so the handler only applies when
+    // encoding: the stand-in still stands for 0xff.
+    let decoded = call(
+        "decode",
+        &[bytes(input), text("latin-1"), text("surrogateescape")],
+    );
+    assert_eq!(str_of(decoded), "aÿb");
+    let encoded = call(
+        "encode",
+        &[
+            text_codes(&[0x61, 0xDCFF, 0x62]),
+            text("latin-1"),
+            text("surrogateescape"),
+        ],
+    );
+    assert_eq!(bytes_of(encoded), input);
+
+    // The exact acceptance case: one 0xff byte round-trips.
+    let decoded = call(
+        "decode",
+        &[bytes(&[0xff]), text("utf-8"), text("surrogateescape")],
+    );
+    assert_eq!(codes_of(decoded), vec![0xDCFF]);
+    let encoded = call("encode", &[decoded, text("utf-8"), text("surrogateescape")]);
+    assert_eq!(bytes_of(encoded), vec![0xff]);
+
+    // A truncated multi-byte sequence is escaped byte by byte too.
+    let decoded = call(
+        "decode",
+        &[
+            bytes(b"\xf0\x90\x80"),
+            text("utf-8"),
+            text("surrogateescape"),
+        ],
+    );
+    assert_eq!(codes_of(decoded), vec![0xDCF0, 0xDC90, 0xDC80]);
+}
+
+#[test]
+fn surrogateescape_leaves_valid_multibyte_text_alone() {
+    let _guard = init();
+    let decoded = call(
+        "decode",
+        &[
+            bytes("é€".as_bytes()),
+            text("utf-8"),
+            text("surrogateescape"),
+        ],
+    );
+    assert_eq!(str_of(decoded), "é€");
+    let encoded = call("encode", &[decoded, text("utf-8"), text("surrogateescape")]);
+    assert_eq!(bytes_of(encoded), "é€".as_bytes());
+}
+
+#[test]
+fn surrogateescape_rejects_other_unrepresentable_characters() {
+    let _guard = init();
+    call(
+        "encode",
+        &[text("€"), text("ascii"), text("surrogateescape")],
+    );
+    assert_eq!(exc::pending_tag(), i64::from(UNICODE_ENCODE_ERROR));
+    exc::clear();
+    call(
+        "encode",
+        &[text("€"), text("latin-1"), text("surrogateescape")],
+    );
+    assert_eq!(exc::pending_tag(), i64::from(UNICODE_ENCODE_ERROR));
+    exc::clear();
+}
+
+#[test]
+fn lookup_error_exposes_the_surrogateescape_handler() {
+    let _guard = init();
+    let handler = call("lookup_error", &[text("surrogateescape")]);
+    assert!(!exc::pending());
+    assert!(value::truthy(core_builtins::callable(handler)));
+
+    let decoded = call(
+        "decode",
+        &[bytes(b"a\xffb"), text("utf-8"), text("surrogateescape")],
+    );
+    assert_eq!(codes_of(decoded), vec![0x61, 0xDCFF, 0x62]);
+    let decoded = call(
+        "decode",
+        &[bytes(b"\xff"), text("ascii"), text("surrogateescape")],
+    );
+    assert_eq!(codes_of(decoded), vec![0xDCFF]);
+    let encoded = call("encode", &[decoded, text("ascii"), text("surrogateescape")]);
+    assert_eq!(bytes_of(encoded), b"\xff");
+}
+
+#[test]
+fn filesystem_helpers_use_utf8_with_surrogateescape() {
+    let _guard = init();
+    assert_eq!(fsdecode(b"plain"), "plain");
+    assert_eq!(fsencode("plain"), b"plain");
+    // The undecodable byte becomes its PEP 383 stand-in code point.
+    let undecodable = fsdecode(b"name-\xff");
+    assert_eq!(
+        value::str_codes(&undecodable).collect::<Vec<_>>(),
+        vec![0x6E, 0x61, 0x6D, 0x65, 0x2D, 0xDCFF]
+    );
+    assert_eq!(fsencode(&undecodable), b"name-\xff");
+    assert_eq!(
+        fsencode(&value::str_from_codes([
+            0x6E, 0x61, 0x6D, 0x65, 0x2D, 0xDCFF
+        ])),
+        b"name-\xff"
+    );
+}

@@ -1,0 +1,3 @@
+names = ["decimal", "_decimal"]
+origin = "rust"
+official_tests = ["test_decimal"]

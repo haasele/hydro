@@ -1,0 +1,3 @@
+names = ["_gdbm", "_dbm"]
+origin = "rust"
+official_tests = ["test_dbm"]

@@ -1,0 +1,3 @@
+names = ["fcntl"]
+origin = "rust"
+official_tests = ["test_fcntl"]

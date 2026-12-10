@@ -1,0 +1,3 @@
+names = ["_testinternalcapi"]
+origin = "rust"
+official_tests = ["test_capi"]

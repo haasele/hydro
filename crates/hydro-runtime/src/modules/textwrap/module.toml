@@ -1,0 +1,3 @@
+names = ["textwrap"]
+origin = "rust"
+official_tests = ["test_textwrap"]

@@ -1,0 +1,3 @@
+names = ["inspect"]
+origin = "rust"
+official_tests = ["test_inspect"]

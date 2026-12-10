@@ -1,0 +1,387 @@
+use super::*;
+use crate::value::{as_dict, as_list, as_tuple, encode_int};
+
+fn text(s: &str) -> i64 {
+    value::str_alloc(s.to_string())
+}
+
+fn evaluate(source: &str) -> i64 {
+    call("literal_eval", &[text(source)])
+}
+
+#[test]
+fn scalars_are_parsed() {
+    exc::init();
+    assert_eq!(value::as_integer(evaluate("42")), Some(42));
+    assert_eq!(value::as_integer(evaluate("-7")), Some(-7));
+    assert_eq!(value::as_integer(evaluate("+3")), Some(3));
+    assert_eq!(value::as_float(evaluate("2.5")), Some(2.5));
+    assert_eq!(value::as_float(evaluate("-1e2")), Some(-100.0));
+    assert_eq!(value::as_str(evaluate("'red'")), Some("red"));
+    assert_eq!(value::as_str(evaluate("\"a\\nb\"")), Some("a\nb"));
+    assert_eq!(evaluate("True"), TRUE);
+    assert_eq!(evaluate("False"), FALSE);
+    assert_eq!(evaluate("None"), NONE);
+    assert!(!exc::pending());
+}
+
+#[test]
+fn containers_are_parsed() {
+    exc::init();
+    let list = evaluate("[1, 2, 3]");
+    let items = as_list(list).expect("list");
+    assert_eq!(items.len(), 3);
+    assert_eq!(value::as_integer(items[2]), Some(3));
+
+    let tuple = evaluate("('a', 1)");
+    let items = as_tuple(tuple).expect("tuple");
+    assert_eq!(value::as_str(items[0]), Some("a"));
+    assert_eq!(value::as_integer(items[1]), Some(1));
+
+    assert_eq!(as_tuple(evaluate("()")).map(|items| items.len()), Some(0));
+    assert_eq!(value::as_integer(evaluate("(5)")), Some(5));
+    assert_eq!(as_tuple(evaluate("(5,)")).map(|items| items.len()), Some(1));
+
+    let dict = evaluate("{'k': [1, 2]}");
+    let pairs = as_dict(dict).expect("dict");
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(value::as_str(pairs[0].0), Some("k"));
+    assert_eq!(as_list(pairs[0].1).map(|items| items.len()), Some(2));
+    assert!(!exc::pending());
+}
+
+#[test]
+fn malformed_input_raises_value_error() {
+    exc::init();
+    assert_eq!(evaluate("1 + 2"), NONE);
+    assert!(exc::pending());
+    exc::clear();
+    assert_eq!(evaluate("1 2"), NONE);
+    assert!(exc::pending());
+    exc::clear();
+    assert_eq!(evaluate("{'k' 1}"), NONE);
+    assert!(exc::pending());
+    exc::clear();
+}
+
+#[test]
+fn non_string_argument_raises_type_error() {
+    exc::init();
+    let number = encode_int(1).expect("small int");
+    call("literal_eval", &[number]);
+    assert!(exc::pending());
+    exc::clear();
+}
+
+#[test]
+fn arg_node_is_a_constructible_ast_class() {
+    exc::init();
+    let class = class_value("ast", "arg").expect("ast.arg class");
+    assert_eq!(value::class_display_name(class), Some("arg"));
+
+    let node = call_kw(
+        "arg",
+        &[],
+        &[
+            ("arg".to_string(), text("value")),
+            ("annotation".to_string(), NONE),
+        ],
+    );
+    assert!(!exc::pending());
+    assert_eq!(value::instance_class_value(node), Some(class));
+    assert_eq!(
+        value::instance_attr(node, "arg").and_then(value::as_str),
+        Some("value")
+    );
+    assert_eq!(value::instance_attr(node, "annotation"), Some(NONE));
+    assert_eq!(value::instance_attr(node, "type_comment"), Some(NONE));
+
+    // Positional construction stores the fields in CPython order.
+    let positional = call("arg", &[text("item"), NONE, text("int")]);
+    assert_eq!(
+        value::instance_attr(positional, "arg").and_then(value::as_str),
+        Some("item")
+    );
+    assert_eq!(
+        value::instance_attr(positional, "type_comment").and_then(value::as_str),
+        Some("int")
+    );
+    assert!(!exc::pending());
+}
+
+fn fields_of(class: i64) -> Vec<Option<&'static str>> {
+    match value::class_lookup(class, "_fields") {
+        Some(value::ClassEntry::Attr(fields)) => value::as_tuple(fields)
+            .expect("_fields tuple")
+            .iter()
+            .map(|field| value::as_str(*field))
+            .collect(),
+        _ => panic!("class has no _fields"),
+    }
+}
+
+#[test]
+fn statement_and_helper_nodes_are_real_classes() {
+    exc::init();
+    let expected: &[(&str, &[&str])] = &[
+        ("Return", &["value"]),
+        ("If", &["test", "body", "orelse"]),
+        ("Else", &["body"]),
+        ("For", &["target", "iter", "body", "orelse", "type_comment"]),
+        ("While", &["test", "body", "orelse"]),
+        ("Try", &["body", "handlers", "orelse", "finalbody"]),
+        ("ExceptHandler", &["type", "name", "body"]),
+        ("Raise", &["exc", "cause"]),
+        ("Assert", &["test", "msg"]),
+        ("Import", &["names"]),
+        ("ImportFrom", &["module", "names", "level"]),
+        (
+            "FunctionDef",
+            &[
+                "name",
+                "args",
+                "body",
+                "decorator_list",
+                "returns",
+                "type_comment",
+                "type_params",
+            ],
+        ),
+        (
+            "AsyncFunctionDef",
+            &[
+                "name",
+                "args",
+                "body",
+                "decorator_list",
+                "returns",
+                "type_comment",
+                "type_params",
+            ],
+        ),
+        (
+            "ClassDef",
+            &[
+                "name",
+                "bases",
+                "keywords",
+                "body",
+                "decorator_list",
+                "type_params",
+            ],
+        ),
+        ("With", &["items", "body", "type_comment"]),
+        ("AsyncWith", &["items", "body", "type_comment"]),
+        ("Match", &["subject", "cases"]),
+        ("match_case", &["pattern", "guard", "body"]),
+        ("AugAssign", &["target", "op", "value"]),
+        ("AnnAssign", &["target", "annotation", "value", "simple"]),
+        ("Delete", &["targets"]),
+        ("Global", &["names"]),
+        ("Nonlocal", &["names"]),
+        ("Pass", &[]),
+        ("Break", &[]),
+        ("Continue", &[]),
+        ("Yield", &["value"]),
+        ("YieldFrom", &["value"]),
+        ("Await", &["value"]),
+        ("Lambda", &["args", "body"]),
+        ("JoinedStr", &["values"]),
+        ("FormattedValue", &["value", "conversion", "format_spec"]),
+        ("comprehension", &["target", "iter", "ifs", "is_async"]),
+        (
+            "arguments",
+            &[
+                "posonlyargs",
+                "args",
+                "vararg",
+                "kwonlyargs",
+                "kw_defaults",
+                "kwarg",
+                "defaults",
+            ],
+        ),
+        ("alias", &["name", "asname"]),
+        ("withitem", &["context_expr", "optional_vars"]),
+        ("TypeAlias", &["name", "type_params", "value"]),
+        ("TypeVar", &["name", "bound", "default_value"]),
+        ("ParamSpec", &["name", "default_value"]),
+        ("TypeVarTuple", &["name", "default_value"]),
+        ("Assign", &["targets", "value", "type_comment"]),
+        ("NamedExpr", &["target", "value"]),
+        ("TypeIgnore", &["lineno", "tag"]),
+        ("TryStar", &["body", "handlers", "orelse", "finalbody"]),
+        (
+            "AsyncFor",
+            &["target", "iter", "body", "orelse", "type_comment"],
+        ),
+        ("MatchValue", &["value"]),
+        ("MatchSingleton", &["value"]),
+        ("MatchSequence", &["patterns"]),
+        ("MatchMapping", &["keys", "patterns", "rest"]),
+        (
+            "MatchClass",
+            &["cls", "patterns", "kwd_attrs", "kwd_patterns"],
+        ),
+        ("MatchStar", &["name"]),
+        ("MatchAs", &["pattern", "name"]),
+        ("MatchOr", &["patterns"]),
+        ("ListComp", &["elt", "generators"]),
+        ("SetComp", &["elt", "generators"]),
+        ("DictComp", &["key", "value", "generators"]),
+        ("GeneratorExp", &["elt", "generators"]),
+    ];
+    for (name, fields) in expected {
+        let class = class_value("ast", name).unwrap_or_else(|| panic!("ast.{name}"));
+        assert_eq!(value::class_display_name(class), Some(*name));
+        assert_eq!(
+            fields_of(class),
+            fields.iter().map(|field| Some(*field)).collect::<Vec<_>>()
+        );
+        // A bare construction yields an instance of that class.
+        let node = call_kw(name, &[], &[]);
+        assert!(!exc::pending(), "constructing ast.{name}");
+        assert_eq!(value::instance_class_value(node), Some(class));
+        assert_eq!(node_class(name), Some(class));
+    }
+    assert!(!exc::pending());
+}
+
+#[test]
+fn statement_construction_uses_cpython_defaults() {
+    exc::init();
+    let ret = call_kw("Return", &[], &[("value".to_string(), NONE)]);
+    assert!(!exc::pending());
+    assert_eq!(value::instance_attr(ret, "value"), Some(NONE));
+
+    let first = call_kw("If", &[], &[]);
+    let second = call_kw("If", &[], &[]);
+    assert!(!exc::pending());
+    assert_eq!(value::instance_attr(first, "test"), Some(NONE));
+    let first_body = value::instance_attr(first, "body").expect("If.body");
+    let second_body = value::instance_attr(second, "body").expect("If.body");
+    assert_eq!(as_list(first_body).map(|items| items.len()), Some(0));
+    assert_eq!(
+        as_list(value::instance_attr(first, "orelse").unwrap()).map(|items| items.len()),
+        Some(0)
+    );
+    assert_ne!(first_body, second_body, "each node gets a fresh list");
+
+    let handler = call("ExceptHandler", &[]);
+    assert_eq!(
+        as_list(value::instance_attr(handler, "body").unwrap()).map(|items| items.len()),
+        Some(0)
+    );
+
+    let func = call_kw("FunctionDef", &[], &[("name".to_string(), text("f"))]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::instance_attr(func, "name").and_then(value::as_str),
+        Some("f")
+    );
+    assert_eq!(
+        as_list(value::instance_attr(func, "decorator_list").unwrap()).map(|items| items.len()),
+        Some(0)
+    );
+    assert_eq!(value::instance_attr(func, "returns"), Some(NONE));
+
+    // `Assign` is the primary statement node importers need.
+    let assign_class = class_value("ast", "Assign").expect("ast.Assign");
+    assert_eq!(
+        crate::modules::module_get_by_name("ast", "Assign"),
+        assign_class
+    );
+    assert_eq!(
+        crate::modules::module_get_by_name("_ast", "Assign"),
+        assign_class
+    );
+    let assign = call_kw(
+        "Assign",
+        &[],
+        &[
+            ("value".to_string(), NONE),
+            ("type_comment".to_string(), NONE),
+        ],
+    );
+    assert!(!exc::pending());
+    assert_eq!(value::instance_class_value(assign), Some(assign_class));
+    assert_eq!(
+        as_list(value::instance_attr(assign, "targets").unwrap()).map(|items| items.len()),
+        Some(0)
+    );
+    assert_eq!(value::instance_attr(assign, "value"), Some(NONE));
+
+    let named = call("NamedExpr", &[]);
+    assert!(!exc::pending());
+    assert_eq!(value::instance_attr(named, "target"), Some(NONE));
+    assert_eq!(value::instance_attr(named, "value"), Some(NONE));
+
+    // A positional field and the same field by keyword conflict.
+    let _ = call_kw("Return", &[NONE], &[("value".to_string(), NONE)]);
+    assert!(exc::pending());
+    exc::clear();
+
+    // Too many positional fields are rejected, never stored as extras.
+    let _ = call("Return", &[NONE, NONE]);
+    assert!(exc::pending());
+    exc::clear();
+}
+
+#[test]
+fn unknown_node_fields_raise_type_error() {
+    exc::init();
+    let node = call_kw("Return", &[], &[("bogus".to_string(), NONE)]);
+    assert_eq!(node, NONE);
+    assert!(exc::pending());
+    assert_eq!(exc::pending_tag(), i64::from(TYPE_ERROR));
+    exc::clear();
+    assert!(!exc::pending());
+}
+
+#[test]
+fn node_aliases_share_the_canonical_class() {
+    exc::init();
+    assert_eq!(
+        class_value("ast", "MatchCase"),
+        class_value("ast", "match_case")
+    );
+    assert_eq!(
+        class_value("ast", "Comprehension"),
+        class_value("ast", "comprehension")
+    );
+    // `_ast` is an alias module: its names resolve to the same classes.
+    assert_eq!(
+        crate::modules::module_get_by_name("_ast", "Return"),
+        class_value("ast", "Return").expect("ast.Return")
+    );
+    assert_eq!(
+        crate::modules::module_get_by_name("_ast", "MatchCase"),
+        class_value("ast", "match_case").expect("ast.match_case")
+    );
+    let node = call_kw("Comprehension", &[], &[]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::instance_class_value(node),
+        class_value("ast", "comprehension")
+    );
+    assert_eq!(
+        as_list(value::instance_attr(node, "ifs").unwrap()).map(|items| items.len()),
+        Some(0)
+    );
+}
+
+#[test]
+fn existing_expression_node_defaults_are_unchanged() {
+    exc::init();
+    let name = call_kw("Name", &[], &[]);
+    assert!(!exc::pending());
+    assert_eq!(value::instance_attr(name, "id"), Some(NONE));
+    assert_eq!(value::instance_attr(name, "ctx"), Some(NONE));
+    assert_eq!(
+        fields_of(class_value("ast", "Name").unwrap()),
+        vec![Some("id"), Some("ctx")]
+    );
+    let call_node = call_kw("Call", &[], &[]);
+    assert_eq!(value::instance_attr(call_node, "args"), Some(NONE));
+    assert_eq!(value::instance_attr(call_node, "keywords"), Some(NONE));
+}

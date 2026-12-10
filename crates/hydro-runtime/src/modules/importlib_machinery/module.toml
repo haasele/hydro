@@ -1,0 +1,3 @@
+names = ["importlib.machinery"]
+origin = "rust"
+official_tests = ["test_importlib"]

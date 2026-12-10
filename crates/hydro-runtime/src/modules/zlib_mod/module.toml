@@ -1,0 +1,3 @@
+names = ["zlib"]
+origin = "rust"
+official_tests = ["test_zlib"]

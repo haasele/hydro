@@ -1,0 +1,3 @@
+names = ["sqlite3", "_sqlite3"]
+origin = "rust"
+official_tests = ["test_sqlite3"]

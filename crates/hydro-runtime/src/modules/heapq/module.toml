@@ -1,0 +1,3 @@
+names = ["heapq", "_heapq"]
+origin = "rust"
+official_tests = ["test_heapq"]

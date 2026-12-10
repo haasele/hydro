@@ -1,0 +1,3 @@
+names = ["timeit"]
+origin = "rust"
+official_tests = ["test_timeit"]

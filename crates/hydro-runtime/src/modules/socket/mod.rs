@@ -1,0 +1,6430 @@
+//! `socket`: TCP, UDP and client TLS sockets over `std::net` and `rustls`.
+//!
+//! A socket object is a childless heap object holding a mutex-protected
+//! [`SocketInner`]. The native kind starts unbound, becomes a
+//! [`TcpListener`] after `bind` (stream sockets) or [`UdpSocket`] after
+//! `bind`/`sendto` (datagram sockets), a [`TcpStream`] after
+//! `connect`/`accept`, and a [`TlsStream`] after `ssl.SSLContext.wrap_socket`;
+//! dropping the object closes the underlying descriptor.
+//!
+//! Every operation that may block (`connect`, `accept`, `recv`, `sendall`,
+//! host resolution, `poll`, the TLS handshake and TLS record I/O) parks the
+//! calling thread for the collector via [`heap::blocking_enter`]/
+//! [`heap::blocking_leave`]. The socket mutex is never held across such a
+//! block: stream and datagram operations work on a duplicated descriptor
+//! (`try_clone`) taken under the lock, and the TLS session is moved out of the
+//! state for the duration of the operation. A second thread waiting for the
+//! mutex can therefore always reach a GC safepoint, and no Python object is
+//! allocated while the thread is parked.
+//!
+//! Timeouts are stored on the object. `timeout=None` blocks, a finite timeout
+//! applies `SO_RCVTIMEO`/`SO_SNDTIMEO` and a zero timeout puts the descriptor
+//! in non-blocking mode. Non-blocking readiness failures (`EAGAIN`/`EWOULDBLOCK`)
+//! raise `OSError` with errno 11 (`BlockingIOError` semantics); finite timeouts
+//! raise `OSError("timed out")`. The runtime's exception registry has no
+//! dedicated `BlockingIOError`/`socket.timeout`/`SSLError` tags (only the
+//! fixed `ExcKind` set in `hydro-ir`), so TLS failures are reported as `OSError`
+//! carrying an `[SSL] ...` message.
+//!
+//! IPv6 sockets bind and format with the usual `(host, port, flowinfo,
+//! scopeid)` 4-tuple; host strings in brackets (`[::1]`) are accepted
+//! everywhere a host is accepted.
+//!
+//! `ssl.SSLContext` follows CPython's rules: `verify_mode` and
+//! `check_hostname` stay consistent (`CERT_NONE` is rejected while host-name
+//! checking is enabled), `load_cert_chain`/`load_verify_locations` read real
+//! PEM/DER files, `set_alpn_protocols` feeds rustls' client hello and
+//! `post_handshake_auth` is stored for `http.client`. rustls clients never
+//! perform post-handshake authentication and server-side TLS is not
+//! implemented, so `SSLContext(PROTOCOL_TLS_SERVER).wrap_socket` reports that
+//! explicitly. `_create_stdlib_context`/`_create_unverified_context` and
+//! `_create_default_https_context` mirror the CPython factories the stdlib
+//! uses to build client contexts.
+//!
+//! Host lookup covers `gethostname`, `gethostbyname`, `getaddrinfo` and
+//! `getfqdn`; the last one reverse-resolves the name it is given (the local
+//! host name when the argument is empty), so it reports the resolver's
+//! canonical name instead of echoing its argument. `has_ipv6` reports whether
+//! the platform can create IPv6 sockets, probed the first time it is read.
+
+use super::ModuleDef;
+
+use std::io::{self, Read, Write};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+    ServerName, UnixTime,
+};
+
+use hydro_ir::MethodKind;
+
+use crate::core::globals;
+use crate::exc::{self, ATTRIBUTE_ERROR, OS_ERROR, TYPE_ERROR, UNICODE_ERROR, VALUE_ERROR};
+use crate::heap;
+use crate::value::{self, NONE};
+
+/// Address families exposed by the module.
+pub(crate) const AF_UNSPEC: i64 = 0;
+pub(crate) const AF_UNIX: i64 = 1;
+pub(crate) const AF_INET: i64 = 2;
+pub(crate) const AF_INET6: i64 = 10;
+
+/// Socket types.
+pub(crate) const SOCK_STREAM: i64 = 1;
+pub(crate) const SOCK_DGRAM: i64 = 2;
+
+/// Protocol numbers.
+pub(crate) const IPPROTO_IP: i64 = 0;
+pub(crate) const IPPROTO_TCP: i64 = 6;
+pub(crate) const IPPROTO_UDP: i64 = 17;
+pub(crate) const IPPROTO_IPV6: i64 = 41;
+
+/// IPv6 socket options.
+pub(crate) const IPV6_V6ONLY: i64 = 26;
+
+const SOL_SOCKET: i64 = 1;
+
+const SHUT_RD: i64 = 0;
+const SHUT_WR: i64 = 1;
+const SHUT_RDWR: i64 = 2;
+
+/// Whether this platform's socket layer supports IPv6, probed once.
+///
+/// CPython publishes `has_ipv6` from its build configuration; Hydro probes
+/// the capability instead of assuming it, so a kernel built or configured
+/// without IPv6 reports `False` and `socket.has_ipv6`-guarded tests skip
+/// truthfully.
+static HAS_IPV6: LazyLock<bool> =
+    LazyLock::new(|| UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).is_ok());
+
+/// `socket.has_ipv6`: whether the platform's socket layer supports IPv6.
+pub(crate) fn has_ipv6() -> bool {
+    *HAS_IPV6
+}
+
+/// TLS verification modes, mirroring `ssl.CERT_*`.
+const CERT_NONE: i64 = 0;
+const CERT_OPTIONAL: i64 = 1;
+const CERT_REQUIRED: i64 = 2;
+
+/// `ssl.OP_ALL`: the compatibility options `SSLContext` reports.
+const OP_ALL: i64 = 0x80000;
+
+/// ALPN protocol names are length-prefixed with one byte, so a name is
+/// 1..=255 bytes long.
+const ALPN_MAX_LENGTH: usize = 255;
+
+/// `SSLContext` protocol selectors.
+const PROTOCOL_TLS: i64 = 2;
+const PROTOCOL_TLS_CLIENT: i64 = 16;
+const PROTOCOL_TLS_SERVER: i64 = 17;
+
+/// Native socket state.
+pub(crate) enum SocketKind {
+    /// Created but not bound to an address yet.
+    Unbound,
+    /// Bound and listening for connections.
+    Listener(TcpListener),
+    /// Connected (or accepted) stream.
+    Stream(TcpStream),
+    /// A non-blocking connect that has not completed yet.
+    Connecting(TcpStream),
+    /// A datagram socket; `None` is an unbound descriptor-like socket that is
+    /// bound implicitly on the first `bind`/`sendto`/`connect`.
+    Datagram(Option<UdpSocket>),
+    /// A client TLS session. `None` means an operation currently owns the
+    /// session after moving it out of the mutex.
+    Tls(Option<Box<TlsStream>>),
+    /// Ownership temporarily moved out by a TLS operation.
+    Busy,
+}
+
+/// Mutex-protected payload of a `socket` object.
+pub(crate) struct SocketInner {
+    kind: SocketKind,
+    family: i64,
+    sock_type: i64,
+    timeout: Option<Duration>,
+    closed: bool,
+    /// Values recorded by `setsockopt`, returned by `getsockopt`.
+    options: Vec<((i32, i32), i64)>,
+}
+
+/// Heap payload of a `socket` object.
+pub(crate) struct SocketState {
+    inner: Mutex<SocketInner>,
+}
+
+/// A client-side TLS session layered over a connected stream.
+pub(crate) struct TlsStream {
+    conn: ClientConnection,
+    tcp: TcpStream,
+}
+
+impl SocketState {
+    /// A freshly created, unbound socket.
+    pub(crate) fn unbound(family: i64, sock_type: i64, timeout: Option<Duration>) -> SocketState {
+        SocketState {
+            inner: Mutex::new(SocketInner {
+                kind: SocketKind::Unbound,
+                family,
+                sock_type,
+                timeout,
+                closed: false,
+                options: Vec::new(),
+            }),
+        }
+    }
+
+    /// A connected stream socket with the given timeout.
+    pub(crate) fn stream(stream: TcpStream, family: i64, timeout: Option<Duration>) -> SocketState {
+        SocketState {
+            inner: Mutex::new(SocketInner {
+                kind: SocketKind::Stream(stream),
+                family,
+                sock_type: SOCK_STREAM,
+                timeout,
+                closed: false,
+                options: Vec::new(),
+            }),
+        }
+    }
+
+    /// An unbound datagram socket.
+    fn datagram(udp: Option<UdpSocket>, family: i64, timeout: Option<Duration>) -> SocketState {
+        SocketState {
+            inner: Mutex::new(SocketInner {
+                kind: SocketKind::Datagram(udp),
+                family,
+                sock_type: SOCK_DGRAM,
+                timeout,
+                closed: false,
+                options: Vec::new(),
+            }),
+        }
+    }
+
+    fn from_inner(inner: SocketInner) -> SocketState {
+        SocketState {
+            inner: Mutex::new(inner),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SocketInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Renders the object like CPython's `repr(socket)`.
+    pub(crate) fn render(&self) -> String {
+        let inner = self.lock();
+        if inner.closed {
+            return "<socket closed>".to_string();
+        }
+        match &inner.kind {
+            SocketKind::Unbound => "<socket object, unbound>".to_string(),
+            SocketKind::Listener(listener) => {
+                format!(
+                    "<socket object, fd={}, listening>",
+                    raw_fd_listener(listener)
+                )
+            }
+            SocketKind::Stream(stream) | SocketKind::Connecting(stream) => {
+                format!("<socket object, fd={}>", raw_fd_stream(stream))
+            }
+            SocketKind::Datagram(Some(udp)) => {
+                format!("<socket object, fd={}>", raw_fd_udp(udp))
+            }
+            SocketKind::Datagram(None) => "<socket object, unbound>".to_string(),
+            SocketKind::Tls(Some(tls)) => {
+                format!("<socket object, fd={}, TLS>", raw_fd_stream(&tls.tcp))
+            }
+            SocketKind::Tls(None) | SocketKind::Busy => "<socket object, busy>".to_string(),
+        }
+    }
+}
+
+impl SocketInner {
+    fn fd(&self) -> Option<i32> {
+        match &self.kind {
+            SocketKind::Listener(listener) => Some(raw_fd_listener(listener)),
+            SocketKind::Stream(stream) | SocketKind::Connecting(stream) => {
+                Some(raw_fd_stream(stream))
+            }
+            SocketKind::Datagram(Some(udp)) => Some(raw_fd_udp(udp)),
+            SocketKind::Tls(Some(tls)) => Some(raw_fd_stream(&tls.tcp)),
+            SocketKind::Unbound
+            | SocketKind::Datagram(None)
+            | SocketKind::Tls(None)
+            | SocketKind::Busy => None,
+        }
+    }
+
+    fn nonblocking(&self) -> bool {
+        self.timeout == Some(Duration::ZERO)
+    }
+}
+
+impl Drop for SocketState {
+    fn drop(&mut self) {
+        let inner = self
+            .inner
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.closed = true;
+        // Dropping the payload closes the descriptor.
+        inner.kind = SocketKind::Unbound;
+    }
+}
+
+/// Descriptor number of a live socket, used by `select`.
+pub(crate) fn descriptor(state: &SocketState) -> Option<i32> {
+    let inner = state.lock();
+    if inner.closed {
+        return None;
+    }
+    inner.fd()
+}
+
+#[cfg(unix)]
+fn raw_fd_listener(listener: &TcpListener) -> i32 {
+    use std::os::unix::io::AsRawFd;
+    listener.as_raw_fd()
+}
+
+#[cfg(not(unix))]
+fn raw_fd_listener(_listener: &TcpListener) -> i32 {
+    -1
+}
+
+#[cfg(unix)]
+fn raw_fd_stream(stream: &TcpStream) -> i32 {
+    use std::os::unix::io::AsRawFd;
+    stream.as_raw_fd()
+}
+
+#[cfg(not(unix))]
+fn raw_fd_stream(_stream: &TcpStream) -> i32 {
+    -1
+}
+
+#[cfg(unix)]
+fn raw_fd_udp(udp: &UdpSocket) -> i32 {
+    use std::os::unix::io::AsRawFd;
+    udp.as_raw_fd()
+}
+
+#[cfg(not(unix))]
+fn raw_fd_udp(_udp: &UdpSocket) -> i32 {
+    -1
+}
+
+fn os_error(message: &str) -> i64 {
+    exc::raise_with_message(OS_ERROR, message)
+}
+
+/// Python-style `OSError` text, e.g. `[Errno 111] Connection refused`.
+fn io_error(error: io::Error) -> i64 {
+    let text = error.to_string();
+    match error.raw_os_error() {
+        Some(code) => {
+            let detail = text.split(" (os error").next().unwrap_or(text.as_str());
+            os_error(&format!("[Errno {code}] {detail}"))
+        }
+        None => os_error(&text),
+    }
+}
+
+fn timeout_error() -> i64 {
+    os_error("timed out")
+}
+
+/// `BlockingIOError`-style failure. The exception registry has no dedicated
+/// tag, so this is an `OSError` carrying errno 11, which `except OSError`
+/// catches exactly like CPython's `BlockingIOError` subclass.
+fn blocking_error() -> i64 {
+    os_error("[Errno 11] Resource temporarily unavailable")
+}
+
+fn ssl_error(message: &str) -> i64 {
+    raise_ssl_exception(
+        ssl_exception_class("SSLError"),
+        "SSLError",
+        &format!("[SSL] {message}"),
+    )
+}
+
+fn is_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// Maps a network error using the socket's timeout mode: a non-blocking
+/// descriptor reports `BlockingIOError` semantics, a finite timeout reports
+/// "timed out", and any other failure keeps its errno text.
+fn map_net_error(error: io::Error, timeout: Option<Duration>) -> i64 {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            if timeout == Some(Duration::ZERO)
+                || (error.kind() == io::ErrorKind::WouldBlock && timeout.is_none())
+            {
+                blocking_error()
+            } else {
+                timeout_error()
+            }
+        }
+        _ => {
+            let text = error.to_string();
+            if text.contains("[SSL: CERTIFICATE_VERIFY_FAILED]") {
+                return ssl_certificate_error(&text);
+            }
+            if text.starts_with("[SSL] ") {
+                return raise_ssl_exception(ssl_exception_class("SSLError"), "SSLError", &text);
+            }
+            io_error(error)
+        }
+    }
+}
+
+fn descriptor_error() -> i64 {
+    os_error("[Errno 9] Bad file descriptor")
+}
+
+fn not_connected_io() -> io::Error {
+    io::Error::from_raw_os_error(107)
+}
+
+fn invalid_argument_error() -> i64 {
+    os_error("[Errno 22] Invalid argument")
+}
+
+fn type_error(message: &str) -> i64 {
+    exc::raise_with_message(TYPE_ERROR, message)
+}
+
+fn value_error(message: &str) -> i64 {
+    exc::raise_with_message(VALUE_ERROR, message)
+}
+
+fn encode_int(n: i64) -> i64 {
+    value::encode_int(n)
+        .unwrap_or_else(|| exc::raise_with_message(crate::exc::OVERFLOW_ERROR, "integer overflow"))
+}
+
+fn arity(method: &str, args: &[i64], min: usize, max: usize) -> Option<i64> {
+    if args.len() >= min && args.len() <= max {
+        return None;
+    }
+    let detail = if min == max {
+        if min == 1 {
+            "exactly one argument".to_string()
+        } else {
+            format!("exactly {min} arguments")
+        }
+    } else {
+        format!("{min} to {max} arguments")
+    };
+    Some(type_error(&format!(
+        "socket.{method}() takes {detail} ({} given)",
+        args.len()
+    )))
+}
+
+fn int_argument(v: i64, position: &str) -> Result<i64, i64> {
+    value::as_integer(v).ok_or_else(|| {
+        type_error(&format!(
+            "{position} must be an integer, not {}",
+            value::type_name(v)
+        ))
+    })
+}
+
+fn optional_int(args: &[i64], index: usize, name: &str, default: i64) -> Result<i64, i64> {
+    match args.get(index) {
+        Some(&v) if v != NONE => int_argument(v, name),
+        _ => Ok(default),
+    }
+}
+
+/// A decoded socket address: host text plus optional IPv6 scope id.
+struct Address {
+    host: String,
+    port: u16,
+    scope_id: u32,
+}
+
+/// Decodes a 2-tuple `(host, port)` or a 4-tuple `(host, port, flowinfo,
+/// scopeid)` (which is what IPv6 `getsockname`/`getpeername` return).
+fn address_argument(v: i64) -> Result<Address, i64> {
+    let items = value::as_tuple(v).or_else(|| value::as_list(v));
+    let Some(items) = items else {
+        return Err(type_error(&format!(
+            "address must be a pair (host, port), not {}",
+            value::type_name(v)
+        )));
+    };
+    if items.len() != 2 && items.len() != 4 {
+        return Err(os_error("address must be a 2-tuple (host, port)"));
+    }
+    let host = value::as_str(items[0]).ok_or_else(|| {
+        type_error(&format!(
+            "host must be str, not {}",
+            value::type_name(items[0])
+        ))
+    })?;
+    let port = int_argument(items[1], "port")?;
+    let port = u16::try_from(port).map_err(|_| os_error("port must be 0-65535"))?;
+    let scope_id = if items.len() == 4 {
+        let scope = int_argument(items[3], "scopeid")?;
+        u32::try_from(scope).map_err(|_| os_error("scopeid must be 0-4294967295"))?
+    } else {
+        0
+    };
+    Ok(Address {
+        host: host.to_string(),
+        port,
+        scope_id,
+    })
+}
+
+/// Decodes `None` or a non-negative number of seconds.
+fn timeout_argument(v: i64) -> Result<Option<Duration>, i64> {
+    // `_GLOBAL_DEFAULT_TIMEOUT` is a sentinel, not a duration: passing it
+    // means "use the module default", exactly like `None`.
+    if v == NONE || v == global_default_timeout() {
+        return Ok(None);
+    }
+    let seconds = if let Some(integer) = value::as_integer(v) {
+        integer as f64
+    } else if let Some(float) = value::as_float(v) {
+        float
+    } else {
+        return Err(type_error(&format!(
+            "timeout must be a float or None, not {}",
+            value::type_name(v)
+        )));
+    };
+    if seconds.is_nan() || seconds < 0.0 || !seconds.is_finite() || seconds >= u64::MAX as f64 {
+        return Err(value_error("Timeout value out of range"));
+    }
+    Ok(Some(Duration::from_secs_f64(seconds)))
+}
+
+fn tuple_addr(addr: SocketAddr) -> i64 {
+    let host = value::str_alloc(addr.ip().to_string());
+    let port = encode_int(addr.port() as i64);
+    match addr {
+        SocketAddr::V4(_) => value::tuple_new(vec![host, port]),
+        SocketAddr::V6(v6) => value::tuple_new(vec![
+            host,
+            port,
+            encode_int(v6.flowinfo() as i64),
+            encode_int(v6.scope_id() as i64),
+        ]),
+    }
+}
+
+fn family_of(addr: &SocketAddr) -> i64 {
+    if addr.is_ipv4() {
+        AF_INET
+    } else {
+        AF_INET6
+    }
+}
+
+fn family_matches(ip: IpAddr, family: i64) -> bool {
+    match family {
+        AF_INET => ip.is_ipv4(),
+        AF_INET6 => ip.is_ipv6(),
+        _ => true,
+    }
+}
+
+fn wildcard(family: i64) -> &'static str {
+    if family == AF_INET6 {
+        "::"
+    } else {
+        "0.0.0.0"
+    }
+}
+
+/// Strips the brackets CPython accepts around IPv6 literals (`[::1]`).
+fn strip_brackets(host: &str) -> &str {
+    let bytes = host.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'[' && bytes[bytes.len() - 1] == b']' {
+        &host[1..host.len() - 1]
+    } else {
+        host
+    }
+}
+
+/// Resolves `host`/`port`, parking for the collector while the resolver runs.
+fn resolve(host: &str, port: u16, family: i64) -> Result<Vec<SocketAddr>, io::Error> {
+    let host = strip_brackets(host);
+    let host = if host.is_empty() {
+        wildcard(family)
+    } else {
+        host
+    };
+    // A literal address needs no resolver, and `ToSocketAddrs` would accept it
+    // anyway; handling it directly keeps the common case allocation-light and
+    // preserves malformed-literal errors.
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if family_matches(ip, family) || family == AF_UNSPEC {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Name or service not known: {host}"),
+        ));
+    }
+    heap::blocking_enter();
+    let resolved = (host, port).to_socket_addrs();
+    heap::blocking_leave();
+    let mut addrs: Vec<SocketAddr> = resolved?
+        .filter(|addr| family_matches(addr.ip(), family))
+        .collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Name or service not known: {host}"),
+        ));
+    }
+    addrs.shrink_to_fit();
+    Ok(addrs)
+}
+
+fn scope_address(addr: SocketAddr, scope_id: u32) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(mut v6) if scope_id != 0 => {
+            v6.set_scope_id(scope_id);
+            SocketAddr::V6(v6)
+        }
+        other => other,
+    }
+}
+
+/// Runs `operation` while parked for the collector unless the timeout is zero
+/// (a zero timeout makes the descriptor non-blocking, so the call returns
+/// immediately without waiting).
+fn parked<T>(timeout: Option<Duration>, operation: impl FnOnce() -> T) -> T {
+    if timeout.is_none_or(|limit| !limit.is_zero()) {
+        heap::blocking_enter();
+        let result = operation();
+        heap::blocking_leave();
+        result
+    } else {
+        operation()
+    }
+}
+
+/// Applies `timeout` to a duplicated stream before a read/write operation.
+fn prepare(stream: &TcpStream, timeout: Option<Duration>, read: bool) -> Result<(), i64> {
+    let result = match timeout {
+        None => {
+            let result = stream.set_nonblocking(false);
+            result.and_then(|_| {
+                if read {
+                    stream.set_read_timeout(None)
+                } else {
+                    stream.set_write_timeout(None)
+                }
+            })
+        }
+        Some(limit) if limit.is_zero() => stream.set_nonblocking(true),
+        Some(limit) => {
+            let result = stream.set_nonblocking(false);
+            result.and_then(|_| {
+                if read {
+                    stream.set_read_timeout(Some(limit))
+                } else {
+                    stream.set_write_timeout(Some(limit))
+                }
+            })
+        }
+    };
+    result.map_err(io_error)
+}
+
+/// Applies the timeout to both directions, as the TLS handshake and record
+/// layer may read and write in the same call.
+fn prepare_both(stream: &TcpStream, timeout: Option<Duration>) -> Result<(), i64> {
+    prepare(stream, timeout, true)?;
+    prepare(stream, timeout, false)
+}
+
+fn prepare_udp(udp: &UdpSocket, timeout: Option<Duration>, read: bool) -> Result<(), i64> {
+    let result = match timeout {
+        None => {
+            let result = udp.set_nonblocking(false);
+            result.and_then(|_| {
+                if read {
+                    udp.set_read_timeout(None)
+                } else {
+                    udp.set_write_timeout(None)
+                }
+            })
+        }
+        Some(limit) if limit.is_zero() => udp.set_nonblocking(true),
+        Some(limit) => {
+            let result = udp.set_nonblocking(false);
+            result.and_then(|_| {
+                if read {
+                    udp.set_read_timeout(Some(limit))
+                } else {
+                    udp.set_write_timeout(Some(limit))
+                }
+            })
+        }
+    };
+    result.map_err(io_error)
+}
+
+enum NonblockingConnect {
+    Connected(TcpStream),
+    Pending(TcpStream),
+}
+
+#[cfg(unix)]
+fn raw_sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    match addr {
+        SocketAddr::V4(v4) => {
+            // SAFETY: `storage` is large enough for a `sockaddr_in`.
+            let sin = unsafe { &mut *(&mut storage as *mut _ as *mut libc::sockaddr_in) };
+            sin.sin_family = libc::AF_INET as libc::sa_family_t;
+            sin.sin_port = v4.port().to_be();
+            // Network byte order stored in memory.
+            sin.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+            (
+                storage,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        }
+        SocketAddr::V6(v6) => {
+            // SAFETY: `storage` is large enough for a `sockaddr_in6`.
+            let sin6 = unsafe { &mut *(&mut storage as *mut _ as *mut libc::sockaddr_in6) };
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = v6.port().to_be();
+            sin6.sin6_flowinfo = v6.flowinfo();
+            sin6.sin6_addr.s6_addr = v6.ip().octets();
+            sin6.sin6_scope_id = v6.scope_id();
+            (
+                storage,
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            )
+        }
+    }
+}
+
+#[cfg(unix)]
+fn connect_nonblocking(addr: SocketAddr) -> io::Result<NonblockingConnect> {
+    use std::os::unix::io::FromRawFd;
+    let domain = if addr.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    // SAFETY: `socket` returns an owned descriptor or -1.
+    let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh owned stream descriptor.
+    let stream = unsafe { TcpStream::from_raw_fd(fd) };
+    stream.set_nonblocking(true)?;
+    let (storage, length) = raw_sockaddr(addr);
+    // SAFETY: `storage` holds an initialized sockaddr of `length` bytes.
+    let result =
+        unsafe { libc::connect(fd, &storage as *const _ as *const libc::sockaddr, length) };
+    if result == 0 {
+        return Ok(NonblockingConnect::Connected(stream));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EINPROGRESS) {
+        Ok(NonblockingConnect::Pending(stream))
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(not(unix))]
+fn connect_nonblocking(addr: SocketAddr) -> io::Result<NonblockingConnect> {
+    match TcpStream::connect_timeout(&addr, Duration::from_micros(1)) {
+        Ok(stream) => Ok(NonblockingConnect::Connected(stream)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Connects to the first reachable address, honouring the timeout.
+fn connect_stream(
+    host: &str,
+    port: u16,
+    family: i64,
+    timeout: Option<Duration>,
+) -> io::Result<NonblockingConnect> {
+    let addrs = resolve(host, port, family)?;
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no address to connect to");
+    match timeout {
+        None => {
+            heap::blocking_enter();
+            for addr in &addrs {
+                match TcpStream::connect(*addr) {
+                    Ok(stream) => {
+                        heap::blocking_leave();
+                        return Ok(NonblockingConnect::Connected(stream));
+                    }
+                    Err(error) => last = error,
+                }
+            }
+            heap::blocking_leave();
+            Err(last)
+        }
+        Some(limit) if limit.is_zero() => {
+            for addr in &addrs {
+                match connect_nonblocking(*addr) {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(error) => last = error,
+                }
+            }
+            Err(last)
+        }
+        Some(limit) => {
+            let deadline = Instant::now().checked_add(limit);
+            for addr in &addrs {
+                let remaining = match deadline {
+                    Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                    None => limit,
+                };
+                if remaining.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+                }
+                heap::blocking_enter();
+                let result = TcpStream::connect_timeout(addr, remaining);
+                heap::blocking_leave();
+                match result {
+                    Ok(stream) => return Ok(NonblockingConnect::Connected(stream)),
+                    Err(error) => last = error,
+                }
+            }
+            if is_timeout(&last) {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"))
+            } else {
+                Err(last)
+            }
+        }
+    }
+}
+
+/// Creates a socket, binds it to `source`, then connects to `addr`, preserving
+/// the timeout semantics of [`connect_stream`] (`None` blocks, zero parks the
+/// connection in the returned [`NonblockingConnect::Pending`], a finite limit
+/// polls until the deadline).
+#[cfg(unix)]
+fn connect_bound(
+    addr: SocketAddr,
+    source: SocketAddr,
+    timeout: Option<Duration>,
+) -> io::Result<NonblockingConnect> {
+    use std::os::unix::io::FromRawFd;
+    let domain = if addr.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    // SAFETY: `socket` returns an owned descriptor or -1.
+    let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh owned stream descriptor.
+    let stream = unsafe { TcpStream::from_raw_fd(fd) };
+    let (storage, length) = raw_sockaddr(source);
+    // SAFETY: `storage` holds an initialized sockaddr of `length` bytes.
+    if unsafe { libc::bind(fd, &storage as *const _ as *const libc::sockaddr, length) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (storage, length) = raw_sockaddr(addr);
+    // SAFETY: `storage` is initialized for this call.
+    let connect =
+        || unsafe { libc::connect(fd, &storage as *const _ as *const libc::sockaddr, length) };
+    match timeout {
+        None => {
+            heap::blocking_enter();
+            let result = connect();
+            heap::blocking_leave();
+            if result == 0 {
+                Ok(NonblockingConnect::Connected(stream))
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        Some(limit) if limit.is_zero() => {
+            stream.set_nonblocking(true)?;
+            if connect() == 0 {
+                Ok(NonblockingConnect::Connected(stream))
+            } else {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINPROGRESS) {
+                    Ok(NonblockingConnect::Pending(stream))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+        Some(limit) => {
+            stream.set_nonblocking(true)?;
+            if connect() != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINPROGRESS) {
+                    return Err(error);
+                }
+                wait_connected(fd, limit)?;
+            }
+            // `TcpStream::connect_timeout` (the unbound path) leaves the
+            // stream blocking; match it after the poll completes.
+            stream.set_nonblocking(false)?;
+            Ok(NonblockingConnect::Connected(stream))
+        }
+    }
+}
+
+/// Waits for a non-blocking `connect` to finish and reports its `SO_ERROR`.
+#[cfg(unix)]
+fn wait_connected(fd: libc::c_int, limit: Duration) -> io::Result<()> {
+    let deadline = Instant::now().checked_add(limit);
+    loop {
+        let remaining = match deadline {
+            Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+            None => limit,
+        };
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        }
+        let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pollfd` is one writable element for the duration of `poll`.
+        let ready = parked(Some(remaining), || unsafe {
+            libc::poll(&mut pollfd, 1, millis.max(1))
+        });
+        if ready < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if ready == 0 {
+            continue;
+        }
+        let mut error: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the option buffer is one `c_int`; `length` is its size.
+        let result = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut error as *mut _ as *mut libc::c_void,
+                &mut length,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+        return Ok(());
+    }
+}
+
+/// Like [`connect_stream`], but binds every candidate socket to `source`
+/// first (CPython's `create_connection(..., source_address=...)`).
+#[cfg(unix)]
+fn connect_stream_from(
+    host: &str,
+    port: u16,
+    family: i64,
+    timeout: Option<Duration>,
+    source: &Address,
+) -> io::Result<NonblockingConnect> {
+    let addrs = resolve(host, port, family)?;
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no address to connect to");
+    for addr in &addrs {
+        let source_family = if addr.is_ipv4() { AF_INET } else { AF_INET6 };
+        let sources = match resolve(&source.host, source.port, source_family) {
+            Ok(sources) => sources,
+            Err(error) => {
+                last = error;
+                continue;
+            }
+        };
+        let local = scope_address(sources[0], source.scope_id);
+        match connect_bound(*addr, local, timeout) {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+#[cfg(not(unix))]
+fn connect_stream_from(
+    _host: &str,
+    _port: u16,
+    _family: i64,
+    _timeout: Option<Duration>,
+    _source: &Address,
+) -> io::Result<NonblockingConnect> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "binding source_address is not supported on this platform",
+    ))
+}
+
+static DEFAULT_TIMEOUT: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+
+fn default_timeout() -> Option<Duration> {
+    (*DEFAULT_TIMEOUT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()))
+    .map(|seconds| Duration::from_secs_f64(seconds.max(0.0)))
+}
+
+fn getdefaulttimeout() -> i64 {
+    match *DEFAULT_TIMEOUT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+    {
+        None => NONE,
+        Some(seconds) => value::float_new(seconds),
+    }
+}
+
+fn setdefaulttimeout(args: &[i64]) -> i64 {
+    let previous = getdefaulttimeout();
+    let Some(&value_arg) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "setdefaulttimeout() missing argument");
+    };
+    if value_arg == NONE {
+        *DEFAULT_TIMEOUT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        return previous;
+    }
+    let Some(seconds) = value::as_float(value_arg) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "setdefaulttimeout() argument must be a float or None",
+        );
+    };
+    if seconds < 0.0 {
+        return exc::raise_with_message(VALUE_ERROR, "Timeout value out of range");
+    }
+    *DEFAULT_TIMEOUT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(seconds);
+    previous
+}
+
+/// Progress view of `socket()` validation.
+fn construct_kind(family: i64, sock_type: i64, proto: i64, timeout: Option<Duration>) -> i64 {
+    let base_type = sock_type & 0xF;
+    if family != AF_INET && family != AF_INET6 {
+        return os_error("[Errno 97] Address family not supported by protocol");
+    }
+    if base_type != SOCK_STREAM && base_type != SOCK_DGRAM {
+        return os_error("[Errno 93] Protocol not supported");
+    }
+    let expected = if base_type == SOCK_DGRAM {
+        IPPROTO_UDP
+    } else {
+        IPPROTO_TCP
+    };
+    if proto != 0 && proto != expected {
+        return os_error("[Errno 93] Protocol not supported");
+    }
+    if base_type == SOCK_DGRAM {
+        allocate_socket(SocketState::datagram(None, family, timeout))
+    } else {
+        allocate_socket(SocketState::unbound(family, SOCK_STREAM, timeout))
+    }
+}
+
+fn construct(args: &[i64]) -> i64 {
+    let family = match args.first() {
+        Some(&v) if v != NONE => match int_argument(v, "family") {
+            Ok(family) => family,
+            Err(err) => return err,
+        },
+        _ => AF_INET,
+    };
+    let raw_type = match args.get(1) {
+        Some(&v) if v != NONE => match int_argument(v, "type") {
+            Ok(kind) => kind,
+            Err(err) => return err,
+        },
+        _ => SOCK_STREAM,
+    };
+    let proto = match args.get(2) {
+        Some(&v) if v != NONE => match int_argument(v, "proto") {
+            Ok(proto) => proto,
+            Err(err) => return err,
+        },
+        _ => 0,
+    };
+    // `SOCK_NONBLOCK`/`SOCK_CLOEXEC` may be OR-ed into the type; the runtime
+    // only models the non-blocking bit, as a zero timeout.
+    let nonblock = raw_type & 0o4000 != 0;
+    let timeout = if nonblock {
+        Some(Duration::ZERO)
+    } else {
+        default_timeout()
+    };
+    construct_kind(family, raw_type, proto, timeout)
+}
+
+/// `socket.create_connection(address, timeout=_GLOBAL_DEFAULT_TIMEOUT,
+/// source_address=None)`. A non-`None` `source_address` binds the local
+/// endpoint before connecting, exactly like CPython's implementation.
+fn create_connection(args: &[i64]) -> i64 {
+    let Some(&address_value) = args.first() else {
+        return type_error("create_connection() missing required argument 'address'");
+    };
+    let address = match address_argument(address_value) {
+        Ok(address) => address,
+        Err(err) => return err,
+    };
+    let timeout = match args.get(1) {
+        Some(&v) => match timeout_argument(v) {
+            Ok(timeout) => timeout,
+            Err(err) => return err,
+        },
+        None => None,
+    };
+    let source = match args.get(2).copied() {
+        None | Some(NONE) => None,
+        Some(value_in) => match address_argument(value_in) {
+            Ok(address) => Some(address),
+            Err(err) => return err,
+        },
+    };
+    let family = if address.host.contains(':') || address.host.starts_with('[') {
+        AF_INET6
+    } else {
+        AF_UNSPEC
+    };
+    let outcome = match &source {
+        Some(source) => connect_stream_from(&address.host, address.port, family, timeout, source),
+        None => connect_stream(&address.host, address.port, family, timeout),
+    };
+    match outcome {
+        Ok(NonblockingConnect::Connected(stream)) => {
+            let family = family_of(
+                &stream
+                    .local_addr()
+                    .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+            );
+            allocate_socket(SocketState::stream(stream, family, timeout))
+        }
+        Ok(NonblockingConnect::Pending(_)) => blocking_error(),
+        Err(error) => io_error(error),
+    }
+}
+
+/// Keyword-only options of `socket.create_server`. The module call path
+/// (`create_server(address)`) leaves the CPython defaults in place; the
+/// keyword path in [`call_kw`] fills them.
+#[derive(Clone, Copy)]
+struct ServerOptions {
+    family: i64,
+    /// `None` means `SOMAXCONN`, like CPython's `backlog=None`.
+    backlog: Option<i64>,
+    reuse_port: bool,
+    dualstack_ipv6: bool,
+}
+
+impl ServerOptions {
+    const DEFAULT: ServerOptions = ServerOptions {
+        family: AF_INET,
+        backlog: None,
+        reuse_port: false,
+        dualstack_ipv6: false,
+    };
+}
+
+/// `socket.create_server(address, *, family=AF_INET, backlog=None,
+/// reuse_port=False, dualstack_ipv6=False)`.
+///
+/// Creates, configures, binds and listens on a TCP server socket, returning
+/// it in the listening state — exactly the sequence of the CPython helper:
+/// `SO_REUSEADDR` is always set before `bind`, `SO_REUSEPORT` is set before
+/// `bind` when `reuse_port` is true, and `IPV6_V6ONLY` is written for IPv6
+/// sockets (0 for a dual-stack server, 1 otherwise). Any failure closes the
+/// descriptor and raises the underlying `OSError`/`ValueError`.
+fn create_server(args: &[i64]) -> i64 {
+    if args.len() > 1 {
+        return type_error(&format!(
+            "create_server() takes 1 positional argument but {} were given",
+            args.len()
+        ));
+    }
+    let Some(&address) = args.first() else {
+        return type_error("create_server() missing 1 required positional argument: 'address'");
+    };
+    create_server_impl(address, ServerOptions::DEFAULT)
+}
+
+fn create_server_impl(address_value: i64, options: ServerOptions) -> i64 {
+    if options.dualstack_ipv6 && options.family != AF_INET6 {
+        return exc::raise_with_message(VALUE_ERROR, "dualstack_ipv6 requires AF_INET6 family");
+    }
+    let address = match address_argument(address_value) {
+        Ok(address) => address,
+        Err(err) => return err,
+    };
+    let addrs = match resolve(&address.host, address.port, options.family) {
+        Ok(addrs) => addrs,
+        Err(error) => return io_error(error),
+    };
+    let addr = scope_address(addrs[0], address.scope_id);
+    let backlog = match options.backlog {
+        None => libc::SOMAXCONN as i64,
+        Some(backlog) => match libc::c_int::try_from(backlog) {
+            Ok(backlog) => i64::from(backlog),
+            Err(_) => {
+                return exc::raise_with_message(
+                    crate::exc::OVERFLOW_ERROR,
+                    "Python int too large to convert to C int",
+                )
+            }
+        },
+    };
+    create_listener(addr, options, backlog as libc::c_int)
+}
+
+#[cfg(unix)]
+fn create_listener(addr: SocketAddr, options: ServerOptions, backlog: libc::c_int) -> i64 {
+    use std::os::unix::io::FromRawFd;
+
+    let domain = if addr.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    // SAFETY: `socket` returns an owned descriptor or -1.
+    let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return io_error(io::Error::last_os_error());
+    }
+    let mut stored: Vec<((i32, i32), i64)> = Vec::new();
+    let mut configure = |level: i32, option: i32, value: i64| -> io::Result<()> {
+        apply_option(fd, level, option, value)?;
+        stored.push(((level, option), value));
+        Ok(())
+    };
+    // CPython always requests address reuse before binding; `reuse_port` must
+    // also reach the kernel before `bind` to participate in the port group.
+    if let Err(error) = configure(libc::SOL_SOCKET, libc::SO_REUSEADDR, 1) {
+        // SAFETY: `fd` is still owned here and has not been handed to a Rust
+        // wrapper; closing it releases the failed socket.
+        unsafe { libc::close(fd) };
+        return io_error(error);
+    }
+    if options.reuse_port {
+        if let Err(error) = configure(libc::SOL_SOCKET, libc::SO_REUSEPORT, 1) {
+            // SAFETY: as above.
+            unsafe { libc::close(fd) };
+            return io_error(error);
+        }
+    }
+    if !addr.is_ipv4() {
+        let dual_stack = i64::from(options.dualstack_ipv6);
+        if let Err(error) = configure(IPPROTO_IPV6 as i32, IPV6_V6ONLY as i32, dual_stack) {
+            // SAFETY: as above.
+            unsafe { libc::close(fd) };
+            return io_error(error);
+        }
+    }
+    let (storage, length) = raw_sockaddr(addr);
+    // SAFETY: `storage` holds an initialized sockaddr of `length` bytes and
+    // `fd` is a live stream descriptor.
+    let bound = unsafe { libc::bind(fd, &storage as *const _ as *const libc::sockaddr, length) };
+    if bound != 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: as above.
+        unsafe { libc::close(fd) };
+        return io_error(error);
+    }
+    // SAFETY: `fd` is a bound stream descriptor owned by this function.
+    let listening = unsafe { libc::listen(fd, backlog) };
+    if listening != 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: as above.
+        unsafe { libc::close(fd) };
+        return io_error(error);
+    }
+    // SAFETY: ownership of the configured, bound, listening descriptor moves
+    // into the `TcpListener`; the runtime state closes it on drop.
+    let listener = unsafe { TcpListener::from_raw_fd(fd) };
+    let family = family_of(&addr);
+    allocate_socket(SocketState::from_inner(SocketInner {
+        kind: SocketKind::Listener(listener),
+        family,
+        sock_type: SOCK_STREAM,
+        timeout: None,
+        closed: false,
+        options: stored,
+    }))
+}
+
+#[cfg(not(unix))]
+fn create_listener(addr: SocketAddr, options: ServerOptions, backlog: libc::c_int) -> i64 {
+    // No descriptor-level API on this target: bind through `std` and report
+    // the reuse options as stored socket options. `std` already binds with
+    // safe reuse defaults, so the listening socket is truthful; the
+    // `SO_REUSEPORT` group semantics are the documented limitation.
+    let listener = match TcpListener::bind(addr) {
+        Ok(listener) => listener,
+        Err(error) => return io_error(error),
+    };
+    let _ = backlog;
+    let mut stored = vec![((1, 2), 1)];
+    if options.reuse_port {
+        stored.push(((1, 15), 1));
+    }
+    let family = family_of(&addr);
+    allocate_socket(SocketState::from_inner(SocketInner {
+        kind: SocketKind::Listener(listener),
+        family,
+        sock_type: SOCK_STREAM,
+        timeout: None,
+        closed: false,
+        options: stored,
+    }))
+}
+
+/// `socket.gethostname()`: the kernel host name, or `"localhost"`.
+fn gethostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buffer = [0u8; 256];
+        // SAFETY: the buffer and length are valid for the call; `gethostname`
+        // writes at most `len` bytes and the result is treated as a C string.
+        let result = unsafe {
+            libc::gethostname(
+                buffer.as_mut_ptr() as *mut libc::c_char,
+                buffer.len() as libc::size_t,
+            )
+        };
+        if result == 0 {
+            let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+            if end > 0 {
+                return String::from_utf8_lossy(&buffer[..end]).into_owned();
+            }
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
+/// `socket.socketpair(family=AF_UNIX, type=SOCK_STREAM, proto=0)`.
+fn socketpair(args: &[i64]) -> i64 {
+    let family = match optional_int(args, 0, "family", AF_UNIX) {
+        Ok(family) => family,
+        Err(err) => return err,
+    };
+    let sock_type = match optional_int(args, 1, "type", SOCK_STREAM) {
+        Ok(kind) => kind,
+        Err(err) => return err,
+    };
+    let proto = match optional_int(args, 2, "proto", 0) {
+        Ok(proto) => proto,
+        Err(err) => return err,
+    };
+    if family != AF_UNIX {
+        return os_error("[Errno 97] Address family not supported by protocol");
+    }
+    if sock_type & 0xF != SOCK_STREAM || (proto != 0 && proto != IPPROTO_TCP) {
+        return os_error("[Errno 93] Protocol not supported");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid two-element array for `socketpair`.
+        let result =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        if result != 0 {
+            return io_error(io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors are fresh and owned by the two streams.
+        let first = unsafe { TcpStream::from_raw_fd(fds[0]) };
+        // SAFETY: see above.
+        let second = unsafe { TcpStream::from_raw_fd(fds[1]) };
+        let left = allocate_socket(SocketState::stream(first, AF_UNIX, None));
+        let right = allocate_socket(SocketState::stream(second, AF_UNIX, None));
+        value::tuple_new(vec![left, right])
+    }
+    #[cfg(not(unix))]
+    {
+        os_error("[Errno 95] Operation not supported")
+    }
+}
+
+/// `socket.getaddrinfo(host, port, family=0, type=0, proto=0, flags=0)`.
+fn getaddrinfo(args: &[i64]) -> i64 {
+    let family = match optional_int(args, 2, "family", AF_UNSPEC) {
+        Ok(family) => family,
+        Err(err) => return err,
+    };
+    let sock_type = match optional_int(args, 3, "type", 0) {
+        Ok(kind) => kind,
+        Err(err) => return err,
+    };
+    let proto = match optional_int(args, 4, "proto", 0) {
+        Ok(proto) => proto,
+        Err(err) => return err,
+    };
+    let host = match args[0] {
+        v if v == NONE => wildcard(family).to_string(),
+        v => match value::as_str(v) {
+            Some(host) if !host.is_empty() => host.to_string(),
+            Some(_) => wildcard(family).to_string(),
+            None => {
+                return type_error(&format!(
+                    "host must be str or None, not {}",
+                    value::type_name(v)
+                ))
+            }
+        },
+    };
+    let port = match args[1] {
+        v if v == NONE => 0u16,
+        v => match int_argument(v, "port") {
+            Ok(port) => match u16::try_from(port) {
+                Ok(port) => port,
+                Err(_) => return os_error("port must be 0-65535"),
+            },
+            Err(_) => match value::as_str(v).and_then(|text| text.parse::<u16>().ok()) {
+                Some(port) => port,
+                None => return os_error("Servname not supported for ai_socktype"),
+            },
+        },
+    };
+    let addrs = match resolve(&host, port, family) {
+        Ok(addrs) => addrs,
+        Err(error) => return io_error(error),
+    };
+    let effective_type = if sock_type == 0 {
+        SOCK_STREAM
+    } else {
+        sock_type & 0xF
+    };
+    let effective_proto = if proto != 0 {
+        proto
+    } else if effective_type == SOCK_DGRAM {
+        IPPROTO_UDP
+    } else {
+        IPPROTO_TCP
+    };
+    let mut entries = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        entries.push(value::tuple_new(vec![
+            encode_int(family_of(&addr)),
+            encode_int(effective_type),
+            encode_int(effective_proto),
+            value::str_alloc(String::new()),
+            tuple_addr(addr),
+        ]));
+    }
+    value::list_new(entries)
+}
+
+/// `socket.gethostbyname(host)`.
+fn gethostbyname(host: &str) -> i64 {
+    if let Ok(ip) = strip_brackets(host).parse::<Ipv4Addr>() {
+        return value::str_alloc(ip.to_string());
+    }
+    match resolve(host, 0, AF_INET) {
+        Ok(addrs) => match addrs.iter().find(|addr| addr.is_ipv4()) {
+            Some(addr) => value::str_alloc(addr.ip().to_string()),
+            None => os_error("[Errno -2] Name or service not known"),
+        },
+        Err(_) => os_error("[Errno -2] Name or service not known"),
+    }
+}
+
+// The reverse resolver `libc` does not declare for linux-gnu:
+// `getnameinfo(3)` is the call CPython's `gethostbyaddr` ends in. The symbol
+// exists in every Unix libc and its ABI is fixed, so the declaration lives
+// here instead of being faked with a forward lookup.
+#[cfg(unix)]
+extern "C" {
+    fn getnameinfo(
+        addr: *const libc::sockaddr,
+        addrlen: libc::socklen_t,
+        host: *mut libc::c_char,
+        hostlen: libc::socklen_t,
+        serv: *mut libc::c_char,
+        servlen: libc::socklen_t,
+        flags: libc::c_int,
+    ) -> libc::c_int;
+}
+
+/// Reverse-resolves `host` the way `gethostbyaddr` does: turn the text into an
+/// address (a literal needs no lookup), then ask the resolver for the name
+/// recorded for that address.
+///
+/// The alias list `gethostbyaddr` also returns is not reachable through
+/// `getnameinfo`, so the official name is the only candidate and
+/// `getfqdn`'s "prefer the first alias containing a dot" step reduces to it.
+/// `None` means the lookup failed, which `getfqdn` treats like CPython's
+/// `gaierror` fallback.
+#[cfg(unix)]
+fn reverse_lookup(host: &str) -> Option<String> {
+    let addr = *resolve(host, 0, AF_UNSPEC).ok()?.first()?;
+    let (storage, length) = raw_sockaddr(addr);
+    // `NI_MAXHOST` is 1025 in glibc and 255 in musl; one buffer covers both.
+    let mut buffer = [0u8; 1025];
+    heap::blocking_enter();
+    // SAFETY: `storage` holds an initialized sockaddr of `length` bytes and
+    // `buffer` is a writable array of `buffer.len()` bytes.
+    let status = unsafe {
+        getnameinfo(
+            &storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+            length,
+            buffer.as_mut_ptr() as *mut libc::c_char,
+            buffer.len() as libc::socklen_t,
+            std::ptr::null_mut(),
+            0,
+            0,
+        )
+    };
+    heap::blocking_leave();
+    if status != 0 {
+        return None;
+    }
+    let end = buffer
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(buffer.len());
+    let name = String::from_utf8_lossy(&buffer[..end]).into_owned();
+    // Without `NI_NAMEREQD` a missing PTR record yields the numeric host;
+    // CPython's `gethostbyaddr` raises `gaierror` there instead.
+    if name.is_empty() || name == addr.ip().to_string() {
+        return None;
+    }
+    Some(name)
+}
+
+#[cfg(not(unix))]
+fn reverse_lookup(_host: &str) -> Option<String> {
+    None
+}
+
+/// `socket.getfqdn(name='')`: the fully qualified name the resolver records
+/// for `name`, or the local host name when the argument is empty (CPython
+/// also treats the `0.0.0.0` wildcard that way). A failed lookup returns the
+/// name unchanged, exactly like CPython's `gaierror` fallback.
+fn getfqdn(name: &str) -> String {
+    let mut host = name.trim().to_string();
+    if host.is_empty() || host == "0.0.0.0" {
+        host = gethostname();
+    }
+    reverse_lookup(&host).unwrap_or(host)
+}
+
+fn inet_pton(args: &[i64]) -> i64 {
+    let family = match int_argument(args[0], "family") {
+        Ok(family) => family,
+        Err(err) => return err,
+    };
+    let Some(text) = value::as_str(args[1]) else {
+        return type_error(&format!(
+            "inet_pton() argument 2 must be str, not {}",
+            value::type_name(args[1])
+        ));
+    };
+    match family {
+        AF_INET => match text.parse::<Ipv4Addr>() {
+            Ok(ip) => value::bytes_new(ip.octets().to_vec()),
+            Err(_) => os_error("[Errno 22] Invalid argument"),
+        },
+        AF_INET6 => match text.parse::<Ipv6Addr>() {
+            Ok(ip) => value::bytes_new(ip.octets().to_vec()),
+            Err(_) => os_error("[Errno 22] Invalid argument"),
+        },
+        _ => os_error("[Errno 97] Address family not supported by protocol"),
+    }
+}
+
+fn inet_ntop(args: &[i64]) -> i64 {
+    let family = match int_argument(args[0], "family") {
+        Ok(family) => family,
+        Err(err) => return err,
+    };
+    let Some(packed) = value::as_bytes(args[1]) else {
+        return type_error(&format!(
+            "inet_ntop() argument 2 must be bytes, not {}",
+            value::type_name(args[1])
+        ));
+    };
+    match family {
+        AF_INET if packed.len() == 4 => {
+            value::str_alloc(Ipv4Addr::new(packed[0], packed[1], packed[2], packed[3]).to_string())
+        }
+        AF_INET6 if packed.len() == 16 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(packed);
+            value::str_alloc(Ipv6Addr::from(octets).to_string())
+        }
+        AF_INET | AF_INET6 => os_error("[Errno 22] Invalid argument"),
+        _ => os_error("[Errno 97] Address family not supported by protocol"),
+    }
+}
+
+/// Converts a `str`/bytes argument to text for the address helpers.
+fn address_text(item: i64, function: &str) -> Result<String, i64> {
+    if let Some(text) = value::as_str(item) {
+        return Ok(text.to_string());
+    }
+    if let Some(bytes) = value::as_bytes(item) {
+        return Ok(String::from_utf8_lossy(bytes).into_owned());
+    }
+    Err(type_error(&format!(
+        "{function}() argument 1 must be str, not {}",
+        value::type_name(item)
+    )))
+}
+
+/// One dotted component of an `inet_aton(3)` address: decimal, `0x`/`0X`
+/// hexadecimal or leading-`0` octal, exactly the radices the C function
+/// accepts.
+fn ipv4_component(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    let (digits, radix) =
+        if let Some(rest) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            (rest, 16)
+        } else if part.len() > 1 && part.starts_with('0') {
+            (&part[1..], 8)
+        } else {
+            (part, 10)
+        };
+    if digits.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// Parses the address forms `inet_aton(3)` accepts into four packed bytes.
+///
+/// `a`, `a.b`, `a.b.c` and `a.b.c.d` are the legal shapes, where the last
+/// component fills the remaining low-order bytes; trailing whitespace is
+/// ignored like the C implementation. `None` means the string is not an
+/// address.
+fn parse_ipv4_aton(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end();
+    if text.is_empty() {
+        return None;
+    }
+    let mut numbers: Vec<u64> = Vec::with_capacity(4);
+    for part in text.split('.') {
+        numbers.push(ipv4_component(part)?);
+    }
+    let packed = match numbers.as_slice() {
+        [a] if *a <= 0xFFFF_FFFF => *a,
+        [a, b] if *a <= 0xFF && *b <= 0x00FF_FFFF => (a << 24) | b,
+        [a, b, c] if *a <= 0xFF && *b <= 0xFF && *c <= 0xFFFF => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if *a <= 0xFF && *b <= 0xFF && *c <= 0xFF && *d <= 0xFF => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    Some((packed as u32).to_be_bytes().to_vec())
+}
+
+/// `socket.inet_aton(ip_string)`: the 4-byte packed IPv4 address.
+///
+/// The conversion follows `inet_aton(3)`, so the short forms CPython accepts
+/// (`"1"`, `"127.1"`) parse identically. An address that does not parse is
+/// the `OSError` CPython raises.
+fn inet_aton(text: &str) -> i64 {
+    match parse_ipv4_aton(text) {
+        Some(bytes) => value::bytes_new(bytes),
+        None => os_error("illegal IP address string passed to inet_aton"),
+    }
+}
+
+/// `socket.inet_ntoa(packed_ip)`: the dotted-quad text of 4 packed bytes.
+fn inet_ntoa(packed: i64) -> i64 {
+    let Some(bytes) = value::as_bytes(packed) else {
+        return type_error(&format!(
+            "inet_ntoa() argument must be bytes-like, not {}",
+            value::type_name(packed)
+        ));
+    };
+    if bytes.len() != 4 {
+        return os_error("packed IP wrong length for inet_ntoa");
+    }
+    value::str_alloc(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]).to_string())
+}
+
+/// Builds the `[address, ...]` list of a `gethostby*` result.
+fn host_address_list(addresses: &[String]) -> i64 {
+    let list = value::list_new(Vec::new());
+    let root = heap::root_values(std::slice::from_ref(&list));
+    for address in addresses {
+        let item = value::str_alloc(address.clone());
+        let item_root = heap::root_values(std::slice::from_ref(&item));
+        crate::container::list_append(list, item);
+        heap::release_roots(item_root);
+    }
+    heap::release_roots(root);
+    list
+}
+
+/// Builds `(hostname, aliases, addresses)` with both lists rooted.
+fn host_entry(name: &str, addresses: &[String]) -> i64 {
+    let address_list = host_address_list(addresses);
+    let alias_list = value::list_new(Vec::new());
+    let root = heap::root_values(&[address_list, alias_list]);
+    let entry = value::tuple_new(vec![
+        value::str_alloc(name.to_string()),
+        alias_list,
+        address_list,
+    ]);
+    heap::release_roots(root);
+    entry
+}
+
+/// `socket.gethostbyname_ex(host)`: `(hostname, aliases, IPv4 addresses)`.
+///
+/// The resolver's alias list is not exposed by `getaddrinfo`, so `aliases` is
+/// empty and the canonical name comes from the reverse lookup, exactly like
+/// `getfqdn`'s fallback.
+fn gethostbyname_ex(host: &str) -> i64 {
+    let addrs = match resolve(host, 0, AF_INET) {
+        Ok(addrs) => addrs,
+        Err(_) => return os_error("[Errno -2] Name or service not known"),
+    };
+    let mut addresses: Vec<String> = Vec::new();
+    for addr in &addrs {
+        let text = addr.ip().to_string();
+        if !addresses.contains(&text) {
+            addresses.push(text);
+        }
+    }
+    if addresses.is_empty() {
+        return os_error("[Errno -2] Name or service not known");
+    }
+    let canonical = reverse_lookup(&addresses[0]).unwrap_or_else(|| host.to_string());
+    host_entry(&canonical, &addresses)
+}
+
+/// `socket.gethostbyaddr(host)`: reverse lookup of an IPv4/IPv6 address.
+fn gethostbyaddr(host: &str) -> i64 {
+    let addrs = match resolve(host, 0, AF_UNSPEC) {
+        Ok(addrs) => addrs,
+        Err(_) => return os_error("[Errno 1] Unknown host"),
+    };
+    let mut addresses: Vec<String> = Vec::new();
+    for addr in &addrs {
+        let text = addr.ip().to_string();
+        if !addresses.contains(&text) {
+            addresses.push(text);
+        }
+    }
+    if addresses.is_empty() {
+        return os_error("[Errno 1] Unknown host");
+    }
+    let numeric = addresses[0].as_str();
+    let canonical = match reverse_lookup(numeric) {
+        Some(name) => name,
+        // `NI_NAMEREQD` semantics: a purely numeric answer means the address
+        // has no PTR record, which CPython reports as `herror`.
+        None => return os_error("[Errno 1] Unknown host"),
+    };
+    host_entry(&canonical, &addresses)
+}
+
+/// Reads the optional `protocolname` of `getservbyname`/`getservbyport`.
+#[cfg(unix)]
+fn service_protocol(item: Option<&i64>) -> Result<Option<std::ffi::CString>, i64> {
+    match item {
+        Some(&value) if value != NONE => match value::as_str(value) {
+            Some(text) => std::ffi::CString::new(text)
+                .map(Some)
+                .map_err(|_| os_error("[Errno 22] Invalid argument")),
+            None => Err(type_error(&format!(
+                "protocolname must be str or None, not {}",
+                value::type_name(value)
+            ))),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// `socket.getservbyname(servicename, protocolname=None)`.
+fn getservbyname(service: &str, protocol: Option<&i64>) -> i64 {
+    #[cfg(unix)]
+    {
+        let Ok(name) = std::ffi::CString::new(service) else {
+            return os_error("[Errno 22] Invalid argument");
+        };
+        let proto = match service_protocol(protocol) {
+            Ok(proto) => proto,
+            Err(err) => return err,
+        };
+        let proto_ptr = proto
+            .as_ref()
+            .map(|text| text.as_ptr())
+            .unwrap_or(std::ptr::null());
+        heap::blocking_enter();
+        // SAFETY: both pointers are valid NUL-terminated strings (or null).
+        let entry = unsafe { libc::getservbyname(name.as_ptr(), proto_ptr) };
+        heap::blocking_leave();
+        if entry.is_null() {
+            return os_error("[Errno 2] Servname not supported for ai_socktype");
+        }
+        // SAFETY: a non-null answer points at a static `servent`.
+        let port = unsafe { (*entry).s_port };
+        // `s_port` is a network-order integer in an `int`.
+        encode_int(u16::from_be(port as u16) as i64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (service, protocol);
+        os_error("[Errno 2] Servname not supported for ai_socktype")
+    }
+}
+
+/// `socket.getservbyport(port, protocolname=None)`.
+fn getservbyport(port: i64, protocol: Option<&i64>) -> i64 {
+    if !(0..=65535).contains(&port) {
+        return exc::raise_with_message(exc::OVERFLOW_ERROR, "getservbyport: port must be 0-65535");
+    }
+    #[cfg(unix)]
+    {
+        let proto = match service_protocol(protocol) {
+            Ok(proto) => proto,
+            Err(err) => return err,
+        };
+        let proto_ptr = proto
+            .as_ref()
+            .map(|text| text.as_ptr())
+            .unwrap_or(std::ptr::null());
+        let network_port = (port as u16).to_be() as libc::c_int;
+        heap::blocking_enter();
+        // SAFETY: the port is in network byte order and `proto_ptr` is a
+        // valid NUL-terminated string (or null).
+        let entry = unsafe { libc::getservbyport(network_port, proto_ptr) };
+        heap::blocking_leave();
+        if entry.is_null() {
+            return os_error("[Errno 2] Servname not supported for ai_socktype");
+        }
+        // SAFETY: a non-null answer points at a static `servent`.
+        let name = unsafe { (*entry).s_name };
+        if name.is_null() {
+            return os_error("[Errno 2] Servname not supported for ai_socktype");
+        }
+        // SAFETY: `s_name` is a NUL-terminated C string.
+        let name = unsafe { std::ffi::CStr::from_ptr(name) };
+        value::str_alloc(name.to_string_lossy().into_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = protocol;
+        os_error("[Errno 2] Servname not supported for ai_socktype")
+    }
+}
+
+/// `socket.sethostname(name)`: the real `sethostname(2)`.
+fn sethostname(name: &[u8]) -> i64 {
+    #[cfg(unix)]
+    {
+        heap::blocking_enter();
+        // SAFETY: `name` is a valid byte slice of the given length and is not
+        // retained by the kernel after the call.
+        let result = unsafe {
+            libc::sethostname(
+                name.as_ptr() as *const libc::c_char,
+                name.len() as libc::size_t,
+            )
+        };
+        heap::blocking_leave();
+        if result == 0 {
+            return NONE;
+        }
+        io_error(io::Error::last_os_error())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        os_error("[Errno 95] Operation not supported")
+    }
+}
+
+/// Module-level function dispatch shared by `socket` and `_socket`.
+pub(crate) fn call(module: &str, function: &str, args: &[i64]) -> i64 {
+    match function {
+        "socket" => construct(args),
+        "getdefaulttimeout" => getdefaulttimeout(),
+        "setdefaulttimeout" => setdefaulttimeout(args),
+        "create_connection" => create_connection(args),
+        "create_server" => create_server(args),
+        "gethostname" => value::str_alloc(gethostname()),
+        "socketpair" => socketpair(args),
+        "getaddrinfo" => getaddrinfo(args),
+        "gethostbyname" => match value::as_str(args[0]) {
+            Some(host) => gethostbyname(host),
+            None => type_error("gethostbyname() argument must be str"),
+        },
+        // `getfqdn` is pure Python upstream and its first statement is
+        // `name.strip()`, so a non-str argument fails with `AttributeError`
+        // rather than a `TypeError`.
+        "getfqdn" => match args.first() {
+            None => value::str_alloc(getfqdn("")),
+            Some(&v) => match value::as_str(v) {
+                Some(name) => value::str_alloc(getfqdn(name)),
+                None => exc::raise_with_message(
+                    ATTRIBUTE_ERROR,
+                    &format!("'{}' object has no attribute 'strip'", value::type_name(v)),
+                ),
+            },
+        },
+        "inet_pton" => inet_pton(args),
+        "inet_ntop" => inet_ntop(args),
+        "inet_aton" => match address_text(args.first().copied().unwrap_or(NONE), "inet_aton") {
+            Ok(text) => inet_aton(&text),
+            Err(err) => err,
+        },
+        "inet_ntoa" => match args.first() {
+            Some(&packed) => inet_ntoa(packed),
+            None => type_error("inet_ntoa() missing required argument 'packed_ip'"),
+        },
+        "gethostbyname_ex" => {
+            match address_text(args.first().copied().unwrap_or(NONE), "gethostbyname_ex") {
+                Ok(host) => gethostbyname_ex(&host),
+                Err(err) => err,
+            }
+        }
+        "gethostbyaddr" => {
+            match address_text(args.first().copied().unwrap_or(NONE), "gethostbyaddr") {
+                Ok(host) => gethostbyaddr(&host),
+                Err(err) => err,
+            }
+        }
+        "getservbyname" => {
+            let Some(service) = args.first().and_then(|&v| value::as_str(v)) else {
+                return type_error(&format!(
+                    "getservbyname() argument 1 must be str, not {}",
+                    value::type_name(args.first().copied().unwrap_or(NONE))
+                ));
+            };
+            let service = service.to_string();
+            getservbyname(&service, args.get(1))
+        }
+        "getservbyport" => {
+            let Some(port) = args.first().and_then(|&v| value::as_integer(v)) else {
+                return type_error(&format!(
+                    "getservbyport() argument 1 must be int, not {}",
+                    value::type_name(args.first().copied().unwrap_or(NONE))
+                ));
+            };
+            getservbyport(port, args.get(1))
+        }
+        "sethostname" => {
+            let name = match args.first() {
+                Some(&item) => {
+                    if let Some(text) = value::as_str(item) {
+                        text.as_bytes().to_vec()
+                    } else if let Some(bytes) = value::as_bytes(item) {
+                        bytes.to_vec()
+                    } else {
+                        return type_error(&format!(
+                            "sethostname() argument 1 must be str or bytes, not {}",
+                            value::type_name(item)
+                        ));
+                    }
+                }
+                None => return type_error("sethostname() missing required argument 'name'"),
+            };
+            sethostname(&name)
+        }
+        _ => exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("module '{module}' has no attribute '{function}'"),
+        ),
+    }
+}
+
+/// Keyword-aware module calls: `socket.socket(family=..., type=..., proto=...)`
+/// and `socket.create_connection(address=..., timeout=...)`.
+pub(crate) fn call_kw(
+    module: &str,
+    function: &str,
+    args: &[i64],
+    keywords: Vec<(String, i64)>,
+) -> i64 {
+    // `create_server`'s options are keyword-only. They are bound here instead
+    // of into positional slots, so a second positional argument (which CPython
+    // rejects) cannot be mistaken for `family`.
+    if function == "create_server" {
+        if args.len() > 1 {
+            return type_error(&format!(
+                "create_server() takes 1 positional argument but {} were given",
+                args.len()
+            ));
+        }
+        let Some(&address) = args.first() else {
+            return type_error("create_server() missing 1 required positional argument: 'address'");
+        };
+        let mut options = ServerOptions::DEFAULT;
+        for (name, item) in keywords {
+            match name.as_str() {
+                "family" => match int_argument(item, "family") {
+                    Ok(family) => options.family = family,
+                    Err(err) => return err,
+                },
+                "backlog" => {
+                    options.backlog = if item == NONE {
+                        None
+                    } else {
+                        match value::as_integer(item) {
+                            Some(backlog) => Some(backlog),
+                            None => {
+                                return type_error(&format!(
+                                    "'{}' object cannot be interpreted as an integer",
+                                    value::type_name(item)
+                                ))
+                            }
+                        }
+                    }
+                }
+                "reuse_port" => options.reuse_port = value::truthy(item),
+                "dualstack_ipv6" => options.dualstack_ipv6 = value::truthy(item),
+                _ => {
+                    return type_error(&format!(
+                        "{module}.{function}() got an unexpected keyword argument '{name}'"
+                    ))
+                }
+            }
+        }
+        return create_server_impl(address, options);
+    }
+    let mut bound = args.to_vec();
+    for (name, item) in keywords {
+        let index = match (function, name.as_str()) {
+            ("socket", "family") => 0,
+            ("socket", "type") => 1,
+            ("socket", "proto") => 2,
+            ("create_connection", "address") => 0,
+            ("create_connection", "timeout") => 1,
+            ("getfqdn", "name") => 0,
+            _ => {
+                return type_error(&format!(
+                    "{module}.{function}() got an unexpected keyword argument '{name}'"
+                ))
+            }
+        };
+        while bound.len() <= index {
+            bound.push(NONE);
+        }
+        if bound[index] != NONE {
+            return type_error(&format!(
+                "{module}.{function}() got multiple values for argument '{name}'"
+            ));
+        }
+        bound[index] = item;
+    }
+    call(module, function, &bound)
+}
+
+/// `socket._GLOBAL_DEFAULT_TIMEOUT`: the cached sentinel `CPython` uses when a
+/// wrapper's timeout argument was not supplied.
+///
+/// The value is a plain `object()` instance stored in the globals registry, so
+/// every module read returns the same identity. It is never interpreted as a
+/// duration: [`timeout_argument`] maps it to `None`.
+fn global_default_timeout() -> i64 {
+    const KEY: &str = "socket._GLOBAL_DEFAULT_TIMEOUT";
+    if let Some(value) = globals::registry_get(KEY) {
+        return value;
+    }
+    let sentinel = value::instance_new(value::object_class());
+    let roots = heap::root_values(&[sentinel]);
+    globals::registry_set(KEY, sentinel);
+    heap::release_roots(roots);
+    sentinel
+}
+
+/// Module-level constants shared by `socket` and `_socket`.
+pub(crate) fn constant(module: &str, name: &str) -> i64 {
+    match name {
+        "_GLOBAL_DEFAULT_TIMEOUT" => global_default_timeout(),
+        // `socket.has_ipv6`: platform IPv6 capability, the same flag the
+        // stdlib tests guard their IPv6 cases with.
+        "has_ipv6" => value::bool_value(has_ipv6()),
+        "AF_UNSPEC" => encode_int(AF_UNSPEC),
+        "AF_UNIX" => encode_int(AF_UNIX),
+        "AF_INET" => encode_int(AF_INET),
+        "AF_INET6" => encode_int(AF_INET6),
+        "SOCK_STREAM" => encode_int(SOCK_STREAM),
+        "SOCK_DGRAM" => encode_int(SOCK_DGRAM),
+        "SOCK_NONBLOCK" => encode_int(0o4000),
+        "SOCK_CLOEXEC" => encode_int(0o2000000),
+        "SOL_SOCKET" => encode_int(SOL_SOCKET),
+        "SO_REUSEADDR" => encode_int(2),
+        "SO_REUSEPORT" => encode_int(15),
+        "SO_ERROR" => encode_int(4),
+        "IPPROTO_IP" => encode_int(IPPROTO_IP),
+        "IPPROTO_TCP" => encode_int(IPPROTO_TCP),
+        "IPPROTO_UDP" => encode_int(IPPROTO_UDP),
+        "IPPROTO_IPV6" => encode_int(IPPROTO_IPV6),
+        "IPV6_V6ONLY" => encode_int(IPV6_V6ONLY),
+        // TCP-level options. `TCP_NODELAY` is what `socketserver` and
+        // `http.client` set so a small write is not held back by Nagle; the
+        // remaining entries are the Linux/Android knobs long-lived clients
+        // tune. Every value comes from libc, so it follows the target ABI
+        // instead of being restated here.
+        #[cfg(unix)]
+        "TCP_NODELAY" => encode_int(libc::TCP_NODELAY as i64),
+        // Winsock's `TCP_NODELAY` is the same bit.
+        #[cfg(not(unix))]
+        "TCP_NODELAY" => encode_int(1),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_MAXSEG" => encode_int(libc::TCP_MAXSEG as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_CORK" => encode_int(libc::TCP_CORK as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_KEEPIDLE" => encode_int(libc::TCP_KEEPIDLE as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_KEEPINTVL" => encode_int(libc::TCP_KEEPINTVL as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_KEEPCNT" => encode_int(libc::TCP_KEEPCNT as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_SYNCNT" => encode_int(libc::TCP_SYNCNT as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_LINGER2" => encode_int(libc::TCP_LINGER2 as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_DEFER_ACCEPT" => encode_int(libc::TCP_DEFER_ACCEPT as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_WINDOW_CLAMP" => encode_int(libc::TCP_WINDOW_CLAMP as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_INFO" => encode_int(libc::TCP_INFO as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_QUICKACK" => encode_int(libc::TCP_QUICKACK as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_CONGESTION" => encode_int(libc::TCP_CONGESTION as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_USER_TIMEOUT" => encode_int(libc::TCP_USER_TIMEOUT as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_FASTOPEN" => encode_int(libc::TCP_FASTOPEN as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_FASTOPEN_CONNECT" => encode_int(libc::TCP_FASTOPEN_CONNECT as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_ULP" => encode_int(libc::TCP_ULP as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_NOTSENT_LOWAT" => encode_int(libc::TCP_NOTSENT_LOWAT as i64),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "TCP_INQ" => encode_int(libc::TCP_INQ as i64),
+        "SHUT_RD" => encode_int(SHUT_RD),
+        "SHUT_WR" => encode_int(SHUT_WR),
+        "SHUT_RDWR" => encode_int(SHUT_RDWR),
+        "MSG_OOB" => encode_int(1),
+        "MSG_PEEK" => encode_int(2),
+        "MSG_DONTWAIT" => encode_int(64),
+        "MSG_WAITALL" => encode_int(256),
+        "MSG_NOSIGNAL" => encode_int(16384),
+        _ => exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("module '{module}' has no attribute '{name}'"),
+        ),
+    }
+}
+
+/// Class values exported by `socket` and `_socket`.
+///
+/// `socket`/`SocketType` resolve to the cached class `type()` reports for a
+/// socket object, so identity, `isinstance` and construction through the
+/// class all work. Hydro has a single tagged `OSError` family for socket
+/// failures (including resolution and timeout errors), so `error`,
+/// `gaierror` and `timeout` all resolve to that class.
+pub(crate) fn class_value(module: &str, name: &str) -> Option<i64> {
+    if !matches!(module, "socket" | "_socket") {
+        return None;
+    }
+    match name {
+        "socket" | "SocketType" => Some(socket_type_class()),
+        "error" | "gaierror" | "timeout" => Some(exc::exception_class(OS_ERROR)),
+        _ => None,
+    }
+}
+
+/// Method dispatch for a `socket` object.
+pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
+    let Some(state) = value::as_socket(obj) else {
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("'socket' object has no attribute '{name}'"),
+        );
+    };
+    match name {
+        "bind" => {
+            if let Some(err) = arity(name, args, 1, 1) {
+                return err;
+            }
+            bind(state, args[0])
+        }
+        "listen" => {
+            if let Some(err) = arity(name, args, 0, 1) {
+                return err;
+            }
+            if let Some(&backlog) = args.first() {
+                if value::as_integer(backlog).is_none() {
+                    return type_error("backlog must be an integer");
+                }
+            }
+            let inner = state.lock();
+            if inner.closed {
+                return descriptor_error();
+            }
+            match &inner.kind {
+                SocketKind::Listener(_) => NONE,
+                SocketKind::Datagram(_) => os_error("[Errno 95] Operation not supported"),
+                _ => invalid_argument_error(),
+            }
+        }
+        "accept" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            accept(state)
+        }
+        "connect" => {
+            if let Some(err) = arity(name, args, 1, 1) {
+                return err;
+            }
+            let address = match address_argument(args[0]) {
+                Ok(address) => address,
+                Err(err) => return err,
+            };
+            connect(state, address)
+        }
+        "connect_ex" => {
+            if let Some(err) = arity(name, args, 1, 1) {
+                return err;
+            }
+            let address = match address_argument(args[0]) {
+                Ok(address) => address,
+                Err(_) => return encode_int(libc_einval()),
+            };
+            connect_ex(state, address)
+        }
+        "send" => {
+            if let Some(err) = arity(name, args, 1, 2) {
+                return err;
+            }
+            send(state, args)
+        }
+        "sendall" => {
+            if let Some(err) = arity(name, args, 1, 2) {
+                return err;
+            }
+            send_all(state, args)
+        }
+        "sendto" => {
+            if let Some(err) = arity(name, args, 2, 3) {
+                return err;
+            }
+            send_to(state, args)
+        }
+        "recv" => {
+            if let Some(err) = arity(name, args, 1, 2) {
+                return err;
+            }
+            recv(state, args)
+        }
+        "recvfrom" => {
+            if let Some(err) = arity(name, args, 1, 2) {
+                return err;
+            }
+            recv_from(state, args)
+        }
+        "close" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            let mut inner = state.lock();
+            inner.closed = true;
+            inner.kind = SocketKind::Unbound;
+            NONE
+        }
+        "shutdown" => {
+            if let Some(err) = arity(name, args, 1, 1) {
+                return err;
+            }
+            shutdown(state, args[0])
+        }
+        "settimeout" => {
+            if let Some(err) = arity(name, args, 1, 1) {
+                return err;
+            }
+            let timeout = match timeout_argument(args[0]) {
+                Ok(timeout) => timeout,
+                Err(err) => return err,
+            };
+            state.lock().timeout = timeout;
+            NONE
+        }
+        "gettimeout" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            let timeout = state.lock().timeout;
+            match timeout {
+                Some(limit) => value::float_new(limit.as_secs_f64()),
+                None => NONE,
+            }
+        }
+        "setblocking" => {
+            if let Some(err) = arity(name, args, 1, 1) {
+                return err;
+            }
+            let blocking = value::truthy(args[0]);
+            state.lock().timeout = if blocking { None } else { Some(Duration::ZERO) };
+            NONE
+        }
+        "getblocking" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            let nonblocking = state.lock().nonblocking();
+            value::bool_value(!nonblocking)
+        }
+        "setsockopt" => {
+            if let Some(err) = arity(name, args, 3, 3) {
+                return err;
+            }
+            let level = match int_argument(args[0], "level") {
+                Ok(level) => level as i32,
+                Err(err) => return err,
+            };
+            let option = match int_argument(args[1], "optname") {
+                Ok(option) => option as i32,
+                Err(err) => return err,
+            };
+            let stored = if let Some(integer) = value::as_integer(args[2]) {
+                integer
+            } else if value::as_bytes(args[2]).is_some() {
+                1
+            } else {
+                return type_error(&format!(
+                    "a bytes-like object or integer is required, not {}",
+                    value::type_name(args[2])
+                ));
+            };
+            let mut inner = state.lock();
+            if inner.closed {
+                drop(inner);
+                return descriptor_error();
+            }
+            // Apply socket-level options to the live descriptor immediately
+            // where one exists (SO_REUSEADDR must reach the kernel before a
+            // later bind, so binding code re-applies every stored option).
+            if let Some(fd) = inner.fd() {
+                if let Err(error) = apply_option(fd, level, option, stored) {
+                    drop(inner);
+                    return io_error(error);
+                }
+            }
+            let existing = inner
+                .options
+                .iter()
+                .position(|((stored_level, stored_option), _)| {
+                    *stored_level == level && *stored_option == option
+                });
+            match existing {
+                Some(index) => inner.options[index].1 = stored,
+                None => inner.options.push(((level, option), stored)),
+            }
+            NONE
+        }
+        "getsockopt" => {
+            if let Some(err) = arity(name, args, 2, 2) {
+                return err;
+            }
+            let level = match int_argument(args[0], "level") {
+                Ok(level) => level as i32,
+                Err(err) => return err,
+            };
+            let option = match int_argument(args[1], "optname") {
+                Ok(option) => option as i32,
+                Err(err) => return err,
+            };
+            let stored = {
+                let inner = state.lock();
+                inner
+                    .options
+                    .iter()
+                    .find(|((stored_level, stored_option), _)| {
+                        *stored_level == level && *stored_option == option
+                    })
+                    .map(|(_, value)| *value)
+                    .unwrap_or(0)
+            };
+            encode_int(stored)
+        }
+        "getsockname" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            getsockname(state)
+        }
+        "getpeername" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            getpeername(state)
+        }
+        "fileno" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            let fd = {
+                let inner = state.lock();
+                if inner.closed {
+                    None
+                } else {
+                    inner.fd()
+                }
+            };
+            match fd {
+                Some(fd) => encode_int(fd as i64),
+                None => descriptor_error(),
+            }
+        }
+        "detach" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            detach(state)
+        }
+        "makefile" => {
+            if let Some(err) = arity(name, args, 0, 5) {
+                return err;
+            }
+            makefile(obj, args)
+        }
+        "dup" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            duplicate(state)
+        }
+        "unwrap" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            unwrap_tls(obj, state)
+        }
+        "__enter__" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            if state.lock().closed {
+                return descriptor_error();
+            }
+            obj
+        }
+        "__exit__" => {
+            if let Some(err) = arity(name, args, 0, 3) {
+                return err;
+            }
+            let mut inner = state.lock();
+            inner.closed = true;
+            inner.kind = SocketKind::Unbound;
+            NONE
+        }
+        _ => exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("'socket' object has no attribute '{name}'"),
+        ),
+    }
+}
+
+// -------------------------------------------------------------------------
+// `socket.socket` as a class
+// -------------------------------------------------------------------------
+//
+// A socket object is a native value, so `type(sock)` is the cached native
+// class rather than a class statement. CPython resolves the special methods on
+// the type — `unittest._enter_context` reads `type(cm).__enter__` and calls it
+// with the receiver explicitly — so the cached class carries the
+// context-manager pair as ordinary (unbound) functions.
+
+/// Registry key recording which class value already carries the protocol, so
+/// a class that was re-created after a collection is enriched again.
+const SOCKET_PROTOCOL_KEY: &str = "socket.class.protocol";
+
+fn socket_self_parameter() -> value::ParamMeta {
+    value::ParamMeta {
+        name: "self".to_string(),
+        kind: hydro_ir::ParamKind::Positional,
+        default: None,
+    }
+}
+
+fn socket_optional_parameter(name: &str) -> value::ParamMeta {
+    value::ParamMeta {
+        name: name.to_string(),
+        kind: hydro_ir::ParamKind::Positional,
+        default: Some(NONE),
+    }
+}
+
+/// A method value of the cached `socket` class.
+///
+/// The body is an ordinary wrapper with full parameter metadata, so a call
+/// binds and pads the declared slots and then runs `entry` with exactly
+/// `params.len()` values, the receiver first.
+fn socket_type_method(
+    name: &str,
+    params: Vec<value::ParamMeta>,
+    entry: extern "C" fn(*const i64) -> i64,
+) -> i64 {
+    let function = value::function_new_with_flags(0, usize::MAX, name.to_string(), 0);
+    value::function_set_signature(function, params);
+    value::function_set_full_entry(function, entry as *const () as usize);
+    function
+}
+
+extern "C" fn socket_enter_method(argv: *const i64) -> i64 {
+    // SAFETY: `socket_type_method` declares one slot: `self`.
+    let receiver = unsafe { *argv };
+    method(receiver, "__enter__", &[])
+}
+
+extern "C" fn socket_exit_method(argv: *const i64) -> i64 {
+    // SAFETY: the declared slots are `self, exc_type, exc_value, traceback`.
+    let receiver = unsafe { *argv };
+    let args = unsafe { std::slice::from_raw_parts(argv.add(1), 3) };
+    method(receiver, "__exit__", args)
+}
+
+/// The cached `socket` class, with the context-manager protocol installed.
+///
+/// Idempotent; see [`SOCKET_PROTOCOL_KEY`].
+fn socket_type_class() -> i64 {
+    let class = value::socket_class();
+    if class == NONE || globals::registry_get(SOCKET_PROTOCOL_KEY) == Some(class) {
+        return class;
+    }
+    let roots = heap::root_values(&[class]);
+    let enter = socket_type_method(
+        "__enter__",
+        vec![socket_self_parameter()],
+        socket_enter_method,
+    );
+    let enter_roots = heap::root_values(&[enter]);
+    let _ = value::class_set_attr(class, "__enter__".to_string(), enter);
+    heap::release_roots(enter_roots);
+    let exit = socket_type_method(
+        "__exit__",
+        vec![
+            socket_self_parameter(),
+            socket_optional_parameter("exc_type"),
+            socket_optional_parameter("exc_value"),
+            socket_optional_parameter("traceback"),
+        ],
+        socket_exit_method,
+    );
+    let exit_roots = heap::root_values(&[exit]);
+    let _ = value::class_set_attr(class, "__exit__".to_string(), exit);
+    heap::release_roots(exit_roots);
+    globals::registry_set(SOCKET_PROTOCOL_KEY, class);
+    heap::release_roots(roots);
+    class
+}
+
+/// Allocates a socket value, ensuring its type carries the protocol first:
+/// `type(sock).__enter__` must resolve before the socket is used.
+fn allocate_socket(state: SocketState) -> i64 {
+    socket_type_class();
+    value::socket_new(state)
+}
+
+// -------------------------------------------------------------------------
+// `socket.makefile()`: buffered binary and text streams
+// -------------------------------------------------------------------------
+//
+// CPython's `socket.socket.makefile` layers `io.BufferedReader`/
+// `BufferedWriter`/`TextIOWrapper` over a `SocketIO` raw object. The runtime
+// has no composable raw-object protocol, so `SocketIO` itself carries the
+// buffering and (for text mode) the codec state. Reads and writes go through
+// the socket object's `recv`/`sendall`, which keeps timeouts, non-blocking
+// semantics and the native TLS session exactly as the socket surface defines
+// them. Closing the stream never closes the socket, matching CPython's
+// `_io_refs` accounting.
+
+/// `io.DEFAULT_BUFFER_SIZE`.
+const SOCKETIO_DEFAULT_BUFFER: i64 = 8192;
+
+fn sock_text(text: &str) -> i64 {
+    value::str_alloc(text.to_string())
+}
+
+fn sio_attr(instance: i64, name: &str) -> i64 {
+    value::instance_attr(instance, name).unwrap_or(NONE)
+}
+
+fn sio_set(instance: i64, name: &str, item: i64) {
+    let root = heap::root_values(std::slice::from_ref(&item));
+    value::instance_setattr(instance, name.to_string(), item);
+    heap::release_roots(root);
+}
+
+fn sio_flag(instance: i64, name: &str) -> bool {
+    value::truthy(sio_attr(instance, name))
+}
+
+fn sio_int(instance: i64, name: &str, default: i64) -> i64 {
+    value::as_integer(sio_attr(instance, name)).unwrap_or(default)
+}
+
+fn sio_buffer(instance: i64, name: &str) -> Vec<u8> {
+    value::as_bytes(sio_attr(instance, name))
+        .map(|bytes| bytes.to_vec())
+        .unwrap_or_default()
+}
+
+fn sio_store_buffer(instance: i64, name: &str, data: &[u8]) {
+    sio_set(instance, name, value::bytes_new(data.to_vec()));
+}
+
+fn sio_closed(instance: i64) -> bool {
+    sio_flag(instance, "_closed")
+}
+
+/// Raises CPython's closed-file error; `Some(err)` means the raised value.
+fn sio_require_open(instance: i64) -> Option<i64> {
+    if sio_closed(instance) {
+        return Some(value_error("I/O operation on closed file"));
+    }
+    None
+}
+
+/// `SocketIO.read` at the socket: one `recv` of at most `amount` bytes.
+fn sio_recv(instance: i64, amount: usize) -> Result<Vec<u8>, i64> {
+    let sock = sio_attr(instance, "_sock");
+    if sock == NONE {
+        return Err(descriptor_error());
+    }
+    let argument = encode_int(amount as i64);
+    let root = heap::root_values(&[sock, argument]);
+    let result = crate::methods::call(sock, b"recv".as_ptr(), 4, 1, &argument as *const i64);
+    heap::release_roots(root);
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Ok(value::as_bytes(result)
+        .map(|bytes| bytes.to_vec())
+        .unwrap_or_default())
+}
+
+/// `sendall` of one fully encoded write.
+fn sio_send_raw(instance: i64, data: &[u8]) -> i64 {
+    let sock = sio_attr(instance, "_sock");
+    if sock == NONE {
+        return descriptor_error();
+    }
+    let payload = value::bytes_new(data.to_vec());
+    let root = heap::root_values(&[sock, payload]);
+    let result = crate::methods::call(sock, b"sendall".as_ptr(), 7, 1, &payload as *const i64);
+    heap::release_roots(root);
+    if exc::pending() {
+        return NONE;
+    }
+    result
+}
+
+/// Binary read with buffering: `read(n)` returns exactly `n` bytes unless the
+/// stream ends first, `read()` drains to EOF.
+fn sio_read_binary(instance: i64, n: i64) -> Result<Vec<u8>, i64> {
+    if let Some(err) = sio_require_open(instance) {
+        return Err(err);
+    }
+    if !sio_flag(instance, "_readable") {
+        return Err(value_error("read"));
+    }
+    let mut data = sio_buffer(instance, "_rbuf");
+    if n < 0 {
+        sio_store_buffer(instance, "_rbuf", &[]);
+        loop {
+            let chunk = sio_recv(instance, SOCKETIO_DEFAULT_BUFFER as usize)?;
+            if chunk.is_empty() {
+                break;
+            }
+            data.extend_from_slice(&chunk);
+        }
+        return Ok(data);
+    }
+    let want = n as usize;
+    while data.len() < want {
+        let chunk = sio_recv(instance, (want - data.len()).max(1))?;
+        if chunk.is_empty() {
+            break;
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let rest = if data.len() > want {
+        data.split_off(want)
+    } else {
+        Vec::new()
+    };
+    sio_store_buffer(instance, "_rbuf", &rest);
+    Ok(data)
+}
+
+fn sio_readline_binary(instance: i64, limit: i64) -> Result<Vec<u8>, i64> {
+    if let Some(err) = sio_require_open(instance) {
+        return Err(err);
+    }
+    if !sio_flag(instance, "_readable") {
+        return Err(value_error("readline"));
+    }
+    let mut data = sio_buffer(instance, "_rbuf");
+    loop {
+        if data.contains(&b'\n') {
+            break;
+        }
+        if limit >= 0 && data.len() as i64 >= limit {
+            break;
+        }
+        let want = if limit < 0 {
+            SOCKETIO_DEFAULT_BUFFER
+        } else {
+            (limit - data.len() as i64).clamp(1, SOCKETIO_DEFAULT_BUFFER)
+        };
+        let chunk = sio_recv(instance, want as usize)?;
+        if chunk.is_empty() {
+            break;
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let mut end = data
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|index| index + 1)
+        .unwrap_or(data.len());
+    if limit >= 0 && end as i64 > limit {
+        end = limit.max(0) as usize;
+    }
+    let rest = data.split_off(end.min(data.len()));
+    sio_store_buffer(instance, "_rbuf", &rest);
+    Ok(data)
+}
+
+fn sio_read1_binary(instance: i64, n: i64) -> Result<Vec<u8>, i64> {
+    if let Some(err) = sio_require_open(instance) {
+        return Err(err);
+    }
+    if !sio_flag(instance, "_readable") {
+        return Err(value_error("read1"));
+    }
+    let mut data = sio_buffer(instance, "_rbuf");
+    if !data.is_empty() {
+        let take = if n < 0 {
+            data.len()
+        } else {
+            (n as usize).min(data.len())
+        };
+        let rest = data.split_off(take);
+        sio_store_buffer(instance, "_rbuf", &rest);
+        return Ok(data);
+    }
+    let want = if n < 0 { SOCKETIO_DEFAULT_BUFFER } else { n };
+    sio_recv(instance, want.max(1) as usize)
+}
+
+/// `peek(n)`: fill the read buffer and return it without consuming.
+fn sio_peek(instance: i64, n: i64) -> Result<Vec<u8>, i64> {
+    if let Some(err) = sio_require_open(instance) {
+        return Err(err);
+    }
+    if !sio_flag(instance, "_readable") {
+        return Err(value_error("peek"));
+    }
+    let mut data = sio_buffer(instance, "_rbuf");
+    if data.is_empty() {
+        let want = if n < 0 { SOCKETIO_DEFAULT_BUFFER } else { n };
+        if want > 0 {
+            let chunk = sio_recv(instance, want as usize)?;
+            data.extend_from_slice(&chunk);
+            sio_store_buffer(instance, "_rbuf", &data);
+        }
+    }
+    Ok(data)
+}
+
+/// Writable length of a `bytearray` or `memoryview` buffer.
+fn sio_writable_len(buffer: i64) -> Option<usize> {
+    if let Some(bytes) = value::as_bytearray(buffer) {
+        return Some(bytes.len());
+    }
+    if let Some(state) = value::as_memoryview(buffer) {
+        if state.released || state.readonly {
+            return None;
+        }
+        return Some(state.len());
+    }
+    None
+}
+
+/// Copies `data` into a writable buffer, returning the byte count.
+fn sio_write_buffer(buffer: i64, data: &[u8]) -> usize {
+    if let Some(bytes) = value::bytearray_bytes_mut(buffer) {
+        let count = data.len().min(bytes.len());
+        bytes[..count].copy_from_slice(&data[..count]);
+        return count;
+    }
+    let Some(state) = value::as_memoryview(buffer) else {
+        return 0;
+    };
+    if state.released || state.readonly {
+        return 0;
+    }
+    let count = state.len().min(data.len());
+    let offset = state.offset as isize;
+    let stride = state.stride;
+    let exporter = state.buffer;
+    let Some(bytes) = value::bytearray_bytes_mut(exporter) else {
+        return 0;
+    };
+    let mut written = 0;
+    #[allow(clippy::needless_range_loop)]
+    for index in 0..count {
+        let at = offset + stride * index as isize;
+        if at < 0 || at as usize >= bytes.len() {
+            break;
+        }
+        bytes[at as usize] = data[index];
+        written += 1;
+    }
+    written
+}
+
+/// Encodes text for this stream with its `encoding`/`errors` attributes.
+fn sio_encode_text(instance: i64, text: &str) -> Result<Vec<u8>, i64> {
+    let object = sock_text(text);
+    let root = heap::root_values(std::slice::from_ref(&object));
+    let encoding = sio_attr(instance, "_encoding");
+    let errors = sio_attr(instance, "_errors");
+    let mut arguments: Vec<i64> = Vec::new();
+    if encoding != NONE {
+        arguments.push(encoding);
+    }
+    if errors != NONE {
+        if arguments.is_empty() {
+            arguments.push(sock_text("utf-8"));
+        }
+        arguments.push(errors);
+    }
+    let arguments_root = heap::root_values(&arguments);
+    let result = if arguments.is_empty() {
+        crate::methods::call(object, b"encode".as_ptr(), 6, 0, std::ptr::null())
+    } else {
+        crate::methods::call(
+            object,
+            b"encode".as_ptr(),
+            6,
+            arguments.len(),
+            arguments.as_ptr(),
+        )
+    };
+    heap::release_roots(arguments_root);
+    heap::release_roots(root);
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Ok(value::as_bytes(result)
+        .map(|bytes| bytes.to_vec())
+        .unwrap_or_default())
+}
+
+/// Decodes bytes with this stream's `encoding`/`errors` attributes.
+fn sio_decode_text(instance: i64, data: &[u8]) -> Result<String, i64> {
+    let object = value::bytes_new(data.to_vec());
+    let root = heap::root_values(std::slice::from_ref(&object));
+    let encoding = sio_attr(instance, "_encoding");
+    let errors = sio_attr(instance, "_errors");
+    let mut arguments: Vec<i64> = Vec::new();
+    if encoding != NONE {
+        arguments.push(encoding);
+    }
+    if errors != NONE {
+        if arguments.is_empty() {
+            arguments.push(sock_text("utf-8"));
+        }
+        arguments.push(errors);
+    }
+    let arguments_root = heap::root_values(&arguments);
+    let result = if arguments.is_empty() {
+        crate::methods::call(object, b"decode".as_ptr(), 6, 0, std::ptr::null())
+    } else {
+        crate::methods::call(
+            object,
+            b"decode".as_ptr(),
+            6,
+            arguments.len(),
+            arguments.as_ptr(),
+        )
+    };
+    heap::release_roots(arguments_root);
+    heap::release_roots(root);
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Ok(value::as_str(result)
+        .map(str::to_string)
+        .unwrap_or_default())
+}
+
+/// Universal-newline translation for text reads (`newline=None` only).
+fn sio_read_newlines(instance: i64, text: String) -> String {
+    if sio_attr(instance, "_newline") != NONE {
+        return text;
+    }
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Write-side newline translation for text streams.
+fn sio_write_newlines(instance: i64, text: &str) -> String {
+    match value::as_str(sio_attr(instance, "_newline")) {
+        Some("\r") => text.replace('\n', "\r"),
+        Some("\r\n") => text.replace('\n', "\r\n"),
+        // `None` translates to `os.linesep`, which is `"\n"` on this target;
+        // `""` and `"\n"` disable translation.
+        _ => text.to_string(),
+    }
+}
+
+fn sio_text_read(instance: i64, n: i64) -> i64 {
+    let data = match sio_read_binary(instance, n) {
+        Ok(data) => data,
+        Err(err) => return err,
+    };
+    match sio_decode_text(instance, &data) {
+        Ok(text) => sock_text(&sio_read_newlines(instance, text)),
+        Err(err) => err,
+    }
+}
+
+fn sio_text_readline(instance: i64, limit: i64) -> i64 {
+    let data = match sio_readline_binary(instance, limit) {
+        Ok(data) => data,
+        Err(err) => return err,
+    };
+    match sio_decode_text(instance, &data) {
+        Ok(text) => sock_text(&sio_read_newlines(instance, text)),
+        Err(err) => err,
+    }
+}
+
+fn sio_write_bytes(instance: i64, payload: &[u8]) -> i64 {
+    if sio_int(instance, "_buffering", SOCKETIO_DEFAULT_BUFFER) == 0 {
+        sio_send_raw(instance, payload)
+    } else {
+        let mut pending = sio_buffer(instance, "_wbuf");
+        pending.extend_from_slice(payload);
+        sio_store_buffer(instance, "_wbuf", &pending);
+        NONE
+    }
+}
+
+fn sio_flush_pending(instance: i64) -> i64 {
+    let pending = sio_buffer(instance, "_wbuf");
+    if pending.is_empty() {
+        return NONE;
+    }
+    sio_store_buffer(instance, "_wbuf", &[]);
+    sio_send_raw(instance, &pending)
+}
+
+fn sio_write(instance: i64, data: i64) -> i64 {
+    if let Some(err) = sio_require_open(instance) {
+        return err;
+    }
+    if !sio_flag(instance, "_writable") {
+        return value_error("write");
+    }
+    if sio_flag(instance, "_binary") {
+        let Some(bytes) = value::as_bytes(data) else {
+            return type_error(&format!(
+                "a bytes-like object is required, not '{}'",
+                value::type_name(data)
+            ));
+        };
+        let payload = bytes.to_vec();
+        let count = encode_int(payload.len() as i64);
+        let result = sio_write_bytes(instance, &payload);
+        if exc::pending() {
+            return NONE;
+        }
+        let _ = result;
+        count
+    } else {
+        let Some(text) = value::as_str(data) else {
+            return type_error(&format!(
+                "write() argument must be str, not {}",
+                value::type_name(data)
+            ));
+        };
+        let translated = sio_write_newlines(instance, text);
+        let payload = match sio_encode_text(instance, &translated) {
+            Ok(payload) => payload,
+            Err(err) => return err,
+        };
+        let count = encode_int(text.chars().count() as i64);
+        let result = sio_write_bytes(instance, &payload);
+        if exc::pending() {
+            return NONE;
+        }
+        let _ = result;
+        count
+    }
+}
+
+fn sio_close(instance: i64) -> i64 {
+    if sio_closed(instance) {
+        return NONE;
+    }
+    let mut outcome = NONE;
+    if sio_flag(instance, "_writable") {
+        outcome = sio_flush_pending(instance);
+    }
+    sio_set(instance, "_closed", value::TRUE);
+    sio_set(instance, "closed", value::TRUE);
+    sio_store_buffer(instance, "_rbuf", &[]);
+    sio_store_buffer(instance, "_wbuf", &[]);
+    outcome
+}
+
+fn sio_method(
+    name: &'static str,
+    entry: extern "C" fn(*const i64) -> i64,
+    params: Vec<value::ParamMeta>,
+) -> i64 {
+    let arity = params.len();
+    let function = value::native_function_new("socket", name, arity);
+    value::function_set_signature(function, params);
+    value::function_set_full_entry(function, entry as *const () as usize);
+    function
+}
+
+fn sio_param(name: &str, default: Option<i64>) -> value::ParamMeta {
+    value::ParamMeta {
+        name: name.to_string(),
+        kind: hydro_ir::ParamKind::Positional,
+        default,
+    }
+}
+
+fn sio_required(name: &str) -> value::ParamMeta {
+    sio_param(name, None)
+}
+
+fn sio_optional(name: &str, default: i64) -> value::ParamMeta {
+    sio_param(name, Some(default))
+}
+
+/// The cached `socket.SocketIO` class: the object `makefile` returns.
+fn socketio_class() -> i64 {
+    if let Some(class) = globals::registry_get("socket.SocketIO") {
+        return class;
+    }
+    let definitions: Vec<(
+        &'static str,
+        Vec<value::ParamMeta>,
+        extern "C" fn(*const i64) -> i64,
+    )> = vec![
+        (
+            "read",
+            vec![sio_optional("size", encode_int(-1))],
+            sio_read_entry,
+        ),
+        (
+            "read1",
+            vec![sio_optional("size", encode_int(-1))],
+            sio_read1_entry,
+        ),
+        (
+            "readline",
+            vec![sio_optional("size", encode_int(-1))],
+            sio_readline_entry,
+        ),
+        (
+            "readlines",
+            vec![sio_optional("hint", encode_int(-1))],
+            sio_readlines_entry,
+        ),
+        ("readinto", vec![sio_required("buffer")], sio_readinto_entry),
+        (
+            "peek",
+            vec![sio_optional("size", encode_int(-1))],
+            sio_peek_entry,
+        ),
+        ("write", vec![sio_required("data")], sio_write_entry),
+        (
+            "writelines",
+            vec![sio_required("lines")],
+            sio_writelines_entry,
+        ),
+        ("flush", vec![], sio_flush_entry),
+        ("close", vec![], sio_close_entry),
+        ("fileno", vec![], sio_fileno_entry),
+        ("readable", vec![], sio_readable_entry),
+        ("writable", vec![], sio_writable_entry),
+        ("seekable", vec![], sio_seekable_entry),
+        ("isatty", vec![], sio_isatty_entry),
+        ("__enter__", vec![], sio_enter_entry),
+        (
+            "__exit__",
+            vec![
+                sio_optional("exc_type", NONE),
+                sio_optional("exc_value", NONE),
+                sio_optional("traceback", NONE),
+            ],
+            sio_exit_entry,
+        ),
+        ("__iter__", vec![], sio_enter_entry),
+        ("__next__", vec![], sio_next_entry),
+    ];
+    let mut functions = Vec::with_capacity(definitions.len());
+    let mut methods = Vec::with_capacity(definitions.len());
+    for (name, params, entry) in definitions {
+        let function = sio_method(name, entry, params);
+        functions.push(function);
+        methods.push((name.to_string(), function, MethodKind::Normal));
+    }
+    let module = sock_text("socket");
+    let root = heap::root_values(&functions);
+    let extra = heap::root_values(std::slice::from_ref(&module));
+    let class = value::class_new_full(
+        "SocketIO".to_string(),
+        NONE,
+        methods,
+        vec![("__module__".to_string(), module)],
+    );
+    if class != NONE {
+        globals::registry_set("socket.SocketIO", class);
+    }
+    heap::release_roots(extra);
+    heap::release_roots(root);
+    class
+}
+
+/// `socket.makefile(mode="r", buffering=None, *, encoding=None, errors=None,
+/// newline=None)`.
+fn makefile(obj: i64, args: &[i64]) -> i64 {
+    let mode = match args.first() {
+        Some(&item) if item != NONE => match value::as_str(item) {
+            Some(text) => text.to_string(),
+            None => {
+                return type_error(&format!(
+                    "makefile() argument 1 must be str, not {}",
+                    value::type_name(item)
+                ))
+            }
+        },
+        _ => "r".to_string(),
+    };
+    if !mode.chars().all(|ch| matches!(ch, 'r' | 'w' | 'b')) {
+        return value_error(&format!("invalid mode: '{mode}'"));
+    }
+    let writable = mode.contains('w');
+    let readable = mode.contains('r') || !writable;
+    let binary = mode.contains('b');
+    let buffering = match args.get(1) {
+        Some(&item) if item != NONE => match value::as_integer(item) {
+            Some(number) => number,
+            None => {
+                return type_error(&format!(
+                    "an integer is required (got type {})",
+                    value::type_name(item)
+                ))
+            }
+        },
+        _ => -1,
+    };
+    if buffering == 0 && !binary {
+        return value_error("unbuffered streams must be binary");
+    }
+    let encoding = args.get(2).copied().unwrap_or(NONE);
+    let errors = args.get(3).copied().unwrap_or(NONE);
+    let newline = args.get(4).copied().unwrap_or(NONE);
+    if !binary {
+        if encoding != NONE && value::as_str(encoding).is_none() {
+            return type_error("encoding must be str");
+        }
+        if errors != NONE && value::as_str(errors).is_none() {
+            return type_error("errors must be str");
+        }
+        if newline != NONE {
+            let legal = value::as_str(newline)
+                .is_some_and(|text| matches!(text, "" | "\n" | "\r" | "\r\n"));
+            if !legal {
+                return value_error("illegal newline value");
+            }
+        }
+    }
+    let stream = value::instance_new(socketio_class());
+    let root = heap::root_values(&[stream, obj, encoding, errors, newline]);
+    sio_set(stream, "_sock", obj);
+    sio_store_buffer(stream, "_rbuf", &[]);
+    sio_store_buffer(stream, "_wbuf", &[]);
+    sio_set(stream, "_binary", value::bool_value(binary));
+    sio_set(stream, "_encoding", if binary { NONE } else { encoding });
+    sio_set(stream, "_errors", if binary { NONE } else { errors });
+    sio_set(stream, "_newline", if binary { NONE } else { newline });
+    sio_set(
+        stream,
+        "_buffering",
+        encode_int(if buffering < 0 {
+            SOCKETIO_DEFAULT_BUFFER
+        } else {
+            buffering
+        }),
+    );
+    sio_set(stream, "_readable", value::bool_value(readable));
+    sio_set(stream, "_writable", value::bool_value(writable));
+    sio_set(stream, "_closed", value::FALSE);
+    sio_set(stream, "closed", value::FALSE);
+    let mode_value = sock_text(&mode);
+    let mode_root = heap::root_values(std::slice::from_ref(&mode_value));
+    sio_set(stream, "mode", mode_value);
+    heap::release_roots(mode_root);
+    heap::release_roots(root);
+    stream
+}
+
+extern "C" fn sio_read_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self then `size`.
+    let instance = unsafe { *argv };
+    let n = value::as_integer(unsafe { *argv.add(1) }).unwrap_or(-1);
+    if sio_flag(instance, "_binary") {
+        match sio_read_binary(instance, n) {
+            Ok(data) => value::bytes_new(data),
+            Err(err) => err,
+        }
+    } else {
+        sio_text_read(instance, n)
+    }
+}
+
+extern "C" fn sio_read1_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self then `size`.
+    let instance = unsafe { *argv };
+    let n = value::as_integer(unsafe { *argv.add(1) }).unwrap_or(-1);
+    let data = match sio_read1_binary(instance, n) {
+        Ok(data) => data,
+        Err(err) => return err,
+    };
+    if sio_flag(instance, "_binary") {
+        value::bytes_new(data)
+    } else {
+        match sio_decode_text(instance, &data) {
+            Ok(text) => sock_text(&sio_read_newlines(instance, text)),
+            Err(err) => err,
+        }
+    }
+}
+
+extern "C" fn sio_readline_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self then `size`.
+    let instance = unsafe { *argv };
+    let limit = value::as_integer(unsafe { *argv.add(1) }).unwrap_or(-1);
+    if sio_flag(instance, "_binary") {
+        match sio_readline_binary(instance, limit) {
+            Ok(data) => value::bytes_new(data),
+            Err(err) => err,
+        }
+    } else {
+        sio_text_readline(instance, limit)
+    }
+}
+
+extern "C" fn sio_readlines_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self then `hint`.
+    let instance = unsafe { *argv };
+    let hint = value::as_integer(unsafe { *argv.add(1) }).unwrap_or(-1);
+    let root = heap::root_values(std::slice::from_ref(&instance));
+    let binary = sio_flag(instance, "_binary");
+    let mut items: Vec<i64> = Vec::new();
+    let mut total = 0i64;
+    loop {
+        let line = if binary {
+            match sio_readline_binary(instance, -1) {
+                Ok(data) => value::bytes_new(data),
+                Err(err) => {
+                    heap::release_roots(root);
+                    return err;
+                }
+            }
+        } else {
+            sio_text_readline(instance, -1)
+        };
+        if exc::pending() {
+            heap::release_roots(root);
+            return NONE;
+        }
+        let empty = if binary {
+            value::as_bytes(line).is_some_and(|bytes| bytes.is_empty())
+        } else {
+            value::as_str(line).is_some_and(|text| text.is_empty())
+        };
+        if empty {
+            break;
+        }
+        let length = if binary {
+            value::as_bytes(line).map(|bytes| bytes.len()).unwrap_or(0)
+        } else {
+            value::as_str(line).map(str::len).unwrap_or(0)
+        };
+        total += length as i64;
+        items.push(line);
+        if hint > 0 && total >= hint {
+            break;
+        }
+    }
+    let list = value::list_new(items);
+    heap::release_roots(root);
+    list
+}
+
+extern "C" fn sio_readinto_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self then the buffer.
+    let instance = unsafe { *argv };
+    let buffer = unsafe { *argv.add(1) };
+    if let Some(err) = sio_require_open(instance) {
+        return err;
+    }
+    if !sio_flag(instance, "_binary") {
+        return value_error("readinto");
+    }
+    let Some(capacity) = sio_writable_len(buffer) else {
+        return type_error(&format!(
+            "readinto() argument must be read-write bytes-like object, not {}",
+            value::type_name(buffer)
+        ));
+    };
+    if capacity == 0 {
+        return encode_int(0);
+    }
+    let data = match sio_read_binary(instance, capacity as i64) {
+        Ok(data) => data,
+        Err(err) => return err,
+    };
+    encode_int(sio_write_buffer(buffer, &data) as i64)
+}
+
+extern "C" fn sio_peek_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self then `size`.
+    let instance = unsafe { *argv };
+    let n = value::as_integer(unsafe { *argv.add(1) }).unwrap_or(-1);
+    match sio_peek(instance, n) {
+        Ok(data) => value::bytes_new(data),
+        Err(err) => err,
+    }
+}
+
+extern "C" fn sio_write_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self then the data.
+    let instance = unsafe { *argv };
+    let data = unsafe { *argv.add(1) };
+    let root = heap::root_values(&[instance, data]);
+    let result = sio_write(instance, data);
+    heap::release_roots(root);
+    result
+}
+
+extern "C" fn sio_writelines_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self then the iterable.
+    let instance = unsafe { *argv };
+    let lines = unsafe { *argv.add(1) };
+    let root = heap::root_values(&[instance, lines]);
+    let items: Vec<i64> = if let Some(items) = value::as_list(lines) {
+        items.to_vec()
+    } else if let Some(items) = value::as_tuple(lines) {
+        items.to_vec()
+    } else {
+        heap::release_roots(root);
+        return type_error(&format!(
+            "writelines() argument must be a sequence, not {}",
+            value::type_name(lines)
+        ));
+    };
+    for line in items {
+        let inner = heap::root_values(&[line]);
+        let result = sio_write(instance, line);
+        heap::release_roots(inner);
+        if exc::pending() {
+            let _ = result;
+            heap::release_roots(root);
+            return NONE;
+        }
+    }
+    heap::release_roots(root);
+    NONE
+}
+
+extern "C" fn sio_flush_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self.
+    let instance = unsafe { *argv };
+    if let Some(err) = sio_require_open(instance) {
+        return err;
+    }
+    if !sio_flag(instance, "_writable") {
+        return NONE;
+    }
+    sio_flush_pending(instance)
+}
+
+extern "C" fn sio_close_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self.
+    let instance = unsafe { *argv };
+    sio_close(instance)
+}
+
+extern "C" fn sio_fileno_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self.
+    let instance = unsafe { *argv };
+    if let Some(err) = sio_require_open(instance) {
+        return err;
+    }
+    let sock = sio_attr(instance, "_sock");
+    if sock == NONE {
+        return descriptor_error();
+    }
+    let root = heap::root_values(std::slice::from_ref(&sock));
+    let result = crate::methods::call(sock, b"fileno".as_ptr(), 6, 0, std::ptr::null());
+    heap::release_roots(root);
+    result
+}
+
+extern "C" fn sio_readable_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self.
+    let instance = unsafe { *argv };
+    value::bool_value(!sio_closed(instance) && sio_flag(instance, "_readable"))
+}
+
+extern "C" fn sio_writable_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self.
+    let instance = unsafe { *argv };
+    value::bool_value(!sio_closed(instance) && sio_flag(instance, "_writable"))
+}
+
+extern "C" fn sio_seekable_entry(_argv: *const i64) -> i64 {
+    value::FALSE
+}
+
+extern "C" fn sio_isatty_entry(_argv: *const i64) -> i64 {
+    value::FALSE
+}
+
+extern "C" fn sio_enter_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self.
+    unsafe { *argv }
+}
+
+extern "C" fn sio_exit_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self and the exc info.
+    let instance = unsafe { *argv };
+    sio_close(instance);
+    NONE
+}
+
+extern "C" fn sio_next_entry(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes self.
+    let instance = unsafe { *argv };
+    let binary = sio_flag(instance, "_binary");
+    let line = if binary {
+        match sio_readline_binary(instance, -1) {
+            Ok(data) => value::bytes_new(data),
+            Err(err) => return err,
+        }
+    } else {
+        sio_text_readline(instance, -1)
+    };
+    if exc::pending() {
+        return NONE;
+    }
+    let empty = if binary {
+        value::as_bytes(line).is_some_and(|bytes| bytes.is_empty())
+    } else {
+        value::as_str(line).is_some_and(|text| text.is_empty())
+    };
+    if empty {
+        return exc::raise_with_message(exc::STOP_ITERATION, "");
+    }
+    line
+}
+
+fn libc_einval() -> i64 {
+    22
+}
+
+#[cfg(unix)]
+fn apply_option(fd: i32, level: i32, option: i32, stored: i64) -> io::Result<()> {
+    let value: i32 = stored as i32;
+    // SAFETY: `value` points to an `i32` of the length passed.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            &value as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_option(_fd: i32, _level: i32, _option: i32, _stored: i64) -> io::Result<()> {
+    Ok(())
+}
+
+fn apply_stored_options(fd: i32, options: &[((i32, i32), i64)]) -> io::Result<()> {
+    for &((level, option), stored) in options {
+        apply_option(fd, level, option, stored)?;
+    }
+    Ok(())
+}
+
+fn bind(state: &SocketState, address: i64) -> i64 {
+    let address = match address_argument(address) {
+        Ok(address) => address,
+        Err(err) => return err,
+    };
+    let inner = state.lock();
+    if inner.closed {
+        drop(inner);
+        return descriptor_error();
+    }
+    if !matches!(
+        &inner.kind,
+        SocketKind::Unbound | SocketKind::Datagram(None)
+    ) {
+        drop(inner);
+        return invalid_argument_error();
+    }
+    let family = inner.family;
+    let sock_type = inner.sock_type;
+    let options = inner.options.clone();
+    drop(inner);
+    let addrs = match resolve(&address.host, address.port, family) {
+        Ok(addrs) => addrs,
+        Err(error) => return io_error(error),
+    };
+    let addr = scope_address(addrs[0], address.scope_id);
+    let mut inner = state.lock();
+    if inner.closed {
+        drop(inner);
+        return descriptor_error();
+    }
+    if !matches!(
+        &inner.kind,
+        SocketKind::Unbound | SocketKind::Datagram(None)
+    ) {
+        drop(inner);
+        return invalid_argument_error();
+    }
+    match sock_type {
+        SOCK_STREAM => match TcpListener::bind(addr) {
+            Ok(listener) => {
+                let rebuild = {
+                    let fd = raw_fd_listener(&listener);
+                    apply_stored_options(fd, &options).err()
+                };
+                if let Some(error) = rebuild {
+                    drop(inner);
+                    return io_error(error);
+                }
+                inner.kind = SocketKind::Listener(listener);
+                NONE
+            }
+            Err(error) => {
+                drop(inner);
+                io_error(error)
+            }
+        },
+        _ => match UdpSocket::bind(addr) {
+            Ok(udp) => {
+                if let Err(error) = apply_stored_options(raw_fd_udp(&udp), &options) {
+                    drop(inner);
+                    return io_error(error);
+                }
+                inner.kind = SocketKind::Datagram(Some(udp));
+                NONE
+            }
+            Err(error) => {
+                drop(inner);
+                io_error(error)
+            }
+        },
+    }
+}
+
+fn ensure_datagram_bound(inner: &mut SocketInner) -> io::Result<()> {
+    if let SocketKind::Datagram(None) = &inner.kind {
+        // Binding a wildcard literal needs no resolver, and this runs under
+        // the socket mutex: never park (or allocate through DNS) here.
+        let addr = if inner.family == AF_INET6 {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        };
+        let udp = UdpSocket::bind(addr)?;
+        inner.kind = SocketKind::Datagram(Some(udp));
+    }
+    Ok(())
+}
+
+fn accept(state: &SocketState) -> i64 {
+    let snapshot = {
+        let inner = state.lock();
+        if inner.closed {
+            None
+        } else {
+            match &inner.kind {
+                SocketKind::Listener(listener) => Some(
+                    listener
+                        .try_clone()
+                        .map(|copy| (copy, inner.timeout, inner.family)),
+                ),
+                SocketKind::Datagram(_) => Some(Err(io::Error::from_raw_os_error(95))),
+                _ => Some(Err(io::Error::from_raw_os_error(22))),
+            }
+        }
+    };
+    let (listener, timeout, family) = match snapshot {
+        None => return descriptor_error(),
+        Some(Ok(snapshot)) => snapshot,
+        Some(Err(error)) => return io_error(error),
+    };
+    let result = match timeout {
+        None => parked(None, || listener.accept()),
+        Some(limit) if limit.is_zero() => {
+            let _ = listener.set_nonblocking(true);
+            let result = listener.accept();
+            // The duplicate shares the listening descriptor, so a zero-timeout
+            // accept must not leave it permanently non-blocking.
+            let _ = listener.set_nonblocking(false);
+            result
+        }
+        Some(limit) => accept_with_timeout(&listener, limit),
+    };
+    match result {
+        Ok((stream, addr)) => {
+            let sock = allocate_socket(SocketState::stream(stream, family, None));
+            let address = tuple_addr(addr);
+            value::tuple_new(vec![sock, address])
+        }
+        Err(error) => map_net_error(error, timeout),
+    }
+}
+
+/// Accepts with a finite timeout by polling the listener.
+fn accept_with_timeout(
+    listener: &TcpListener,
+    limit: Duration,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    let deadline = Instant::now().checked_add(limit);
+    loop {
+        let wait = match deadline {
+            Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+            None => limit,
+        };
+        if let Some(deadline) = deadline {
+            if Instant::now() >= deadline && !limit.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+            }
+        }
+        let ready = poll_readable(listener, wait)?;
+        if ready {
+            return parked(None, || listener.accept());
+        }
+        if limit.is_zero() {
+            return Err(io::Error::from_raw_os_error(11));
+        }
+    }
+}
+
+/// Waits until the listener is readable or `timeout` expires.
+fn poll_readable(listener: &TcpListener, timeout: Duration) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = listener.as_raw_fd();
+        let millis = timeout
+            .as_nanos()
+            .saturating_add(999_999)
+            .checked_div(1_000_000)
+            .unwrap_or(0)
+            .min(i32::MAX as u128) as i32;
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let blocking = !timeout.is_zero();
+            if blocking {
+                heap::blocking_enter();
+            }
+            // SAFETY: `pollfd` is a valid single-element array.
+            let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
+            if blocking {
+                heap::blocking_leave();
+            }
+            if result > 0 {
+                return Ok(pollfd.revents & libc::POLLIN != 0);
+            }
+            if result == 0 {
+                return Ok(false);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = listener;
+        parked(Some(timeout), || std::thread::sleep(timeout));
+        Ok(true)
+    }
+}
+
+fn connect(state: &SocketState, address: Address) -> i64 {
+    let (kind, family, timeout) = {
+        let inner = state.lock();
+        if inner.closed {
+            drop(inner);
+            return descriptor_error();
+        }
+        let kind = match &inner.kind {
+            SocketKind::Unbound => 0,
+            SocketKind::Datagram(_) => 1,
+            SocketKind::Stream(_) => 2,
+            SocketKind::Listener(_) => 3,
+            SocketKind::Connecting(_) => 4,
+            SocketKind::Tls(_) | SocketKind::Busy => 5,
+        };
+        (kind, inner.family, inner.timeout)
+    };
+    match kind {
+        2 => return os_error("[Errno 106] Transport endpoint is already connected"),
+        3 => return os_error("[Errno 95] Operation not supported"),
+        4 => return os_error("[Errno 114] Operation already in progress"),
+        5 => {
+            return exc::raise_with_message(
+                crate::exc::RUNTIME_ERROR,
+                "socket is busy with a TLS operation",
+            )
+        }
+        1 => return connect_datagram(state, &address),
+        _ => {}
+    }
+    match connect_stream(&address.host, address.port, family, timeout) {
+        Ok(NonblockingConnect::Connected(stream)) => {
+            let mut inner = state.lock();
+            if inner.closed {
+                return descriptor_error();
+            }
+            inner.kind = SocketKind::Stream(stream);
+            NONE
+        }
+        Ok(NonblockingConnect::Pending(stream)) => {
+            let mut inner = state.lock();
+            if inner.closed {
+                return descriptor_error();
+            }
+            inner.kind = SocketKind::Connecting(stream);
+            blocking_error()
+        }
+        Err(error) => io_error(error),
+    }
+}
+
+fn connect_datagram(state: &SocketState, address: &Address) -> i64 {
+    let snapshot = {
+        let mut inner = state.lock();
+        if inner.closed {
+            return descriptor_error();
+        }
+        if let Err(error) = ensure_datagram_bound(&mut inner) {
+            return io_error(error);
+        }
+        match &inner.kind {
+            SocketKind::Datagram(Some(udp)) => udp
+                .try_clone()
+                .map(|copy| (copy, inner.family, inner.timeout))
+                .map_err(io_error),
+            _ => Err(invalid_argument_error()),
+        }
+    };
+    let (udp, family, timeout) = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(err) => return err,
+    };
+    let addrs = match resolve(&address.host, address.port, family) {
+        Ok(addrs) => addrs,
+        Err(error) => return io_error(error),
+    };
+    let addr = scope_address(addrs[0], address.scope_id);
+    match parked(timeout, || udp.connect(addr)) {
+        Ok(()) => NONE,
+        Err(error) => map_net_error(error, timeout),
+    }
+}
+
+fn connect_ex(state: &SocketState, address: Address) -> i64 {
+    let (kind, family, timeout) = {
+        let inner = state.lock();
+        if inner.closed {
+            return encode_int(9);
+        }
+        let kind = match &inner.kind {
+            SocketKind::Unbound => 0,
+            SocketKind::Datagram(_) => 1,
+            SocketKind::Stream(_) => 2,
+            SocketKind::Listener(_) => 3,
+            SocketKind::Connecting(_) => 4,
+            SocketKind::Tls(_) | SocketKind::Busy => 5,
+        };
+        (kind, inner.family, inner.timeout)
+    };
+    match kind {
+        2 => return encode_int(106),
+        3 => return encode_int(95),
+        5 => return encode_int(16),
+        4 => {
+            let mut inner = state.lock();
+            let previous = std::mem::replace(&mut inner.kind, SocketKind::Unbound);
+            match previous {
+                SocketKind::Connecting(stream) => {
+                    if let Some(error) = stream.take_error().ok().flatten() {
+                        let code = errno_of(&error);
+                        inner.kind = SocketKind::Unbound;
+                        return encode_int(code);
+                    }
+                    if stream.peer_addr().is_ok() {
+                        inner.kind = SocketKind::Stream(stream);
+                        return encode_int(0);
+                    }
+                    inner.kind = SocketKind::Connecting(stream);
+                    return encode_int(libc_einprogress());
+                }
+                other => {
+                    inner.kind = other;
+                    return encode_int(22);
+                }
+            }
+        }
+        1 => {
+            let _ = connect_datagram(state, &address);
+            if exc::pending() {
+                let tag = exc::pending_tag();
+                exc::clear();
+                return encode_int(if tag == OS_ERROR as i64 { 111 } else { 22 });
+            }
+            return encode_int(0);
+        }
+        _ => {}
+    }
+    match connect_stream(&address.host, address.port, family, timeout) {
+        Ok(NonblockingConnect::Connected(stream)) => {
+            let mut inner = state.lock();
+            if inner.closed {
+                return encode_int(9);
+            }
+            inner.kind = SocketKind::Stream(stream);
+            encode_int(0)
+        }
+        Ok(NonblockingConnect::Pending(stream)) => {
+            let mut inner = state.lock();
+            if inner.closed {
+                return encode_int(9);
+            }
+            inner.kind = SocketKind::Connecting(stream);
+            encode_int(libc_einprogress())
+        }
+        Err(error) => encode_int(errno_of(&error)),
+    }
+}
+
+fn errno_of(error: &io::Error) -> i64 {
+    match error.kind() {
+        io::ErrorKind::TimedOut => 110,
+        io::ErrorKind::WouldBlock => 11,
+        io::ErrorKind::Interrupted => 4,
+        _ => error.raw_os_error().unwrap_or(22) as i64,
+    }
+}
+
+fn libc_einprogress() -> i64 {
+    115
+}
+
+fn flags_value(args: &[i64]) -> Result<i64, i64> {
+    match args.get(1) {
+        None => Ok(0),
+        Some(&flags) => {
+            value::as_integer(flags).ok_or_else(|| type_error("flags must be an integer"))
+        }
+    }
+}
+
+enum Target {
+    Stream(TcpStream, Option<Duration>),
+    Datagram(UdpSocket, Option<Duration>),
+    Tls(Box<TlsStream>, Option<Duration>),
+}
+
+fn take_target(state: &SocketState) -> Result<Target, i64> {
+    let mut inner = state.lock();
+    if inner.closed {
+        return Err(descriptor_error());
+    }
+    let timeout = inner.timeout;
+    let tls = matches!(&inner.kind, SocketKind::Tls(_));
+    if tls {
+        let previous = std::mem::replace(&mut inner.kind, SocketKind::Busy);
+        return match previous {
+            SocketKind::Tls(Some(tls)) => Ok(Target::Tls(tls, timeout)),
+            other => {
+                inner.kind = other;
+                Err(io_error(not_connected_io()))
+            }
+        };
+    }
+    match &inner.kind {
+        SocketKind::Stream(stream) => match stream.try_clone() {
+            Ok(copy) => Ok(Target::Stream(copy, timeout)),
+            Err(error) => Err(io_error(error)),
+        },
+        SocketKind::Datagram(Some(udp)) => match udp.try_clone() {
+            Ok(copy) => Ok(Target::Datagram(copy, timeout)),
+            Err(error) => Err(io_error(error)),
+        },
+        SocketKind::Datagram(None) => Err(io_error(not_connected_io())),
+        SocketKind::Tls(_) | SocketKind::Busy => Err(blocking_error()),
+        // A non-blocking connect may have completed at the TCP level without a
+        // second `connect_ex` call; a successful `peer_addr` proves it.
+        SocketKind::Connecting(stream) => {
+            if stream.peer_addr().is_err() {
+                return Err(io_error(not_connected_io()));
+            }
+            match stream.try_clone() {
+                Ok(copy) => Ok(Target::Stream(copy, timeout)),
+                Err(error) => Err(io_error(error)),
+            }
+        }
+        SocketKind::Listener(_) | SocketKind::Unbound => Err(io_error(not_connected_io())),
+    }
+}
+
+fn restore_tls(state: &SocketState, tls: Box<TlsStream>) {
+    let mut inner = state.lock();
+    if !inner.closed && matches!(&inner.kind, SocketKind::Busy) {
+        inner.kind = SocketKind::Tls(Some(tls));
+    }
+}
+
+#[cfg(unix)]
+fn send_flags_stream(
+    stream: &TcpStream,
+    data: &[u8],
+    flags: i64,
+    timeout: Option<Duration>,
+) -> io::Result<usize> {
+    use std::os::unix::io::AsRawFd;
+    let mut os_flags = flags as i32 | libc::MSG_NOSIGNAL;
+    if timeout == Some(Duration::ZERO) {
+        os_flags |= libc::MSG_DONTWAIT;
+    }
+    let fd = stream.as_raw_fd();
+    parked(timeout, || {
+        // SAFETY: `data` is a valid readable slice and `fd` is open.
+        let result = unsafe {
+            libc::send(
+                fd,
+                data.as_ptr() as *const libc::c_void,
+                data.len(),
+                os_flags,
+            )
+        };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(result as usize)
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn send_flags_stream(
+    stream: &TcpStream,
+    data: &[u8],
+    flags: i64,
+    timeout: Option<Duration>,
+) -> io::Result<usize> {
+    let _ = (stream, flags);
+    parked(timeout, || Ok(data.len()))
+}
+
+#[cfg(unix)]
+fn recv_flags_stream(
+    stream: &TcpStream,
+    size: usize,
+    flags: i64,
+    timeout: Option<Duration>,
+) -> io::Result<Vec<u8>> {
+    use std::os::unix::io::AsRawFd;
+    let mut os_flags = flags as i32;
+    if timeout == Some(Duration::ZERO) {
+        os_flags |= libc::MSG_DONTWAIT;
+    }
+    let fd = stream.as_raw_fd();
+    let mut buffer = vec![0u8; size];
+    parked(timeout, || {
+        // SAFETY: `buffer` is valid for writes of `size` bytes and `fd` is open.
+        let result =
+            unsafe { libc::recv(fd, buffer.as_mut_ptr() as *mut libc::c_void, size, os_flags) };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            let read = result as usize;
+            buffer.truncate(read);
+            Ok(buffer)
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn recv_flags_stream(
+    stream: &TcpStream,
+    size: usize,
+    flags: i64,
+    timeout: Option<Duration>,
+) -> io::Result<Vec<u8>> {
+    let _ = (stream, flags);
+    parked(timeout, || Ok(vec![0u8; size]))
+}
+
+#[cfg(unix)]
+fn send_flags_datagram(
+    udp: &UdpSocket,
+    data: &[u8],
+    flags: i64,
+    timeout: Option<Duration>,
+) -> io::Result<usize> {
+    use std::os::unix::io::AsRawFd;
+    let mut os_flags = flags as i32 | libc::MSG_NOSIGNAL;
+    if timeout == Some(Duration::ZERO) {
+        os_flags |= libc::MSG_DONTWAIT;
+    }
+    let fd = udp.as_raw_fd();
+    parked(timeout, || {
+        // SAFETY: `data` is valid and `fd` is an open datagram descriptor.
+        let result = unsafe {
+            libc::send(
+                fd,
+                data.as_ptr() as *const libc::c_void,
+                data.len(),
+                os_flags,
+            )
+        };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(result as usize)
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn send_flags_datagram(
+    _udp: &UdpSocket,
+    data: &[u8],
+    _flags: i64,
+    timeout: Option<Duration>,
+) -> io::Result<usize> {
+    parked(timeout, || Ok(data.len()))
+}
+
+#[cfg(unix)]
+fn recv_flags_datagram(
+    udp: &UdpSocket,
+    size: usize,
+    flags: i64,
+    timeout: Option<Duration>,
+) -> io::Result<Vec<u8>> {
+    use std::os::unix::io::AsRawFd;
+    let mut os_flags = flags as i32;
+    if timeout == Some(Duration::ZERO) {
+        os_flags |= libc::MSG_DONTWAIT;
+    }
+    let fd = udp.as_raw_fd();
+    let mut buffer = vec![0u8; size];
+    parked(timeout, || {
+        // SAFETY: `buffer` is valid for writes and `fd` is an open descriptor.
+        let result =
+            unsafe { libc::recv(fd, buffer.as_mut_ptr() as *mut libc::c_void, size, os_flags) };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            let read = result as usize;
+            buffer.truncate(read);
+            Ok(buffer)
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn recv_flags_datagram(
+    _udp: &UdpSocket,
+    size: usize,
+    _flags: i64,
+    timeout: Option<Duration>,
+) -> io::Result<Vec<u8>> {
+    parked(timeout, || Ok(vec![0u8; size]))
+}
+
+fn stream_write_all_flags(
+    stream: &TcpStream,
+    data: &[u8],
+    flags: i64,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    let mut written = 0;
+    while written < data.len() {
+        let count = send_flags_stream(stream, &data[written..], flags, timeout)?;
+        if count == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write"));
+        }
+        written += count;
+    }
+    Ok(())
+}
+
+fn tls_write_all(tls: &mut TlsStream, data: &[u8]) -> io::Result<()> {
+    let mut written = 0;
+    while written < data.len() {
+        let count = tls.write(&data[written..])?;
+        if count == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write"));
+        }
+        written += count;
+    }
+    Ok(())
+}
+
+fn send(state: &SocketState, args: &[i64]) -> i64 {
+    let flags = match flags_value(args) {
+        Ok(flags) => flags,
+        Err(err) => return err,
+    };
+    let Some(data) = value::as_bytes(args[0]) else {
+        return type_error(&format!(
+            "a bytes-like object is required, not '{}'",
+            value::type_name(args[0])
+        ));
+    };
+    let data = data.to_vec();
+    let target = match take_target(state) {
+        Ok(target) => target,
+        Err(err) => return err,
+    };
+    match target {
+        Target::Stream(mut stream, timeout) => {
+            if let Err(err) = prepare(&stream, timeout, false) {
+                return err;
+            }
+            let result = if flags == 0 {
+                parked(timeout, || stream.write(&data))
+            } else {
+                send_flags_stream(&stream, &data, flags, timeout)
+            };
+            match result {
+                Ok(written) => encode_int(written as i64),
+                Err(error) => map_net_error(error, timeout),
+            }
+        }
+        Target::Datagram(udp, timeout) => {
+            if let Err(err) = prepare_udp(&udp, timeout, false) {
+                return err;
+            }
+            let result = if flags == 0 {
+                parked(timeout, || udp.send(&data))
+            } else {
+                send_flags_datagram(&udp, &data, flags, timeout)
+            };
+            match result {
+                Ok(written) => encode_int(written as i64),
+                Err(error) => map_net_error(error, timeout),
+            }
+        }
+        Target::Tls(mut tls, timeout) => {
+            if flags != 0 {
+                restore_tls(state, tls);
+                return os_error("[Errno 95] Flags are not supported on TLS sockets");
+            }
+            if let Err(err) = prepare_both(&tls.tcp, timeout) {
+                restore_tls(state, tls);
+                return err;
+            }
+            let result = parked(timeout, || tls.write(&data));
+            restore_tls(state, tls);
+            match result {
+                Ok(written) => encode_int(written as i64),
+                Err(error) => map_net_error(error, timeout),
+            }
+        }
+    }
+}
+
+fn send_all(state: &SocketState, args: &[i64]) -> i64 {
+    let flags = match flags_value(args) {
+        Ok(flags) => flags,
+        Err(err) => return err,
+    };
+    let Some(data) = value::as_bytes(args[0]) else {
+        return type_error(&format!(
+            "a bytes-like object is required, not '{}'",
+            value::type_name(args[0])
+        ));
+    };
+    let data = data.to_vec();
+    let target = match take_target(state) {
+        Ok(target) => target,
+        Err(err) => return err,
+    };
+    match target {
+        Target::Stream(mut stream, timeout) => {
+            if let Err(err) = prepare(&stream, timeout, false) {
+                return err;
+            }
+            let result = if flags == 0 {
+                parked(timeout, || stream.write_all(&data))
+            } else {
+                stream_write_all_flags(&stream, &data, flags, timeout)
+            };
+            match result {
+                Ok(()) => NONE,
+                Err(error) => map_net_error(error, timeout),
+            }
+        }
+        Target::Datagram(_, _) => os_error("[Errno 95] Operation not supported"),
+        Target::Tls(mut tls, timeout) => {
+            if flags != 0 {
+                restore_tls(state, tls);
+                return os_error("[Errno 95] Flags are not supported on TLS sockets");
+            }
+            if let Err(err) = prepare_both(&tls.tcp, timeout) {
+                restore_tls(state, tls);
+                return err;
+            }
+            let result = parked(timeout, || tls_write_all(&mut tls, &data));
+            restore_tls(state, tls);
+            match result {
+                Ok(()) => NONE,
+                Err(error) => map_net_error(error, timeout),
+            }
+        }
+    }
+}
+
+fn recv(state: &SocketState, args: &[i64]) -> i64 {
+    let flags = match flags_value(args) {
+        Ok(flags) => flags,
+        Err(err) => return err,
+    };
+    let size = match int_argument(args[0], "buffersize") {
+        Ok(size) => size,
+        Err(err) => return err,
+    };
+    let size = match usize::try_from(size) {
+        Ok(size) => size,
+        Err(_) => return value_error("negative buffersize in recv"),
+    };
+    if size == 0 {
+        // Match CPython: zero-length receive returns immediately without
+        // touching the descriptor, but a closed socket still fails.
+        if state.lock().closed {
+            return descriptor_error();
+        }
+        return value::bytes_new(Vec::new());
+    }
+    let target = match take_target(state) {
+        Ok(target) => target,
+        Err(err) => return err,
+    };
+    match target {
+        Target::Stream(mut stream, timeout) => {
+            if let Err(err) = prepare(&stream, timeout, true) {
+                return err;
+            }
+            if flags == 0 {
+                let mut buffer = vec![0u8; size];
+                match parked(timeout, || stream.read(&mut buffer)) {
+                    Ok(read) => {
+                        buffer.truncate(read);
+                        value::bytes_new(buffer)
+                    }
+                    Err(error) => map_net_error(error, timeout),
+                }
+            } else {
+                match recv_flags_stream(&stream, size, flags, timeout) {
+                    Ok(buffer) => value::bytes_new(buffer),
+                    Err(error) => map_net_error(error, timeout),
+                }
+            }
+        }
+        Target::Datagram(udp, timeout) => {
+            if let Err(err) = prepare_udp(&udp, timeout, true) {
+                return err;
+            }
+            if flags == 0 {
+                let mut buffer = vec![0u8; size];
+                match parked(timeout, || udp.recv(&mut buffer)) {
+                    Ok(read) => {
+                        buffer.truncate(read);
+                        value::bytes_new(buffer)
+                    }
+                    Err(error) => map_net_error(error, timeout),
+                }
+            } else {
+                match recv_flags_datagram(&udp, size, flags, timeout) {
+                    Ok(buffer) => value::bytes_new(buffer),
+                    Err(error) => map_net_error(error, timeout),
+                }
+            }
+        }
+        Target::Tls(mut tls, timeout) => {
+            if flags != 0 {
+                restore_tls(state, tls);
+                return os_error("[Errno 95] Flags are not supported on TLS sockets");
+            }
+            if let Err(err) = prepare_both(&tls.tcp, timeout) {
+                restore_tls(state, tls);
+                return err;
+            }
+            let mut buffer = vec![0u8; size];
+            let result = parked(timeout, || tls.read(&mut buffer));
+            restore_tls(state, tls);
+            match result {
+                Ok(read) => {
+                    buffer.truncate(read);
+                    value::bytes_new(buffer)
+                }
+                Err(error) => map_net_error(error, timeout),
+            }
+        }
+    }
+}
+
+fn send_to(state: &SocketState, args: &[i64]) -> i64 {
+    // `sendto(data, address)` or `sendto(data, flags, address)`.
+    let (flags, address_arg) = if args.len() == 2 {
+        (0, args[1])
+    } else {
+        let flags = match value::as_integer(args[1]) {
+            Some(flags) => flags,
+            None => return type_error("flags must be an integer"),
+        };
+        (flags, args[2])
+    };
+    let Some(data) = value::as_bytes(args[0]) else {
+        return type_error(&format!(
+            "a bytes-like object is required, not '{}'",
+            value::type_name(args[0])
+        ));
+    };
+    let data = data.to_vec();
+    let address = match address_argument(address_arg) {
+        Ok(address) => address,
+        Err(err) => return err,
+    };
+    let snapshot = {
+        let mut inner = state.lock();
+        if inner.closed {
+            return descriptor_error();
+        }
+        match &inner.kind {
+            SocketKind::Datagram(_) => {}
+            SocketKind::Unbound => {}
+            _ => return os_error("[Errno 95] Operation not supported"),
+        }
+        if let Err(error) = ensure_datagram_bound(&mut inner) {
+            return io_error(error);
+        }
+        match &inner.kind {
+            SocketKind::Datagram(Some(udp)) => udp
+                .try_clone()
+                .map(|copy| (copy, inner.family, inner.timeout))
+                .map_err(io_error),
+            _ => Err(invalid_argument_error()),
+        }
+    };
+    let (udp, family, timeout) = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(err) => return err,
+    };
+    let addrs = match resolve(&address.host, address.port, family) {
+        Ok(addrs) => addrs,
+        Err(error) => return io_error(error),
+    };
+    let addr = scope_address(addrs[0], address.scope_id);
+    if flags != 0 {
+        return os_error("[Errno 95] sendto() flags are not supported");
+    }
+    if let Err(err) = prepare_udp(&udp, timeout, false) {
+        return err;
+    }
+    let result = parked(timeout, || udp.send_to(&data, addr));
+    match result {
+        Ok(written) => encode_int(written as i64),
+        Err(error) => map_net_error(error, timeout),
+    }
+}
+
+fn recv_from(state: &SocketState, args: &[i64]) -> i64 {
+    let flags = match flags_value(args) {
+        Ok(flags) => flags,
+        Err(err) => return err,
+    };
+    if flags != 0 {
+        return os_error("[Errno 95] recvfrom() flags are not supported");
+    }
+    let size = match int_argument(args[0], "buffersize") {
+        Ok(size) => size,
+        Err(err) => return err,
+    };
+    let size = match usize::try_from(size) {
+        Ok(size) => size,
+        Err(_) => return value_error("negative buffersize in recvfrom"),
+    };
+    let snapshot = {
+        let inner = state.lock();
+        if inner.closed {
+            return descriptor_error();
+        }
+        match &inner.kind {
+            SocketKind::Datagram(Some(udp)) => udp
+                .try_clone()
+                .map(|copy| (copy, inner.timeout))
+                .map_err(io_error),
+            SocketKind::Datagram(None) => Err(io_error(not_connected_io())),
+            _ => Err(os_error("[Errno 95] Operation not supported")),
+        }
+    };
+    let (udp, timeout) = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(err) => return err,
+    };
+    if let Err(err) = prepare_udp(&udp, timeout, true) {
+        return err;
+    }
+    let mut buffer = vec![0u8; size];
+    match parked(timeout, || udp.recv_from(&mut buffer)) {
+        Ok((read, addr)) => {
+            buffer.truncate(read);
+            let data = value::bytes_new(buffer);
+            value::tuple_new(vec![data, tuple_addr(addr)])
+        }
+        Err(error) => map_net_error(error, timeout),
+    }
+}
+
+fn shutdown(state: &SocketState, how: i64) -> i64 {
+    let mode = match how {
+        SHUT_RD => std::net::Shutdown::Read,
+        SHUT_WR => std::net::Shutdown::Write,
+        SHUT_RDWR => std::net::Shutdown::Both,
+        _ => return invalid_argument_error(),
+    };
+    // TLS sessions are moved out for the call, as with read/write.
+    let tls = {
+        let mut inner = state.lock();
+        if inner.closed {
+            return descriptor_error();
+        }
+        if matches!(&inner.kind, SocketKind::Tls(_)) {
+            match std::mem::replace(&mut inner.kind, SocketKind::Busy) {
+                SocketKind::Tls(Some(tls)) => Some((tls, inner.timeout)),
+                other => {
+                    inner.kind = other;
+                    return os_error("[Errno 95] Operation not supported");
+                }
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((mut tls, timeout)) = tls {
+        tls.conn.send_close_notify();
+        let result = parked(timeout, || tls.flush());
+        let _ = tls.tcp.shutdown(mode);
+        restore_tls(state, tls);
+        return match result {
+            Ok(()) => NONE,
+            Err(error) => io_error(error),
+        };
+    }
+    let outcome = {
+        let inner = state.lock();
+        if inner.closed {
+            Err(None)
+        } else {
+            match &inner.kind {
+                SocketKind::Stream(stream) | SocketKind::Connecting(stream) => {
+                    stream.shutdown(mode).map_err(Some)
+                }
+                SocketKind::Datagram(_) => Err(Some(io::Error::from_raw_os_error(95))),
+                _ => Err(Some(not_connected_io())),
+            }
+        }
+    };
+    match outcome {
+        Ok(()) => NONE,
+        Err(None) => descriptor_error(),
+        Err(Some(error)) => io_error(error),
+    }
+}
+
+fn getsockname(state: &SocketState) -> i64 {
+    let result: Result<SocketAddr, Option<io::Error>> = {
+        let inner = state.lock();
+        if inner.closed {
+            Err(None)
+        } else {
+            match &inner.kind {
+                SocketKind::Unbound | SocketKind::Datagram(None) => {
+                    if inner.family == AF_INET6 {
+                        Ok(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
+                    } else {
+                        Ok(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+                    }
+                }
+                SocketKind::Listener(listener) => listener.local_addr().map_err(Some),
+                SocketKind::Stream(stream) | SocketKind::Connecting(stream) => {
+                    stream.local_addr().map_err(Some)
+                }
+                SocketKind::Datagram(Some(udp)) => udp.local_addr().map_err(Some),
+                SocketKind::Tls(Some(tls)) => tls.tcp.local_addr().map_err(Some),
+                SocketKind::Tls(None) | SocketKind::Busy => Err(Some(not_connected_io())),
+            }
+        }
+    };
+    match result {
+        Ok(addr) => tuple_addr(addr),
+        Err(None) => descriptor_error(),
+        Err(Some(error)) => io_error(error),
+    }
+}
+
+fn getpeername(state: &SocketState) -> i64 {
+    let result: Result<SocketAddr, Option<io::Error>> = {
+        let inner = state.lock();
+        if inner.closed {
+            Err(None)
+        } else {
+            match &inner.kind {
+                SocketKind::Stream(stream) | SocketKind::Connecting(stream) => {
+                    stream.peer_addr().map_err(Some)
+                }
+                SocketKind::Datagram(Some(udp)) => udp.peer_addr().map_err(Some),
+                SocketKind::Tls(Some(tls)) => tls.tcp.peer_addr().map_err(Some),
+                SocketKind::Tls(None) | SocketKind::Busy => Err(Some(not_connected_io())),
+                _ => Err(Some(not_connected_io())),
+            }
+        }
+    };
+    match result {
+        Ok(addr) => tuple_addr(addr),
+        Err(None) => descriptor_error(),
+        Err(Some(error)) => io_error(error),
+    }
+}
+
+fn detach(state: &SocketState) -> i64 {
+    let mut inner = state.lock();
+    if inner.closed {
+        return descriptor_error();
+    }
+    let kind = std::mem::replace(&mut inner.kind, SocketKind::Unbound);
+    let fd = match kind {
+        #[cfg(unix)]
+        SocketKind::Listener(listener) => {
+            use std::os::unix::io::IntoRawFd;
+            listener.into_raw_fd()
+        }
+        #[cfg(not(unix))]
+        SocketKind::Listener(_) => -1,
+        #[cfg(unix)]
+        SocketKind::Stream(stream) | SocketKind::Connecting(stream) => {
+            use std::os::unix::io::IntoRawFd;
+            stream.into_raw_fd()
+        }
+        #[cfg(not(unix))]
+        SocketKind::Stream(_) | SocketKind::Connecting(_) => -1,
+        #[cfg(unix)]
+        SocketKind::Datagram(Some(udp)) => {
+            use std::os::unix::io::IntoRawFd;
+            udp.into_raw_fd()
+        }
+        #[cfg(not(unix))]
+        SocketKind::Datagram(Some(_)) => -1,
+        SocketKind::Datagram(None) => -1,
+        SocketKind::Tls(Some(tls)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::IntoRawFd;
+                let TlsStream { tcp, .. } = *tls;
+                tcp.into_raw_fd()
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tls;
+                -1
+            }
+        }
+        other @ (SocketKind::Tls(None) | SocketKind::Busy) => {
+            inner.kind = other;
+            return blocking_error();
+        }
+        SocketKind::Unbound => -1,
+    };
+    inner.closed = true;
+    if fd < 0 {
+        return descriptor_error();
+    }
+    encode_int(fd as i64)
+}
+
+fn duplicate(state: &SocketState) -> i64 {
+    let (kind, family, sock_type, timeout, options) = {
+        let inner = state.lock();
+        if inner.closed {
+            return descriptor_error();
+        }
+        let kind = match &inner.kind {
+            SocketKind::Unbound => SocketKind::Unbound,
+            SocketKind::Listener(listener) => match listener.try_clone() {
+                Ok(copy) => SocketKind::Listener(copy),
+                Err(error) => return io_error(error),
+            },
+            SocketKind::Stream(stream) => match stream.try_clone() {
+                Ok(copy) => SocketKind::Stream(copy),
+                Err(error) => return io_error(error),
+            },
+            SocketKind::Connecting(stream) => match stream.try_clone() {
+                Ok(copy) => SocketKind::Connecting(copy),
+                Err(error) => return io_error(error),
+            },
+            SocketKind::Datagram(Some(udp)) => match udp.try_clone() {
+                Ok(copy) => SocketKind::Datagram(Some(copy)),
+                Err(error) => return io_error(error),
+            },
+            SocketKind::Datagram(None) => SocketKind::Datagram(None),
+            SocketKind::Tls(Some(_)) | SocketKind::Tls(None) => {
+                return os_error("[Errno 95] Operation not supported for TLS sockets")
+            }
+            SocketKind::Busy => return blocking_error(),
+        };
+        (
+            kind,
+            inner.family,
+            inner.sock_type,
+            inner.timeout,
+            inner.options.clone(),
+        )
+    };
+    let copy = SocketInner {
+        kind,
+        family,
+        sock_type,
+        timeout,
+        closed: false,
+        options,
+    };
+    allocate_socket(SocketState::from_inner(copy))
+}
+
+fn unwrap_tls(_obj: i64, state: &SocketState) -> i64 {
+    let taken = {
+        let mut inner = state.lock();
+        if inner.closed {
+            return descriptor_error();
+        }
+        let timeout = inner.timeout;
+        match std::mem::replace(&mut inner.kind, SocketKind::Busy) {
+            SocketKind::Tls(Some(tls)) => Some((tls, timeout)),
+            other => {
+                inner.kind = other;
+                None
+            }
+        }
+    };
+    let Some((mut tls, timeout)) = taken else {
+        return os_error("[Errno 95] Socket is not a TLS socket");
+    };
+    tls.conn.send_close_notify();
+    let _ = parked(timeout, || tls.flush());
+    let TlsStream { tcp, .. } = *tls;
+    let mut inner = state.lock();
+    if !inner.closed && matches!(&inner.kind, SocketKind::Busy) {
+        inner.kind = SocketKind::Stream(tcp);
+    }
+    NONE
+}
+
+// -------------------------------------------------------------------------
+// TLS (client side)
+// -------------------------------------------------------------------------
+
+/// A verifier used for `CERT_NONE`: it accepts any certificate but still
+/// verifies handshake signatures, so `SOCK_STREAM` framing is authentic.
+#[derive(Debug)]
+struct NoCertificateVerification(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn tls_io_error(error: rustls::Error) -> io::Error {
+    if matches!(error, rustls::Error::InvalidCertificate(_)) {
+        return io::Error::other(format!("[SSL: CERTIFICATE_VERIFY_FAILED] {error}"));
+    }
+    io::Error::other(format!("[SSL] {error}"))
+}
+
+impl TlsStream {
+    /// Drives the handshake until rustls stops handshaking.
+    fn handshake(&mut self) -> io::Result<()> {
+        while self.conn.is_handshaking() {
+            while self.conn.wants_write() {
+                self.conn.write_tls(&mut self.tcp)?;
+            }
+            if self.conn.wants_read() {
+                if self.conn.read_tls(&mut self.tcp)? == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed during the TLS handshake",
+                    ));
+                }
+                self.conn.process_new_packets().map_err(tls_io_error)?;
+            }
+        }
+        self.flush()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        while self.conn.wants_write() {
+            self.conn.write_tls(&mut self.tcp)?;
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // A previous `write` may have left records buffered; flush them before
+        // waiting for the peer (ignoring a non-blocking stall is not possible:
+        // the caller must retry, matching SSLWantWrite semantics).
+        if self.conn.wants_write() {
+            self.flush()?;
+        }
+        loop {
+            match self.conn.reader().read(buffer) {
+                Ok(0) => return Ok(0),
+                Ok(read) => return Ok(read),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+            if self.conn.wants_read() {
+                if self.conn.read_tls(&mut self.tcp)? == 0 {
+                    // EOF: let `process_new_packets` update the reader state so
+                    // the next `read` reports close_notify or unexpected EOF.
+                    self.conn.process_new_packets().map_err(tls_io_error)?;
+                } else {
+                    self.conn.process_new_packets().map_err(tls_io_error)?;
+                }
+                continue;
+            }
+            return Ok(0);
+        }
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // Flush bytes buffered by an earlier call before accepting more, so a
+        // non-blocking retry can never duplicate application data.
+        self.flush()?;
+        let written = self.conn.writer().write(data)?;
+        match self.flush() {
+            Ok(()) => Ok(written),
+            // The record is already accepted into rustls' outbound buffer; the
+            // next call flushes it. Reporting success avoids a retry that would
+            // duplicate the plaintext.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(written)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn parse_pem_certificates(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut certificates: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(bytes)
+        .filter_map(Result::ok)
+        .map(|certificate| certificate.as_ref().to_vec())
+        .collect();
+    // `ssl.load_verify_locations(cadata=...)` also accepts raw DER bytes.
+    if certificates.is_empty()
+        && !bytes.is_empty()
+        && !bytes.windows(11).any(|w| w == &b"-----BEGIN "[..])
+    {
+        certificates.push(bytes.to_vec());
+    }
+    certificates
+}
+
+fn parse_certificate_file(path: &str) -> Result<Vec<Vec<u8>>, i64> {
+    let bytes = std::fs::read(path).map_err(io_error)?;
+    let certificates: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(&bytes)
+        .filter_map(Result::ok)
+        .map(|certificate| certificate.as_ref().to_vec())
+        .collect();
+    if certificates.is_empty() {
+        return Err(ssl_error(&format!("no certificates found in {path}")));
+    }
+    Ok(certificates)
+}
+
+fn context_attr(ctx: i64, name: &str) -> Option<i64> {
+    value::instance_attr(ctx, name)
+}
+
+fn context_int(ctx: i64, name: &str, default: i64) -> i64 {
+    context_attr(ctx, name)
+        .and_then(value::as_integer)
+        .unwrap_or(default)
+}
+
+fn context_bool(ctx: i64, name: &str, default: bool) -> bool {
+    context_attr(ctx, name)
+        .map(value::truthy)
+        .unwrap_or(default)
+}
+
+fn set_context_attr(ctx: i64, name: &str, value: i64) {
+    value::instance_setattr(ctx, name.to_string(), value);
+}
+
+/// Stored `verify_mode` (`CERT_*`) of a context instance.
+fn context_verify_mode(ctx: i64) -> i64 {
+    context_int(ctx, "_verify_mode", CERT_NONE)
+}
+
+/// Stored `check_hostname` flag of a context instance.
+fn context_check_hostname(ctx: i64) -> bool {
+    context_bool(ctx, "_check_hostname", false)
+}
+
+/// Stored `protocol` selector of a context instance.
+fn context_protocol(ctx: i64) -> i64 {
+    context_int(ctx, "_protocol", PROTOCOL_TLS)
+}
+
+/// ALPN protocol names configured through `set_alpn_protocols`.
+fn context_alpn(ctx: i64) -> Vec<Vec<u8>> {
+    let mut protocols = Vec::new();
+    if let Some(items) = context_attr(ctx, "_alpn").and_then(value::as_list) {
+        for &item in items {
+            if let Some(bytes) = value::as_bytes(item) {
+                protocols.push(bytes.to_vec());
+            }
+        }
+    }
+    protocols
+}
+
+/// Applies CPython's `verify_mode` rules: only `CERT_NONE`, `CERT_OPTIONAL`
+/// and `CERT_REQUIRED` are accepted, and `CERT_NONE` is rejected while
+/// host-name checking is enabled.
+fn set_context_verify_mode(ctx: i64, mode: i64) -> Result<(), i64> {
+    if !matches!(mode, CERT_NONE | CERT_OPTIONAL | CERT_REQUIRED) {
+        return Err(value_error("invalid verify_mode"));
+    }
+    if mode == CERT_NONE && context_check_hostname(ctx) {
+        return Err(value_error(
+            "Cannot set verify_mode to CERT_NONE when check_hostname is enabled.",
+        ));
+    }
+    set_context_attr(ctx, "_verify_mode", encode_int(mode));
+    Ok(())
+}
+
+/// Applies CPython's `check_hostname` rules: enabling it while `verify_mode`
+/// is `CERT_NONE` is rejected.
+fn set_context_check_hostname(ctx: i64, enabled: bool) -> Result<(), i64> {
+    if enabled && context_verify_mode(ctx) == CERT_NONE {
+        return Err(value_error(
+            "Cannot set check_hostname to True when verify_mode is CERT_NONE",
+        ));
+    }
+    set_context_attr(ctx, "_check_hostname", value::bool_value(enabled));
+    Ok(())
+}
+
+/// The purpose selector passed to `create_default_context()` /
+/// `_create_stdlib_context()`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PurposeKind {
+    ServerAuth,
+    ClientAuth,
+}
+
+/// `ssl.Purpose`: the X.509 extended-key-usage selectors the stdlib passes
+/// when it builds a context.
+fn purpose_class() -> i64 {
+    if let Some(class) = globals::registry_get("ssl.Purpose") {
+        return class;
+    }
+    let class = value::class_new("Purpose".to_string(), NONE, Vec::new());
+    globals::registry_set("ssl.Purpose", class);
+    let server = purpose_member(class, PurposeKind::ServerAuth);
+    let client = purpose_member(class, PurposeKind::ClientAuth);
+    value::class_set_attr(class, "SERVER_AUTH".to_string(), server);
+    value::class_set_attr(class, "CLIENT_AUTH".to_string(), client);
+    class
+}
+
+fn purpose_member(class: i64, kind: PurposeKind) -> i64 {
+    let key = match kind {
+        PurposeKind::ServerAuth => "ssl.Purpose.SERVER_AUTH",
+        PurposeKind::ClientAuth => "ssl.Purpose.CLIENT_AUTH",
+    };
+    if let Some(member) = globals::registry_get(key) {
+        return member;
+    }
+    let (shortname, longname, oid) = match kind {
+        PurposeKind::ServerAuth => (
+            "serverAuth",
+            "TLS Web Server Authentication",
+            "1.3.6.1.5.5.7.3.1",
+        ),
+        PurposeKind::ClientAuth => (
+            "clientAuth",
+            "TLS Web Client Authentication",
+            "1.3.6.1.5.5.7.3.2",
+        ),
+    };
+    let member = value::instance_new(class);
+    set_context_attr(member, "shortname", value::str_alloc(shortname.to_string()));
+    set_context_attr(member, "longname", value::str_alloc(longname.to_string()));
+    set_context_attr(member, "oid", value::str_alloc(oid.to_string()));
+    globals::registry_set(key, member);
+    member
+}
+
+/// Decodes a `purpose` argument: `None` means `Purpose.SERVER_AUTH`, and a
+/// value that is not one of the two `Purpose` members is rejected like
+/// CPython's `isinstance(purpose, _ASN1Object)` check.
+fn purpose_argument(purpose: i64) -> Result<PurposeKind, i64> {
+    if purpose == NONE {
+        return Ok(PurposeKind::ServerAuth);
+    }
+    let class = purpose_class();
+    if purpose == purpose_member(class, PurposeKind::ServerAuth) {
+        return Ok(PurposeKind::ServerAuth);
+    }
+    if purpose == purpose_member(class, PurposeKind::ClientAuth) {
+        return Ok(PurposeKind::ClientAuth);
+    }
+    Err(type_error(&format!(
+        "purpose must be a Purpose member, not {}",
+        value::type_name(purpose)
+    )))
+}
+
+/// Wraps a native entry point as a class-method value.
+fn ssl_method(entry: extern "C" fn(*const i64) -> i64, arity: usize, name: &str) -> i64 {
+    value::function_new(entry as *const () as usize, arity, name.to_string())
+}
+
+/// Wraps a native entry point whose argument count is dynamic (the first
+/// element of the argument buffer is the tagged count).
+fn ssl_varargs_method(entry: extern "C" fn(*const i64) -> i64, name: &str) -> i64 {
+    value::function_new_with_flags(
+        entry as *const () as usize,
+        1,
+        name.to_string(),
+        value::FUNCTION_FLAG_VARARGS,
+    )
+}
+
+extern "C" fn verify_mode_get(argv: *const i64) -> i64 {
+    // SAFETY: a bound method call passes `self` first.
+    let ctx = unsafe { *argv };
+    encode_int(context_verify_mode(ctx))
+}
+
+extern "C" fn verify_mode_set(argv: *const i64) -> i64 {
+    // SAFETY: an assignment through a property passes `self` and the value.
+    let ctx = unsafe { *argv };
+    let new_value = unsafe { *argv.add(1) };
+    let Some(mode) = value::as_integer(new_value) else {
+        return type_error("verify_mode must be an integer");
+    };
+    match set_context_verify_mode(ctx, mode) {
+        Ok(()) => NONE,
+        Err(err) => err,
+    }
+}
+
+extern "C" fn check_hostname_get(argv: *const i64) -> i64 {
+    // SAFETY: a bound method call passes `self` first.
+    let ctx = unsafe { *argv };
+    value::bool_value(context_check_hostname(ctx))
+}
+
+extern "C" fn check_hostname_set(argv: *const i64) -> i64 {
+    // SAFETY: an assignment through a property passes `self` and the value.
+    let ctx = unsafe { *argv };
+    let enabled = value::truthy(unsafe { *argv.add(1) });
+    match set_context_check_hostname(ctx, enabled) {
+        Ok(()) => NONE,
+        Err(err) => err,
+    }
+}
+
+extern "C" fn post_handshake_auth_get(argv: *const i64) -> i64 {
+    // SAFETY: a bound method call passes `self` first.
+    let ctx = unsafe { *argv };
+    value::bool_value(context_bool(ctx, "_post_handshake_auth", false))
+}
+
+extern "C" fn post_handshake_auth_set(argv: *const i64) -> i64 {
+    // SAFETY: an assignment through a property passes `self` and the value.
+    let ctx = unsafe { *argv };
+    let enabled = value::truthy(unsafe { *argv.add(1) });
+    set_context_attr(ctx, "_post_handshake_auth", value::bool_value(enabled));
+    NONE
+}
+
+extern "C" fn protocol_get(argv: *const i64) -> i64 {
+    // SAFETY: a bound method call passes `self` first.
+    let ctx = unsafe { *argv };
+    encode_int(context_protocol(ctx))
+}
+
+extern "C" fn options_get(argv: *const i64) -> i64 {
+    // SAFETY: a bound method call passes `self` first.
+    let ctx = unsafe { *argv };
+    encode_int(context_int(ctx, "_options", OP_ALL))
+}
+
+extern "C" fn options_set(argv: *const i64) -> i64 {
+    // SAFETY: an assignment through a property passes `self` and the value.
+    let ctx = unsafe { *argv };
+    let Some(options) = value::as_integer(unsafe { *argv.add(1) }) else {
+        return type_error("options must be an integer");
+    };
+    set_context_attr(ctx, "_options", encode_int(options));
+    NONE
+}
+
+/// `SSLContext.set_alpn_protocols(protocols)`: stores the names handed to
+/// rustls for the client hello. CPython's Python-level wrapper accepts
+/// ASCII strings, so both `str` and `bytes` items are accepted here.
+extern "C" fn set_alpn_protocols(argv: *const i64) -> i64 {
+    // SAFETY: a bound method call passes `self` then the sequence.
+    let ctx = unsafe { *argv };
+    let protocols = unsafe { *argv.add(1) };
+    let items = value::as_list(protocols)
+        .or_else(|| value::as_tuple(protocols))
+        .map(|items| items.to_vec());
+    let Some(items) = items else {
+        return type_error(&format!(
+            "set_alpn_protocols() argument must be a sequence, not {}",
+            value::type_name(protocols)
+        ));
+    };
+    let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+    for item in items {
+        let bytes = if let Some(text) = value::as_str(item) {
+            if !text.is_ascii() {
+                return exc::raise_with_message(
+                    UNICODE_ERROR,
+                    "'ascii' codec can't encode non-ASCII ALPN protocol name",
+                );
+            }
+            text.as_bytes().to_vec()
+        } else if let Some(bytes) = value::as_bytes(item) {
+            bytes.to_vec()
+        } else {
+            return type_error(&format!(
+                "protocol name must be str or bytes, not {}",
+                value::type_name(item)
+            ));
+        };
+        if bytes.is_empty() || bytes.len() > ALPN_MAX_LENGTH {
+            return ssl_error("ALPN protocols must be 1 to 255 in length");
+        }
+        encoded.push(bytes);
+    }
+    let stored: Vec<i64> = encoded.into_iter().map(value::bytes_new).collect();
+    set_context_attr(ctx, "_alpn", value::list_new(stored));
+    NONE
+}
+
+/// `SSLContext.load_default_certs(purpose=Purpose.SERVER_AUTH)`: marks the
+/// Mozilla (webpki) trust anchors as enabled. rustls ships one trust store,
+/// so the purpose only validates the selector.
+extern "C" fn load_default_certs(argv: *const i64) -> i64 {
+    // A dynamic (varargs) wrapper receives the tagged argument count first.
+    // SAFETY: the caller supplies the count followed by the arguments.
+    let count = value::as_integer(unsafe { *argv }).unwrap_or(1);
+    if count > 2 {
+        return type_error(&format!(
+            "load_default_certs() takes at most 2 arguments ({count} given)"
+        ));
+    }
+    let ctx = unsafe { *argv.add(1) };
+    let purpose = if count > 1 {
+        unsafe { *argv.add(2) }
+    } else {
+        NONE
+    };
+    match purpose_argument(purpose) {
+        Ok(_) => {
+            set_context_attr(ctx, "_default_roots", value::TRUE);
+            NONE
+        }
+        Err(err) => err,
+    }
+}
+
+/// The cached `ssl.SSLContext` class shared by every context instance.
+fn ssl_context_class() -> i64 {
+    if let Some(class) = globals::registry_get("ssl.SSLContext") {
+        return class;
+    }
+    let methods = vec![
+        (
+            "wrap_socket".to_string(),
+            value::native_function_new("ssl", "_ssl_context_wrap_socket", 3),
+            MethodKind::Normal,
+        ),
+        (
+            "load_verify_locations".to_string(),
+            value::native_function_new("ssl", "_ssl_context_load_verify_locations", 4),
+            MethodKind::Normal,
+        ),
+        (
+            "load_cert_chain".to_string(),
+            value::native_function_new("ssl", "_ssl_context_load_cert_chain", 4),
+            MethodKind::Normal,
+        ),
+        (
+            "load_default_certs".to_string(),
+            ssl_varargs_method(load_default_certs, "load_default_certs"),
+            MethodKind::Normal,
+        ),
+        (
+            "set_alpn_protocols".to_string(),
+            ssl_method(set_alpn_protocols, 2, "set_alpn_protocols"),
+            MethodKind::Normal,
+        ),
+        (
+            "wrap_bio".to_string(),
+            ssl_varargs_method(wrap_bio_entry, "wrap_bio"),
+            MethodKind::Normal,
+        ),
+    ];
+    let attrs = vec![
+        (
+            "verify_mode".to_string(),
+            value::property_new(
+                ssl_method(verify_mode_get, 1, "verify_mode"),
+                ssl_method(verify_mode_set, 2, "verify_mode"),
+                NONE,
+            ),
+        ),
+        (
+            "check_hostname".to_string(),
+            value::property_new(
+                ssl_method(check_hostname_get, 1, "check_hostname"),
+                ssl_method(check_hostname_set, 2, "check_hostname"),
+                NONE,
+            ),
+        ),
+        (
+            "post_handshake_auth".to_string(),
+            value::property_new(
+                ssl_method(post_handshake_auth_get, 1, "post_handshake_auth"),
+                ssl_method(post_handshake_auth_set, 2, "post_handshake_auth"),
+                NONE,
+            ),
+        ),
+        (
+            "protocol".to_string(),
+            value::property_new(ssl_method(protocol_get, 1, "protocol"), NONE, NONE),
+        ),
+        (
+            "options".to_string(),
+            value::property_new(
+                ssl_method(options_get, 1, "options"),
+                ssl_method(options_set, 2, "options"),
+                NONE,
+            ),
+        ),
+    ];
+    let class = value::class_new_full("SSLContext".to_string(), NONE, methods, attrs);
+    globals::registry_set("ssl.SSLContext", class);
+    class
+}
+
+/// The cached `ssl.SSLSocket` class. Hydro's TLS state lives inside the same
+/// `socket` object (`wrap_socket` returns its argument), so this value exists
+/// for the stdlib's `isinstance(conn, ssl.SSLSocket)` checks and as a
+/// subclass of `socket.socket`; wrapped objects keep their `socket.socket`
+/// class and never match it.
+fn ssl_socket_class() -> i64 {
+    if let Some(class) = globals::registry_get("ssl.SSLSocket") {
+        return class;
+    }
+    let class = value::class_new("SSLSocket".to_string(), value::socket_class(), Vec::new());
+    globals::registry_set("ssl.SSLSocket", class);
+    class
+}
+
+fn context_roots(ctx: i64) -> Vec<Vec<u8>> {
+    let mut roots = Vec::new();
+    if let Some(items) = context_attr(ctx, "_roots").and_then(value::as_list) {
+        for &item in items {
+            if let Some(bytes) = value::as_bytes(item) {
+                roots.push(bytes.to_vec());
+            }
+        }
+    }
+    roots
+}
+
+fn set_context_roots(ctx: i64, roots: Vec<Vec<u8>>) {
+    let items: Vec<i64> = roots.into_iter().map(value::bytes_new).collect();
+    set_context_attr(ctx, "_roots", value::list_new(items));
+}
+
+fn context_cert_chain(ctx: i64) -> Vec<Vec<u8>> {
+    let mut chain = Vec::new();
+    if let Some(items) = context_attr(ctx, "_cert_chain").and_then(value::as_list) {
+        for &item in items {
+            if let Some(bytes) = value::as_bytes(item) {
+                chain.push(bytes.to_vec());
+            }
+        }
+    }
+    chain
+}
+
+fn build_client_config(ctx: i64) -> Result<Arc<ClientConfig>, i64> {
+    let verify_mode = context_verify_mode(ctx);
+    let default_roots = context_bool(ctx, "_default_roots", false);
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| ssl_error(&error.to_string()))?;
+    let builder = if verify_mode == CERT_NONE {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification(provider)))
+    } else {
+        let mut store = RootCertStore::empty();
+        if default_roots {
+            store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        let roots = context_roots(ctx);
+        let (added, ignored) =
+            store.add_parsable_certificates(roots.iter().cloned().map(CertificateDer::from));
+        if ignored > 0 {
+            return Err(ssl_error("one or more CA certificates could not be parsed"));
+        }
+        if added == 0 && !default_roots {
+            return Err(ssl_error("no trust anchors loaded"));
+        }
+        builder.with_root_certificates(store)
+    };
+    let chain = context_cert_chain(ctx);
+    let key = context_attr(ctx, "_key").filter(|&key| key != NONE);
+    let mut config = match key {
+        Some(key) => {
+            let Some(key_bytes) = value::as_bytes(key) else {
+                return Err(ssl_error("invalid private key"));
+            };
+            let kind = context_int(ctx, "_key_kind", 2);
+            let key = match kind {
+                0 => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(key_bytes.to_vec())),
+                1 => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(key_bytes.to_vec())),
+                _ => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes.to_vec())),
+            };
+            let certificates: Vec<CertificateDer<'static>> =
+                chain.into_iter().map(CertificateDer::from).collect();
+            builder
+                .with_client_auth_cert(certificates, key)
+                .map_err(|error| ssl_error(&error.to_string()))?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = context_alpn(ctx);
+    Ok(Arc::new(config))
+}
+
+fn ssl_context(args: &[i64]) -> i64 {
+    let protocol = match args.first() {
+        Some(&v) if v != NONE => match int_argument(v, "protocol") {
+            Ok(protocol) => protocol,
+            Err(err) => return err,
+        },
+        _ => PROTOCOL_TLS,
+    };
+    if !matches!(
+        protocol,
+        PROTOCOL_TLS | PROTOCOL_TLS_CLIENT | PROTOCOL_TLS_SERVER | 5
+    ) {
+        return value_error(&format!("Unsupported protocol version 0x{protocol:x}"));
+    }
+    // `PROTOCOL_TLS_CLIENT` verifies the peer and its host name;
+    // `PROTOCOL_TLS_SERVER` and the generic `PROTOCOL_TLS` verify nothing,
+    // exactly like CPython's `_ssl._SSLContext`.
+    let client = protocol == PROTOCOL_TLS_CLIENT;
+    let context = value::instance_new(ssl_context_class());
+    set_context_attr(
+        context,
+        "_verify_mode",
+        encode_int(if client { CERT_REQUIRED } else { CERT_NONE }),
+    );
+    set_context_attr(context, "_check_hostname", value::bool_value(client));
+    // Only `create_default_context()`/`load_default_certs()` pre-load the
+    // Mozilla roots; a bare `SSLContext(...)` starts with an empty trust
+    // store, like CPython.
+    set_context_attr(context, "_default_roots", value::FALSE);
+    set_context_attr(context, "_post_handshake_auth", value::FALSE);
+    set_context_attr(context, "_roots", value::list_new(Vec::new()));
+    set_context_attr(context, "_cert_chain", value::list_new(Vec::new()));
+    set_context_attr(context, "_key", NONE);
+    set_context_attr(context, "_key_kind", encode_int(2));
+    set_context_attr(context, "_alpn", value::list_new(Vec::new()));
+    set_context_attr(context, "_options", encode_int(OP_ALL));
+    set_context_attr(
+        context,
+        "_server_side",
+        value::bool_value(protocol == PROTOCOL_TLS_SERVER),
+    );
+    set_context_attr(context, "_protocol", encode_int(protocol));
+    context
+}
+
+fn create_default_context(args: &[i64]) -> i64 {
+    let purpose = match purpose_argument(args.first().copied().unwrap_or(NONE)) {
+        Ok(purpose) => purpose,
+        Err(err) => return err,
+    };
+    let protocol = match purpose {
+        PurposeKind::ServerAuth => PROTOCOL_TLS_CLIENT,
+        PurposeKind::ClientAuth => PROTOCOL_TLS_SERVER,
+    };
+    let context = ssl_context(&[encode_int(protocol)]);
+    if exc::pending() {
+        return context;
+    }
+    let cafile = args.get(1).copied().unwrap_or(NONE);
+    let capath = args.get(2).copied().unwrap_or(NONE);
+    let cadata = args.get(3).copied().unwrap_or(NONE);
+    if cafile != NONE || capath != NONE || cadata != NONE {
+        let result = context_load_verify_locations(&[context, cafile, capath, cadata]);
+        if exc::pending() {
+            return result;
+        }
+    } else if context_verify_mode(context) != CERT_NONE {
+        set_context_attr(context, "_default_roots", value::TRUE);
+    }
+    context
+}
+
+/// `ssl._create_stdlib_context(...)`/`_create_unverified_context(...)`:
+/// CPython's backward-compatible context factory used by `ftplib`,
+/// `imaplib`, `poplib` and `smtplib`.
+///
+/// The defaults are CPython 3.14's (`cert_reqs=CERT_NONE`,
+/// `check_hostname=False`, `purpose=Purpose.SERVER_AUTH`); an explicitly
+/// supplied `None` keeps the protocol default, which is how the stdlib
+/// modules build unverified contexts while still allowing callers to ask for
+/// verification.
+fn create_stdlib_context(args: &[i64]) -> i64 {
+    let purpose = match purpose_argument(args.get(3).copied().unwrap_or(NONE)) {
+        Ok(purpose) => purpose,
+        Err(err) => return err,
+    };
+    let protocol = match args.first().copied().unwrap_or(NONE) {
+        NONE => match purpose {
+            PurposeKind::ServerAuth => PROTOCOL_TLS_CLIENT,
+            PurposeKind::ClientAuth => PROTOCOL_TLS_SERVER,
+        },
+        v => match value::as_integer(v) {
+            Some(protocol) => protocol,
+            None => {
+                return type_error(&format!(
+                    "protocol must be an integer, not {}",
+                    value::type_name(v)
+                ))
+            }
+        },
+    };
+    let context = ssl_context(&[encode_int(protocol)]);
+    if exc::pending() {
+        return context;
+    }
+    // CPython assigns `check_hostname` first so a `CERT_NONE` context with
+    // host-name checking fails with the intended `ValueError`.
+    let check_hostname = args.get(2).copied().map(value::truthy).unwrap_or(false);
+    if let Err(err) = set_context_check_hostname(context, check_hostname) {
+        return err;
+    }
+    match args.get(1).copied() {
+        // The keyword-only default is `cert_reqs=CERT_NONE`.
+        None => {
+            if let Err(err) = set_context_verify_mode(context, CERT_NONE) {
+                return err;
+            }
+        }
+        // An explicit `None` keeps the protocol default, like CPython.
+        Some(NONE) => {}
+        Some(v) => {
+            let Some(mode) = value::as_integer(v) else {
+                return type_error("cert_reqs must be an integer");
+            };
+            if let Err(err) = set_context_verify_mode(context, mode) {
+                return err;
+            }
+        }
+    }
+    let certfile = args.get(4).copied().unwrap_or(NONE);
+    let keyfile = args.get(5).copied().unwrap_or(NONE);
+    if keyfile != NONE && certfile == NONE {
+        return value_error("certfile must be specified");
+    }
+    if certfile != NONE || keyfile != NONE {
+        let result = context_load_cert_chain(&[context, certfile, keyfile, NONE]);
+        if exc::pending() {
+            return result;
+        }
+    }
+    let cafile = args.get(6).copied().unwrap_or(NONE);
+    let capath = args.get(7).copied().unwrap_or(NONE);
+    let cadata = args.get(8).copied().unwrap_or(NONE);
+    if cafile != NONE || capath != NONE || cadata != NONE {
+        let result = context_load_verify_locations(&[context, cafile, capath, cadata]);
+        if exc::pending() {
+            return result;
+        }
+    } else if context_verify_mode(context) != CERT_NONE {
+        set_context_attr(context, "_default_roots", value::TRUE);
+    }
+    context
+}
+
+fn context_load_verify_locations(args: &[i64]) -> i64 {
+    let ctx = args[0];
+    let cafile = args.get(1).copied().unwrap_or(NONE);
+    let capath = args.get(2).copied().unwrap_or(NONE);
+    let cadata = args.get(3).copied().unwrap_or(NONE);
+    if cafile == NONE && capath == NONE && cadata == NONE {
+        return type_error("cafile, capath and cadata cannot be all omitted");
+    }
+    let mut loaded: Vec<Vec<u8>> = Vec::new();
+    if cadata != NONE {
+        if let Some(text) = value::as_str(cadata) {
+            loaded.extend(parse_pem_certificates(text.as_bytes()));
+        } else if let Some(bytes) = value::as_bytes(cadata) {
+            loaded.extend(parse_pem_certificates(bytes));
+        } else {
+            return type_error("cadata should be a string or bytes");
+        }
+    }
+    if cafile != NONE {
+        let Some(path) = value::as_str(cafile) else {
+            return type_error("cafile must be a string");
+        };
+        match parse_certificate_file(path) {
+            Ok(certificates) => loaded.extend(certificates),
+            Err(err) => return err,
+        }
+    }
+    if capath != NONE {
+        let Some(path) = value::as_str(capath) else {
+            return type_error("capath must be a string");
+        };
+        match std::fs::read_dir(path) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    if let Ok(bytes) = std::fs::read(entry.path()) {
+                        loaded.extend(parse_pem_certificates(&bytes));
+                    }
+                }
+            }
+            Err(error) => return io_error(error),
+        }
+    }
+    if loaded.is_empty() {
+        return ssl_error("no certificates loaded");
+    }
+    let mut roots = context_roots(ctx);
+    roots.extend(loaded);
+    set_context_roots(ctx, roots);
+    NONE
+}
+
+fn context_load_cert_chain(args: &[i64]) -> i64 {
+    let ctx = args[0];
+    let Some(certfile) = args.get(1).and_then(|&v| value::as_str(v)) else {
+        return type_error("certfile must be a string");
+    };
+    let keyfile = match args.get(2) {
+        Some(&v) if v != NONE => match value::as_str(v) {
+            Some(path) => path.to_string(),
+            None => return type_error("keyfile must be a string or None"),
+        },
+        _ => certfile.to_string(),
+    };
+    if let Some(&password) = args.get(3) {
+        if password != NONE {
+            return ssl_error("encrypted private keys are not supported");
+        }
+    }
+    let certificates = match parse_certificate_file(certfile) {
+        Ok(certificates) => certificates,
+        Err(err) => return err,
+    };
+    let key_bytes = match std::fs::read(&keyfile) {
+        Ok(bytes) => bytes,
+        Err(error) => return io_error(error),
+    };
+    let key = match PrivateKeyDer::from_pem_slice(&key_bytes) {
+        Ok(key) => key,
+        Err(_) => return ssl_error("could not load the private key"),
+    };
+    let (kind, der) = match key {
+        PrivateKeyDer::Pkcs1(key) => (0, key.secret_pkcs1_der().to_vec()),
+        PrivateKeyDer::Sec1(key) => (1, key.secret_sec1_der().to_vec()),
+        PrivateKeyDer::Pkcs8(key) => (2, key.secret_pkcs8_der().to_vec()),
+        _ => return ssl_error("unsupported private key format"),
+    };
+    let cert_values: Vec<i64> = certificates.into_iter().map(value::bytes_new).collect();
+    set_context_attr(ctx, "_cert_chain", value::list_new(cert_values));
+    set_context_attr(ctx, "_key", value::bytes_new(der));
+    set_context_attr(ctx, "_key_kind", encode_int(kind));
+    NONE
+}
+
+/// Host text of a connected stream's peer, used when a verifying context is
+/// wrapped without an explicit `server_hostname` (no SNI).
+fn peer_host(state: &SocketState) -> Option<String> {
+    let inner = state.lock();
+    match &inner.kind {
+        SocketKind::Stream(stream) => stream.peer_addr().ok().map(|addr| addr.ip().to_string()),
+        _ => None,
+    }
+}
+
+/// Wraps `sock` in a client TLS session, performing the handshake now.
+fn wrap_tls(context: i64, sock: i64, server_hostname: i64) -> i64 {
+    let Some(state) = value::as_socket(sock) else {
+        return type_error("wrap_socket() argument 1 must be a socket");
+    };
+    if context_bool(context, "_server_side", false) {
+        return ssl_error("server-side TLS is not supported by this runtime");
+    }
+    let verify_mode = context_verify_mode(context);
+    let check_hostname = context_check_hostname(context);
+    let hostname = if server_hostname != NONE {
+        match value::as_str(server_hostname) {
+            Some(host) if !host.is_empty() => Some(host.to_string()),
+            Some(_) => None,
+            None => return type_error("server_hostname must be a string or None"),
+        }
+    } else {
+        None
+    };
+    let hostname = match hostname {
+        Some(host) => strip_brackets(&host).to_string(),
+        None if check_hostname => return value_error("check_hostname requires server_hostname"),
+        // Without SNI CPython verifies against (and sends no name for) the
+        // connected peer, so an explicit name is only needed for SNI.
+        None if verify_mode != CERT_NONE => {
+            peer_host(state).unwrap_or_else(|| "localhost".to_string())
+        }
+        None => "localhost".to_string(),
+    };
+    let config = match build_client_config(context) {
+        Ok(config) => config,
+        Err(err) => return err,
+    };
+    let server_name = match ServerName::try_from(hostname.clone()) {
+        Ok(name) => name,
+        Err(_) => return ssl_error("invalid server hostname"),
+    };
+    let (tcp, timeout) = {
+        let mut inner = state.lock();
+        if inner.closed {
+            return descriptor_error();
+        }
+        let timeout = inner.timeout;
+        match std::mem::replace(&mut inner.kind, SocketKind::Busy) {
+            SocketKind::Stream(stream) => (stream, timeout),
+            other => {
+                inner.kind = other;
+                return ssl_error("socket is not a connected stream");
+            }
+        }
+    };
+    if let Err(err) = prepare_both(&tcp, timeout) {
+        let mut inner = state.lock();
+        if !inner.closed && matches!(&inner.kind, SocketKind::Busy) {
+            inner.kind = SocketKind::Stream(tcp);
+        }
+        return err;
+    }
+    let connection = match ClientConnection::new(config, server_name) {
+        Ok(connection) => connection,
+        Err(error) => {
+            let mut inner = state.lock();
+            if !inner.closed && matches!(&inner.kind, SocketKind::Busy) {
+                inner.kind = SocketKind::Stream(tcp);
+            }
+            return ssl_error(&error.to_string());
+        }
+    };
+    let mut tls = Box::new(TlsStream {
+        conn: connection,
+        tcp,
+    });
+    let handshake = parked(timeout, || tls.handshake());
+    match handshake {
+        Ok(()) => {
+            let mut inner = state.lock();
+            if inner.closed {
+                return descriptor_error();
+            }
+            inner.kind = SocketKind::Tls(Some(tls));
+            sock
+        }
+        Err(error) => {
+            let TlsStream { tcp, .. } = *tls;
+            let mut inner = state.lock();
+            if !inner.closed && matches!(&inner.kind, SocketKind::Busy) {
+                inner.kind = SocketKind::Stream(tcp);
+            }
+            map_net_error(error, timeout)
+        }
+    }
+}
+
+fn ssl_wrap_socket(args: &[i64]) -> i64 {
+    let Some(&sock) = args.first() else {
+        return type_error("wrap_socket() missing required argument 'sock'");
+    };
+    let hostname = args.get(1).copied().unwrap_or(NONE);
+    // The legacy `ssl.wrap_socket` disables certificate verification.
+    let context = ssl_context(&[encode_int(PROTOCOL_TLS_CLIENT)]);
+    if exc::pending() {
+        return context;
+    }
+    set_context_attr(context, "_verify_mode", encode_int(CERT_NONE));
+    set_context_attr(context, "_check_hostname", value::FALSE);
+    wrap_tls(context, sock, hostname)
+}
+
+// -------------------------------------------------------------------------
+// `ssl` exceptions, enums and in-memory BIOs
+// -------------------------------------------------------------------------
+
+/// CPython's `ssl` exception hierarchy:
+///
+/// ```text
+/// SSLError(OSError)
+///   SSLZeroReturnError, SSLWantReadError, SSLWantWriteError,
+///   SSLSyscallError, SSLEOFError, SSLCertVerificationError(OSError, ValueError)
+/// CertificateError = SSLCertVerificationError
+/// ```
+fn ssl_exception_class(name: &'static str) -> i64 {
+    let key = format!("ssl.{name}.class");
+    if let Some(class) = globals::registry_get(&key) {
+        return class;
+    }
+    let class = match name {
+        "SSLError" => {
+            value::class_new(name.to_string(), exc::exception_class(OS_ERROR), Vec::new())
+        }
+        "SSLCertVerificationError" | "CertificateError" => {
+            let bases = vec![
+                exc::exception_class(OS_ERROR),
+                exc::exception_class(VALUE_ERROR),
+            ];
+            value::class_new_multi(
+                "SSLCertVerificationError".to_string(),
+                bases,
+                NONE,
+                Vec::new(),
+                Vec::new(),
+            )
+        }
+        _ => value::class_new(
+            name.to_string(),
+            ssl_exception_class("SSLError"),
+            Vec::new(),
+        ),
+    };
+    let root = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(&key, class);
+    if matches!(name, "SSLCertVerificationError" | "CertificateError") {
+        globals::registry_set("ssl.SSLCertVerificationError.class", class);
+        globals::registry_set("ssl.CertificateError.class", class);
+    }
+    heap::release_roots(root);
+    class
+}
+
+/// Raises `class(message)` carrying the `OSError` handler tag.
+fn raise_ssl_exception(class: i64, name: &'static str, message: &str) -> i64 {
+    let argument = value::str_alloc(message.to_string());
+    let root = heap::root_values(std::slice::from_ref(&argument));
+    let rendered = value::repr(argument);
+    let data = exc::ExcData {
+        tag: OS_ERROR,
+        name,
+        msg: message.to_string(),
+        file: String::new(),
+        line: 0,
+        frame: String::new(),
+        cause: None,
+        context: None,
+        suppress_context: false,
+        exit_code: None,
+        args: vec![message.to_string()],
+        arg_values: vec![argument],
+        arg_reprs: vec![rendered],
+        keywords: Vec::new(),
+        object: None,
+    };
+    let instance = value::exc_instance_new(class, data);
+    let result = exc::raise_value(instance);
+    heap::release_roots(root);
+    result
+}
+
+/// A certificate verification failure (`ssl.CertificateError`).
+fn ssl_certificate_error(message: &str) -> i64 {
+    raise_ssl_exception(
+        ssl_exception_class("SSLCertVerificationError"),
+        "SSLCertVerificationError",
+        message,
+    )
+}
+
+/// Builds an IntEnum-like class: an `int` subclass whose members carry
+/// `name`/`value` attributes, the shape the stdlib reads from an enum.
+fn ssl_enum_class(name: &'static str, members: &[(&'static str, i64)]) -> i64 {
+    let key = format!("ssl.{name}.class");
+    if let Some(class) = globals::registry_get(&key) {
+        return class;
+    }
+    let class = value::class_new_full(
+        name.to_string(),
+        value::native_class("int"),
+        Vec::new(),
+        Vec::new(),
+    );
+    let class_root = heap::root_values(std::slice::from_ref(&class));
+    for (member_name, number) in members {
+        let number_value = encode_int(*number);
+        let number_root = heap::root_values(std::slice::from_ref(&number_value));
+        let member = crate::core::builtins::scalar_instance_new(
+            class,
+            1,
+            std::slice::from_ref(&number_value).as_ptr(),
+        )
+        .unwrap_or(NONE);
+        let member_root = heap::root_values(std::slice::from_ref(&member));
+        value::instance_setattr(member, "name".to_string(), sock_text(member_name));
+        value::instance_setattr(member, "value".to_string(), number_value);
+        value::class_set_attr(class, member_name.to_string(), member);
+        heap::release_roots(member_root);
+        heap::release_roots(number_root);
+    }
+    globals::registry_set(&key, class);
+    heap::release_roots(class_root);
+    class
+}
+
+fn ssl_method_class() -> i64 {
+    ssl_enum_class(
+        "_SSLMethod",
+        &[
+            ("PROTOCOL_TLS", PROTOCOL_TLS),
+            ("PROTOCOL_SSLv23", PROTOCOL_TLS),
+            ("PROTOCOL_TLS_CLIENT", PROTOCOL_TLS_CLIENT),
+            ("PROTOCOL_TLS_SERVER", PROTOCOL_TLS_SERVER),
+            ("PROTOCOL_TLSv1", 3),
+            ("PROTOCOL_TLSv1_1", 4),
+            ("PROTOCOL_TLSv1_2", 5),
+        ],
+    )
+}
+
+fn ssl_tls_version_class() -> i64 {
+    ssl_enum_class(
+        "TLSVersion",
+        &[
+            ("MINIMUM_SUPPORTED", -2),
+            ("SSLv3", 0x300),
+            ("TLSv1", 0x301),
+            ("TLSv1_1", 0x302),
+            ("TLSv1_2", 0x303),
+            ("TLSv1_3", 0x304),
+            ("MAXIMUM_SUPPORTED", -1),
+        ],
+    )
+}
+
+fn ssl_verify_mode_class() -> i64 {
+    ssl_enum_class(
+        "VerifyMode",
+        &[
+            ("CERT_NONE", CERT_NONE),
+            ("CERT_OPTIONAL", CERT_OPTIONAL),
+            ("CERT_REQUIRED", CERT_REQUIRED),
+        ],
+    )
+}
+
+fn ssl_verify_flags_class() -> i64 {
+    ssl_enum_class(
+        "VerifyFlags",
+        &[
+            ("VERIFY_DEFAULT", 0),
+            ("VERIFY_CRL_CHECK_LEAF", 4),
+            ("VERIFY_CRL_CHECK_CHAIN", 12),
+            ("VERIFY_X509_STRICT", 32),
+            ("VERIFY_X509_TRUSTED_FIRST", 32768),
+            ("VERIFY_X509_PARTIAL_CHAIN", 0x80000),
+        ],
+    )
+}
+
+fn ssl_options_class() -> i64 {
+    ssl_enum_class(
+        "Options",
+        &[
+            ("OP_ALL", OP_ALL),
+            ("OP_NO_SSLv2", 0),
+            ("OP_NO_SSLv3", 0x02000000),
+            ("OP_NO_TLSv1", 0x04000000),
+            ("OP_NO_TLSv1_1", 0x10000000),
+            ("OP_NO_TLSv1_2", 0x08000000),
+            ("OP_NO_TLSv1_3", 0x20000000),
+            ("OP_CIPHER_SERVER_PREFERENCE", 0x400000),
+            ("OP_SINGLE_DH_USE", 0x100000),
+            ("OP_SINGLE_ECDH_USE", 0x080000),
+            ("OP_NO_COMPRESSION", 0x20000),
+        ],
+    )
+}
+
+fn ssl_content_type_class() -> i64 {
+    ssl_enum_class(
+        "_TLSContentType",
+        &[
+            ("CHANGE_CIPHER_SPEC", 20),
+            ("ALERT", 21),
+            ("HANDSHAKE", 22),
+            ("APPLICATION_DATA", 23),
+            ("HEADER", 0x100),
+            ("INNER_CONTENT_TYPE", 0x101),
+        ],
+    )
+}
+
+fn ssl_message_type_class() -> i64 {
+    ssl_enum_class(
+        "_TLSMessageType",
+        &[
+            ("HELLO_REQUEST", 0),
+            ("CLIENT_HELLO", 1),
+            ("SERVER_HELLO", 2),
+            ("HELLO_VERIFY_REQUEST", 3),
+            ("NEWSESSION_TICKET", 4),
+            ("END_OF_EARLY_DATA", 5),
+            ("HELLO_RETRY_REQUEST", 6),
+            ("ENCRYPTED_EXTENSIONS", 8),
+            ("CERTIFICATE", 11),
+            ("SERVER_KEY_EXCHANGE", 12),
+            ("CERTIFICATE_REQUEST", 13),
+            ("SERVER_DONE", 14),
+            ("CERTIFICATE_VERIFY", 15),
+            ("CLIENT_KEY_EXCHANGE", 16),
+            ("FINISHED", 20),
+            ("CERTIFICATE_URL", 21),
+            ("CERTIFICATE_STATUS", 22),
+            ("SUPPLEMENTAL_DATA", 23),
+            ("KEY_UPDATE", 24),
+            ("NEXT_PROTO", 67),
+            ("MESSAGE_HASH", 254),
+            ("CHANGE_CIPHER_SPEC", 0x0101),
+        ],
+    )
+}
+
+fn ssl_alert_type_class() -> i64 {
+    ssl_enum_class(
+        "_TLSAlertType",
+        &[
+            ("CLOSE_NOTIFY", 0),
+            ("UNEXPECTED_MESSAGE", 10),
+            ("BAD_RECORD_MAC", 20),
+            ("DECRYPTION_FAILED", 21),
+            ("RECORD_OVERFLOW", 22),
+            ("DECOMPRESSION_FAILURE", 30),
+            ("HANDSHAKE_FAILURE", 40),
+            ("NO_CERTIFICATE", 41),
+            ("BAD_CERTIFICATE", 42),
+            ("UNSUPPORTED_CERTIFICATE", 43),
+            ("CERTIFICATE_REVOKED", 44),
+            ("CERTIFICATE_EXPIRED", 45),
+            ("CERTIFICATE_UNKNOWN", 46),
+            ("ILLEGAL_PARAMETER", 47),
+            ("UNKNOWN_CA", 48),
+            ("ACCESS_DENIED", 49),
+            ("DECODE_ERROR", 50),
+            ("DECRYPT_ERROR", 51),
+            ("EXPORT_RESTRICTION", 60),
+            ("PROTOCOL_VERSION", 70),
+            ("INSUFFICIENT_SECURITY", 71),
+            ("INTERNAL_ERROR", 80),
+            ("INAPPROPRIATE_FALLBACK", 86),
+            ("USER_CANCELED", 90),
+            ("NO_RENEGOTIATION", 100),
+            ("MISSING_EXTENSION", 109),
+            ("UNSUPPORTED_EXTENSION", 110),
+            ("CERTIFICATE_UNOBTAINABLE", 111),
+            ("UNRECOGNIZED_NAME", 112),
+            ("BAD_CERTIFICATE_STATUS_RESPONSE", 113),
+            ("BAD_CERTIFICATE_HASH_VALUE", 114),
+            ("UNKNOWN_PSK_IDENTITY", 115),
+            ("CERTIFICATE_REQUIRED", 116),
+            ("NO_APPLICATION_PROTOCOL", 120),
+        ],
+    )
+}
+
+/// `ssl._PROTOCOL_NAMES`: the `_SSLMethod` members keyed by their value.
+fn ssl_protocol_names() -> i64 {
+    if let Some(cached) = globals::registry_get("ssl._PROTOCOL_NAMES") {
+        return cached;
+    }
+    let pairs: Vec<(i64, i64)> = [
+        (PROTOCOL_TLS, "PROTOCOL_TLS"),
+        (PROTOCOL_TLS_CLIENT, "PROTOCOL_TLS_CLIENT"),
+        (PROTOCOL_TLS_SERVER, "PROTOCOL_TLS_SERVER"),
+        (3, "PROTOCOL_TLSv1"),
+        (4, "PROTOCOL_TLSv1_1"),
+        (5, "PROTOCOL_TLSv1_2"),
+    ]
+    .into_iter()
+    .map(|(number, name)| (encode_int(number), sock_text(name)))
+    .collect();
+    let pairs_root =
+        heap::root_values(&pairs.iter().flat_map(|(k, v)| [*k, *v]).collect::<Vec<_>>());
+    let mapping = value::dict_new(pairs);
+    let root = heap::root_values(std::slice::from_ref(&mapping));
+    globals::registry_set("ssl._PROTOCOL_NAMES", mapping);
+    heap::release_roots(root);
+    heap::release_roots(pairs_root);
+    mapping
+}
+
+/// The cached `ssl.MemoryBIO` class: an in-memory byte buffer with the
+/// `write`/`read`/`pending`/`eof` surface `SSLObject` users drive.
+fn memory_bio_class() -> i64 {
+    if let Some(class) = globals::registry_get("ssl.MemoryBIO") {
+        return class;
+    }
+    let self_only = || vec![sio_required("self")];
+    let definitions: Vec<(
+        &'static str,
+        Vec<value::ParamMeta>,
+        extern "C" fn(*const i64) -> i64,
+    )> = vec![
+        ("__init__", self_only(), bio_init_entry),
+        (
+            "write",
+            vec![sio_required("self"), sio_required("b")],
+            bio_write_entry,
+        ),
+        (
+            "read",
+            vec![sio_required("self"), sio_optional("n", encode_int(-1))],
+            bio_read_entry,
+        ),
+        (
+            "read_into",
+            vec![sio_required("self"), sio_required("b")],
+            bio_read_into_entry,
+        ),
+    ];
+    let mut methods = Vec::new();
+    let mut functions = Vec::new();
+    for (name, params, entry) in definitions {
+        let function = sio_method(name, entry, params);
+        functions.push(function);
+        methods.push((name.to_string(), function, MethodKind::Normal));
+    }
+    let pending = value::native_function_new("ssl", "MemoryBIO.pending", 1);
+    value::function_set_signature(pending, self_only());
+    value::function_set_full_entry(pending, bio_pending_get_entry as *const () as usize);
+    functions.push(pending);
+    let eof_get = value::native_function_new("ssl", "MemoryBIO.eof", 1);
+    value::function_set_signature(eof_get, self_only());
+    value::function_set_full_entry(eof_get, bio_eof_get_entry as *const () as usize);
+    functions.push(eof_get);
+    let eof_set = value::native_function_new("ssl", "MemoryBIO.eof", 2);
+    value::function_set_signature(eof_set, vec![sio_required("self"), sio_required("value")]);
+    value::function_set_full_entry(eof_set, bio_eof_set_entry as *const () as usize);
+    functions.push(eof_set);
+    methods.push((
+        "pending".to_string(),
+        value::property_new(pending, NONE, NONE),
+        MethodKind::Normal,
+    ));
+    methods.push((
+        "eof".to_string(),
+        value::property_new(eof_get, eof_set, NONE),
+        MethodKind::Normal,
+    ));
+    let root = heap::root_values(&functions);
+    let class = value::class_new_full("MemoryBIO".to_string(), NONE, methods, Vec::new());
+    if class != NONE {
+        globals::registry_set("ssl.MemoryBIO", class);
+    }
+    heap::release_roots(root);
+    class
+}
+
+extern "C" fn bio_init_entry(argv: *const i64) -> i64 {
+    // SAFETY: one declared parameter slot (self).
+    let instance = unsafe { *argv };
+    sio_store_buffer(instance, "_buf", &[]);
+    sio_set(instance, "_eof", value::FALSE);
+    NONE
+}
+
+/// `ssl.MemoryBIO()`: a fresh, empty BIO.
+fn memory_bio_new() -> i64 {
+    let instance = value::instance_new(memory_bio_class());
+    if instance != NONE {
+        sio_store_buffer(instance, "_buf", &[]);
+        sio_set(instance, "_eof", value::FALSE);
+    }
+    instance
+}
+
+extern "C" fn bio_write_entry(argv: *const i64) -> i64 {
+    // SAFETY: two declared parameter slots (self, bytes).
+    let instance = unsafe { *argv };
+    let data = unsafe { *argv.add(1) };
+    let Some(bytes) = value::as_bytes(data) else {
+        return type_error(&format!(
+            "a bytes-like object is required, not '{}'",
+            value::type_name(data)
+        ));
+    };
+    let root = heap::root_values(&[instance, data]);
+    let mut buffer = sio_buffer(instance, "_buf");
+    buffer.extend_from_slice(bytes);
+    sio_store_buffer(instance, "_buf", &buffer);
+    heap::release_roots(root);
+    encode_int(bytes.len() as i64)
+}
+
+extern "C" fn bio_read_entry(argv: *const i64) -> i64 {
+    // SAFETY: two declared parameter slots (self, n).
+    let instance = unsafe { *argv };
+    let n = value::as_integer(unsafe { *argv.add(1) }).unwrap_or(-1);
+    let mut buffer = sio_buffer(instance, "_buf");
+    let end = if n < 0 {
+        buffer.len()
+    } else {
+        (n as usize).min(buffer.len())
+    };
+    let rest = buffer.split_off(end);
+    sio_store_buffer(instance, "_buf", &rest);
+    value::bytes_new(buffer)
+}
+
+extern "C" fn bio_read_into_entry(argv: *const i64) -> i64 {
+    // SAFETY: two declared parameter slots (self, buffer).
+    let instance = unsafe { *argv };
+    let target = unsafe { *argv.add(1) };
+    let Some(capacity) = sio_writable_len(target) else {
+        return type_error(&format!(
+            "read_into() argument must be read-write bytes-like object, not {}",
+            value::type_name(target)
+        ));
+    };
+    let mut buffer = sio_buffer(instance, "_buf");
+    let end = capacity.min(buffer.len());
+    let rest = buffer.split_off(end);
+    sio_store_buffer(instance, "_buf", &rest);
+    encode_int(sio_write_buffer(target, &buffer) as i64)
+}
+
+extern "C" fn bio_pending_get_entry(argv: *const i64) -> i64 {
+    // SAFETY: one declared parameter slot (self).
+    let instance = unsafe { *argv };
+    encode_int(sio_buffer(instance, "_buf").len() as i64)
+}
+
+extern "C" fn bio_eof_get_entry(argv: *const i64) -> i64 {
+    // SAFETY: one declared parameter slot (self).
+    let instance = unsafe { *argv };
+    value::bool_value(value::truthy(sio_attr(instance, "_eof")))
+}
+
+extern "C" fn bio_eof_set_entry(argv: *const i64) -> i64 {
+    // SAFETY: two declared parameter slots (self, value).
+    let instance = unsafe { *argv };
+    let enabled = value::truthy(unsafe { *argv.add(1) });
+    sio_set(instance, "_eof", value::bool_value(enabled));
+    NONE
+}
+
+/// The cached `ssl.SSLObject` class.
+///
+/// CPython only produces these through `SSLContext.wrap_bio`; this runtime
+/// implements TLS on connected sockets (`wrap_socket`), so a direct
+/// constructor reports the same `TypeError` CPython's C type does and
+/// `wrap_bio` reports the documented limitation instead of faking a handshake.
+fn ssl_object_class() -> i64 {
+    if let Some(class) = globals::registry_get("ssl.SSLObject") {
+        return class;
+    }
+    let init = value::native_function_new("ssl", "SSLObject.__init__", 1);
+    value::function_set_signature(init, vec![sio_required("self")]);
+    value::function_set_full_entry(init, ssl_object_init_entry as *const () as usize);
+    let methods = vec![("__init__".to_string(), init, MethodKind::Normal)];
+    let root = heap::root_values(&[init]);
+    let class = value::class_new_full("SSLObject".to_string(), NONE, methods, Vec::new());
+    heap::release_roots(root);
+    let root = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set("ssl.SSLObject", class);
+    heap::release_roots(root);
+    class
+}
+
+/// Direct `ssl.SSLObject()` construction, which CPython forbids.
+extern "C" fn ssl_object_init_entry(_argv: *const i64) -> i64 {
+    type_error("cannot create 'SSLObject' instances")
+}
+
+/// `SSLContext.wrap_bio(...)`: report the runtime's documented limitation.
+extern "C" fn wrap_bio_entry(_argv: *const i64) -> i64 {
+    ssl_error("wrap_bio() is not supported: this runtime implements TLS on connected sockets")
+}
+
+/// Module-level `ssl` dispatch.
+pub(crate) fn ssl_call(function: &str, args: &[i64]) -> i64 {
+    match function {
+        "SSLContext" => ssl_context(args),
+        "create_default_context" | "_create_default_https_context" => create_default_context(args),
+        "_create_stdlib_context" | "_create_unverified_context" => create_stdlib_context(args),
+        "wrap_socket" => ssl_wrap_socket(args),
+        "MemoryBIO" => memory_bio_new(),
+        "SSLObject" => type_error("cannot create 'SSLObject' instances"),
+        "_ssl_context_wrap_socket" => {
+            let hostname = args.get(2).copied().unwrap_or(NONE);
+            wrap_tls(args[0], args[1], hostname)
+        }
+        "_ssl_context_load_verify_locations" => context_load_verify_locations(args),
+        "_ssl_context_load_cert_chain" => context_load_cert_chain(args),
+        _ => exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("module 'ssl' has no attribute '{function}'"),
+        ),
+    }
+}
+
+/// Keyword binding for `ssl` module calls.
+pub(crate) fn ssl_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
+    let mut bound = args.to_vec();
+    for (name, item) in keywords {
+        let index = match (function, name.as_str()) {
+            ("SSLContext", "protocol") => 0,
+            ("create_default_context" | "_create_default_https_context", "purpose") => 0,
+            ("create_default_context" | "_create_default_https_context", "cafile") => 1,
+            ("create_default_context" | "_create_default_https_context", "capath") => 2,
+            ("create_default_context" | "_create_default_https_context", "cadata") => 3,
+            ("_create_stdlib_context" | "_create_unverified_context", "protocol") => 0,
+            ("_create_stdlib_context" | "_create_unverified_context", "cert_reqs") => 1,
+            ("_create_stdlib_context" | "_create_unverified_context", "check_hostname") => 2,
+            ("_create_stdlib_context" | "_create_unverified_context", "purpose") => 3,
+            ("_create_stdlib_context" | "_create_unverified_context", "certfile") => 4,
+            ("_create_stdlib_context" | "_create_unverified_context", "keyfile") => 5,
+            ("_create_stdlib_context" | "_create_unverified_context", "cafile") => 6,
+            ("_create_stdlib_context" | "_create_unverified_context", "capath") => 7,
+            ("_create_stdlib_context" | "_create_unverified_context", "cadata") => 8,
+            ("wrap_socket", "sock") => 0,
+            ("wrap_socket", "server_hostname") => 1,
+            _ => {
+                return type_error(&format!(
+                    "ssl.{function}() got an unexpected keyword argument '{name}'"
+                ))
+            }
+        };
+        while bound.len() <= index {
+            bound.push(NONE);
+        }
+        if bound[index] != NONE {
+            return type_error(&format!(
+                "ssl.{function}() got multiple values for argument '{name}'"
+            ));
+        }
+        bound[index] = item;
+    }
+    ssl_call(function, &bound)
+}
+
+/// Constants of the native `ssl` module.
+pub(crate) fn ssl_constant(name: &str) -> i64 {
+    match name {
+        "CERT_NONE" => encode_int(CERT_NONE),
+        "CERT_OPTIONAL" => encode_int(1),
+        "CERT_REQUIRED" => encode_int(CERT_REQUIRED),
+        "PROTOCOL_TLS" => encode_int(PROTOCOL_TLS),
+        "PROTOCOL_TLS_CLIENT" => encode_int(PROTOCOL_TLS_CLIENT),
+        "PROTOCOL_TLS_SERVER" => encode_int(PROTOCOL_TLS_SERVER),
+        "PROTOCOL_TLSv1_2" => encode_int(5),
+        "OP_ALL" => encode_int(OP_ALL),
+        "HAS_SNI" => value::TRUE,
+        "HAS_TLSv1_3" => value::TRUE,
+        "Purpose" => purpose_class(),
+        "SSLSocket" => ssl_socket_class(),
+        // The class value behind `SSLContext(...)`; module attribute lookup
+        // currently prefers the spec function, so `mod.rs` needs a
+        // class-value hook to expose this (see the hand-off notes).
+        "SSLContext" => ssl_context_class(),
+        "SSLError" => ssl_exception_class("SSLError"),
+        "SSLZeroReturnError" => ssl_exception_class("SSLZeroReturnError"),
+        "SSLWantReadError" => ssl_exception_class("SSLWantReadError"),
+        "SSLWantWriteError" => ssl_exception_class("SSLWantWriteError"),
+        "SSLSyscallError" => ssl_exception_class("SSLSyscallError"),
+        "SSLEOFError" => ssl_exception_class("SSLEOFError"),
+        "SSLCertVerificationError" | "CertificateError" => {
+            ssl_exception_class("SSLCertVerificationError")
+        }
+        "_SSLContext" => ssl_context_class(),
+        "_SSLSocket" => ssl_socket_class(),
+        "SSLObject" => ssl_object_class(),
+        "MemoryBIO" => memory_bio_class(),
+        "VerifyMode" => ssl_verify_mode_class(),
+        "VerifyFlags" => ssl_verify_flags_class(),
+        "Options" => ssl_options_class(),
+        "TLSVersion" => ssl_tls_version_class(),
+        "_SSLMethod" => ssl_method_class(),
+        "_TLSContentType" => ssl_content_type_class(),
+        "_TLSMessageType" => ssl_message_type_class(),
+        "_TLSAlertType" => ssl_alert_type_class(),
+        "_PROTOCOL_NAMES" => ssl_protocol_names(),
+        "PROTOCOL_SSLv23" => encode_int(PROTOCOL_TLS),
+        "PROTOCOL_TLSv1" => encode_int(3),
+        "PROTOCOL_TLSv1_1" => encode_int(4),
+        "HAS_ECDH" => value::TRUE,
+        "HAS_TLSv1_2" => value::TRUE,
+        "HAS_PHA" => value::TRUE,
+        "CHANNEL_BINDING_TYPES" => {
+            value::list_new(vec![value::str_alloc("tls-unique".to_string())])
+        }
+        "OP_CIPHER_SERVER_PREFERENCE" => encode_int(0x400000),
+        "OP_SINGLE_DH_USE" => encode_int(0x100000),
+        "OP_SINGLE_ECDH_USE" => encode_int(0x080000),
+        "OP_NO_COMPRESSION" => encode_int(0x20000),
+        "OP_NO_SSLv2" => encode_int(0),
+        "OP_NO_SSLv3" => encode_int(0x02000000),
+        "OP_NO_TLSv1" => encode_int(0x04000000),
+        "OP_NO_TLSv1_1" => encode_int(0x10000000),
+        "OP_NO_TLSv1_2" => encode_int(0x08000000),
+        "OP_NO_TLSv1_3" => encode_int(0x20000000),
+        "OPENSSL_VERSION" => value::str_alloc("rustls 0.23".to_string()),
+        "OPENSSL_VERSION_INFO" => value::tuple_new(vec![
+            encode_int(0),
+            encode_int(0),
+            encode_int(0),
+            encode_int(0),
+            encode_int(0),
+        ]),
+        "OPENSSL_VERSION_NUMBER" => encode_int(0),
+        "_OPENSSL_API_VERSION" => value::tuple_new(vec![
+            encode_int(0),
+            encode_int(0),
+            encode_int(0),
+            encode_int(0),
+            encode_int(0),
+        ]),
+        "PEM_HEADER" => value::str_alloc("-----BEGIN CERTIFICATE-----".to_string()),
+        "PEM_FOOTER" => value::str_alloc("-----END CERTIFICATE-----".to_string()),
+        _ => exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("module 'ssl' has no attribute '{name}'"),
+        ),
+    }
+}
+
+/// Positional dispatch for the four import spellings: `_ssl` reaches this
+/// module as `ssl` through the alias table, and `ssl` keeps its own surface.
+fn call_module(module: &str, function: &str, args: &[i64]) -> i64 {
+    if module == "ssl" {
+        ssl_call(function, args)
+    } else {
+        call(module, function, args)
+    }
+}
+
+/// Keyword dispatch for the four import spellings.
+fn call_kw_module(
+    module: &str,
+    function: &str,
+    args: &[i64],
+    keywords: &[(String, i64)],
+) -> i64 {
+    if module == "ssl" {
+        ssl_call_kw(function, args, keywords.to_vec())
+    } else {
+        call_kw(module, function, args, keywords.to_vec())
+    }
+}
+
+/// Module-level constants: `socket`/`_socket` share [`constant`] (including
+/// its `has_ipv6` build flag), while `ssl`/`_ssl` own [`ssl_constant`].
+fn constant_module(module: &str, name: &str) -> Option<i64> {
+    if module == "ssl" {
+        return Some(ssl_constant(name));
+    }
+    if name == "has_ipv6" {
+        return Some(value::bool_value(has_ipv6()));
+    }
+    Some(constant(module, name))
+}
+
+/// Module attribute materialisation: the `herror` exception class plus the
+/// cached `socket`/`SocketType`/`error`/`gaierror`/`timeout` class values.
+fn getattr_module(module: &str, name: &str) -> Option<i64> {
+    if matches!(module, "socket" | "_socket") && name == "herror" {
+        return Some(crate::modules::socket_error_class("herror"));
+    }
+    class_value(module, name)
+}
+
+pub(crate) static DEF: ModuleDef = ModuleDef {
+    call_module: Some(call_module),
+    call_kw_module: Some(call_kw_module),
+    constant_module: Some(constant_module),
+    getattr_module: Some(getattr_module),
+    ..ModuleDef::EMPTY
+};
+
+#[cfg(test)]
+mod tests;
+

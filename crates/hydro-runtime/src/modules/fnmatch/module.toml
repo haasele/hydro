@@ -1,0 +1,3 @@
+names = ["fnmatch"]
+origin = "rust"
+official_tests = ["test_fnmatch"]

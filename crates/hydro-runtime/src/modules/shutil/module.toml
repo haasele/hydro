@@ -1,0 +1,3 @@
+names = ["shutil"]
+origin = "rust"
+official_tests = ["test_shutil"]

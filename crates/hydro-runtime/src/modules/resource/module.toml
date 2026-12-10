@@ -1,0 +1,3 @@
+names = ["resource"]
+origin = "rust"
+official_tests = ["test_resource"]

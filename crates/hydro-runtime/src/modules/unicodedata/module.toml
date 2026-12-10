@@ -1,0 +1,3 @@
+names = ["unicodedata"]
+origin = "rust"
+official_tests = ["test_unicodedata"]

@@ -1,0 +1,3 @@
+names = ["bz2", "_bz2", "lzma", "_lzma"]
+origin = "rust"
+official_tests = ["test_bz2", "test_lzma"]

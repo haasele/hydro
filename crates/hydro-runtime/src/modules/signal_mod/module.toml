@@ -1,0 +1,3 @@
+names = ["signal", "_signal"]
+origin = "rust"
+official_tests = ["test_signal"]

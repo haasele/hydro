@@ -1,0 +1,3 @@
+names = ["warnings", "_warnings"]
+origin = "rust"
+official_tests = ["test_warnings"]

@@ -1,0 +1,3 @@
+names = ["errno"]
+origin = "rust"
+official_tests = ["test_errno"]

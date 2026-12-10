@@ -1,0 +1,3 @@
+names = ["http", "http.client"]
+origin = "rust"
+official_tests = ["test_httplib"]

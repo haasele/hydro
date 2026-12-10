@@ -34,99 +34,16 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::core::globals;
 
-pub(crate) mod abc;
-pub(crate) mod annotationlib;
-pub(crate) mod argparse;
-pub(crate) mod array_mod;
-pub(crate) mod ast;
-pub(crate) mod asyncio;
-pub(crate) mod atexit;
-pub(crate) mod base64;
-pub(crate) mod binascii;
-pub(crate) mod builtins;
-pub(crate) mod cmath;
-pub(crate) mod codecs;
-pub(crate) mod codecs_native;
-pub(crate) mod collections;
-pub(crate) mod collections_abc;
-pub(crate) mod compression_native;
-pub(crate) mod contextvars;
-pub(crate) mod ctypes;
-pub(crate) mod curses_native;
-pub(crate) mod datetime;
-pub(crate) mod dbm_native;
-pub(crate) mod decimal;
-pub(crate) mod errno;
 pub(crate) mod extension;
-pub(crate) mod fcntl;
-pub(crate) mod fnmatch;
-pub(crate) mod fractions;
-pub(crate) mod functools;
-pub(crate) mod future;
-pub(crate) mod gc;
-pub(crate) mod getopt;
-pub(crate) mod grp;
-pub(crate) mod hashlib;
-pub(crate) mod heapq;
-pub(crate) mod http;
-pub(crate) mod http_server;
-pub(crate) mod imp;
-pub(crate) mod importlib;
-pub(crate) mod importlib_machinery;
-pub(crate) mod importlib_metadata;
-pub(crate) mod importlib_resources;
-pub(crate) mod importlib_util;
-pub(crate) mod inspect;
-pub(crate) mod itertools;
-pub(crate) mod keyword;
-pub(crate) mod locale;
-pub(crate) mod marshal;
-pub(crate) mod memcached;
-pub(crate) mod mimetypes;
-pub(crate) mod mmap_mod;
-pub(crate) mod opcode;
-pub(crate) mod postgres;
-pub(crate) mod pwd;
-pub(crate) mod pyexpat_native;
-pub(crate) mod pytest;
-pub(crate) mod re;
-pub(crate) mod readline;
 // Generated registry for directory-owned modules (`modules/*/module.toml`);
 // see `registry.rs` and `build.rs`.
 mod registry;
-pub(crate) mod resource;
-pub(crate) mod select;
-pub(crate) mod shutil;
-pub(crate) mod sidecar;
-pub(crate) mod signal_mod;
-pub(crate) mod site;
-pub(crate) mod socket;
-pub(crate) mod sqlite3_native;
-pub(crate) mod stat;
-pub(crate) mod string;
-pub(crate) mod struct_mod;
-pub(crate) mod subprocess;
-pub(crate) mod suggestions;
-pub(crate) mod sys;
-pub(crate) mod sysconfig;
-pub(crate) mod syslog;
-pub(crate) mod tempfile;
-pub(crate) mod termios;
-pub(crate) mod testbuffer;
-pub(crate) mod testinternalcapi;
-pub(crate) mod textwrap;
-pub(crate) mod timeit;
-pub(crate) mod tokenize;
-pub(crate) mod types;
-pub(crate) mod typing;
-pub(crate) mod unicodedata;
-pub(crate) mod unittest;
+// Re-export the directory-owned module trees so existing intra-crate paths
+// (`crate::modules::<name>::...`) keep resolving while modules migrate. The
+// registry remains their only declaration site.
+#[allow(unused_imports)] // used by migrated modules and cross-module paths
+pub(crate) use registry::*;
 pub(crate) mod unittest_assertions;
-pub(crate) mod warnings;
-pub(crate) mod weakref;
-pub(crate) mod zlib_mod;
-pub(crate) mod zoneinfo;
-pub(crate) mod zstd_native;
 
 use crate::container;
 use crate::exc::{
@@ -3856,11 +3773,13 @@ fn resolve_native(
     if let Some(spec) = supplemental_function(module, function) {
         return Some((module_name, spec.name, spec));
     }
-    // The native `inspect` classes expose methods whose qualified names are
-    // not module functions; the module owns their specs.
-    if module == "inspect" {
-        if let Some(spec) = inspect::function_spec(function) {
-            return Some((module_name, spec.name, spec));
+    // A directory-owned module may carry its own function/arity table for
+    // values the central spec does not model (native class methods).
+    if let Some(definition) = registry::lookup(module) {
+        if let Some(function_spec) = definition.function_spec {
+            if let Some(spec) = function_spec(function) {
+                return Some((module_name, spec.name, spec));
+            }
         }
     }
     let spec = stdlib::function(module, function)?;
@@ -4204,6 +4123,11 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     // follows the alias delegation above, so a spelling such as `_bisect`
     // still observes attribute overrides stored under `bisect`.
     if let Some(definition) = registry::lookup(module) {
+        if let Some(getattr) = definition.getattr_module {
+            if let Some(value) = getattr(module, name) {
+                return value;
+            }
+        }
         if let Some(getattr) = definition.getattr {
             if let Some(value) = getattr(name) {
                 return value;
@@ -4223,117 +4147,6 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     // dictionaries `dis`/`test.support` inspect are filled by the pure
     // `opcode.py` in CPython. Empty equivalents keep those imports and
     // guarded probes working.
-    if module == "sys" && name == "dont_write_bytecode" {
-        return value::FALSE;
-    }
-    if module == "sys" && name == "pycache_prefix" {
-        return NONE;
-    }
-    if (module == "ast" || module == "_ast")
-        && matches!(
-            name,
-            "PyCF_ONLY_AST"
-                | "PyCF_ALLOW_TOP_LEVEL_AWAIT"
-                | "PyCF_TYPE_COMMENTS"
-                | "PyCF_OPTIMIZED_AST"
-                | "PyCF_SOURCE_IS_UTF8"
-        )
-    {
-        return ast::constant(name);
-    }
-    if module == "errno" {
-        if let Some(value) = errno::constant_value(name) {
-            return value;
-        }
-        return errno::lookup(name);
-    }
-    if module == "argparse" && matches!(name, "ArgumentParser" | "Namespace") {
-        return argparse::constant(name);
-    }
-    if module == "argparse" && name == "__file__" {
-        // The implementation is native, but the compatibility oracle is the
-        // pinned CPython `argparse.py`; introspection and translation tests
-        // read that source.
-        if let Some(root) = std::env::var_os("HYDRO_STDLIB") {
-            let path = std::path::Path::new(&root).join("argparse.py");
-            if path.is_file() {
-                return value::str_alloc(path.to_string_lossy().into_owned());
-            }
-        }
-    }
-    if module == "argparse" {
-        if let Some((class_name, method)) = name.split_once('.') {
-            if matches!(class_name, "ArgumentParser" | "Action" | "ArgumentError") {
-                let class = argparse::constant(class_name);
-                if let Some((_, function)) = value::class_member(class, method) {
-                    return function;
-                }
-            }
-        }
-    }
-    if module == "unittest" {
-        match name {
-            "TestCase" => return unittest::test_case(),
-            "TestSuite" | "BaseTestSuite" => return unittest_test_suite_class(),
-            "TestResult" => return unittest::test_result_class(),
-            "TextTestResult" => return unittest::text_test_result_class(),
-            "TextTestRunner" => return unittest::text_test_runner_class(),
-            "TestLoader" => return unittest::test_loader_class(),
-            "TestProgram" => return unittest::test_program_class(),
-            "defaultTestLoader" => return unittest::default_test_loader(),
-            // CPython's `SkipTest` is an ordinary `Exception` subclass; the
-            // runtime's `Skipped` tag is what the runner recognises, and the
-            // cached class keeps `except unittest.SkipTest` working for user
-            // subclasses such as `test.support.ResourceDenied`.
-            "SkipTest" => return exc::exception_class(exc::SKIPPED),
-            // `unittest.mock` is the vendored CPython `unittest/mock.py`
-            // compiled ahead of time. It is a normal compiled module in
-            // `sys.modules`, but the native parent package has no
-            // `__path__`, so the attribute is resolved through the registry
-            // rather than by the nested-spec lookup below. Reading it never
-            // creates a second module value.
-            "mock" => return module_value_by_name("unittest.mock"),
-            _ => {}
-        }
-    }
-    if module == "http" && name == "HTTPStatus" {
-        return http_status_class();
-    }
-    // `http.cookies` is CPython's pure-Python module, linked by the frontend's
-    // native-package source hook because the native `http` package has no
-    // `__path__`. A native spec for it would shadow the real cookie classes
-    // with placeholders, so the name has no spec of its own: the generic
-    // nested-module fallback below cannot see the compiled unit. Return the
-    // loaded `sys.modules` entry when present. Without a loaded unit or a real
-    // spec there is nothing to materialise; report the ordinary missing
-    // attribute instead of fabricating an empty module that would hide the
-    // executed source's classes.
-    if module == "http" && (name == "cookies" || name == "cookiejar") {
-        let full = format!("http.{name}");
-        if let Some(loaded) = registry_lookup(&full) {
-            return loaded;
-        }
-        if stdlib::module(&full).is_some() {
-            return module_value_by_name(&full);
-        }
-    }
-    // `__future__.CO_FUTURE_BARRY_AS_BDFL`: the compiler flag `compile()`
-    // callers pass; CPython's value is 0x400000.
-    if module == "__future__" && name == "CO_FUTURE_BARRY_AS_BDFL" {
-        return encode_int(0x400000);
-    }
-    // `socket.herror`: a real `OSError` subclass so `raise socket.herror(...)`
-    // is catchable and the class identity is stable.
-    if matches!(module, "socket" | "_socket") && name == "herror" {
-        return socket_error_class("herror");
-    }
-    if module == "unittest.util" {
-        match name {
-            "_ErrorHolder" => return unittest::error_holder_class(),
-            "TestList" => return unittest::test_list_class(),
-            _ => {}
-        }
-    }
     // `csv.Dialect`, `csv.Sniffer` and `csv.Error` are real classes: pandas
     // subclasses `Dialect`, calls `Sniffer().sniff(...)` and catches
     // `csv.Error`, so the module value must be the class, not a constructor
@@ -4345,13 +4158,6 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
             "Error" => return csv_error_class(),
             _ => {}
         }
-    }
-    if module == "pytest" && name == "mark" {
-        return pytest::marks();
-    }
-    // `builtins.object` is CPython's universal base class, not a function.
-    if module == "builtins" && name == "object" {
-        return value::object_class();
     }
     // CPython's `_io` exposes the C implementation classes under underscore
     // names while `io` re-exports the public spellings. Both are the same
@@ -4400,152 +4206,16 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
             _ => {}
         }
     }
-    // `_collections` is the accelerator alias of `collections`; both names
-    // must expose the same `defaultdict`/`OrderedDict`/`Counter` objects.
-    if matches!(module, "collections" | "_collections") {
-        match name {
-            // A class value with a stable `__repr__` member, not the bare
-            // constructor: `pprint` keys `_collections.defaultdict.__repr__`.
-            // Calls still arrive as module calls and reach the constructor.
-            "defaultdict" => return collections_defaultdict_class(),
-            // Declared as a function so calls lower as module calls, but the
-            // value is the cached class: `isinstance` and method binding need
-            // a class, exactly like `io.StringIO`.
-            "OrderedDict" => return collections::ordereddict_class(),
-            "Counter" => return collections::counter_class(),
-            // `UserDict` is a pure-Python wrapper class; `pprint` looks up
-            // `_collections.UserDict.__repr__`, so the value must be the
-            // cached class and the class table routes to `collections::call`.
-            "UserDict" => return collections::userdict_class(),
-            "UserList" => return collections::userlist_class(),
-            "UserString" => return collections::userstring_class(),
-            "deque" => return collections_placeholder_class("deque"),
-            "ChainMap" => return collections_placeholder_class("ChainMap"),
-            // `_count_elements` is a cached native function value; calls go
-            // through `collections::call` (and `call_kw` for keyword calls).
-            "_count_elements" => return collections::count_elements_function(),
-            _ => {}
-        }
-    }
-    // `functools._singledispatchmethod_get` is a class value because
-    // `inspect.isroutine` uses it as an `isinstance` target.
-    if module == "functools" && name == "_singledispatchmethod_get" {
-        return functools::singledispatchmethod_get_class();
-    }
-    // `functools.partial` is declared as a function so calls lower as module
-    // calls, but the value itself is the cached class: `type(p)`,
-    // `isinstance(f, partial)` and PEP 604 unions (`FunctionType | partial`)
-    // need a type, not a function. Calls still construct real partials
-    // through the module dispatch (and the class constructor).
-    if module == "functools" && name == "partial" {
-        return value::partial_class();
-    }
-    // `functools.partialmethod` is declared as a function so calls lower as
-    // module calls, but the value itself is the real descriptor class:
-    // `isinstance(pm, functools.partialmethod)` and descriptor access need it.
-    if module == "functools" && name == "partialmethod" {
-        return functools::partialmethod_class();
-    }
-    // `functools.cached_property` is the same shape: declared as a function so
-    // calls lower as module calls, but the value is the real descriptor class
-    // (`isinstance`, class access and `__get__` need it).
-    if module == "functools" && name == "cached_property" {
-        return functools::cached_property_class();
-    }
-    // `functools.singledispatchmethod` is a descriptor class: `isinstance`,
-    // class access and `__get__` need the class, while the function entry
-    // constructs the same state for module-call lowering.
-    if module == "functools" && name == "singledispatchmethod" {
-        return functools::singledispatchmethod_class();
-    }
-    // AST node/operator names are declared as functions so `ast.Name(...)`
-    // lowers as a module call, but the value itself is a real class:
-    // `isinstance(node, ast.Name)` and `class T(ast.NodeTransformer)` need the
-    // class, not the constructor function.
-    if let Some(class) = ast::class_value(module, name) {
-        return class;
-    }
-    if let Some(class) = typing::class_value(module, name) {
-        return class;
-    }
     if let Some(class) = contextlib_class_value(module, name) {
-        return class;
-    }
-    if let Some(class) = types::class_value(module, name) {
-        return class;
-    }
-    // `types.new_class` keeps one cached native function value so identity
-    // holds across reads and the generic keyword binder reaches the real
-    // implementation (`types::call`).
-    if module == "types" && name == "new_class" {
-        return types::new_class_function();
-    }
-    // `types.FunctionType` is a class in CPython but is declared as a
-    // constructor function for call lowering. Return the cached class (also
-    // callable) so `is` holds across `types`/`_types`.
-    if module == "types" && name == "FunctionType" {
-        return types::constant(name);
-    }
-    // `datetime`'s value classes are constants too; the spec also lists them
-    // as constructors, so resolve the cached class before falling back to a
-    // fresh native function value (identity across `datetime`/`_datetime`).
-    if module == "datetime"
-        && matches!(
-            name,
-            "date" | "time" | "datetime" | "timedelta" | "tzinfo" | "timezone"
-        )
-    {
-        return datetime::constant(name);
-    }
-    if let Some(class) = zstd_native::class_value(module, name) {
-        return class;
-    }
-    if let Some(class) = curses_native::class_value(module, name) {
-        return class;
-    }
-    if let Some(class) = dbm_native::class_value(module, name) {
-        return class;
-    }
-    if let Some(class) = compression_native::class_value(module, name) {
-        return class;
-    }
-    if let Some(class) = sqlite3_native::class_value(module, name) {
-        return class;
-    }
-    if let Some(class) = inspect::class_value(module, name) {
-        return class;
-    }
-    if let Some(class) = binascii::class_value(module, name) {
-        return class;
-    }
-    if let Some(class) = socket::class_value(module, name) {
         return class;
     }
     // `_struct.Struct` and `_struct.error` are declared as functions/constants
     // so calls lower as module calls; the runtime values are real classes (the
     // class protocol and `isinstance` need them).
-    if let Some(class) = struct_mod::class_value(module, name) {
-        return class;
-    }
     // `mmap.mmap` must be a class value (identity/`isinstance`/method binding),
     // and `zlib.error` is exposed the same way.
-    if let Some(class) = mmap_mod::class_value(module, name) {
-        return class;
-    }
-    if let Some(class) = zlib_mod::class_value(module, name) {
-        return class;
-    }
-    // `gzip` uses these as incremental stream classes. The spec declares them
-    // as constructors so calls lower as module calls; the value itself is the
-    // cached class (the constructors are dispatched by `zlib_mod::call`).
-    if module == "zlib" && matches!(name, "_ZlibDecompressor" | "_ZlibCompressor") {
-        return zlib_mod::constant(name);
-    }
     // `array.array` is the module's class (construction, `isinstance` and
     // method binding); the spec may declare it as a constructor function.
-    if module == "array" && name == "array" {
-        return array_mod::array_class();
-    }
     // `pickle.Pickler` is declared as a module function so construction lowers
     // as a module call; the value itself is the cached class so `type()` and
     // `isinstance` observe a class.
@@ -4613,20 +4283,6 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     // instead of listing names that do not resolve.
     if module == "pickle" && matches!(name, "PickleError" | "PicklingError" | "UnpicklingError") {
         return pickle_exception_class(name);
-    }
-    // Deprecated `sre_compile`/`sre_constants`/`sre_parse` facades read the
-    // `_compiler`/`_constants`/`_parser` namespaces through `vars()` and then
-    // use their constants. Those submodules have no static spec entry, so the
-    // names come straight from the `re` facade table. `re._compiler`'s two
-    // functions are native values whose call path stays inside `re`.
-    if matches!(module, "re._compiler" | "re._constants" | "re._parser") {
-        return match (module, name) {
-            ("re._compiler", "compile") => value::native_function_new("re", "_compiler_compile", 1),
-            ("re._compiler", "isstring") => {
-                value::native_function_new("re", "_compiler_isstring", 1)
-            }
-            _ => re::submodule_constant(module, name),
-        };
     }
     // A nested native module (`asyncio.coroutines`, `os.path`, ...) is an
     // attribute of its parent package. Resolve it to the exact `sys.modules`
@@ -4776,13 +4432,9 @@ fn native_module_spec(module: &str) -> i64 {
 /// class value is callable and works as an `isinstance` target).
 fn supplemental_value(module: &str, name: &str) -> Option<i64> {
     match (module, name) {
-        ("builtins", "eval") => Some(value::builtin_function_new(hydro_ir::Builtin::Eval)),
-        ("builtins", "exec") => Some(value::builtin_function_new(hydro_ir::Builtin::Exec)),
-        ("types", "CellType") => Some(types::cell_type_class()),
         // `sys._current_frames` is declared in `SUPPLEMENTAL_FUNCTIONS` (it
         // postdates the static table); reading the attribute must produce the
         // same builtin function the call path resolves.
-        ("sys", "_current_frames") => Some(value::native_function_new("sys", "_current_frames", 0)),
         // OS helpers used by the stdlib path modules but absent from the
         // static `os` table.
         ("os", "readlink") => Some(value::native_function_new("os", "readlink", 2)),
@@ -4806,9 +4458,6 @@ fn supplemental_value(module: &str, name: &str) -> Option<i64> {
         }
         ("os.path", "relpath") => Some(value::native_function_new("os.path", "relpath", 2)),
         // `binascii`'s uu helpers predate the static table entry.
-        ("binascii", "a2b_uu") => Some(value::native_function_new("binascii", "a2b_uu", 1)),
-        ("binascii", "b2a_uu") => Some(value::native_function_new("binascii", "b2a_uu", 2)),
-        ("sys", "exception") => Some(value::native_function_new("sys", "exception", 0)),
         ("runpy", "run_module") => Some(value::native_function_new("runpy", "run_module", 4)),
         ("runpy", "_get_module_details") => Some(value::native_function_new(
             "runpy",
@@ -4820,18 +4469,6 @@ fn supplemental_value(module: &str, name: &str) -> Option<i64> {
             "_get_main_module_details",
             1,
         )),
-        // `traceback` reads this helper off the module value; the central spec
-        // may still be empty while the runtime table carries its arity.
-        ("_suggestions", "_generate_suggestions") => Some(value::native_function_new(
-            "_suggestions",
-            "_generate_suggestions",
-            2,
-        )),
-        // `importlib/__init__.py` resolves `import_module` through this
-        // frozen-bootstrap primitive; `_frozen_importlib` aliases `importlib`.
-        ("importlib", "_gcd_import") => {
-            Some(value::native_function_new("importlib", "_gcd_import", 3))
-        }
         _ => None,
     }
 }
@@ -4861,16 +4498,10 @@ pub(crate) fn module_dict(module: &str) -> i64 {
     };
     let mut names: Vec<&'static str> = spec.functions.iter().map(|f| f.name).collect();
     names.extend(spec.constants.iter().map(|c| c.name));
-    match module {
-        "builtins" => {
-            names.push("eval");
-            names.push("exec");
+    if let Some(definition) = registry::lookup(module) {
+        if let Some(extra) = definition.names {
+            names.extend(extra().iter().copied());
         }
-        "types" => names.push("CellType"),
-        // The `pickle` opcode constants are spec constants; their `bytes`
-        // values come from the runtime opcode table, so they need no extra
-        // listing here.
-        _ => {}
     }
     for name in names {
         let item = module_get_named(module, name);
@@ -5182,13 +4813,14 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
     // Directory-owned modules own their keyword dispatch; consult the
     // generated registry before the legacy arms.
     if let Some(definition) = registry::lookup(module) {
+        if let Some(call_kw) = definition.call_kw_module {
+            return call_kw(module, function, args, &keywords);
+        }
         if let Some(call_kw) = definition.call_kw {
             return call_kw(function, args, &keywords);
         }
     }
     match module {
-        "_testinternalcapi" => testinternalcapi::call_kw(function, args, &keywords),
-        "_testbuffer" => testbuffer::call_kw(function, args, &keywords),
         "math" => math_call_kw(function, args, keywords),
         // The `json` options are declared by the spec, so the generic binder
         // already moved the supplied names into their positional slots. A name
@@ -5202,31 +4834,13 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
             }
             json_call(function, args)
         }
-        "cmath" => cmath::call_kw(function, args, &keywords),
-        "builtins" => builtins_dispatch_kw(function, args, &keywords),
-        "datetime" => datetime::call_kw(function, args, &keywords),
-        "functools" | "_functools" => functools_call_kw(function, args, keywords),
-        "collections" | "_collections" => collections::call_kw(function, args, &keywords),
         "dataclasses" => dataclasses_call_kw(function, args, keywords),
-        "argparse" => argparse::call_kw(function, args, &keywords),
-        "socket" | "_socket" => socket::call_kw(module, function, args, keywords),
-        "ssl" => socket::ssl_call_kw(function, args, keywords),
-        "select" => select::call_kw(function, args, keywords),
-        "pytest" => pytest::call_kw(function, args, keywords),
-        "unittest" => unittest::call_kw(function, args, keywords),
-        "warnings" | "_warnings" => warnings::call_kw(function, args, &keywords),
-        "typing" => typing::call_kw(function, args, &keywords),
-        "inspect" => inspect::call_kw(function, args, &keywords),
-        "ast" => ast::call_kw(function, args, &keywords),
-        "annotationlib" => annotationlib::call_kw(function, args, &keywords),
         "contextlib" => contextlib_call_kw(function, args, &keywords),
-        "types" => types::call_kw(function, args, &keywords),
         "io" | "_io" => io_call_kw(function, args, &keywords),
         // `binascii.b2a_uu` has the keyword-only `backtick` compatibility
         // switch; declared parameter names were already bound by the generic
         // binder, so any name left here belongs to that switch (or is an
         // error).
-        "binascii" => binascii::call_kw(function, args, &keywords),
         "os" => os_call_kw(function, args, keywords),
         "os.path" => os_path_call_kw(function, args, &keywords),
         // `random.Random.__call__(seed=...)` through the proxy value. The
@@ -5245,7 +4859,6 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
             }
             random_call(function, args)
         }
-        "itertools" => itertools_call_kw(function, args, keywords),
         "time" => time_call_kw(function, args, keywords),
         // `threading.Thread(..., kwargs=...)`, `Semaphore(value=...)` and the
         // semaphore methods declare named parameters, which the generic
@@ -5262,24 +4875,11 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
         }
         // `textwrap`'s `wrap`/`fill`/`shorten`/`TextWrapper` take the
         // `TextWrapper` keyword set (`width`, `initial_indent`, ...).
-        "textwrap" => textwrap::call_kw(function, args, &keywords),
         // `csv.reader(file, dialect=..., **fmtparams)` and
         // `csv.register_dialect(name, dialect='excel', **fmtparams)`: the
         // generic binder fills the declared slots and the csv handler applies
         // the remaining format parameters.
         "csv" => csv_call_kw(function, args, &keywords),
-        "bz2" | "_bz2" | "lzma" | "_lzma" => {
-            compression_native::call_kw(module, function, args, &keywords)
-        }
-        "pyexpat" | "pyexpat.errors" | "pyexpat.model" => {
-            pyexpat_native::call_kw(function, args, &keywords)
-        }
-        "sqlite3" | "_sqlite3" => sqlite3_native::call_kw(function, args, &keywords),
-        "_zstd" => zstd_native::call_kw(function, args, &keywords),
-        "_codecs_cn" | "_codecs_jp" | "_codecs_kr" | "_codecs_tw" | "_codecs_hk"
-        | "_codecs_iso2022" | "_multibytecodec" => {
-            codecs_native::call_kw(module, function, args, &keywords)
-        }
         // `runpy.run_module(mod_name, init_globals, run_name, alter_sys)`: the
         // keyword binder has already moved declared names into their slots.
         // `_get_main_module_details(error=...)` keeps its keyword-only
@@ -5290,15 +4890,9 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
         },
         // `importlib.util`'s helpers take their keyword names positionally
         // after the generic binder (and `_find_spec_from_path` takes two).
-        "importlib.util" => importlib_util::call(function, args),
-        "hashlib" | "_hashlib" | "_sha1" | "_sha2" | "_md5" | "_blake2" | "_hmac" | "_uuid" => {
-            hashlib::call_named_kw(module, function, args, &keywords)
-        }
-        "importlib.metadata" => importlib_metadata::call_kw(function, args, &keywords),
         // A spec with named parameters and no module-specific keyword
         // semantics (base64's `padded`) binds them into the positional
         // layout before this point.
-        "base64" => base64::call(function, args),
         // `pickle.dump(obj, file, protocol=..., fix_imports=...)`,
         // `pickle.Unpickler(file, fix_imports=..., ...)` and the
         // `pickle.Pickler`/`pickle.Unpickler` constructor methods declare
@@ -5330,23 +4924,6 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
             }
             faulthandler_call(function, args)
         }
-        // The declared `Popen`/`run`/`check_output` parameter names were
-        // already moved into their positional slots. A name that remains is
-        // not part of the signature.
-        "subprocess" => {
-            if let Some((name, _)) = keywords.first() {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!("subprocess.{function}() got an unexpected keyword argument '{name}'"),
-                );
-            }
-            subprocess::call(function, args)
-        }
-        "tempfile" => tempfile::call_kw(function, args, &keywords),
-        "http.client" => match function {
-            "_create_https_context" => http::call("client_create_https_context", args),
-            _ => missing_attribute("http.client", function),
-        },
         _ => exc::raise_with_message(
             TYPE_ERROR,
             &format!("{module}.{function}() does not accept keyword arguments"),
@@ -5963,69 +5540,24 @@ fn dispatch(module: &str, function: &str, args: &[i64]) -> i64 {
     // Directory-owned modules own their positional dispatch; consult the
     // generated registry before the legacy arms.
     if let Some(definition) = registry::lookup(module) {
+        if let Some(call) = definition.call_module {
+            return call(module, function, args);
+        }
         if let Some(call) = definition.call {
             return call(function, args);
         }
     }
     match module {
-        "_testinternalcapi" => testinternalcapi::call(function, args),
-        "_testbuffer" => testbuffer::call(function, args),
-        "builtins" => builtins_dispatch(function, args),
         "math" => math_call(function, args),
-        "functools" | "_functools" => functools_call(function, args),
         "operator" | "_operator" => operator_call(function, args),
-        "itertools" => itertools_call(function, args),
-        "ast" => ast::call(function, args),
-        "annotationlib" => annotationlib::call(function, args),
-        "fractions" => fractions::call(function, args),
-        "importlib" => match function {
-            // `_frozen_importlib` aliases `importlib`, and both spellings
-            // reach the bootstrap import primitive through this arm.
-            "_gcd_import" => importlib_gcd_import(args),
-            "_find_spec" => importlib_util::call("find_spec", &args[..args.len().min(1)]),
-            "_exec" => exc::raise_with_message(
-                exc::NOT_IMPLEMENTED_ERROR,
-                "importlib._bootstrap._exec() is not implemented: Hydro links modules statically",
-            ),
-            "_setup" => NONE,
-            _ => importlib::call(function, args),
-        },
         // The native `runpy` surface (`run_module`) resolves modules through
         // the same registry/spec machinery as `importlib`.
         "runpy" => match runpy_details_call(function, args) {
             Some(result) => result,
             None => importlib::runpy_call(function, args),
         },
-        "importlib.util" => importlib_util::call(function, args),
-        "bz2" | "_bz2" | "lzma" | "_lzma" => compression_native::call(module, function, args),
-        "_gdbm" | "_dbm" => dbm_native::call(module, function, args),
-        "readline" => readline::call(function, args),
-        "_zstd" => zstd_native::call(function, args),
-        "_curses" | "curses" => curses_native::call(function, args),
-        "_codecs_cn" | "_codecs_jp" | "_codecs_kr" | "_codecs_tw" | "_codecs_hk"
-        | "_codecs_iso2022" | "_multibytecodec" => codecs_native::call(module, function, args),
-        "pyexpat" | "pyexpat.errors" | "pyexpat.model" => pyexpat_native::call(function, args),
-        "sqlite3" | "_sqlite3" => sqlite3_native::call(function, args),
-        "importlib.machinery" => match importlib_bootstrap_external_call(function, args) {
-            Some(result) => result,
-            None => importlib_machinery::call(function, args),
-        },
-        // `hashlib`, its accelerator aliases and the `_hmac`/`_uuid`
-        // accelerators share one native implementation.
-        "hashlib" | "_hashlib" | "_sha1" | "_sha2" | "_md5" | "_blake2" | "_hmac" | "_uuid" => {
-            hashlib::call_named(module, function, args)
-        }
-        "importlib.metadata" => importlib_metadata::call(function, args),
-        "importlib.resources" => importlib_resources::call(function, args),
-        "types" => types::call(function, args),
-        "inspect" => inspect::call(function, args),
-        "heapq" | "_heapq" => heapq::call(function, args),
-        "cmath" => cmath::call(function, args),
-        "keyword" => keyword::call(function, args),
-        "stat" | "_stat" => stat::call(function, args),
         // `_suggestions`: the close-name helper `traceback` uses for
         // "did you mean" hints. The implementation owns the matching rules.
-        "_suggestions" => suggestions::call(function, args),
         "time" => time_call(function, args),
         "_thread" => thread_call(function, args),
         "rich.status" => rich_status_call(function, args),
@@ -6034,103 +5566,18 @@ fn dispatch(module: &str, function: &str, args: &[i64]) -> i64 {
         "multiprocessing" => multiprocessing_call(function, args),
         "pickle" => pickle_call(function, args),
         "html" => html_call(function, args),
-        "http" => match http_status_call(function, args) {
-            Some(result) => result,
-            None => http::call(function, args),
-        },
-        // `http.client._create_https_context` is a spec-declared module
-        // function whose native name is prefixed for the shared `http`
-        // dispatcher.
-        "http.client" => match function {
-            "_create_https_context" => http::call("client_create_https_context", args),
-            _ => missing_attribute("http.client", function),
-        },
-        "postgres" => postgres::call(function, args),
-        "memcached" => memcached::call(function, args),
         "json" => json_call(function, args),
         "csv" => csv_call(function, args),
         "io" | "_io" => io_call(function, args),
         "os" => os_call(function, args),
-        "sys" => sys_call(function, args),
         "os.path" => os_path_call(function, args),
         "random" => random_call(function, args),
         "pathlib" => pathlib_call(function, args),
         "platform" => platform_call(function, args),
         "faulthandler" => faulthandler_call(function, args),
         "statistics" => statistics_call(function, args),
-        "argparse" => argparse::call(function, args),
-        "_collections" | "collections" => match collections_repr_call(function, args) {
-            Some(result) => result,
-            None => collections::call(function, args),
-        },
-        "re" => match function {
-            // `re._compiler.compile`/`isstring` are read as module attributes
-            // but dispatched through `re`'s table (the facade has no spec).
-            "_compiler_compile" => re::submodule_call("re._compiler", "compile", args),
-            "_compiler_isstring" => re::submodule_call("re._compiler", "isstring", args),
-            _ => re::call(function, args),
-        },
-        "re._compiler" => re::submodule_call("re._compiler", function, args),
-        "socket" | "_socket" => socket::call(module, function, args),
-        "array" => array_mod::call(function, args),
-        "signal" | "_signal" => signal_mod::call(function, args),
-        "termios" => termios::call(function, args),
-        "select" => select::call(function, args),
-        "selectors" => select::selectors_call(function, args),
-        "ssl" => socket::ssl_call(function, args),
-        "asyncio" => asyncio::call(function, args),
-        "unittest" => match unittest_suite_call(function, args) {
-            Some(result) => result,
-            None => unittest::call(function, args),
-        },
-        "unittest.util" => unittest::util_call(function, args),
-        "unittest.result" => unittest_result_call(function, args),
-        "pytest" => pytest::call(function, args),
-        "binascii" => binascii::call(function, args),
-        "base64" => base64::call(function, args),
-        "fnmatch" => fnmatch::call(function, args),
-        "getopt" => getopt::call(function, args),
-        "mimetypes" => mimetypes::call(function, args),
-        "mmap" => mmap_mod::call(function, args),
-        "zlib" => zlib_mod::call(function, args),
-        "subprocess" => subprocess::call(function, args),
-        "tempfile" => tempfile::call(function, args),
-        "shutil" => shutil::call(function, args),
-        "textwrap" => textwrap::call(function, args),
-        "timeit" => timeit::call(function, args),
-        "datetime" => datetime::call(function, args),
         "dataclasses" => dataclasses_call(function, args),
         "contextlib" => contextlib_call(function, args),
-        "typing" => typing::call(function, args),
-        "abc" => abc::call(function, args),
-        "_opcode" => opcode::call(function, args),
-        "_imp" => imp::call(function, args),
-        "_codecs" => codecs::call(function, args),
-        "codecs" => codecs::call(function, args),
-        "_string" => string::call(function, args),
-        "_weakref" | "weakref" => weakref::call(function, args),
-        "warnings" | "_warnings" => warnings::call(function, args),
-        "marshal" => marshal::call(function, args),
-        "_tokenize" => tokenize::call(function, args),
-        "token" => tokenize::token_call(function, args),
-        "_collections_abc" | "collections.abc" => collections_abc::call(function, args),
-        "gc" => gc::call(function, args),
-        "atexit" => atexit::call(function, args),
-        "site" => site::call(function, args),
-        "ctypes" | "_ctypes" => ctypes::call(function, args),
-        "locale" => locale::call(function, args),
-        "pwd" => pwd::call(function, args),
-        "grp" => grp::call(function, args),
-        "resource" => resource::call(function, args),
-        "fcntl" => fcntl::call(function, args),
-        "syslog" => syslog::call(function, args),
-        "sysconfig" => sysconfig::call(function, args),
-        "zoneinfo" => zoneinfo::call(function, args),
-        "decimal" | "_decimal" => decimal::call(function, args),
-        "_struct" | "struct" => struct_mod::call(function, args),
-        "unicodedata" => unicodedata::call(function, args),
-        "_contextvars" | "contextvars" => contextvars::call(function, args),
-        "_hydro_sidecar" => sidecar::call(function, args),
         _ => missing_attribute(module, function),
     }
 }
@@ -8094,64 +7541,6 @@ fn runtime_extra_constant(module: &str, name: &str) -> Option<i64> {
             // constants are part of `pickle`'s published surface.
             _ => pickle_opcode_constant(name),
         },
-        // `sys.path_hooks`: the mutable list `pkgutil` iterates when it scans
-        // `sys.path`. Hydro installs no path hooks, so the cached list is
-        // permanently empty (and identity-stable, like `sys.path`).
-        "sys" if name == "float_repr_style" => Some(value::str_alloc("short".to_string())),
-        "sys" if name == "float_info" => Some(sys_float_info()),
-        "sys" if name == "thread_info" => Some(sys::thread_info()),
-        "sys" if name == "stdlib_module_names" => Some(sys_stdlib_module_names()),
-        "sys" if name == "path_hooks" => Some(sys_path_hooks()),
-        // `codecs.CodecInfo`: a class value served by the runtime; the spec
-        // entry only has to declare the name.
-        "codecs" | "_codecs" if name == "CodecInfo" => Some(codecs_codecinfo_class()),
-        // `hashlib` constants resolve before the static spec lookup so the
-        // native module surface works while the spec table is still being
-        // populated.
-        "hashlib" | "_hashlib" | "_sha1" | "_sha2" | "_md5" | "_blake2" | "_hmac" | "_uuid" => {
-            hashlib::constant_named(module, name)
-        }
-        // `readline`/`_curses` expose long dynamic constant tables; probe the
-        // native lookup and treat a missing name as "not a constant".
-        "readline" => optional_attribute_constant(|| readline::constant(name)),
-        "_zstd" => optional_attribute_constant(|| zstd_native::constant(name)),
-        "_curses" | "curses" => optional_attribute_constant(|| curses_native::constant(name)),
-        "_codecs_cn" | "_codecs_jp" | "_codecs_kr" | "_codecs_tw" | "_codecs_hk"
-        | "_codecs_iso2022" | "_multibytecodec" => codecs_native::constant(module, name),
-        // `importlib._bootstrap`: the frozen bootstrap module `pkgutil` reads
-        // `_load` from. It is a module value so attribute access reaches the
-        // runtime importer surface instead of failing at the constant.
-        "importlib" if name == "_bootstrap" => Some(importlib_bootstrap_module()),
-        // `importlib._bootstrap_external`: the external bootstrap module
-        // (`modulefinder` reads `_classify_pyc` from it).
-        "importlib" if name == "_bootstrap_external" => Some(importlib_bootstrap_external_module()),
-        // `importlib._bootstrap_external`: the frozen C bootstrap alias of
-        // `_frozen_importlib_external`. `pydoc`, `py_compile` and
-        // `modulefinder` reach the loader/pyc helpers through this attribute.
-        "importlib" if name == "_bootstrap_external" => Some(importlib_bootstrap_external_module()),
-        "importlib.machinery" => {
-            if matches!(
-                name,
-                "ModuleSpec"
-                    | "Loader"
-                    | "SourceFileLoader"
-                    | "ExtensionFileLoader"
-                    | "BuiltinImporter"
-                    | "FrozenImporter"
-                    | "PathFinder"
-                    | "FileFinder"
-                    | "SourcelessFileLoader"
-                    | "AppleFrameworkLoader"
-                    | "_zip_directory_cache"
-                    | "SOURCE_SUFFIXES"
-                    | "BYTECODE_SUFFIXES"
-                    | "EXTENSION_SUFFIXES"
-            ) {
-                Some(importlib_machinery::constant(name))
-            } else {
-                None
-            }
-        }
         _ => None,
     }
 }
@@ -8788,6 +8177,11 @@ fn constant_value(module: &str, name: &str) -> i64 {
     // Directory-owned modules may compute constants the central spec only
     // names; a `None` answer falls through to the legacy arms below.
     if let Some(definition) = registry::lookup(module) {
+        if let Some(constant) = definition.constant_module {
+            if let Some(value) = constant(module, name) {
+                return value;
+            }
+        }
         if let Some(constant) = definition.constant {
             if let Some(value) = constant(name) {
                 return value;
@@ -8799,10 +8193,6 @@ fn constant_value(module: &str, name: &str) -> i64 {
         // `ND_*`/`PyBUF_*` flags. `_testbuffer.ndarray`/`Py_buffer` are real
         // cached classes here, so `isinstance` sees a type and class calls
         // route through the supplemental method specs.
-        ("_testinternalcapi", name) => testinternalcapi::constant(name),
-        ("_testbuffer", name) => testbuffer::constant(name),
-        ("__future__", "_Feature") => future_feature_class(),
-        ("__future__", name) => future::constant(name),
         // `csv`'s classes are real class values; resolve them here as well as
         // in `module_get_default_named`, so every constant lookup path (module
         // reads, `from csv import Dialect`, `vars(csv)`) observes the class.
@@ -8811,156 +8201,12 @@ fn constant_value(module: &str, name: &str) -> i64 {
         ("csv" | "_csv", "Error") => csv_error_class(),
         // `http.server` is a nested native module; its members are the server
         // and request-handler classes `pydoc.serve` instantiates.
-        ("http.server", name) => http_server::constant(name),
-        ("token", name) => match tokenize::token_constant(name) {
-            Some(constant) => constant,
-            None => missing_attribute("token", name),
-        },
-        // The real CPython byte-order marks. `BOM_LE`/`BOM_BE` are the UTF-16
-        // marks and `BOM` follows the target endianness, like `Lib/codecs.py`.
-        ("codecs", "BOM_UTF8") => value::bytes_new(vec![0xEF, 0xBB, 0xBF]),
-        ("codecs", "BOM_UTF16_LE") | ("codecs", "BOM_LE") => value::bytes_new(vec![0xFF, 0xFE]),
-        ("codecs", "BOM_UTF16_BE") | ("codecs", "BOM_BE") => value::bytes_new(vec![0xFE, 0xFF]),
-        ("codecs", "BOM_UTF32_LE") => value::bytes_new(vec![0xFF, 0xFE, 0x00, 0x00]),
-        ("codecs", "BOM_UTF32_BE") => value::bytes_new(vec![0x00, 0x00, 0xFE, 0xFF]),
-        ("codecs", "BOM") => {
-            if cfg!(target_endian = "little") {
-                value::bytes_new(vec![0xFF, 0xFE])
-            } else {
-                value::bytes_new(vec![0xFE, 0xFF])
-            }
-        }
-        // `codecs.CodecInfo`: the tuple-like registry entry `encodings` builds
-        // with `CodecInfo(*entry)` and checks with `isinstance`.
-        ("codecs" | "_codecs", "CodecInfo") => codecs_codecinfo_class(),
-        // `unittest` declares its classes as spec constants; they are
-        // constructor values over native classes, not module functions.
-        ("unittest", name) => match name {
-            "TestCase" => unittest::test_case(),
-            "TestSuite" | "BaseTestSuite" => unittest_test_suite_class(),
-            "TestResult" => unittest::test_result_class(),
-            "TextTestResult" => unittest::text_test_result_class(),
-            "TextTestRunner" => unittest::text_test_runner_class(),
-            "TestLoader" => unittest::test_loader_class(),
-            "TestProgram" => unittest::test_program_class(),
-            "defaultTestLoader" => unittest::default_test_loader(),
-            "mock" => module_value_by_name("unittest.mock"),
-            // The live module-cleanup list `addModuleCleanup` fills and
-            // `doModuleCleanups` drains; private, but real CPython exposes it.
-            "_module_cleanups" => unittest::module_cleanups(),
-            _ => missing_attribute("unittest", name),
-        },
-        // `unittest.result` re-exports the native result/runner classes, so
-        // the submodule and the parent package share one class object per
-        // name. `failfast` is a function and is dispatched by
-        // [`unittest_result_call`].
-        ("unittest.result", name) => match name {
-            "TestResult" => unittest::test_result_class(),
-            "TextTestResult" => unittest::text_test_result_class(),
-            "TextTestRunner" => unittest::text_test_runner_class(),
-            _ => missing_attribute("unittest.result", name),
-        },
-        ("gc", name) => gc::constant(name),
-        ("types", name) => types::constant(name),
         ("json", "JSONDecodeError") => crate::exc::exception_class(crate::exc::VALUE_ERROR),
-        ("annotationlib", name) => annotationlib::constant(name),
-        ("functools" | "_functools", name) => functools::constant(name),
-        ("inspect", name) => inspect::constant(name),
         ("math", "pi") => value::float_new(std::f64::consts::PI),
         ("math", "e") => value::float_new(std::f64::consts::E),
         ("math", "tau") => value::float_new(std::f64::consts::TAU),
         ("math", "inf") => value::float_new(f64::INFINITY),
         ("math", "nan") => value::float_new(f64::NAN),
-        ("cmath", name) => {
-            cmath::constant(name).unwrap_or_else(|| missing_attribute("cmath", name))
-        }
-        // `sys.float_info`: the platform's IEEE-754 binary64 limits, exposed
-        // as the struct-sequence attributes CPython documents.
-        ("sys", "float_info") => sys_float_info(),
-        ("sys", "thread_info") => sys::thread_info(),
-        // `sys.stdlib_module_names`: the fixed CPython 3.14.9 module set.
-        ("sys", "stdlib_module_names") => sys_stdlib_module_names(),
-        ("sys", "argv") => argv_list(),
-        // Runtime module registry (identity-stable for repeated reads).
-        ("sys", "path") => sys_path(),
-        ("sys", "path_importer_cache") => sys_path_importer_cache(),
-        ("sys", "modules") => sys_modules(),
-        ("sys", "builtin_module_names") => builtin_module_names(),
-        // `prefix` follows the active virtual environment; `base_prefix` and
-        // `exec_prefix` describe the installation itself (they coincide here,
-        // as they do in an unmodified CPython installation).
-        ("sys", "prefix") => value::str_alloc(installation_prefix()),
-        ("sys", "base_prefix") => value::str_alloc(base_prefix()),
-        ("sys", "exec_prefix") => value::str_alloc(base_prefix()),
-        ("sys", "executable") | ("sys", "_base_executable") => value::str_alloc(
-            std::env::current_exe()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        ),
-        ("sys", "__excepthook__") => value::native_function_new("sys", "excepthook", 3),
-        // The original display hook, saved so a program can restore it after
-        // replacing `sys.displayhook`. This runtime never rebinds the
-        // attribute itself, so both spellings run the same implementation.
-        ("sys", "__displayhook__") => value::native_function_new("sys", "displayhook", 1),
-        ("sys", "ps1") => value::str_from_bytes(b">>> "),
-        ("sys", "ps2") => value::str_from_bytes(b"... "),
-        ("sys", "platform") => value::str_from_bytes(platform().as_bytes()),
-        // Target endianness, as CPython reports it (the compiler and runtime
-        // always share one target).
-        ("sys", "byteorder") => value::str_from_bytes(if cfg!(target_endian = "little") {
-            b"little"
-        } else {
-            b"big"
-        }),
-        ("sys", "version") => value::str_alloc(format!(
-            "{PYTHON_VERSION_STRING} (Hydro {})",
-            env!("CARGO_PKG_VERSION")
-        )),
-        ("sys", "version_info") => value::tuple_new(vec![
-            encode_int(i64::from(PYTHON_VERSION.0)),
-            encode_int(i64::from(PYTHON_VERSION.1)),
-            encode_int(i64::from(PYTHON_VERSION.2)),
-            value::str_from_bytes(b"final"),
-            encode_int(0),
-        ]),
-        ("sys", "hexversion") => encode_int(python_hexversion()),
-        ("sys", "implementation") => sys_implementation(),
-        ("sys", "hydro_version") => value::str_from_bytes(env!("CARGO_PKG_VERSION").as_bytes()),
-        ("sys", "hydro_version_info") => value::tuple_new(vec![
-            encode_int(0),
-            encode_int(1),
-            encode_int(0),
-            value::str_from_bytes(b"dev"),
-            encode_int(0),
-        ]),
-        // `i64::MAX` does not fit into the 61-bit tagged integer; the
-        // documented value is `2^60 - 1` (`value::MAX_INT`).
-        ("sys", "maxsize") => encode_int(value::MAX_INT),
-        // `sys.maxunicode`: the maximum Unicode code point in a strict UTF-8
-        // build, `0x10FFFF`.
-        ("sys", "maxunicode") => encode_int(0x10FFFF),
-        // Last uncaught exception (`sys.last_exc`/`last_type`/`last_value`/
-        // `last_traceback`). CPython sets these only while an interactive
-        // interpreter reports an exception; Hydro compiles and runs whole
-        // programs, so no value outlives an uncaught exception and the names
-        // are `None` instead of a fabricated exception. `dis` reads
-        // `last_exc` behind `hasattr` and follows the same "no last
-        // traceback" path it takes in CPython script mode.
-        ("sys", "last_exc" | "last_type" | "last_value" | "last_traceback") => NONE,
-        // Stable native streams over the standard descriptors; `__std*__` are
-        // the original streams, which this runtime never rebinds, so both
-        // spellings resolve alike. The values are cached because CPython's
-        // `sys.stdout`/`sys.stderr` are stable objects (`contextlib` compares
-        // the restored stream with the original).
-        ("sys", "stdin") | ("sys", "__stdin__") => std_stream_constant(0),
-        ("sys", "stdout") | ("sys", "__stdout__") => std_stream_constant(1),
-        ("sys", "stderr") | ("sys", "__stderr__") => std_stream_constant(2),
-        // `sys.flags` and `sys.monitoring` are cached objects (their identity
-        // is observable); `sys.meta_path` is the cached finder list.
-        ("sys", "flags") => sys_flags(),
-        ("sys", "_jit") => sys_jit(),
-        ("sys", "monitoring") => sys_monitoring(),
-        ("sys", "meta_path") => sys_meta_path(),
         // `asyncio.events._event_loop_policy`: no event-loop policy is
         // installed (this runtime has one native loop and no pluggable
         // policy), so the module-global handle is `None`.
@@ -9032,37 +8278,12 @@ fn constant_value(module: &str, name: &str) -> i64 {
         ("io", "DEFAULT_BUFFER_SIZE") => encode_int(8192),
         ("io", "UnsupportedOperation") => io_unsupported_operation_class(),
         ("io", "__all__") => io_all_list(),
-        // `csv` quote flags (the numeric values are CPython's).
-        (
-            "codecs",
-            class @ ("StreamReader" | "StreamWriter" | "StreamReaderWriter" | "StreamRecoder"
-            | "IncrementalEncoder" | "IncrementalDecoder"),
-        ) => codecs::stream_class(class),
         ("csv" | "_csv", "QUOTE_MINIMAL") => encode_int(0),
         ("csv" | "_csv", "QUOTE_ALL") => encode_int(1),
         ("csv" | "_csv", "QUOTE_NONNUMERIC") => encode_int(2),
         ("csv" | "_csv", "QUOTE_NONE") => encode_int(3),
         ("csv" | "_csv", "QUOTE_STRINGS") => encode_int(4),
         ("csv" | "_csv", "QUOTE_NOTNULL") => encode_int(5),
-        // `sys.hash_info`: CPython's stable hash parameters.
-        ("sys", "hash_info") => value::namespace_new(vec![
-            ("width".to_string(), encode_int(64)),
-            (
-                "modulus".to_string(),
-                value::bigint_new(BigInt::from(2_305_843_009_213_693_951u64)),
-            ),
-            ("inf".to_string(), encode_int(314_159)),
-            ("nan".to_string(), encode_int(0)),
-            ("imag".to_string(), encode_int(1_000_003)),
-            (
-                "algorithm".to_string(),
-                value::str_alloc("siphash13".to_string()),
-            ),
-            ("hash_bits".to_string(), encode_int(64)),
-            ("seed_bits".to_string(), encode_int(128)),
-            ("cutoff".to_string(), encode_int(0)),
-            ("digest_size".to_string(), encode_int(8)),
-        ]),
         // `threading.local` is an empty base class: it exists so thread-local
         // subclasses (`class X(threading.local)`) and `local()` calls work.
         // Hydro stores attributes per instance, not per thread; the documented
@@ -9075,58 +8296,6 @@ fn constant_value(module: &str, name: &str) -> i64 {
         // `threading._dangling`: the identity-stable list of live thread
         // objects (`list(threading._dangling)` walks it).
         ("threading", "_dangling") => threading_dangling(),
-        // Help formatters are marker classes; `ArgumentParser` reads the
-        // class name to select layout details. `SUPPRESS` is CPython's
-        // sentinel string.
-        (
-            "argparse",
-            name @ ("RawTextHelpFormatter"
-            | "RawDescriptionHelpFormatter"
-            | "ArgumentDefaultsHelpFormatter"
-            | "MetavarTypeHelpFormatter"
-            | "HelpFormatter"
-            | "Action"
-            | "BooleanOptionalAction"
-            | "ArgumentError"
-            | "ArgumentTypeError"
-            | "__all__"
-            | "_sys"
-            | "SUPPRESS"
-            | "REMAINDER"),
-        ) => argparse::constant(name),
-        ("asyncio", "CancelledError") => exc::exception_class(exc::CANCELLED_ERROR),
-        ("asyncio.coroutines", "_is_coroutine") => asyncio::coroutines_constant("_is_coroutine")
-            .unwrap_or_else(|| missing_attribute("asyncio.coroutines", "_is_coroutine")),
-        ("socket" | "_socket", name) => match name {
-            // `socket.has_ipv6` is a build-time flag, not an integer option.
-            "has_ipv6" => value::bool_value(socket::has_ipv6()),
-            _ => socket::constant(module, name),
-        },
-        ("select", name) => select::constant(name),
-        ("getopt", name) => getopt::constant(name),
-        ("selectors", name) => select::selectors_constant(name),
-        ("ssl", name) => socket::ssl_constant(name),
-        ("subprocess", "PIPE") => encode_int(subprocess::PIPE),
-        ("subprocess", "STDOUT") => encode_int(subprocess::STDOUT),
-        ("subprocess", "DEVNULL") => encode_int(subprocess::DEVNULL),
-        ("subprocess", "CalledProcessError") => subprocess::called_process_error_class(),
-        ("subprocess", "TimeoutExpired") => subprocess::timeout_expired_class(),
-        ("subprocess", "SubprocessError") => exc::exception_class(exc::EXCEPTION),
-        ("keyword", "kwlist") => keyword::kwlist(),
-        ("keyword", "softkwlist") => keyword::softkwlist(),
-        ("stat" | "_stat", name) => stat::constant(name),
-        ("re", name) => re::constant(name),
-        // `re._compiler`/`_constants`/`_parser` constants (the deprecated
-        // `sre_*` facades re-export them).
-        ("re._compiler" | "re._constants" | "re._parser", name) => {
-            re::submodule_constant(module, name)
-        }
-        ("mimetypes", name) => mimetypes::constant(name),
-        ("mmap", name) => mmap_mod::constant(name),
-        ("zlib", name) => zlib_mod::constant(name),
-        ("datetime", name) => datetime::constant(name),
-        ("typing", name) => typing::constant(name),
-        ("abc", name) => abc::constant(name),
         // The pure-path classes are cached class values: pydantic compares
         // them with `is` and calls them as `os.PathLike` constructors.
         ("pathlib", name) => {
@@ -9135,69 +8304,20 @@ fn constant_value(module: &str, name: &str) -> i64 {
         // `EncodingWarning` is a `Warning` subclass shared by `builtins` and
         // `warnings`; `warnings` owns the cached class so both spellings
         // compare by identity.
-        ("builtins", "EncodingWarning") => warnings::constant("EncodingWarning"),
-        ("builtins", name) => builtins::constant(name),
-        ("_opcode", name) => opcode::constant(name),
-        ("_weakref" | "weakref", name) => weakref::constant(name),
-        ("warnings" | "_warnings", name) => warnings::constant(name),
         // `http.client`'s exception classes (`urllib.request` and the test
         // suite catch `RemoteDisconnected` by identity).
-        ("http.client", name) => http::constant(name),
         // `tempfile.__file__`/`_TemporaryFileWrapper` are runtime values.
-        ("tempfile", name) => tempfile::constant(name),
-        ("binascii", "Error") => binascii::error_class(),
-        ("base64", name) => base64::constant(name),
-        ("marshal", name) => marshal::constant(name),
-        // `importlib`'s nested modules are real native modules; expose the
-        // exact `sys.modules` entry so identity holds.
-        ("importlib", "util" | "machinery" | "metadata" | "resources") => {
-            registry_lookup(&format!("importlib.{name}"))
-                .unwrap_or_else(|| value::module_value(format!("importlib.{name}")))
-        }
-        ("importlib.util", name) => importlib_util::constant(name),
-        ("importlib.machinery", name) => importlib_machinery::constant(name),
-        ("importlib.metadata", name) => importlib_metadata::constant(name),
-        ("importlib.resources", name) => importlib_resources::constant(name),
         // `collections.abc` is a nested module. These constants expose the
         // module value so `collections.abc.Mapping` resolves through the
         // runtime module (the frontend does not model general nested-module
         // chains yet). `import collections` reaches the first spelling and
         // `import collections.abc` the second; the specific arm must precede
         // the module-wide constant table below.
-        ("collections" | "collections.abc", "abc") => collections_abc_module(),
-        ("_collections_abc" | "collections.abc", name) => collections_abc::constant(name),
         // Module classes (`UserDict`, `UserList`, `UserString`, ...): the
         // module_get class table answers these directly; this is the constant
         // path used when a spec declares the name.
-        ("collections" | "_collections", name) => collections::constant(name),
-        ("site", name) => site::constant(name),
-        ("ctypes" | "_ctypes", name) => ctypes::constant(name),
         // The C locale defines no alternative digit symbols, so
         // `locale.ALT_DIGITS` is the empty list.
-        ("locale", "ALT_DIGITS") => value::list_new(Vec::new()),
-        ("locale", name) => locale::constant(name),
-        ("pwd", name) => pwd::constant(name).unwrap_or_else(|| missing_attribute("pwd", name)),
-        ("grp", name) => grp::constant(name).unwrap_or_else(|| missing_attribute("grp", name)),
-        ("resource", name) => {
-            resource::constant(name).unwrap_or_else(|| missing_attribute("resource", name))
-        }
-        ("fcntl", name) => {
-            fcntl::constant(name).unwrap_or_else(|| missing_attribute("fcntl", name))
-        }
-        ("array", name) => {
-            array_mod::constant(name).unwrap_or_else(|| missing_attribute("array", name))
-        }
-        ("signal" | "_signal", name) => signal_mod::constant(name),
-        ("termios", name) => termios::constant(name),
-        ("syslog", name) => {
-            syslog::constant(name).unwrap_or_else(|| missing_attribute("syslog", name))
-        }
-        ("sysconfig", name) => sysconfig::constant(name),
-        ("zoneinfo", name) => zoneinfo::constant(name),
-        ("decimal" | "_decimal", name) => decimal::constant(name),
-        ("_struct" | "struct", "error") => struct_mod::error_value(),
-        ("unicodedata", name) => unicodedata::constant(name),
-        ("_contextvars" | "contextvars", name) => contextvars::constant(name),
         // `time`'s struct-sequence surface: the class object, the timezone
         // name pair, the DST flag and the sequence field-name list.
         ("time", "struct_time") => time_struct_time_class(),
@@ -9245,32 +8365,6 @@ fn constant_value(module: &str, name: &str) -> i64 {
         // `hashlib`'s constant names (`algorithms_guaranteed`, `HASH`,
         // `HMAC`, the UUID namespaces and the `_hmac`/`_uuid` capability
         // flags) are computed by the native implementation.
-        (
-            "hashlib" | "_hashlib" | "_sha1" | "_sha2" | "_md5" | "_blake2" | "_hmac" | "_uuid",
-            name,
-        ) => {
-            hashlib::constant_named(module, name).unwrap_or_else(|| missing_attribute(module, name))
-        }
-        ("bz2" | "_bz2" | "lzma" | "_lzma", name) => compression_native::constant(module, name),
-        ("_gdbm" | "_dbm", name) => dbm_native::constant(module, name),
-        ("pyexpat" | "pyexpat.errors" | "pyexpat.model", name) => pyexpat_native::constant(name),
-        ("sqlite3" | "_sqlite3", name) => {
-            sqlite3_native::constant(name).unwrap_or_else(|| missing_attribute(module, name))
-        }
-        ("readline", name) => readline::constant(name),
-        ("_zstd", name) => zstd_native::constant(name),
-        ("_curses" | "curses", name) => curses_native::constant(name),
-        (
-            "_codecs_cn" | "_codecs_jp" | "_codecs_kr" | "_codecs_tw" | "_codecs_hk"
-            | "_codecs_iso2022" | "_multibytecodec",
-            name,
-        ) => {
-            codecs_native::constant(module, name).unwrap_or_else(|| missing_attribute(module, name))
-        }
-        ("_hydro_sidecar", name) => match sidecar::constant(name) {
-            Some(value) => value,
-            None => missing_attribute("_hydro_sidecar", name),
-        },
         _ => missing_attribute(module, name),
     }
 }
