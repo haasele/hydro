@@ -171,6 +171,14 @@ def run_guards(repo_root: Path, base: str, task: Task) -> list[dict]:
     files = changed_files(repo_root, base)
     forbidden = effective_forbidden(task)
     violations: list[dict] = []
+    if not files:
+        violations.append(
+            {
+                "rule": "no_changes",
+                "path": "",
+                "detail": "harness finished without changing any file",
+            }
+        )
     for path in files:
         if not any(is_under(path, prefix) for prefix in task.allowed_paths):
             violations.append(

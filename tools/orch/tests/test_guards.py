@@ -258,3 +258,17 @@ class VendoredPathsTest(unittest.TestCase):
         }
         self.assertEqual(guards.check_skip_markers(own), [])
         self.assertTrue(guards.check_skip_markers(changes))
+
+
+class NoChangesTest(unittest.TestCase):
+    def test_empty_diff_is_a_violation(self):
+        from unittest import mock
+        from orchlib import guards
+        from orchlib.task import Task
+
+        task = Task(id="X", title="x", harness="cmd", allowed_paths=["a/"])
+        with mock.patch.object(guards, "changed_files", return_value=[]), mock.patch.object(
+            guards, "collect_changes", return_value={}
+        ):
+            rules = [v["rule"] for v in guards.run_guards(Path("."), "HEAD", task)]
+        self.assertIn("no_changes", rules)

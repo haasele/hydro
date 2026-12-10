@@ -1,8 +1,7 @@
 +++
 id = "T014"
-title = "Remove HYDRO_STDLIB from the remaining compat scripts (Ember trial)"
+title = "Remove HYDRO_STDLIB from the remaining compat scripts"
 harness = "cmd"
-model = "meta/muse-ember-1.1:free"
 allowed_paths = ["scripts/", "docs/STDLIB.md"]
 gate = ["fmt"]
 max_turns = 120
