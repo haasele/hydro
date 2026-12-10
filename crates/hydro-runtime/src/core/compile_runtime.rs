@@ -71,12 +71,15 @@
 //! (`NotImplementedError` for a valid-but-unsupported form, `SyntaxError` for
 //! invalid source) instead of silently doing nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use hydro_ir::{BinOp, Builtin, ExcKind, ParamKind, UnOp};
 use num_bigint::BigInt;
-use rustpython_parser::{ast, parse, Mode};
+use rustpython_parser::ast::Ranged;
+use rustpython_parser::lexer::LexicalErrorType;
+use rustpython_parser::text_size::TextRange;
+use rustpython_parser::{ast, parse, Mode, ParseError, ParseErrorType};
 
 use crate::core::builtins as runtime_builtins;
 use crate::core::globals;
@@ -445,6 +448,1976 @@ fn line_of_offset(source: &str, offset: rustpython_parser::text_size::TextSize) 
         offset -= 1;
     }
     1 + source[..offset].matches('\n').count()
+}
+
+fn line_start_of(source: &str, offset: usize) -> usize {
+    let offset = offset.min(source.len());
+    source[..offset].rfind('\n').map_or(0, |index| index + 1)
+}
+
+fn byte_offset(range_start: rustpython_parser::text_size::TextSize) -> usize {
+    u32::from(range_start) as usize
+}
+
+/// Line (1-based) and column (1-based) of a byte offset in `source`.
+fn line_column_of(source: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(source.len());
+    let start = line_start_of(source, offset);
+    (
+        line_of_offset(
+            source,
+            rustpython_parser::text_size::TextSize::new(offset as u32),
+        ),
+        offset - start + 1,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Source validation
+// ---------------------------------------------------------------------------
+//
+// The workspace parser deliberately accepts several syntactically invalid
+// programs (CPython's grammar checks assignment contexts while building the
+// AST; this parser's `set_context` only rewrites what it can). `compile`,
+// `exec` and `eval` therefore run the same checks the CPython compiler does
+// after parsing: assignment/delete/augmented-assignment targets, `with`/`for`
+// targets, `break`/`continue`/`return` placement, `except*` restrictions and
+// the declaration rules an AST walk can decide. Parse errors are translated
+// to CPython's messages (including `IndentationError` classification) so the
+// stdlib's syntax tests observe the documented text.
+
+/// A rejected source position, mirroring the members CPython attaches to a
+/// `SyntaxError` (`filename` is supplied when the exception is built).
+#[derive(Debug)]
+struct Issue {
+    tag: u32,
+    message: String,
+    line: usize,
+    offset: Option<usize>,
+    end_line: Option<usize>,
+    end_offset: Option<usize>,
+    /// Source line CPython exposes as `SyntaxError.text`.
+    text: Option<String>,
+}
+
+impl Issue {
+    fn syntax(message: impl Into<String>) -> Issue {
+        Issue {
+            tag: ExcKind::SyntaxError.tag(),
+            message: message.into(),
+            line: 1,
+            offset: None,
+            end_line: None,
+            end_offset: None,
+            text: None,
+        }
+    }
+
+    fn indentation(message: impl Into<String>) -> Issue {
+        Issue {
+            tag: ExcKind::IndentationError.tag(),
+            ..Issue::syntax(message)
+        }
+    }
+
+    /// Fills the source position from an AST node range.
+    fn at(mut self, source: &str, range: TextRange) -> Issue {
+        let start = byte_offset(range.start());
+        let end = byte_offset(range.end());
+        let (line, offset) = line_column_of(source, start);
+        let (end_line, end_column) = line_column_of(source, end);
+        self.line = line;
+        self.offset = Some(offset);
+        self.end_line = Some(end_line);
+        self.end_offset = Some(end_column);
+        self.text = source_line_text(source, line);
+        self
+    }
+}
+
+/// The physical line CPython stores in `SyntaxError.text` (newline included).
+fn source_line_text(source: &str, line: usize) -> Option<String> {
+    let line = source.lines().nth(line.checked_sub(1)?)?;
+    let mut text = line.to_string();
+    text.push('\n');
+    Some(text)
+}
+
+/// Scope kinds an AST walk distinguishes for declaration checks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Module,
+    Function,
+    Class,
+}
+
+/// Declaration bookkeeping for one lexical scope.
+struct Scope {
+    kind: ScopeKind,
+    params: HashSet<String>,
+    /// Names bound anywhere in this scope (parameters included). Used to
+    /// resolve `nonlocal` in nested functions.
+    bindings: HashSet<String>,
+    /// Bindings of enclosing function scopes, innermost last. Class scopes do
+    /// not contribute (CPython closures skip them).
+    enclosing: Vec<HashSet<String>>,
+    globals: HashSet<String>,
+    nonlocals: HashSet<String>,
+    used: HashSet<String>,
+    assigned: HashSet<String>,
+    /// Class name prefix for private-name mangling (`__x` -> `_A__x`).
+    mangle: Option<String>,
+}
+
+impl Scope {
+    fn new(
+        kind: ScopeKind,
+        params: HashSet<String>,
+        bindings: HashSet<String>,
+        parent: Option<&Scope>,
+    ) -> Scope {
+        let mut enclosing = parent
+            .map(|scope| scope.enclosing.clone())
+            .unwrap_or_default();
+        if let Some(parent) = parent {
+            if parent.kind == ScopeKind::Function {
+                enclosing.push(parent.bindings.clone());
+            }
+        }
+        Scope {
+            kind,
+            params,
+            bindings,
+            enclosing,
+            globals: HashSet::new(),
+            nonlocals: HashSet::new(),
+            used: HashSet::new(),
+            assigned: HashSet::new(),
+            mangle: parent.and_then(|parent| parent.mangle.clone()),
+        }
+    }
+}
+
+/// Name-mangling prefix of a class body (`A` -> `A`, `_B` -> `B`).
+fn class_mangle_prefix(name: &str) -> Option<String> {
+    let trimmed = name.trim_start_matches('_');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Applies Python's private-name mangling inside a class body.
+fn mangle_private<'a>(name: &'a str, prefix: Option<&str>) -> std::borrow::Cow<'a, str> {
+    if let Some(prefix) = prefix {
+        if name.starts_with("__") && !name.ends_with("__") {
+            return std::borrow::Cow::Owned(format!("_{prefix}{name}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(name)
+}
+
+/// Control-flow context of the statement being validated.
+#[derive(Clone, Copy)]
+struct WalkContext {
+    in_loop: bool,
+    in_function: bool,
+    in_except_star: bool,
+}
+
+impl WalkContext {
+    const MODULE: WalkContext = WalkContext {
+        in_loop: false,
+        in_function: false,
+        in_except_star: false,
+    };
+
+    const FUNCTION: WalkContext = WalkContext {
+        in_loop: false,
+        in_function: true,
+        in_except_star: false,
+    };
+
+    /// A class body is a new, non-function, non-loop context.
+    const CLASS: WalkContext = WalkContext::MODULE;
+}
+
+/// How an expression is being bound.
+#[derive(Clone, Copy)]
+enum TargetUse {
+    Assign,
+    AugAssign,
+    Delete,
+    For,
+    With,
+}
+
+/// What kind of expression CPython names in an "cannot assign/delete to ..."
+/// message, and whether it allows the "here. Maybe you meant ..." suffix.
+fn target_kind(expr: &ast::Expr) -> (&'static str, bool) {
+    match expr {
+        ast::Expr::BoolOp(_) | ast::Expr::BinOp(_) | ast::Expr::UnaryOp(_) => ("expression", true),
+        ast::Expr::NamedExpr(_) => ("named expression", false),
+        ast::Expr::Lambda(_) => ("lambda", false),
+        ast::Expr::IfExp(_) => ("conditional expression", false),
+        ast::Expr::Dict(_) => ("dict literal", true),
+        ast::Expr::Set(_) => ("set display", true),
+        ast::Expr::ListComp(_) => ("list comprehension", true),
+        ast::Expr::SetComp(_) => ("set comprehension", true),
+        ast::Expr::DictComp(_) => ("dict comprehension", true),
+        ast::Expr::GeneratorExp(_) => ("generator expression", false),
+        ast::Expr::Await(_) => ("await expression", true),
+        ast::Expr::Yield(_) | ast::Expr::YieldFrom(_) => ("yield expression", false),
+        ast::Expr::Compare(_) => ("comparison", false),
+        ast::Expr::Call(_) => ("function call", true),
+        ast::Expr::FormattedValue(_) | ast::Expr::JoinedStr(_) => ("f-string expression", true),
+        ast::Expr::Constant(_) => ("literal", true),
+        ast::Expr::Attribute(_) => ("attribute", false),
+        ast::Expr::Subscript(_) => ("subscript", false),
+        ast::Expr::Starred(_) => ("starred expression", false),
+        ast::Expr::Name(_) => ("name", false),
+        ast::Expr::List(_) => ("list", true),
+        ast::Expr::Tuple(_) => ("tuple", true),
+        ast::Expr::Slice(_) => ("slice", true),
+    }
+}
+
+/// CPython's spelling for the constants that cannot be assignment targets.
+fn constant_target_name(value: &ast::Constant) -> Option<&'static str> {
+    match value {
+        ast::Constant::None => Some("None"),
+        ast::Constant::Bool(true) => Some("True"),
+        ast::Constant::Bool(false) => Some("False"),
+        ast::Constant::Ellipsis => Some("ellipsis"),
+        _ => None,
+    }
+}
+
+/// Special name bindings that CPython rejects.
+fn special_name(name: &str) -> Option<&'static str> {
+    match name {
+        "None" => Some("None"),
+        "True" => Some("True"),
+        "False" => Some("False"),
+        "__debug__" => Some("__debug__"),
+        _ => None,
+    }
+}
+
+/// Collects the names a target binds (without crossing attribute/subscript).
+fn collect_target_names(target: &ast::Expr, out: &mut HashSet<String>) {
+    match target {
+        ast::Expr::Name(name) => {
+            out.insert(name.id.to_string());
+        }
+        ast::Expr::Tuple(tuple) => {
+            for element in &tuple.elts {
+                collect_target_names(element, out);
+            }
+        }
+        ast::Expr::List(list) => {
+            for element in &list.elts {
+                collect_target_names(element, out);
+            }
+        }
+        ast::Expr::Starred(starred) => collect_target_names(&starred.value, out),
+        _ => {}
+    }
+}
+
+/// Names bound by an import alias (`import a.b` binds `a`).
+fn alias_binding(alias: &ast::Alias) -> String {
+    match &alias.asname {
+        Some(name) => name.to_string(),
+        None => alias
+            .name
+            .as_str()
+            .split('.')
+            .next()
+            .unwrap_or(alias.name.as_str())
+            .to_string(),
+    }
+}
+
+/// Whether a `def` parameter list binds `name`.
+fn argument_names(args: &ast::Arguments) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for arg in args
+        .posonlyargs
+        .iter()
+        .chain(args.args.iter())
+        .chain(args.kwonlyargs.iter())
+    {
+        names.insert(arg.def.arg.to_string());
+    }
+    if let Some(vararg) = &args.vararg {
+        names.insert(vararg.arg.to_string());
+    }
+    if let Some(kwarg) = &args.kwarg {
+        names.insert(kwarg.arg.to_string());
+    }
+    names
+}
+
+/// Names bound anywhere in a function body (nested scopes excluded). Used to
+/// resolve `nonlocal` declarations.
+fn collect_bindings(body: &[ast::Stmt]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    collect_bindings_into(body, &mut names);
+    names
+}
+
+fn collect_bindings_into(body: &[ast::Stmt], names: &mut HashSet<String>) {
+    for statement in body {
+        match statement {
+            ast::Stmt::FunctionDef(def) => {
+                names.insert(def.name.to_string());
+            }
+            ast::Stmt::AsyncFunctionDef(def) => {
+                names.insert(def.name.to_string());
+            }
+            ast::Stmt::ClassDef(def) => {
+                names.insert(def.name.to_string());
+            }
+            ast::Stmt::Assign(assign) => {
+                for target in &assign.targets {
+                    collect_target_names(target, names);
+                }
+            }
+            ast::Stmt::AugAssign(assign) => collect_target_names(&assign.target, names),
+            ast::Stmt::AnnAssign(assign) => collect_target_names(&assign.target, names),
+            ast::Stmt::For(loop_stmt) => {
+                collect_target_names(&loop_stmt.target, names);
+                collect_bindings_into(&loop_stmt.body, names);
+                collect_bindings_into(&loop_stmt.orelse, names);
+            }
+            ast::Stmt::AsyncFor(loop_stmt) => {
+                collect_target_names(&loop_stmt.target, names);
+                collect_bindings_into(&loop_stmt.body, names);
+                collect_bindings_into(&loop_stmt.orelse, names);
+            }
+            ast::Stmt::While(while_stmt) => {
+                collect_bindings_into(&while_stmt.body, names);
+                collect_bindings_into(&while_stmt.orelse, names);
+            }
+            ast::Stmt::If(if_stmt) => {
+                collect_bindings_into(&if_stmt.body, names);
+                collect_bindings_into(&if_stmt.orelse, names);
+            }
+            ast::Stmt::With(with_stmt) => {
+                for item in &with_stmt.items {
+                    if let Some(target) = &item.optional_vars {
+                        collect_target_names(target, names);
+                    }
+                }
+                collect_bindings_into(&with_stmt.body, names);
+            }
+            ast::Stmt::AsyncWith(with_stmt) => {
+                for item in &with_stmt.items {
+                    if let Some(target) = &item.optional_vars {
+                        collect_target_names(target, names);
+                    }
+                }
+                collect_bindings_into(&with_stmt.body, names);
+            }
+            ast::Stmt::Try(try_stmt) => {
+                collect_bindings_into(&try_stmt.body, names);
+                collect_bindings_into(&try_stmt.orelse, names);
+                collect_bindings_into(&try_stmt.finalbody, names);
+                collect_handler_bindings(&try_stmt.handlers, names);
+            }
+            ast::Stmt::TryStar(try_stmt) => {
+                collect_bindings_into(&try_stmt.body, names);
+                collect_bindings_into(&try_stmt.orelse, names);
+                collect_bindings_into(&try_stmt.finalbody, names);
+                collect_handler_bindings(&try_stmt.handlers, names);
+            }
+            ast::Stmt::Match(match_stmt) => {
+                for case in &match_stmt.cases {
+                    collect_bindings_into(&case.body, names);
+                }
+            }
+            ast::Stmt::Import(import) => {
+                for alias in &import.names {
+                    names.insert(alias_binding(alias));
+                }
+            }
+            ast::Stmt::ImportFrom(import) => {
+                for alias in &import.names {
+                    names.insert(alias_binding(alias));
+                }
+            }
+            ast::Stmt::Delete(delete) => {
+                for target in &delete.targets {
+                    collect_target_names(target, names);
+                }
+            }
+            ast::Stmt::TypeAlias(alias) => {
+                if let ast::Expr::Name(name) = alias.name.as_ref() {
+                    names.insert(name.id.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_handler_bindings(handlers: &[ast::ExceptHandler], names: &mut HashSet<String>) {
+    for handler in handlers {
+        let ast::ExceptHandler::ExceptHandler(handler) = handler;
+        if let Some(name) = &handler.name {
+            names.insert(name.to_string());
+        }
+        collect_bindings_into(&handler.body, names);
+    }
+}
+
+/// The parts of a `def`/`async def` needed by the validator.
+struct FunctionHead<'a> {
+    name: &'a ast::Identifier,
+    range: TextRange,
+    args: &'a ast::Arguments,
+    body: &'a [ast::Stmt],
+    decorators: &'a [ast::Expr],
+    returns: Option<&'a ast::Expr>,
+}
+
+/// The parts of a `try`/`try*` needed by the validator.
+struct TryParts<'a> {
+    body: &'a [ast::Stmt],
+    handlers: &'a [ast::ExceptHandler],
+    orelse: &'a [ast::Stmt],
+    finalbody: &'a [ast::Stmt],
+    except_star: bool,
+}
+
+/// AST validation over one parsed module.
+struct Validator<'a> {
+    source: &'a str,
+}
+
+impl<'a> Validator<'a> {
+    fn validate(&self, module: &ast::Mod) -> Result<(), Issue> {
+        match module {
+            ast::Mod::Module(module) => {
+                let bindings = collect_bindings(&module.body);
+                let mut scope = Scope::new(ScopeKind::Module, HashSet::new(), bindings, None);
+                self.visit_body(&module.body, WalkContext::MODULE, &mut scope)
+            }
+            ast::Mod::Interactive(module) => {
+                let bindings = collect_bindings(&module.body);
+                let mut scope = Scope::new(ScopeKind::Module, HashSet::new(), bindings, None);
+                self.visit_body(&module.body, WalkContext::MODULE, &mut scope)
+            }
+            ast::Mod::Expression(expression) => {
+                let mut scope = Scope::new(ScopeKind::Module, HashSet::new(), HashSet::new(), None);
+                self.visit_expr(&expression.body, WalkContext::MODULE, &mut scope)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn issue_at(&self, message: impl Into<String>, range: TextRange) -> Issue {
+        Issue::syntax(message).at(self.source, range)
+    }
+
+    fn check_target(
+        &self,
+        target: &ast::Expr,
+        usage: TargetUse,
+        top_level: bool,
+    ) -> Result<(), Issue> {
+        match usage {
+            TargetUse::AugAssign => self.check_augmented_target(target),
+            TargetUse::Delete => self.check_delete_target(target, true),
+            TargetUse::Assign => self.check_assign_target(target, top_level),
+            TargetUse::For | TargetUse::With => self.check_assign_target(target, false),
+        }
+    }
+
+    fn check_augmented_target(&self, target: &ast::Expr) -> Result<(), Issue> {
+        match target {
+            ast::Expr::Name(name) => {
+                if let Some(special) = special_name(name.id.as_str()) {
+                    return Err(self.issue_at(format!("cannot assign to {special}"), name.range));
+                }
+                Ok(())
+            }
+            ast::Expr::Attribute(_) | ast::Expr::Subscript(_) => Ok(()),
+            ast::Expr::Constant(constant) => {
+                let kind =
+                    constant_target_name(&constant.value).unwrap_or_else(|| target_kind(target).0);
+                Err(self.issue_at(
+                    format!("'{kind}' is an illegal expression for augmented assignment"),
+                    target.range(),
+                ))
+            }
+            _ => {
+                let (kind, _) = target_kind(target);
+                Err(self.issue_at(
+                    format!("'{kind}' is an illegal expression for augmented assignment"),
+                    target.range(),
+                ))
+            }
+        }
+    }
+
+    fn check_assign_target(&self, target: &ast::Expr, top_level: bool) -> Result<(), Issue> {
+        match target {
+            ast::Expr::Name(name) => {
+                if let Some(special) = special_name(name.id.as_str()) {
+                    return Err(self.issue_at(format!("cannot assign to {special}"), name.range));
+                }
+                Ok(())
+            }
+            ast::Expr::Attribute(_) | ast::Expr::Subscript(_) => Ok(()),
+            ast::Expr::Tuple(tuple) => {
+                for element in &tuple.elts {
+                    self.check_assign_target(element, false)?;
+                }
+                Ok(())
+            }
+            ast::Expr::List(list) => {
+                for element in &list.elts {
+                    self.check_assign_target(element, false)?;
+                }
+                Ok(())
+            }
+            ast::Expr::Starred(starred) => {
+                if top_level {
+                    return Err(self.issue_at(
+                        "starred assignment target must be in a list or tuple",
+                        starred.range,
+                    ));
+                }
+                self.check_assign_target(&starred.value, false)
+            }
+            ast::Expr::Constant(constant) => {
+                let message = match constant_target_name(&constant.value) {
+                    Some(special) => format!("cannot assign to {special}"),
+                    None => {
+                        if top_level {
+                            "cannot assign to literal here. Maybe you meant '==' instead of '='?"
+                                .to_string()
+                        } else {
+                            "cannot assign to literal".to_string()
+                        }
+                    }
+                };
+                Err(self.issue_at(message, constant.range))
+            }
+            ast::Expr::Yield(_) | ast::Expr::YieldFrom(_) => Err(self.issue_at(
+                "assignment to yield expression not possible",
+                target.range(),
+            )),
+            _ => {
+                let (kind, suffix) = target_kind(target);
+                let message = if top_level && suffix {
+                    format!("cannot assign to {kind} here. Maybe you meant '==' instead of '='?")
+                } else {
+                    format!("cannot assign to {kind}")
+                };
+                Err(self.issue_at(message, target.range()))
+            }
+        }
+    }
+
+    fn check_delete_target(&self, target: &ast::Expr, top_level: bool) -> Result<(), Issue> {
+        match target {
+            ast::Expr::Name(name) => {
+                if name.id.as_str() == "__debug__" {
+                    return Err(self.issue_at("cannot delete __debug__", name.range));
+                }
+                Ok(())
+            }
+            ast::Expr::Attribute(_) | ast::Expr::Subscript(_) => Ok(()),
+            ast::Expr::Tuple(tuple) => {
+                for element in &tuple.elts {
+                    self.check_delete_target(element, false)?;
+                }
+                Ok(())
+            }
+            ast::Expr::List(list) => {
+                for element in &list.elts {
+                    self.check_delete_target(element, false)?;
+                }
+                Ok(())
+            }
+            ast::Expr::Starred(starred) => {
+                if top_level {
+                    let start = byte_offset(starred.range.start());
+                    let parenthesized = self.source[..start.min(self.source.len())]
+                        .trim_end()
+                        .ends_with('(');
+                    if parenthesized {
+                        return Err(
+                            self.issue_at("cannot use starred expression here", starred.range)
+                        );
+                    }
+                }
+                Err(self.issue_at("cannot delete starred", starred.range))
+            }
+            ast::Expr::Constant(constant) => {
+                let message = match &constant.value {
+                    ast::Constant::None => "cannot delete None".to_string(),
+                    ast::Constant::Bool(true) => "cannot delete True".to_string(),
+                    ast::Constant::Bool(false) => "cannot delete False".to_string(),
+                    ast::Constant::Ellipsis => "cannot delete ellipsis".to_string(),
+                    _ => "cannot delete literal".to_string(),
+                };
+                Err(self.issue_at(message, constant.range))
+            }
+            ast::Expr::Call(call) => Err(self.issue_at("cannot delete function call", call.range)),
+            _ => {
+                let (kind, _) = target_kind(target);
+                Err(self.issue_at(format!("cannot delete {kind}"), target.range()))
+            }
+        }
+    }
+
+    fn visit_body(
+        &self,
+        body: &[ast::Stmt],
+        context: WalkContext,
+        scope: &mut Scope,
+    ) -> Result<(), Issue> {
+        for statement in body {
+            self.visit_stmt(statement, context, scope)?;
+        }
+        Ok(())
+    }
+
+    fn visit_stmt(
+        &self,
+        statement: &ast::Stmt,
+        context: WalkContext,
+        scope: &mut Scope,
+    ) -> Result<(), Issue> {
+        match statement {
+            ast::Stmt::FunctionDef(def) => self.visit_function(
+                FunctionHead {
+                    name: &def.name,
+                    range: def.range,
+                    args: &def.args,
+                    body: &def.body,
+                    decorators: &def.decorator_list,
+                    returns: def.returns.as_deref(),
+                },
+                context,
+                scope,
+            ),
+            ast::Stmt::AsyncFunctionDef(def) => self.visit_function(
+                FunctionHead {
+                    name: &def.name,
+                    range: def.range,
+                    args: &def.args,
+                    body: &def.body,
+                    decorators: &def.decorator_list,
+                    returns: def.returns.as_deref(),
+                },
+                context,
+                scope,
+            ),
+            ast::Stmt::ClassDef(def) => {
+                if def.name.as_str() == "__debug__" {
+                    return Err(self.issue_at("cannot assign to __debug__", def.range));
+                }
+                for decorator in &def.decorator_list {
+                    self.visit_expr(decorator, context, scope)?;
+                }
+                for base in &def.bases {
+                    self.visit_expr(base, context, scope)?;
+                }
+                for keyword in &def.keywords {
+                    self.visit_expr(&keyword.value, context, scope)?;
+                }
+                scope.assigned.insert(def.name.to_string());
+                let bindings = collect_bindings(&def.body);
+                let mut class_scope =
+                    Scope::new(ScopeKind::Class, HashSet::new(), bindings, Some(scope));
+                class_scope.mangle = class_mangle_prefix(def.name.as_str());
+                self.visit_body(&def.body, WalkContext::CLASS, &mut class_scope)
+            }
+            ast::Stmt::Return(ret) => {
+                if !context.in_function {
+                    return Err(self.issue_at("'return' outside function", ret.range));
+                }
+                if context.in_except_star {
+                    return Err(self.issue_at(
+                        "'break', 'continue' and 'return' cannot appear in an except* block",
+                        ret.range,
+                    ));
+                }
+                if let Some(value) = &ret.value {
+                    self.visit_expr(value, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Stmt::Delete(delete) => {
+                for target in &delete.targets {
+                    self.check_target(target, TargetUse::Delete, false)?;
+                    collect_target_names(target, &mut scope.assigned);
+                }
+                Ok(())
+            }
+            ast::Stmt::Assign(assign) => {
+                for target in &assign.targets {
+                    self.check_target(target, TargetUse::Assign, true)?;
+                    collect_target_names(target, &mut scope.assigned);
+                }
+                self.visit_expr(&assign.value, context, scope)
+            }
+            ast::Stmt::AugAssign(assign) => {
+                self.check_target(&assign.target, TargetUse::AugAssign, true)?;
+                collect_target_names(&assign.target, &mut scope.assigned);
+                self.visit_expr(&assign.value, context, scope)
+            }
+            ast::Stmt::AnnAssign(assign) => {
+                match assign.target.as_ref() {
+                    ast::Expr::Name(name) => {
+                        if let Some(special) = special_name(name.id.as_str()) {
+                            return Err(
+                                self.issue_at(format!("cannot assign to {special}"), name.range)
+                            );
+                        }
+                    }
+                    ast::Expr::Attribute(_) | ast::Expr::Subscript(_) => {}
+                    _ => {
+                        return Err(
+                            self.issue_at("illegal target for annotation", assign.target.range())
+                        )
+                    }
+                }
+                collect_target_names(&assign.target, &mut scope.assigned);
+                self.visit_expr(&assign.annotation, context, scope)?;
+                if let Some(value) = &assign.value {
+                    self.visit_expr(value, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Stmt::For(loop_stmt) => self.visit_for(
+                &loop_stmt.target,
+                &loop_stmt.iter,
+                &loop_stmt.body,
+                &loop_stmt.orelse,
+                context,
+                scope,
+            ),
+            ast::Stmt::AsyncFor(loop_stmt) => self.visit_for(
+                &loop_stmt.target,
+                &loop_stmt.iter,
+                &loop_stmt.body,
+                &loop_stmt.orelse,
+                context,
+                scope,
+            ),
+            ast::Stmt::While(while_stmt) => {
+                self.visit_expr(&while_stmt.test, context, scope)?;
+                let body_context = WalkContext {
+                    in_loop: true,
+                    ..context
+                };
+                self.visit_body(&while_stmt.body, body_context, scope)?;
+                self.visit_body(&while_stmt.orelse, context, scope)
+            }
+            ast::Stmt::If(if_stmt) => {
+                self.visit_expr(&if_stmt.test, context, scope)?;
+                self.visit_body(&if_stmt.body, context, scope)?;
+                self.visit_body(&if_stmt.orelse, context, scope)
+            }
+            ast::Stmt::With(with_stmt) => {
+                self.visit_with(&with_stmt.items, &with_stmt.body, context, scope)
+            }
+            ast::Stmt::AsyncWith(with_stmt) => {
+                self.visit_with(&with_stmt.items, &with_stmt.body, context, scope)
+            }
+            ast::Stmt::Match(match_stmt) => {
+                self.visit_expr(&match_stmt.subject, context, scope)?;
+                for case in &match_stmt.cases {
+                    if let Some(guard) = &case.guard {
+                        self.visit_expr(guard, context, scope)?;
+                    }
+                    self.visit_body(&case.body, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Stmt::Raise(raise_stmt) => {
+                if let Some(exc) = &raise_stmt.exc {
+                    self.visit_expr(exc, context, scope)?;
+                }
+                if let Some(cause) = &raise_stmt.cause {
+                    self.visit_expr(cause, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Stmt::Try(try_stmt) => self.visit_try(
+                TryParts {
+                    body: &try_stmt.body,
+                    handlers: &try_stmt.handlers,
+                    orelse: &try_stmt.orelse,
+                    finalbody: &try_stmt.finalbody,
+                    except_star: false,
+                },
+                context,
+                scope,
+            ),
+            ast::Stmt::TryStar(try_stmt) => self.visit_try(
+                TryParts {
+                    body: &try_stmt.body,
+                    handlers: &try_stmt.handlers,
+                    orelse: &try_stmt.orelse,
+                    finalbody: &try_stmt.finalbody,
+                    except_star: true,
+                },
+                context,
+                scope,
+            ),
+            ast::Stmt::Assert(assert_stmt) => {
+                self.visit_expr(&assert_stmt.test, context, scope)?;
+                if let Some(message) = &assert_stmt.msg {
+                    self.visit_expr(message, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Stmt::Import(import) => {
+                for alias in &import.names {
+                    scope.assigned.insert(alias_binding(alias));
+                }
+                Ok(())
+            }
+            ast::Stmt::ImportFrom(import) => {
+                if import.names.iter().any(|alias| alias.name.as_str() == "*")
+                    && scope.kind != ScopeKind::Module
+                {
+                    return Err(
+                        self.issue_at("import * only allowed at module level", statement.range())
+                    );
+                }
+                for alias in &import.names {
+                    scope.assigned.insert(alias_binding(alias));
+                }
+                Ok(())
+            }
+            ast::Stmt::Global(global) => self.declare_global(global, scope),
+            ast::Stmt::Nonlocal(nonlocal) => self.declare_nonlocal(nonlocal, scope),
+            ast::Stmt::Expr(expr_stmt) => self.visit_expr(&expr_stmt.value, context, scope),
+            ast::Stmt::Pass(_) => Ok(()),
+            ast::Stmt::Break(break_stmt) => {
+                if !context.in_loop {
+                    if context.in_except_star {
+                        return Err(self.issue_at(
+                            "'break', 'continue' and 'return' cannot appear in an except* block",
+                            break_stmt.range,
+                        ));
+                    }
+                    return Err(self.issue_at("'break' outside loop", break_stmt.range));
+                }
+                Ok(())
+            }
+            ast::Stmt::Continue(continue_stmt) => {
+                if !context.in_loop {
+                    if context.in_except_star {
+                        return Err(self.issue_at(
+                            "'break', 'continue' and 'return' cannot appear in an except* block",
+                            continue_stmt.range,
+                        ));
+                    }
+                    return Err(
+                        self.issue_at("'continue' not properly in loop", continue_stmt.range)
+                    );
+                }
+                Ok(())
+            }
+            ast::Stmt::TypeAlias(alias) => self.visit_expr(&alias.value, context, scope),
+        }
+    }
+
+    fn visit_function(
+        &self,
+        head: FunctionHead<'_>,
+        context: WalkContext,
+        scope: &mut Scope,
+    ) -> Result<(), Issue> {
+        let FunctionHead {
+            name,
+            range,
+            args,
+            body,
+            decorators,
+            returns,
+        } = head;
+        if name.as_str() == "__debug__" {
+            return Err(self.issue_at("cannot assign to __debug__", range));
+        }
+        for decorator in decorators {
+            self.visit_expr(decorator, context, scope)?;
+        }
+        self.visit_args(args, context, scope)?;
+        if let Some(returns) = returns {
+            self.visit_expr(returns, context, scope)?;
+        }
+        scope.assigned.insert(name.to_string());
+        let params = argument_names(args);
+        let mut bindings = collect_bindings(body);
+        bindings.extend(params.iter().cloned());
+        let mut function_scope = Scope::new(ScopeKind::Function, params, bindings, Some(scope));
+        self.visit_body(body, WalkContext::FUNCTION, &mut function_scope)
+    }
+
+    fn visit_args(
+        &self,
+        args: &ast::Arguments,
+        context: WalkContext,
+        scope: &mut Scope,
+    ) -> Result<(), Issue> {
+        for arg in args
+            .posonlyargs
+            .iter()
+            .chain(args.args.iter())
+            .chain(args.kwonlyargs.iter())
+        {
+            if let Some(annotation) = &arg.def.annotation {
+                self.visit_expr(annotation, context, scope)?;
+            }
+            if let Some(default) = &arg.default {
+                self.visit_expr(default, context, scope)?;
+            }
+        }
+        for arg in [args.vararg.as_deref(), args.kwarg.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(annotation) = &arg.annotation {
+                self.visit_expr(annotation, context, scope)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_for(
+        &self,
+        target: &ast::Expr,
+        iter: &ast::Expr,
+        body: &[ast::Stmt],
+        orelse: &[ast::Stmt],
+        context: WalkContext,
+        scope: &mut Scope,
+    ) -> Result<(), Issue> {
+        self.check_target(target, TargetUse::For, false)?;
+        collect_target_names(target, &mut scope.assigned);
+        self.visit_expr(iter, context, scope)?;
+        let body_context = WalkContext {
+            in_loop: true,
+            ..context
+        };
+        self.visit_body(body, body_context, scope)?;
+        self.visit_body(orelse, context, scope)
+    }
+
+    fn visit_with(
+        &self,
+        items: &[ast::WithItem],
+        body: &[ast::Stmt],
+        context: WalkContext,
+        scope: &mut Scope,
+    ) -> Result<(), Issue> {
+        for item in items {
+            self.visit_expr(&item.context_expr, context, scope)?;
+            if let Some(target) = &item.optional_vars {
+                self.check_target(target, TargetUse::With, false)?;
+                collect_target_names(target, &mut scope.assigned);
+            }
+        }
+        self.visit_body(body, context, scope)
+    }
+
+    fn visit_try(
+        &self,
+        parts: TryParts<'_>,
+        context: WalkContext,
+        scope: &mut Scope,
+    ) -> Result<(), Issue> {
+        let TryParts {
+            body,
+            handlers,
+            orelse,
+            finalbody,
+            except_star,
+        } = parts;
+        self.visit_body(body, context, scope)?;
+        for handler in handlers {
+            let ast::ExceptHandler::ExceptHandler(handler) = handler;
+            if let Some(type_) = &handler.type_ {
+                self.visit_expr(type_, context, scope)?;
+            }
+            if let Some(name) = &handler.name {
+                scope.assigned.insert(name.to_string());
+            }
+            let handler_context = if except_star {
+                WalkContext {
+                    in_except_star: true,
+                    ..context
+                }
+            } else {
+                context
+            };
+            self.visit_body(&handler.body, handler_context, scope)?;
+        }
+        self.visit_body(orelse, context, scope)?;
+        self.visit_body(finalbody, context, scope)
+    }
+
+    fn declare_global(&self, global: &ast::StmtGlobal, scope: &mut Scope) -> Result<(), Issue> {
+        for name in &global.names {
+            let name = name.as_str();
+            if scope.params.contains(name) {
+                return Err(self.issue_at(
+                    format!("name '{name}' is parameter and global"),
+                    global.range,
+                ));
+            }
+            if scope.nonlocals.contains(name) {
+                return Err(self.issue_at(
+                    format!("name '{name}' is nonlocal and global"),
+                    global.range,
+                ));
+            }
+            if scope.used.contains(name) {
+                return Err(self.issue_at(
+                    format!("name '{name}' is used prior to global declaration"),
+                    global.range,
+                ));
+            }
+            if scope.assigned.contains(name) {
+                return Err(self.issue_at(
+                    format!("name '{name}' is assigned to before global declaration"),
+                    global.range,
+                ));
+            }
+            scope.globals.insert(name.to_string());
+        }
+        Ok(())
+    }
+
+    fn declare_nonlocal(
+        &self,
+        nonlocal: &ast::StmtNonlocal,
+        scope: &mut Scope,
+    ) -> Result<(), Issue> {
+        if scope.kind == ScopeKind::Module {
+            return Err(self.issue_at(
+                "nonlocal declaration not allowed at module level",
+                nonlocal.range,
+            ));
+        }
+        for name in &nonlocal.names {
+            let name = name.as_str();
+            if scope.params.contains(name) {
+                return Err(self.issue_at(
+                    format!("name '{name}' is parameter and nonlocal"),
+                    nonlocal.range,
+                ));
+            }
+            if scope.globals.contains(name) {
+                return Err(self.issue_at(
+                    format!("name '{name}' is nonlocal and global"),
+                    nonlocal.range,
+                ));
+            }
+            if scope.used.contains(name) {
+                return Err(self.issue_at(
+                    format!("name '{name}' is used prior to nonlocal declaration"),
+                    nonlocal.range,
+                ));
+            }
+            if scope.assigned.contains(name) {
+                return Err(self.issue_at(
+                    format!("name '{name}' is assigned to before nonlocal declaration"),
+                    nonlocal.range,
+                ));
+            }
+            let mangled = mangle_private(name, scope.mangle.as_deref());
+            if !scope
+                .enclosing
+                .iter()
+                .any(|bindings| bindings.contains(&*mangled))
+            {
+                return Err(self.issue_at(
+                    format!("no binding for nonlocal '{mangled}' found"),
+                    nonlocal.range,
+                ));
+            }
+            scope.nonlocals.insert(name.to_string());
+        }
+        Ok(())
+    }
+
+    fn visit_expr(
+        &self,
+        expr: &ast::Expr,
+        context: WalkContext,
+        scope: &mut Scope,
+    ) -> Result<(), Issue> {
+        match expr {
+            ast::Expr::BoolOp(expr) => {
+                for value in &expr.values {
+                    self.visit_expr(value, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Expr::NamedExpr(expr) => {
+                self.check_target(&expr.target, TargetUse::Assign, true)?;
+                collect_target_names(&expr.target, &mut scope.assigned);
+                self.visit_expr(&expr.value, context, scope)
+            }
+            ast::Expr::BinOp(expr) => {
+                self.visit_expr(&expr.left, context, scope)?;
+                self.visit_expr(&expr.right, context, scope)
+            }
+            ast::Expr::UnaryOp(expr) => self.visit_expr(&expr.operand, context, scope),
+            ast::Expr::Lambda(expr) => {
+                self.visit_args(&expr.args, context, scope)?;
+                let params = argument_names(&expr.args);
+                let mut lambda_scope =
+                    Scope::new(ScopeKind::Function, params.clone(), params, Some(scope));
+                self.visit_expr(&expr.body, WalkContext::FUNCTION, &mut lambda_scope)
+            }
+            ast::Expr::IfExp(expr) => {
+                self.visit_expr(&expr.test, context, scope)?;
+                self.visit_expr(&expr.body, context, scope)?;
+                self.visit_expr(&expr.orelse, context, scope)
+            }
+            ast::Expr::Dict(expr) => {
+                for key in expr.keys.iter().flatten() {
+                    self.visit_expr(key, context, scope)?;
+                }
+                for value in &expr.values {
+                    self.visit_expr(value, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Expr::Set(expr) => {
+                for element in &expr.elts {
+                    self.visit_expr(element, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Expr::ListComp(expr) => {
+                self.visit_comprehension(&expr.generators, &[&expr.elt], context, scope)
+            }
+            ast::Expr::SetComp(expr) => {
+                self.visit_comprehension(&expr.generators, &[&expr.elt], context, scope)
+            }
+            ast::Expr::DictComp(expr) => self.visit_comprehension(
+                &expr.generators,
+                &[&expr.key, &expr.value],
+                context,
+                scope,
+            ),
+            ast::Expr::GeneratorExp(expr) => {
+                self.visit_comprehension(&expr.generators, &[&expr.elt], context, scope)
+            }
+            ast::Expr::Await(expr) => self.visit_expr(&expr.value, context, scope),
+            ast::Expr::Yield(expr) => {
+                if !context.in_function {
+                    return Err(self.issue_at("'yield' outside function", expr.range));
+                }
+                if let Some(value) = &expr.value {
+                    self.visit_expr(value, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Expr::YieldFrom(expr) => {
+                if !context.in_function {
+                    return Err(self.issue_at("'yield' outside function", expr.range));
+                }
+                self.visit_expr(&expr.value, context, scope)
+            }
+            ast::Expr::Compare(expr) => {
+                self.visit_expr(&expr.left, context, scope)?;
+                for comparator in &expr.comparators {
+                    self.visit_expr(comparator, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Expr::Call(expr) => {
+                self.check_generator_argument(expr)?;
+                self.visit_expr(&expr.func, context, scope)?;
+                for arg in &expr.args {
+                    self.visit_expr(arg, context, scope)?;
+                }
+                for keyword in &expr.keywords {
+                    self.visit_expr(&keyword.value, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Expr::FormattedValue(expr) => {
+                self.visit_expr(&expr.value, context, scope)?;
+                if let Some(spec) = &expr.format_spec {
+                    self.visit_expr(spec, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Expr::JoinedStr(expr) => {
+                for value in &expr.values {
+                    self.visit_expr(value, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Expr::Constant(_) => Ok(()),
+            ast::Expr::Attribute(expr) => self.visit_expr(&expr.value, context, scope),
+            ast::Expr::Subscript(expr) => {
+                self.visit_expr(&expr.value, context, scope)?;
+                self.visit_expr(&expr.slice, context, scope)
+            }
+            ast::Expr::Starred(expr) => self.visit_expr(&expr.value, context, scope),
+            ast::Expr::Name(expr) => {
+                if matches!(expr.ctx, ast::ExprContext::Load) {
+                    scope.used.insert(expr.id.to_string());
+                }
+                Ok(())
+            }
+            ast::Expr::List(expr) => {
+                for element in &expr.elts {
+                    self.visit_expr(element, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Expr::Tuple(expr) => {
+                for element in &expr.elts {
+                    self.visit_expr(element, context, scope)?;
+                }
+                Ok(())
+            }
+            ast::Expr::Slice(expr) => {
+                for bound in [&expr.lower, &expr.upper, &expr.step].into_iter().flatten() {
+                    self.visit_expr(bound, context, scope)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Visits a comprehension. The outermost iterable is evaluated in the
+    /// enclosing scope (its uses count there); everything else lives in the
+    /// comprehension's own scope, so its names do not leak into declaration
+    /// checks.
+    fn visit_comprehension(
+        &self,
+        generators: &[ast::Comprehension],
+        bodies: &[&ast::Expr],
+        context: WalkContext,
+        scope: &mut Scope,
+    ) -> Result<(), Issue> {
+        let mut comprehension_scope = Scope::new(
+            ScopeKind::Function,
+            HashSet::new(),
+            HashSet::new(),
+            Some(scope),
+        );
+        for (index, generator) in generators.iter().enumerate() {
+            self.check_target(&generator.target, TargetUse::For, false)?;
+            if index == 0 {
+                self.visit_expr(&generator.iter, context, scope)?;
+            } else {
+                self.visit_expr(&generator.iter, context, &mut comprehension_scope)?;
+            }
+            for condition in &generator.ifs {
+                self.visit_expr(condition, context, &mut comprehension_scope)?;
+            }
+        }
+        for body in bodies {
+            self.visit_expr(body, context, &mut comprehension_scope)?;
+        }
+        Ok(())
+    }
+
+    /// CPython requires a generator expression used as a call argument to be
+    /// parenthesized unless it is the sole argument.
+    fn check_generator_argument(&self, call: &ast::ExprCall) -> Result<(), Issue> {
+        if call.args.len() == 1 && call.keywords.is_empty() {
+            return Ok(());
+        }
+        for argument in &call.args {
+            if let ast::Expr::GeneratorExp(generator) = argument {
+                let start = byte_offset(generator.range.start());
+                let parenthesized = self.source[..start.min(self.source.len())]
+                    .trim_end()
+                    .ends_with('(');
+                if !parenthesized {
+                    return Err(self.issue_at(
+                        "Generator expression must be parenthesized",
+                        generator.range,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Raises an `Issue` with the source-position keywords CPython's
+/// `SyntaxError` exposes.
+fn raise_issue(issue: &Issue, filename: &str) -> i64 {
+    let roots = heap::root_values(&[]);
+    let mut keywords: Vec<(String, i64)> = Vec::with_capacity(6);
+    let mut push_value = |name: &str, item: i64| {
+        heap::root_values(std::slice::from_ref(&item));
+        keywords.push((name.to_string(), item));
+    };
+    let filename_value = value::str_alloc(filename.to_string());
+    push_value("filename", filename_value);
+    let line_value = int_value(issue.line as i64);
+    push_value("lineno", line_value);
+    if let Some(offset) = issue.offset {
+        let offset_value = int_value(offset as i64);
+        push_value("offset", offset_value);
+    }
+    if let Some(end_line) = issue.end_line {
+        let end_line_value = int_value(end_line as i64);
+        push_value("end_lineno", end_line_value);
+    }
+    if let Some(end_offset) = issue.end_offset {
+        let end_offset_value = int_value(end_offset as i64);
+        push_value("end_offset", end_offset_value);
+    }
+    if let Some(text) = &issue.text {
+        let text_value = value::str_alloc(text.clone());
+        push_value("text", text_value);
+    }
+    let message = issue.message.clone();
+    let exception =
+        exc::exception_value_with_keywords(issue.tag, &message, vec![message.clone()], keywords);
+    heap::release_roots(roots);
+    exc::raise_value(exception)
+}
+
+/// `__future__.CO_FUTURE_BARRY_AS_BDFL`.
+const CO_FUTURE_BARRY_AS_BDFL: i64 = 0x0040_0000;
+
+/// Parses `text` and applies the CPython-compatible source checks.
+fn parse_checked(
+    text: &str,
+    mode: UnitMode,
+    filename: &str,
+    barry_flag: bool,
+) -> Result<ast::Mod, Issue> {
+    let barry = barry_flag || source_enables_barry(text);
+    if barry {
+        // With Barry as BDFL the spellings swap: `!=` is rejected and `<>` is
+        // parsed as `!=`. The rewrite keeps byte offsets stable.
+        let (_, not_equals) = code_operator_positions(text);
+        if let Some(position) = not_equals.first().copied() {
+            return Err(operator_issue(
+                text,
+                position,
+                "with Barry as BDFL, use '<>' instead of '!='",
+            ));
+        }
+        if let Some(rewritten) = rewrite_diamond_operators(text) {
+            let module = parse_with_repair(&rewritten, mode, filename)
+                .map_err(|error| parse_issue(text, &error))?;
+            Validator { source: text }.validate(&module)?;
+            return Ok(module);
+        }
+    }
+    let module =
+        parse_with_repair(text, mode, filename).map_err(|error| parse_issue(text, &error))?;
+    Validator { source: text }.validate(&module)?;
+    Ok(module)
+}
+
+/// Parses `text`, retrying once with blank-line continuations repaired.
+///
+/// CPython accepts an empty physical line directly after a line-continuation
+/// backslash; this lexer emits a spurious logical newline for it. Replacing
+/// that backslash with a space is equivalent (the continued line contains
+/// only whitespace) and keeps every byte offset stable.
+fn parse_with_repair(text: &str, mode: UnitMode, filename: &str) -> Result<ast::Mod, ParseError> {
+    match parse(text, parse_mode(mode), filename) {
+        Ok(module) => Ok(module),
+        Err(error) => match repair_blank_continuations(text) {
+            Some(repaired) => parse(&repaired, parse_mode(mode), filename),
+            None => Err(error),
+        },
+    }
+}
+
+/// Rewrites a code-level trailing `\` whose following physical line is blank.
+fn repair_blank_continuations(text: &str) -> Option<String> {
+    let positions = code_backslash_positions(text);
+    let mut repaired: Option<String> = None;
+    for position in positions {
+        let rest = &text[position + 1..];
+        let Some(newline) = rest.find('\n') else {
+            continue;
+        };
+        if !rest[..newline].trim().is_empty() {
+            continue;
+        }
+        let next_start = position + 1 + newline + 1;
+        let next_end = text[next_start..]
+            .find('\n')
+            .map_or(text.len(), |index| next_start + index);
+        if !text[next_start..next_end].trim().is_empty() {
+            continue;
+        }
+        let output = repaired.get_or_insert_with(|| text.to_string());
+        output.replace_range(position..position + 1, " ");
+    }
+    repaired
+}
+
+/// Code-level backslashes (those outside strings and comments).
+fn code_backslash_positions(text: &str) -> Vec<usize> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut positions = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let (offset, ch) = chars[index];
+        if ch == '#' {
+            while index < chars.len() && chars[index].1 != '\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            let triple =
+                index + 2 < chars.len() && chars[index + 1].1 == ch && chars[index + 2].1 == ch;
+            if triple {
+                index += 3;
+                while index < chars.len() {
+                    if chars[index].1 == '\\' {
+                        index += 2;
+                    } else if chars[index].1 == ch
+                        && index + 2 < chars.len()
+                        && chars[index + 1].1 == ch
+                        && chars[index + 2].1 == ch
+                    {
+                        index += 3;
+                        break;
+                    } else {
+                        index += 1;
+                    }
+                }
+            } else {
+                index += 1;
+                while index < chars.len() {
+                    if chars[index].1 == '\\' {
+                        index += 2;
+                    } else if chars[index].1 == ch {
+                        index += 1;
+                        break;
+                    } else if chars[index].1 == '\n' {
+                        break;
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        if ch == '\\' {
+            positions.push(offset);
+            index += 1;
+        }
+        index += 1;
+    }
+    positions
+}
+
+/// Whether `text` starts with an active `from __future__ import
+/// barry_as_FLUFL` (a relative `from .__future__` does not count).
+fn source_enables_barry(text: &str) -> bool {
+    if !text.contains("barry_as_FLUFL") {
+        return false;
+    }
+    let mut stage = 0u8;
+    for token in rustpython_parser::lexer::lex(text, Mode::Module) {
+        let Ok((token, _)) = token else {
+            continue;
+        };
+        match stage {
+            0 => {
+                if matches!(&token, rustpython_parser::Tok::From) {
+                    stage = 1;
+                }
+            }
+            1 => match &token {
+                rustpython_parser::Tok::Name { name } if name.as_str() == "__future__" => {
+                    stage = 2;
+                }
+                rustpython_parser::Tok::From => stage = 1,
+                _ => stage = 0,
+            },
+            2 => {
+                if matches!(&token, rustpython_parser::Tok::Import) {
+                    stage = 3;
+                } else {
+                    stage = 0;
+                }
+            }
+            _ => match &token {
+                rustpython_parser::Tok::Name { name } if name.as_str() == "barry_as_FLUFL" => {
+                    return true;
+                }
+                rustpython_parser::Tok::From => stage = 1,
+                rustpython_parser::Tok::Newline | rustpython_parser::Tok::Semi => stage = 0,
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
+/// Code-level `<>` and `!=` occurrences (strings and comments skipped).
+fn code_operator_positions(text: &str) -> (Vec<usize>, Vec<usize>) {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut diamonds = Vec::new();
+    let mut not_equals = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let (offset, ch) = chars[index];
+        if ch == '#' {
+            while index < chars.len() && chars[index].1 != '\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            let triple =
+                index + 2 < chars.len() && chars[index + 1].1 == ch && chars[index + 2].1 == ch;
+            if triple {
+                index += 3;
+                while index < chars.len() {
+                    if chars[index].1 == '\\' {
+                        index += 2;
+                    } else if chars[index].1 == ch
+                        && index + 2 < chars.len()
+                        && chars[index + 1].1 == ch
+                        && chars[index + 2].1 == ch
+                    {
+                        index += 3;
+                        break;
+                    } else {
+                        index += 1;
+                    }
+                }
+            } else {
+                index += 1;
+                while index < chars.len() {
+                    if chars[index].1 == '\\' {
+                        index += 2;
+                    } else if chars[index].1 == ch {
+                        index += 1;
+                        break;
+                    } else if chars[index].1 == '\n' {
+                        break;
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        if ch == '<'
+            && index + 1 < chars.len()
+            && chars[index + 1].1 == '>'
+            && chars[index + 1].0 == offset + 1
+        {
+            diamonds.push(offset);
+            index += 2;
+            continue;
+        }
+        if ch == '!'
+            && index + 1 < chars.len()
+            && chars[index + 1].1 == '='
+            && chars[index + 1].0 == offset + 1
+        {
+            not_equals.push(offset);
+            index += 2;
+            continue;
+        }
+        if ch == '\\' {
+            index += 1;
+        }
+        index += 1;
+    }
+    (diamonds, not_equals)
+}
+
+fn rewrite_diamond_operators(text: &str) -> Option<String> {
+    let (diamonds, _) = code_operator_positions(text);
+    if diamonds.is_empty() {
+        return None;
+    }
+    let mut rewritten = text.to_string();
+    for position in diamonds {
+        rewritten.replace_range(position..position + 2, "!=");
+    }
+    Some(rewritten)
+}
+
+fn operator_issue(text: &str, position: usize, message: &str) -> Issue {
+    let (line, column) = line_column_of(text, position);
+    let mut issue = Issue::syntax(message);
+    issue.line = line;
+    issue.offset = Some(column);
+    issue.end_line = Some(line);
+    issue.end_offset = Some(column + 2);
+    issue.text = source_line_text(text, line);
+    issue
+}
+
+/// Translates a parser error into CPython's message and position.
+fn parse_issue(text: &str, error: &ParseError) -> Issue {
+    let (line, column) = line_column_of(text, byte_offset(error.offset));
+    // The grammar rejects a mixture of `except` and `except*` on one `try`
+    // before the AST exists, so describe that rejection explicitly.
+    if let Some(mixed) = mixed_except_issue(text) {
+        if mixed.line == line {
+            return mixed;
+        }
+    }
+    if let Some(target) = bad_except_target(text, line) {
+        return target;
+    }
+    let mut issue = match &error.error {
+        ParseErrorType::Lexical(lexical) => lexical_issue(text, lexical),
+        ParseErrorType::UnrecognizedToken(token, expected) => {
+            if let Some(diamond) = diamond_issue(text, error.offset) {
+                return diamond;
+            }
+            if expected.as_deref() == Some(":") {
+                Issue::syntax("expected ':'")
+            } else if token_is_control(token) {
+                Issue::syntax(format!("invalid non-printable character {token}"))
+            } else {
+                Issue::syntax(error.error.to_string())
+            }
+        }
+        ParseErrorType::Eof => eof_issue(text),
+        _ => Issue::syntax(error.error.to_string()),
+    };
+    if issue.offset.is_none() {
+        issue.line = line;
+        issue.offset = Some(column);
+    }
+    if issue.text.is_none() {
+        issue.text = source_line_text(text, issue.line);
+    }
+    if error.error.is_tab_error() {
+        issue.tag = ExcKind::TabError.tag();
+    } else if error.error.is_indentation_error() {
+        issue.tag = ExcKind::IndentationError.tag();
+    }
+    issue
+}
+
+fn token_is_control(token: &rustpython_parser::Tok) -> bool {
+    let rendered = token.to_string();
+    rendered.contains("\\u{") || rendered.chars().any(|c| c.is_control())
+}
+
+fn lexical_issue(text: &str, error: &LexicalErrorType) -> Issue {
+    match error {
+        LexicalErrorType::StringError => unterminated_string_issue(text),
+        LexicalErrorType::Eof => eof_issue(text),
+        LexicalErrorType::NestingError => bracket_issue(text),
+        LexicalErrorType::IndentationError => Issue::indentation(error.to_string()),
+        LexicalErrorType::TabError => Issue {
+            tag: ExcKind::TabError.tag(),
+            ..Issue::syntax(error.to_string())
+        },
+        LexicalErrorType::TabsAfterSpaces => Issue {
+            tag: ExcKind::TabError.tag(),
+            ..Issue::syntax(error.to_string())
+        },
+        LexicalErrorType::UnrecognizedToken { tok } if !tok.is_ascii_graphic() => Issue::syntax(
+            format!("invalid non-printable character U+{:04X}", *tok as u32),
+        ),
+        _ => Issue::syntax(error.to_string()),
+    }
+}
+
+/// Finds the unmatched opening bracket (`Eof`) or a mismatched/unmatched
+/// closing bracket. String and comment contents are skipped.
+fn bracket_issue(text: &str) -> Issue {
+    let scan = scan_delimiters(text);
+    if let Some((close, open)) = scan.mismatch {
+        return Issue::syntax(format!(
+            "parenthesis '{close}' does not match opening parenthesis '{open}'"
+        ));
+    }
+    if let Some(open) = scan.open {
+        return Issue::syntax(format!("'{open}' was never closed"));
+    }
+    if let Some(close) = scan.unmatched_close {
+        return Issue::syntax(format!("unmatched '{close}'"));
+    }
+    Issue::syntax("unexpected EOF while parsing")
+}
+
+fn eof_issue(text: &str) -> Issue {
+    let scan = scan_delimiters(text);
+    if scan.mismatch.is_some() || scan.unmatched_close.is_some() {
+        return bracket_issue(text);
+    }
+    if let Some(open) = scan.open {
+        return Issue::syntax(format!("'{open}' was never closed"));
+    }
+    if let Some((_, line)) = scan.unclosed_triple {
+        return Issue::syntax(format!(
+            "unterminated triple-quoted string literal (detected at line {line})"
+        ));
+    }
+    if let Some((_, line)) = scan.unclosed_single {
+        return Issue::syntax(format!(
+            "unterminated string literal (detected at line {line})"
+        ));
+    }
+    Issue::syntax("unexpected EOF while parsing")
+}
+
+fn unterminated_string_issue(text: &str) -> Issue {
+    let scan = scan_delimiters(text);
+    let line = match scan.unclosed_single {
+        Some((_, line)) => line,
+        None => 1 + text.matches('\n').count(),
+    };
+    let escaped = text.trim_end().ends_with("\\'") || text.trim_end().ends_with("\\\"");
+    let mut message = format!("unterminated string literal (detected at line {line})");
+    if escaped {
+        message.push_str("; perhaps you escaped the end quote");
+    }
+    Issue::syntax(message)
+}
+
+#[derive(Default)]
+struct DelimiterScan {
+    open: Option<char>,
+    mismatch: Option<(char, char)>,
+    unmatched_close: Option<char>,
+    unclosed_triple: Option<(char, usize)>,
+    unclosed_single: Option<(char, usize)>,
+}
+
+/// Lightweight delimiter scan used to describe lexical bracket/string errors.
+fn scan_delimiters(text: &str) -> DelimiterScan {
+    let chars: Vec<char> = text.chars().collect();
+    let line_of = |start: usize| 1 + chars[..start].iter().filter(|&&c| c == '\n').count();
+    let mut scan = DelimiterScan::default();
+    let mut stack: Vec<char> = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '#' {
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            let triple =
+                index + 2 < chars.len() && chars[index + 1] == ch && chars[index + 2] == ch;
+            let start = index;
+            if triple {
+                index += 3;
+                let mut closed = false;
+                while index < chars.len() {
+                    if chars[index] == '\\' {
+                        index += 2;
+                    } else if chars[index] == ch
+                        && index + 2 < chars.len()
+                        && chars[index + 1] == ch
+                        && chars[index + 2] == ch
+                    {
+                        index += 3;
+                        closed = true;
+                        break;
+                    } else {
+                        index += 1;
+                    }
+                }
+                if !closed {
+                    scan.unclosed_triple = Some((ch, line_of(start)));
+                    break;
+                }
+            } else {
+                index += 1;
+                let mut closed = false;
+                while index < chars.len() {
+                    if chars[index] == '\\' {
+                        index += 2;
+                    } else if chars[index] == ch {
+                        index += 1;
+                        closed = true;
+                        break;
+                    } else if chars[index] == '\n' {
+                        break;
+                    } else {
+                        index += 1;
+                    }
+                }
+                if !closed {
+                    scan.unclosed_single = Some((ch, line_of(start)));
+                    break;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '(' | '[' | '{' => stack.push(ch),
+            ')' | ']' | '}' => {
+                let expected = match ch {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                match stack.pop() {
+                    Some(open) if open == expected => {}
+                    Some(open) => {
+                        scan.mismatch = Some((ch, open));
+                        return scan;
+                    }
+                    None => {
+                        scan.unmatched_close = Some(ch);
+                        return scan;
+                    }
+                }
+            }
+            '\\' => index += 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    scan.open = stack.last().copied();
+    scan
+}
+
+fn diamond_issue(text: &str, offset: rustpython_parser::text_size::TextSize) -> Option<Issue> {
+    let position = byte_offset(offset);
+    let line_start = line_start_of(text, position);
+    let line_end = text[line_start..]
+        .find('\n')
+        .map_or(text.len(), |index| line_start + index);
+    let line = &text[line_start..line_end];
+    let diamond = line.find("<>")?;
+    let start = line_start + diamond;
+    let (line_number, column) = line_column_of(text, start);
+    let mut issue = Issue::syntax("invalid syntax. Maybe you meant '!=' instead of '<>'?");
+    issue.line = line_number;
+    issue.offset = Some(column);
+    issue.end_line = Some(line_number);
+    issue.end_offset = Some(column + 2);
+    issue.text = source_line_text(text, line_number);
+    Some(issue)
+}
+
+/// Detects `except <expr> as <target>` where the target is not an identifier.
+fn bad_except_target(text: &str, line_number: usize) -> Option<Issue> {
+    let line = text.lines().nth(line_number.saturating_sub(1))?;
+    let trimmed = line.trim_start();
+    let star = trimmed.starts_with("except*")
+        || trimmed.starts_with("except *")
+        || trimmed.starts_with("except\t*");
+    if !trimmed.starts_with("except") {
+        return None;
+    }
+    let as_position = trimmed.find(" as ")?;
+    let target_text = trimmed[as_position + 4..].trim_start();
+    let target_text = target_text
+        .split(':')
+        .next()
+        .unwrap_or(target_text)
+        .trim_end();
+    if target_text.is_empty() || is_identifier(target_text) {
+        return None;
+    }
+    let kind = if target_text.contains('.') && !target_text.starts_with('(') {
+        "attribute"
+    } else if target_text.contains('[') && !target_text.starts_with('(') {
+        "subscript"
+    } else if target_text.starts_with('(') {
+        "tuple"
+    } else if target_text.starts_with('[') {
+        "list"
+    } else if target_text.starts_with('{') {
+        "dict display"
+    } else if target_text.starts_with('*') {
+        "starred expression"
+    } else {
+        "literal"
+    };
+    let indent = line.len() - trimmed.len();
+    let target_start = indent
+        + as_position
+        + 4
+        + (trimmed[as_position + 4..].len() - trimmed[as_position + 4..].trim_start().len());
+    let mut issue = Issue::syntax(format!(
+        "cannot use except{} statement with {kind}",
+        if star { "*" } else { "" }
+    ));
+    issue.line = line_number;
+    issue.offset = Some(target_start + 1);
+    issue.end_line = Some(line_number);
+    issue.end_offset = Some(target_start + target_text.len() + 1);
+    issue.text = source_line_text(text, line_number);
+    Some(issue)
+}
+
+fn is_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if first == '_' || first.is_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch == '_' || ch.is_alphanumeric())
+}
+
+/// Detects a `try` statement mixing plain `except` and `except*` clauses.
+/// Only consulted after a parse error (the grammar rejects the combination).
+fn mixed_except_issue(text: &str) -> Option<Issue> {
+    if !text.contains("except*") {
+        return None;
+    }
+    let mut handlers: HashMap<usize, (usize, bool)> = HashMap::new();
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if trimmed.starts_with("try") && trimmed[3..].trim_start().starts_with(':') {
+            handlers.retain(|&key, _| key < indent);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("except") {
+            let star = rest.trim_start().starts_with('*');
+            if let Some(&(_, previous_star)) = handlers.get(&indent) {
+                if previous_star != star {
+                    let keyword_len = if star {
+                        trimmed.find('*').map_or(7, |position| position + 1)
+                    } else {
+                        6
+                    };
+                    let mut issue =
+                        Issue::syntax("cannot have both 'except' and 'except*' on the same 'try'");
+                    issue.line = index + 1;
+                    issue.offset = Some(indent + 1);
+                    issue.end_line = Some(index + 1);
+                    issue.end_offset = Some(indent + keyword_len + 1);
+                    issue.text = source_line_text(text, index + 1);
+                    return Some(issue);
+                }
+            }
+            handlers.insert(indent, (index, star));
+        } else if indent == 0 {
+            handlers.clear();
+        }
+    }
+    None
 }
 
 fn module_label(globals: i64) -> String {
@@ -2513,13 +4486,11 @@ fn run_source(
     locals_ns: i64,
     mirror: Option<String>,
 ) -> EvalResult {
-    let module = match parse(text, parse_mode(mode), filename) {
+    let module = match parse_checked(text, mode, filename, false) {
         Ok(module) => module,
-        Err(error) => {
-            let line = line_of_offset(text, error.offset);
-            return Err(raise_syntax(&format!(
-                "invalid syntax ({filename}, line {line})"
-            )));
+        Err(issue) => {
+            raise_issue(&issue, filename);
+            return Err(Flow::Raise);
         }
     };
     let unit = Unit {
@@ -2655,15 +4626,10 @@ pub(crate) fn builtin_compile(args: &[i64]) -> i64 {
             );
         }
     }
-    let module = match parse(&text, parse_mode(mode), filename) {
+    let barry_flag = flags & CO_FUTURE_BARRY_AS_BDFL != 0;
+    let module = match parse_checked(&text, mode, filename, barry_flag) {
         Ok(module) => module,
-        Err(error) => {
-            let line = line_of_offset(&text, error.offset);
-            return exc::raise_with_message(
-                ExcKind::SyntaxError.tag(),
-                &format!("invalid syntax ({filename}, line {line})"),
-            );
-        }
+        Err(issue) => return raise_issue(&issue, filename),
     };
     store_unit(Unit {
         source: text.clone(),
@@ -2772,5 +4738,200 @@ pub(crate) fn builtin_eval(args: &[i64]) -> i64 {
     match result {
         Ok(item) | Err(Flow::Return(item)) => item,
         Err(_) => value::NONE,
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    fn rejection(source: &str) -> Issue {
+        parse_checked(source, UnitMode::Exec, "<test>", false)
+            .expect_err("source should be rejected")
+    }
+
+    fn accepts(source: &str) {
+        parse_checked(source, UnitMode::Exec, "<test>", false).expect("source should compile");
+    }
+
+    #[test]
+    fn augmented_assignment_rejects_containers() {
+        let issue = rejection("x, b += 3");
+        assert_eq!(
+            issue.message,
+            "'tuple' is an illegal expression for augmented assignment"
+        );
+        let issue = rejection("[a, b] += 1, 2");
+        assert_eq!(
+            issue.message,
+            "'list' is an illegal expression for augmented assignment"
+        );
+    }
+
+    #[test]
+    fn assignment_rejects_comprehensions() {
+        let source = "{x: y for y, x in ((1, 2), (3, 4))} = 5";
+        assert!(rejection(source)
+            .message
+            .starts_with("cannot assign to dict comprehension"));
+        let source = "{x: y for y, x in ((1, 2), (3, 4))} += 5";
+        assert_eq!(
+            rejection(source).message,
+            "'dict comprehension' is an illegal expression for augmented assignment"
+        );
+    }
+
+    #[test]
+    fn with_statement_rejects_none_targets() {
+        for source in [
+            "with x as None: pass",
+            "with x as (a, None): pass",
+            "with x as (None,): pass",
+        ] {
+            assert_eq!(rejection(source).message, "cannot assign to None");
+        }
+    }
+
+    #[test]
+    fn except_star_rejects_loop_control() {
+        let message = "'break', 'continue' and 'return' cannot appear in an except* block";
+        for source in [
+            "try:\n pass\nexcept* Exception:\n break\n",
+            "try:\n pass\nexcept* Exception:\n continue\n",
+            "def f():\n try:\n  pass\n except* Exception:\n  return\n",
+        ] {
+            assert_eq!(rejection(source).message, message);
+        }
+        accepts("try:\n pass\nexcept* Exception:\n pass\n");
+    }
+
+    #[test]
+    fn except_forms_cannot_be_mixed() {
+        let issue = rejection("try: pass\nexcept ValueError: pass\nexcept* TypeError: pass");
+        assert_eq!(
+            issue.message,
+            "cannot have both 'except' and 'except*' on the same 'try'"
+        );
+        assert_eq!(issue.line, 3);
+        assert_eq!(issue.offset, Some(1));
+        assert_eq!(issue.end_offset, Some(8));
+    }
+
+    #[test]
+    fn except_target_must_be_a_name() {
+        let issue = rejection("try:\n pass\nexcept ValueError as obj.attr:\n pass\n");
+        assert_eq!(issue.message, "cannot use except statement with attribute");
+    }
+
+    #[test]
+    fn invalid_assignment_and_delete_targets() {
+        assert!(rejection("foo() = 1")
+            .message
+            .starts_with("cannot assign to function call"));
+        assert_eq!(rejection("del ...").message, "cannot delete ellipsis");
+        assert_eq!(rejection("del f()").message, "cannot delete function call");
+        assert_eq!(
+            rejection("del __debug__").message,
+            "cannot delete __debug__"
+        );
+        assert_eq!(rejection("None = 1").message, "cannot assign to None");
+    }
+
+    #[test]
+    fn loop_control_outside_loop() {
+        assert_eq!(rejection("break").message, "'break' outside loop");
+        assert_eq!(
+            rejection("class C:\n  if 0: continue").message,
+            "'continue' not properly in loop"
+        );
+        assert_eq!(rejection("return 1").message, "'return' outside function");
+    }
+
+    #[test]
+    fn import_star_is_module_only() {
+        assert_eq!(
+            rejection("def f():\n from sys import *\n").message,
+            "import * only allowed at module level"
+        );
+        accepts("from sys import *\n");
+    }
+
+    #[test]
+    fn declarations_are_checked() {
+        assert_eq!(
+            rejection("def f():\n print(x)\n global x\n").message,
+            "name 'x' is used prior to global declaration"
+        );
+        assert_eq!(
+            rejection("def f(x):\n global x\n").message,
+            "name 'x' is parameter and global"
+        );
+        assert_eq!(
+            rejection("def f(x):\n nonlocal x\n").message,
+            "name 'x' is parameter and nonlocal"
+        );
+        assert_eq!(
+            rejection("nonlocal x\n").message,
+            "nonlocal declaration not allowed at module level"
+        );
+        assert_eq!(
+            rejection("def f():\n nonlocal x\n").message,
+            "no binding for nonlocal 'x' found"
+        );
+    }
+
+    #[test]
+    fn valid_source_still_compiles() {
+        accepts("x = 1\ny = x + 2\n");
+        accepts("for i in range(3):\n break\n");
+        accepts("def f(a, *args, **kwargs):\n return a\n");
+        accepts("with open('x') as handle:\n pass\n");
+    }
+
+    #[test]
+    fn barry_swaps_the_inequality_operator() {
+        let issue = parse_checked("2 != 3", UnitMode::Exec, "<test>", true)
+            .expect_err("barry mode rejects !=");
+        assert_eq!(
+            issue.message,
+            "with Barry as BDFL, use '<>' instead of '!='"
+        );
+        assert_eq!(issue.line, 1);
+        assert_eq!(issue.offset, Some(3));
+        assert_eq!(issue.end_offset, Some(5));
+
+        parse_checked("2 <> 3", UnitMode::Exec, "<test>", true).expect("barry mode accepts <>");
+        parse_checked(
+            "from __future__ import barry_as_FLUFL\n2 <> 3",
+            UnitMode::Exec,
+            "<test>",
+            false,
+        )
+        .expect("future import enables barry mode");
+
+        let issue = rejection("2 <> 3");
+        assert_eq!(
+            issue.message,
+            "invalid syntax. Maybe you meant '!=' instead of '<>'?"
+        );
+        assert_eq!(issue.offset, Some(3));
+        assert_eq!(issue.end_offset, Some(5));
+    }
+
+    #[test]
+    fn barry_ignores_operators_in_literals() {
+        accepts("s = 'a != b <> c'\n");
+        parse_checked(
+            "from __future__ import barry_as_FLUFL\ns = 'a != b'\n",
+            UnitMode::Exec,
+            "<test>",
+            false,
+        )
+        .expect("operator text inside a string is not a token");
+    }
+
+    #[test]
+    fn blank_line_after_line_continuation() {
+        accepts("\\\npass\n        \\\n\npass\n");
     }
 }

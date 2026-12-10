@@ -2091,14 +2091,24 @@ fn undefined_name_in_a_function_body_is_a_runtime_lookup() {
 
 #[test]
 fn unsupported_construct_sets_the_span_and_help() {
-    // A `for` target outside the supported subset is rejected with the
-    // generic unsupported diagnostic at the target's own span.
-    let source = "obj = None\nitems = []\nfor obj.attr in items:\n    pass\n";
+    // A class keyword splat cannot be forwarded through the metaclass keyword
+    // channel, so it is rejected with the generic unsupported diagnostic at
+    // its own span.
+    let source = "kw = {}\nclass C(**kw):\n    pass\n";
     let (_, _, diags) = lower_source(source, &parse(source));
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(diags[0].code, codes::UNSUPPORTED);
-    assert_eq!((diags[0].line, diags[0].col), (3, 5));
-    assert!(diags[0].end_col > 5, "span clamps to the first line");
+    assert_eq!(diags[0].line, 2);
+    assert!(diags[0].end_col > diags[0].col, "span clamps to the line");
+
+    // The generic help accompanies the lowerer's `error_at` diagnostics; a
+    // keyword-bearing `range()` call is one construct that remains rejected.
+    let source = "for i in range(1, step=2):\n    pass\n";
+    let (_, _, diags) = lower_source(source, &parse(source));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code, codes::UNSUPPORTED);
+    assert_eq!(diags[0].line, 1);
+    assert!(diags[0].end_col > diags[0].col, "span clamps to the line");
     assert_eq!(
         diags[0].help.as_deref(),
         Some("this construct is not implemented yet; see docs/TODO.md")
@@ -5227,6 +5237,65 @@ fn for_unpack_target_desugars_to_hidden_local() {
 }
 
 #[test]
+fn for_statement_attribute_and_subscript_targets_store_each_iteration() {
+    let source = "\
+items = [0]
+holder = object()
+for holder.attr in items:
+    pass
+for items[0] in items:
+    pass
+for holder.other in range(2):
+    pass
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let loops: Vec<&HStmt> = hir.functions[0]
+        .body
+        .iter()
+        .filter(|stmt| {
+            matches!(
+                &stmt.kind,
+                HStmtKind::ForEach { .. } | HStmtKind::ForRange { .. }
+            )
+        })
+        .collect();
+    assert_eq!(loops.len(), 3, "{loops:?}");
+
+    let HStmtKind::ForEach { var, body, .. } = &loops[0].kind else {
+        panic!("expected the attribute for-each loop");
+    };
+    assert!(
+        hir.functions[0].locals[*var as usize]
+            .name
+            .starts_with("$for"),
+        "{}",
+        hir.functions[0].locals[*var as usize].name
+    );
+    let HStmtKind::SetAttr { name, .. } = &body[0].kind else {
+        panic!("expected the attribute store, got {:?}", body[0].kind);
+    };
+    assert_eq!(name, "attr");
+
+    let HStmtKind::ForEach { body, .. } = &loops[1].kind else {
+        panic!("expected the subscript for-each loop");
+    };
+    assert!(
+        matches!(&body[0].kind, HStmtKind::SetSubscript { .. }),
+        "expected the subscript store, got {:?}",
+        body[0].kind
+    );
+
+    let HStmtKind::ForRange { body, .. } = &loops[2].kind else {
+        panic!("expected the attribute range loop");
+    };
+    let HStmtKind::SetAttr { name, .. } = &body[0].kind else {
+        panic!("expected the attribute store, got {:?}", body[0].kind);
+    };
+    assert_eq!(name, "other");
+}
+
+#[test]
 fn nested_unpack_target_binds_nested_elements() {
     let source = "t = (1, (2, 3))\n(a, (b, c)) = t\n";
     let (hir, _, diags) = lower_source(source, &parse(source));
@@ -5662,19 +5731,82 @@ fn async_comprehension_outside_an_async_function_is_rejected() {
 
 #[test]
 fn unsupported_comprehension_target_is_rejected() {
-    for (source, expected) in [
-        (
-            "xs = [1 for a[0:1] in [[1, 2]]]\n",
-            "unsupported comprehension target",
-        ),
-        (
-            "xs = [1 for a, b[0:1] in [[1, [2]]]]\n",
-            "slice assignment is not supported in a comprehension target",
-        ),
-    ] {
-        let (_, _, diags) = lower_source(source, &parse(source));
-        assert_eq!(diags.len(), 1, "{source}: {diags:?}");
-        assert_eq!(diags[0].message, expected, "{source}");
+    let source = "xs = [1 for f() in [[1, 2]]]\n";
+    let (_, _, diags) = lower_source(source, &parse(source));
+    assert_eq!(diags.len(), 1, "{source}: {diags:?}");
+    assert_eq!(
+        diags[0].message, "unsupported comprehension target",
+        "{source}"
+    );
+}
+
+#[test]
+fn comprehension_direct_attribute_and_subscript_targets_store_per_item() {
+    let source = "\
+items = [0]
+holder = object()
+xs = [1 for holder.attr in items]
+ys = [1 for items[0] in items]
+zs = [1 for items[0:1] in items]
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+
+    let HExprKind::ListComp { clauses, .. } = &assigned(&hir, "xs").kind else {
+        panic!("expected a list comprehension");
+    };
+    assert!(matches!(clauses[0].target, HCompTarget::Name(_)));
+    let attribute = clauses[0]
+        .conditions
+        .first()
+        .expect("target store must precede the filters");
+    let HExprKind::Tuple(elements) = &attribute.kind else {
+        panic!(
+            "expected the wrapped target store, got {:?}",
+            attribute.kind
+        );
+    };
+    assert!(matches!(
+        &elements[0].kind,
+        HExprKind::ModuleCall { module, function, args, .. }
+            if module == "builtins"
+                && function == "setattr"
+                && args.len() == 3
+                && matches!(&args[1].kind, HExprKind::Const(Const::Str(n)) if n == "attr")
+    ));
+    assert!(matches!(
+        &elements[1].kind,
+        HExprKind::Const(Const::Bool(true))
+    ));
+
+    for name in ["ys", "zs"] {
+        let HExprKind::ListComp { clauses, .. } = &assigned(&hir, name).kind else {
+            panic!("expected a list comprehension for {name}");
+        };
+        assert!(matches!(clauses[0].target, HCompTarget::Name(_)), "{name}");
+        let store = clauses[0]
+            .conditions
+            .first()
+            .expect("target store must precede the filters");
+        let HExprKind::Tuple(elements) = &store.kind else {
+            panic!("{name}: expected the wrapped target store");
+        };
+        let HExprKind::MethodCall { method, args, .. } = &elements[0].kind else {
+            panic!(
+                "{name}: expected a __setitem__ store, got {:?}",
+                elements[0].kind
+            );
+        };
+        assert_eq!(method, "__setitem__", "{name}");
+        assert_eq!(args.len(), 2, "{name}");
+        if name == "zs" {
+            // The slice target passes a slice value, not a plain index.
+            assert!(
+                !matches!(&args[0].kind, HExprKind::Const(_)),
+                "a slice target must lower a slice value: {:?}",
+                args[0].kind
+            );
+        }
     }
 }
 
@@ -5853,6 +5985,34 @@ fn lambda_lowers_to_a_synthetic_function_reference() {
         panic!("expected the lambda return statement");
     };
     assert!(matches!(&body.kind, HExprKind::Bin { op: BinOp::Add, .. }));
+}
+
+#[test]
+fn lambda_body_yield_lowers_to_a_generator() {
+    let source = "gen = lambda: (yield 42)\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let lambda = function(&hir, "<lambda>");
+    assert!(lambda.is_generator, "a yield in the body makes a generator");
+    let HStmtKind::Return(Some(body)) = &lambda.body[0].kind else {
+        panic!("expected the lambda return, got {:?}", lambda.body[0].kind);
+    };
+    let HExprKind::Yield { value } = &body.kind else {
+        panic!("expected a yield expression, got {:?}", body.kind);
+    };
+    assert!(
+        matches!(
+            value.as_deref().map(|value| &value.kind),
+            Some(HExprKind::Const(Const::Int(42)))
+        ),
+        "{value:?}"
+    );
+
+    // `yield from` is a yield too.
+    let source = "gen = lambda: (yield from (1, 2))\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    assert!(function(&hir, "<lambda>").is_generator);
 }
 
 #[test]
@@ -6911,6 +7071,52 @@ def f(x: int, *args: str, **kwargs: float) -> bool:
         unreachable!()
     };
     assert_eq!(dict_keys(value), ["x", "args", "kwargs", "return"]);
+}
+
+#[test]
+fn starred_annotation_unpacks_one_element() {
+    // PEP 646: `*args: *a` evaluates `a` and unpacks exactly one element
+    // (CPython's `(*a,)[0]`); Hydro lowers it as `next(iter(a))`.
+    let source = "a = (int,)\ndef f(*args: *a):\n    pass\n";
+    let mut infer = Infer::new();
+    let mut lowerer = Lowerer::new(source, "test.py", &mut infer);
+    lowerer.set_mirror_all_globals(true);
+    let hir = lowerer.lower_module(&parse(source));
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    assert!(diags.is_empty(), "{diags:?}");
+    let attach = find_stmt(
+        &hir.functions[0].body,
+        &|stmt| matches!(&stmt.kind, HStmtKind::SetAttr { name, .. } if name == "__annotations__"),
+    )
+    .expect("function must publish __annotations__");
+    let HStmtKind::SetAttr { value, .. } = &attach.kind else {
+        unreachable!()
+    };
+    let HExprKind::Dict(pairs) = &value.kind else {
+        panic!("expected an annotations dict, got {:?}", value.kind);
+    };
+    let args = pairs
+        .iter()
+        .find_map(|(key, value)| {
+            matches!(&key.kind, HExprKind::Const(Const::Str(name)) if name == "args")
+                .then_some(value)
+        })
+        .expect("args annotation");
+    let HExprKind::Call {
+        callee: Callee::Builtin(Builtin::Next),
+        args: inner,
+    } = &args.kind
+    else {
+        panic!("expected the single-element unpack, got {:?}", args.kind);
+    };
+    assert!(matches!(
+        &inner[0].kind,
+        HExprKind::Call {
+            callee: Callee::Builtin(Builtin::Iter),
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -13323,6 +13529,98 @@ fn keyword_binding_diagnostics_are_specific() {
 }
 
 #[test]
+fn function_call_binding_errors_defer_to_the_runtime_inside_functions() {
+    // CPython compiles these calls and raises TypeError only when they run, so
+    // a call inside a function body must not be a compile-time error.
+    let source = "\
+def f(a, b):
+    return a
+def keyword_error():
+    return f(1, nope=2)
+def missing_argument():
+    return f(1)
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let keyword = function(&hir, "keyword_error");
+    let HStmtKind::Return(Some(value)) = &keyword.body[0].kind else {
+        panic!("expected a return");
+    };
+    assert!(
+        matches!(
+            &value.kind,
+            HExprKind::CallKw { callee, .. }
+                if matches!(&callee.kind, HExprKind::FunctionRef(_))
+        ),
+        "unknown keyword must reach the runtime binder: {:?}",
+        value.kind
+    );
+    let missing = function(&hir, "missing_argument");
+    let HStmtKind::Return(Some(value)) = &missing.body[0].kind else {
+        panic!("expected a return");
+    };
+    assert!(
+        matches!(
+            &value.kind,
+            HExprKind::IndirectCall { callee, args, .. }
+                if matches!(&callee.kind, HExprKind::FunctionRef(_)) && args.len() == 1
+        ),
+        "a missing argument must reach the runtime binder: {:?}",
+        value.kind
+    );
+
+    // A module-level direct call keeps its static diagnostic.
+    let source = "def f(a, b):\n    return a\nx = f(1, nope=2)\n";
+    let (_, _, diags) = lower_source(source, &parse(source));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(
+        diags[0]
+            .message
+            .contains("unexpected keyword argument 'nope'"),
+        "{diags:?}"
+    );
+}
+
+#[test]
+fn map_accepts_the_strict_keyword() {
+    let source = "xs = map(float, [1], strict=True)\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let HExprKind::CallKw {
+        callee,
+        args,
+        keywords,
+    } = &assigned(&hir, "xs").kind
+    else {
+        panic!(
+            "expected a keyword call, got {:?}",
+            assigned(&hir, "xs").kind
+        );
+    };
+    assert!(matches!(&callee.kind, HExprKind::BuiltinRef(Builtin::Map)));
+    assert_eq!(args.len(), 2);
+    assert_eq!(keywords.len(), 1);
+    assert_eq!(keywords[0].0, "strict");
+    assert!(matches!(
+        &keywords[0].1.kind,
+        HExprKind::Const(Const::Bool(true))
+    ));
+    let spec = stdlib::function("builtins", "map").expect("builtins.map");
+    assert!(spec.dynamic_keywords, "map keeps the runtime keyword names");
+
+    // Any other keyword is still rejected at compile time.
+    let source = "xs = map(float, [1], nope=True)\n";
+    let (_, _, diags) = lower_source(source, &parse(source));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(
+        diags[0]
+            .message
+            .contains("map() got an unexpected keyword argument 'nope'"),
+        "{diags:?}"
+    );
+}
+
+#[test]
 fn min_and_max_pass_the_key_as_the_trailing_slot() {
     let source = "\
 pairs = [(1, 2)]
@@ -15444,6 +15742,57 @@ fn class_body_reads_do_not_see_later_methods() {
     assert!(
         !matches!(slots.kind, HExprKind::FunctionRef(_)),
         "class body saw later method as {slots:?}"
+    );
+}
+
+#[test]
+fn class_body_direct_call_uses_the_class_body_binding() {
+    // A class body binds its methods and attributes sequentially; calling a
+    // name bound earlier must read the class-body value, not a module global.
+    let source = "class C:\n    def f():\n        return 1\n    x = f()\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let class = class_def_in(&hir.functions[0].body, "C").expect("class C");
+    let HStmtKind::ClassDef { attributes, .. } = class else {
+        unreachable!()
+    };
+    let x = attributes
+        .iter()
+        .find_map(|(name, value)| (name == "x").then_some(value))
+        .expect("C.x");
+    let HExprKind::IndirectCall { callee, args, .. } = &x.kind else {
+        panic!(
+            "expected a call through the class binding, got {:?}",
+            x.kind
+        );
+    };
+    assert!(
+        matches!(&callee.kind, HExprKind::FunctionRef(_)),
+        "callee must be the class-body method value: {:?}",
+        callee.kind
+    );
+    assert!(args.is_empty(), "{args:?}");
+
+    // A name defined later is not visible: the call defers to the runtime
+    // global lookup, exactly like a name read before the `def`.
+    let source = "class D:\n    y = g()\n    def g():\n        return 1\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let class = class_def_in(&hir.functions[0].body, "D").expect("class D");
+    let HStmtKind::ClassDef { attributes, .. } = class else {
+        unreachable!()
+    };
+    let y = attributes
+        .iter()
+        .find_map(|(name, value)| (name == "y").then_some(value))
+        .expect("D.y");
+    let HExprKind::IndirectCall { callee, .. } = &y.kind else {
+        panic!("expected a runtime call, got {:?}", y.kind);
+    };
+    assert!(
+        matches!(&callee.kind, HExprKind::GlobalGet { name, .. } if name == "g"),
+        "a later method must not be visible yet: {:?}",
+        callee.kind
     );
 }
 

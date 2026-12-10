@@ -4152,8 +4152,8 @@ unsafe fn trace(addr: usize) {
                         mark_value(item);
                     }
                     if let Some(subparsers) = &parser.subparsers {
-                        for &(_, child, _) in &subparsers.parsers {
-                            mark_value(child);
+                        for entry in &subparsers.parsers {
+                            mark_value(entry.parser);
                         }
                     }
                 }

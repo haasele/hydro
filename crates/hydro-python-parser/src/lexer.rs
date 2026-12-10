@@ -517,12 +517,14 @@ where
             // PEP 701: replacement fields may contain arbitrary Python
             // expressions, including nested literals that reuse the outer
             // quote. Find the end of the literal with the shared scanner.
+            let prefix = if kind.is_any_tstring() { 't' } else { 'f' };
             crate::scan::scan_literal_body(
                 self,
                 &mut string_content,
                 quote_char,
                 triple_quoted,
                 crate::scan::ScanErrorKind::Lexer,
+                prefix,
             )?;
         } else {
             loop {
@@ -1361,7 +1363,7 @@ pub enum LexicalErrorType {
 impl std::fmt::Display for LexicalErrorType {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            LexicalErrorType::StringError => write!(f, "Got unexpected string"),
+            LexicalErrorType::StringError => write!(f, "unterminated string literal"),
             LexicalErrorType::FStringError(error) => write!(f, "f-string: {error}"),
             LexicalErrorType::TemplateError(error) => write!(f, "t-string: {error}"),
             LexicalErrorType::UnicodeError => write!(f, "Got unexpected unicode"),

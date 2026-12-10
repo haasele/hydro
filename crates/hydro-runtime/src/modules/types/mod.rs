@@ -90,7 +90,6 @@ const CLASSES: &[&str] = &[
     "MethodType",
     "MethodWrapperType",
     "NoneType",
-    "TracebackType",
     "WrapperDescriptorType",
 ];
 
@@ -115,6 +114,10 @@ pub(crate) fn constant(name: &str) -> i64 {
         // initialiser, so subclasses (`six._LazyModule`) can call
         // `super().__init__(name)`.
         "ModuleType" => module_type_class(),
+        // The real traceback class the runtime materialises, so
+        // `isinstance(e.__traceback__, types.TracebackType)` and
+        // `types.TracebackType(tb_next, frame, lasti, lineno)` both work.
+        "TracebackType" => exc::traceback_class(),
         "NoneType" => value::type_class(NONE),
         "EllipsisType" => value::type_class(crate::modules::builtins::constant("Ellipsis")),
         "NotImplementedType" => value::type_class(value::NOT_IMPLEMENTED),
@@ -227,6 +230,11 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         // sufficient for the `tomllib` immutable-table construction.
         "MappingProxyType" => args.first().copied().unwrap_or(NONE),
         "ModuleType.__init__" => module_type_init(args),
+        // Native members of the traceback class (see `exc::traceback_class`).
+        "TracebackType.__init__" => exc::traceback_init(args),
+        "TracebackType.__setattr__" => exc::traceback_setattr(args),
+        "TracebackType.__delattr__" => exc::traceback_delattr(args),
+        "TracebackType.__eq__" => exc::traceback_eq(args),
         // `types.FunctionType(code, globals, ...)`.
         "FunctionType" => function_type_new(args),
         // `types.UnionType[a, b, ...]` through the module-call path (the

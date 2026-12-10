@@ -119,6 +119,8 @@ pub(crate) struct ArgSpec {
     pub(crate) metavar_parts: Option<Vec<String>>,
     /// Group this argument belongs to (display or mutually exclusive group).
     pub(crate) group: usize,
+    /// `deprecated=True`: emit a warning when the argument is supplied.
+    pub(crate) deprecated: bool,
     /// Version text of a `version` action.
     pub(crate) version: String,
 }
@@ -138,17 +140,59 @@ pub(crate) struct GroupState {
     pub(crate) members: Vec<usize>,
 }
 
+/// One registered `subparsers.add_parser()` command.
+#[derive(Clone)]
+pub(crate) struct SubparserEntry {
+    pub(crate) name: String,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) parser: i64,
+    pub(crate) help: String,
+    pub(crate) deprecated: bool,
+}
+
+impl SubparserEntry {
+    /// Command spellings in CPython's `_name_parser_map` order.
+    fn spellings(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.name).chain(self.aliases.iter())
+    }
+}
+
 /// Subparser container attached to a parser.
 #[derive(Clone)]
-#[allow(dead_code)] // title/description/metavar are retained for future help rendering.
 pub(crate) struct SubparsersState {
     pub(crate) dest: Option<String>,
     pub(crate) required: bool,
     pub(crate) title: Option<String>,
     pub(crate) description: Option<String>,
     pub(crate) metavar: Option<String>,
-    /// `(name, child parser, help text)` in declaration order.
-    pub(crate) parsers: Vec<(String, i64, String)>,
+    /// `help=` of the subparsers action itself.
+    pub(crate) help: String,
+    /// `prog` prefix inherited by `add_parser()`: the parser's positional-only
+    /// usage, like CPython's `add_subparsers` computes it.
+    pub(crate) prog: Option<String>,
+    /// Commands in declaration order.
+    pub(crate) parsers: Vec<SubparserEntry>,
+}
+
+impl SubparsersState {
+    /// All command names and aliases in declaration order.
+    fn choices(&self) -> Vec<String> {
+        self.parsers
+            .iter()
+            .flat_map(|entry| entry.spellings().cloned())
+            .collect()
+    }
+
+    /// The `{foo,bar}` spelling CPython uses when no `metavar` is set.
+    fn choices_metavar(&self) -> String {
+        format!("{{{}}}", self.choices().join(","))
+    }
+
+    fn find(&self, name: &str) -> Option<&SubparserEntry> {
+        self.parsers
+            .iter()
+            .find(|entry| entry.spellings().any(|spelling| spelling == name))
+    }
 }
 
 /// State of an `argparse.ArgumentParser`.
@@ -1164,7 +1208,10 @@ fn cached_module_class(name: &str) -> i64 {
             name.to_string(),
             NONE,
             vec![("__init__".to_string(), init, MethodKind::Normal)],
-            Vec::new(),
+            vec![(
+                "__module__".to_string(),
+                value::str_alloc("argparse".to_string()),
+            )],
         );
         let class_roots = crate::heap::root_values(std::slice::from_ref(&class));
         globals::registry_set(&key, class);
@@ -1192,10 +1239,18 @@ fn is_help_formatter_name(name: &str) -> bool {
     )
 }
 
-/// Default formatter width. CPython uses `shutil.get_terminal_size().columns
-/// - 2`; the runtime keeps the historical 80-column layout so plain output is
-///   byte-identical.
+/// Fallback formatter width when `COLUMNS` is not set.
 const DEFAULT_FORMATTER_WIDTH: i64 = 80;
+
+/// CPython's `HelpFormatter` width: `shutil.get_terminal_size().columns - 2`,
+/// where `get_terminal_size` honours `$COLUMNS` first.
+fn default_formatter_width() -> usize {
+    let columns = std::env::var("COLUMNS")
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_FORMATTER_WIDTH as usize);
+    columns.saturating_sub(2).max(1)
+}
 
 /// `HelpFormatter.__init__(prog, indent_increment=2, max_help_position=24,
 /// width=None, color=True)`.
@@ -1254,7 +1309,7 @@ extern "C" fn help_formatter_init_entry(argv: *const i64) -> i64 {
         return type_error("HelpFormatter() max_help_position must be an integer");
     };
     let width = if width == NONE {
-        DEFAULT_FORMATTER_WIDTH
+        default_formatter_width() as i64
     } else {
         let Some(width) = value::as_integer(width) else {
             return type_error("HelpFormatter() width must be an integer or None");
@@ -1296,7 +1351,9 @@ pub(crate) fn argument_error_class() -> i64 {
         return class;
     }
     let init = value::native_function_new("argparse", "ArgumentError.__init__", 3);
+    value::function_set_full_entry(init, argument_error_init_entry as *const () as usize);
     let str_fn = value::native_function_new("argparse", "ArgumentError.__str__", 1);
+    value::function_set_full_entry(str_fn, argument_error_str_entry as *const () as usize);
     let class = value::class_new_full(
         "ArgumentError".to_string(),
         exc::exception_class(exc::EXCEPTION),
@@ -1325,6 +1382,7 @@ fn action_class() -> i64 {
     }
     let init = value::native_function_new("argparse", "Action.__init__", 12);
     let repr_fn = value::native_function_new("argparse", "Action.__repr__", 1);
+    value::function_set_full_entry(repr_fn, action_repr_entry as *const () as usize);
     let mut params = Vec::with_capacity(12);
     let fields = [
         "self",
@@ -1513,6 +1571,16 @@ pub(crate) fn get_action_name(argument: i64) -> i64 {
     NONE
 }
 
+extern "C" fn argument_error_init_entry(argv: *const i64) -> i64 {
+    // SAFETY: the constructor signature is `(self, argument, message)`.
+    argument_error_init(unsafe { std::slice::from_raw_parts(argv, 3) })
+}
+
+extern "C" fn argument_error_str_entry(argv: *const i64) -> i64 {
+    // SAFETY: `__str__` takes only `self`.
+    argument_error_str(unsafe { std::slice::from_raw_parts(argv, 1) })
+}
+
 /// `ArgumentError(argument, message)`.
 fn argument_error_init(args: &[i64]) -> i64 {
     let Some(&instance) = args.first() else {
@@ -1528,14 +1596,24 @@ fn argument_error_init(args: &[i64]) -> i64 {
     NONE
 }
 
-/// `ArgumentError.__str__`: the stored message.
+/// `ArgumentError.__str__`: `argument NAME: message`, or just the message
+/// when the argument has no display name.
 fn argument_error_str(args: &[i64]) -> i64 {
     let Some(&instance) = args.first() else {
         return text_value("");
     };
-    match try_action_attr(instance, "message") {
-        Some(message) if value::as_str(message).is_some() => message,
-        _ => text_value(""),
+    let message = match try_action_attr(instance, "message") {
+        Some(message) => value::as_str(message)
+            .map(str::to_string)
+            .unwrap_or_else(|| value::to_string(message)),
+        None => String::new(),
+    };
+    let name = try_action_attr(instance, "argument_name")
+        .and_then(value::as_str)
+        .filter(|name| *name != SUPPRESS && !name.is_empty());
+    match name {
+        Some(name) => text_value(&format!("argument {name}: {message}")),
+        None => text_value(&message),
     }
 }
 
@@ -1716,12 +1794,36 @@ fn build_parser_state(args: &[i64]) -> Result<ArgParserState, i64> {
                 if spec.action == ActionKind::Help {
                     continue;
                 }
-                if state
-                    .options
-                    .iter()
-                    .any(|existing| existing.flags.iter().any(|flag| spec.flags.contains(flag)))
-                {
-                    continue;
+                // CPython only conflicts on option strings; two positionals
+                // with the same dest coexist (the later one wins when
+                // parsing).
+                if !spec.positional {
+                    let conflict = state.options.iter().find(|existing| {
+                        !existing.positional
+                            && existing
+                                .flags
+                                .iter()
+                                .chain(existing.negative_flags.iter())
+                                .any(|flag| {
+                                    spec.flags.contains(flag)
+                                        || spec.negative_flags.contains(flag)
+                                })
+                    });
+                    if let Some(existing) = conflict {
+                        let flag = existing
+                            .flags
+                            .iter()
+                            .find(|flag| {
+                                spec.flags.contains(*flag)
+                                    || spec.negative_flags.contains(*flag)
+                            })
+                            .cloned()
+                            .unwrap_or_default();
+                        return Err(raise_argument_error(
+                            NONE,
+                            &format!("conflicting option string: {flag}"),
+                        ));
+                    }
                 }
                 let mut spec = spec.clone();
                 spec.group = mapped.get(spec.group).copied().unwrap_or(0);
@@ -1777,6 +1879,7 @@ fn add_help_action(state: &mut ArgParserState, default: i64) {
         metavar: None,
         metavar_parts: None,
         group: 0,
+        deprecated: false,
         version: String::new(),
     });
 }
@@ -1850,12 +1953,10 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
         "set_defaults" => set_defaults(obj, &[]),
         "register" => register_method(obj, args),
         "get_default" => get_default(obj, args),
-        "parse_args" => parse(obj, args, &[], false),
-        "parse_known_args" => parse(obj, args, &[], true),
-        // The intermixed spellings share the same scanner: this parser already
-        // accepts optionals and positionals in any order.
-        "parse_intermixed_args" => parse(obj, args, &[], false),
-        "parse_known_intermixed_args" => parse(obj, args, &[], true),
+        "parse_args" => parse(obj, args, &[], false, false),
+        "parse_known_args" => parse(obj, args, &[], true, false),
+        "parse_intermixed_args" => parse(obj, args, &[], false, true),
+        "parse_known_intermixed_args" => parse(obj, args, &[], true, true),
         "print_help" => print_help_method(obj, args),
         "print_usage" => print_usage_method(obj, args),
         "format_help" => text_value(&format_help(obj)),
@@ -1892,10 +1993,10 @@ pub(crate) fn method_kw(obj: i64, name: &str, args: &mut [i64], keywords: &Keywo
             }
             get_default(obj, args)
         }
-        "parse_args" => parse(obj, args, &keywords.items, false),
-        "parse_known_args" => parse(obj, args, &keywords.items, true),
-        "parse_intermixed_args" => parse(obj, args, &keywords.items, false),
-        "parse_known_intermixed_args" => parse(obj, args, &keywords.items, true),
+        "parse_args" => parse(obj, args, &keywords.items, false, false),
+        "parse_known_args" => parse(obj, args, &keywords.items, true, false),
+        "parse_intermixed_args" => parse(obj, args, &keywords.items, false, true),
+        "parse_known_intermixed_args" => parse(obj, args, &keywords.items, true, true),
         "print_help" => print_help_method(obj, args),
         "print_usage" => print_usage_method(obj, args),
         "format_help" | "format_usage" => {
@@ -1933,9 +2034,14 @@ pub(crate) fn handle_method(obj: i64, name: &str, args: &[i64]) -> i64 {
     }
     match name {
         "add_argument" => add_argument(parser, args, &[], group),
-        "add_mutually_exclusive_group" => add_argument_group(parser, args, &[], group, true, false),
+        "add_mutually_exclusive_group" => {
+            if kind == "mutex" {
+                return value_error("mutually exclusive groups cannot be nested");
+            }
+            add_argument_group(parser, args, &[], group, true, false)
+        }
         "set_defaults" => set_defaults(parser, &[]),
-        "add_argument_group" => add_argument_group(parser, args, &[], group, false, false),
+        "add_argument_group" => value_error("argument groups cannot be nested"),
         _ => attribute_error(name),
     }
 }
@@ -1959,12 +2065,13 @@ pub(crate) fn handle_method_kw(
     match name {
         "add_argument" => add_argument(parser, args, &keywords.items, group),
         "add_mutually_exclusive_group" => {
+            if kind == "mutex" {
+                return value_error("mutually exclusive groups cannot be nested");
+            }
             add_argument_group(parser, args, &keywords.items, group, true, false)
         }
         "set_defaults" => set_defaults(parser, &keywords.items),
-        "add_argument_group" => {
-            add_argument_group(parser, args, &keywords.items, group, false, false)
-        }
+        "add_argument_group" => value_error("argument groups cannot be nested"),
         _ => attribute_error(name),
     }
 }
@@ -2190,6 +2297,8 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
     let prefixes = state.prefix_chars.clone();
     let argument_default = state.argument_default;
     let conflict_handler = state.conflict_handler.clone();
+    let parser_defaults = state.defaults.clone();
+    let in_mutex_group = state.groups.get(group).is_some_and(|group| group.mutex);
 
     // Split positional names from optional flags.
     let mut names: Vec<String> = Vec::with_capacity(args.len());
@@ -2218,6 +2327,7 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
     let mut metavar_parts: Option<Vec<String>> = None;
     let mut const_value: Option<i64> = None;
     let mut version: Option<String> = None;
+    let mut deprecated = false;
     for (name, argument) in keywords {
         if !seen_keywords.insert(name.as_str()) {
             return type_error(&format!(
@@ -2237,7 +2347,18 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
                     && !crate::modules::extension::ext_object_is_callable(*argument)
                     && !is_file_type_marker(*argument)
                 {
-                    return type_error("add_argument() type must be callable or None");
+                    return type_error(&format!(
+                        "{} is not callable",
+                        value::repr(*argument)
+                    ));
+                }
+                if let Some(function) = value::as_function(*argument) {
+                    if function.name == "FileType" {
+                        return type_error(
+                            "<class 'argparse.FileType'> is a FileType class object, \
+                             instance of it must be passed",
+                        );
+                    }
                 }
                 type_fn = *argument;
             }
@@ -2284,7 +2405,7 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
                 }
             }
             "const" => const_value = Some(*argument),
-            "deprecated" => {}
+            "deprecated" => deprecated = value::truthy(*argument),
             "version" => match value::as_str(*argument) {
                 Some(text) => version = Some(text.to_string()),
                 None => return type_error("add_argument() version must be str"),
@@ -2368,9 +2489,6 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
     }
 
     let action = action_value.unwrap_or(ActionKind::Store);
-    if positional && nargs == Some(Nargs::Exact(0)) {
-        return value_error("nargs for positionals must be != 0");
-    }
     let action_name = match action {
         ActionKind::StoreTrue => "store_true",
         ActionKind::StoreFalse => "store_false",
@@ -2419,7 +2537,11 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
             } else {
                 "store"
             };
-            return value_error(&format!("nargs for {name} actions must be != 0"));
+            return value_error(&format!(
+                "nargs for {name} actions must be != 0; if you have nothing to \
+                 store, actions such as store true or store const may be more \
+                 appropriate"
+            ));
         }
     }
     if action == ActionKind::Version && version.is_none() {
@@ -2462,17 +2584,41 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
     }
 
     let nargs = nargs.unwrap_or(Nargs::Single);
+    // CPython's precedence: an explicit `default=`, then the parser-level
+    // `set_defaults`/`parents` entry for this dest, then `argument_default`,
+    // then the action's own default.
     let default = match default {
         Some(default) => default,
-        None => match action {
-            ActionKind::StoreFalse => value::TRUE,
-            ActionKind::StoreTrue => value::FALSE,
-            ActionKind::Help | ActionKind::Version => text_value(SUPPRESS),
-            _ => argument_default,
-        },
+        None => {
+            if let Some((_, default)) = parser_defaults
+                .iter()
+                .find(|(name, _)| *name == derived_dest)
+            {
+                *default
+            } else if argument_default != NONE {
+                argument_default
+            } else {
+                match action {
+                    ActionKind::StoreFalse => value::TRUE,
+                    ActionKind::StoreTrue => value::FALSE,
+                    ActionKind::Help | ActionKind::Version => text_value(SUPPRESS),
+                    _ => NONE,
+                }
+            }
+        }
     };
     let const_value = const_value.unwrap_or(NONE);
-    let required = required.unwrap_or(false);
+    let required = if positional {
+        !matches!(
+            nargs,
+            Nargs::Optional | Nargs::ZeroOrMore | Nargs::Remainder | Nargs::Parser
+        )
+    } else {
+        required.unwrap_or(false)
+    };
+    if in_mutex_group && required {
+        return value_error("mutually exclusive arguments must be optional");
+    }
 
     let spec = ArgSpec {
         flags,
@@ -2490,6 +2636,7 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
         metavar,
         metavar_parts,
         group,
+        deprecated,
         version: version.unwrap_or_default(),
     };
 
@@ -2502,11 +2649,13 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
             return attribute_error("add_argument");
         };
         if let Some(position) = parser_state.options.iter().position(|existing| {
-            existing
-                .flags
-                .iter()
-                .chain(existing.negative_flags.iter())
-                .any(|flag| spec.flags.contains(flag) || spec.negative_flags.contains(flag))
+            !spec.positional
+                && !existing.positional
+                && existing
+                    .flags
+                    .iter()
+                    .chain(existing.negative_flags.iter())
+                    .any(|flag| spec.flags.contains(flag) || spec.negative_flags.contains(flag))
         }) {
             if conflict_handler == "resolve" {
                 let old_group = parser_state.options[position].group;
@@ -2545,9 +2694,10 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
         }
     }
     if let Some(flag) = conflict {
-        return type_error(&format!(
-            "argument {flag}: conflicting option string: {flag}"
-        ));
+        return raise_argument_error(
+            NONE,
+            &format!("conflicting option string: {flag}"),
+        );
     }
 
     if spec.type_fn != NONE {
@@ -2567,7 +2717,78 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
             crate::heap::write_barrier_edge(parser_state_value(parser).unwrap_or(parser), item);
         }
     }
-    NONE
+    action_instance(&spec)
+}
+
+/// Builds the `argparse.Action` instance `add_argument` returns.
+fn action_instance(spec: &ArgSpec) -> i64 {
+    let instance = value::instance_new(action_class());
+    let keep = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[instance, keep]);
+    let set = |name: &str, item: i64| {
+        value::instance_setattr(instance, name.to_string(), item);
+    };
+    let mut option_values = Vec::with_capacity(spec.flags.len());
+    for flag in &spec.flags {
+        let item = text_value(flag);
+        root_value(keep, item);
+        option_values.push(item);
+    }
+    set("option_strings", value::list_new(option_values));
+    let dest = text_value(&spec.dest);
+    root_value(keep, dest);
+    set("dest", dest);
+    set(
+        "nargs",
+        match spec.nargs {
+            Nargs::Single => NONE,
+            Nargs::Optional => text_value("?"),
+            Nargs::ZeroOrMore => text_value("*"),
+            Nargs::OneOrMore => text_value("+"),
+            Nargs::Exact(count) => tagged_int(count as i64),
+            Nargs::Remainder => text_value("..."),
+            Nargs::Parser => text_value("A..."),
+        },
+    );
+    set("const", spec.const_value);
+    set("default", spec.default);
+    set("type", spec.type_fn);
+    set(
+        "choices",
+        match &spec.choices {
+            Some(items) => value::list_new(items.clone()),
+            None => NONE,
+        },
+    );
+    set("required", value::bool_value(spec.required));
+    if !spec.help.is_empty() {
+        let help = text_value(&spec.help);
+        root_value(keep, help);
+        set("help", help);
+    } else {
+        set("help", NONE);
+    }
+    let metavar = match (&spec.metavar_parts, &spec.metavar) {
+        (Some(parts), _) => {
+            let mut values = Vec::with_capacity(parts.len());
+            for part in parts {
+                let item = text_value(part);
+                root_value(keep, item);
+                values.push(item);
+            }
+            value::tuple_new(values)
+        }
+        (None, Some(metavar)) => {
+            let item = text_value(metavar);
+            root_value(keep, item);
+            item
+        }
+        (None, None) => NONE,
+    };
+    set("metavar", metavar);
+    set("deprecated", value::bool_value(spec.deprecated));
+    crate::heap::release_roots(roots);
+    instance
 }
 
 /// `add_argument_group(title=None, description=None)` and
@@ -2639,16 +2860,28 @@ fn add_argument_group(
         state.groups.push(group);
         index
     };
-    handle_namespace(parser, index, "group")
+    handle_namespace(parser, index, if mutex { "mutex" } else { "group" })
 }
 
 fn handle_namespace(parser: i64, group: usize, kind: &str) -> i64 {
     let marker = text_value(kind);
-    let handle = value::namespace_new(vec![
+    let mut pairs = vec![
         (HANDLE.to_string(), marker),
         (HANDLE_PARSER.to_string(), parser),
         (HANDLE_GROUP.to_string(), tagged_int(group as i64)),
-    ]);
+    ];
+    if kind == "mutex" {
+        let required = parser_ref(parser)
+            .and_then(|state| state.groups.get(group))
+            .is_some_and(|group| group.required);
+        pairs.push(("required".to_string(), value::bool_value(required)));
+    } else if kind == "subparsers" {
+        let required = parser_ref(parser)
+            .and_then(|state| state.subparsers.as_ref())
+            .is_some_and(|subparsers| subparsers.required);
+        pairs.push(("required".to_string(), value::bool_value(required)));
+    }
+    let handle = value::namespace_new(pairs);
     // Group objects are raw namespace payloads, not `argparse.Namespace`
     // class instances, so expose the handle methods directly as bound native
     // functions.
@@ -2663,13 +2896,15 @@ fn handle_namespace(parser: i64, group: usize, kind: &str) -> i64 {
 }
 
 /// `add_subparsers(dest=None, required=False, title=None, description=None,
-/// metavar=None)`.
+/// metavar=None, help=None, prog=None)`.
 fn add_subparsers(parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     let mut dest = None;
     let mut required = false;
     let mut title = None;
     let mut description = None;
     let mut metavar = None;
+    let mut help = String::new();
+    let mut prog = None;
     let mut positional_index = 0usize;
     for (name, argument) in keywords {
         match name.as_str() {
@@ -2690,7 +2925,17 @@ fn add_subparsers(parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 
                 Some(text) => metavar = Some(text.to_string()),
                 None => return type_error("add_subparsers() metavar must be str"),
             },
-            "help" | "prog" => {}
+            "help" => match value::as_str(*argument) {
+                Some(text) if valid_help_format(text) => help = text.to_string(),
+                Some(_) => return value_error("badly formed help string"),
+                None => return type_error("add_subparsers() help must be str"),
+            },
+            "prog" => match value::as_str(*argument) {
+                Some(text) => prog = Some(text.to_string()),
+                None => return type_error("add_subparsers() prog must be str"),
+            },
+            // CPython passes `parser_class` through to `_SubParsersAction`.
+            "parser_class" => {}
             _ => {
                 return type_error(&format!(
                     "add_subparsers() got an unexpected keyword argument '{name}'"
@@ -2708,11 +2953,19 @@ fn add_subparsers(parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 
             _ => return type_error("add_subparsers() takes at most one positional argument"),
         }
     }
-    if parser_ref(parser).is_none() {
+    let Some(view) = view(parser) else {
         return attribute_error("add_subparsers");
-    }
-    if parser_ref(parser).is_some_and(|state| state.subparsers.is_some()) {
+    };
+    if view.subparsers.is_some() {
         return value_error("cannot have multiple subparser arguments");
+    }
+    if prog.is_none() {
+        prog = Some(positionals_usage_line(&view, default_formatter_width()));
+    }
+    // `title`/`description` create the subparsers action's own display group;
+    // a description without a title defaults the title to "subcommands".
+    if title.is_none() && description.is_some() {
+        title = Some("subcommands".to_string());
     }
     let Some(mut state) = parser_mut(parser) else {
         return attribute_error("add_subparsers");
@@ -2723,6 +2976,8 @@ fn add_subparsers(parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 
         title,
         description,
         metavar,
+        help,
+        prog,
         parsers: Vec::new(),
     });
     drop(state);
@@ -2741,6 +2996,7 @@ fn add_parser(parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     let mut help_text = String::new();
     let mut aliases: Vec<String> = Vec::new();
     let mut explicit_prog = false;
+    let mut deprecated = false;
     for (keyword, argument) in keywords {
         match keyword.as_str() {
             "prog" => {
@@ -2762,7 +3018,8 @@ fn add_parser(parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
             "suggest_on_error" => slots[13] = *argument,
             "color" => slots[14] = *argument,
             "help" => match value::as_str(*argument) {
-                Some(text) => help_text = text.to_string(),
+                Some(text) if valid_help_format(text) => help_text = text.to_string(),
+                Some(_) => return value_error("badly formed help string"),
                 None => return type_error("add_parser() help must be str"),
             },
             "aliases" => {
@@ -2777,7 +3034,7 @@ fn add_parser(parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
                     }
                 }
             }
-            "deprecated" => {}
+            "deprecated" => deprecated = value::truthy(*argument),
             _ => {
                 return type_error(&format!(
                     "add_parser() got an unexpected keyword argument '{keyword}'"
@@ -2788,11 +3045,22 @@ fn add_parser(parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     let Some(parent) = parser_ref(parser) else {
         return attribute_error("add_parser");
     };
-    let parent_prog = parent.prog.clone().unwrap_or_else(default_prog);
     let parent_test_mode = parent.test_mode;
+    let subparsers_prog = parent
+        .subparsers
+        .as_ref()
+        .and_then(|subparsers| subparsers.prog.clone());
+    // `prog` is `"<subparsers prog> <name>"`; CPython errors when no
+    // positional command name could be derived.
+    let base_prog = match subparsers_prog {
+        Some(prog) => prog,
+        None => {
+            return value_error("missing prog prefix for the subparsers action");
+        }
+    };
     let roots = value::list_new(Vec::new());
     if !explicit_prog {
-        let prog = text_value(&format!("{parent_prog} {name}"));
+        let prog = text_value(&format!("{base_prog} {name}"));
         root_value(roots, prog);
         slots[0] = prog;
     }
@@ -2803,41 +3071,35 @@ fn add_parser(parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     if parent_test_mode {
         set_test_mode(child);
     }
-    let mut conflict = false;
+    let mut error: Option<String> = None;
     {
         let Some(mut state) = parser_mut(parser) else {
             return attribute_error("add_parser");
         };
         match state.subparsers.as_mut() {
             Some(subparsers) => {
-                if subparsers
-                    .parsers
+                if subparsers.find(&name).is_some() {
+                    error = Some(format!("conflicting subparser: {name}"));
+                } else if let Some(alias) = aliases
                     .iter()
-                    .any(|(existing, _, _)| existing == &name)
+                    .find(|alias| subparsers.find(alias).is_some())
                 {
-                    conflict = true;
+                    error = Some(format!("conflicting subparser alias: {alias}"));
                 } else {
-                    subparsers
-                        .parsers
-                        .push((name.clone(), child, help_text.clone()));
-                    for alias in &aliases {
-                        if !subparsers
-                            .parsers
-                            .iter()
-                            .any(|(existing, _, _)| existing == alias)
-                        {
-                            subparsers
-                                .parsers
-                                .push((alias.clone(), child, help_text.clone()));
-                        }
-                    }
+                    subparsers.parsers.push(SubparserEntry {
+                        name: name.clone(),
+                        aliases: aliases.clone(),
+                        parser: child,
+                        help: help_text.clone(),
+                        deprecated,
+                    });
                 }
             }
-            None => conflict = true,
+            None => error = Some("cannot have multiple subparser arguments".to_string()),
         }
     }
-    if conflict {
-        return value_error(&format!("conflicting subparser: {name}"));
+    if let Some(message) = error {
+        return value_error(&message);
     }
     crate::heap::write_barrier_edge(parser_state_value(parser).unwrap_or(parser), child);
     child
@@ -2883,6 +3145,12 @@ fn set_defaults(parser: i64, keywords: &[(String, i64)]) -> i64 {
     if let Some(mut state) = parser_mut(parser) {
         for (name, item) in &updates {
             upsert(&mut state.defaults, name, *item);
+            // CPython also replaces the default on every matching action.
+            for spec in state.options.iter_mut() {
+                if spec.dest == *name {
+                    spec.default = *item;
+                }
+            }
         }
     }
     for (_, item) in updates {
@@ -2904,17 +3172,21 @@ fn get_default(parser: i64, args: &[i64]) -> i64 {
     let Some(state) = parser_ref(parser) else {
         return attribute_error("get_default");
     };
-    if let Some((_, item)) = state
+    // CPython scans the actions first, returning the first non-None default,
+    // then falls back to the parser-level defaults.
+    if let Some(spec) = state
+        .options
+        .iter()
+        .find(|spec| spec.dest == dest && spec.default != NONE)
+    {
+        return spec.default;
+    }
+    state
         .defaults
         .iter()
         .find(|(name, _)| name.as_str() == dest)
-    {
-        return *item;
-    }
-    if let Some(spec) = state.options.iter().find(|spec| spec.dest == dest) {
-        return spec.default;
-    }
-    NONE
+        .map(|(_, item)| *item)
+        .unwrap_or(NONE)
 }
 
 // -------------------------------------------------------------------------
@@ -2933,6 +3205,7 @@ struct View {
     fromfile_prefix_chars: Option<String>,
     allow_abbrev: bool,
     exit_on_error: bool,
+    suggest_on_error: bool,
     color: bool,
     options: Vec<ArgSpec>,
     groups: Vec<GroupState>,
@@ -2989,6 +3262,7 @@ fn view(parser: i64) -> Option<View> {
         fromfile_prefix_chars: state.fromfile_prefix_chars.clone(),
         allow_abbrev: state.allow_abbrev,
         exit_on_error: state.exit_on_error,
+        suggest_on_error: state.suggest_on_error,
         color,
         options: state.options.clone(),
         groups: state.groups.clone(),
@@ -3347,7 +3621,13 @@ fn exit_method(_parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
 }
 
 /// `parse_args`/`parse_known_args`: binds `args` and `namespace`.
-fn parse(parser: i64, args: &[i64], keywords: &[(String, i64)], known: bool) -> i64 {
+fn parse(
+    parser: i64,
+    args: &[i64],
+    keywords: &[(String, i64)],
+    known: bool,
+    intermixed: bool,
+) -> i64 {
     let Some(view) = view(parser) else {
         return attribute_error(if known {
             "parse_known_args"
@@ -3406,7 +3686,29 @@ fn parse(parser: i64, args: &[i64], keywords: &[(String, i64)], known: bool) -> 
         Err(err) => return err,
     };
 
-    let (pairs, extras) = match parse_tokens(parser, &view, &tokens, roots) {
+    if intermixed {
+        // CPython's `parse_known_intermixed_args` refuses positional actions
+        // whose multi-token matching cannot be intermixed.
+        let unsupported = view
+            .options
+            .iter()
+            .find(|spec| {
+                spec.positional && matches!(spec.nargs, Nargs::Remainder | Nargs::Parser)
+            })
+            .map(|spec| match spec.nargs {
+                Nargs::Remainder => "...",
+                _ => "A...",
+            })
+            .or_else(|| view.subparsers.is_some().then_some("A..."));
+        if let Some(nargs) = unsupported {
+            return type_error(&format!(
+                "parse_intermixed_args: positional arg with nargs={nargs}"
+            ));
+        }
+    }
+
+    let existing = namespace_attr_names(namespace_value);
+    let (pairs, extras) = match parse_tokens(parser, &view, &tokens, roots, &existing, intermixed) {
         Ok(result) => result,
         Err(err) => return err,
     };
@@ -3465,6 +3767,27 @@ fn argument_tokens(argv: i64, roots: i64) -> Result<Vec<i64>, i64> {
     Ok(items)
 }
 
+/// Names already present on a caller-supplied namespace, used to decide which
+/// defaults CPython would skip (`not hasattr(namespace, dest)`).
+fn namespace_attr_names(namespace: i64) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    if namespace == NONE {
+        return names;
+    }
+    if let Some(pairs) = value::as_namespace(namespace) {
+        for (name, _) in pairs {
+            names.insert(name.clone());
+        }
+        return names;
+    }
+    if let Some(attrs) = value::instance_attributes(namespace) {
+        for (name, _) in attrs.snapshot() {
+            names.insert(name);
+        }
+    }
+    names
+}
+
 fn merge_namespace(namespace: i64, pairs: &[(String, i64)]) -> i64 {
     if namespace == NONE {
         return namespace_instance(pairs);
@@ -3481,6 +3804,16 @@ fn merge_namespace(namespace: i64, pairs: &[(String, i64)]) -> i64 {
         let roots = crate::heap::root_values(std::slice::from_ref(&namespace));
         for (name, item) in pairs {
             value::instance_setattr(namespace, name.clone(), *item);
+        }
+        crate::heap::release_roots(roots);
+        return namespace;
+    }
+    // CPython writes parsed values with `setattr`, so classes (as in
+    // `parse_known_args(args, namespace=C)`) are accepted too.
+    if value::as_class(namespace).is_some() {
+        let roots = crate::heap::root_values(std::slice::from_ref(&namespace));
+        for (name, item) in pairs {
+            crate::core::methods::setattr(namespace, name.as_ptr(), name.len(), *item);
         }
         crate::heap::release_roots(roots);
         return namespace;
@@ -3502,6 +3835,12 @@ struct Scan<'a> {
     help_requested: bool,
     subcommand: Option<String>,
     child_pairs: Vec<(String, i64)>,
+    /// Index of the first `--` token, which terminates option parsing but is
+    /// still part of positional matching (and is stripped from non-REMAINDER
+    /// positional values, like CPython's argument pattern).
+    terminator: Option<usize>,
+    /// Option spellings/dests already warned about as deprecated.
+    warned: Vec<String>,
 }
 
 impl<'a> Scan<'a> {
@@ -3513,6 +3852,19 @@ impl<'a> Scan<'a> {
         if value != NONE {
             root_value(self.roots, value);
         }
+    }
+
+    /// CPython's `ArgumentParser._warning`: write `prog: warning: ...` to
+    /// `sys.stderr`, once per option spelling/destination.
+    fn warn_deprecated(&mut self, key: &str, message: String) {
+        if self.warned.iter().any(|seen| seen == key) {
+            return;
+        }
+        self.warned.push(key.to_string());
+        write_stream(
+            "stderr",
+            &format!("{}: warning: {}\n", self.view.prog, message),
+        );
     }
 
     /// Converts one raw argument according to the action's `type`.
@@ -3550,13 +3902,21 @@ impl<'a> Scan<'a> {
     }
 
     fn action_name(&self, spec: &ArgSpec) -> String {
-        if spec.positional {
-            spec.metavar.clone().unwrap_or_else(|| spec.dest.clone())
-        } else if !spec.flags.is_empty() {
-            spec.flags.join("/")
-        } else {
-            spec.dest.clone()
+        if !spec.positional && !spec.flags.is_empty() {
+            return spec.flags.join("/");
         }
+        if let Some(parts) = &spec.metavar_parts {
+            return match spec.nargs {
+                Nargs::ZeroOrMore | Nargs::OneOrMore if parts.len() >= 2 => {
+                    format!("{}[, {}]", parts[0], parts[1])
+                }
+                _ => parts.join(", "),
+            };
+        }
+        if let Some(metavar) = &spec.metavar {
+            return metavar.clone();
+        }
+        spec.dest.clone()
     }
 
     fn check_choices(&self, spec: &ArgSpec, candidate: i64) -> Result<(), i64> {
@@ -3569,16 +3929,31 @@ impl<'a> Scan<'a> {
         {
             return Ok(());
         }
-        let rendered: Vec<String> = choices.iter().map(|choice| value::repr(*choice)).collect();
-        Err(self.fail(
-            VALUE_ERROR,
-            &format!(
-                "argument {}: invalid choice: {} (choose from {})",
-                self.action_name(spec),
-                value::repr(candidate),
-                rendered.join(", ")
-            ),
-        ))
+        // The displayed choices are `repr(str(choice))`, matching CPython.
+        let rendered: Vec<String> = choices
+            .iter()
+            .map(|choice| value::repr(text_value(&value::to_string(*choice))))
+            .collect();
+        let mut message = format!(
+            "argument {}: invalid choice: {}",
+            self.action_name(spec),
+            value::repr(candidate)
+        );
+        if self.view.suggest_on_error && !choices.is_empty() {
+            if let Some(text) = value::as_str(candidate) {
+                let names: Option<Vec<String>> = choices
+                    .iter()
+                    .map(|choice| value::as_str(*choice).map(str::to_string))
+                    .collect();
+                if let Some(names) = names {
+                    if let Some(close) = closest_match(text, &names) {
+                        message.push_str(&format!(", maybe you meant '{close}'?"));
+                    }
+                }
+            }
+        }
+        message.push_str(&format!(" (choose from {})", rendered.join(", ")));
+        Err(self.fail(VALUE_ERROR, &message))
     }
 
     /// Applies one occurrence of an optional argument.
@@ -3589,6 +3964,16 @@ impl<'a> Scan<'a> {
         raw: &[i64],
     ) -> Result<(), i64> {
         let spec = self.view.options[index].clone();
+        if spec.deprecated {
+            let option = matched_flag
+                .map(str::to_string)
+                .or_else(|| spec.flags.first().cloned())
+                .unwrap_or_default();
+            self.warn_deprecated(
+                &option,
+                format!("option '{option}' is deprecated"),
+            );
+        }
         // Mutually exclusive check.
         if let Some(group) = self.view.groups.get(spec.group) {
             if group.mutex && spec.group < self.group_hit.len() {
@@ -3767,6 +4152,12 @@ impl<'a> Scan<'a> {
     /// Applies one positional occurrence.
     fn apply_positional(&mut self, index: usize, raw: &[i64]) -> Result<(), i64> {
         let spec = self.view.options[index].clone();
+        if spec.deprecated && !raw.is_empty() {
+            self.warn_deprecated(
+                &spec.dest,
+                format!("argument '{}' is deprecated", spec.dest),
+            );
+        }
         if let Some(group) = self.view.groups.get(spec.group) {
             if group.mutex && spec.group < self.group_hit.len() {
                 let name = self.action_name(&spec);
@@ -3824,6 +4215,19 @@ fn pending_message() -> String {
     }
 }
 
+/// Removes CPython's first `--` marker from a positional slice when it falls
+/// inside `[start, start + raw.len())`.
+fn strip_terminator(terminator: Option<usize>, start: usize, raw: &[i64]) -> Vec<i64> {
+    match terminator {
+        Some(position) if position >= start && position - start < raw.len() => {
+            let mut values = raw.to_vec();
+            values.remove(position - start);
+            values
+        }
+        _ => raw.to_vec(),
+    }
+}
+
 fn note_option_like(text: &str, view: &View) -> bool {
     if text == "--" {
         return false;
@@ -3841,6 +4245,39 @@ fn note_option_like(text: &str, view: &View) -> bool {
         return false;
     }
     true
+}
+
+/// `difflib.get_close_matches(word, candidates, n=1)` with the default 0.6
+/// cutoff: the candidate whose longest common subsequence gives the highest
+/// `2*M / (len(a)+len(b))` similarity.
+fn closest_match(word: &str, candidates: &[String]) -> Option<String> {
+    let source: Vec<char> = word.chars().collect();
+    let mut best: Option<(f64, &String)> = None;
+    for candidate in candidates {
+        let target: Vec<char> = candidate.chars().collect();
+        if source.is_empty() && target.is_empty() {
+            continue;
+        }
+        let mut previous = vec![0usize; target.len() + 1];
+        let mut current = vec![0usize; target.len() + 1];
+        for &left in &source {
+            for (index, &right) in target.iter().enumerate() {
+                current[index + 1] = if left == right {
+                    previous[index] + 1
+                } else {
+                    current[index].max(previous[index + 1])
+                };
+            }
+            std::mem::swap(&mut previous, &mut current);
+            current.fill(0);
+        }
+        let matched = previous[target.len()];
+        let ratio = 2.0 * matched as f64 / (source.len() + target.len()) as f64;
+        if ratio >= 0.6 && best.is_none_or(|(score, _)| ratio > score) {
+            best = Some((ratio, candidate));
+        }
+    }
+    best.map(|(_, candidate)| candidate.clone())
 }
 
 fn is_negative_number(text: &str) -> bool {
@@ -3893,7 +4330,18 @@ fn expand_fromfile(view: &View, tokens: &[i64], roots: i64) -> Result<Vec<i64>, 
                 }
             }
             Err(error) => {
-                return Err(fail(NONE, view, RUNTIME_ERROR, &format!("{path}: {error}")));
+                // Match Python's OSError text (`No such file or directory:
+                // 'path'`) instead of Rust's `path: message (os error N)`.
+                let message = match error.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        format!("No such file or directory: '{path}'")
+                    }
+                    std::io::ErrorKind::PermissionDenied => {
+                        format!("Permission denied: '{path}'")
+                    }
+                    _ => format!("{path}: {error}"),
+                };
+                return Err(fail(NONE, view, RUNTIME_ERROR, &message));
             }
         }
     }
@@ -3906,6 +4354,8 @@ fn parse_tokens(
     view: &View,
     tokens: &[i64],
     roots: i64,
+    existing: &std::collections::HashSet<String>,
+    intermixed: bool,
 ) -> Result<(Vec<(String, i64)>, Vec<i64>), i64> {
     // Re-root the caller's tokens so a collection during conversion keeps
     // them alive even when the caller's list is temporary.
@@ -3914,6 +4364,18 @@ fn parse_tokens(
         root_value(roots, token);
     }
     let tokens = expanded.as_slice();
+    // Intermixed parsing first consumes every known optional (with its
+    // operands) and then feeds the remaining tokens to the positionals.
+    let (ordered, intermixed_extras) = if intermixed {
+        intermixed_tokens(parser, view, tokens, roots)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let tokens = if intermixed {
+        ordered.as_slice()
+    } else {
+        tokens
+    };
     let mut scan = Scan {
         view,
         parser,
@@ -3925,6 +4387,8 @@ fn parse_tokens(
         help_requested: false,
         subcommand: None,
         child_pairs: Vec::new(),
+        terminator: None,
+        warned: Vec::new(),
     };
 
     let positionals: Vec<usize> = view
@@ -3944,13 +4408,19 @@ fn parse_tokens(
             return Err(type_error("parse_args() arguments must be str"));
         };
 
-        if !only_positional && text == "--" {
+        // The first `--` terminates option parsing but stays in the token
+        // stream: CPython's argument pattern still lets positional matching
+        // consume it (and strips it afterwards unless the action is
+        // REMAINDER).
+        let is_terminator = !only_positional && text == "--";
+        if is_terminator {
             only_positional = true;
-            index += 1;
-            continue;
+            if scan.terminator.is_none() {
+                scan.terminator = Some(index);
+            }
         }
 
-        if !only_positional && note_option_like(&text, view) {
+        if !is_terminator && note_option_like(&text, view) {
             match handle_option(&mut scan, tokens, index)? {
                 OptionStep::Consumed(next) => {
                     index = next;
@@ -3970,43 +4440,48 @@ fn parse_tokens(
         // Positional token.
         if position >= positionals.len() {
             if let Some(subparsers) = view.subparsers.clone() {
-                let Some((_, child, _)) = subparsers
-                    .parsers
-                    .iter()
-                    .find(|(name, _, _)| name == &text)
-                    .cloned()
-                else {
+                // A `--` before the command is a PARSER marker, which CPython
+                // removes from the positional slice.
+                if is_terminator {
+                    index += 1;
+                    continue;
+                }
+                let Some(entry) = subparsers.find(&text).cloned() else {
                     let choices: Vec<String> = subparsers
-                        .parsers
+                        .choices()
                         .iter()
-                        .map(|(name, _, _)| format!("'{name}'"))
+                        .map(|name| format!("'{name}'"))
                         .collect();
                     let label = subparsers
                         .dest
                         .clone()
                         .or_else(|| subparsers.metavar.clone())
-                        .unwrap_or_else(|| {
-                            let names: Vec<String> = subparsers
-                                .parsers
-                                .iter()
-                                .map(|(name, _, _)| name.clone())
-                                .collect();
-                            format!("{{{}}}", names.join(","))
-                        });
-                    return Err(scan.fail(
-                        VALUE_ERROR,
-                        &format!(
-                            "argument {label}: invalid choice: '{text}' (choose from {})",
-                            choices.join(", ")
-                        ),
-                    ));
+                        .unwrap_or_else(|| subparsers.choices_metavar());
+                    let mut message = format!(
+                        "argument {label}: invalid choice: '{}'",
+                        text
+                    );
+                    if view.suggest_on_error {
+                        let names = subparsers.choices();
+                        if let Some(close) = closest_match(&text, &names) {
+                            message.push_str(&format!(", maybe you meant '{close}'?"));
+                        }
+                    }
+                    message.push_str(&format!(" (choose from {})", choices.join(", ")));
+                    return Err(scan.fail(VALUE_ERROR, &message));
                 };
-                let child_view = match view_of(child) {
+                if entry.deprecated {
+                    scan.warn_deprecated(
+                        &format!("command:{text}"),
+                        format!("command '{text}' is deprecated"),
+                    );
+                }
+                let child_view = match view_of(entry.parser) {
                     Some(child_view) => child_view,
                     None => return Err(attribute_error("add_parser")),
                 };
                 let (pairs, extras) =
-                    parse_child(child, &child_view, &tokens[index + 1..], scan.roots)?;
+                    parse_child(entry.parser, &child_view, &tokens[index + 1..], scan.roots)?;
                 for (_, item) in &pairs {
                     root_value(scan.roots, *item);
                 }
@@ -4027,32 +4502,65 @@ fn parse_tokens(
         let spec = view.options[spec_index].clone();
         match spec.nargs {
             Nargs::Single | Nargs::Optional => {
-                scan.apply_positional(spec_index, &[token])?;
-                position += 1;
-                index += 1;
+                if is_terminator {
+                    // `--` alone does not satisfy a required single value;
+                    // `?` treats it as present without a value.
+                    if spec.nargs == Nargs::Single {
+                        if index + 1 >= tokens.len() {
+                            break;
+                        }
+                        scan.apply_positional(spec_index, &tokens[index + 1..index + 2])?;
+                        position += 1;
+                        index += 2;
+                    } else {
+                        scan.apply_positional(spec_index, &[])?;
+                        position += 1;
+                        index += 1;
+                    }
+                } else {
+                    scan.apply_positional(spec_index, &[token])?;
+                    position += 1;
+                    index += 1;
+                    // CPython's `(-*A-*)`/`(-*A?-*)` patterns swallow a
+                    // `--` that immediately follows the value.
+                    if scan.terminator == Some(index) {
+                        index += 1;
+                    }
+                }
             }
             Nargs::Exact(count) => {
                 let mut raw = Vec::with_capacity(count);
-                while raw.len() < count && index + raw.len() < tokens.len() {
-                    let candidate = tokens[index + raw.len()];
+                let mut cursor = index;
+                let mut skipped_terminator = false;
+                while raw.len() < count && cursor < tokens.len() {
+                    let candidate = tokens[cursor];
                     let candidate_text = value::as_str(candidate).unwrap_or("");
+                    if scan.terminator == Some(cursor) && !skipped_terminator {
+                        skipped_terminator = true;
+                        cursor += 1;
+                        continue;
+                    }
                     if !only_positional && note_option_like(candidate_text, view) {
                         break;
                     }
                     raw.push(candidate);
+                    cursor += 1;
                 }
                 if raw.len() != count {
                     return Err(scan.fail(
                         RUNTIME_ERROR,
                         &format!(
                             "the following arguments are required: {}",
-                            spec.metavar.clone().unwrap_or_else(|| spec.dest.clone())
+                            scan.action_name(&spec)
                         ),
                     ));
                 }
                 scan.apply_positional(spec_index, &raw)?;
                 position += 1;
-                index += count;
+                index = cursor;
+                if scan.terminator == Some(index) {
+                    index += 1;
+                }
             }
             Nargs::Remainder | Nargs::Parser => {
                 let raw = tokens[index..].to_vec();
@@ -4083,12 +4591,22 @@ fn parse_tokens(
                         RUNTIME_ERROR,
                         &format!(
                             "the following arguments are required: {}",
-                            spec.metavar.clone().unwrap_or_else(|| spec.dest.clone())
+                            scan.action_name(&spec)
                         ),
                     ));
                 }
                 let collected = raw[..take.min(raw.len())].to_vec();
-                scan.apply_positional(spec_index, &collected)?;
+                let applied = strip_terminator(scan.terminator, index, &collected);
+                if minimum == 1 && applied.is_empty() {
+                    return Err(scan.fail(
+                        RUNTIME_ERROR,
+                        &format!(
+                            "the following arguments are required: {}",
+                            scan.action_name(&spec)
+                        ),
+                    ));
+                }
+                scan.apply_positional(spec_index, &applied)?;
                 position += 1;
                 index += collected.len();
             }
@@ -4102,14 +4620,7 @@ fn parse_tokens(
             if scan.seen[index] {
                 continue;
             }
-            let is_required = match spec.nargs {
-                Nargs::Single => spec.positional || spec.required,
-                Nargs::OneOrMore | Nargs::Exact(_) | Nargs::Remainder | Nargs::Parser => {
-                    spec.positional || spec.required
-                }
-                Nargs::Optional | Nargs::ZeroOrMore => spec.required,
-            };
-            if is_required {
+            if spec.required {
                 missing.push(scan.action_name(spec));
             }
         }
@@ -4140,14 +4651,10 @@ fn parse_tokens(
             if subparsers.required && scan.subcommand.is_none() {
                 let label = match &subparsers.dest {
                     Some(dest) => dest.clone(),
-                    None => subparsers.metavar.clone().unwrap_or_else(|| {
-                        let names: Vec<String> = subparsers
-                            .parsers
-                            .iter()
-                            .map(|(name, _, _)| name.clone())
-                            .collect();
-                        format!("{{{}}}", names.join(","))
-                    }),
+                    None => subparsers
+                        .metavar
+                        .clone()
+                        .unwrap_or_else(|| subparsers.choices_metavar()),
                 };
                 return Err(scan.fail(
                     RUNTIME_ERROR,
@@ -4168,49 +4675,144 @@ fn parse_tokens(
         if spec.action == ActionKind::Help || spec.action == ActionKind::Version {
             continue;
         }
-        let parsed = scan.values[index];
-        let value = match parsed {
-            Some(value) => Some(value),
-            None => {
-                if let Some((_, default)) = view
-                    .defaults
-                    .iter()
-                    .find(|(name, _)| name.as_str() == spec.dest)
-                {
-                    Some(*default)
-                } else if value::as_str(spec.default) == Some(SUPPRESS) {
-                    None
-                } else if spec.default != NONE {
-                    Some(spec.default)
-                } else if spec.nargs == Nargs::ZeroOrMore && spec.positional {
-                    let empty = value::list_new(Vec::new());
-                    root_value(scan.roots, empty);
-                    Some(empty)
-                } else {
-                    Some(NONE)
-                }
-            }
-        };
-        if let Some(value) = value {
-            upsert(&mut pairs, &spec.dest, value);
+        if let Some(parsed) = scan.values[index] {
+            upsert(&mut pairs, &spec.dest, parsed);
+            continue;
         }
+        // CPython only fills a default when the namespace does not already
+        // carry an attribute of that name.
+        if existing.contains(&spec.dest) {
+            continue;
+        }
+        if value::as_str(spec.default) == Some(SUPPRESS) {
+            continue;
+        }
+        let default = if spec.default != NONE {
+            spec.default
+        } else if spec.nargs == Nargs::ZeroOrMore && spec.positional {
+            let empty = value::list_new(Vec::new());
+            root_value(scan.roots, empty);
+            empty
+        } else {
+            NONE
+        };
+        // String defaults are passed through `type` exactly once, and only
+        // when the action was not supplied (CPython converts them during
+        // `_parse_known_args`).
+        let default = if spec.type_fn != NONE && value::as_str(default).is_some() {
+            scan.convert(spec, default)?
+        } else {
+            default
+        };
+        upsert(&mut pairs, &spec.dest, default);
     }
     if let Some(subparsers) = &view.subparsers {
-        if let (Some(dest), Some(command)) = (&subparsers.dest, &scan.subcommand) {
-            let command = text_value(command);
-            root_value(scan.roots, command);
-            upsert(&mut pairs, dest, command);
+        if let Some(dest) = &subparsers.dest {
+            if !existing.contains(dest) {
+                let value = match &scan.subcommand {
+                    Some(command) => text_value(command),
+                    None => NONE,
+                };
+                if value != NONE {
+                    root_value(scan.roots, value);
+                }
+                upsert(&mut pairs, dest, value);
+            }
         }
     }
     for (name, value) in &view.defaults {
-        if !pairs.iter().any(|(key, _)| key == name) {
-            pairs.push((name.clone(), *value));
+        if existing.contains(name) || pairs.iter().any(|(key, _)| key == name) {
+            continue;
         }
+        pairs.push((name.clone(), *value));
     }
     for (name, value) in &scan.child_pairs {
         upsert(&mut pairs, name, *value);
     }
-    Ok((pairs, scan.extras))
+    let mut extras = scan.extras;
+    extras.extend(intermixed_extras);
+    Ok((pairs, extras))
+}
+
+/// Splits tokens for `parse_intermixed_args`: known optionals (and the
+/// operands they consume) first, then the remaining positional tokens.
+/// Unknown option-like tokens become extras.
+fn intermixed_tokens(
+    parser: i64,
+    view: &View,
+    tokens: &[i64],
+    roots: i64,
+) -> Result<(Vec<i64>, Vec<i64>), i64> {
+    let scan = Scan {
+        view,
+        parser,
+        roots,
+        values: vec![None; view.options.len()],
+        seen: vec![false; view.options.len()],
+        group_hit: vec![None; view.groups.len()],
+        extras: Vec::new(),
+        help_requested: false,
+        subcommand: None,
+        child_pairs: Vec::new(),
+        terminator: None,
+        warned: Vec::new(),
+    };
+    let mut option_tokens = Vec::new();
+    let mut positional_tokens = Vec::new();
+    let mut extras = Vec::new();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = tokens[index];
+        let Some(text) = value::as_str(token) else {
+            return Err(type_error("parse_args() arguments must be str"));
+        };
+        if text == "--" {
+            positional_tokens.extend_from_slice(&tokens[index..]);
+            break;
+        }
+        if !note_option_like(text, view) {
+            positional_tokens.push(token);
+            index += 1;
+            continue;
+        }
+        let (name, inline) = match text.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (text, false),
+        };
+        match lookup_option_checked(&scan, name, text)? {
+            None => {
+                extras.push(token);
+                index += 1;
+            }
+            Some(spec_index) => {
+                let spec = &view.options[spec_index];
+                option_tokens.push(token);
+                index += 1;
+                if spec.action.takes_no_value() || inline {
+                    continue;
+                }
+                match spec.nargs {
+                    Nargs::Single
+                    | Nargs::Optional
+                    | Nargs::Exact(_)
+                    | Nargs::ZeroOrMore
+                    | Nargs::OneOrMore => {
+                        let (raw, consumed) =
+                            collect_operands(&scan, spec, tokens, index, Some(name))?;
+                        option_tokens.extend(raw);
+                        index += consumed;
+                    }
+                    Nargs::Remainder | Nargs::Parser => {
+                        return Err(type_error(
+                            "parse_intermixed_args: positional arg with nargs=A...",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    option_tokens.extend(positional_tokens);
+    Ok((option_tokens, extras))
 }
 
 /// Parses a child parser over the remaining tokens.
@@ -4224,7 +4826,10 @@ fn parse_child(
     for &token in tokens {
         root_value(roots, token);
     }
-    let (pairs, extras) = parse_tokens(parser, view, tokens, roots)?;
+    // A subparser always parses into a fresh namespace, so its defaults are
+    // applied (and later copied over the parent's namespace).
+    let existing = std::collections::HashSet::new();
+    let (pairs, extras) = parse_tokens(parser, view, tokens, roots, &existing, false)?;
     Ok((pairs, extras))
 }
 
@@ -4263,7 +4868,7 @@ fn handle_option(scan: &mut Scan<'_>, tokens: &[i64], index: usize) -> Result<Op
         None => (text, None),
     };
 
-    if let Some(spec_index) = lookup_option_checked(scan, name)? {
+    if let Some(spec_index) = lookup_option_checked(scan, name, text)? {
         let spec = view.options[spec_index].clone();
         if spec.action.takes_no_value() {
             if let Some(inline) = &inline {
@@ -4308,7 +4913,11 @@ fn handle_option(scan: &mut Scan<'_>, tokens: &[i64], index: usize) -> Result<Op
 }
 
 /// Abbreviation-aware lookup that reports ambiguity through the scanner.
-fn lookup_option_checked(scan: &Scan<'_>, name: &str) -> Result<Option<usize>, i64> {
+fn lookup_option_checked(
+    scan: &Scan<'_>,
+    name: &str,
+    display: &str,
+) -> Result<Option<usize>, i64> {
     let view = scan.view;
     if let Some(index) = view.options.iter().position(|spec| {
         !spec.positional
@@ -4348,7 +4957,7 @@ fn lookup_option_checked(scan: &Scan<'_>, name: &str) -> Result<Option<usize>, i
             Err(scan.fail(
                 RUNTIME_ERROR,
                 &format!(
-                    "ambiguous option: {name} could match {}",
+                    "ambiguous option: {display} could match {}",
                     rendered.join(", ")
                 ),
             ))
@@ -4381,14 +4990,40 @@ fn handle_cluster(
         let Some(spec_index) = view.options.iter().position(|spec| {
             !spec.positional && spec.flags.iter().any(|existing| existing == &flag)
         }) else {
-            return Ok(None);
+            // The first unknown character terminates the cluster; the rest of
+            // the token becomes one unrecognized argument (`-ku` -> `-u`).
+            let remainder: String = rest[position..].iter().collect();
+            let extra = text_value(&format!("{prefix}{remainder}"));
+            scan.root(extra);
+            scan.extras.push(extra);
+            return Ok(Some(OptionStep::Consumed(index + 1)));
         };
         let spec = view.options[spec_index].clone();
+        let attached: String = rest[position + 1..].iter().collect();
         if spec.action.takes_no_value() {
+            if let Some(explicit) = attached.strip_prefix('=') {
+                return Err(scan.fail(
+                    VALUE_ERROR,
+                    &format!(
+                        "argument {}: ignored explicit argument '{}'",
+                        scan.action_name(&spec),
+                        explicit
+                    ),
+                ));
+            }
+            if attached.starts_with(prefix) {
+                return Err(scan.fail(
+                    VALUE_ERROR,
+                    &format!(
+                        "argument {}: ignored explicit argument '{}'",
+                        scan.action_name(&spec),
+                        attached
+                    ),
+                ));
+            }
             scan.apply_option(spec_index, Some(flag.as_str()), &[])?;
             continue;
         }
-        let attached: String = rest[position + 1..].iter().collect();
         if !attached.is_empty() {
             let attached = attached.trim_start_matches('=').to_string();
             let raw = text_value(&attached);
@@ -4410,10 +5045,10 @@ fn collect_operands(
     spec: &ArgSpec,
     tokens: &[i64],
     start: usize,
-    flag: Option<&str>,
+    _flag: Option<&str>,
 ) -> Result<(Vec<i64>, usize), i64> {
     let view = scan.view;
-    let label = flag.unwrap_or("argument");
+    let label = scan.action_name(spec);
     let mut raw = Vec::new();
     let mut offset = 0usize;
     let mut take_next = || -> Option<i64> {
@@ -4695,6 +5330,169 @@ where
     lines
 }
 
+/// CPython's `_get_actions_usage_parts`: mutex groups keep their alternatives
+/// as separate wrappable parts, positionals keep declaration order, and a
+/// mutex group reached through a positional is emitted in the positional
+/// stretch (gh-75949).
+fn usage_parts(view: &View, palette: &Palette) -> (Vec<String>, Vec<String>) {
+    let len = view.options.len();
+    let visible = |index: usize| view.options[index].help != SUPPRESS;
+    let mut group_of: Vec<Option<usize>> = vec![None; len];
+    for (group_index, group) in view.groups.iter().enumerate() {
+        if !group.mutex {
+            continue;
+        }
+        for &member in &group.members {
+            if member < len {
+                group_of[member] = Some(group_index);
+            }
+        }
+    }
+    let push_group = |parts: &mut Vec<String>, required: bool, members: &[usize]| {
+        let start = parts.len();
+        let in_group = members.len() > 1;
+        for &member in members {
+            parts.push(summary_usage_part(
+                view,
+                &view.options[member],
+                palette,
+                in_group,
+                required,
+            ));
+        }
+        if in_group && !parts[start..].is_empty() {
+            let opening = if required { "(" } else { "[" };
+            parts[start] = format!("{opening}{}", parts[start]);
+            let last = parts.len() - 1;
+            for part in &mut parts[start..last] {
+                part.push_str(" |");
+            }
+            parts[last].push(if required { ')' } else { ']' });
+        }
+    };
+
+    let mut consumed = vec![false; len];
+    let mut positional_groups: Vec<(bool, Vec<usize>)> = Vec::new();
+    for (index, spec) in view.options.iter().enumerate() {
+        if !spec.positional || !visible(index) {
+            continue;
+        }
+        match group_of[index] {
+            Some(group_index) => {
+                let group = &view.groups[group_index];
+                let mut members: Vec<usize> = group
+                    .members
+                    .iter()
+                    .copied()
+                    .filter(|&member| {
+                        member < len
+                            && !view.options[member].positional
+                            && visible(member)
+                            && !consumed[member]
+                            && group_of[member] == Some(group_index)
+                    })
+                    .collect();
+                members.push(index);
+                for &member in &members {
+                    consumed[member] = true;
+                }
+                positional_groups.push((group.required, members));
+            }
+            None => {
+                consumed[index] = true;
+                positional_groups.push((false, vec![index]));
+            }
+        }
+    }
+
+    let mut optional_groups: Vec<(bool, Vec<usize>)> = Vec::new();
+    for (index, spec) in view.options.iter().enumerate() {
+        if spec.positional || !visible(index) || consumed[index] {
+            continue;
+        }
+        match group_of[index] {
+            Some(group_index) => {
+                let group = &view.groups[group_index];
+                let mut members = vec![index];
+                for &member in &group.members {
+                    if member != index
+                        && member < len
+                        && !view.options[member].positional
+                        && visible(member)
+                        && !consumed[member]
+                        && group_of[member] == Some(group_index)
+                    {
+                        members.push(member);
+                    }
+                }
+                for &member in &members {
+                    consumed[member] = true;
+                }
+                optional_groups.push((group.required, members));
+            }
+            None => {
+                consumed[index] = true;
+                optional_groups.push((false, vec![index]));
+            }
+        }
+    }
+
+    let mut optionals = Vec::new();
+    for (required, members) in &optional_groups {
+        push_group(&mut optionals, *required, members);
+    }
+    let mut positionals = Vec::new();
+    for (required, members) in &positional_groups {
+        push_group(&mut positionals, *required, members);
+    }
+    if let Some(subparsers) = &view.subparsers {
+        if subparsers.help != SUPPRESS {
+            positionals.push(
+                palette.paint(&palette.summary_action, &subparser_metavar(subparsers)),
+            );
+        }
+    }
+    (optionals, positionals)
+}
+
+/// The positional-only usage of `view` (used as `add_subparsers`' `prog`).
+fn positionals_usage_line(view: &View, width: usize) -> String {
+    let palette = Palette::plain();
+    let (_, positionals) = usage_parts(view, &palette);
+    let mut parts = vec![view.prog.clone()];
+    parts.extend(positionals.iter().cloned());
+    let joined = parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if display_width(&joined) <= width {
+        return joined;
+    }
+    let prog_width = view.prog.chars().count();
+    let indent = prog_width + 1;
+    let lines = wrap_usage_parts(
+        std::iter::once(view.prog.as_str()).chain(
+            positionals
+                .iter()
+                .map(String::as_str)
+                .filter(|part| !part.is_empty()),
+        ),
+        indent,
+        width,
+        None,
+    );
+    // CPython strips the leading indent from the first line (it passed an
+    // empty prefix); `add_parser` then prefixes the command name.
+    lines
+        .first()
+        .map(|line| line[indent.min(line.len())..].to_string())
+        .into_iter()
+        .chain(lines.into_iter().skip(1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn format_usage_text_with(view: &View, palette: &Palette, width: usize) -> String {
     if let Some(usage) = &view.usage {
         let colored_prog = format!(
@@ -4707,68 +5505,7 @@ fn format_usage_text_with(view: &View, palette: &Palette, width: usize) -> Strin
             palette.usage, palette.reset, palette.prog_extra, usage, palette.reset
         );
     }
-    let mut optionals: Vec<String> = Vec::new();
-    let mut positionals: Vec<String> = Vec::new();
-    // Optionals first, in declaration order, with mutex groups collapsed.
-    let mut rendered_groups: Vec<usize> = Vec::new();
-    for spec in view.options.iter() {
-        if spec.positional || spec.help == SUPPRESS {
-            continue;
-        }
-        let group_index = spec.group;
-        if let Some(group) = view.groups.get(group_index) {
-            if group.mutex {
-                if rendered_groups.contains(&group_index) {
-                    continue;
-                }
-                rendered_groups.push(group_index);
-                let mut alternatives = Vec::new();
-                for member in &group.members {
-                    let member_spec = &view.options[*member];
-                    if member_spec.help == SUPPRESS {
-                        continue;
-                    }
-                    alternatives.push(summary_usage_part(
-                        view,
-                        member_spec,
-                        palette,
-                        true,
-                        group.required,
-                    ));
-                }
-                if alternatives.is_empty() {
-                    continue;
-                }
-                let body = alternatives.join(" | ");
-                optionals.push(if group.required {
-                    format!("({body})")
-                } else {
-                    format!("[{body}]")
-                });
-                continue;
-            }
-        }
-        optionals.push(summary_usage_part(view, spec, palette, false, false));
-    }
-    for spec in view
-        .options
-        .iter()
-        .filter(|spec| spec.positional && spec.help != SUPPRESS)
-    {
-        // A positional already rendered as part of a mutex group is not
-        // repeated later in the usage line.
-        if view
-            .groups
-            .get(spec.group)
-            .is_some_and(|group| group.mutex && rendered_groups.contains(&spec.group))
-        {
-            continue;
-        }
-        positionals.push(summary_usage_part(view, spec, palette, false, false));
-    }
-    if let Some(subparsers) = &view.subparsers {
-        positionals.push(palette.paint(&palette.summary_action, &subparser_metavar(subparsers)));
-    }
+    let (optionals, positionals) = usage_parts(view, palette);
 
     // CPython lays the usage out as `prog` followed by the optionals and then
     // the positionals, wrapping at `text_width` columns when it does not fit.
@@ -4864,16 +5601,31 @@ fn format_usage_text_with(view: &View, palette: &Palette, width: usize) -> Strin
     text
 }
 
+/// The subparsers action's usage spelling (`_format_args` for `PARSER`).
 fn subparser_metavar(subparsers: &SubparsersState) -> String {
-    let label = subparsers.metavar.clone().unwrap_or_else(|| {
-        let names: Vec<String> = subparsers
-            .parsers
-            .iter()
-            .map(|(name, _, _)| name.clone())
-            .collect();
-        format!("{{{}}}", names.join(","))
-    });
+    let label = subparsers
+        .metavar
+        .clone()
+        .unwrap_or_else(|| subparsers.choices_metavar());
     format!("{label} ...")
+}
+
+/// The subparsers action's help-listing invocation: `_metavar_formatter` with
+/// a count of one, so no `...` suffix.
+fn subparser_invocation(subparsers: &SubparsersState) -> String {
+    subparsers
+        .metavar
+        .clone()
+        .unwrap_or_else(|| subparsers.choices_metavar())
+}
+
+/// One `_ChoicesPseudoAction` invocation: `name (alias1, alias2)`.
+fn subparser_choice_invocation(entry: &SubparserEntry) -> String {
+    if entry.aliases.is_empty() {
+        entry.name.clone()
+    } else {
+        format!("{} ({})", entry.name, entry.aliases.join(", "))
+    }
 }
 
 fn help_invocation(view: &View, spec: &ArgSpec) -> String {
@@ -4949,17 +5701,104 @@ fn help_invocation_colored(view: &View, spec: &ArgSpec, palette: &Palette) -> St
     }
 }
 
-fn help_text_for(view: &View, spec: &ArgSpec) -> String {
+/// Returns `(rendered help, whether the action has any help at all)`.
+///
+/// CPython decides between "same line" and "next line" from the raw
+/// `action.help` truthiness, but renders the `ArgumentDefaultsHelpFormatter`
+/// suffix and `%(name)s` expansions afterwards.
+fn help_text_for(view: &View, spec: &ArgSpec) -> (String, bool) {
     if spec.help == SUPPRESS {
-        return String::new();
+        return (String::new(), false);
     }
+    let has_help = !spec.help.is_empty();
     let mut text = spec.help.clone();
-    if view.allocator_formatter() && !text.is_empty() {
+    if view.allocator_formatter()
+        && !text.contains("%(default)")
+        && !spec.required
+        && (!spec.positional
+            || matches!(spec.nargs, Nargs::Optional | Nargs::ZeroOrMore))
+    {
         if let Some(default) = effective_default(view, spec) {
             text.push_str(&format!(" (default: {})", value::to_string(default)));
         }
     }
-    text
+    if text.contains('%') {
+        text = expand_help(view, spec, &text);
+    }
+    (text, has_help)
+}
+
+/// Expands the `%(name)s` placeholders argparse accepts in help strings.
+fn expand_help(view: &View, spec: &ArgSpec, text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find('%') {
+        out.push_str(&rest[..index]);
+        rest = &rest[index..];
+        if let Some(tail) = rest.strip_prefix("%%") {
+            out.push('%');
+            rest = tail;
+            continue;
+        }
+        let Some(open) = rest.strip_prefix("%(") else {
+            out.push('%');
+            rest = &rest[1..];
+            continue;
+        };
+        let Some(close) = open.find(')') else {
+            out.push_str(rest);
+            return out;
+        };
+        let key = &open[..close];
+        let after = &open[close + 1..];
+        let Some(conversion) = after.strip_prefix('s') else {
+            out.push_str(rest);
+            return out;
+        };
+        let value = match key {
+            "prog" => view.prog.clone(),
+            "default" => match effective_default(view, spec) {
+                Some(default) => value::to_string(default),
+                None => String::new(),
+            },
+            "type" => {
+                if spec.type_fn == NONE {
+                    "None".to_string()
+                } else if let Some(function) = value::as_function(spec.type_fn) {
+                    function.name.clone()
+                } else if let Some(name) = value::class_display_name(spec.type_fn) {
+                    name.to_string()
+                } else {
+                    value::to_string(spec.type_fn)
+                }
+            }
+            "choices" => spec
+                .choices
+                .as_ref()
+                .map(|choices| {
+                    choices
+                        .iter()
+                        .map(|choice| value::to_string(*choice))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default(),
+            "const" => value::to_string(spec.const_value),
+            "dest" => spec.dest.clone(),
+            "metavar" => spec
+                .metavar
+                .clone()
+                .unwrap_or_else(|| positional_metavar(view, spec)),
+            _ => {
+                out.push_str(rest);
+                return out;
+            }
+        };
+        out.push_str(&value);
+        rest = conversion;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn effective_default(view: &View, spec: &ArgSpec) -> Option<i64> {
@@ -4980,18 +5819,57 @@ struct HelpEntry {
     invoked: String,
     invoked_colored: String,
     help: String,
+    /// CPython renders the help column based on the raw `action.help`
+    /// truthiness, even when the expanded text is empty.
+    has_help: bool,
     indent: usize,
 }
 
 impl HelpEntry {
     fn new(view: &View, spec: &ArgSpec, palette: &Palette, indent: usize) -> HelpEntry {
+        let (help, has_help) = help_text_for(view, spec);
         HelpEntry {
             invoked: help_invocation(view, spec),
             invoked_colored: help_invocation_colored(view, spec, palette),
-            help: help_text_for(view, spec),
+            help,
+            has_help,
             indent,
         }
     }
+}
+
+/// Subparser action and `_ChoicesPseudoAction` entries.
+fn subparser_help_entries(
+    view: &View,
+    subparsers: &SubparsersState,
+    palette: &Palette,
+    indent: usize,
+) -> Vec<HelpEntry> {
+    let mut entries = Vec::new();
+    let help_visible = !subparsers.help.is_empty() && subparsers.help != SUPPRESS;
+    entries.push(HelpEntry {
+        invoked: subparser_invocation(subparsers),
+        invoked_colored: palette
+            .paint(&palette.action, &subparser_invocation(subparsers)),
+        help: subparsers.help.replace("%(prog)s", &view.prog),
+        has_help: help_visible,
+        indent,
+    });
+    for entry in &subparsers.parsers {
+        // CPython lists only choices that declare a help text.
+        if entry.help.is_empty() || entry.help == SUPPRESS {
+            continue;
+        }
+        let invocation = subparser_choice_invocation(entry);
+        entries.push(HelpEntry {
+            invoked: invocation.clone(),
+            invoked_colored: palette.paint(&palette.action, &invocation),
+            help: entry.help.replace("%(prog)s", &view.prog),
+            has_help: true,
+            indent: indent.saturating_mul(2),
+        });
+    }
+    entries
 }
 
 /// Layout parameters CPython's `HelpFormatter` reads from its instance.
@@ -5007,7 +5885,7 @@ impl Default for FormatterLayout {
         Self {
             indent_increment: 2,
             max_help_position: 24,
-            width: DEFAULT_FORMATTER_WIDTH as usize,
+            width: default_formatter_width(),
         }
     }
 }
@@ -5073,9 +5951,10 @@ fn format_help_text(view: &View) -> String {
     let view = &resolved;
     let palette = active_palette(view.color);
     let indent = layout.indent_increment;
-    let mut sections: Vec<(String, Vec<HelpEntry>)> = Vec::new();
+    // `(title, description, entries)` in CPython's `_action_groups` order.
+    let mut sections: Vec<(String, Option<String>, Vec<HelpEntry>)> = Vec::new();
 
-    // Positional arguments (including the subparsers action).
+    // Positional arguments (including an untitled subparsers action).
     let mut positional_entries = Vec::new();
     for spec in view.options.iter().filter(|spec| spec.positional) {
         if spec.help == SUPPRESS {
@@ -5084,27 +5963,12 @@ fn format_help_text(view: &View) -> String {
         positional_entries.push(HelpEntry::new(view, spec, &palette, indent));
     }
     if let Some(subparsers) = &view.subparsers {
-        positional_entries.push(HelpEntry {
-            invoked: subparser_metavar(subparsers),
-            invoked_colored: palette.paint(&palette.action, &subparser_metavar(subparsers)),
-            help: String::new(),
-            indent,
-        });
-        for (name, _, help) in &subparsers.parsers {
-            // CPython lists only choices that declare a help text.
-            if help.is_empty() || help == SUPPRESS {
-                continue;
-            }
-            positional_entries.push(HelpEntry {
-                invoked: name.clone(),
-                invoked_colored: palette.paint(&palette.action, name),
-                help: help.clone(),
-                indent: indent.saturating_mul(2),
-            });
+        if subparsers.title.is_none() {
+            positional_entries.extend(subparser_help_entries(view, subparsers, &palette, indent));
         }
     }
     if !positional_entries.is_empty() {
-        sections.push(("positional arguments".to_string(), positional_entries));
+        sections.push(("positional arguments".to_string(), None, positional_entries));
     }
 
     // Options by display group.
@@ -5120,7 +5984,7 @@ fn format_help_text(view: &View) -> String {
         default_entries.push(HelpEntry::new(view, spec, &palette, indent));
     }
     if !default_entries.is_empty() {
-        sections.push(("options".to_string(), default_entries));
+        sections.push(("options".to_string(), None, default_entries));
     }
     for (index, group) in view.groups.iter().enumerate() {
         if index == 0 || group.mutex {
@@ -5138,13 +6002,25 @@ fn format_help_text(view: &View) -> String {
         }
         if !entries.is_empty() {
             let title = group.title.clone().unwrap_or_else(|| "options".to_string());
-            sections.push((title, entries));
+            sections.push((title, group.description.clone(), entries));
+        }
+    }
+    // A titled subparsers action forms its own display group after the
+    // declared groups (CPython creates it when `add_subparsers` runs).
+    if let Some(subparsers) = &view.subparsers {
+        if let Some(title) = &subparsers.title {
+            let entries = subparser_help_entries(view, subparsers, &palette, indent);
+            sections.push((
+                title.clone(),
+                subparsers.description.clone(),
+                entries,
+            ));
         }
     }
 
     let max_invocation = sections
         .iter()
-        .flat_map(|(_, entries)| entries.iter())
+        .flat_map(|(_, _, entries)| entries.iter())
         .map(|entry| entry.indent + entry.invoked.chars().count())
         .max()
         .unwrap_or(0);
@@ -5152,25 +6028,38 @@ fn format_help_text(view: &View) -> String {
 
     let mut text = format_usage_text_with(view, &palette, layout.width);
     if let Some(description) = &view.description {
+        let description = description.replace("%(prog)s", &view.prog);
         text.push('\n');
         if view.raw_text() || view.raw_description() {
-            text.push_str(description);
+            text.push_str(&description);
         } else {
-            text.push_str(&wrap_text(description, layout.width.max(11), 0));
+            text.push_str(&wrap_text(&description, layout.width.max(11), 0));
         }
         text.push('\n');
     }
-    for (title, entries) in sections {
+    for (title, description, entries) in sections {
         text.push('\n');
         text.push_str(&palette.heading);
         text.push_str(&title);
         text.push(':');
         text.push_str(&palette.reset);
         text.push('\n');
+        if let Some(description) = &description {
+            if view.raw_text() || view.raw_description() {
+                text.push_str(description);
+            } else {
+                let width = layout.width.saturating_sub(indent).max(11);
+                for line in wrap_text(description, width, indent).split('\n') {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+            }
+            text.push('\n');
+        }
         for entry in entries {
             let header = format!("{}{}", " ".repeat(entry.indent), entry.invoked);
             let colored_header = format!("{}{}", " ".repeat(entry.indent), entry.invoked_colored);
-            if entry.help.is_empty() {
+            if !entry.has_help {
                 text.push_str(&colored_header);
                 text.push('\n');
                 continue;
@@ -5203,55 +6092,75 @@ fn format_help_text(view: &View) -> String {
         }
     }
     if let Some(epilog) = &view.epilog {
+        let epilog = epilog.replace("%(prog)s", &view.prog);
         text.push('\n');
         if view.raw_text() || view.raw_description() {
-            text.push_str(epilog);
+            text.push_str(&epilog);
         } else {
-            text.push_str(&wrap_text(epilog, layout.width.max(11), 0));
+            text.push_str(&wrap_text(&epilog, layout.width.max(11), 0));
         }
         text.push('\n');
     }
     text
 }
 
-/// Greedy word wrapping used for descriptions and help text. Existing
-/// newlines start a new paragraph line.
+/// `textwrap.fill` as CPython's `HelpFormatter` uses it: ASCII whitespace
+/// runs collapse to one space (so `\u{a0}` is *not* a break), the text is
+/// filled to `width` columns and every line starts with `indent` spaces.
 fn wrap_text(text: &str, width: usize, indent: usize) -> String {
-    if text.trim().is_empty() {
+    let mut collapsed = String::with_capacity(text.len());
+    let mut last_space = true;
+    for ch in text.chars() {
+        if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c') {
+            if !last_space {
+                collapsed.push(' ');
+                last_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            last_space = false;
+        }
+    }
+    let trimmed = collapsed.trim_matches(' ');
+    if trimmed.is_empty() {
         return String::new();
     }
-    let mut out = String::new();
+    let content_width = width.saturating_sub(indent).max(1);
+    let padding = " ".repeat(indent);
+    let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
-    let mut first = true;
-    for paragraph in text.split('\n') {
-        if !first {
-            if !line.is_empty() {
-                out.push_str(&line);
-            }
-            out.push('\n');
-            line.clear();
+    for word in trimmed.split(' ') {
+        let word_len = word.chars().count();
+        if !line.is_empty() && line.chars().count() + 1 + word_len <= content_width {
+            line.push(' ');
+            line.push_str(word);
+            continue;
         }
-        first = false;
-        for word in paragraph.split_whitespace() {
-            if line.is_empty() {
-                line.push_str(&" ".repeat(indent));
-                line.push_str(word);
-            } else if line.chars().count() + 1 + word.chars().count() <= width {
-                line.push(' ');
-                line.push_str(word);
-            } else {
-                out.push_str(&line);
-                out.push('\n');
-                line.clear();
-                line.push_str(&" ".repeat(indent));
-                line.push_str(word);
-            }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
         }
+        if word_len <= content_width {
+            line.push_str(word);
+            continue;
+        }
+        // `textwrap` breaks words longer than the line.
+        let mut chunk = String::new();
+        for ch in word.chars() {
+            if chunk.chars().count() == content_width {
+                lines.push(std::mem::take(&mut chunk));
+            }
+            chunk.push(ch);
+        }
+        line = chunk;
     }
     if !line.is_empty() {
-        out.push_str(&line);
+        lines.push(line);
     }
-    out
+    lines
+        .into_iter()
+        .map(|line| format!("{padding}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // -------------------------------------------------------------------------

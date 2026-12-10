@@ -144,13 +144,12 @@ pub(crate) fn call(
     }
     // A namespace member used as `obj.method()` is a plain value stored in
     // the namespace, not a bound method: call it without an implicit self.
+    // Module namespaces of pure-Python modules use this representation, so
+    // `code.InteractiveConsole(...)` must reach the stored class even though
+    // it is not a zero-argument native function.
     if let Some(pairs) = value::as_namespace(obj) {
         if let Some((_, function)) = pairs.iter().find(|(name, _)| name == &method) {
-            // A zero-argument native function stored in a namespace is a
-            // plain callable (`sys._jit.is_enabled`), not a bound method.
-            if value::as_function(*function).is_some_and(|function| function.arity == 0) {
-                return builtins::call(*function, argc, argv);
-            }
+            return builtins::call(*function, argc, argv);
         }
     }
     if let Some(module) = value::as_module(obj) {
@@ -871,6 +870,39 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
         // surface (`class S(str): pass; S('a').upper()`).
         if let Some(payload) = value::scalar_payload(obj) {
             return call(payload, method.as_ptr(), method.len(), argc, argv);
+        }
+        // A subclass of a native container (`class L(list): pass`) inherits
+        // the wrapped container's method surface the same way. The native
+        // methods operate on the payload stored in the instance, so dispatch
+        // on the instance itself rather than on an unwrapped value.
+        let args = if argc == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: checked above; caller contract.
+            unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+        };
+        // `bytearray` must be checked before `bytes`, which also accepts a
+        // bytearray receiver.
+        if value::as_bytearray(obj).is_some() {
+            return bytearray_method(obj, method, &args);
+        }
+        if let Some(bytes) = value::as_bytes(obj) {
+            return bytes_method(obj, bytes.to_vec(), method, &args);
+        }
+        if value::as_memoryview(obj).is_some() {
+            return memoryview_method(obj, method, &args);
+        }
+        if value::as_list(obj).is_some() {
+            return list_method(obj, method, &args);
+        }
+        if value::as_dict(obj).is_some() {
+            return dict_method(obj, method, &args);
+        }
+        if value::as_tuple(obj).is_some() {
+            return tuple_method(obj, method, &args);
+        }
+        if value::as_set(obj).is_some() {
+            return set_method(obj, method, &args);
         }
         return attribute_error(obj, method);
     };
@@ -2074,13 +2106,16 @@ pub(crate) fn call_kw(
     }
     if let Some(pairs) = value::as_namespace(obj) {
         if let Some((_, function)) = pairs.iter().find(|(name, _)| name == &method) {
-            if value::as_function(*function).is_some_and(|function| function.arity == 0) {
-                return builtins::call_kw(*function, argc, argv, kwargc, kw_argv);
-            }
+            return builtins::call_kw(*function, argc, argv, kwargc, kw_argv);
         }
     }
     if let Some(module) = value::as_module(obj) {
-        if module.path().is_some() {
+        // A source (pure-Python) module has no native spec: resolve the
+        // attribute from the module namespace and call the resulting value
+        // with the keyword binder. `module_call_kw` only knows the native
+        // spec tables, so it would report a spurious missing attribute for
+        // every pure module (`unittest.mock.patch(target=...)`).
+        if module.path().is_some() || hydro_ir::stdlib::module(module.name()).is_none() {
             let function = modules::module_attr(module, &method);
             if exc::pending() {
                 return NONE;

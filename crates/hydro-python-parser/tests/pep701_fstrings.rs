@@ -106,3 +106,111 @@ fn format_spec_with_nested_expression_and_reused_quotes() {
     assert_eq!(joined.values.len(), 1);
     assert!(matches!(&joined.values[0], Expr::FormattedValue(_)));
 }
+
+#[test]
+fn three_level_format_spec_nesting() {
+    // CPython's MAX_EXPR_NESTING is 3: the outer field plus two fields nested
+    // in its format spec. See test_fstring.test_format_specifier_expressions.
+    let expr = parse_expr(r#"f'result: {value:{width:{0}}.{precision:1}}'"#);
+    let Expr::JoinedStr(joined) = &expr else {
+        panic!("expected JoinedStr, got {expr:?}");
+    };
+    let value = joined
+        .values
+        .iter()
+        .find_map(|value| match value {
+            Expr::FormattedValue(value) => Some(value),
+            _ => None,
+        })
+        .expect("outer interpolation");
+    let spec = value.format_spec.as_ref().expect("outer format spec");
+    let Expr::JoinedStr(spec) = spec.as_ref() else {
+        panic!("expected JoinedStr format spec, got {spec:?}");
+    };
+    let nested: Vec<_> = spec
+        .values
+        .iter()
+        .filter_map(|value| match value {
+            Expr::FormattedValue(value) => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nested.len(), 2, "expected two nested spec fields: {spec:?}");
+    let inner_spec = nested[0]
+        .format_spec
+        .as_ref()
+        .expect("nested field's own format spec");
+    let Expr::JoinedStr(inner_spec) = inner_spec.as_ref() else {
+        panic!("expected JoinedStr format spec, got {inner_spec:?}");
+    };
+    assert!(
+        inner_spec
+            .values
+            .iter()
+            .any(|value| matches!(value, Expr::FormattedValue(_))),
+        "expected `{{0}}` inside the nested format spec: {inner_spec:?}"
+    );
+}
+
+#[test]
+fn fourth_level_format_spec_nesting_is_rejected() {
+    assert!(
+        Expr::parse(r#"f'{a:{b:{c:{d}}}}'"#, "<test>").is_err(),
+        "a fourth nested replacement field must be a syntax error"
+    );
+}
+
+#[test]
+fn newline_inside_single_quoted_replacement_field() {
+    // PEP 701 allows newlines inside a replacement field expression even when
+    // the enclosing literal is single quoted (test_grammar.test_complex_lambda).
+    let source = "f\"{test1(\n    foo=lambda: 1,\n    bar=lambda: 2,\n)}\"";
+    let expr = parse_expr(source);
+    assert!(matches!(expr, Expr::JoinedStr(_)));
+}
+
+#[test]
+fn newline_in_single_quoted_format_spec_is_rejected() {
+    let err = Expr::parse("f'{1:d\n}'", "<test>")
+        .expect_err("a newline in a single-quoted format spec must fail");
+    let message = err.to_string();
+    assert!(
+        message.contains("newlines are not allowed in format specifiers"),
+        "unexpected error: {message}"
+    );
+}
+
+#[test]
+fn non_ascii_literal_inside_multiline_fstring() {
+    // Regression test for test_grammar.test_complex_lambda: multi-byte
+    // characters must not confuse the literal scanner's position handling.
+    let source = "f\"{test1(\n    foo=lambda: '、、、、、、、、、、、、、、、、、',\n    bar=lambda: 'abcdefghijklmnopqrstuvwxyz 123456789 123456789',\n)}\"";
+    let expr = parse_expr(source);
+    assert!(matches!(expr, Expr::JoinedStr(_)));
+}
+
+#[test]
+fn unterminated_replacement_field_reports_expecting_rbrace() {
+    let err =
+        Expr::parse("f'{'", "<test>").expect_err("an unterminated replacement field must fail");
+    let message = err.to_string();
+    assert!(
+        message.contains("f-string: expecting '}'"),
+        "unexpected error: {message}"
+    );
+}
+
+#[test]
+fn non_ascii_literals_in_raw_and_triple_quoted_strings() {
+    // Byte offsets are tracked across multi-byte source characters; every
+    // literal flavour must scan to its real closing quote.
+    for source in [
+        "r'、、、、'",
+        "'''、、、、'''",
+        "r'''、、、、'''",
+        "rf'、、{x}、、'",
+        "f'''{x}、、'''",
+    ] {
+        let _ = parse_expr(source);
+    }
+}

@@ -43,7 +43,7 @@ pub(crate) enum ScanErrorKind {
     FString,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Frame {
     /// Number of `()[]{}` delimiters opened inside the replacement field's
     /// expression part. Used to tell a dict/set display from a field brace.
@@ -51,38 +51,93 @@ struct Frame {
     /// True once a top-level `:` switched this replacement field into its
     /// format spec. Quotes are literal text in a format spec.
     in_spec: bool,
+    /// The `()[]{}` delimiters currently open in the expression part, so an
+    /// unterminated literal can name the delimiter that was never closed.
+    brackets: Vec<char>,
 }
 
-fn eof_error(
+/// Describe the innermost replacement field being scanned, for EOF errors.
+///
+/// Returns `(field_open, in_format_spec, innermost_open_delimiter)`.
+fn frame_eof_state(frames: &[Frame]) -> (bool, bool, Option<char>) {
+    match frames.last() {
+        Some(frame) => (true, frame.in_spec, frame.brackets.last().copied()),
+        None => (false, false, None),
+    }
+}
+
+/// CPython's message for an unterminated string or f/t-string literal.
+fn unterminated_message(prefix: char, triple: bool) -> String {
+    if triple {
+        format!("unterminated triple-quoted {prefix}-string literal")
+    } else {
+        format!("unterminated {prefix}-string literal")
+    }
+}
+
+/// Build the EOF diagnostic for the current scan state.
+fn scan_eof_error(
     kind: ScanErrorKind,
     triple: bool,
-    unclosed_field: bool,
+    interpolating: bool,
+    prefix: char,
+    frames: &[Frame],
+    pos: TextSize,
+) -> LexicalError {
+    let (unclosed_field, in_format_spec, innermost_bracket) = frame_eof_state(frames);
+    let error = match kind {
+        ScanErrorKind::Lexer => {
+            if unclosed_field && !in_format_spec {
+                // CPython reports the innermost bracket that was still open
+                // when the input ended, e.g. `'{' was never closed`.
+                LexicalErrorType::OtherError(match innermost_bracket {
+                    Some(open) => format!("'{open}' was never closed"),
+                    None => "'{' was never closed".to_owned(),
+                })
+            } else if interpolating {
+                LexicalErrorType::OtherError(unterminated_message(prefix, triple))
+            } else if triple {
+                LexicalErrorType::Eof
+            } else {
+                LexicalErrorType::StringError
+            }
+        }
+        ScanErrorKind::FString => {
+            LexicalErrorType::FStringError(if unclosed_field && !in_format_spec {
+                FStringErrorType::UnclosedLbrace
+            } else {
+                FStringErrorType::UnterminatedString
+            })
+        }
+    };
+    LexicalError {
+        error,
+        location: pos,
+    }
+}
+
+/// Report a newline in a single-quoted literal. F/t-string literal text uses
+/// CPython's "unterminated ... literal" wording; format spec text is rejected
+/// with the dedicated format-spec message.
+fn newline_error(
+    kind: ScanErrorKind,
+    interpolating: bool,
+    prefix: char,
+    in_format_spec: bool,
     pos: TextSize,
 ) -> LexicalError {
     match kind {
         ScanErrorKind::Lexer => LexicalError {
-            error: if unclosed_field || !triple {
-                LexicalErrorType::StringError
+            error: if in_format_spec {
+                LexicalErrorType::OtherError(format!(
+                    "{prefix}-string: newlines are not allowed in format specifiers \
+                     for single quoted {prefix}-strings"
+                ))
+            } else if interpolating {
+                LexicalErrorType::OtherError(unterminated_message(prefix, false))
             } else {
-                LexicalErrorType::Eof
+                LexicalErrorType::OtherError("EOL while scanning string literal".to_owned())
             },
-            location: pos,
-        },
-        ScanErrorKind::FString => LexicalError {
-            error: LexicalErrorType::FStringError(if unclosed_field {
-                FStringErrorType::UnclosedLbrace
-            } else {
-                FStringErrorType::UnterminatedString
-            }),
-            location: pos,
-        },
-    }
-}
-
-fn newline_error(kind: ScanErrorKind, pos: TextSize) -> LexicalError {
-    match kind {
-        ScanErrorKind::Lexer => LexicalError {
-            error: LexicalErrorType::OtherError("EOL while scanning string literal".to_owned()),
             location: pos,
         },
         ScanErrorKind::FString => LexicalError {
@@ -92,12 +147,39 @@ fn newline_error(kind: ScanErrorKind, pos: TextSize) -> LexicalError {
     }
 }
 
-fn depth_error(kind: ScanErrorKind, pos: TextSize) -> LexicalError {
+/// CPython reports "expecting '}'" when a nested literal reuses the enclosing
+/// f/t-string quote and ends the input before the replacement field closes.
+fn expected_rbrace_error(kind: ScanErrorKind, prefix: char, pos: TextSize) -> LexicalError {
     match kind {
         ScanErrorKind::Lexer => LexicalError {
-            error: LexicalErrorType::OtherError(
-                "f-string expressions nested too deeply".to_owned(),
-            ),
+            error: LexicalErrorType::OtherError(format!("{prefix}-string: expecting '}}'")),
+            location: pos,
+        },
+        ScanErrorKind::FString => LexicalError {
+            error: LexicalErrorType::FStringError(FStringErrorType::UnclosedLbrace),
+            location: pos,
+        },
+    }
+}
+
+/// Whether an error is the "ran out of input inside a string literal" family.
+fn is_unterminated_string_error(error: &LexicalErrorType) -> bool {
+    match error {
+        LexicalErrorType::StringError | LexicalErrorType::Eof => true,
+        LexicalErrorType::OtherError(msg) => {
+            msg.starts_with("unterminated ") || msg.starts_with("EOL while")
+        }
+        LexicalErrorType::FStringError(FStringErrorType::UnterminatedString) => true,
+        _ => false,
+    }
+}
+
+fn depth_error(kind: ScanErrorKind, prefix: char, pos: TextSize) -> LexicalError {
+    match kind {
+        ScanErrorKind::Lexer => LexicalError {
+            error: LexicalErrorType::OtherError(format!(
+                "{prefix}-string: expressions nested too deeply"
+            )),
             location: pos,
         },
         ScanErrorKind::FString => LexicalError {
@@ -125,26 +207,23 @@ fn prefix_before_quote(out: &str) -> Option<StringKind> {
     StringKind::try_from(c1).ok()
 }
 
-fn is_interpolating(out: &str) -> bool {
-    prefix_before_quote(out)
-        .map(|kind| kind.is_any_fstring() || kind.is_any_tstring())
-        .unwrap_or(false)
-}
-
 /// Scan the body of an f-string / template-string literal.
 ///
 /// * `quote`/`triple` describe the enclosing literal.
 /// * `out` receives the raw source characters of the body. The opening quote
 ///   is *not* included and, when `include_closing_quote` is false, neither is
 ///   the closing quote (this matches `Tok::String::value`).
+/// * `prefix` is the literal's prefix letter (`'f'` or `'t'`) and only selects
+///   the wording of diagnostics.
 pub(crate) fn scan_literal_body<C: CharCursor>(
     cursor: &mut C,
     out: &mut String,
     quote: char,
     triple: bool,
     kind: ScanErrorKind,
+    prefix: char,
 ) -> Result<(), LexicalError> {
-    scan_body(cursor, out, quote, triple, true, kind, false, 0)
+    scan_body(cursor, out, quote, triple, true, kind, false, 0, prefix)
 }
 
 /// Scan a string literal which starts *after* its opening quote.
@@ -159,16 +238,33 @@ pub(crate) fn scan_quoted_string<C: CharCursor>(
     kind: ScanErrorKind,
     depth: u32,
 ) -> Result<(), LexicalError> {
+    let string_kind = prefix_before_quote(out);
+    let interpolating = string_kind
+        .map(|kind| kind.is_any_fstring() || kind.is_any_tstring())
+        .unwrap_or(false);
+    let prefix = match string_kind {
+        Some(kind) if kind.is_any_tstring() => 't',
+        _ => 'f',
+    };
     if depth > MAX_NESTED_STRINGS {
-        return Err(depth_error(kind, cursor.position()));
+        return Err(depth_error(kind, prefix, cursor.position()));
     }
-    let interpolating = is_interpolating(out);
     let triple = cursor.peek_at(0) == Some(quote) && cursor.peek_at(1) == Some(quote);
     if triple {
         out.push(cursor.advance().expect("peeked quote"));
         out.push(cursor.advance().expect("peeked quote"));
     }
-    scan_body(cursor, out, quote, triple, interpolating, kind, true, depth)
+    scan_body(
+        cursor,
+        out,
+        quote,
+        triple,
+        interpolating,
+        kind,
+        true,
+        depth,
+        prefix,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -181,23 +277,38 @@ fn scan_body<C: CharCursor>(
     kind: ScanErrorKind,
     include_closing_quote: bool,
     depth: u32,
+    prefix: char,
 ) -> Result<(), LexicalError> {
     let mut frames: Vec<Frame> = Vec::new();
     loop {
         let ch = match cursor.advance() {
             Some(ch) => ch,
             None => {
-                return Err(eof_error(
+                return Err(scan_eof_error(
                     kind,
                     triple,
-                    !frames.is_empty(),
+                    interpolating,
+                    prefix,
+                    &frames,
                     cursor.position(),
                 ))
             }
         };
 
         if ch == '\n' && !triple {
-            return Err(newline_error(kind, cursor.position()));
+            // PEP 701 allows a newline inside a replacement field's expression
+            // even for single-quoted literals; literal text (including format
+            // spec text) still cannot span lines.
+            let in_format_spec = frames.last().map(|frame| frame.in_spec).unwrap_or(false);
+            if frames.is_empty() || in_format_spec {
+                return Err(newline_error(
+                    kind,
+                    interpolating,
+                    prefix,
+                    in_format_spec,
+                    cursor.position(),
+                ));
+            }
         }
 
         if frames.is_empty() {
@@ -234,7 +345,16 @@ fn scan_body<C: CharCursor>(
                     match cursor.peek_at(0) {
                         Some('{') | Some('}') => {}
                         Some(_) => out.push(cursor.advance().expect("peeked char")),
-                        None => return Err(eof_error(kind, triple, false, cursor.position())),
+                        None => {
+                            return Err(scan_eof_error(
+                                kind,
+                                triple,
+                                interpolating,
+                                prefix,
+                                &frames,
+                                cursor.position(),
+                            ))
+                        }
                     }
                 }
                 '{' if interpolating => {
@@ -272,34 +392,73 @@ fn scan_body<C: CharCursor>(
         }
 
         match ch {
-            '\'' | '"' => scan_quoted_string(cursor, out, ch, kind, depth + 1)?,
+            '\'' | '"' => {
+                // `out` already ends with the nested literal's opening quote,
+                // so an f/t prefix is visible just before it.
+                let nested_interpolating = prefix_before_quote(out)
+                    .map(|kind| kind.is_any_fstring() || kind.is_any_tstring())
+                    .unwrap_or(false);
+                let nested_triple = cursor.peek_at(0) == Some(ch) && cursor.peek_at(1) == Some(ch);
+                match scan_quoted_string(cursor, out, ch, kind, depth + 1) {
+                    Ok(()) => {}
+                    // A plain nested literal that reuses the enclosing quote
+                    // and runs out of input before the field closes means the
+                    // closing quote was really meant for the outer literal.
+                    // Nested interpolating literals report their own errors.
+                    Err(err)
+                        if !nested_interpolating
+                            && ch == quote
+                            && nested_triple == triple
+                            && is_unterminated_string_error(&err.error) =>
+                    {
+                        return Err(expected_rbrace_error(kind, prefix, err.location));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
             '\\' => {
                 if let Some(next) = cursor.advance() {
                     out.push(next);
                 } else {
-                    return Err(eof_error(kind, triple, false, cursor.position()));
+                    return Err(scan_eof_error(
+                        kind,
+                        triple,
+                        interpolating,
+                        prefix,
+                        &frames,
+                        cursor.position(),
+                    ));
                 }
             }
             '#' => {
                 // Comments are allowed inside replacement fields (PEP 701).
-                // A single-quoted literal cannot contain the required newline.
+                // They always end at a newline; newlines are allowed inside
+                // an expression even for a single-quoted literal.
                 loop {
                     match cursor.advance() {
                         Some(next) => {
                             out.push(next);
                             if next == '\n' {
-                                if !triple {
-                                    return Err(newline_error(kind, cursor.position()));
-                                }
                                 break;
                             }
                         }
-                        None => return Err(eof_error(kind, triple, false, cursor.position())),
+                        None => {
+                            return Err(scan_eof_error(
+                                kind,
+                                triple,
+                                interpolating,
+                                prefix,
+                                &frames,
+                                cursor.position(),
+                            ))
+                        }
                     }
                 }
             }
             '{' | '[' | '(' => {
-                frames.last_mut().expect("non-empty").bracket_depth += 1;
+                let frame = frames.last_mut().expect("non-empty");
+                frame.bracket_depth += 1;
+                frame.brackets.push(ch);
             }
             '}' | ']' | ')' => {
                 let has_open_delimiter = frames
@@ -309,6 +468,7 @@ fn scan_body<C: CharCursor>(
                 if has_open_delimiter {
                     if let Some(frame) = frames.last_mut() {
                         frame.bracket_depth -= 1;
+                        frame.brackets.pop();
                     }
                 } else if ch == '}' {
                     frames.pop();

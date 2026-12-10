@@ -6,15 +6,18 @@
 # It recognises the declarations that the public ``symtable`` API needs:
 # module/function/class blocks, parameters, assignments, annotated
 # assignments, imports, ``global``/``nonlocal``, loop/comprehension targets,
-# ``with``/``except`` targets and name references.  The flag values, scope
-# encoding and raw table attributes match CPython 3.14.9 so the vendored
-# ``symtable.py`` wrapper can consume them unchanged.
+# ``with``/``except`` targets and name references.  PEP 649 annotation
+# scopes, PEP 695 type-parameter/type-alias/type-variable scopes and inlined
+# list/set/dict comprehensions are modelled so the hierarchy matches what
+# CPython's ``symtable`` reports.  The flag values, scope encoding and raw
+# table attributes match CPython 3.14.9 so the vendored ``symtable.py``
+# wrapper can consume them unchanged.
 #
 # Limitations: the scanner is line/bracket based rather than a real parser.
-# It does not evaluate type-parameter scopes, does not create the PEP 649
-# ``__annotate__``/type-alias/type-variable blocks, and treats generator
-# expressions as part of the enclosing block.  Dotted targets and pattern
-# matching are handled best-effort.  Line numbers are the physical source
+# Generator expressions still live in their own block, dotted targets and
+# pattern matching are handled best-effort, and only the syntax errors that
+# affect symbol-table construction (unmatched brackets and a parameter
+# redeclared global) are reported.  Line numbers are the physical source
 # lines of the declarations that are actually seen.
 
 USE = 16
@@ -75,9 +78,12 @@ class _Table:
         self.varnames = []
         self.nested = 0
         self.parent = parent
+        self.annotation_scope = None
         if parent is not None:
             parent.children.append(self)
-            if parent.type == TYPE_FUNCTION or parent.nested:
+            if (parent.type == TYPE_FUNCTION
+                    or parent.type == TYPE_TYPE_PARAMETERS
+                    or parent.nested):
                 self.nested = 1
 
     def __repr__(self):
@@ -87,6 +93,97 @@ class _Table:
 
 def _new_table(kind, name, lineno, parent):
     return _Table(kind, name, lineno, parent)
+
+
+_context = {"filename": "?", "lines": []}
+
+
+def _raise_syntax(message, lineno, offset):
+    lines = _context["lines"]
+    text = lines[lineno - 1] if 0 < lineno <= len(lines) else None
+    raise SyntaxError(message, (_context["filename"], lineno, offset, text))
+
+
+def _keyword_offset(lineno, word):
+    lines = _context["lines"]
+    if 0 < lineno <= len(lines):
+        index = lines[lineno - 1].find(word)
+        if index >= 0:
+            return index + 1
+    return 1
+
+
+_COOKIE_CHARS = frozenset(
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+
+
+def _source_encoding(source):
+    """Return the PEP 263 coding cookie of *source*, or ``None``."""
+    for line in source.split(b"\n", 2)[:2]:
+        index = line.find(b"coding")
+        if index < 0:
+            continue
+        rest = line[index + len("coding"):].lstrip(b" \t")
+        if rest[:1] not in (b":", b"="):
+            continue
+        rest = rest[1:].lstrip(b" \t")
+        end = 0
+        while end < len(rest) and rest[end] in _COOKIE_CHARS:
+            end += 1
+        if end:
+            return rest[:end].decode("ascii")
+    return None
+
+
+def _decode_source(source):
+    """Decode a bytes source according to its PEP 263 coding cookie."""
+    if source.startswith(b"\xef\xbb\xbf"):
+        return source.decode("utf-8-sig")
+    encoding = _source_encoding(source) or "utf-8"
+    try:
+        return source.decode(encoding)
+    except LookupError:
+        raise SyntaxError("unknown encoding: %s" % encoding,
+                          (_context["filename"], 1, 0, None))
+
+
+def _check_brackets(masked):
+    """Raise ``SyntaxError`` for an unmatched closing bracket."""
+    depth = 0
+    line = 1
+    column = 1
+    for ch in masked:
+        if ch == "\n":
+            line += 1
+            column = 1
+            continue
+        if ch == "(" or ch == "[" or ch == "{":
+            depth += 1
+        elif ch == ")" or ch == "]" or ch == "}":
+            depth -= 1
+            if depth < 0:
+                lines = _context["lines"]
+                text = lines[line - 1] if line - 1 < len(lines) else None
+                raise SyntaxError("unmatched %r" % ch,
+                                  (_context["filename"], line, column, text))
+        column += 1
+
+
+def _new_annotation(table, lineno):
+    """Create a PEP 649 ``__annotate__`` block in *table*."""
+    annotation = _new_table(TYPE_ANNOTATION, "__annotate__", lineno, table)
+    _bind_name(annotation, ".format", DEF_PARAM)
+    _mark_use(annotation, ".format")
+    return annotation
+
+
+def _ensure_annotation(table, lineno):
+    """Return *table*'s lazily created block for annotated statements."""
+    if table.type == TYPE_ANNOTATION:
+        return table
+    if table.annotation_scope is None:
+        table.annotation_scope = _new_annotation(table, lineno)
+    return table.annotation_scope
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +614,232 @@ def _bind_annotated_target(text, table):
         _bind_target(text, table, 0)
 
 
+def _top_level_word(text, word, start=0):
+    """Return the index of *word* outside any brackets, or ``-1``."""
+    depth = 0
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "(" or ch == "[" or ch == "{":
+            depth += 1
+        elif ch == ")" or ch == "]" or ch == "}":
+            if depth > 0:
+                depth -= 1
+        elif depth == 0 and (ch.isalpha() or ch == "_"):
+            if _starts_word(text, i, word):
+                return i
+        i += 1
+    return -1
+
+
+def _next_clause(text, start):
+    """Return the nearest top-level ``for``/``if`` index at or after *start*."""
+    result = -1
+    for word in ("for", "if"):
+        position = _top_level_word(text, word, start)
+        if position >= 0 and (result < 0 or position < result):
+            result = position
+    return result
+
+
+def _target_names(text):
+    names = []
+    for part in _split_top_level(text, ","):
+        part = part.strip()
+        while part.startswith("*"):
+            part = part[1:].lstrip()
+        if part.startswith("(") and part.endswith(")"):
+            names.extend(_target_names(part[1:-1]))
+            continue
+        name, _ = _read_identifier(part, 0)
+        if name:
+            names.append(name)
+    return names
+
+
+def _mark_comp_cells(table, names, tables, start):
+    """Flag inlined comprehension targets captured by a nested scope."""
+    for name in names:
+        flags = table.symbols.get(name, 0)
+        if not flags:
+            continue
+        for nested in tables[start:]:
+            nested_flags = nested.symbols.get(name, 0)
+            if nested_flags & USE and not nested_flags & (DEF_BOUND | DEF_NONLOCAL):
+                table.symbols[name] = flags | DEF_COMP_CELL
+                break
+
+
+def _process_comprehension(inside, lineno, table, tables):
+    """Inline a list/set/dict comprehension into *table* (CPython 3.14)."""
+    first = _top_level_word(inside, "for")
+    if first < 0:
+        return
+    element = inside[:first]
+    rest = inside[first:]
+    targets = []
+    while rest:
+        rest = rest.lstrip()
+        if _starts_word(rest, 0, "async"):
+            rest = rest[len("async"):].lstrip()
+        if _starts_word(rest, 0, "for"):
+            after = rest[len("for"):]
+            in_pos = _top_level_word(after, "in")
+            if in_pos < 0:
+                break
+            target = after[:in_pos]
+            remainder = after[in_pos + len("in"):]
+            boundary = _next_clause(remainder, 0)
+            iterable = remainder if boundary < 0 else remainder[:boundary]
+            _bind_target(target, table, DEF_COMP_ITER)
+            targets.extend(_target_names(target))
+            iterable = _prepare_expr(iterable, lineno, table, tables)
+            _scan_uses(table, iterable)
+            if boundary < 0:
+                rest = ""
+            else:
+                rest = remainder[boundary:]
+        elif _starts_word(rest, 0, "if"):
+            after = rest[len("if"):]
+            boundary = _next_clause(after, 0)
+            condition = after if boundary < 0 else after[:boundary]
+            condition = _prepare_expr(condition, lineno, table, tables)
+            _scan_uses(table, condition)
+            if boundary < 0:
+                rest = ""
+            else:
+                rest = after[boundary:]
+        else:
+            break
+    start = len(tables)
+    element = _prepare_expr(element, lineno, table, tables)
+    _scan_uses(table, element)
+    _mark_comp_cells(table, targets, tables, start)
+
+
+def _handle_comprehensions(text, lineno, table, tables):
+    """Replace inlined comprehensions in *text* with blanks after scanning."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "[" or ch == "{":
+            closer = "]" if ch == "[" else "}"
+            end = _matching(text, i, ch, closer)
+            if end < 0:
+                out.append(ch)
+                i += 1
+                continue
+            inside = text[i + 1:end]
+            if _top_level_word(inside, "for") >= 0:
+                _process_comprehension(inside, lineno, table, tables)
+                out.append(" " * (end - i + 1))
+            else:
+                out.append(ch)
+                out.append(_handle_comprehensions(inside, lineno, table, tables))
+                out.append(closer)
+            i = end + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _parse_type_params(text, table, lineno, tables):
+    """Populate a PEP 695 type-parameter block and return its names."""
+    names = []
+    for part in _split_top_level(text, ","):
+        part = part.strip()
+        if not part:
+            continue
+        name, end = _read_identifier(part, 0)
+        if not name:
+            continue
+        _bind_name(table, name, DEF_LOCAL | DEF_TYPE_PARAM)
+        names.append(name)
+        rest = part[end:].strip()
+        colon = _find_top_level_colon(rest)
+        if colon >= 0:
+            bound = rest[colon + 1:]
+        else:
+            bound = rest
+        default = ""
+        equals = _find_equals(bound)
+        if equals:
+            default = bound[equals[0] + 1:]
+            bound = bound[:equals[0]]
+        if not bound and not default:
+            continue
+        variable = _new_table(TYPE_TYPE_VARIABLE, name, lineno, table)
+        tables.append(variable)
+        _bind_name(variable, ".format", DEF_PARAM)
+        _mark_use(variable, ".format")
+        if bound:
+            _scan_uses(variable, bound)
+        if default:
+            _scan_uses(variable, default)
+    return names
+
+
+def _split_type_params(text, end):
+    """Split a ``[...]`` clause following an identifier.
+
+    Returns ``(params, tail)`` where *tail* is the text after the closing
+    bracket, or ``(None, rest)`` when there is no type-parameter clause.
+    """
+    stripped = text[end:]
+    head = stripped.lstrip()
+    if not head.startswith("["):
+        return None, text[end:]
+    open_index = end + (len(stripped) - len(head))
+    close = _matching(text, open_index, "[", "]")
+    if close < 0:
+        return None, text[end:]
+    return text[open_index + 1:close], text[close + 1:]
+
+
+def _handle_type_alias(text, lineno, table, tables):
+    """Handle ``type Name = value`` and ``type Name[T] = value``."""
+    rest = text.strip()[len("type "):].lstrip()
+    name, end = _read_identifier(rest, 0)
+    if not name:
+        return False
+    params, tail = _split_type_params(rest, end)
+    if params is not None:
+        after = tail.lstrip()
+        if not after.startswith("="):
+            return False
+        equals = _find_equals(tail)
+        if not equals:
+            return False
+        _bind_name(table, name, DEF_LOCAL)
+        type_params = _new_table(TYPE_TYPE_PARAMETERS, name, lineno, table)
+        tables.append(type_params)
+        _parse_type_params(params, type_params, lineno, tables)
+        alias = _new_table(TYPE_TYPE_ALIAS, name, lineno, type_params)
+        tables.append(alias)
+        value = tail[equals[0] + 1:]
+        _bind_name(alias, ".format", DEF_PARAM)
+        _mark_use(alias, ".format")
+        value = _prepare_expr(value, lineno, alias, tables)
+        _scan_uses(alias, value)
+        return True
+    equals = _find_equals(tail)
+    if not equals:
+        return False
+    _bind_name(table, name, DEF_LOCAL)
+    alias = _new_table(TYPE_TYPE_ALIAS, name, lineno, table)
+    tables.append(alias)
+    value = tail[equals[0] + 1:]
+    _bind_name(alias, ".format", DEF_PARAM)
+    _mark_use(alias, ".format")
+    value = _prepare_expr(value, lineno, alias, tables)
+    _scan_uses(alias, value)
+    return True
+
+
 def _mark_walrus(text, table):
     i = 0
     while i + 1 < len(text):
@@ -607,6 +930,7 @@ def _handle_genexprs(text, lineno, table, tables):
 
 def _prepare_expr(text, lineno, table, tables):
     _mark_walrus(text, table)
+    text = _handle_comprehensions(text, lineno, table, tables)
     text = _handle_lambdas(text, lineno, table, tables)
     return _handle_genexprs(text, lineno, table, tables)
 
@@ -632,6 +956,8 @@ def _handle_assignment(text, table, lineno, tables):
             start = position + 1
         right = text[start:]
         for target in targets:
+            if _find_top_level_colon(target) >= 0:
+                _ensure_annotation(table, lineno)
             _bind_annotated_target(target, table)
         right = _prepare_expr(right, lineno, table, tables)
         _scan_uses(table, right)
@@ -639,6 +965,7 @@ def _handle_assignment(text, table, lineno, tables):
 
     colon = _find_top_level_colon(text)
     if colon >= 0:
+        _ensure_annotation(table, lineno)
         _bind_annotated_target(text, table)
         return True
     return False
@@ -658,6 +985,7 @@ def _handle_lambdas(text, lineno, table, tables):
     child = _new_table(TYPE_FUNCTION, "lambda", lineno, table)
     tables.append(child)
     _parse_params(params, child, table)
+    body = _handle_comprehensions(body, lineno, child, tables)
     body = _handle_lambdas(body, lineno, child, tables)
     body = _handle_genexprs(body, lineno, child, tables)
     _scan_uses(child, body)
@@ -706,12 +1034,16 @@ def _handle_from_import(text, table):
                 _bind_name(table, name, DEF_IMPORT)
 
 
-def _handle_global(text, table):
+def _handle_global(text, table, lineno):
     rest = text[len("global "):]
     for part in _split_top_level(rest, ","):
         name, _ = _read_identifier(part, 0)
-        if name:
-            _add(table, name, DEF_GLOBAL, GLOBAL_EXPLICIT)
+        if not name:
+            continue
+        if table.type == TYPE_FUNCTION and name in table.varnames:
+            _raise_syntax("name '%s' is parameter and global" % name,
+                          lineno, _keyword_offset(lineno, "global"))
+        _add(table, name, DEF_GLOBAL, GLOBAL_EXPLICIT)
 
 
 def _handle_nonlocal(text, table):
@@ -729,6 +1061,7 @@ def _handle_del(text, table):
 
 
 def _parse_params(text, child, parent):
+    names = []
     for part in _split_top_level(text, ","):
         part = part.strip()
         if not part or part == "/" or part == "*":
@@ -753,8 +1086,10 @@ def _parse_params(text, child, parent):
             continue
         _bind_name(child, name, DEF_PARAM)
         child.varnames.append(name)
+        names.append(name)
         if default:
             _scan_uses(parent, default)
+    return names
 
 
 def _process_inline_body(body, lineno, table, tables):
@@ -775,19 +1110,27 @@ def _handle_def(text, lineno, table, tables):
     if not name:
         return None
     _bind_name(table, name, DEF_LOCAL)
-    child = _new_table(TYPE_FUNCTION, name, lineno, table)
+    params_text, tail = _split_type_params(rest, end)
+    if params_text is not None:
+        parent = _new_table(TYPE_TYPE_PARAMETERS, name, lineno, table)
+        tables.append(parent)
+        _parse_type_params(params_text, parent, lineno, tables)
+    else:
+        parent = table
+    _new_annotation(parent, lineno)
+    child = _new_table(TYPE_FUNCTION, name, lineno, parent)
     tables.append(child)
-    open_paren = rest.find("(", end)
+    open_paren = tail.find("(")
     after = ""
     if open_paren >= 0:
-        close = _matching(rest, open_paren, "(", ")")
+        close = _matching(tail, open_paren, "(", ")")
         if close >= 0:
-            _parse_params(rest[open_paren + 1:close], child, table)
-            after = rest[close + 1:]
+            _parse_params(tail[open_paren + 1:close], child, parent)
+            after = tail[close + 1:]
         else:
-            _parse_params(rest[open_paren + 1:], child, table)
+            _parse_params(tail[open_paren + 1:], child, parent)
     else:
-        after = rest[end:]
+        after = tail
     colon = _find_top_level_colon(after)
     body = ""
     if colon >= 0:
@@ -803,21 +1146,28 @@ def _handle_class(text, lineno, table, tables):
     if not name:
         return None
     _bind_name(table, name, DEF_LOCAL)
-    child = _new_table(TYPE_CLASS, name, lineno, table)
+    params_text, tail = _split_type_params(rest, end)
+    if params_text is not None:
+        parent = _new_table(TYPE_TYPE_PARAMETERS, name, lineno, table)
+        tables.append(parent)
+        _parse_type_params(params_text, parent, lineno, tables)
+    else:
+        parent = table
+    child = _new_table(TYPE_CLASS, name, lineno, parent)
     tables.append(child)
-    open_paren = rest.find("(", end)
+    open_paren = tail.find("(")
     after = ""
     if open_paren >= 0:
-        close = _matching(rest, open_paren, "(", ")")
+        close = _matching(tail, open_paren, "(", ")")
         if close >= 0:
-            bases = _prepare_expr(rest[open_paren + 1:close], lineno, table, tables)
-            _scan_uses(table, bases)
-            after = rest[close + 1:]
+            bases = _prepare_expr(tail[open_paren + 1:close], lineno, parent, tables)
+            _scan_uses(parent, bases)
+            after = tail[close + 1:]
         else:
-            bases = _prepare_expr(rest[open_paren + 1:], lineno, table, tables)
-            _scan_uses(table, bases)
+            bases = _prepare_expr(tail[open_paren + 1:], lineno, parent, tables)
+            _scan_uses(parent, bases)
     else:
-        after = rest[end:]
+        after = tail
     colon = _find_top_level_colon(after)
     body = ""
     if colon >= 0:
@@ -999,7 +1349,7 @@ def _process_statement(text, lineno, table, tables):
         _handle_from_import(text, table)
         return None
     if text.startswith("global "):
-        _handle_global(text, table)
+        _handle_global(text, table, lineno)
         return None
     if text.startswith("nonlocal "):
         _handle_nonlocal(text, table)
@@ -1035,14 +1385,14 @@ def _process_statement(text, lineno, table, tables):
         return _handle_condition(text, lineno, table, tables, "match ")
     if text.startswith("case "):
         return _handle_case(text, lineno, table, tables)
-    if text.startswith("type ") and _find_equals(text):
-        equals = _find_equals(text)
-        name, _ = _read_identifier(text, len("type "))
+    if text.startswith("type "):
+        rest = text[len("type "):].lstrip()
+        name, end = _read_identifier(rest, 0)
         if name:
-            _bind_name(table, name, DEF_LOCAL)
-        if equals:
-            _scan_uses(table, text[equals[0] + 1:])
-        return None
+            tail = rest[end:].lstrip()
+            if tail.startswith("=") or tail.startswith("["):
+                if _handle_type_alias(text, lineno, table, tables):
+                    return None
     if _handle_assignment(text, table, lineno, tables):
         return None
     text = _prepare_expr(text, lineno, table, tables)
@@ -1057,11 +1407,21 @@ def _process_statement(text, lineno, table, tables):
 def _find_enclosing(table, name):
     parent = table.parent
     while parent is not None:
-        if parent.type == TYPE_FUNCTION:
-            flags = parent.symbols.get(name, 0)
-            if flags & DEF_BOUND or ((flags >> SCOPE_OFF) & SCOPE_MASK) == CELL:
+        flags = parent.symbols.get(name, 0)
+        scope = (flags >> SCOPE_OFF) & SCOPE_MASK
+        if parent.type == TYPE_FUNCTION or parent.type == TYPE_TYPE_PARAMETERS:
+            if flags & DEF_BOUND or scope == CELL:
                 return parent
+        elif parent.type == TYPE_CLASS:
+            # A class-scope binding that a method (or annotation) sees is
+            # recorded as a free-class variable on the class block.
+            if flags & DEF_BOUND:
+                parent.symbols[name] = flags | DEF_FREE_CLASS
         elif parent.type == TYPE_MODULE:
+            # Only an inlined comprehension cell can be closed over from
+            # module scope.
+            if scope == CELL:
+                return parent
             return None
         parent = parent.parent
     return None
@@ -1077,11 +1437,21 @@ def _resolve_scopes(tables):
             if table.symbols[name] & DEF_GLOBAL:
                 module.symbols[name] = _with_scope(
                     module.symbols.get(name, 0) | DEF_GLOBAL, GLOBAL_EXPLICIT)
+    # Inlined comprehension targets captured by a nested scope are cells in
+    # the enclosing block (even at module or class scope).
+    for table in tables:
+        for name in list(table.symbols.keys()):
+            flags = table.symbols[name]
+            if flags & DEF_COMP_CELL:
+                table.symbols[name] = _with_scope(flags, CELL)
     # Resolve genuinely free variables in nested functions to enclosing
     # function cells.  Class scopes never act as closures.
     for table in tables:
         for name in list(table.symbols.keys()):
             flags = table.symbols[name]
+            if flags & DEF_COMP_CELL:
+                table.symbols[name] = _with_scope(flags, CELL)
+                continue
             if flags & DEF_GLOBAL:
                 table.symbols[name] = _with_scope(flags, GLOBAL_EXPLICIT)
                 continue
@@ -1120,9 +1490,10 @@ def _with_scope(flags, scope):
 
 def symtable(source, filename, compile_type):
     """Return the top-level raw symbol table for *source*."""
-    if isinstance(source, bytes):
-        source = source.decode("utf-8")
-    elif not isinstance(source, str):
+    global _context
+    if isinstance(source, (bytes, str)):
+        raw = source
+    else:
         raise TypeError("symtable() argument 1 must be str or bytes")
     if not isinstance(compile_type, str):
         raise TypeError("symtable() argument 3 must be str")
@@ -1136,9 +1507,15 @@ def symtable(source, filename, compile_type):
         raise ValueError("symtable() arg 3 must be 'exec' or 'eval' or 'single'")
     if isinstance(filename, bytes):
         filename = filename.decode("utf-8")
+    elif not isinstance(filename, str):
+        raise TypeError("symtable() argument 2 must be str")
+    _context = {"filename": filename, "lines": []}
+    source = _decode_source(raw) if isinstance(raw, bytes) else raw
+    _context["lines"] = source.split("\n")
     top = _new_table(TYPE_MODULE, "top", 0, None)
     tables = [top]
     masked = _mask_source(source)
+    _check_brackets(masked)
     lines = _logical_lines(masked)
     stack = [(-1, top, True)]
     for lineno, indent, text in lines:

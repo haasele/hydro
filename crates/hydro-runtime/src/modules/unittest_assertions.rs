@@ -6,6 +6,8 @@
 //! family, `assertWarns`/`assertWarnsRegex`, `assertLogs`/`assertNoLogs` and
 //! the deprecated `fail*` aliases. Everything else returns `None` so the caller
 //! can fall back to the existing dispatch (no method is implemented twice).
+//! The public assertions are declared in `unittest::test_case`'s native method
+//! table so `self` binds; this module only implements their dispatch.
 //!
 //! Dispatch contract
 //! -----------------
@@ -62,45 +64,22 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>
     dispatch(function, args, &keywords)
 }
 
-/// Attaches the assertions owned by this module to a native `TestCase` class.
+/// Completes the `_assertNotWarns` helper on a native `TestCase` class.
 ///
-/// `modules::unittest` builds the class and its method table; the new methods
-/// are installed afterwards with [`value::class_set_attr`], which keeps the
-/// class definition in one owner and avoids a second dispatch table. Call this
-/// right after `unittest::test_case()` (idempotent: it simply reassigns the
-/// same native function values).
+/// The assertion methods this module owns are declared in
+/// [`crate::modules::unittest::test_case`]'s native method table, so they bind
+/// `self` as instance methods; class attributes would be plain callables and
+/// would receive no receiver. Only the private helper needs extra metadata:
+/// it is not in the static spec table and carries its own full signature and
+/// entry, so the shared method binder binds `msg=` and calls the trampoline
+/// directly, exactly like the signed public assertions.
 pub(crate) fn install(class: i64) {
-    // (Python-visible name, native dispatch name, minimum argc incl. `self`).
-    static METHODS: [(&str, &str, usize); 17] = [
-        ("assertIsSubclass", "TestCase.assertIsSubclass", 3),
-        ("assertNotIsSubclass", "TestCase.assertNotIsSubclass", 3),
-        ("assertWarns", "TestCase.assertWarns", 2),
-        ("assertWarnsRegex", "TestCase.assertWarnsRegex", 3),
-        ("assertLogs", "TestCase.assertLogs", 1),
-        ("assertNoLogs", "TestCase.assertNoLogs", 1),
-        ("assertStartsWith", "TestCase.assertStartsWith", 3),
-        ("assertNotStartsWith", "TestCase.assertNotStartsWith", 3),
-        ("assertEndsWith", "TestCase.assertEndsWith", 3),
-        ("assertNotEndsWith", "TestCase.assertNotEndsWith", 3),
-        ("failIf", "TestCase.failIf", 2),
-        ("failUnless", "TestCase.failUnless", 2),
-        ("failIfEqual", "TestCase.failIfEqual", 3),
-        ("failUnlessEqual", "TestCase.failUnlessEqual", 3),
-        ("failIfAlmostEqual", "TestCase.failIfAlmostEqual", 3),
-        ("failUnlessAlmostEqual", "TestCase.failUnlessAlmostEqual", 3),
-        ("failUnlessRaises", "TestCase.failUnlessRaises", 2),
-    ];
-    for (python_name, native_name, arity) in METHODS {
-        let function = value::native_function_new("unittest", native_name, arity);
-        value::class_set_attr(class, python_name.to_string(), function);
-    }
-    // `_assertNotWarns` is CPython's private helper behind `assertNotWarns`.
-    // It is not in the static spec table (CPython exposes only the private
-    // name), so the class attribute carries its own full signature and entry:
-    // the shared method binder binds `msg=` and calls the trampoline directly,
-    // exactly like the signed public assertions.
-    let function = value::native_function_new("unittest", "TestCase.assertWarns", 2);
-    value::class_set_attr(class, "_assertNotWarns".to_string(), function);
+    let Some(attribute) = value::class_lookup(class, "_assertNotWarns") else {
+        return;
+    };
+    let function = match attribute {
+        value::ClassEntry::Method(_, function) | value::ClassEntry::Attr(function) => function,
+    };
     let signature = vec![
         value::ParamMeta {
             name: "self".to_string(),

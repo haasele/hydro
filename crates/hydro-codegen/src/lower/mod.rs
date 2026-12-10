@@ -140,6 +140,9 @@ struct Runtime {
     float_new: FuncId,
     complex_new: FuncId,
     binop: FuncId,
+    /// Augmented-assignment operator: tries the left operand's `__i<op>__`
+    /// method before falling back to [`Self::binop`].
+    inplace_binop: FuncId,
     unop: FuncId,
     truthy: FuncId,
     print: FuncId,
@@ -346,6 +349,12 @@ impl Runtime {
                 Some(i64t),
             )?,
             binop: declare_runtime(module, "hydro_binop", &[i32t, i64t, i64t], Some(i64t))?,
+            inplace_binop: declare_runtime(
+                module,
+                "hydro_inplace_binop",
+                &[i32t, i64t, i64t],
+                Some(i64t),
+            )?,
             unop: declare_runtime(module, "hydro_unop", &[i32t, i64t], Some(i64t))?,
             truthy: declare_runtime(module, "hydro_truthy", &[i64t], Some(i64t))?,
             print: declare_runtime(module, "hydro_print", &[i64t, ptr], Some(i64t))?,
@@ -3073,7 +3082,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 {
                     self.lower_int_arith(*op, lhs, rhs)?
                 } else {
-                    self.lower_binop(*op, lhs, rhs)?
+                    self.lower_inplace_binop(*op, lhs, rhs)?
                 };
                 self.define_var(var, result)?;
             }
@@ -5395,6 +5404,22 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     fn lower_binop(&mut self, op: BinOp, lhs: Value, rhs: Value) -> Result<Value, CodegenError> {
         let code = self.builder.ins().iconst(types::I32, op.code() as i64);
         let id = self.runtime.binop;
+        let result = self.call_rt(id, &[code, lhs, rhs])?;
+        self.emit_exc_check()?;
+        Ok(result)
+    }
+
+    /// Lower an augmented-assignment operator. The runtime tries the left
+    /// operand's `__i<op>__` method and then falls back to the ordinary
+    /// binary operator, matching CPython's in-place protocol.
+    fn lower_inplace_binop(
+        &mut self,
+        op: BinOp,
+        lhs: Value,
+        rhs: Value,
+    ) -> Result<Value, CodegenError> {
+        let code = self.builder.ins().iconst(types::I32, op.code() as i64);
+        let id = self.runtime.inplace_binop;
         let result = self.call_rt(id, &[code, lhs, rhs])?;
         self.emit_exc_check()?;
         Ok(result)

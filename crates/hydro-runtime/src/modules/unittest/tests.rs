@@ -89,6 +89,60 @@ fn assertion_helpers_pass_and_fail() {
 }
 
 #[test]
+fn additional_assertions_bind_the_instance_and_accept_msg() {
+    let _guard = serial();
+    exc::init();
+    let case = call_value(test_case(), &[]);
+    let builtin = |name: &str| crate::modules::module_get_by_name("builtins", name);
+    // `self` must be supplied by the bound method call, not by the caller.
+    assert_eq!(
+        method(
+            case,
+            "assertIsSubclass",
+            &[builtin("Exception"), builtin("object")]
+        ),
+        NONE
+    );
+    assert!(
+        !exc::pending(),
+        "assertIsSubclass left an exception: {}",
+        value::to_string(exc::pending_value())
+    );
+
+    // A failing assertion reports `AssertionError`, and `msg` reaches the
+    // message (proving the extra positional slot of the 3-to-4 spec).
+    assert_eq!(
+        method(
+            case,
+            "assertIsSubclass",
+            &[builtin("int"), builtin("str"), string("boom")]
+        ),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), i64::from(ASSERTION_ERROR));
+    let message = value::to_string(exc::pending_value());
+    assert!(message.contains("boom"), "{message}");
+    exc::clear();
+
+    // The remaining dynamically dispatched assertions share the same binding.
+    assert_eq!(
+        method(case, "assertEndsWith", &[string("abc"), string("bc")]),
+        NONE
+    );
+    assert!(!exc::pending());
+    assert_eq!(
+        method(
+            case,
+            "assertStartsWith",
+            &[string("abc"), string("zz"), string("nope")]
+        ),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), i64::from(ASSERTION_ERROR));
+    exc::clear();
+}
+
+#[test]
 fn registry_and_runner() {
     let _guard = serial();
     reset();

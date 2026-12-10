@@ -2888,6 +2888,48 @@ pub(crate) fn call_kw(
             }
             return zip_strict(argc, argv, strict);
         }
+        // `map(function, iterable, *iterables, strict=...)`: `strict` is the
+        // only keyword CPython 3.14's `map` accepts. The flag is evaluated
+        // like a normal truth test, so any object works.
+        if matches!(&func.body, FunctionBody::Builtin(Builtin::Map)) {
+            let mut strict = false;
+            let mut seen = false;
+            if kwargc > 0 {
+                if kw_argv.is_null() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "keyword arguments were passed without an argument buffer",
+                    );
+                }
+                // SAFETY: `kw_argv` holds `2 * kwargc` readable values.
+                let pairs = unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) };
+                for pair in pairs.as_chunks::<2>().0 {
+                    let Some(keyword) = value::as_str(pair[0]) else {
+                        return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
+                    };
+                    if keyword != "strict" {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!("map() got an unexpected keyword argument '{keyword}'"),
+                        );
+                    }
+                    if seen {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            "map() got multiple values for keyword argument 'strict'",
+                        );
+                    }
+                    strict = value::truthy(pair[1]);
+                    seen = true;
+                }
+            }
+            if argc < 2 || argv.is_null() {
+                return builtin_arity_error("map", "at least 2", argc);
+            }
+            // SAFETY: `argv` points at `argc` readable values (checked above).
+            let arguments = unsafe { std::slice::from_raw_parts(argv, argc) };
+            return map_many_strict(arguments[0], &arguments[1..], strict);
+        }
         // `print(*args, sep=..., end=..., file=..., flush=...)` is one of the
         // builtins with runtime keyword parameters.
         if matches!(&func.body, FunctionBody::Builtin(Builtin::Print)) {
@@ -7144,6 +7186,22 @@ pub(crate) fn map(function: i64, iterable: i64) -> i64 {
 
 /// Multi-iterable body of [`map`].
 pub(crate) fn map_many(function: i64, iterables: &[i64]) -> i64 {
+    map_many_impl(function, iterables, false)
+}
+
+/// `map(function, iterable, *iterables, strict=...)`: [`map_many`] plus
+/// CPython 3.14's length check.
+///
+/// With `strict`, the first source that runs out must be the only one with
+/// elements left: an earlier source reports itself as shorter, and otherwise
+/// every later source is probed for an extra element, matching CPython's
+/// `map_next` diagnostics (and its `ValueError` tag). The mapping itself stays
+/// eager, like the non-strict form.
+pub(crate) fn map_many_strict(function: i64, iterables: &[i64], strict: bool) -> i64 {
+    map_many_impl(function, iterables, strict)
+}
+
+fn map_many_impl(function: i64, iterables: &[i64], strict: bool) -> i64 {
     if value::as_function(function).is_none() {
         return exc::raise_with_message(TYPE_ERROR, "map() argument 1 must be callable");
     }
@@ -7175,7 +7233,7 @@ pub(crate) fn map_many(function: i64, iterables: &[i64]) -> i64 {
         // `iter_next` can run user `__next__`/iterable code that collects,
         // and the accumulated items only live in this Rust `Vec`.
         let argument_roots = crate::heap::root_values(&[]);
-        for &iterator in &iterators {
+        for (position, &iterator) in iterators.iter().enumerate() {
             let mut item = NONE;
             let status = iter::iter_next(iterator, &mut item);
             if exc::pending() {
@@ -7185,8 +7243,9 @@ pub(crate) fn map_many(function: i64, iterables: &[i64]) -> i64 {
             }
             if status == 0 {
                 crate::heap::release_roots(argument_roots);
+                let complete = !strict || map_strict_end(&iterators, position);
                 crate::heap::release_roots(roots);
-                return result;
+                return if complete { result } else { NONE };
             }
             arguments.push(item);
             crate::heap::push_scoped_root(item);
@@ -7206,6 +7265,49 @@ pub(crate) fn map_many(function: i64, iterables: &[i64]) -> i64 {
         }
         crate::heap::release_roots(mapped_roots);
     }
+}
+
+/// The strict `map` end-of-row check (CPython's `map_next` `check:` block).
+///
+/// `ended` is the position of the first source that ran out for this row. A
+/// source that ran out after an earlier one produced an element is reported as
+/// shorter; only when the first source ended are the remaining ones probed,
+/// and an extra element there reports that source as longer. Returns `false`
+/// (with a pending `ValueError`) on a mismatch, `true` when every source
+/// ended together.
+fn map_strict_end(iterators: &[i64], ended: usize) -> bool {
+    if ended > 0 {
+        map_strict_length_error("shorter", ended);
+        return false;
+    }
+    for (position, &iterator) in iterators.iter().enumerate().skip(1) {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            return false;
+        }
+        if status != 0 {
+            map_strict_length_error("longer", position);
+            return false;
+        }
+    }
+    true
+}
+
+/// Raise CPython's `map()` strict length `ValueError`.
+///
+/// `index` is zero-based: `map() argument 2 is shorter than argument 1`,
+/// `map() argument 3 is shorter than arguments 1-2`, and likewise for the
+/// "longer" spelling.
+fn map_strict_length_error(order: &str, index: usize) {
+    let plural = if index == 1 { " " } else { "s 1-" };
+    exc::raise_with_message(
+        VALUE_ERROR,
+        &format!(
+            "map() argument {} is {order} than argument{plural}{index}",
+            index + 1
+        ),
+    );
 }
 
 /// `filter(function_or_none, iterable)`: materialises the elements for which

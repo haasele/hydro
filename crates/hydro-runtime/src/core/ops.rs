@@ -368,11 +368,72 @@ fn type_union_error(a: i64, b: i64) -> i64 {
     )
 }
 
+/// Augmented assignment (`x op= y`): try the left operand's in-place dunder
+/// (`__iadd__`, `__isub__`, ...) and fall back to the ordinary binary operator
+/// when the method is missing or returns `NotImplemented`.
+///
+/// CPython's in-place protocol returns the method result verbatim when it is
+/// not `NotImplemented` (including `None`), and otherwise repeats the normal
+/// binary dispatch (`__add__`, `__radd__`, native concatenation, ...).
+pub(crate) fn inplace_binop(op: u32, a: i64, b: i64) -> i64 {
+    if let Some(name) = inplace_dunder_name(op) {
+        // A class that defines the in-place hook but stores a non-callable
+        // value (`__iadd__ = None`) blocks the inherited hook: CPython then
+        // attempts to call that value and raises `TypeError` instead of
+        // falling back to `__add__`.
+        if let Some(class) = value::instance_class_value(a) {
+            if let Some(entry) = value::class_lookup(class, name) {
+                if let Some(result) = instance_method_call(a, name, &[a, b]) {
+                    if exc::pending() || result != value::NOT_IMPLEMENTED {
+                        return result;
+                    }
+                } else if !exc::pending() {
+                    let display = match &entry {
+                        value::ClassEntry::Attr(entry) => value::type_name(*entry).to_string(),
+                        _ => "NoneType".to_string(),
+                    };
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("'{display}' object is not callable"),
+                    );
+                }
+            }
+        }
+    }
+    binop(op, a, b)
+}
+
+/// In-place method name for a `hydro_binop` operator code.
+fn inplace_dunder_name(op: u32) -> Option<&'static str> {
+    Some(match op {
+        OP_ADD => "__iadd__",
+        OP_SUB => "__isub__",
+        OP_MUL => "__imul__",
+        OP_DIV => "__itruediv__",
+        OP_FLOOR_DIV => "__ifloordiv__",
+        OP_MOD => "__imod__",
+        OP_POW => "__ipow__",
+        OP_BIT_AND => "__iand__",
+        OP_BIT_OR => "__ior__",
+        OP_BIT_XOR => "__ixor__",
+        OP_SHL => "__ilshift__",
+        OP_SHR => "__irshift__",
+        OP_MATMUL | OP_MATMUL_INPLACE => "__imatmul__",
+        _ => return None,
+    })
+}
+
 pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
     // `str % args` is Python's printf-style formatting, not a numeric
     // operation. The template is copied out before any allocation.
     if op == OP_MOD {
         if let Some(template) = value::as_str(a) {
+            // A `str` subclass may override `__mod__` (or supply `__rmod__`
+            // on the other operand); CPython dispatches the override before
+            // the native printf-style formatting.
+            if let Some(result) = instance_dunder_binop(a, b, "__mod__", "__rmod__") {
+                return result;
+            }
             let template = template.to_string();
             return match crate::format::percent_format(&template, b) {
                 Ok(text) => value::str_alloc(text),
@@ -759,8 +820,11 @@ fn instance_dunder_binop(a: i64, b: i64, op: &str, reflected: &str) -> Option<i6
 
 /// Calls a normal user instance method with already-evaluated arguments.
 pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> Option<i64> {
-    let state = value::as_instance(instance)?;
-    match value::class_lookup(state.class, name)? {
+    // Builtin-payload subclasses (`class S(str)`, `class L(list)`, user
+    // exception subclasses) carry their class on the object just like a plain
+    // heap instance, so operator dispatch must reach their overrides too.
+    let class = value::instance_class_value(instance)?;
+    match value::class_lookup(class, name)? {
         value::ClassEntry::Method(MethodKind::Normal, function) => {
             Some(builtins::call(function, args.len(), args.as_ptr()))
         }
@@ -775,7 +839,7 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
                 let rest = args.get(1..).unwrap_or_default();
                 Some(crate::core::methods::call_user_method(
                     instance,
-                    state.class,
+                    class,
                     MethodKind::Normal,
                     entry,
                     name,

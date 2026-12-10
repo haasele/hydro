@@ -590,6 +590,24 @@ pub(crate) fn test_case() -> i64 {
         ("assertRaisesRegex", "TestCase.assertRaisesRegex", 3),
         ("assertHasAttr", "TestCase.assertHasAttr", 3),
         ("assertNotHasAttr", "TestCase.assertNotHasAttr", 3),
+        // Assertions owned by `unittest_assertions`. They are declared in the
+        // class method table (not installed as class attributes) so instance
+        // calls bind `self` exactly like the assertions above; the dispatch
+        // name is the same qualified spelling that module resolves.
+        ("assertIsSubclass", "TestCase.assertIsSubclass", 3),
+        ("assertNotIsSubclass", "TestCase.assertNotIsSubclass", 3),
+        ("assertWarns", "TestCase.assertWarns", 2),
+        ("assertWarnsRegex", "TestCase.assertWarnsRegex", 3),
+        ("assertLogs", "TestCase.assertLogs", 1),
+        ("assertNoLogs", "TestCase.assertNoLogs", 1),
+        ("assertStartsWith", "TestCase.assertStartsWith", 3),
+        ("assertNotStartsWith", "TestCase.assertNotStartsWith", 3),
+        ("assertEndsWith", "TestCase.assertEndsWith", 3),
+        ("assertNotEndsWith", "TestCase.assertNotEndsWith", 3),
+        // CPython's private `_assertNotWarns` helper (`assertNotWarns` is not
+        // public). Its signature and full-argv entry are attached by
+        // `unittest_assertions::install`.
+        ("_assertNotWarns", "TestCase.assertWarns", 2),
         ("fail", "TestCase.fail", 1),
     ];
     let class = cached_class(TEST_CASE_KEY, "TestCase", NONE, METHODS);
@@ -4847,9 +4865,12 @@ fn discover_tests(loader: i64, start_dir: i64, pattern: i64) -> i64 {
         let error = take_pending();
         return make_failed_import_test(loader, &start, error);
     };
+    // CPython's discover passes the discovery pattern through to `load_tests`.
+    let pattern_value = value::str_alloc(pattern.clone());
+    let pattern_roots = heap::root_values(std::slice::from_ref(&pattern_value));
     let mut suites = vec![loader_method(
         "loadTestsFromModule",
-        &[loader, module, NONE],
+        &[loader, module, pattern_value],
     )];
     let prefix = format!("{start}.");
     for name in globals::module_names() {
@@ -4861,12 +4882,17 @@ fn discover_tests(loader: i64, start_dir: i64, pattern: i64) -> i64 {
             continue;
         }
         if let Some(child) = import_module_value(&name) {
-            suites.push(loader_method("loadTestsFromModule", &[loader, child, NONE]));
+            suites.push(loader_method(
+                "loadTestsFromModule",
+                &[loader, child, pattern_value],
+            ));
         } else {
             exc::clear();
         }
     }
-    make_suite(suites)
+    let suite = make_suite(suites);
+    heap::release_roots(pattern_roots);
+    suite
 }
 
 /// Glob matching for `discover`'s `test*.py` pattern (`*` and `?` only).
@@ -4920,6 +4946,9 @@ fn discover_directory(loader: i64, start_dir: &str, pattern: &str) -> i64 {
         return make_suite(Vec::new());
     };
     entries.sort_by_key(|item| value::to_string(*item));
+    // `loadTestsFromModule` forwards this pattern to a `load_tests` hook.
+    let pattern_value = value::str_alloc(pattern.to_string());
+    let pattern_roots = heap::root_values(std::slice::from_ref(&pattern_value));
     let mut suites = Vec::new();
     for entry in entries {
         let Some(name) = value::as_str(entry).map(str::to_string) else {
@@ -4938,7 +4967,7 @@ fn discover_directory(loader: i64, start_dir: &str, pattern: &str) -> i64 {
                 Some(module) => {
                     suites.push(loader_method(
                         "loadTestsFromModule",
-                        &[loader, module, NONE],
+                        &[loader, module, pattern_value],
                     ));
                 }
                 None => {
@@ -4956,7 +4985,7 @@ fn discover_directory(loader: i64, start_dir: &str, pattern: &str) -> i64 {
             Some(module) => {
                 suites.push(loader_method(
                     "loadTestsFromModule",
-                    &[loader, module, NONE],
+                    &[loader, module, pattern_value],
                 ));
             }
             None => {
@@ -4965,7 +4994,9 @@ fn discover_directory(loader: i64, start_dir: &str, pattern: &str) -> i64 {
             }
         }
     }
-    make_suite(suites)
+    let suite = make_suite(suites);
+    heap::release_roots(pattern_roots);
+    suite
 }
 
 fn loader_method(method: &str, args: &[i64]) -> i64 {
@@ -5046,7 +5077,7 @@ fn loader_method(method: &str, args: &[i64]) -> i64 {
             match load_tests_hook(&name) {
                 Some(hook) => {
                     let roots = heap::root_values(&[suite]);
-                    let returned = call_load_tests(hook, suite, pattern);
+                    let returned = call_load_tests(loader, hook, suite, pattern);
                     heap::release_roots(roots);
                     if exc::pending() {
                         let error = take_pending();
@@ -5940,13 +5971,16 @@ fn class_module(class: i64) -> Option<String> {
 /// into its global store, so that store is the scan source; `globals::entries`
 /// walks names alphabetically, the order `dir(module)` yields.
 ///
-/// The entry unit is the exception: it publishes only the globals its own
-/// functions read (nothing imports it, see `Lowerer::set_mirror_all_globals`),
-/// so its class statements are absent from that store. The class registry
-/// records every `TestCase` subclass in creation order, so the classes whose
-/// class body recorded this module in `__module__` are appended from there. A
-/// class without any recorded module stays in the entry unit's run, so a
-/// natively built class never silently disappears.
+/// An ordinary entry unit publishes only the globals its own functions read
+/// (nothing imports it, see `Lowerer::set_mirror_all_globals`), so its class
+/// statements are absent from that store. A unittest entry unit (one that
+/// defines `load_tests` or calls `unittest.main()`) publishes its complete
+/// namespace instead, because the protocol inspects it. For the units the
+/// frontend cannot see — a natively built module, or an entry unit selected
+/// only at runtime — the class registry records every `TestCase` subclass in
+/// creation order, so the classes whose class body recorded this module in
+/// `__module__` are appended from there. A class without any recorded module
+/// stays in the run, so a natively built class never silently disappears.
 fn module_test_classes(module: &str) -> Vec<i64> {
     let case = test_case();
     let mut classes: Vec<i64> = Vec::new();
@@ -6002,11 +6036,11 @@ fn standard_suite(classes: &[i64]) -> i64 {
 
 /// Calls a module's `load_tests(loader, tests, pattern)` hook.
 ///
-/// The loader is `unittest.defaultTestLoader`, matching CPython's
-/// `TestProgram`; `pattern` is the caller's discovery pattern (or `None`). A
-/// non-callable hook raises `TypeError` here.
-fn call_load_tests(hook: i64, standard: i64, pattern: i64) -> i64 {
-    let loader = default_test_loader();
+/// `loader` is the receiver the protocol names: `TestLoader.loadTestsFromModule`
+/// passes itself, while `unittest.main()` passes `defaultTestLoader`, matching
+/// CPython's `TestProgram`. `pattern` is the caller's discovery pattern (or
+/// `None`). A non-callable hook raises `TypeError` here.
+fn call_load_tests(loader: i64, hook: i64, standard: i64, pattern: i64) -> i64 {
     let arguments = [loader, standard, pattern];
     let roots = heap::root_values(&arguments);
     let returned = builtins::call(hook, arguments.len(), arguments.as_ptr());
@@ -6026,7 +6060,7 @@ fn run_load_tests(hook: i64, classes: &[i64], result: i64) -> bool {
         return false;
     }
     let marker = heap::root_values(&[standard]);
-    let returned = call_load_tests(hook, standard, NONE);
+    let returned = call_load_tests(default_test_loader(), hook, standard, NONE);
     heap::push_scoped_root(returned);
     if exc::pending() {
         heap::release_roots(marker);

@@ -205,7 +205,10 @@ impl<'a> StringParser<'a> {
     fn parse_field(&mut self, nested: u8) -> Result<Field, LexicalError> {
         use FStringErrorType::*;
 
-        if nested >= 2 {
+        // CPython allows the outer replacement field plus two nested fields in
+        // a format spec (`f"{value:{width:{0}}}"`); the fourth level is
+        // rejected (Parser/lexer/state.h: MAX_EXPR_NESTING == 3).
+        if nested >= 3 {
             return Err(FStringError::new(ExpressionNestedTooDeeply, self.get_pos()).into());
         }
 
@@ -657,7 +660,7 @@ impl<'a> StringParser<'a> {
     fn parse_fstring(&mut self, nested: u8) -> Result<Vec<Expr>, LexicalError> {
         use FStringErrorType::*;
 
-        if nested >= 2 {
+        if nested >= 3 {
             return Err(FStringError::new(ExpressionNestedTooDeeply, self.get_pos()).into());
         }
 
@@ -1262,7 +1265,7 @@ mod tests {
         assert_eq!(parse_fstring_error("{5!x}"), InvalidConversionFlag);
 
         assert_eq!(
-            parse_fstring_error("{a:{a:{b}}}"),
+            parse_fstring_error("{a:{a:{a:{b}}}}"),
             ExpressionNestedTooDeeply
         );
 

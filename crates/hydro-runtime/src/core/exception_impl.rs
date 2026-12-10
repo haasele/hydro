@@ -18,8 +18,8 @@
 //! * `__reduce__`/`__reduce_ex__` return the reconstruction tuple
 //!   `(type(self), self.args[, instance_dict])`, which is what `copy`,
 //!   `copyreg` and `pickle` consume.
-//! * `with_traceback` accepts only `None`: Hydro records the raise location
-//!   in the payload and has no traceback object type.
+//! * `with_traceback` validates its argument and stores an explicitly assigned
+//!   traceback chain (`None` clears it); a later raise prepends its own frame.
 
 use super::{exception_arity, ExcData, NONE, TYPE_ERROR};
 use crate::value;
@@ -108,20 +108,23 @@ pub(super) fn init(_object: i64, _data: &ExcData, _args: &[i64]) -> i64 {
     NONE
 }
 
-/// `BaseException.with_traceback(tb)`: returns the receiver.
+/// `BaseException.with_traceback(tb)`: sets `__traceback__` and returns the
+/// receiver.
 ///
-/// Hydro has no traceback object type (`__traceback__` is always `None`, the
-/// raise location lives in the payload), so `None` is the only accepted
-/// argument.
+/// CPython accepts a traceback or `None` (which clears the chain); anything
+/// else is a `TypeError`. A later `raise` prepends its own frame to the chain,
+/// so the assigned object remains the `tb_next` of the new head.
 pub(super) fn with_traceback(object: i64, args: &[i64]) -> i64 {
     if args.len() != 1 {
         return exception_arity("with_traceback", 1, args.len());
     }
-    if args[0] == NONE {
-        return object;
+    let traceback = args[0];
+    if traceback != NONE && !super::is_traceback(traceback) {
+        return super::raise_with_message(
+            TYPE_ERROR,
+            "with_traceback() argument must be a traceback or None",
+        );
     }
-    super::raise_with_message(
-        TYPE_ERROR,
-        "with_traceback() argument must be a traceback or None",
-    )
+    super::set_exception_traceback(object, traceback);
+    object
 }

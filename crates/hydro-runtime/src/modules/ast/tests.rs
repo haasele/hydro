@@ -385,3 +385,248 @@ fn existing_expression_node_defaults_are_unchanged() {
     assert_eq!(value::instance_attr(call_node, "args"), Some(NONE));
     assert_eq!(value::instance_attr(call_node, "keywords"), Some(NONE));
 }
+
+#[test]
+fn operator_and_context_classes_expose_empty_fields() {
+    exc::init();
+    for name in ["Lt", "Is", "USub", "Or", "Load", "Del"] {
+        let class = class_value("ast", name).unwrap_or_else(|| panic!("ast.{name}"));
+        assert!(
+            fields_of(class).is_empty(),
+            "ast.{name} should expose an empty _fields tuple"
+        );
+    }
+    // The instance still materialises through the operator class call path.
+    let less_than = call("Lt", &[]);
+    assert!(!exc::pending());
+    assert_eq!(node_name(less_than), Some("Lt"));
+}
+
+#[test]
+fn unparse_renders_empty_sets_and_non_finite_floats() {
+    exc::init();
+    let empty_set = call("Set", &[value::list_new(Vec::new())]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(call("unparse", &[empty_set])),
+        Some("{*()}")
+    );
+
+    let nan = call("Constant", &[value::float_new(f64::NAN)]);
+    assert_eq!(
+        value::as_str(call("unparse", &[nan])),
+        Some("(1e1000-1e1000)")
+    );
+    let infinity = call("Constant", &[value::float_new(f64::INFINITY)]);
+    assert_eq!(
+        value::as_str(call("unparse", &[infinity])),
+        Some("1e1000")
+    );
+    assert!(!exc::pending());
+
+    // The rendered NaN expression parses back into an expression, not a Name.
+    let parsed = call(
+        "parse",
+        &[
+            text("(1e1000-1e1000)"),
+            text("<test>"),
+            text("eval"),
+        ],
+    );
+    assert!(!exc::pending());
+    assert_eq!(
+        node_name(value::instance_attr(parsed, "body").unwrap()),
+        Some("BinOp")
+    );
+}
+
+fn parse_module(source: &str) -> i64 {
+    let module = call("parse", &[text(source)]);
+    assert!(!exc::pending(), "parsing {source:?}");
+    module
+}
+
+fn module_body(module: i64) -> &'static [i64] {
+    value::as_list(value::instance_attr(module, "body").unwrap()).expect("module body")
+}
+
+#[test]
+fn parse_builds_function_definitions_arguments_and_decorators() {
+    exc::init();
+    let source = "def f(a, b = 2): pass";
+    let module = parse_module(source);
+    let body = module_body(module);
+    assert_eq!(body.len(), 1);
+    let function = body[0];
+    assert_eq!(node_name(function), Some("FunctionDef"));
+    assert_eq!(
+        value::instance_attr(function, "name").and_then(value::as_str),
+        Some("f")
+    );
+    let arguments = value::instance_attr(function, "args").expect("arguments");
+    let positional = value::as_list(value::instance_attr(arguments, "args").unwrap()).unwrap();
+    assert_eq!(positional.len(), 2);
+    assert_eq!(
+        value::instance_attr(positional[1], "arg").and_then(value::as_str),
+        Some("b")
+    );
+    let defaults = value::as_list(value::instance_attr(arguments, "defaults").unwrap()).unwrap();
+    assert_eq!(defaults.len(), 1);
+    // CPython stores each default as the AST node of the expression
+    // (`Constant(value=2)`), not as a bare runtime value.
+    assert_eq!(node_name(defaults[0]), Some("Constant"));
+    assert_eq!(
+        value::instance_attr(defaults[0], "value").and_then(value::as_integer),
+        Some(2)
+    );
+    let suite = value::as_list(value::instance_attr(function, "body").unwrap()).unwrap();
+    assert_eq!(node_name(suite[0]), Some("Pass"));
+    assert!(value::as_list(value::instance_attr(function, "decorator_list").unwrap())
+        .unwrap()
+        .is_empty());
+    // A parsed module round-trips through unparse verbatim.
+    assert_eq!(value::as_str(call("unparse", &[module])), Some(source));
+
+    let decorated = parse_module("@f1(arg)\n@f2\nclass Foo(metaclass=type, *[], **{}): pass");
+    let body = module_body(decorated);
+    assert_eq!(body.len(), 1);
+    let class = body[0];
+    assert_eq!(node_name(class), Some("ClassDef"));
+    assert_eq!(
+        value::instance_attr(class, "name").and_then(value::as_str),
+        Some("Foo")
+    );
+    let decorators = value::as_list(value::instance_attr(class, "decorator_list").unwrap()).unwrap();
+    assert_eq!(decorators.len(), 2);
+    assert_eq!(node_name(decorators[0]), Some("Call"));
+    assert_eq!(node_name(decorators[1]), Some("Name"));
+    let bases = value::as_list(value::instance_attr(class, "bases").unwrap()).unwrap();
+    assert_eq!(bases.len(), 1);
+    assert_eq!(node_name(bases[0]), Some("Starred"));
+    let keywords = value::as_list(value::instance_attr(class, "keywords").unwrap()).unwrap();
+    assert_eq!(keywords.len(), 2);
+    assert_eq!(
+        value::instance_attr(keywords[0], "arg").and_then(value::as_str),
+        Some("metaclass")
+    );
+    assert_eq!(value::instance_attr(keywords[1], "arg"), Some(NONE));
+    assert!(!exc::pending());
+}
+
+#[test]
+fn parse_builds_delete_statements_with_delete_context() {
+    exc::init();
+    let source = "del x, y, z";
+    let module = parse_module(source);
+    let body = module_body(module);
+    assert_eq!(body.len(), 1);
+    let statement = body[0];
+    assert_eq!(node_name(statement), Some("Delete"));
+    let targets = value::as_list(value::instance_attr(statement, "targets").unwrap()).unwrap();
+    assert_eq!(targets.len(), 3);
+    assert_eq!(
+        value::instance_attr(targets[0], "id").and_then(value::as_str),
+        Some("x")
+    );
+    let context = value::instance_attr(targets[0], "ctx").expect("delete context");
+    assert_eq!(
+        value::instance_class_value(context).and_then(value::class_display_name),
+        Some("Del")
+    );
+    assert_eq!(value::as_str(call("unparse", &[module])), Some(source));
+    assert!(!exc::pending());
+}
+
+#[test]
+fn parse_and_unparse_support_a_function_docstring_suite() {
+    exc::init();
+    let source = "def f():\n    '''doc'''";
+    let module = parse_module(source);
+    let function = module_body(module)[0];
+    let suite = value::as_list(value::instance_attr(function, "body").unwrap()).unwrap();
+    assert_eq!(suite.len(), 1);
+    assert_eq!(node_name(suite[0]), Some("Expr"));
+    assert_eq!(
+        value::instance_attr(suite[0], "value").map(|value_node| {
+            value::instance_attr(value_node, "value").and_then(value::as_str)
+        }),
+        Some(Some("doc"))
+    );
+    assert!(!exc::pending());
+}
+
+#[test]
+fn unparse_renders_manually_built_functions_and_classes() {
+    exc::init();
+    let arguments = call_kw("arguments", &[], &[]);
+    let pass = call("Pass", &[]);
+    let function = call_kw(
+        "FunctionDef",
+        &[],
+        &[
+            ("name".to_string(), text("f")),
+            ("args".to_string(), arguments),
+            ("body".to_string(), value::list_new(vec![pass])),
+            (
+                "decorator_list".to_string(),
+                value::list_new(Vec::new()),
+            ),
+            ("returns".to_string(), NONE),
+        ],
+    );
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(call("unparse", &[function])),
+        Some("def f():\n    pass")
+    );
+
+    let pass = call("Pass", &[]);
+    let class = call_kw(
+        "ClassDef",
+        &[],
+        &[
+            ("name".to_string(), text("X")),
+            ("bases".to_string(), value::list_new(Vec::new())),
+            ("keywords".to_string(), value::list_new(Vec::new())),
+            ("body".to_string(), value::list_new(vec![pass])),
+            (
+                "decorator_list".to_string(),
+                value::list_new(Vec::new()),
+            ),
+        ],
+    );
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(call("unparse", &[class])),
+        Some("class X:\n    pass")
+    );
+}
+
+#[test]
+fn parse_accepts_an_ast_module_and_string_literals_with_prefixes() {
+    exc::init();
+    // `compile()`/`ast.parse` accept a node tree, which is how the official
+    // test round-trips a hand-built `Module`.
+    let tuple = call("Constant", &[value::tuple_new(vec![encode_int(1).unwrap()])]);
+    let statement = call("Expr", &[tuple]);
+    let module = call("Module", &[value::list_new(vec![statement])]);
+    let parsed = call("parse", &[module]);
+    assert!(!exc::pending());
+    assert_eq!(parsed, module);
+    assert_eq!(value::as_str(call("unparse", &[parsed])), Some("(1,)"));
+
+    let module = parse_module("u'foo'\nr'bar\\n'\nb'bytes'");
+    let body = module_body(module);
+    assert_eq!(body.len(), 3);
+    let constant = |statement: i64| {
+        let node = value::instance_attr(statement, "value").expect("Expr.value");
+        value::instance_attr(node, "value").expect("Constant.value")
+    };
+    let first = constant(body[0]);
+    assert_eq!(value::as_str(first), Some("foo"));
+    let second = constant(body[1]);
+    assert_eq!(value::as_str(second), Some("bar\\n"));
+    let third = constant(body[2]);
+    assert_eq!(value::type_name(third), "bytes");
+    assert!(!exc::pending());
+}

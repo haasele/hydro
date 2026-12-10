@@ -53,7 +53,10 @@ pub static BUILTINS: ModuleSpec = ModuleSpec {
         // name.
         kw("enumerate", 1, 2, Type::Any, &["iterable", "start"]),
         f("zip", 0, usize::MAX, Type::Any),
-        f("map", 2, usize::MAX, Type::Any),
+        // `map(function, iterable, *iterables, strict=False)`: CPython 3.14
+        // added the keyword-only `strict` flag. The name is preserved for the
+        // runtime keyword dispatcher; every other keyword is rejected there.
+        kw_dynamic("map", 2, usize::MAX, Type::Any, &[]),
         f("filter", 2, 2, Type::Any),
         f("bytes", 0, 3, Type::Bytes),
         f("bytearray", 0, 3, Type::Any),

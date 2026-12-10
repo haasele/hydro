@@ -4951,6 +4951,34 @@ impl<'a> Lowerer<'a> {
                 col,
             };
         }
+        // PEP 646: `*args: *iterable` evaluates the annotation as the
+        // single-element unpack `(*iterable,)[0]`. Hydro has no expression
+        // form for unpacking, so the value is `next(iter(iterable))`: it
+        // consumes the first element of the annotating iterable exactly like
+        // the single-element unpack (`next(iter(Ts))` is `(*Ts,)[0]` for a
+        // TypeVarTuple). A length other than one is not detected statically.
+        if let ast::Expr::Starred(starred) = annotation {
+            let (line, col) = self.span(annotation.range());
+            let iterable = self.expr(&starred.value, fs);
+            let iterator = HExpr {
+                kind: HExprKind::Call {
+                    callee: Callee::Builtin(Builtin::Iter),
+                    args: vec![iterable],
+                },
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            };
+            return HExpr {
+                kind: HExprKind::Call {
+                    callee: Callee::Builtin(Builtin::Next),
+                    args: vec![iterator],
+                },
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            };
+        }
         self.expr(annotation, fs)
     }
 
@@ -15587,30 +15615,134 @@ impl<'a> Lowerer<'a> {
         local
     }
 
+    /// Resolve one comprehension clause target.
+    ///
+    /// Returns the target plus an optional per-iteration store expression for
+    /// an attribute/subscript target. The store is evaluated as the clause's
+    /// first filter, after the item binds and before the source filters and
+    /// inner clauses, which is exactly CPython's `STORE_ATTR`/`STORE_SUBSCR`
+    /// position.
     fn lower_comp_target(
         &mut self,
         target: &ast::Expr,
         fs: &mut FuncState,
         saved: &mut Vec<(String, Option<LocalId>)>,
-    ) -> HCompTarget {
+    ) -> (HCompTarget, Option<HExpr>) {
         match target {
-            ast::Expr::Name(n) => HCompTarget::Name(self.bind_comp_name(fs, n.id.as_str(), saved)),
+            ast::Expr::Name(n) => (
+                HCompTarget::Name(self.bind_comp_name(fs, n.id.as_str(), saved)),
+                None,
+            ),
             ast::Expr::Tuple(_) | ast::Expr::List(_) => {
                 // Validate the whole target before binding anything: a rejected
                 // target must not shadow names inside the comprehension.
                 if !self.valid_comp_unpack(target) {
-                    return HCompTarget::Name(self.comp_local(fs));
+                    return (HCompTarget::Name(self.comp_local(fs)), None);
                 }
                 let targets = self.bind_comp_unpack(target, fs, saved);
-                HCompTarget::Unpack(targets)
+                (HCompTarget::Unpack(targets), None)
+            }
+            // `for obj.attr in ...` / `for obj[key] in ...`: CPython evaluates
+            // the receiver (and index) on every iteration and stores the item
+            // through it. The item binds a synthetic local and a filter
+            // expression replays the store before the source filters run. The
+            // receiver expressions are lowered here, so the frame's capture
+            // plan sees their free names.
+            ast::Expr::Attribute(_) | ast::Expr::Subscript(_) => {
+                let item = self.comp_local(fs);
+                match self.comp_target_store(target, item, fs) {
+                    Some(store) => (HCompTarget::Name(item), Some(store)),
+                    None => (HCompTarget::Name(item), None),
+                }
             }
             other => {
                 self.error_at(other.range(), "unsupported comprehension target");
                 // Keep lowering with a hidden local so later diagnostics still
                 // refer to a well-formed clause.
-                HCompTarget::Name(self.comp_local(fs))
+                (HCompTarget::Name(self.comp_local(fs)), None)
             }
         }
+    }
+
+    /// Build the expression that stores comprehension item `item` through an
+    /// attribute or subscript target.
+    ///
+    /// The expression is wrapped in a one-element tuple with `True` so the
+    /// clause filter accepts it without applying Python truthiness to the
+    /// store's return value (a user `__setitem__` may return anything).
+    fn comp_target_store(
+        &mut self,
+        target: &ast::Expr,
+        item: LocalId,
+        fs: &mut FuncState,
+    ) -> Option<HExpr> {
+        let (line, col) = self.span(target.range());
+        let item_expr = HExpr {
+            kind: HExprKind::Local(item),
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        };
+        let store = match target {
+            ast::Expr::Attribute(attr) => {
+                let object = self.expr(&attr.value, fs);
+                HExpr {
+                    kind: HExprKind::ModuleCall {
+                        module: "builtins".to_string(),
+                        function: "setattr".to_string(),
+                        args: vec![
+                            object,
+                            HExpr {
+                                kind: HExprKind::Const(Const::Str(attr.attr.to_string())),
+                                ty: Ty::Concrete(Type::Str),
+                                line,
+                                col,
+                            },
+                            item_expr,
+                        ],
+                        keywords: Vec::new(),
+                    },
+                    ty: Ty::Concrete(Type::None),
+                    line,
+                    col,
+                }
+            }
+            ast::Expr::Subscript(sub) => {
+                let object = self.expr(&sub.value, fs);
+                let index = match &*sub.slice {
+                    ast::Expr::Slice(slice) => self.slice_value_expr(slice, fs, line, col),
+                    other => self.subscript_index_expr(other, fs),
+                };
+                HExpr {
+                    kind: HExprKind::MethodCall {
+                        object: Box::new(object),
+                        method: "__setitem__".to_string(),
+                        args: vec![index, item_expr],
+                        star: None,
+                        keywords: Vec::new(),
+                        double_star: None,
+                    },
+                    ty: Ty::Concrete(Type::None),
+                    line,
+                    col,
+                }
+            }
+            _ => return None,
+        };
+        Some(HExpr {
+            kind: HExprKind::Tuple(vec![
+                store,
+                HExpr {
+                    kind: HExprKind::Const(Const::Bool(true)),
+                    ty: Ty::Concrete(Type::Bool),
+                    line,
+                    col,
+                },
+            ]),
+            ty: Ty::Concrete(Type::Tuple),
+            line,
+            col,
+        })
     }
 
     /// Check a comprehension unpack target (including nested containers)
@@ -15626,16 +15758,10 @@ impl<'a> Lowerer<'a> {
         for elem in elems {
             match elem {
                 ast::Expr::Name(_) | ast::Expr::Attribute(_) => {}
-                ast::Expr::Subscript(sub) => {
-                    if matches!(&*sub.slice, ast::Expr::Slice(_)) {
-                        self.error_at_code(
-                            sub.slice.range(),
-                            codes::INDEX,
-                            "slice assignment is not supported in a comprehension target",
-                        );
-                        ok = false;
-                    }
-                }
+                // A subscript element may use a plain index or a slice: both
+                // store through `__setitem__` at binding time, exactly like an
+                // ordinary unpacking assignment.
+                ast::Expr::Subscript(_) => {}
                 ast::Expr::Tuple(_) | ast::Expr::List(_) => {
                     if !self.valid_comp_unpack(elem) {
                         ok = false;
@@ -15762,8 +15888,13 @@ impl<'a> Lowerer<'a> {
         saved: &mut Vec<(String, Option<LocalId>)>,
         iterable: HExpr,
     ) -> HCompClause {
-        let target = self.lower_comp_target(&generator.target, fs, saved);
-        let mut conditions = Vec::with_capacity(generator.ifs.len());
+        let (target, target_store) = self.lower_comp_target(&generator.target, fs, saved);
+        let mut conditions = Vec::with_capacity(generator.ifs.len() + 1);
+        // An attribute/subscript target's store runs before the source
+        // filters, matching CPython's `STORE_ATTR`/`STORE_SUBSCR`.
+        if let Some(store) = target_store {
+            conditions.push(store);
+        }
         for condition in &generator.ifs {
             conditions.push(self.expr(condition, fs));
         }
@@ -16652,14 +16783,6 @@ impl<'a> Lowerer<'a> {
             self.error_at_code(y.range, codes::CONTROL, "yield outside a function");
             return None;
         }
-        if fs.in_lambda {
-            self.error_at_code(
-                y.range,
-                codes::UNSUPPORTED,
-                "yield is not supported inside a lambda",
-            );
-            return None;
-        }
         if !fs.is_generator {
             self.error_at_code(
                 y.range,
@@ -16687,8 +16810,10 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Resolve the target of a `for`/`async for` statement: a plain name
-    /// already bound in this scope, a plain name declared `global`, or a
-    /// sequence of unpacking targets. Any other target form is diagnosed here.
+    /// already bound in this scope, a plain name declared `global`, an
+    /// attribute/subscript target (bound through a hidden item local and the
+    /// ordinary store machinery on every iteration) or a sequence of unpacking
+    /// targets. Any other target form is diagnosed here.
     fn resolve_loop_target(
         &mut self,
         target: &ast::Expr,
@@ -16731,6 +16856,14 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                 }
+            }
+            // `for obj.attr in ...` / `for obj[key] in ...`: CPython evaluates
+            // the target receiver (and index) on every iteration and stores
+            // the item through it. The loop binds a hidden item local; the
+            // caller prepends the ordinary assignment store to the body.
+            ast::Expr::Attribute(_) | ast::Expr::Subscript(_) => {
+                let (local, _) = self.for_temp(fs, target.range());
+                Some(local)
             }
             _ => None,
         };
@@ -16857,6 +16990,39 @@ impl<'a> Lowerer<'a> {
         class_namespace_store(ns, name, value, line, col)
     }
 
+    /// The per-iteration store of an attribute or subscript `for` target.
+    ///
+    /// `for obj.attr in ...` and `for obj[key] in ...` are legal in CPython:
+    /// every iteration evaluates the receiver (and index) and stores the item
+    /// through it. The loop itself binds a hidden item local, and this
+    /// statement replays the ordinary assignment store at the top of the
+    /// body. A plain-name or unpack target returns `None` because its slot was
+    /// already bound by the loop itself.
+    fn loop_target_store(
+        &mut self,
+        target: &ast::Expr,
+        var: LocalId,
+        fs: &mut FuncState,
+        line: u32,
+        col: u32,
+    ) -> Option<HStmt> {
+        if !matches!(target, ast::Expr::Attribute(_) | ast::Expr::Subscript(_)) {
+            return None;
+        }
+        let (target_line, target_col) = self.span(target.range());
+        let value = HExpr {
+            kind: HExprKind::Local(var),
+            ty: Ty::Concrete(Type::Any),
+            line: target_line,
+            col: target_col,
+        };
+        Some(HStmt {
+            kind: self.lower_store(target, value, fs)?,
+            line,
+            col,
+        })
+    }
+
     /// Lower `for target in iterable:` (and its optional `else:`) to
     /// [`HStmtKind::ForRange`] or [`HStmtKind::ForEach`].
     #[allow(clippy::too_many_arguments)]
@@ -16944,6 +17110,9 @@ impl<'a> Lowerer<'a> {
                     _ => return None,
                 };
             let mut body = self.loop_cell_inits(fs, loop_body, Some(target_expr), line, col);
+            if let Some(store) = self.loop_target_store(target_expr, var, fs, line, col) {
+                body.push(store);
+            }
             if let Some((target, value)) = cell_target {
                 body.push(HStmt {
                     kind: HStmtKind::CellAssign { target, value },
@@ -17066,6 +17235,9 @@ impl<'a> Lowerer<'a> {
         let mut lowered_body = self.lower_block(loop_body, fs);
         fs.loop_depth -= 1;
         let mut body = self.loop_cell_inits(fs, loop_body, Some(target_expr), line, col);
+        if let Some(store) = self.loop_target_store(target_expr, var, fs, line, col) {
+            body.push(store);
+        }
         if let Some((target, value)) = cell_target {
             body.push(HStmt {
                 kind: HStmtKind::CellAssign { target, value },
@@ -17930,50 +18102,60 @@ impl<'a> Lowerer<'a> {
         fs.loop_depth -= 1;
 
         // Per-iteration cells are re-created before the target binds, exactly
-        // like `ForEach`; the target then stores into the fresh cell.
+        // like `ForEach`; the target then stores into the fresh cell. An
+        // attribute/subscript target replays its ordinary store instead.
         let mut after_item = self.loop_cell_inits(fs, &s.body, Some(s.target.as_ref()), line, col);
-        match unpack_targets {
-            Some(targets) => after_item.push(HStmt {
-                kind: HStmtKind::Unpack {
-                    targets,
-                    value: item_ref,
-                },
-                line,
-                col,
-            }),
-            None => match name {
-                Some(local) if fs.is_cell(local) => {
-                    after_item.push(HStmt {
-                        kind: HStmtKind::CellAssign {
-                            target: local,
-                            value: item_ref,
-                        },
-                        line,
-                        col,
-                    });
-                }
-                Some(local) => {
-                    if let Some(name) = &class_name {
-                        // `STORE_NAME` for the class namespace: the awaited
-                        // item is published there on every iteration.
-                        after_item.push(self.class_loop_store(fs, name, local, line, col));
+        if matches!(
+            s.target.as_ref(),
+            ast::Expr::Attribute(_) | ast::Expr::Subscript(_)
+        ) {
+            if let Some(store) = self.loop_target_store(&s.target, item, fs, line, col) {
+                after_item.push(store);
+            }
+        } else {
+            match unpack_targets {
+                Some(targets) => after_item.push(HStmt {
+                    kind: HStmtKind::Unpack {
+                        targets,
+                        value: item_ref,
+                    },
+                    line,
+                    col,
+                }),
+                None => match name {
+                    Some(local) if fs.is_cell(local) => {
+                        after_item.push(HStmt {
+                            kind: HStmtKind::CellAssign {
+                                target: local,
+                                value: item_ref,
+                            },
+                            line,
+                            col,
+                        });
                     }
-                }
-                None => {
-                    // `global name`: every iteration stores the awaited item
-                    // into the runtime global table.
-                    let name = global_name.expect("loop target validated above");
-                    after_item.push(HStmt {
-                        kind: HStmtKind::GlobalSet {
-                            module: self.dunder_name.clone(),
-                            name,
-                            value: item_ref,
-                        },
-                        line,
-                        col,
-                    });
-                }
-            },
+                    Some(local) => {
+                        if let Some(name) = &class_name {
+                            // `STORE_NAME` for the class namespace: the awaited
+                            // item is published there on every iteration.
+                            after_item.push(self.class_loop_store(fs, name, local, line, col));
+                        }
+                    }
+                    None => {
+                        // `global name`: every iteration stores the awaited item
+                        // into the runtime global table.
+                        let name = global_name.expect("loop target validated above");
+                        after_item.push(HStmt {
+                            kind: HStmtKind::GlobalSet {
+                                module: self.dunder_name.clone(),
+                                name,
+                                value: item_ref,
+                            },
+                            line,
+                            col,
+                        });
+                    }
+                },
+            }
         }
         after_item.extend(loop_body);
 
@@ -18307,6 +18489,26 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The value the active static class-body plan binds to `name`, when that
+    /// binding is visible at source offset `start`.
+    ///
+    /// A class body executes sequentially, so a method is visible only after
+    /// its `def` statement; an attribute value is registered as the body is
+    /// lowered and already obeys that order. The same rule serves name reads
+    /// and direct calls of a class-body binding.
+    fn class_body_binding(&self, name: &str, start: u32) -> Option<HExpr> {
+        self.class_attr_scopes
+            .last()
+            .and_then(|scope| scope.get(name))
+            .cloned()
+            .filter(|_| {
+                self.class_method_starts
+                    .last()
+                    .and_then(|starts| starts.get(name).copied())
+                    .is_none_or(|offset| offset <= start)
+            })
+    }
+
     fn expr(&mut self, e: &ast::Expr, fs: &mut FuncState) -> HExpr {
         let (line, col) = self.span(e.range());
         match e {
@@ -18359,17 +18561,7 @@ impl<'a> Lowerer<'a> {
                 // A class body resolves names against its own namespace
                 // first (methods and attributes declared earlier), before any
                 // enclosing module/function binding or builtin.
-                if let Some(attribute) = self
-                    .class_attr_scopes
-                    .last()
-                    .and_then(|scope| scope.get(name))
-                    .cloned()
-                    .filter(|_| {
-                        self.class_method_starts
-                            .last()
-                            .and_then(|starts| starts.get(name).copied())
-                            .is_none_or(|start| start <= u32::from(e.range().start()))
-                    })
+                if let Some(attribute) = self.class_body_binding(name, u32::from(e.range().start()))
                 {
                     attribute
                 } else if fs.is_module && self.infallible_import_functions.contains_key(name) {
@@ -19391,12 +19583,6 @@ impl<'a> Lowerer<'a> {
             ast::Expr::Yield(y) => {
                 if fs.is_module {
                     self.error_at_code(y.range, codes::CONTROL, "yield outside a function");
-                } else if fs.in_lambda {
-                    self.error_at_code(
-                        y.range,
-                        codes::UNSUPPORTED,
-                        "yield is not supported inside a lambda",
-                    );
                 } else if !fs.is_generator {
                     self.error_at_code(
                         y.range,
@@ -19416,12 +19602,6 @@ impl<'a> Lowerer<'a> {
             ast::Expr::YieldFrom(y) => {
                 if fs.is_module {
                     self.error_at_code(y.range, codes::CONTROL, "yield outside a function");
-                } else if fs.in_lambda {
-                    self.error_at_code(
-                        y.range,
-                        codes::UNSUPPORTED,
-                        "yield is not supported inside a lambda",
-                    );
                 } else if !fs.is_generator {
                     self.error_at_code(
                         y.range,
@@ -19745,6 +19925,11 @@ impl<'a> Lowerer<'a> {
         }
 
         let fid = self.functions.len() as FunctionId;
+        // A lambda whose body contains `yield` is a generator function, just
+        // like a `def` with a yield: calling it creates a lazy fiber instead
+        // of running the body (`lambda: (yield 42)`). Nested lambdas and
+        // comprehension frames own their own yields, so only this body counts.
+        let is_generator = expr_has_yield(&l.body);
         // Assignment-expression targets inside generator expressions in the
         // lambda body bind in the lambda. Give them a slot and a closure cell
         // the generated frame can write.
@@ -19777,7 +19962,7 @@ impl<'a> Lowerer<'a> {
             locals,
             body: Vec::new(),
             is_async: false,
-            is_generator: false,
+            is_generator,
             is_module: false,
             line,
             col,
@@ -19800,7 +19985,7 @@ impl<'a> Lowerer<'a> {
             loop_depth: 0,
             in_lambda: true,
             is_async: false,
-            is_generator: false,
+            is_generator,
             genexp_frame: false,
             class_ns: None,
         };
@@ -21028,6 +21213,18 @@ impl<'a> Lowerer<'a> {
                 };
             }
         }
+        // A static class body resolves a direct call of a name it binds
+        // (a method defined earlier, or an attribute assigned earlier) through
+        // the same class-body value a name read gets. The callee is therefore
+        // evaluated exactly like `x = f` and called as a function value, not
+        // resolved as a module global.
+        if let ast::Expr::Name(name) = &*call.func {
+            if let Some(callee) =
+                self.class_body_binding(name.id.as_str(), u32::from(call.func.range().start()))
+            {
+                return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+            }
+        }
         // A starred positional or `**kwargs` operand can only be expanded at
         // runtime. Receiver method calls with a single starred operand keep
         // their dedicated ABI (`hydro_method_star`); the other shapes lower to
@@ -21824,6 +22021,23 @@ impl<'a> Lowerer<'a> {
                     col,
                 };
             }
+            // A call inside a function body that the compile-time binder would
+            // reject for an unknown keyword or a missing/extra argument is
+            // valid Python: CPython raises `TypeError` only when the call runs.
+            // Lower it through the function value and let the runtime binder
+            // report exactly that, so a call that never executes (dead code,
+            // a `try` probe) compiles like CPython's. Module-level calls keep
+            // the static diagnostic.
+            if !fs.is_module && self.direct_call_defers_to_runtime(id, call) {
+                let (callee_line, callee_col) = self.span(name_expr.range);
+                let callee = HExpr {
+                    kind: HExprKind::FunctionRef(id),
+                    ty: Ty::Concrete(Type::Function),
+                    line: callee_line,
+                    col: callee_col,
+                };
+                return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+            }
             let Some(args) = self.direct_call_arguments(id, call, fs, line, col) else {
                 return self.error_expr(call.range);
             };
@@ -21915,6 +22129,13 @@ impl<'a> Lowerer<'a> {
             // builtin function value as the callee.
             if builtin == Builtin::Zip && !call.keywords.is_empty() {
                 return self.lower_zip_keywords(call, fs, line, col);
+            }
+            // `map(function, iterable, *iterables, strict=...)`: `strict` is
+            // the one keyword CPython 3.14's `map` accepts; like `zip` it goes
+            // through the runtime keyword binder with the iterables kept
+            // positional.
+            if builtin == Builtin::Map && !call.keywords.is_empty() {
+                return self.lower_map_keywords(call, fs, line, col);
             }
             // `type(name, bases, namespace, **kwds)`: every keyword name is a
             // class-header keyword forwarded to the metaclass resolved from
@@ -22620,6 +22841,97 @@ impl<'a> Lowerer<'a> {
                 is_async: function.is_async,
                 is_generator: function.is_generator,
             })
+    }
+
+    /// Whether [`Self::direct_call_arguments`] would reject `call` for a
+    /// reason CPython reports only when the call executes: an unknown keyword,
+    /// a missing required parameter, too many positional arguments or a
+    /// duplicate binding.
+    ///
+    /// The check repeats the binder's binding decisions without lowering any
+    /// operand, so the caller can fall back to the runtime binder instead of
+    /// emitting a compile-time diagnostic (see `call_expr`).
+    fn direct_call_defers_to_runtime(&self, id: FunctionId, call: &ast::ExprCall) -> bool {
+        let Some(signature) = self.call_signature_for(id) else {
+            return false;
+        };
+        let capture_count = signature.capture_count;
+        let positional_end = signature.positional_end();
+        let fixed = positional_end.saturating_sub(capture_count);
+        let param_count = signature.params.len();
+        let kwarg_index = signature.kwarg_index();
+        let kwonly_start = signature
+            .params
+            .iter()
+            .position(|(_, _, kind)| *kind == ParamKind::KwOnly)
+            .unwrap_or(kwarg_index);
+        let has_vararg = signature
+            .params
+            .iter()
+            .any(|(_, _, kind)| *kind == ParamKind::VarArg);
+        if !has_vararg && call.args.len() > fixed {
+            return true;
+        }
+        let mut bound = vec![false; param_count];
+        for flag in bound
+            .iter_mut()
+            .skip(capture_count)
+            .take(call.args.len().min(fixed))
+        {
+            *flag = true;
+        }
+        for keyword in &call.keywords {
+            let Some(keyword_name) = keyword.arg.as_ref() else {
+                return true;
+            };
+            let mut slot = None;
+            for index in capture_count..positional_end {
+                if signature.kind_at(index) != ParamKind::PosOnly
+                    && signature.params[index].0 == keyword_name.as_str()
+                {
+                    slot = Some(index);
+                    break;
+                }
+            }
+            if slot.is_none() {
+                for index in kwonly_start..kwarg_index {
+                    if signature.kind_at(index) == ParamKind::KwOnly
+                        && signature.params[index].0 == keyword_name.as_str()
+                    {
+                        slot = Some(index);
+                        break;
+                    }
+                }
+            }
+            match slot {
+                Some(index) => {
+                    if bound[index] {
+                        return true;
+                    }
+                    bound[index] = true;
+                }
+                // An unknown name is collected into `**kwargs` when that slot
+                // exists; otherwise CPython raises a runtime `TypeError`.
+                None if kwarg_index < param_count => {}
+                None => return true,
+            }
+        }
+        for index in capture_count..param_count {
+            let kind = signature.kind_at(index);
+            if kind == ParamKind::VarArg || kind == ParamKind::KwArg || bound[index] {
+                continue;
+            }
+            let has_default = signature.params[index].1.is_some()
+                || signature
+                    .default_exprs
+                    .get(index)
+                    .and_then(|expression| expression.as_ref())
+                    .is_some();
+            if !has_default {
+                return true;
+            }
+        }
+        false
     }
 
     /// Lower a direct call to a named function of this unit.
@@ -23544,6 +23856,71 @@ impl<'a> Lowerer<'a> {
             kind: HExprKind::CallKw {
                 callee: Box::new(HExpr {
                     kind: HExprKind::BuiltinRef(Builtin::Zip),
+                    ty: Ty::Concrete(Type::Function),
+                    line,
+                    col,
+                }),
+                args,
+                keywords,
+            },
+            ty: self.infer.fresh(),
+            line,
+            col,
+        }
+    }
+
+    /// Lower `map(function, iterable, *iterables, strict=...)` to the runtime
+    /// keyword binder (`hydro_call_kw` on the `map` builtin value).
+    ///
+    /// The callback and source iterables stay positional; `strict` is the one
+    /// keyword CPython 3.14's `map()` accepts (a duplicate or unknown name is
+    /// a compile-time diagnostic). The flag is any object: the runtime applies
+    /// Python truthiness, so `strict=0` keeps the truncating behaviour.
+    fn lower_map_keywords(
+        &mut self,
+        call: &ast::ExprCall,
+        fs: &mut FuncState,
+        line: u32,
+        col: u32,
+    ) -> HExpr {
+        let Some(args) = self.plain_call_args(call, fs) else {
+            return self.error_expr(call.range);
+        };
+        let mut keywords: Vec<(String, HExpr)> = Vec::with_capacity(call.keywords.len());
+        for keyword in &call.keywords {
+            let Some(name) = keyword.arg.as_ref() else {
+                self.error_at_code(
+                    keyword.range,
+                    codes::CALL,
+                    "map() does not accept **mapping arguments in this position",
+                );
+                continue;
+            };
+            if name.as_str() != "strict" {
+                self.error_at_code(
+                    keyword.range,
+                    codes::CALL,
+                    format!("map() got an unexpected keyword argument '{name}'"),
+                );
+                continue;
+            }
+            if keywords
+                .iter()
+                .any(|(existing, _)| existing.as_str() == name.as_str())
+            {
+                self.error_at_code(
+                    keyword.range,
+                    codes::CALL,
+                    "map() got multiple values for keyword argument 'strict'",
+                );
+                continue;
+            }
+            keywords.push((name.to_string(), self.expr(&keyword.value, fs)));
+        }
+        HExpr {
+            kind: HExprKind::CallKw {
+                callee: Box::new(HExpr {
+                    kind: HExprKind::BuiltinRef(Builtin::Map),
                     ty: Ty::Concrete(Type::Function),
                     line,
                     col,

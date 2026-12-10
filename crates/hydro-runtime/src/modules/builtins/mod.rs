@@ -227,6 +227,31 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 /// source, and `type(name, bases, namespace, **kwds)` forwards the class-header
 /// keywords to the metaclass resolved from the bases.
 pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    // `map(function, iterable, *iterables, strict=...)`: CPython 3.14's only
+    // keyword. The flag is any truthy object, like `zip(strict=...)`.
+    if function == "map" {
+        let mut strict = false;
+        let mut seen = false;
+        for (name, item) in keywords {
+            if name != "strict" {
+                return type_error(&format!(
+                    "map() got an unexpected keyword argument '{name}'"
+                ));
+            }
+            if seen {
+                return type_error("map() got multiple values for keyword argument 'strict'");
+            }
+            strict = value::truthy(*item);
+            seen = true;
+        }
+        if args.len() < 2 {
+            return type_error(&format!(
+                "map() takes at least 2 arguments ({} given)",
+                args.len()
+            ));
+        }
+        return core_builtins::map_many_strict(args[0], &args[1..], strict);
+    }
     if function == "dict" {
         if args.len() > 1 {
             return type_error(&format!(

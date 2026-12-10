@@ -1576,6 +1576,14 @@ pub extern "C" fn hydro_binop(op: u32, a: i64, b: i64) -> i64 {
     ops::binop(op, a, b)
 }
 
+/// Augmented-assignment operator entry point: tries the left operand's
+/// `__i<op>__` method first, then falls back to the ordinary binary operator
+/// (which performs the reflected-method and native paths).
+#[no_mangle]
+pub extern "C" fn hydro_inplace_binop(op: u32, a: i64, b: i64) -> i64 {
+    ops::inplace_binop(op, a, b)
+}
+
 #[no_mangle]
 pub extern "C" fn hydro_unop(op: u32, a: i64) -> i64 {
     ops::unop(op, a)

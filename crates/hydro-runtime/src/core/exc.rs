@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::value::{self, NONE};
+use hydro_ir::MethodKind;
 
 #[path = "exception_impl.rs"]
 mod exception_impl;
@@ -818,6 +819,7 @@ impl Activation {
                 names: decode_names(self.names, self.names_len),
                 snapshot: Mutex::new(None),
             },
+            object: Mutex::new((0, NONE)),
         }
     }
 }
@@ -847,6 +849,13 @@ pub(crate) struct FrameData {
     pub(crate) trace: Mutex<i64>,
     pub(crate) parent: Option<Arc<FrameData>>,
     pub(crate) locals: FrameLocals,
+    /// Identity-stable frame object for this activation: `(heap generation,
+    /// tagged frame)`. `sys._getframe()` and a traceback's `tb_frame` are the
+    /// same object in CPython, so both materialise through [`frame_object`]
+    /// and share this slot. The cached value is a permanent thread root
+    /// (Rust-side state the collector cannot see) and is validated against the
+    /// heap generation, so a reset never hands out a dangling pointer.
+    pub(crate) object: Mutex<(u64, i64)>,
 }
 
 impl FrameData {
@@ -1168,9 +1177,39 @@ pub(crate) fn frame_at(depth: usize) -> Option<Arc<FrameData>> {
 /// CPython's `ValueError` when the stack is shallower.
 pub(crate) fn getframe(depth: usize) -> i64 {
     match frame_at(depth) {
-        Some(data) => value::frame_new(data),
+        Some(data) => frame_object(data),
         None => raise_with_message(VALUE_ERROR, "call stack is not deep enough"),
     }
+}
+
+/// The identity-stable frame object of one activation record.
+///
+/// CPython's frame objects are singletons per activation (`sys._getframe() is
+/// tb.tb_frame`), so every materialisation of the same record returns the same
+/// heap value. The cache lives in the record itself and is validated against
+/// the heap generation, which is what a runtime reset changes; the value is
+/// rooted permanently because that Rust-side slot is invisible to the
+/// collector.
+pub(crate) fn frame_object(data: Arc<FrameData>) -> i64 {
+    let generation = crate::heap::generation();
+    {
+        let cache = data
+            .object
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (cached_generation, cached) = *cache;
+        if cached_generation == generation && cached != NONE {
+            crate::heap::add_thread_root(cached);
+            return cached;
+        }
+    }
+    let frame = value::frame_new(data.clone());
+    crate::heap::add_thread_root(frame);
+    *data
+        .object
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = (generation, frame);
+    frame
 }
 
 /// `inspect.currentframe()`: the innermost active Hydro activation.
@@ -1322,51 +1361,168 @@ pub(crate) fn current_frames() -> i64 {
 
 // Traceback objects
 
-/// Cached native `traceback` class.
-///
-/// Hydro records one raise location per exception payload instead of a live
-/// `PyTracebackObject` chain, so a traceback is materialised on demand as a
-/// native instance carrying the standard `tb_frame`/`tb_lineno`/`tb_lasti`/
-/// `tb_next` surface. The shared native class gives every traceback the
-/// Python-visible type name CPython reports
-/// (`type(tb).__name__ == "traceback"`) and is invalidated with the rest of
-/// the type-class cache when a program run resets the heap.
-fn traceback_class() -> i64 {
-    value::native_class("traceback")
+thread_local! {
+    /// `__traceback__` values assigned explicitly (`with_traceback(...)` or
+    /// `e.__traceback__ = tb`). CPython stores the traceback on the exception;
+    /// Hydro's payload keeps only the raise location, so the assigned chain
+    /// lives in this side table keyed by the exception value. Every entry is a
+    /// permanent thread root (the table is Rust-side state the collector cannot
+    /// see) and the table is cleared by [`init`].
+    static TRACEBACKS: RefCell<HashMap<i64, i64>> = RefCell::new(HashMap::new());
+
+    /// The cached `traceback` class together with the heap generation it
+    /// belongs to.
+    static TRACEBACK_CLASS_CACHE: RefCell<Option<(u64, i64)>> = const { RefCell::new(None) };
 }
 
-/// Whether `v` is a traceback object materialised by [`traceback_new`].
+/// The cached native `traceback` class, also exposed as `types.TracebackType`.
+///
+/// Hydro records the raise location per exception payload and materialises one
+/// `PyTracebackObject`-shaped entry per frame on demand. The class carries the
+/// native methods that validate CPython's surface: `__init__` (the four-argument
+/// constructor), `__setattr__`/`__delattr__` (only `tb_next` is writable, with
+/// the loop check) and `__eq__` (two lazily materialised views of the same raise
+/// location compare equal; CPython compares the shared object by identity).
+///
+/// The cache is validated against the heap generation so a runtime reset never
+/// hands out a class from the freed heap.
+pub(crate) fn traceback_class() -> i64 {
+    let generation = crate::heap::generation();
+    if let Some((cached_generation, class)) = TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow()) {
+        if cached_generation == generation && value::as_class(class).is_some() {
+            crate::heap::add_thread_root(class);
+            return class;
+        }
+        TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow_mut() = None);
+    }
+    let methods = vec![
+        (
+            "__init__".to_string(),
+            value::native_function_new("types", "TracebackType.__init__", 5),
+            MethodKind::Normal,
+        ),
+        (
+            "__setattr__".to_string(),
+            value::native_function_new("types", "TracebackType.__setattr__", 3),
+            MethodKind::Normal,
+        ),
+        (
+            "__delattr__".to_string(),
+            value::native_function_new("types", "TracebackType.__delattr__", 2),
+            MethodKind::Normal,
+        ),
+        (
+            "__eq__".to_string(),
+            value::native_function_new("types", "TracebackType.__eq__", 2),
+            MethodKind::Normal,
+        ),
+    ];
+    // This is an internal runtime type: build it through the bare allocator so
+    // the metaclass `__prepare__`/`__new__`/`__init__` hooks do not run (they
+    // are unnecessary here and are not available before builtins initialise).
+    //
+    // Tracebacks are materialised lazily while an exception is pending, so
+    // park the pending exception around the allocation exactly like
+    // [`exception_class`] does and restore it afterwards.
+    let saved = pending().then(pending_value);
+    if saved.is_some() {
+        clear();
+    }
+    let saved_roots = saved.map(|exception| crate::heap::root_values(&[exception]));
+    let class = value::class_new_multi_without_hooks(
+        "traceback".to_string(),
+        Vec::new(),
+        NONE,
+        methods,
+        Vec::new(),
+    );
+    if let Some(exception) = saved {
+        if class != NONE && !pending() {
+            publish(exception);
+        }
+        if let Some(roots) = saved_roots {
+            crate::heap::release_roots(roots);
+        }
+        if class == NONE {
+            return NONE;
+        }
+    }
+    crate::heap::add_thread_root(class);
+    TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow_mut() = Some((generation, class)));
+    class
+}
+
+/// Whether `v` is a traceback object materialised by this module.
 pub(crate) fn is_traceback(v: i64) -> bool {
     value::as_instance(v)
         .and_then(|state| value::as_class(state.class))
         .is_some_and(|class| class.name == "traceback")
 }
 
-/// Builds a traceback for one exception payload.
+/// The explicitly assigned `__traceback__` of `exception`, if any.
 ///
-/// The single frame comes from the location recorded at raise time (file,
-/// 1-based line and activation name), never from the current stack: reading
-/// `e.__traceback__` after the frame returned must still report where the
-/// exception was raised. Payloads with no recorded activation (an exception
-/// constructed but not raised through source, or a runtime raise outside any
-/// frame) have no traceback, which is the honest `None`.
-pub(crate) fn traceback_new(data: &ExcData) -> Option<i64> {
-    if data.frame.is_empty() {
-        return None;
+/// `Some(NONE)` records an explicit clear (`e.__traceback__ = None`), which
+/// differs from "never assigned": a payload that records a raise location would
+/// otherwise report a synthesised chain again.
+fn explicit_traceback(exception: i64) -> Option<i64> {
+    TRACEBACKS.with(|tracebacks| tracebacks.borrow().get(&exception).copied())
+}
+
+/// Stores (or clears, with `None`) the explicitly assigned `__traceback__` of
+/// `exception`. The `None` value is remembered so an explicit clear hides the
+/// synthesised raise-location chain.
+pub(crate) fn set_exception_traceback(exception: i64, traceback: i64) {
+    if traceback != NONE {
+        crate::heap::add_thread_root(traceback);
     }
+    TRACEBACKS.with(|tracebacks| {
+        tracebacks.borrow_mut().insert(exception, traceback);
+    });
+}
+
+/// Drops an explicit "no traceback" marker when the exception is raised again:
+/// the new raise records a location, so the synthesised chain applies again.
+fn clear_explicit_none(exception: i64) {
+    if explicit_traceback(exception) == Some(NONE) {
+        TRACEBACKS.with(|tracebacks| {
+            tracebacks.borrow_mut().remove(&exception);
+        });
+    }
+}
+
+/// Builds a one-entry traceback link: `tb_frame`/`tb_lineno`/`tb_lasti` with
+/// `next` as `tb_next`.
+fn traceback_entry(next: i64, frame: i64, lineno: u32) -> i64 {
     let class = traceback_class();
     if class == NONE {
-        return None;
+        return next;
     }
-    let frame = value::frame_new(std::sync::Arc::new(FrameData {
+    let roots = crate::heap::root_values(&[class, frame, next]);
+    let traceback = value::instance_new(class);
+    let traceback_roots = crate::heap::root_values(&[traceback]);
+    let line = value::encode_int(i64::from(lineno)).unwrap_or(NONE);
+    let lasti = value::encode_int(-1).expect("-1 fits in a tagged int");
+    value::instance_setattr(traceback, "tb_frame".to_string(), frame);
+    value::instance_setattr(traceback, "tb_lineno".to_string(), line);
+    value::instance_setattr(traceback, "tb_lasti".to_string(), lasti);
+    value::instance_setattr(traceback, "tb_next".to_string(), next);
+    crate::heap::release_roots(traceback_roots);
+    crate::heap::release_roots(roots);
+    traceback
+}
+
+/// A synthetic frame record for one recorded raise location.
+///
+/// The payload records the activation name, file and 1-based line of the raise;
+/// the definition line and code metadata are unknown, so `co_firstlineno` stays
+/// 0 rather than inventing one.
+fn traceback_site_frame(data: &ExcData) -> i64 {
+    value::frame_new(Arc::new(FrameData {
         name: data.frame.clone(),
         module: Mutex::new(String::new()),
         file: data.file.clone(),
-        // The payload records the current line, not the function's definition
-        // line; `co_firstlineno` stays 0 ("unknown") rather than inventing one.
         first_line: AtomicU32::new(0),
         line: AtomicU32::new(data.line),
-        // A raise location carries no code flags or parameter metadata.
         flags: AtomicU32::new(0),
         argcount: AtomicUsize::new(0),
         trace: Mutex::new(NONE),
@@ -1377,19 +1533,39 @@ pub(crate) fn traceback_new(data: &ExcData) -> Option<i64> {
             names: Vec::new(),
             snapshot: Mutex::new(None),
         },
-    }));
-    let roots = crate::heap::root_values(&[class, frame]);
-    let traceback = value::instance_new(class);
-    let traceback_roots = crate::heap::root_values(&[traceback]);
-    let lineno = value::encode_int(i64::from(data.line)).expect("a u32 line fits in a tagged int");
-    let lasti = value::encode_int(-1).expect("-1 fits in a tagged int");
-    value::instance_setattr(traceback, "tb_frame".to_string(), frame);
-    value::instance_setattr(traceback, "tb_lineno".to_string(), lineno);
-    value::instance_setattr(traceback, "tb_lasti".to_string(), lasti);
-    value::instance_setattr(traceback, "tb_next".to_string(), NONE);
-    crate::heap::release_roots(traceback_roots);
-    crate::heap::release_roots(roots);
-    Some(traceback)
+        object: Mutex::new((0, NONE)),
+    }))
+}
+
+/// `value.__traceback__`: the traceback chain visible from the current frame.
+///
+/// CPython prepends one entry per frame as the exception unwinds and stops at
+/// the frame that catches it, so a lazily built chain is
+/// `[catching frame, raise site, explicitly assigned chain]` — the raise-site
+/// entry is skipped when the exception is observed in the frame that raised it.
+/// Payloads with no recorded raise location (an exception constructed but never
+/// raised) report only an explicitly assigned traceback, or `None`. Hydro has no
+/// record of the frames between the raise site and the catching frame, so those
+/// intermediate entries cannot be reconstructed here.
+fn traceback_of(exception: i64, data: &ExcData) -> i64 {
+    let explicit = explicit_traceback(exception);
+    if let Some(traceback) = explicit {
+        if traceback == NONE {
+            return NONE;
+        }
+    }
+    if data.frame.is_empty() {
+        return explicit.unwrap_or(NONE);
+    }
+    let mut next = explicit.unwrap_or(NONE);
+    let Some(current) = frame_at(0) else {
+        return traceback_entry(next, traceback_site_frame(data), data.line);
+    };
+    let line = current.current_line();
+    if current.name != data.frame {
+        next = traceback_entry(next, traceback_site_frame(data), data.line);
+    }
+    traceback_entry(next, frame_object(current), line)
 }
 
 /// The frame record behind a traceback object, or `None` for any other value.
@@ -1410,10 +1586,221 @@ pub(crate) fn traceback_lineno(traceback: i64) -> Option<u32> {
     u32::try_from(value::as_integer(lineno)?).ok()
 }
 
-/// `value.__traceback__`: the lazily materialised traceback, or `None` when the
-/// payload records no raise location.
-fn traceback_of(data: &ExcData) -> i64 {
-    traceback_new(data).unwrap_or(NONE)
+/// Type name used by the traceback surface's error messages.
+fn traceback_argument_type(value: i64) -> String {
+    if value == NONE {
+        "None".to_string()
+    } else {
+        value::type_name(value).to_string()
+    }
+}
+
+/// `TracebackType.__init__(self, tb_next, tb_frame, tb_lasti, tb_lineno)`.
+///
+/// CPython's constructor stores the four values after validating them; the
+/// parameters are mandatory, `tb_next` accepts a traceback or `None`.
+pub(crate) fn traceback_init(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return raise_with_message(TYPE_ERROR, "TracebackType.__init__ missing self");
+    };
+    let tb_next = args.get(1).copied().unwrap_or(NONE);
+    if tb_next != NONE && !is_traceback(tb_next) {
+        return raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "expected traceback object or None, got '{}'",
+                traceback_argument_type(tb_next)
+            ),
+        );
+    }
+    let frame = args.get(2).copied().unwrap_or(NONE);
+    if value::as_frame(frame).is_none() {
+        return raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "traceback() argument 'tb_frame' must be frame, not {}",
+                traceback_argument_type(frame)
+            ),
+        );
+    }
+    let Some(lasti) = args.get(3).copied().and_then(value::as_integer) else {
+        let given = args.get(3).copied().unwrap_or(NONE);
+        return raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "'{}' object cannot be interpreted as an integer",
+                traceback_argument_type(given)
+            ),
+        );
+    };
+    let Some(lineno) = args.get(4).copied().and_then(value::as_integer) else {
+        let given = args.get(4).copied().unwrap_or(NONE);
+        return raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "'{}' object cannot be interpreted as an integer",
+                traceback_argument_type(given)
+            ),
+        );
+    };
+    store_traceback_fields(instance, tb_next, frame, lasti, lineno)
+}
+
+/// Stores the traceback's four members directly, bypassing `__setattr__` (the
+/// constructor and `__setattr__` share this path).
+fn store_traceback_fields(instance: i64, tb_next: i64, frame: i64, lasti: i64, lineno: i64) -> i64 {
+    let lasti_value = value::encode_int(lasti).unwrap_or(NONE);
+    let lineno_value = value::encode_int(lineno).unwrap_or(NONE);
+    let roots = crate::heap::root_values(&[tb_next, frame, lasti_value, lineno_value]);
+    value::instance_setattr(instance, "tb_next".to_string(), tb_next);
+    value::instance_setattr(instance, "tb_frame".to_string(), frame);
+    value::instance_setattr(instance, "tb_lasti".to_string(), lasti_value);
+    value::instance_setattr(instance, "tb_lineno".to_string(), lineno_value);
+    crate::heap::release_roots(roots);
+    NONE
+}
+
+/// Whether `needle` is reachable from `start` through `tb_next` links.
+fn traceback_chain_contains(start: i64, needle: i64) -> bool {
+    let mut node = start;
+    let mut steps = 0usize;
+    while node != NONE && steps < 1_000_000 {
+        if node == needle {
+            return true;
+        }
+        node = value::instance_attr(node, "tb_next").unwrap_or(NONE);
+        steps += 1;
+    }
+    false
+}
+
+/// `traceback.tb_next = value`: the only writable member.
+pub(crate) fn traceback_setattr(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return raise_with_message(TYPE_ERROR, "traceback.__setattr__ missing self");
+    };
+    let Some(name) = args.get(1).copied().and_then(value::as_str) else {
+        return raise_with_message(TYPE_ERROR, "attribute name must be string");
+    };
+    let new_value = args.get(2).copied().unwrap_or(NONE);
+    match name {
+        "tb_next" => {
+            if new_value != NONE && !is_traceback(new_value) {
+                return raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "expected traceback object, got '{}'",
+                        traceback_argument_type(new_value)
+                    ),
+                );
+            }
+            if new_value != NONE && traceback_chain_contains(new_value, instance) {
+                return raise_with_message(VALUE_ERROR, "traceback loop detected");
+            }
+            value::instance_setattr(instance, "tb_next".to_string(), new_value);
+            NONE
+        }
+        "tb_frame" | "tb_lasti" => raise_with_message(ATTRIBUTE_ERROR, "readonly attribute"),
+        "tb_lineno" => raise_with_message(
+            ATTRIBUTE_ERROR,
+            "attribute 'tb_lineno' of 'traceback' objects is not writable",
+        ),
+        other => raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!(
+                "'traceback' object has no attribute '{other}' and no __dict__ for setting new attributes"
+            ),
+        ),
+    }
+}
+
+/// `del traceback.<member>`.
+pub(crate) fn traceback_delattr(args: &[i64]) -> i64 {
+    let Some(name) = args.get(1).copied().and_then(value::as_str) else {
+        return raise_with_message(TYPE_ERROR, "attribute name must be string");
+    };
+    match name {
+        "tb_next" => raise_with_message(TYPE_ERROR, "can't delete tb_next attribute"),
+        "tb_frame" | "tb_lasti" => raise_with_message(ATTRIBUTE_ERROR, "readonly attribute"),
+        "tb_lineno" => raise_with_message(
+            ATTRIBUTE_ERROR,
+            "attribute 'tb_lineno' of 'traceback' objects is not writable",
+        ),
+        other => raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("'traceback' object has no attribute '{other}'"),
+        ),
+    }
+}
+
+/// Whether two frame values describe the same activation.
+///
+/// Materialised live frames are cached per record, so the common case is value
+/// identity. Synthetic raise-site records are rebuilt for every materialisation,
+/// so their identity is compared by content (`co_name`, file and line).
+fn traceback_frames_equal(left: i64, right: i64) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Some(left), Some(right)) = (value::as_frame(left), value::as_frame(right)) else {
+        return false;
+    };
+    left.data.name == right.data.name
+        && left.data.file == right.data.file
+        && left.data.current_line() == right.data.current_line()
+}
+
+/// Structural equality of two traceback chains: `None == None`, and every link
+/// compares `tb_frame`, `tb_lasti`, `tb_lineno` and `tb_next`.
+fn tracebacks_equal(left: i64, right: i64) -> bool {
+    let mut left = left;
+    let mut right = right;
+    let mut steps = 0usize;
+    loop {
+        if left == right {
+            return true;
+        }
+        if !is_traceback(left) || !is_traceback(right) || steps >= 1_000_000 {
+            return false;
+        }
+        let Some(left_lineno) = traceback_lineno(left) else {
+            return false;
+        };
+        let Some(right_lineno) = traceback_lineno(right) else {
+            return false;
+        };
+        if left_lineno != right_lineno {
+            return false;
+        }
+        let left_lasti = value::instance_attr(left, "tb_lasti")
+            .and_then(value::as_integer)
+            .unwrap_or(-1);
+        let right_lasti = value::instance_attr(right, "tb_lasti")
+            .and_then(value::as_integer)
+            .unwrap_or(-1);
+        if left_lasti != right_lasti {
+            return false;
+        }
+        let left_frame = value::instance_attr(left, "tb_frame").unwrap_or(NONE);
+        let right_frame = value::instance_attr(right, "tb_frame").unwrap_or(NONE);
+        if !traceback_frames_equal(left_frame, right_frame) {
+            return false;
+        }
+        left = value::instance_attr(left, "tb_next").unwrap_or(NONE);
+        right = value::instance_attr(right, "tb_next").unwrap_or(NONE);
+        steps += 1;
+    }
+}
+
+/// `traceback.__eq__(self, other)`: structural chain equality.
+///
+/// CPython tracebacks compare by identity; Hydro materialises the chain from the
+/// stored raise location on every access, so two views of the same location are
+/// equal exactly when their frames and lines agree.
+pub(crate) fn traceback_eq(args: &[i64]) -> i64 {
+    let left = args.first().copied().unwrap_or(NONE);
+    let right = args.get(1).copied().unwrap_or(NONE);
+    value::bool_value(tracebacks_equal(left, right))
 }
 
 /// Attribute lookup on a code object.
@@ -1560,6 +1947,8 @@ pub(crate) fn init() {
     // heap that is about to be freed.
     STAR_SESSIONS.with(|sessions| sessions.borrow_mut().clear());
     NOTES.with(|notes| notes.borrow_mut().clear());
+    TRACEBACKS.with(|tracebacks| tracebacks.borrow_mut().clear());
+    TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow_mut() = None);
     value::clear_type_class_cache();
     crate::heap::set_pending_mirror(value::NONE);
     crate::heap::set_handled_mirror(&[]);
@@ -1699,7 +2088,8 @@ fn refresh_handled_mirror() {
 pub(crate) fn exc_info() -> i64 {
     match handled() {
         Some(exception) => {
-            let traceback = value::exception_data(exception).map_or(NONE, traceback_of);
+            let traceback =
+                value::exception_data(exception).map_or(NONE, |data| traceback_of(exception, data));
             value::tuple_new(vec![exception_type(exception), exception, traceback])
         }
         None => value::tuple_new(vec![NONE, NONE, NONE]),
@@ -1938,6 +2328,7 @@ pub(crate) fn raise_injected(v: i64, context: Option<i64>) -> i64 {
             let context = context.filter(|&handled| handled != v);
             match context {
                 Some(context) if data.context.is_none() => {
+                    break_context_cycle(v, context);
                     let mut data = data.clone();
                     data.context = Some(context);
                     publish(value::exception_with_data(v, data))
@@ -2050,13 +2441,141 @@ fn publish(exc: i64) -> i64 {
     NONE
 }
 
-/// Normalises the ABI `cause` argument: `None` suppresses the cause
-/// (`raise ... from None`), any other tagged value is stored as the cause.
-fn cause_of(cause: i64) -> Option<i64> {
+/// Instantiates an exception class for `raise X` (or a class used as a cause),
+/// honouring a Python `__new__` override.
+///
+/// CPython's `raise X` calls `X()` and then checks that the result is a
+/// `BaseException` instance. Hydro's exception constructor path builds the
+/// payload directly, so a class with a compiled `__new__` has to run that
+/// allocator here — `class E(Exception): def __new__(cls): return object()`
+/// must yield the `object()`, not an `E` payload.
+fn instantiate_exception_class(class: i64) -> i64 {
+    if let Some(result) = custom_exception_new(class) {
+        return result;
+    }
+    crate::core::builtins::call(class, 0, std::ptr::null())
+}
+
+/// Runs a compiled `__new__` override (and the matching `__init__`) for an
+/// exception class call. `None` means the class uses the runtime's default
+/// exception allocator and the caller should use the normal class call.
+fn custom_exception_new(class: i64) -> Option<i64> {
+    let (_kind, new) = value::class_member(class, "__new__")?;
+    if value::function_signature(new).is_empty() || value::function_full_entry(new) == 0 {
+        return None;
+    }
+    // The native allocator slots installed on builtin classes are defaults,
+    // not user hooks.
+    if value::class_lookup_owner(class, "__new__").is_some_and(value::is_cached_type_class) {
+        return None;
+    }
+    let owner = value::class_lookup_owner(class, "__new__");
+    let result = {
+        let _guard = owner.map(crate::core::methods::DefiningClassGuard::enter);
+        crate::core::methods::call_user_method(
+            class,
+            class,
+            MethodKind::Normal,
+            new,
+            "__new__",
+            &[],
+            &[],
+        )
+    };
+    if pending() {
+        return Some(NONE);
+    }
+    // `type.__call__` runs `__init__` on the allocator's result when it is an
+    // instance of the class.
+    if value::truthy(crate::core::builtins::isinstance(result, class)) {
+        if let Some((init_kind, init)) = value::class_member(class, "__init__") {
+            if !value::function_signature(init).is_empty() && value::function_full_entry(init) != 0
+            {
+                let _guard = value::class_lookup_owner(class, "__init__")
+                    .map(crate::core::methods::DefiningClassGuard::enter);
+                let _ = crate::core::methods::call_user_method(
+                    result,
+                    class,
+                    init_kind,
+                    init,
+                    "__init__",
+                    &[],
+                    &[],
+                );
+                if pending() {
+                    return Some(NONE);
+                }
+            }
+        }
+    }
+    Some(result)
+}
+
+/// Reports CPython's `TypeError` when a class call produced something that is
+/// not a `BaseException` instance, and returns the value unchanged otherwise.
+fn require_exception_instance(value: i64, class: i64) -> i64 {
+    if is_exception_instance(value) {
+        return value;
+    }
+    raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "calling {} should have returned an instance of BaseException, not {}",
+            value::repr(class),
+            value::repr(value::type_class(value))
+        ),
+    );
+    NONE
+}
+
+/// Normalises the operand of `raise ... from`: `None` suppresses the cause, an
+/// exception instance is stored as-is, and an exception class is instantiated
+/// first (CPython's `_PyErr_ChainExceptions`). Any other value reports
+/// CPython's "exception causes must derive from BaseException" and leaves the
+/// pending exception set.
+fn exception_cause(cause: i64) -> Result<Option<i64>, ()> {
     if cause == NONE {
-        None
-    } else {
-        Some(cause)
+        return Ok(None);
+    }
+    if is_exception_instance(cause) {
+        return Ok(Some(cause));
+    }
+    if value::as_class(cause).is_some() {
+        let instance = instantiate_exception_class(cause);
+        if pending() {
+            return Err(());
+        }
+        let instance = require_exception_instance(instance, cause);
+        if pending() {
+            return Err(());
+        }
+        return Ok(Some(instance));
+    }
+    raise_with_message(
+        TYPE_ERROR,
+        "exception causes must derive from BaseException",
+    );
+    Err(())
+}
+
+/// Breaks an implicit-chaining cycle the way CPython's `_PyErr_ChainExceptions1`
+/// does: when `context`'s chain already reaches `value`, the link that closes
+/// the cycle is cleared before `value.__context__` is set.
+fn break_context_cycle(value: i64, context: i64) {
+    let mut node = context;
+    // A pre-existing foreign cycle must not hang the runtime; a bound is
+    // enough to find every realistic chain.
+    for _ in 0..1_000_000 {
+        let Some(next) = value::exception_data(node).and_then(|data| data.context) else {
+            return;
+        };
+        if next == value {
+            if let Some(data) = exception_data_mut(node) {
+                data.context = None;
+            }
+            return;
+        }
+        node = next;
     }
 }
 
@@ -2158,14 +2677,20 @@ pub(crate) fn raise_msg_ptr(tag: u32, ptr: *const u8, len: usize) -> i64 {
 /// `TypeError: exceptions must derive from BaseException`.
 pub(crate) fn raise_value(v: i64) -> i64 {
     // `raise SomeExceptionClass` instantiates the class with no arguments,
-    // exactly like CPython; only the resulting instance is published.
+    // exactly like CPython; only the resulting instance is published. A class
+    // whose `__new__` returns something other than a `BaseException` instance
+    // is rejected here, not by the class call itself.
     if value::as_class(v).is_some() {
-        let instance = crate::core::builtins::call(v, 0, std::ptr::null());
+        let instance = instantiate_exception_class(v);
         if pending() {
             return NONE;
         }
         if instance == v {
             return raise_with_message(TYPE_ERROR, "exceptions must derive from BaseException");
+        }
+        let instance = require_exception_instance(instance, v);
+        if pending() {
+            return NONE;
         }
         return raise_value(instance);
     }
@@ -2185,11 +2710,15 @@ pub(crate) fn raise_value(v: i64) -> i64 {
     if let Some(data) = exception_data_mut(v) {
         record_raise_location(data);
     }
+    // An explicit `__traceback__ = None` only held until the next raise, which
+    // records a fresh location.
+    clear_explicit_none(v);
     // CPython's `PyException_SetContext` mutates the re-raised object, so
     // `raise` through an outer handler preserves its identity.
     let needs_context = value::exception_data(v).is_some_and(|data| data.context.is_none());
     if needs_context {
         if let Some(context) = handled().filter(|&h| h != v) {
+            break_context_cycle(v, context);
             if !set_exception_context(v, context) {
                 // No exclusive payload (should not happen for a checked
                 // exception); fall back to a copy that keeps the class.
@@ -2247,7 +2776,11 @@ pub(crate) fn raise_extension(object: i64, tag: u32, message: &str) -> i64 {
 
 /// [`raise_extension`] with an explicit `raise ... from` cause.
 pub(crate) fn raise_extension_from(object: i64, tag: u32, message: &str, cause: i64) -> i64 {
-    raise_extension_with(object, tag, message, cause_of(cause), true)
+    let cause = match exception_cause(cause) {
+        Ok(cause) => cause,
+        Err(()) => return NONE,
+    };
+    raise_extension_with(object, tag, message, cause, true)
 }
 
 fn raise_extension_with(
@@ -2299,8 +2832,14 @@ pub(crate) fn raise_from(tag: u32, msg: i64, cause: i64) -> i64 {
     if tag == SYSTEM_EXIT {
         return raise_exit(msg);
     }
+    // A class cause is instantiated before the new exception is built, so an
+    // invalid or failing cause replaces it (CPython's `_PyErr_ChainExceptions`).
+    let cause = match exception_cause(cause) {
+        Ok(cause) => cause,
+        Err(()) => return NONE,
+    };
     let (text, args, reprs, values) = raise_payload(tag, msg);
-    raise_with_message_cause(tag, &text, args, reprs, values, cause_of(cause), true)
+    raise_with_message_cause(tag, &text, args, reprs, values, cause, true)
 }
 
 /// `hydro_raise_value_from`: `raise value from cause` for an existing exception
@@ -2313,26 +2852,43 @@ pub(crate) fn raise_from(tag: u32, msg: i64, cause: i64) -> i64 {
 /// [`raise_value`].
 pub(crate) fn raise_value_from(v: i64, cause: i64) -> i64 {
     if value::as_class(v).is_some() {
-        let instance = crate::core::builtins::call(v, 0, std::ptr::null());
+        let instance = instantiate_exception_class(v);
         if pending() {
             return NONE;
         }
         if instance == v {
             return raise_with_message(TYPE_ERROR, "exceptions must derive from BaseException");
         }
+        let instance = require_exception_instance(instance, v);
+        if pending() {
+            return NONE;
+        }
         return raise_value_from(instance, cause);
     }
     match value::exception_data(v) {
         Some(data) => {
+            let cause = match exception_cause(cause) {
+                Ok(cause) => cause,
+                Err(()) => return NONE,
+            };
             let mut data = data.clone();
             record_raise_location(&mut data);
-            data.cause = cause_of(cause);
+            data.cause = cause;
             data.suppress_context = true;
             if let Some(context) = handled().filter(|&h| h != v) {
+                break_context_cycle(v, context);
                 data.context = Some(context);
             }
             // Keep a user-defined exception's Python class identity.
-            publish(value::exception_with_data(v, data))
+            let published = value::exception_with_data(v, data);
+            // The copy replaces the object the traceback table is keyed by, so
+            // an explicitly assigned chain follows the exception.
+            if let Some(traceback) = explicit_traceback(v) {
+                if traceback != NONE {
+                    set_exception_traceback(published, traceback);
+                }
+            }
+            publish(published)
         }
         None if value::is_ext_exception(v) => raise_extension_from(v, RUNTIME_ERROR, "", cause),
         None => raise_with_message(TYPE_ERROR, "exceptions must derive from BaseException"),
@@ -2734,6 +3290,13 @@ fn group_subset(orig: i64, children: &[i64]) -> Option<i64> {
     let mut group_data = value::exception_data(group)?.clone();
     group_data.cause = data.cause;
     group_data.context = data.context;
+    // CPython's derived group keeps the original's traceback: the subset is a
+    // view of the same raise, and `assertMetadataEqual(orig, subset)` compares
+    // `__traceback__`. Hydro stores the raise location (not a live chain), so
+    // copying file/line/frame reproduces the same chain.
+    group_data.file = data.file.clone();
+    group_data.line = data.line;
+    group_data.frame = data.frame.clone();
     let root = keyword_value(&data, GROUP_STAR_ROOT_KEY).unwrap_or(orig);
     group_data
         .keywords
@@ -3227,7 +3790,7 @@ pub(crate) fn exception_attr(object: i64, name: &str) -> Option<i64> {
         "__cause__" => data.cause.unwrap_or(NONE),
         "__context__" => data.context.unwrap_or(NONE),
         "__suppress_context__" => value::bool_value(data.suppress_context),
-        "__traceback__" => traceback_of(data),
+        "__traceback__" => traceback_of(object, data),
         // `StopIteration.value`: the generator return value. CPython stores it
         // as a mutable member initialised from the first positional argument;
         // a subclass instance that assigned the name keeps its attribute.
@@ -3335,6 +3898,19 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             data.cause = (new_value != NONE).then_some(new_value);
             // `PyException_SetCause` always suppresses the rendered context.
             data.suppress_context = true;
+            Some(NONE)
+        }
+        // `__traceback__` is a writable getset in CPython; the value must be a
+        // traceback or `None`, and assignment replaces the chain a later raise
+        // prepends to.
+        "__traceback__" => {
+            if new_value != NONE && !is_traceback(new_value) {
+                return Some(raise_with_message(
+                    TYPE_ERROR,
+                    "__traceback__ must be a traceback or None",
+                ));
+            }
+            set_exception_traceback(object, new_value);
             Some(NONE)
         }
         "__suppress_context__" => {
@@ -3821,6 +4397,149 @@ mod tests {
         assert_eq!(frame.file, "test.py");
         assert_eq!(frame.current_line(), 11);
         assert_eq!(frame.code_name(), "main");
+        init();
+    }
+
+    #[test]
+    fn traceback_class_is_shared_with_types() {
+        init();
+        let class = traceback_class();
+        assert_eq!(crate::modules::types::constant("TracebackType"), class);
+        let state = value::as_class(class).expect("traceback class object");
+        assert_eq!(state.name, "traceback");
+        init();
+    }
+
+    #[test]
+    fn traceback_constructor_stores_members_and_validates() {
+        init();
+        set_file_ptr(b"test.py".as_ptr(), 7);
+        set_line(4);
+        frame_enter_ptr(b"main".as_ptr(), 4);
+        let frame = getframe(0);
+        let class = traceback_class();
+        let traceback = value::instance_new(class);
+        let lasti = value::encode_int(7).expect("tagged int");
+        let lineno = value::encode_int(9).expect("tagged int");
+        assert_eq!(
+            traceback_init(&[traceback, NONE, frame, lasti, lineno]),
+            NONE
+        );
+        assert!(is_traceback(traceback));
+        assert_eq!(value::instance_attr(traceback, "tb_frame"), Some(frame));
+        assert_eq!(traceback_lineno(traceback), Some(9));
+
+        // The members are validated like CPython's constructor.
+        let other = value::instance_new(class);
+        let wrong_next = value::encode_int(1).expect("tagged int");
+        assert_eq!(
+            traceback_init(&[other, wrong_next, frame, lasti, lineno]),
+            NONE
+        );
+        assert_eq!(pending_tag(), TYPE_ERROR as i64);
+        clear();
+        let wrong_frame = value::str_alloc("not a frame".to_string());
+        assert_eq!(
+            traceback_init(&[other, NONE, wrong_frame, lasti, lineno]),
+            NONE
+        );
+        assert_eq!(pending_tag(), TYPE_ERROR as i64);
+        clear();
+
+        // Only `tb_next` is writable, and the assignment rejects non-tracebacks
+        // and cycles.
+        let next_name = value::str_alloc("tb_next".to_string());
+        assert_eq!(traceback_setattr(&[traceback, next_name, other]), NONE);
+        assert_eq!(value::instance_attr(traceback, "tb_next"), Some(other));
+        let invalid = value::encode_int(1).expect("tagged int");
+        traceback_setattr(&[traceback, next_name, invalid]);
+        assert_eq!(pending_tag(), TYPE_ERROR as i64);
+        clear();
+        traceback_setattr(&[other, next_name, traceback]);
+        assert_eq!(pending_tag(), VALUE_ERROR as i64);
+        clear();
+        frame_leave();
+        init();
+    }
+
+    #[test]
+    fn with_traceback_accepts_tracebacks_and_none() {
+        init();
+        set_file_ptr(b"test.py".as_ptr(), 7);
+        set_line(4);
+        frame_enter_ptr(b"main".as_ptr(), 4);
+        let frame = getframe(0);
+        let traceback = value::instance_new(traceback_class());
+        let lasti = value::encode_int(1).expect("tagged int");
+        let lineno = value::encode_int(2).expect("tagged int");
+        traceback_init(&[traceback, NONE, frame, lasti, lineno]);
+
+        let exception = exception_value(VALUE_ERROR, "boom", Vec::new());
+        assert_eq!(exception_attr(exception, "__traceback__"), Some(NONE));
+        assert_eq!(
+            exception_method_call(exception, "with_traceback", &[traceback]),
+            Some(exception)
+        );
+        assert_eq!(exception_attr(exception, "__traceback__"), Some(traceback));
+
+        let invalid = value::encode_int(1).expect("tagged int");
+        assert_eq!(
+            exception_method_call(exception, "with_traceback", &[invalid]),
+            Some(NONE)
+        );
+        assert_eq!(pending_tag(), TYPE_ERROR as i64);
+        clear();
+        frame_leave();
+        init();
+    }
+
+    #[test]
+    fn class_cause_is_instantiated_and_validated() {
+        init();
+        set_file_ptr(b"test.py".as_ptr(), 7);
+        set_line(3);
+        frame_enter_ptr(b"main".as_ptr(), 4);
+        raise_from(INDEX_ERROR, NONE, exception_class(KEY_ERROR));
+        assert!(pending());
+        let data = value::exception_data(pending_value()).expect("exception object");
+        let cause = data.cause.expect("explicit cause");
+        assert!(is_exception_instance(cause));
+        assert_eq!(
+            value::exception_data(cause).map(|cause| cause.tag),
+            Some(KEY_ERROR)
+        );
+        clear();
+
+        let invalid = value::encode_int(5).expect("tagged int");
+        raise_from(INDEX_ERROR, NONE, invalid);
+        assert_eq!(pending_tag(), TYPE_ERROR as i64);
+        assert!(value::to_string(pending_value()).contains("exception cause"));
+        clear();
+        frame_leave();
+        init();
+    }
+
+    #[test]
+    fn reraising_breaks_a_context_cycle() {
+        init();
+        let first = value::exception_new(test_data(NAME_ERROR, "first", 1, "f", None));
+        let second = value::exception_new(test_data(ZERO_DIVISION_ERROR, "second", 2, "f", None));
+        // `second` was raised while `first` was handled; re-raising `first`
+        // closes the loop first -> second -> first, which CPython breaks.
+        if let Some(data) = exception_data_mut(second) {
+            data.context = Some(first);
+        }
+        assert_eq!(handler_push(second), NONE);
+        assert_eq!(raise_value(first), NONE);
+        assert_eq!(
+            value::exception_data(first).and_then(|data| data.context),
+            Some(second)
+        );
+        assert_eq!(
+            value::exception_data(second).and_then(|data| data.context),
+            None
+        );
+        handler_pop();
         init();
     }
 

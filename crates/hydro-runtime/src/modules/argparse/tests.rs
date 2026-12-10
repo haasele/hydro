@@ -29,6 +29,7 @@ fn negative_numbers_are_positional_unless_an_option_uses_them() {
         metavar: None,
         metavar_parts: None,
         group: 0,
+        deprecated: false,
         version: String::new(),
     });
     let parser = value::arg_parser_new(state);

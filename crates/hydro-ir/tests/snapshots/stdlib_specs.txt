@@ -731,7 +731,7 @@ module builtins
   fn sum min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn enumerate min=1 max=2 ret=Any params=["iterable", "start"] dynamic_keywords=false
   fn zip min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
-  fn map min=2 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn map min=2 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
   fn filter min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn bytes min=0 max=3 ret=Bytes params=[] dynamic_keywords=false
   fn bytearray min=0 max=3 ret=Any params=[] dynamic_keywords=false

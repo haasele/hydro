@@ -89,7 +89,7 @@
  
      def get_id(self):
          """Return an identifier for the table.
-@@ -251,31 +268,14 @@
+@@ -251,31 +268,32 @@
                  return ((flags >> SCOPE_OFF) & SCOPE_MASK) == LOCAL
  
              for st in self._table.children:
@@ -119,17 +119,35 @@
 -                                    d[scope_name] = 1
 -                                    break
 +                # Pick function-like symbols that are local identifiers.
-+                if is_local_symbol(st.name) and st.type == _symtable.TYPE_FUNCTION:
++                if not is_local_symbol(st.name):
++                    continue
++                if st.type == _symtable.TYPE_FUNCTION:
 +                    # Generators are of type TYPE_FUNCTION with a ".0"
 +                    # parameter (distinguishable from a function named
 +                    # 'genexpr').
 +                    if st.name == 'genexpr' and '.0' in st.varnames:
 +                        continue
 +                    d[st.name] = 1
++                elif st.type == _symtable.TYPE_TYPE_PARAMETERS:
++                    # Get the function-def block in the annotation scope
++                    # 'st' with the same identifier, if any.
++                    scope_name = st.name
++                    for c in st.children:
++                        if (c.name == scope_name
++                                and c.type == _symtable.TYPE_FUNCTION):
++                            # A generic generator of type TYPE_FUNCTION cannot
++                            # be a direct child of 'st' (but it can be a
++                            # descendant):
++                            #     class A:
++                            #         type genexpr[genexpr] = (x for x in [])
++                            if scope_name == 'genexpr' and '.0' in c.varnames:
++                                break
++                            d[scope_name] = 1
++                            break
              self.__methods = tuple(d)
          return self.__methods
  
-@@ -283,101 +283,104 @@
+@@ -283,101 +301,104 @@
  class Symbol:
  
      def __init__(self, name, flags, namespaces=None, *, module_scope=False):
@@ -259,7 +277,7 @@
  
      def is_namespace(self):
          """Returns *True* if name binding introduces new namespace.
-@@ -390,11 +393,11 @@
+@@ -390,11 +411,11 @@
          objects, like an int or list, that does not introduce a new
          namespace.
          """
@@ -273,7 +291,7 @@
  
      def get_namespace(self):
          """Return the single namespace bound to this name.
-@@ -402,22 +405,41 @@
+@@ -402,22 +423,41 @@
          Raises ValueError if the name is bound to multiple namespaces
          or no namespace.
          """
