@@ -105,6 +105,35 @@ fn environ_dict() -> i64 {
     dict
 }
 
+/// Raw bytes of an `OsStr` on this platform.
+fn os_os_str_bytes(text: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        text.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        text.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+/// Fresh dict for `os.environb`: the process environment with raw `bytes`
+/// keys and values, mirroring [`environ_dict`].
+fn environb_dict() -> i64 {
+    let dict = value::dict_new(Vec::new());
+    for (name, contents) in std::env::vars_os() {
+        let key = value::bytes_new(os_os_str_bytes(&name));
+        let item = value::bytes_new(os_os_str_bytes(&contents));
+        if let Some(mut entries) = value::dict_pairs_mut(dict) {
+            entries.set(key, item);
+        }
+        crate::heap::write_barrier_edge(dict, key);
+        crate::heap::write_barrier_edge(dict, item);
+    }
+    dict
+}
+
 // random
 
 /// Global generator behind the module-level `random` functions. Seeded from
@@ -187,25 +216,140 @@ fn path_splitext(path: &str) -> (String, String) {
     (path[..cut].to_string(), path[cut..].to_string())
 }
 
+/// `posixpath.basename` for raw path bytes.
+fn path_basename_bytes(path: &[u8]) -> Vec<u8> {
+    let separator = std::path::MAIN_SEPARATOR as u8;
+    match path.iter().rposition(|byte| *byte == separator) {
+        Some(index) => path[index + 1..].to_vec(),
+        None => path.to_vec(),
+    }
+}
+
+/// `posixpath.dirname` for raw path bytes.
+fn path_dirname_bytes(path: &[u8]) -> Vec<u8> {
+    let separator = std::path::MAIN_SEPARATOR as u8;
+    let Some(index) = path.iter().rposition(|byte| *byte == separator) else {
+        return Vec::new();
+    };
+    let head = &path[..=index];
+    if head.iter().all(|byte| *byte == separator) {
+        return head.to_vec();
+    }
+    let end = head
+        .iter()
+        .rposition(|byte| *byte != separator)
+        .map_or(0, |index| index + 1);
+    head[..end].to_vec()
+}
+
+/// `posixpath.splitext` for raw path bytes.
+fn path_splitext_bytes(path: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let separator = std::path::MAIN_SEPARATOR as u8;
+    let start = path
+        .iter()
+        .rposition(|byte| *byte == separator)
+        .map_or(0, |index| index + 1);
+    let Some(dot) = path[start..].iter().rposition(|byte| *byte == b'.') else {
+        return (path.to_vec(), Vec::new());
+    };
+    if dot == 0 {
+        return (path.to_vec(), Vec::new());
+    }
+    let cut = start + dot;
+    (path[..cut].to_vec(), path[cut..].to_vec())
+}
+
+/// Builds an `os.path` result from raw bytes, restoring the operand flavour.
+fn os_path_bytes_result(bytes_mode: bool, bytes: Vec<u8>) -> i64 {
+    if bytes_mode {
+        return value::bytes_new(bytes);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => value::str_alloc(text),
+        Err(error) => value::str_alloc(String::from_utf8_lossy(error.as_bytes()).into_owned()),
+    }
+}
+
+/// `os.path.join`: joins components under `posixpath` rules, preserving the
+/// first operand's `str`/`bytes` type (mixing the two raises `TypeError`).
 fn os_path_join(args: &[i64]) -> i64 {
-    let mut joined = String::new();
-    for arg in args {
-        let Some(part) = os_path_arg("join", *arg) else {
+    if args.is_empty() {
+        return value::str_alloc(String::new());
+    }
+    let Some(first) = os_path_operand_compat("join", args[0]) else {
+        return NONE;
+    };
+    let bytes_mode = matches!(first, OsPathOperand::Bytes(_));
+    let mut joined = match first {
+        OsPathOperand::Text(path) => path.as_bytes().to_vec(),
+        OsPathOperand::Bytes(path) => path,
+    };
+    let separator = std::path::MAIN_SEPARATOR as u8;
+    for arg in &args[1..] {
+        let Some(part) = os_path_operand_compat("join", *arg) else {
             return NONE;
         };
-        if std::path::Path::new(part).is_absolute() {
-            joined.clear();
-            joined.push_str(part);
-        } else if joined.is_empty() {
-            joined.push_str(part);
-        } else {
-            if !joined.ends_with(std::path::MAIN_SEPARATOR) {
-                joined.push(std::path::MAIN_SEPARATOR);
+        let (part, absolute) = match part {
+            OsPathOperand::Text(path) => {
+                if bytes_mode {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "Can't mix strings and bytes in path components",
+                    );
+                }
+                (
+                    path.as_bytes().to_vec(),
+                    std::path::Path::new(path).is_absolute(),
+                )
             }
-            joined.push_str(part);
+            OsPathOperand::Bytes(path) => {
+                if !bytes_mode {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "Can't mix strings and bytes in path components",
+                    );
+                }
+                let absolute = path.first() == Some(&separator);
+                (path, absolute)
+            }
+        };
+        if absolute {
+            joined.clear();
+            joined.extend_from_slice(&part);
+        } else if joined.is_empty() {
+            joined.extend_from_slice(&part);
+        } else {
+            if joined.last() != Some(&separator) {
+                joined.push(separator);
+            }
+            joined.extend_from_slice(&part);
         }
     }
-    value::str_alloc(joined)
+    os_path_bytes_result(bytes_mode, joined)
+}
+
+/// `os.path.basename`: the text after the last separator, preserving the
+/// operand's `str`/`bytes` type.
+fn os_path_basename(arg: i64) -> i64 {
+    let Some(operand) = os_path_operand_compat("basename", arg) else {
+        return NONE;
+    };
+    match operand {
+        OsPathOperand::Text(path) => value::str_alloc(path_basename(path)),
+        OsPathOperand::Bytes(path) => value::bytes_new(path_basename_bytes(&path)),
+    }
+}
+
+/// `os.path.dirname`: the path up to the last separator, preserving the
+/// operand's `str`/`bytes` type.
+fn os_path_dirname(arg: i64) -> i64 {
+    let Some(operand) = os_path_operand_compat("dirname", arg) else {
+        return NONE;
+    };
+    match operand {
+        OsPathOperand::Text(path) => value::str_alloc(path_dirname(path)),
+        OsPathOperand::Bytes(path) => value::bytes_new(path_dirname_bytes(&path)),
+    }
 }
 
 fn os_path_predicate(function: &str, value: i64, accept: fn(&std::fs::Metadata) -> bool) -> i64 {
@@ -261,10 +405,14 @@ fn os_path_gettime(
 /// `os.path.isabs(path)`: whether the path is absolute under POSIX rules
 /// (a leading separator). A `TypeError` is pending for non-path arguments.
 fn os_path_isabs(value: i64) -> i64 {
-    let Some(path) = os_path_arg("isabs", value) else {
+    let Some(operand) = os_path_operand_compat("isabs", value) else {
         return NONE;
     };
-    if std::path::Path::new(path).is_absolute() {
+    let absolute = match operand {
+        OsPathOperand::Text(path) => std::path::Path::new(path).is_absolute(),
+        OsPathOperand::Bytes(path) => path.first() == Some(&(std::path::MAIN_SEPARATOR as u8)),
+    };
+    if absolute {
         TRUE
     } else {
         FALSE
@@ -291,30 +439,46 @@ fn os_path_abspath(value: i64) -> i64 {
 }
 
 fn os_path_split_pair(value: i64) -> i64 {
-    let Some(path) = os_path_arg("split", value) else {
+    let Some(operand) = os_path_operand_compat("split", value) else {
         return NONE;
     };
-    let head = value::str_alloc(path_dirname(path));
-    let tail = value::str_alloc(path_basename(path));
-    value::tuple_new(vec![head, tail])
+    match operand {
+        OsPathOperand::Text(path) => value::tuple_new(vec![
+            value::str_alloc(path_dirname(path)),
+            value::str_alloc(path_basename(path)),
+        ]),
+        OsPathOperand::Bytes(path) => value::tuple_new(vec![
+            value::bytes_new(path_dirname_bytes(&path)),
+            value::bytes_new(path_basename_bytes(&path)),
+        ]),
+    }
 }
 
 fn os_path_splitext_pair(value: i64) -> i64 {
-    let Some(path) = os_path_arg("splitext", value) else {
+    let Some(operand) = os_path_operand_compat("splitext", value) else {
         return NONE;
     };
-    let (root, extension) = path_splitext(path);
-    let root = value::str_alloc(root);
-    let extension = value::str_alloc(extension);
-    value::tuple_new(vec![root, extension])
+    match operand {
+        OsPathOperand::Text(path) => {
+            let (root, extension) = path_splitext(path);
+            value::tuple_new(vec![value::str_alloc(root), value::str_alloc(extension)])
+        }
+        OsPathOperand::Bytes(path) => {
+            let (root, extension) = path_splitext_bytes(&path);
+            value::tuple_new(vec![value::bytes_new(root), value::bytes_new(extension)])
+        }
+    }
 }
 
 /// `os.path.normcase(path)`: on POSIX this is the identity (CPython's
 /// `posixpath.normcase` returns the path unchanged).
 fn os_path_normcase(value: i64) -> i64 {
-    match os_path_arg("normcase", value) {
-        Some(path) => value::str_alloc(path.to_string()),
-        None => NONE,
+    let Some(operand) = os_path_operand_compat("normcase", value) else {
+        return NONE;
+    };
+    match operand {
+        OsPathOperand::Text(path) => value::str_alloc(path.to_string()),
+        OsPathOperand::Bytes(path) => value::bytes_new(path),
     }
 }
 
@@ -344,6 +508,30 @@ fn os_path_operand(function: &str, arg: i64) -> Option<OsPathOperand> {
         TYPE_ERROR,
         &format!(
             "{}() argument must be str, bytes or os.PathLike object, not {}",
+            function,
+            value::type_name(arg)
+        ),
+    );
+    None
+}
+
+/// [`os_path_operand`] for the functions that historically reported
+/// `"<name>() argument must be a path string, not <type>"`; the wording is
+/// preserved while `bytes` operands are now accepted.
+fn os_path_operand_compat(function: &str, arg: i64) -> Option<OsPathOperand> {
+    if let Some(text) = value::as_str(arg) {
+        return Some(OsPathOperand::Text(text));
+    }
+    if let Some(bytes) = os_bytes_operand(arg) {
+        return Some(OsPathOperand::Bytes(bytes));
+    }
+    if let Some(path) = value::as_path(arg) {
+        return Some(OsPathOperand::Text(path.path()));
+    }
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "{}() argument must be a path string, not {}",
             function,
             value::type_name(arg)
         ),
@@ -782,14 +970,8 @@ fn os_path_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> 
 fn os_path_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "join" => os_path_join(args),
-        "basename" => match os_path_arg("basename", args[0]) {
-            Some(path) => value::str_alloc(path_basename(path)),
-            None => NONE,
-        },
-        "dirname" => match os_path_arg("dirname", args[0]) {
-            Some(path) => value::str_alloc(path_dirname(path)),
-            None => NONE,
-        },
+        "basename" => os_path_basename(args[0]),
+        "dirname" => os_path_dirname(args[0]),
         "exists" => os_path_predicate("exists", args[0], |_| true),
         "isfile" => os_path_predicate("isfile", args[0], |metadata| metadata.is_file()),
         "isdir" => os_path_predicate("isdir", args[0], |metadata| metadata.is_dir()),
@@ -1208,12 +1390,11 @@ fn os_wait_status_predicate(function: &str, args: &[i64]) -> i64 {
 fn wait_status_predicate(function: &str, status: i32) -> bool {
     #[cfg(unix)]
     {
-        let result = match function {
+        match function {
             "WIFSTOPPED" => libc::WIFSTOPPED(status),
             "WIFEXITED" => libc::WIFEXITED(status),
             _ => libc::WIFSIGNALED(status),
-        };
-        result != 0
+        }
     }
     #[cfg(not(unix))]
     {
@@ -1450,10 +1631,7 @@ fn apply_file_actions(
                     ));
                 }
                 let fd = int_arg(parts[1], "file action fd")?;
-                let path = match spawn_cstring(parts[2]) {
-                    Ok(path) => path,
-                    Err(raised) => return Err(raised),
-                };
+                let path = spawn_cstring(parts[2])?;
                 let flags = int_arg(parts[3], "file action flags")?;
                 let mode = int_arg(parts[4], "file action mode")?;
                 // SAFETY: `actions` is initialised and `path` is
@@ -2043,6 +2221,32 @@ fn os_credential(function: &str) -> i64 {
             exc::NOT_IMPLEMENTED_ERROR,
             "process credentials are not available on this platform",
         )
+    }
+}
+
+/// `os.abort()`: terminates the process immediately with a core dump where
+/// the platform produces one. The call does not return.
+fn os_abort() -> i64 {
+    // SAFETY: `abort` has no preconditions; it terminates the process.
+    unsafe { libc::abort() }
+}
+
+/// `os.getenvb(name, default=None)`: a raw-bytes environment lookup. Like
+/// CPython's bytes environ, a non-`bytes` name raises `TypeError`.
+fn os_getenvb(args: &[i64]) -> i64 {
+    let default = args.get(1).copied().unwrap_or(NONE);
+    let Some(argument) = args.first().copied() else {
+        return exc::raise_with_message(TYPE_ERROR, "getenvb() missing required argument 'name'");
+    };
+    let Some(name) = os_bytes_operand(argument) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("bytes expected, not {}", value::type_name(argument)),
+        );
+    };
+    match os_env_var_bytes(&name) {
+        Some(contents) => value::bytes_new(contents),
+        None => default,
     }
 }
 
@@ -2960,6 +3164,32 @@ fn os_path_relpath(args: &[i64]) -> i64 {
 /// its single `path` parameter has already been moved into the positional
 /// slot by the binder, so any remaining name is unknown.
 fn os_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
+    if function == "dup2" {
+        let mut inheritable = true;
+        if let Some(slot) = args.get(2).copied() {
+            inheritable = slot == NONE || value::truthy(slot);
+        }
+        for (name, item) in keywords {
+            match name.as_str() {
+                "inheritable" => {
+                    if args.len() > 2 {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            "dup2() got multiple values for argument 'inheritable'",
+                        );
+                    }
+                    inheritable = item == NONE || value::truthy(item);
+                }
+                other => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("dup2() got an unexpected keyword argument '{other}'"),
+                    )
+                }
+            }
+        }
+        return os_dup2(args, inheritable);
+    }
     if function == "register_at_fork" {
         for (name, _) in keywords {
             match name.as_str() {
@@ -3531,6 +3761,70 @@ fn os_getpgid(args: &[i64]) -> i64 {
     {
         let _ = pid;
         exc::raise_with_message(NOT_IMPLEMENTED_ERROR, "os.getpgid unavailable")
+    }
+}
+
+/// `os.getsid(pid)`: the session id of `pid` (`0` means the caller).
+fn os_getsid(args: &[i64]) -> i64 {
+    let Some(pid) = args.first().copied().and_then(value::as_integer) else {
+        let argument = args.first().copied().unwrap_or(NONE);
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "getsid() argument must be an integer, not {}",
+                value::type_name(argument)
+            ),
+        );
+    };
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return exc::raise_with_message(OVERFLOW_ERROR, "getsid(): pid is out of range");
+    };
+    #[cfg(unix)]
+    {
+        // SAFETY: `getsid` accepts any pid value; the kernel reports errors.
+        let result = unsafe { libc::getsid(pid) };
+        if result == -1 {
+            return os_error_from_io("getsid", std::io::Error::last_os_error(), None);
+        }
+        encode_int(i64::from(result))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        exc::raise_with_message(NOT_IMPLEMENTED_ERROR, "os.getsid unavailable")
+    }
+}
+
+/// `os.getgroups()`: the supplementary group ids of the process.
+fn os_getgroups() -> i64 {
+    #[cfg(unix)]
+    {
+        // SAFETY: querying with a null buffer returns the required count.
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        if count < 0 {
+            return os_error_from_io("getgroups", std::io::Error::last_os_error(), None);
+        }
+        let mut groups: Vec<libc::gid_t> = vec![0; count as usize];
+        // SAFETY: `groups` has room for exactly `count` entries.
+        let result = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        if result < 0 {
+            return os_error_from_io("getgroups", std::io::Error::last_os_error(), None);
+        }
+        groups.truncate(result as usize);
+        value::list_new(
+            groups
+                .into_iter()
+                .map(|group| {
+                    let group = i64::from(group);
+                    value::encode_int(group)
+                        .unwrap_or_else(|| value::bigint_new(BigInt::from(group)))
+                })
+                .collect(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        exc::raise_with_message(NOT_IMPLEMENTED_ERROR, "os.getgroups unavailable")
     }
 }
 
@@ -4404,6 +4698,8 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "posix_spawn" => os_posix_spawn(args),
         "getpgrp" => os_getpgrp(args),
         "getpgid" => os_getpgid(args),
+        "getsid" => os_getsid(args),
+        "getgroups" => os_getgroups(),
         "mkfifo" => os_mkfifo(args),
         "wait3" => os_wait3(args),
         "wait4" => os_wait4(args),
@@ -4643,7 +4939,12 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "uname" => os_uname(),
         "open" => os_open(args),
         "dup" => os_dup(args),
-        "dup2" => os_dup2(args),
+        "dup2" => os_dup2(
+            args,
+            args.get(2)
+                .copied()
+                .is_none_or(|slot| slot == NONE || value::truthy(slot)),
+        ),
         "pipe" => os_pipe(),
         "register_at_fork" => NONE,
         "get_terminal_size" => os_get_terminal_size(args),
@@ -4676,6 +4977,8 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "geteuid" => os_credential("geteuid"),
         "getgid" => os_credential("getgid"),
         "getegid" => os_credential("getegid"),
+        "abort" => os_abort(),
+        "getenvb" => os_getenvb(args),
         "close" => os_close(args),
         "fstat" => os_fstat(args),
         "isatty" => os_isatty(args),
@@ -4720,6 +5023,13 @@ fn os_string_from_bytes(bytes: &[u8]) -> std::ffi::OsString {
 #[cfg(not(unix))]
 fn os_string_from_bytes(bytes: &[u8]) -> std::ffi::OsString {
     std::ffi::OsString::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Reads an environment variable by raw bytes name, returning its raw bytes
+/// value. The process environment on Unix may hold arbitrary non-UTF-8 bytes.
+fn os_env_var_bytes(name: &[u8]) -> Option<Vec<u8>> {
+    let contents = std::env::var_os(os_string_from_bytes(name))?;
+    Some(os_os_str_bytes(&contents))
 }
 
 /// Resolves a path argument through `os.fspath` semantics to an `OsString`.
@@ -5547,18 +5857,46 @@ fn os_dup(args: &[i64]) -> i64 {
     encode_int(i64::from(result))
 }
 
-fn os_dup2(args: &[i64]) -> i64 {
-    let (Some(fd), Some(target)) = (value::as_integer(args[0]), value::as_integer(args[1])) else {
+/// `os.dup2(fd, fd2, inheritable=True)`: duplicates `fd` onto `fd2` and
+/// returns `fd2`. `inheritable` controls `FD_CLOEXEC` on the target.
+fn os_dup2(args: &[i64], inheritable: bool) -> i64 {
+    let (Some(fd), Some(target)) = (
+        args.first().copied().and_then(value::as_integer),
+        args.get(1).copied().and_then(value::as_integer),
+    ) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             "dup2() arguments must be file descriptors (integers)",
         );
     };
+    let target = target as libc::c_int;
     // SAFETY: both arguments are plain descriptors; the kernel validates them.
-    let result = unsafe { libc::dup2(fd as libc::c_int, target as libc::c_int) };
+    let result = unsafe { libc::dup2(fd as libc::c_int, target) };
     if result < 0 {
         return os_error_from_io("dup2", std::io::Error::last_os_error(), None);
     }
+    #[cfg(unix)]
+    {
+        // SAFETY: the descriptor is open after a successful `dup2`.
+        let flags = unsafe { libc::fcntl(target, libc::F_GETFD) };
+        if flags < 0 {
+            return os_error_from_io("dup2", std::io::Error::last_os_error(), None);
+        }
+        let desired = if inheritable {
+            flags & !libc::FD_CLOEXEC
+        } else {
+            flags | libc::FD_CLOEXEC
+        };
+        if desired != flags {
+            // SAFETY: `desired` is a valid descriptor-flag word.
+            let changed = unsafe { libc::fcntl(target, libc::F_SETFD, desired) };
+            if changed < 0 {
+                return os_error_from_io("dup2", std::io::Error::last_os_error(), None);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = inheritable;
     encode_int(i64::from(result))
 }
 
@@ -6088,6 +6426,8 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
             value::str_from_bytes(pathsep.as_bytes())
         }
         "environ" => environ_dict(),
+        // `os.environb`: the raw-bytes environment mapping.
+        "environb" => environb_dict(),
         // `os.PathLike` is the abstract base of path objects; Hydro path values
         // are plain strings (`pathlib.Path` included), so the class carries no
         // members and exists for attribute/import compatibility.

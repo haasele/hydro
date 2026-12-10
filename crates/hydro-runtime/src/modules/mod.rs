@@ -313,7 +313,17 @@ fn resolve_native(
     module: &str,
     function: &str,
 ) -> Option<(&'static str, &'static str, &'static stdlib::FunctionSpec)> {
-    let module_name = stdlib::module(module)?.name;
+    let Some(central) = stdlib::module(module) else {
+        // A fallback-only directory module (`subprocess`) has no central
+        // spec: the vendored Python source is the provider, and the native
+        // dispatcher only serves internal callers. Its directory-local table
+        // supplies both the arity and the interned module name.
+        let definition = registry::lookup(module)?;
+        let spec = definition.function_spec?(function)?;
+        let module_name = registry::canonical_name(module)?;
+        return Some((module_name, spec.name, spec));
+    };
+    let module_name = central.name;
     if let Some(spec) = supplemental_function(module, function) {
         return Some((module_name, spec.name, spec));
     }

@@ -183,6 +183,90 @@ fn text_io_wrapper_reads_and_writes_file_objects() {
 }
 
 #[test]
+fn text_io_wrapper_honors_declared_encodings() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let dir = temp_root("textio-encodings");
+
+    // The C locale's ASCII spelling resolves to the canonical `ascii` codec
+    // and reads an ASCII stream. `ANSI_X3.4-1968` is exactly what
+    // `locale.getencoding()` returns under LC_ALL=C.
+    let ascii_path = dir.join("ascii.txt");
+    std::fs::write(&ascii_path, b"hello\n").unwrap();
+    let ascii_name = ascii_path.to_string_lossy().into_owned();
+    let file = call("io", "open", &[string(&ascii_name), string("rb")]);
+    let wrapper = call(
+        "io",
+        "TextIOWrapper",
+        &[file, string("ANSI_X3.4-1968")],
+    );
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_str(attribute(wrapper, "encoding")),
+        Some("ascii"),
+        ".encoding reports the canonical codec name"
+    );
+    assert_eq!(value::as_str(method(wrapper, "read", &[])), Some("hello\n"));
+    method(wrapper, "close", &[]);
+    assert!(!exc::pending(), "{}", message());
+
+    // ASCII writes round-trip through a binary buffer.
+    let sink = call("io", "BytesIO", &[]);
+    let wrapper = call("io", "TextIOWrapper", &[sink, string("ascii")]);
+    assert_eq!(as_int(method(wrapper, "write", &[string("hi\n")])), 3);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_bytes(method(sink, "getvalue", &[])),
+        Some(&b"hi\n"[..])
+    );
+
+    // Latin-1 maps byte 0xE9 to 'é' on read and back on write.
+    let latin_path = dir.join("latin1.txt");
+    std::fs::write(&latin_path, [0xE9u8]).unwrap();
+    let latin_name = latin_path.to_string_lossy().into_owned();
+    let file = call("io", "open", &[string(&latin_name), string("rb")]);
+    let wrapper = call("io", "TextIOWrapper", &[file, string("ISO-8859-1")]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_str(attribute(wrapper, "encoding")),
+        Some("latin-1")
+    );
+    assert_eq!(value::as_str(method(wrapper, "read", &[])), Some("é"));
+    method(wrapper, "close", &[]);
+
+    let sink = call("io", "BytesIO", &[]);
+    let wrapper = call("io", "TextIOWrapper", &[sink, string("latin-1")]);
+    assert_eq!(as_int(method(wrapper, "write", &[string("é")])), 1);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_bytes(method(sink, "getvalue", &[])),
+        Some(&[0xE9u8][..])
+    );
+
+    // UTF-8 aliases still resolve to the canonical name and unchanged bytes.
+    let utf8_path = dir.join("utf8.txt");
+    std::fs::write(&utf8_path, "héllo".as_bytes()).unwrap();
+    let utf8_name = utf8_path.to_string_lossy().into_owned();
+    let file = call("io", "open", &[string(&utf8_name), string("rb")]);
+    let wrapper = call("io", "TextIOWrapper", &[file, string("UTF8")]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(value::as_str(attribute(wrapper, "encoding")), Some("utf-8"));
+    assert_eq!(value::as_str(method(wrapper, "read", &[])), Some("héllo"));
+    method(wrapper, "close", &[]);
+
+    // Unknown names raise LookupError, matching CPython's wording.
+    exc::init();
+    let sink = call("io", "BytesIO", &[]);
+    assert_eq!(
+        call("io", "TextIOWrapper", &[sink, string("no-such-codec")]),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), LOOKUP_ERROR as i64);
+    assert_eq!(message(), "unknown encoding: 'no-such-codec'");
+    exc::init();
+}
+
+#[test]
 fn io_binary_classes_are_real_and_isinstance_follows_stream_state() {
     exc::init();
     let io_base = get("io", "IOBase");
@@ -367,3 +451,181 @@ fn io_open_keyword_binding_places_encoding_after_buffering() {
     assert!(message().contains("binary mode doesn't take an encoding argument"));
 }
 
+#[cfg(unix)]
+fn pipe_pair() -> (libc::c_int, libc::c_int) {
+    let mut fds = [0; 2];
+    // SAFETY: `pipe` fills the two-element array of descriptors.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    (fds[0], fds[1])
+}
+
+/// Closes a raw descriptor, ignoring errors from already-closed fds.
+#[cfg(unix)]
+fn close_fd(fd: libc::c_int) {
+    // SAFETY: the caller owns `fd` and closes it at most once here.
+    let _ = unsafe { libc::close(fd) };
+}
+
+#[cfg(unix)]
+fn fd_is_open(fd: libc::c_int) -> bool {
+    // SAFETY: `F_GETFD` only inspects the descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    flags != -1
+}
+
+#[cfg(unix)]
+fn write_fd(fd: libc::c_int, data: &[u8]) {
+    // SAFETY: `data` is a valid buffer and `fd` is a writable descriptor.
+    let written = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+    assert_eq!(written, data.len() as libc::ssize_t);
+}
+
+#[cfg(unix)]
+fn read_fd_bytes(fd: libc::c_int) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 64];
+    loop {
+        // SAFETY: `buffer` is a valid destination and `fd` is readable.
+        let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        assert!(read >= 0, "read failed");
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buffer[..read as usize]);
+    }
+    out
+}
+
+#[test]
+#[cfg(unix)]
+fn io_open_reads_lines_from_integer_fd() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let (read_end, write_end) = pipe_pair();
+    write_fd(write_end, b"hello\nworld\n");
+
+    let file = call("io", "open", &[int(i64::from(read_end)), string("rb")]);
+    assert!(!exc::pending(), "{}", message());
+    // The write end stays open: `readline` must return as soon as the
+    // newline is available instead of waiting for end-of-file.
+    let line = method(file, "readline", &[]);
+    assert_eq!(value::as_bytes(line), Some(&b"hello\n"[..]));
+    assert_eq!(as_int(method(file, "fileno", &[])), i64::from(read_end));
+    assert_eq!(method(file, "isatty", &[]), FALSE);
+
+    close_fd(write_end);
+    let rest = method(file, "read", &[]);
+    assert_eq!(value::as_bytes(rest), Some(&b"world\n"[..]));
+
+    // The default `closefd=True` transfers ownership of the descriptor.
+    method(file, "close", &[]);
+    assert!(!fd_is_open(read_end));
+}
+
+#[test]
+#[cfg(unix)]
+fn io_open_writes_through_an_integer_fd() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let (read_end, write_end) = pipe_pair();
+    let file = call("io", "open", &[int(i64::from(write_end)), string("wb")]);
+    assert!(!exc::pending(), "{}", message());
+    let written = method(file, "write", &[value::bytes_new(b"hi".to_vec())]);
+    assert_eq!(as_int(written), 2);
+    method(file, "flush", &[]);
+    // Closing the stream closes the write end, so the reader sees EOF after
+    // the bytes.
+    method(file, "close", &[]);
+    assert_eq!(read_fd_bytes(read_end), b"hi");
+    close_fd(read_end);
+}
+
+#[test]
+#[cfg(unix)]
+fn io_open_closefd_false_duplicates_the_descriptor() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let (read_end, write_end) = pipe_pair();
+    close_fd(write_end);
+    let file = call_kw(
+        "io",
+        "open",
+        &[int(i64::from(read_end)), string("rb")],
+        &[("closefd", FALSE)],
+    );
+    assert!(!exc::pending(), "{}", message());
+    let duplicate = as_int(method(file, "fileno", &[]));
+    assert_ne!(duplicate, i64::from(read_end));
+    assert_eq!(value::as_bytes(method(file, "read", &[])), Some(&b""[..]));
+    method(file, "close", &[]);
+    // The caller's descriptor survives the stream's close.
+    assert!(fd_is_open(read_end));
+    assert!(!fd_is_open(duplicate as libc::c_int));
+    close_fd(read_end);
+}
+
+#[test]
+#[cfg(unix)]
+fn io_open_rejects_a_closed_descriptor() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    assert_eq!(call("io", "open", &[int(-1), string("rb")]), NONE);
+    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+    assert!(message().contains("Bad file descriptor"), "{}", message());
+}
+
+#[test]
+#[cfg(unix)]
+fn io_open_text_mode_decodes_an_integer_fd() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let (read_end, write_end) = pipe_pair();
+    write_fd(write_end, "héllo\n".as_bytes());
+    close_fd(write_end);
+    let file = call("io", "open", &[int(i64::from(read_end)), string("r")]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_str(method(file, "readline", &[])),
+        Some("héllo\n")
+    );
+    assert_eq!(value::as_str(method(file, "read", &[])), Some(""));
+    method(file, "close", &[]);
+}
+
+#[test]
+#[cfg(unix)]
+fn file_io_readline_works_on_an_integer_fd_without_owning_it() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let (read_end, write_end) = pipe_pair();
+    write_fd(write_end, b"line\n");
+    close_fd(write_end);
+    // `test_pty`'s helper: `FileIO(fd, mode='rb', closefd=False).readline()`.
+    let file = call(
+        "io",
+        "FileIO",
+        &[int(i64::from(read_end)), string("rb"), FALSE],
+    );
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(value::type_name_of(file), "FileIO");
+    assert_eq!(
+        value::as_bytes(method(file, "readline", &[])),
+        Some(&b"line\n"[..])
+    );
+    method(file, "close", &[]);
+    assert!(fd_is_open(read_end));
+    close_fd(read_end);
+}
+
+#[test]
+#[cfg(unix)]
+fn file_io_closefd_true_closes_an_integer_fd() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let (read_end, write_end) = pipe_pair();
+    close_fd(write_end);
+    let file = call("io", "FileIO", &[int(i64::from(read_end)), string("rb")]);
+    assert!(!exc::pending(), "{}", message());
+    method(file, "close", &[]);
+    assert!(!fd_is_open(read_end));
+}

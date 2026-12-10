@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_FUNCTIONS: [FunctionSpec; 98] = [
+pub(crate) static OS_FUNCTIONS: [FunctionSpec; 102] = [
         f("getpid", 0, 0, Type::Int),
         f("getppid", 0, 0, Type::Int),
         f("cpu_count", 0, 0, Type::Int),
@@ -84,7 +84,9 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 98] = [
         // `os.open(path, flags, mode=0o777)` returns the new descriptor.
         f("open", 2, 3, Type::Int),
         f("dup", 1, 1, Type::Int),
-        f("dup2", 2, 2, Type::Int),
+        // `dup2(fd, fd2, inheritable=True)`: the optional `inheritable`
+        // argument is accepted positionally and by name, as in CPython.
+        kw("dup2", 2, 3, Type::Int, &["fd", "fd2", "inheritable"]),
         // `os.pipe()`: the `(read_fd, write_fd)` pair.
         f("pipe", 0, 0, Type::Tuple),
         kw_dynamic("register_at_fork", 0, usize::MAX, Type::None, &[]),
@@ -165,6 +167,10 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 98] = [
         f("geteuid", 0, 0, Type::Int),
         f("getgid", 0, 0, Type::Int),
         f("getegid", 0, 0, Type::Int),
+        // `abort()`: terminate the process immediately.
+        f("abort", 0, 0, Type::None),
+        // `getenvb(name, default=None)`: a raw-bytes environment lookup.
+        kw("getenvb", 1, 2, Type::Any, &["name", "default"]),
         // `os.close(fd)` and `os.fstat(fd)`: the latter returns an
         // `os.stat_result`-shaped namespace.
         f("close", 1, 1, Type::None),
@@ -230,6 +236,10 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 98] = [
         // `getpgid(pid)`: the process group of another process. CPython
         // accepts `pid` by name.
         kw("getpgid", 1, 1, Type::Int, &["pid"]),
+        // `getsid(pid)`: the session id of another process (`0` is the
+        // caller), and `getgroups()`: the supplementary group ids.
+        f("getsid", 1, 1, Type::Int),
+        f("getgroups", 0, 0, Type::List),
         // Extended attributes. `follow_symlinks` is keyword-only in CPython,
         // but the binder keeps one positional slot per declared name;
         // `setxattr`'s `flags` slot precedes it, exactly as CPython's
@@ -288,13 +298,15 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 98] = [
         ),
 ];
 
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 51] = [
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 52] = [
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
         c("curdir", Type::Str),
         c("pardir", Type::Str),
         c("environ", Type::Dict),
+        // `environb`: the same mapping with raw `bytes` keys and values.
+        c("environb", Type::Dict),
         c("PathLike", Type::Any),
         c("devnull", Type::Str),
         c("linesep", Type::Str),

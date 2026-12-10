@@ -10,17 +10,29 @@
 //! Everything that can allocate, decode filesystem names, call `__fspath__`
 //! or otherwise run Python happens in the parent *before* `fork()`. After the
 //! fork only raw libc calls run in the child: `fcntl`, `close`, `dup`/`dup2`,
-//! `chdir`, `umask`, `signal`, `setsid`, `setpgid`, `setgroups`,
-//! `setregid`/`setreuid`, `execve`/`execv` and `write`. The child therefore
-//! never takes a Rust allocator or runtime lock, never formats, and never
-//! touches the tracing collector.
+//! `chdir`, `umask`, `sigaction`, `setsid`, `setpgid`, `setgroups`,
+//! `setregid`/`setreuid`, `execve`/`execv` and `write`, plus `close_range`
+//! (falling back to a `/proc/self/fd` scan, then to a plain `close` loop) when
+//! `close_fds` is set. The child therefore never takes a Rust allocator or
+//! runtime lock, never formats, and never touches the tracing collector.
+//!
+//! The child sequence follows `child_exec` in `Modules/_posixsubprocess.c`
+//! exactly: make `fds_to_keep` inheritable, close the parent's pipe ends,
+//! move descriptors that would be clobbered by the 0/1/2 `dup2` dance, `chdir`,
+//! `umask`, restore `SIGPIPE`/`SIGXFSZ`, `setsid`, `setpgid`, `setgroups`,
+//! `setregid`, `setreuid`, run `preexec_fn`, close the remaining descriptors,
+//! then `exec`. Running `preexec_fn` before the final close is what lets it
+//! redirect descriptors, and it runs after `chdir`/`umask` so it observes the
+//! child's working directory and file mode mask.
 //!
 //! `preexec_fn` is the one documented CPython-compatible exception: user code
 //! cannot run before the runtime's fork bookkeeping is rebuilt. The child
 //! calls [`crate::process::child_after_fork`] (which resets the collector and
-//! thread registries) *before* invoking the callable; that call is the single
-//! point between `fork` and `exec` where allocation is allowed, and nothing
-//! allocates before it.
+//! thread registries) *before* invoking the callable. Nothing before that
+//! point allocates; from there on, allocation can only happen through the
+//! preexec callback itself, and the final descriptor sweep and `execve` are
+//! raw libc calls again. A raised exception is reported as `SubprocessError`
+//! exactly like CPython, without stringifying it in the child.
 //!
 //! # Tracing GC
 //!
@@ -135,7 +147,10 @@ fn int_argument(args: &[i64], index: usize) -> Result<libc::c_int, i64> {
         None if value::as_bigint(argument).is_some() => {
             Err(overflow_error("Python int too large to convert to C int"))
         }
-        None => Err(type_error("an integer is required")),
+        None => Err(type_error(&format!(
+            "'{}' object cannot be interpreted as an integer",
+            value::type_name(argument)
+        ))),
     }
 }
 
@@ -178,23 +193,26 @@ fn filesystem_cstring(argument: i64) -> Result<CString, i64> {
     if exc::pending() {
         return Err(NONE);
     }
-    let data = if let Some(bytes) = value::as_bytes(path) {
-        bytes.to_vec()
+    // `PyUnicode_FSConverter` words the embedded-NUL error per input shape:
+    // "character" for `str` and "byte" for `bytes`.
+    let (data, null_message) = if let Some(bytes) = value::as_bytes(path) {
+        (bytes.to_vec(), "embedded null byte")
     } else if let Some(text) = value::as_str(path) {
-        crate::modules::codecs::fsencode(text)
+        (crate::modules::codecs::fsencode(text), "embedded null character")
     } else {
         return Err(type_error("expected str, bytes or os.PathLike object"));
     };
-    cstring_from_bytes(data)
+    cstring_from_bytes(data, null_message)
 }
 
-/// Builds a NUL-terminated C string, rejecting an embedded NUL.
+/// Builds a NUL-terminated C string, rejecting an embedded NUL with the
+/// message CPython's converter for that argument shape raises.
 #[cfg(unix)]
-fn cstring_from_bytes(data: Vec<u8>) -> Result<CString, i64> {
+fn cstring_from_bytes(data: Vec<u8>, null_message: &str) -> Result<CString, i64> {
     if data.contains(&0) {
-        return Err(value_error("embedded null character"));
+        return Err(value_error(null_message));
     }
-    CString::new(data).map_err(|_| value_error("embedded null character"))
+    CString::new(data).map_err(|_| value_error(null_message))
 }
 
 /// Converts a sequence of path-like objects into C strings, rooting the
@@ -228,10 +246,13 @@ fn environment_cstrings(items: &[i64]) -> Result<Vec<CString>, i64> {
     let mut failure = None;
     for &item in items {
         let Some(bytes) = value::as_bytes(item) else {
-            failure = Some(type_error("env_list must be a sequence of bytes"));
+            failure = Some(type_error(&format!(
+                "expected bytes, {} found",
+                value::type_name(item)
+            )));
             break;
         };
-        match cstring_from_bytes(bytes.to_vec()) {
+        match cstring_from_bytes(bytes.to_vec(), "embedded null byte") {
             Ok(string) => converted.push(string),
             Err(error) => {
                 failure = Some(error);
@@ -321,6 +342,9 @@ fn extra_groups_argument(argument: i64) -> Result<Option<Vec<libc::gid_t>>, i64>
         match classify_id(item) {
             IdValue::Unset => groups.push(libc::gid_t::MAX),
             IdValue::Value(number) if number <= maximum => groups.push(number as libc::gid_t),
+            // CPython checks `PyLong_Check` before the converter and reports
+            // anything else (including index-like instances) as a TypeError.
+            IdValue::NotInteger => return Err(type_error("extra_groups must be integers")),
             _ => return Err(value_error("invalid group id")),
         }
     }
@@ -370,8 +394,10 @@ unsafe fn maximum_fd() -> libc::c_int {
 #[cfg(unix)]
 fn fork_exec(args: &[i64]) -> i64 {
     if args.len() != 22 {
+        // `_PyArg_CheckPositional` wording; also keeps "takes exactly" out of
+        // the message the way `test_subprocess.test_fork_exec` expects.
         return type_error(&format!(
-            "fork_exec() takes exactly 22 arguments ({} given)",
+            "fork_exec expected 22 arguments, got {}",
             args.len()
         ));
     }
@@ -440,6 +466,18 @@ fn fork_exec(args: &[i64]) -> i64 {
         .map(|fd| fd as libc::c_int)
         .collect();
 
+    // CPython builds the executable array before the argv array, so a bad
+    // `executable_list` is reported even when `args` is also invalid.
+    let executable = {
+        let items = match sequence_items(args[1], "executable_list") {
+            Ok(items) => items,
+            Err(error) => return error,
+        };
+        match filesystem_cstrings(&items) {
+            Ok(strings) => strings,
+            Err(error) => return error,
+        }
+    };
     let process_args = if args[0] == NONE {
         None
     } else {
@@ -449,16 +487,6 @@ fn fork_exec(args: &[i64]) -> i64 {
         };
         match filesystem_cstrings(&items) {
             Ok(strings) => Some(CharpArray::new(strings)),
-            Err(error) => return error,
-        }
-    };
-    let executable = {
-        let items = match sequence_items(args[1], "executable_list") {
-            Ok(items) => items,
-            Err(error) => return error,
-        };
-        match filesystem_cstrings(&items) {
-            Ok(strings) => strings,
             Err(error) => return error,
         }
     };
@@ -638,9 +666,141 @@ fn fd_is_kept(fd: libc::c_int, kept: &[libc::c_int]) -> bool {
     kept.binary_search(&fd).is_ok()
 }
 
+/// Closes every descriptor >= 3 except `fds_to_keep` with `close_range`.
+///
+/// This mirrors CPython's `_close_range_except`: the keep list is sorted, so
+/// one call closes each gap between kept descriptors and a final call closes
+/// everything above the last one. `close_range` reaches descriptors past the
+/// soft `RLIMIT_NOFILE` (issue21618), which a `sysconf` bounded loop cannot.
+/// Returns `false` when the syscall is unavailable so the caller can fall
+/// back to the `/proc/self/fd` enumeration.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe fn close_range_except(kept: &[libc::c_int]) -> bool {
+    // `close_range(2)` flags: close the descriptors (not just set CLOEXEC).
+    let flags: libc::c_uint = 0;
+    let end = libc::c_int::MAX as libc::c_uint;
+    let mut start: libc::c_uint = 3;
+    for &fd in kept {
+        if fd < 3 {
+            continue;
+        }
+        let fd = fd as libc::c_uint;
+        if fd < start {
+            continue;
+        }
+        if fd > start && libc::syscall(libc::SYS_close_range, start, fd - 1, flags) != 0 {
+            return false;
+        }
+        start = fd + 1;
+    }
+    start > end || libc::syscall(libc::SYS_close_range, start, end, flags) == 0
+}
+
+/// Byte offsets in a `linux_dirent64` record used by [`close_open_fds_via_proc`].
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DIRENT_RECLEN_OFFSET: usize = 16;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const DIRENT_NAME_OFFSET: usize = 19;
+
+/// Parses the decimal descriptor number from a `d_name` field of at most
+/// `length` bytes; `.` and `..` yield `None`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe fn dirent_fd(name: *const u8, length: usize) -> Option<libc::c_int> {
+    let mut fd: libc::c_int = 0;
+    let mut digits = 0usize;
+    while digits < length {
+        let byte = *name.add(digits);
+        if byte == 0 {
+            break;
+        }
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        fd = fd.checked_mul(10)?.checked_add(libc::c_int::from(byte - b'0'))?;
+        digits += 1;
+    }
+    if digits == 0 {
+        None
+    } else {
+        Some(fd)
+    }
+}
+
+/// Fallback for kernels without `close_range`: enumerates `/proc/self/fd`
+/// with `getdents64` and closes every listed descriptor that is not kept.
+///
+/// This is CPython's `_close_open_fds_safe` (Linux only); unlike a loop
+/// bounded by `sysconf(_SC_OPEN_MAX)`, it also reaches descriptors opened
+/// above a since-lowered `RLIMIT_NOFILE` (issue21618). Returns `false` when
+/// `/proc/self/fd` cannot be opened, leaving the caller to brute-force the
+/// `sysconf` range.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe fn close_open_fds_via_proc(kept: &[libc::c_int]) -> bool {
+    let dir_fd = libc::open(
+        c"/proc/self/fd".as_ptr(),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    );
+    if dir_fd < 0 {
+        return false;
+    }
+    let mut buffer = [0u8; 1024];
+    loop {
+        let bytes = libc::syscall(
+            libc::SYS_getdents64,
+            dir_fd,
+            buffer.as_mut_ptr().cast::<libc::c_void>(),
+            buffer.len(),
+        );
+        if bytes < 0 {
+            if child_errno() == libc::EINTR {
+                continue;
+            }
+            libc::close(dir_fd);
+            return false;
+        }
+        if bytes == 0 {
+            break;
+        }
+        let length = bytes as usize;
+        let mut offset = 0usize;
+        while offset < length {
+            let entry = buffer.as_ptr().add(offset);
+            // SAFETY: `getdents64` only returns whole records within `length`,
+            // and every record is at least 24 bytes, so the header's u16 at
+            // offset 16 is readable. The buffer is byte-aligned, hence the
+            // unaligned read.
+            let record_header = entry.add(DIRENT_RECLEN_OFFSET).cast::<u16>();
+            let record = std::ptr::read_unaligned(record_header) as usize;
+            if record <= DIRENT_NAME_OFFSET || offset + record > length {
+                break;
+            }
+            // SAFETY: the name field starts within the record, which ends
+            // within `buffer`.
+            let name = entry.add(DIRENT_NAME_OFFSET);
+            if let Some(fd) = dirent_fd(name, record - DIRENT_NAME_OFFSET) {
+                if fd != dir_fd && fd >= 3 && !fd_is_kept(fd, kept) {
+                    libc::close(fd);
+                }
+            }
+            offset += record;
+        }
+    }
+    libc::close(dir_fd);
+    true
+}
+
 /// Closes every descriptor >= 3 except `fds_to_keep`; async-signal-safe.
 #[cfg(unix)]
 unsafe fn close_open_fds(kept: &[libc::c_int]) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if close_range_except(kept) {
+            return;
+        }
+        if close_open_fds_via_proc(kept) {
+            return;
+        }
+    }
     let maximum = maximum_fd();
     let mut fd: libc::c_int = 3;
     while fd < maximum {
@@ -649,6 +809,20 @@ unsafe fn close_open_fds(kept: &[libc::c_int]) {
         }
         fd += 1;
     }
+}
+
+/// Restores one signal to its default disposition with `sigaction`.
+///
+/// `_Py_RestoreSignals` uses `PyOS_setsig`, which is `sigaction`; `signal()`
+/// is not on the async-signal-safe list, so it must not run between `fork`
+/// and `exec`.
+#[cfg(unix)]
+unsafe fn restore_default_signal(signal: libc::c_int) {
+    let mut action: libc::sigaction = std::mem::zeroed();
+    libc::sigemptyset(&mut action.sa_mask);
+    action.sa_flags = 0;
+    action.sa_sigaction = libc::SIG_DFL;
+    libc::sigaction(signal, &action, std::ptr::null_mut());
 }
 
 /// The child half of `fork_exec`: async-signal-safe descriptor setup, then
@@ -759,8 +933,8 @@ unsafe fn child_exec(spec: &ChildSpec) -> ! {
     }
 
     if spec.restore_signals {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-        libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+        restore_default_signal(libc::SIGPIPE);
+        restore_default_signal(libc::SIGXFSZ);
     }
 
     if spec.call_setsid && libc::setsid() < 0 {

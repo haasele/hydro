@@ -808,10 +808,17 @@ impl ModuleLoader {
     }
 
     /// Whether every module-level import of `name` is already linked, native,
-    /// or itself a declaration-only site-packages module whose dependencies
-    /// are available. Used as a dry run so preloading never pulls a chain
-    /// with missing third-party/stdlib dependencies (for example
+    /// vendored standard library, or itself a declaration-only site-packages
+    /// module whose dependencies are available. Used as a dry run so preloading
+    /// never pulls a chain with missing third-party dependencies (for example
     /// `rich.pretty` -> `inspect`).
+    ///
+    /// The vendored standard library ships with Hydro, so a module resolved
+    /// there is as available as a native spec regardless of whether its
+    /// implementation is native or pure Python. Treating both the same keeps
+    /// the preload decision independent of how a sibling import is served;
+    /// a module that still fails to compile is rolled back by the caller's
+    /// transactional probe.
     fn preload_dependencies_available(
         &self,
         name: &str,
@@ -834,6 +841,13 @@ impl ModuleLoader {
         // Namespace packages have no file to parse and no body to preload.
         if final_module.namespace {
             return false;
+        }
+        // The vendored standard library is part of Hydro, so its modules are
+        // always available; their own dependency chain is not a third-party
+        // preload decision.
+        if is_bundled_stdlib_path(&final_module.path) {
+            visiting.remove(name);
+            return true;
         }
         let Ok(source) = fs::read_to_string(&final_module.path) else {
             return false;
@@ -871,6 +885,7 @@ impl ModuleLoader {
             };
             if hydro_ir::stdlib::module(&module_name).is_some()
                 || self.by_name.contains_key(&module_name)
+                || resolves_to_bundled_stdlib(&module_name, root)
             {
                 continue;
             }
@@ -2491,6 +2506,31 @@ fn bundled_stdlib_root() -> Option<PathBuf> {
         }
     }
     ROOT.clone()
+}
+
+/// Whether `path` is a source file of the vendored standard library.
+///
+/// Modules from this tree ship with Hydro, so they are available exactly like
+/// native specs: a preload dry run must not treat them as third-party
+/// dependencies that need their own chain resolved.
+fn is_bundled_stdlib_path(path: &Path) -> bool {
+    let Some(root) = bundled_stdlib_root() else {
+        return false;
+    };
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical.starts_with(&root)
+}
+
+/// Whether `name` resolves to a module from the vendored standard library.
+///
+/// Such a module ships with Hydro, so an import of it is available in the same
+/// way as a native spec, whether its implementation is native or pure Python.
+fn resolves_to_bundled_stdlib(name: &str, root: &Path) -> bool {
+    resolve_module(&module_search_roots(root, root), name).is_some_and(|chain| {
+        chain
+            .last()
+            .is_some_and(|module| is_bundled_stdlib_path(&module.path))
+    })
 }
 
 /// Builds the module search path from raw environment values.

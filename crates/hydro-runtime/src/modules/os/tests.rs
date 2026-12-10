@@ -1617,11 +1617,11 @@ use crate::modules::helpers::test_support::*;
                     buffer.len(),
                 )
             };
+            let interrupted = read < 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
             if read > 0 {
                 output.extend_from_slice(&buffer[..read as usize]);
-            } else if read == 0 {
-                break;
-            } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            } else if !interrupted {
                 break;
             }
         }
@@ -1652,5 +1652,201 @@ use crate::modules::helpers::test_support::*;
             crate::exc::CHILD_PROCESS_ERROR as i64
         );
         assert_eq!(message(), "[Errno 10] No child processes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_getsid_matches_the_calling_process() {
+        exc::init();
+        let pid = as_int(call("os", "getpid", &[]));
+        let session = call("os", "getsid", &[int(pid)]);
+        let explicit_zero = call("os", "getsid", &[int(0)]);
+        assert!(!exc::pending(), "{}", message());
+        assert_eq!(as_int(session), as_int(explicit_zero));
+
+        // Non-integer arguments and out-of-range pids are rejected.
+        exc::init();
+        assert_eq!(call("os", "getsid", &[string("pid")]), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        exc::clear();
+        exc::init();
+        assert_eq!(call("os", "getsid", &[int(1i64 << 40)]), NONE);
+        assert_eq!(exc::pending_tag(), OVERFLOW_ERROR as i64);
+        exc::clear();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_getgroups_returns_a_list_of_group_ids() {
+        exc::init();
+        let groups = call("os", "getgroups", &[]);
+        assert!(!exc::pending(), "{}", message());
+        let items = value::as_list(groups).expect("getgroups list");
+        for group in items {
+            assert!(as_int(*group) >= 0);
+        }
+    }
+
+    #[test]
+    fn os_dup2_inheritable_keyword_controls_cloexec() {
+        exc::init();
+        let path = std::env::temp_dir().join(format!("hydro-os-dup2-{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path_value = string(&path.to_string_lossy());
+        let flags = as_int(get("os", "O_WRONLY"))
+            | as_int(get("os", "O_CREAT"))
+            | as_int(get("os", "O_TRUNC"));
+        let source = as_int(call("os", "open", &[path_value, int(flags), int(0o600)]));
+        let target = as_int(call("os", "open", &[path_value, int(flags), int(0o600)]));
+        assert!(source >= 0 && target >= 0, "{}", message());
+
+        let cloexec = |fd: i64| {
+            // SAFETY: `fd` is a live descriptor opened above.
+            let flags = unsafe { libc::fcntl(fd as libc::c_int, libc::F_GETFD) };
+            flags & libc::FD_CLOEXEC != 0
+        };
+
+        assert_eq!(
+            as_int(call_kw(
+                "os",
+                "dup2",
+                &[int(source), int(target)],
+                &[("inheritable", value::FALSE)]
+            )),
+            target
+        );
+        assert!(cloexec(target), "inheritable=False must set FD_CLOEXEC");
+
+        assert_eq!(
+            as_int(call_kw(
+                "os",
+                "dup2",
+                &[int(source), int(target)],
+                &[("inheritable", value::TRUE)]
+            )),
+            target
+        );
+        assert!(
+            !cloexec(target),
+            "inheritable=True must clear FD_CLOEXEC"
+        );
+
+        // SAFETY: both descriptors were opened above and are closed once.
+        unsafe {
+            libc::close(source as libc::c_int);
+            libc::close(target as libc::c_int);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn os_environb_exposes_raw_bytes_and_copies_independently() {
+        exc::init();
+        std::env::set_var("HYDRO_TEST_OS_ENVIRONB", "value");
+        let environb = get("os", "environb");
+        std::env::remove_var("HYDRO_TEST_OS_ENVIRONB");
+        assert!(!exc::pending(), "{}", message());
+
+        let lookup = |dict: i64, key: &[u8]| {
+            value::as_dict(dict).and_then(|entries| {
+                entries.iter().find_map(|(name, item)| {
+                    (value::as_bytes(*name) == Some(key)).then_some(*item)
+                })
+            })
+        };
+
+        if std::env::var_os("PATH").is_some() {
+            let path = lookup(environb, b"PATH").expect("environb must contain b'PATH'");
+            assert!(value::as_str(path).is_none(), "environb values are bytes");
+        }
+
+        let stored = lookup(environb, b"HYDRO_TEST_OS_ENVIRONB").expect("snapshot entry");
+        assert_eq!(value::as_bytes(stored), Some(&b"value"[..]));
+
+        // `copy()` yields an independent bytes-keyed dict.
+        let copy = method(environb, "copy", &[]);
+        assert!(value::as_dict(copy).is_some());
+        let key = value::bytes_new(b"HYDRO_TEST_OS_ENVIRONB_COPY".to_vec());
+        let item = value::bytes_new(b"copied".to_vec());
+        method(copy, "__setitem__", &[key, item]);
+        assert_eq!(
+            value::as_bytes(method(copy, "__getitem__", &[key])),
+            Some(&b"copied"[..])
+        );
+        assert!(
+            lookup(environb, b"HYDRO_TEST_OS_ENVIRONB_COPY").is_none(),
+            "mutating the copy must not touch the environment snapshot"
+        );
+
+        // `os.getenvb` reads the same raw bytes and honours a default.
+        let name = value::bytes_new(b"HYDRO_TEST_OS_ENVIRONB_GET".to_vec());
+        std::env::set_var("HYDRO_TEST_OS_ENVIRONB_GET", "raw");
+        let fetched = call("os", "getenvb", &[name]);
+        std::env::remove_var("HYDRO_TEST_OS_ENVIRONB_GET");
+        assert_eq!(value::as_bytes(fetched), Some(&b"raw"[..]));
+        assert_eq!(
+            value::as_bytes(call("os", "getenvb", &[name, value::bytes_new(b"fallback".to_vec())])),
+            Some(&b"fallback"[..])
+        );
+
+        // The bytes environ rejects a `str` name, like CPython's `_check_bytes`.
+        exc::init();
+        assert_eq!(call("os", "getenvb", &[string("PATH")]), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(message(), "bytes expected, not str");
+        exc::clear();
+    }
+
+    #[test]
+    fn os_path_bytes_operands_preserve_the_bytes_type() {
+        exc::init();
+        let bytes = |text: &[u8]| value::bytes_new(text.to_vec());
+
+        let dirname = call("os.path", "dirname", &[bytes(b"/bin/echo")]);
+        assert_eq!(value::as_bytes(dirname), Some(&b"/bin"[..]));
+        let basename = call("os.path", "basename", &[bytes(b"/bin/echo")]);
+        assert_eq!(value::as_bytes(basename), Some(&b"echo"[..]));
+        let joined = call("os.path", "join", &[bytes(b"/a"), bytes(b"b")]);
+        assert_eq!(value::as_bytes(joined), Some(&b"/a/b"[..]));
+        let absolute_join = call("os.path", "join", &[bytes(b"/a"), bytes(b"/b")]);
+        assert_eq!(value::as_bytes(absolute_join), Some(&b"/b"[..]));
+
+        let split = call("os.path", "split", &[bytes(b"/bin/echo")]);
+        let parts = value::as_tuple(split).expect("split tuple");
+        assert_eq!(value::as_bytes(parts[0]), Some(&b"/bin"[..]));
+        assert_eq!(value::as_bytes(parts[1]), Some(&b"echo"[..]));
+
+        let splitext = call("os.path", "splitext", &[bytes(b"/bin/echo.py")]);
+        let parts = value::as_tuple(splitext).expect("splitext tuple");
+        assert_eq!(value::as_bytes(parts[0]), Some(&b"/bin/echo"[..]));
+        assert_eq!(value::as_bytes(parts[1]), Some(&b".py"[..]));
+
+        assert_eq!(call("os.path", "isabs", &[bytes(b"/x")]), value::TRUE);
+        assert_eq!(call("os.path", "isabs", &[bytes(b"x")]), value::FALSE);
+        let unchanged = call("os.path", "normcase", &[bytes(b"/X")]);
+        assert_eq!(value::as_bytes(unchanged), Some(&b"/X"[..]));
+
+        // str operands keep their byte-for-byte behaviour.
+        assert_eq!(
+            value::as_str(call("os.path", "dirname", &[string("/bin/echo")])),
+            Some("/bin")
+        );
+        assert_eq!(
+            value::as_str(call("os.path", "join", &[string("/a"), string("b")])),
+            Some("/a/b")
+        );
+
+        // Mixing the two types is a TypeError, like `posixpath.join`.
+        assert_eq!(
+            call("os.path", "join", &[string("/a"), bytes(b"b")]),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        exc::clear();
+
+        // Non-path operands still raise.
+        assert_eq!(call("os.path", "basename", &[int(1)]), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        exc::clear();
     }
 

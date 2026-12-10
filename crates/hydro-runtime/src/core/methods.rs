@@ -4672,6 +4672,7 @@ fn file_attr(obj: i64, attr: &str) -> i64 {
             | "tell"
             | "seek"
             | "fileno"
+            | "isatty"
             | "__enter__"
             | "__exit__"
     ) {
@@ -10582,6 +10583,15 @@ fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             match file.fileno() {
                 Ok(fd) => value::encode_int(i64::from(fd)).unwrap_or(NONE),
+                Err(error) => value::raise_file_error(error),
+            }
+        }
+        "isatty" => {
+            if let Some(err) = check_arity("file", method, args.len(), 0, 0) {
+                return err;
+            }
+            match file.isatty() {
+                Ok(tty) => value::bool_value(tty),
                 Err(error) => value::raise_file_error(error),
             }
         }

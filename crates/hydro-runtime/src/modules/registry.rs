@@ -120,6 +120,19 @@ pub(crate) fn lookup(module: &str) -> Option<&'static ModuleDef> {
     INDEX.get(module).copied()
 }
 
+/// Returns the registered spelling of a directory-owned module.
+///
+/// Directory modules normally also have a central `ModuleSpec`, so the spec
+/// table supplies the interned name for dispatch results. A fallback-only
+/// module (`subprocess`, whose Python-visible provider is the vendored source)
+/// has no spec; this returns its `module.toml` name instead.
+pub(crate) fn canonical_name(module: &str) -> Option<&'static str> {
+    ENTRIES
+        .iter()
+        .find(|(name, _)| *name == module)
+        .map(|&(name, _)| name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

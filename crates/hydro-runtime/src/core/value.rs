@@ -1463,7 +1463,7 @@ impl FileEncoding {
         Some(match normalized.as_str() {
             "utf_8" | "utf8" | "u8" | "cp65001" => FileEncoding::Utf8,
             "utf_8_sig" | "utf8_sig" => FileEncoding::Utf8Sig,
-            "ascii" | "us_ascii" | "us" | "646" | "ansi_x3.4.1968" => FileEncoding::Ascii,
+            "ascii" | "us_ascii" | "us" | "646" | "ansi_x3.4_1968" => FileEncoding::Ascii,
             "latin_1" | "latin1" | "latin" | "iso8859_1" | "iso_8859_1" | "iso_latin_1" | "l1"
             | "cp819" | "8859" | "819" | "iso8859" | "cp28591" => FileEncoding::Latin1,
             "utf_16" | "utf16" | "u16" | "unicodelittleunmarked" => FileEncoding::Utf16,
@@ -1479,7 +1479,41 @@ impl FileEncoding {
         })
     }
 
-    fn name(self) -> &'static str {
+    /// Stable small integer identifying the codec, for native objects that
+    /// must remember a resolved encoding without re-parsing its name.
+    pub(crate) fn code(self) -> i64 {
+        match self {
+            FileEncoding::Utf8 => 0,
+            FileEncoding::Utf8Sig => 1,
+            FileEncoding::Utf16 => 2,
+            FileEncoding::Utf16Le => 3,
+            FileEncoding::Utf16Be => 4,
+            FileEncoding::Utf32 => 5,
+            FileEncoding::Utf32Le => 6,
+            FileEncoding::Utf32Be => 7,
+            FileEncoding::Latin1 => 8,
+            FileEncoding::Ascii => 9,
+        }
+    }
+
+    /// Recovers a codec stored by [`FileEncoding::code`].
+    pub(crate) fn from_code(code: i64) -> Option<FileEncoding> {
+        Some(match code {
+            0 => FileEncoding::Utf8,
+            1 => FileEncoding::Utf8Sig,
+            2 => FileEncoding::Utf16,
+            3 => FileEncoding::Utf16Le,
+            4 => FileEncoding::Utf16Be,
+            5 => FileEncoding::Utf32,
+            6 => FileEncoding::Utf32Le,
+            7 => FileEncoding::Utf32Be,
+            8 => FileEncoding::Latin1,
+            9 => FileEncoding::Ascii,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             FileEncoding::Utf8 => "utf-8",
             FileEncoding::Utf8Sig => "utf-8-sig",
@@ -1599,7 +1633,7 @@ fn encode_failure(encoding: FileEncoding, code: u32, position: usize) -> FileErr
 }
 
 /// Encodes `text` with a concrete codec (the BOM is written separately).
-fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec<u8>, FileError> {
+pub(crate) fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec<u8>, FileError> {
     let encoding = encoding.native();
     let mut out = Vec::with_capacity(encoding.byte_len(text));
     match encoding {
@@ -1675,7 +1709,7 @@ fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec<u8>, FileE
 
 /// Decodes `bytes` with a concrete codec. Any BOM has already been stripped
 /// by the caller.
-fn decode_file_text(bytes: &[u8], encoding: FileEncoding) -> Result<String, FileError> {
+pub(crate) fn decode_file_text(bytes: &[u8], encoding: FileEncoding) -> Result<String, FileError> {
     match encoding.native() {
         FileEncoding::Utf8 | FileEncoding::Utf8Sig => match std::str::from_utf8(bytes) {
             Ok(text) => Ok(text.to_string()),
@@ -1929,6 +1963,42 @@ impl FileState {
         }
     }
 
+    /// Wraps an owned read-only OS descriptor as a live pipe-backed stream.
+    ///
+    /// The descriptor must be open and unique to the returned state (callers
+    /// duplicate a caller-owned fd first). Reads block in the OS like the
+    /// native subprocess pipes; nothing is snapshotted at construction.
+    #[cfg(unix)]
+    fn new_fd_read(
+        path: String,
+        mode: char,
+        fd: std::os::unix::io::RawFd,
+        binary: bool,
+        encoding: FileEncoding,
+    ) -> FileState {
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        // SAFETY: the caller transfers ownership of a valid open descriptor.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let reader = std::process::ChildStdout::from(owned);
+        FileState {
+            inner: Arc::new(Mutex::new(FileInner {
+                body: Some(FileBody::Pipe(std::io::BufReader::new(reader))),
+                cursor: 0,
+                resolved: encoding.native(),
+                bom: 0,
+            })),
+            path,
+            mode,
+            binary,
+            encoding,
+            class: AtomicU8::new(if binary {
+                FileClass::BufferedReader.tag()
+            } else {
+                FileClass::TextIOWrapper.tag()
+            }),
+        }
+    }
+
     fn new_write(
         path: String,
         mode: char,
@@ -2102,6 +2172,33 @@ impl FileState {
         }
     }
 
+    /// Whether the stream refers to a terminal.
+    ///
+    /// Snapshot read bodies have no live descriptor (CPython's regular file
+    /// objects still hold one, but they always answer `False` here); a closed
+    /// stream raises like `fileno` does.
+    pub(crate) fn isatty(&self) -> Result<bool, FileError> {
+        let inner = self.lock();
+        match &inner.body {
+            #[cfg(unix)]
+            Some(FileBody::Pipe(reader)) => {
+                use std::os::unix::io::AsRawFd as _;
+                // SAFETY: `isatty` only inspects the descriptor.
+                Ok(unsafe { libc::isatty(reader.get_ref().as_raw_fd()) } == 1)
+            }
+            #[cfg(unix)]
+            Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => {
+                use std::os::unix::io::AsRawFd as _;
+                // SAFETY: `isatty` only inspects the descriptor.
+                Ok(unsafe { libc::isatty(file.as_raw_fd()) } == 1)
+            }
+            Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) => Ok(false),
+            #[cfg(not(unix))]
+            Some(_) => Ok(false),
+            None => Err(FileError::Closed),
+        }
+    }
+
     pub(crate) fn tell(&self) -> Result<usize, FileError> {
         let inner = self.lock();
         if inner.body.is_none() {
@@ -2122,7 +2219,7 @@ impl FileState {
         } = &mut *inner;
         if let Some(FileBody::Pipe(reader)) = body {
             let bytes = pipe_read(reader, limit, false)?;
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+            return pipe_text(&bytes, *resolved);
         }
         if let Some(FileBody::ReadWrite(file)) = body {
             if self.binary {
@@ -2254,7 +2351,7 @@ impl FileState {
             if bytes.is_empty() {
                 return Ok(None);
             }
-            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+            return Ok(Some(pipe_text(&bytes, *resolved)?));
         }
         if let Some(FileBody::ReadWrite(file)) = body {
             if self.binary {
@@ -2654,6 +2751,20 @@ fn pipe_read(
         }
     }
     Ok(data)
+}
+
+/// Decodes text read from a [`FileBody::Pipe`].
+///
+/// Native subprocess pipes keep their historical lossy UTF-8 decoding; an
+/// fd-backed stream created with another `encoding` uses the strict file
+/// decoder so the requested codec is honoured.
+fn pipe_text(bytes: &[u8], encoding: FileEncoding) -> Result<String, FileError> {
+    match encoding {
+        FileEncoding::Utf8 | FileEncoding::Utf8Sig => {
+            Ok(String::from_utf8_lossy(bytes).into_owned())
+        }
+        _ => decode_file_text(bytes, encoding),
+    }
 }
 
 fn read_chars(body: &mut Option<FileBody>) -> Result<&mut Vec<char>, FileError> {
@@ -9621,6 +9732,68 @@ pub(crate) fn file_new_pipe(reader: std::process::ChildStdout, binary: bool) -> 
     alloc(
         KIND_FILE,
         ObjData::File(FileState::new_pipe(reader, binary)),
+    )
+}
+
+/// Allocates a read-only file object around an owned OS descriptor.
+///
+/// The state takes ownership of `fd`: closing the file closes it. Callers that
+/// must leave a caller-owned descriptor open duplicate it first. Only the
+/// read-only stream wraps the descriptor in a `BufReader`; nothing is read at
+/// construction, so `readline` blocks on a live pipe or terminal.
+#[cfg(unix)]
+pub(crate) fn file_new_fd_read(
+    path: String,
+    fd: std::os::unix::io::RawFd,
+    mode: char,
+    binary: bool,
+    encoding: FileEncoding,
+) -> i64 {
+    alloc(
+        KIND_FILE,
+        ObjData::File(FileState::new_fd_read(path, mode, fd, binary, encoding)),
+    )
+}
+
+/// Allocates a write/append-mode fd-backed file object.
+///
+/// The state takes ownership of `fd`; see [`file_new_fd_read`].
+#[cfg(unix)]
+pub(crate) fn file_new_fd_write(
+    path: String,
+    fd: std::os::unix::io::RawFd,
+    mode: char,
+    binary: bool,
+    encoding: FileEncoding,
+) -> i64 {
+    use std::os::unix::io::FromRawFd as _;
+    // SAFETY: the caller transfers ownership of a valid open descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    alloc(
+        KIND_FILE,
+        ObjData::File(FileState::new_write(path, mode, file, binary, encoding)),
+    )
+}
+
+/// Allocates a read/write (`+` mode) fd-backed file object.
+///
+/// The state takes ownership of `fd`; see [`file_new_fd_read`].
+#[cfg(unix)]
+pub(crate) fn file_new_fd_read_write(
+    path: String,
+    fd: std::os::unix::io::RawFd,
+    mode: char,
+    binary: bool,
+    encoding: FileEncoding,
+) -> i64 {
+    use std::os::unix::io::FromRawFd as _;
+    // SAFETY: the caller transfers ownership of a valid open descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    alloc(
+        KIND_FILE,
+        ObjData::File(FileState::new_read_write(
+            path, mode, file, binary, encoding,
+        )),
     )
 }
 

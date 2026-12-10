@@ -597,7 +597,7 @@ fn parse_os_error_message(message: &str) -> Option<ParsedOsError> {
     let marker = message.find("[Errno ")?;
     let rest = &message[marker + "[Errno ".len()..];
     let close = rest.find(']')?;
-    let errno = (&rest[..close]).trim().parse::<i64>().ok()?;
+    let errno = rest[..close].trim().parse::<i64>().ok()?;
     let after = &rest[close + 1..];
     let detail = after.strip_prefix(' ').unwrap_or(after);
     let (strerror, filename) = split_os_error_filename(detail);
@@ -682,9 +682,9 @@ fn os_error_keywords_from_message(message: &str) -> Vec<(String, i64)> {
 
 /// Whether the payload carries the reserved `OSError` members.
 fn has_reserved_os_keywords(data: &ExcData) -> bool {
-    data.keywords.iter().any(|(key, _)| {
-        key == OS_ERRNO_KEY || key == OS_STRERROR_KEY || key == OS_FILENAME_KEY
-    })
+    data.keywords
+        .iter()
+        .any(|(key, _)| key == OS_ERRNO_KEY || key == OS_STRERROR_KEY || key == OS_FILENAME_KEY)
 }
 
 /// Builds a plain built-in exception object `Tag(message)` without raising
@@ -743,9 +743,9 @@ pub(crate) fn exception_value_with_keywords(
 
 /// Whether a keyword list already carries the reserved `OSError` members.
 fn has_reserved_os_keywords_in(keywords: &[(String, i64)]) -> bool {
-    keywords.iter().any(|(key, _)| {
-        key == OS_ERRNO_KEY || key == OS_STRERROR_KEY || key == OS_FILENAME_KEY
-    })
+    keywords
+        .iter()
+        .any(|(key, _)| key == OS_ERRNO_KEY || key == OS_STRERROR_KEY || key == OS_FILENAME_KEY)
 }
 
 /// Keyword names accepted by the built-in exception constructor `tag`.
@@ -4499,7 +4499,10 @@ mod tests {
     #[test]
     fn runtime_os_error_raises_parse_cpython_members() {
         init();
-        raise_with_message(OS_ERROR, "read: [Errno 11] Resource temporarily unavailable");
+        raise_with_message(
+            OS_ERROR,
+            "read: [Errno 11] Resource temporarily unavailable",
+        );
         let exc = pending_value();
         assert_eq!(value::exception_data(exc).expect("payload").tag, OS_ERROR);
         assert_eq!(

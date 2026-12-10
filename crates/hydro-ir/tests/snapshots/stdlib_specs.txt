@@ -661,6 +661,7 @@ module sys
   fn remote_exec min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn _is_gil_enabled min=0 max=0 ret=Bool params=[] dynamic_keywords=false
   const argv ty=List
+  const warnoptions ty=List
   const float_info ty=Any
   const thread_info ty=Any
   const hash_info ty=Any
@@ -995,7 +996,7 @@ module os
   fn get_terminal_size min=0 max=1 ret=Any params=["fd"] dynamic_keywords=false
   fn open min=2 max=3 ret=Int params=[] dynamic_keywords=false
   fn dup min=1 max=1 ret=Int params=[] dynamic_keywords=false
-  fn dup2 min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn dup2 min=2 max=3 ret=Int params=["fd", "fd2", "inheritable"] dynamic_keywords=false
   fn pipe min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
   fn register_at_fork min=0 max=18446744073709551615 ret=None params=[] dynamic_keywords=true
   fn putenv min=2 max=2 ret=None params=[] dynamic_keywords=false
@@ -1020,6 +1021,8 @@ module os
   fn geteuid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn getgid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn getegid min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn abort min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn getenvb min=1 max=2 ret=Any params=["name", "default"] dynamic_keywords=false
   fn close min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn fstat min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn isatty min=1 max=1 ret=Bool params=[] dynamic_keywords=false
@@ -1044,16 +1047,28 @@ module os
   fn set_inheritable min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn get_inheritable min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn getpgid min=1 max=1 ret=Int params=["pid"] dynamic_keywords=false
+  fn getsid min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn getgroups min=0 max=0 ret=List params=[] dynamic_keywords=false
   fn getxattr min=2 max=3 ret=Bytes params=["path", "attribute", "follow_symlinks"] dynamic_keywords=false
   fn setxattr min=3 max=5 ret=None params=["path", "attribute", "value", "flags", "follow_symlinks"] dynamic_keywords=false
   fn listxattr min=0 max=2 ret=List params=["path", "follow_symlinks"] dynamic_keywords=false
   fn removexattr min=2 max=3 ret=None params=["path", "attribute", "follow_symlinks"] dynamic_keywords=false
+  fn get_exec_path min=0 max=1 ret=List params=["env"] dynamic_keywords=false
+  fn confstr min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn WIFSTOPPED min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn WSTOPSIG min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn WIFEXITED min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn WEXITSTATUS min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn WIFSIGNALED min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn WTERMSIG min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn posix_spawn min=3 max=10 ret=Int params=["path", "argv", "env", "file_actions", "setpgroup", "resetids", "setsid", "setsigmask", "setsigdef", "scheduler"] dynamic_keywords=false
   const name ty=Str
   const sep ty=Str
   const pathsep ty=Str
   const curdir ty=Str
   const pardir ty=Str
   const environ ty=Dict
+  const environb ty=Dict
   const PathLike ty=Any
   const devnull ty=Str
   const linesep ty=Str
@@ -1067,6 +1082,10 @@ module os
   const SEEK_DATA ty=Int
   const SEEK_HOLE ty=Int
   const WNOHANG ty=Int
+  const POSIX_SPAWN_OPEN ty=Int
+  const POSIX_SPAWN_CLOSE ty=Int
+  const POSIX_SPAWN_DUP2 ty=Int
+  const POSIX_SPAWN_CLOSEFROM ty=Int
   const F_OK ty=Int
   const X_OK ty=Int
   const W_OK ty=Int
@@ -5028,7 +5047,7 @@ module posix
   fn get_terminal_size min=0 max=1 ret=Any params=["fd"] dynamic_keywords=false
   fn open min=2 max=3 ret=Int params=[] dynamic_keywords=false
   fn dup min=1 max=1 ret=Int params=[] dynamic_keywords=false
-  fn dup2 min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn dup2 min=2 max=3 ret=Int params=["fd", "fd2", "inheritable"] dynamic_keywords=false
   fn pipe min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
   fn register_at_fork min=0 max=18446744073709551615 ret=None params=[] dynamic_keywords=true
   fn putenv min=2 max=2 ret=None params=[] dynamic_keywords=false
@@ -5053,6 +5072,8 @@ module posix
   fn geteuid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn getgid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn getegid min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn abort min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn getenvb min=1 max=2 ret=Any params=["name", "default"] dynamic_keywords=false
   fn close min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn fstat min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn isatty min=1 max=1 ret=Bool params=[] dynamic_keywords=false
@@ -5077,16 +5098,28 @@ module posix
   fn set_inheritable min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn get_inheritable min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn getpgid min=1 max=1 ret=Int params=["pid"] dynamic_keywords=false
+  fn getsid min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn getgroups min=0 max=0 ret=List params=[] dynamic_keywords=false
   fn getxattr min=2 max=3 ret=Bytes params=["path", "attribute", "follow_symlinks"] dynamic_keywords=false
   fn setxattr min=3 max=5 ret=None params=["path", "attribute", "value", "flags", "follow_symlinks"] dynamic_keywords=false
   fn listxattr min=0 max=2 ret=List params=["path", "follow_symlinks"] dynamic_keywords=false
   fn removexattr min=2 max=3 ret=None params=["path", "attribute", "follow_symlinks"] dynamic_keywords=false
+  fn get_exec_path min=0 max=1 ret=List params=["env"] dynamic_keywords=false
+  fn confstr min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn WIFSTOPPED min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn WSTOPSIG min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn WIFEXITED min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn WEXITSTATUS min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn WIFSIGNALED min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn WTERMSIG min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn posix_spawn min=3 max=10 ret=Int params=["path", "argv", "env", "file_actions", "setpgroup", "resetids", "setsid", "setsigmask", "setsigdef", "scheduler"] dynamic_keywords=false
   const name ty=Str
   const sep ty=Str
   const pathsep ty=Str
   const curdir ty=Str
   const pardir ty=Str
   const environ ty=Dict
+  const environb ty=Dict
   const PathLike ty=Any
   const devnull ty=Str
   const linesep ty=Str
@@ -5100,6 +5133,10 @@ module posix
   const SEEK_DATA ty=Int
   const SEEK_HOLE ty=Int
   const WNOHANG ty=Int
+  const POSIX_SPAWN_OPEN ty=Int
+  const POSIX_SPAWN_CLOSE ty=Int
+  const POSIX_SPAWN_DUP2 ty=Int
+  const POSIX_SPAWN_CLOSEFROM ty=Int
   const F_OK ty=Int
   const X_OK ty=Int
   const W_OK ty=Int
@@ -6635,3 +6672,5 @@ module _hydro_sidecar
   fn alive min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   const PROTOCOL_VERSION ty=Int
   const MAX_FRAME ty=Int
+module _posixsubprocess
+  fn fork_exec min=22 max=22 ret=Int params=[] dynamic_keywords=false
