@@ -16,6 +16,9 @@
 //! reports a pending `ValueError`/`TypeError` and returns `None`.
 
 use super::ModuleDef;
+use super::*;
+mod specs;
+use specs::function_spec;
 
 use crate::core::globals;
 use crate::exc::{self, ATTRIBUTE_ERROR, EXCEPTION, TYPE_ERROR, VALUE_ERROR};
@@ -888,6 +891,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw: Some(call_kw),
     constant: Some(constant),
     getattr: Some(attribute),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

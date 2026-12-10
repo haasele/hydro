@@ -6408,11 +6408,25 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
     Some(constant(module, name))
 }
 
+/// `socket.herror`/`socket.gaierror`-style exception classes: real `OSError`
+/// subclasses so `raise`/`except` see the class hierarchy.
+fn socket_error_class(name: &str) -> i64 {
+    let key = format!("socket.{name}.class");
+    if let Some(class) = globals::registry_get(&key) {
+        return class;
+    }
+    let class = value::class_new(name.to_string(), exc::exception_class(OS_ERROR), Vec::new());
+    let roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(&key, class);
+    heap::release_roots(roots);
+    class
+}
+
 /// Module attribute materialisation: the `herror` exception class plus the
 /// cached `socket`/`SocketType`/`error`/`gaierror`/`timeout` class values.
 fn getattr_module(module: &str, name: &str) -> Option<i64> {
     if matches!(module, "socket" | "_socket") && name == "herror" {
-        return Some(crate::modules::socket_error_class("herror"));
+        return Some(socket_error_class("herror"));
     }
     class_value(module, name)
 }

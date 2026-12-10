@@ -18,6 +18,7 @@ use crate::value::{self, FunctionBody, ParamMeta, FALSE, NONE};
 use hydro_ir::{MethodKind, ParamKind};
 
 use super::ModuleDef;
+use super::*;
 
 /// State of a `collections.defaultdict`.
 pub(crate) struct DefaultDictState {
@@ -5626,6 +5627,94 @@ pub(crate) fn chainmap_class() -> i64 {
     class
 }
 
+pub(crate) fn collections_abc_module() -> i64 {
+    registry_lookup("collections.abc")
+        .unwrap_or_else(|| value::module_value("collections.abc".to_string()))
+}
+
+fn collections_placeholder_class(name: &str) -> i64 {
+    let key = format!("collections.{name}");
+    if let Some(cached) = globals::registry_get(&key) {
+        return cached;
+    }
+    // `pprint` keys its dispatch table by `_collections.ChainMap.__repr__` and
+    // `_collections.deque.__repr__`, so the placeholder class needs a stable
+    // `__repr__` value (stored as an attribute, not a bound method, so every
+    // read returns the same object). Hydro has no element storage for either
+    // type, so the renderer reports the empty form that is the only truthful
+    // state of a placeholder.
+    let (module, repr_name) = match name {
+        "deque" => ("collections", "deque.__repr__"),
+        _ => ("collections", "ChainMap.__repr__"),
+    };
+    let repr = value::native_function_new(module, repr_name, 1);
+    let roots = heap::root_values(&[repr]);
+    let class = value::class_new_full(
+        name.to_string(),
+        NONE,
+        Vec::new(),
+        vec![("__repr__".to_string(), repr)],
+    );
+    let class_roots = heap::root_values(&[class]);
+    globals::registry_set(&key, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(roots);
+    class
+}
+
+/// Cached `collections.defaultdict` class value.
+///
+/// The constructor call still lowers to the module's `defaultdict` function
+/// (`collections::defaultdict_function`), but the *value* the module exposes
+/// must be a class carrying a `__repr__` member: `pprint` reads
+/// `_collections.defaultdict.__repr__` and compares it with
+/// `type(defaultdict_instance).__repr__`. The cached class is the very value
+/// `type()` reports for a defaultdict, and the `__repr__` attribute is stored
+/// as plain data, so both reads share one identity.
+fn collections_defaultdict_class() -> i64 {
+    const KEY: &str = "collections.defaultdict.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    // Use the exact class value `type()` reports for a defaultdict, so
+    // `type(value) is collections.defaultdict` holds. A probe materialises the
+    // value layer's cached class; the probe itself is released normally.
+    let probe = value::defaultdict_new(NONE, Vec::new());
+    let probe_roots = heap::root_values(&[probe]);
+    let class = value::type_class(probe);
+    heap::release_roots(probe_roots);
+    let repr = value::native_function_new("collections", "defaultdict.__repr__", 1);
+    let roots = heap::root_values(&[repr, class]);
+    let _ = value::class_set_attr(class, "__repr__".to_string(), repr);
+    globals::registry_set(KEY, class);
+    heap::release_roots(roots);
+    class
+}
+
+/// Instance `__repr__` bodies for the placeholder `collections` classes.
+///
+/// They are stored as class attributes, so a read through the class returns
+/// the same function value (the shape `pprint` keys its dispatch table by).
+fn collections_repr_call(function: &str, args: &[i64]) -> Option<i64> {
+    let text = match function {
+        "defaultdict.__repr__" => {
+            let Some(&obj) = args.first() else {
+                return Some(exc::raise_with_message(
+                    TYPE_ERROR,
+                    "descriptor '__repr__' needs an argument",
+                ));
+            };
+            return Some(value::str_alloc(value::repr(obj)));
+        }
+        "deque.__repr__" => "deque([])",
+        "ChainMap.__repr__" => "ChainMap({})",
+        _ => return None,
+    };
+    Some(value::str_alloc(text.to_string()))
+}
+
+mod specs;
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
@@ -5633,6 +5722,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw: Some(call_kw),
     constant_module: Some(constant_module),
     getattr_module: Some(getattr_module),
+    function_spec: Some(specs::function_spec),
     ..ModuleDef::EMPTY
 };
 
@@ -5640,7 +5730,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
 /// spellings: the cached `__repr__` bodies (`defaultdict.__repr__` and the
 /// placeholder classes) come first, then the module's own table.
 fn call_module(_module: &str, function: &str, args: &[i64]) -> i64 {
-    match crate::modules::collections_repr_call(function, args) {
+    match collections_repr_call(function, args) {
         Some(result) => result,
         None => call(function, args),
     }
@@ -5653,7 +5743,7 @@ fn call_module(_module: &str, function: &str, args: &[i64]) -> i64 {
 /// raising for `abc`, so [`constant_value`] must not swallow it.
 fn constant_module(module: &str, name: &str) -> Option<i64> {
     if module == "collections" && name == "abc" {
-        return Some(crate::modules::collections_abc_module());
+        return Some(collections_abc_module());
     }
     constant_value(name)
 }
@@ -5670,14 +5760,14 @@ fn constant_value(name: &str) -> Option<i64> {
 /// classes and the cached `_count_elements` function object.
 fn getattr_module(_module: &str, name: &str) -> Option<i64> {
     Some(match name {
-        "defaultdict" => crate::modules::collections_defaultdict_class(),
+        "defaultdict" => collections_defaultdict_class(),
         "OrderedDict" => ordereddict_class(),
         "Counter" => counter_class(),
         "UserDict" => userdict_class(),
         "UserList" => userlist_class(),
         "UserString" => userstring_class(),
-        "deque" => crate::modules::collections_placeholder_class("deque"),
-        "ChainMap" => crate::modules::collections_placeholder_class("ChainMap"),
+        "deque" => collections_placeholder_class("deque"),
+        "ChainMap" => collections_placeholder_class("ChainMap"),
         "_count_elements" => count_elements_function(),
         _ => return None,
     })

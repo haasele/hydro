@@ -1,0 +1,3 @@
+names = ["rich.status"]
+origin = "rust"
+official_tests = []

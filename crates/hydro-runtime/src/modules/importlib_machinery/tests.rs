@@ -1,4 +1,10 @@
 use super::*;
+use crate::modules::helpers::test_support::*;
+
+/// Existing tests exercise this module's positional dispatcher directly.
+fn call(function: &str, args: &[i64]) -> i64 {
+    super::call(function, args)
+}
 
 fn items(v: i64) -> Vec<String> {
     value::as_list(v)
@@ -277,4 +283,24 @@ fn external_loader_classes_are_cached() {
         assert!(value::as_class(first).is_some(), "{name} is a class");
         assert!(!exc::pending(), "{name}");
     }
+}
+
+#[test]
+fn importlib_bootstrap_external_is_the_machinery_alias() {
+    exc::init();
+    let external = get("importlib", "_bootstrap_external");
+    assert_eq!(external, get("importlib", "_bootstrap_external"));
+    let module = value::as_module(external).expect("module value");
+    assert_eq!(module.name(), "importlib._bootstrap_external");
+    // CPython installs one object under both spellings.
+    assert_eq!(external, module_value_by_name("_frozen_importlib_external"));
+    // Attribute reads dispatch through `importlib.machinery`.
+    let loader = crate::core::methods::getattr(external, b"SourceFileLoader".as_ptr(), 16);
+    assert!(!exc::pending(), "{}", message());
+    assert!(value::as_class(loader).is_some());
+    assert_eq!(
+        crate::core::methods::getattr(external, b"SOURCE_SUFFIXES".as_ptr(), 15),
+        get("importlib.machinery", "SOURCE_SUFFIXES")
+    );
+    assert!(!exc::pending());
 }

@@ -185,9 +185,9 @@ fn feature_instance(entry: &'static Feature) -> i64 {
     if let Some(cached) = cached_feature(entry.name) {
         return cached;
     }
-    // The class value is owned (and cached) by the parent module; reading it
-    // through the parent keeps `isinstance(x, __future__._Feature)` true.
-    let class = crate::modules::future_feature_class();
+    // The class value is owned (and cached) by this module; reading it here
+    // keeps `isinstance(x, __future__._Feature)` true.
+    let class = future_feature_class();
     if exc::pending() {
         return NONE;
     }
@@ -243,11 +243,118 @@ pub(crate) fn constant(name: &str) -> i64 {
     }
 }
 
+extern "C" fn future_feature_init_entry(argv: *const i64) -> i64 {
+    // SAFETY: four declared parameter slots.
+    let args = unsafe { std::slice::from_raw_parts(argv, 4) };
+    let instance = args[0];
+    value::instance_setattr(instance, "optional".to_string(), args[1]);
+    value::instance_setattr(instance, "mandatory".to_string(), args[2]);
+    value::instance_setattr(instance, "compiler_flag".to_string(), args[3]);
+    NONE
+}
+
+/// `_Feature.getOptionalRelease()`.
+extern "C" fn future_feature_optional_entry(argv: *const i64) -> i64 {
+    // SAFETY: one declared parameter.
+    value::instance_attr(unsafe { *argv }, "optional").unwrap_or(NONE)
+}
+
+/// `_Feature.getMandatoryRelease()`.
+extern "C" fn future_feature_mandatory_entry(argv: *const i64) -> i64 {
+    // SAFETY: one declared parameter.
+    value::instance_attr(unsafe { *argv }, "mandatory").unwrap_or(NONE)
+}
+
+/// `_Feature.__repr__`: `_Feature(optional, mandatory, compiler_flag)`.
+extern "C" fn future_feature_repr_entry(argv: *const i64) -> i64 {
+    // SAFETY: one declared parameter.
+    let instance = unsafe { *argv };
+    let optional = value::instance_attr(instance, "optional").unwrap_or(NONE);
+    let mandatory = value::instance_attr(instance, "mandatory").unwrap_or(NONE);
+    let compiler_flag = value::instance_attr(instance, "compiler_flag").unwrap_or(NONE);
+    value::str_alloc(format!(
+        "_Feature({}, {}, {})",
+        value::repr(optional),
+        value::repr(mandatory),
+        value::repr(compiler_flag)
+    ))
+}
+
+/// Cached `__future__._Feature` class value.
+///
+/// `pydoc` uses it as an `isinstance` target; the real class also constructs
+/// instances with the three documented attributes and their getters.
+fn future_feature_class() -> i64 {
+    const KEY: &str = "__future__._Feature";
+    if let Some(class) = globals::registry_get(KEY) {
+        return class;
+    }
+    let self_param = || value::ParamMeta {
+        name: "self".to_string(),
+        kind: hydro_ir::ParamKind::Positional,
+        default: None,
+    };
+    let positional = |name: &str| value::ParamMeta {
+        name: name.to_string(),
+        kind: hydro_ir::ParamKind::Positional,
+        default: None,
+    };
+    let init = value::native_function_new("__future__", "_Feature.__init__", usize::MAX);
+    value::function_set_signature(
+        init,
+        vec![
+            self_param(),
+            positional("optionalRelease"),
+            positional("mandatoryRelease"),
+            positional("compiler_flag"),
+        ],
+    );
+    value::function_set_full_entry(init, future_feature_init_entry as *const () as usize);
+    let optional = value::native_function_new("__future__", "_Feature.getOptionalRelease", 1);
+    value::function_set_signature(optional, vec![self_param()]);
+    value::function_set_full_entry(
+        optional,
+        future_feature_optional_entry as *const () as usize,
+    );
+    let mandatory = value::native_function_new("__future__", "_Feature.getMandatoryRelease", 1);
+    value::function_set_signature(mandatory, vec![self_param()]);
+    value::function_set_full_entry(
+        mandatory,
+        future_feature_mandatory_entry as *const () as usize,
+    );
+    let repr = value::native_function_new("__future__", "_Feature.__repr__", 1);
+    value::function_set_signature(repr, vec![self_param()]);
+    value::function_set_full_entry(repr, future_feature_repr_entry as *const () as usize);
+    let roots = heap::root_values(&[init, optional, mandatory, repr]);
+    let class = value::class_new_full(
+        "_Feature".to_string(),
+        NONE,
+        vec![
+            ("__init__".to_string(), init, hydro_ir::MethodKind::Normal),
+            (
+                "getOptionalRelease".to_string(),
+                optional,
+                hydro_ir::MethodKind::Normal,
+            ),
+            (
+                "getMandatoryRelease".to_string(),
+                mandatory,
+                hydro_ir::MethodKind::Normal,
+            ),
+            ("__repr__".to_string(), repr, hydro_ir::MethodKind::Normal),
+        ],
+        Vec::new(),
+    );
+    heap::release_roots(roots);
+    globals::registry_set(KEY, class);
+    class
+}
+
 /// Adapts [`constant`] to the registry constant hook, keeping the legacy
 /// `("__future__", "_Feature")` arm ahead of the generic name lookup.
 fn constant_adapter(name: &str) -> Option<i64> {
     match name {
-        "_Feature" => Some(crate::modules::future_feature_class()),
+        "_Feature" => Some(future_feature_class()),
         _ => Some(constant(name)),
     }
 }

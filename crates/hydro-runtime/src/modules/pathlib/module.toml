@@ -1,0 +1,3 @@
+names = ["pathlib"]
+origin = "rust"
+official_tests = []

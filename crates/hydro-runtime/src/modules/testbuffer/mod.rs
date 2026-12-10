@@ -29,6 +29,10 @@
 //! helpers.
 
 use super::ModuleDef;
+use super::*;
+
+mod specs;
+use specs::function_spec;
 
 use hydro_ir::MethodKind;
 
@@ -2259,5 +2263,6 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     call_kw: Some(call_kw),
     constant: Some(constant_value),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };

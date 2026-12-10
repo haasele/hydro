@@ -1,0 +1,3 @@
+names = ["operator", "_operator"]
+origin = "rust"
+official_tests = []

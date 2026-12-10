@@ -1,0 +1,3 @@
+names = ["pickle", "_pickle"]
+origin = "rust"
+official_tests = []

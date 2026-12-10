@@ -1,0 +1,3 @@
+names = ["faulthandler"]
+origin = "rust"
+official_tests = []

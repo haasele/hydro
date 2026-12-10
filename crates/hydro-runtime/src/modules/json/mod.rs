@@ -1,0 +1,967 @@
+//! `json` / `_json`: the CPython-compatible JSON codec.
+//!
+//! `dumps`/`dump` render runtime values with CPython's separators, float
+//! spelling and `ensure_ascii` escaping; `loads`/`load` parse a complete
+//! document and apply the keyword-only decoder hooks (`object_hook`,
+//! `parse_float`, `parse_int`, `parse_constant`, `object_pairs_hook`, `cls`).
+//! Keyword slots are pre-bound by the frontend, so the dispatcher only has to
+//! reject names that belong to no JSON signature.
+
+use super::ModuleDef;
+use super::*;
+
+/// Maximum container nesting accepted by both the serializer and the parser.
+/// Bounds recursion on the native stack; cycles and over-deep documents are
+/// reported instead of overflowing.
+const MAX_JSON_DEPTH: usize = 128;
+
+fn serialize_error(v: i64) -> i64 {
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "Object of type {} is not JSON serializable",
+            value::type_name(v)
+        ),
+    )
+}
+
+fn circular_error() -> i64 {
+    exc::raise_with_message(VALUE_ERROR, "Circular reference detected")
+}
+
+fn json_parse_error(message: &str) -> i64 {
+    exc::raise_with_message(VALUE_ERROR, message)
+}
+
+pub(crate) fn json_call(function: &str, args: &[i64]) -> i64 {
+    match function {
+        "dumps" => json_dumps(args),
+        "loads" => json_loads(args),
+        "dump" => json_dump(args),
+        "load" => json_load(args[0]),
+        _ => missing_attribute("json", function),
+    }
+}
+
+/// Keyword-only decoder options of `json.loads`.
+///
+/// The frontend reorders keyword arguments into the positional layout
+/// declared by the `json` module spec:
+/// `loads(s, *, object_hook=None, parse_float=None, parse_int=None,
+/// parse_constant=None, object_pairs_hook=None, cls=None)`. Omitted slots
+/// arrive as `None`, which selects the built-in decoder behaviour.
+#[derive(Clone, Copy)]
+struct JsonDecoderOptions {
+    object_hook: i64,
+    parse_float: i64,
+    parse_int: i64,
+    parse_constant: i64,
+    object_pairs_hook: i64,
+    cls: i64,
+}
+
+impl JsonDecoderOptions {
+    /// The CPython defaults: no custom hooks and the native decoder.
+    fn defaults() -> JsonDecoderOptions {
+        JsonDecoderOptions {
+            object_hook: NONE,
+            parse_float: NONE,
+            parse_int: NONE,
+            parse_constant: NONE,
+            object_pairs_hook: NONE,
+            cls: NONE,
+        }
+    }
+
+    /// Reads the option slots from a `loads` argument list. The slot order is
+    /// the `loads` parameter order after `s`, as declared in the spec.
+    fn from_args(args: &[i64]) -> JsonDecoderOptions {
+        let slot = |index: usize| args.get(index + 1).copied().unwrap_or(NONE);
+        JsonDecoderOptions {
+            object_hook: slot(0),
+            parse_float: slot(1),
+            parse_int: slot(2),
+            parse_constant: slot(3),
+            object_pairs_hook: slot(4),
+            cls: slot(5),
+        }
+    }
+}
+
+/// Calls a decoder hook with one argument, propagating a raised exception.
+fn json_hook(hook: i64, argument: i64) -> Result<i64, i64> {
+    let mark = heap::root_values(&[argument]);
+    let result = crate::core::builtins::call(hook, 1, &argument);
+    heap::release_roots(mark);
+    if exc::pending() {
+        Err(NONE)
+    } else {
+        Ok(result)
+    }
+}
+
+/// `loads(s, ..., cls=...)`: CPython constructs `cls(**options)` and delegates
+/// to its `decode` method, because a custom decoder class owns the whole
+/// parse. The hooks are forwarded only when supplied, exactly like
+/// `json.loads`.
+fn json_decode_with_class(class: i64, text: &str, options: JsonDecoderOptions) -> i64 {
+    let mark = heap::root_values(&[]);
+    let mut pairs: Vec<i64> = Vec::with_capacity(10);
+    for (name, hook) in [
+        ("object_hook", options.object_hook),
+        ("object_pairs_hook", options.object_pairs_hook),
+        ("parse_float", options.parse_float),
+        ("parse_int", options.parse_int),
+        ("parse_constant", options.parse_constant),
+    ] {
+        if hook == NONE {
+            continue;
+        }
+        let name = value::str_alloc(name.to_string());
+        heap::push_scoped_root(name);
+        heap::push_scoped_root(hook);
+        pairs.push(name);
+        pairs.push(hook);
+    }
+    let instance =
+        crate::core::builtins::call_kw(class, 0, std::ptr::null(), pairs.len() / 2, pairs.as_ptr());
+    heap::release_roots(mark);
+    if exc::pending() {
+        return NONE;
+    }
+    let argument = value::str_alloc(text.to_string());
+    let mark = heap::root_values(&[instance, argument]);
+    let result = crate::core::methods::call_kw(
+        instance,
+        b"decode".as_ptr(),
+        "decode".len(),
+        1,
+        &argument,
+        0,
+        std::ptr::null(),
+    );
+    heap::release_roots(mark);
+    if exc::pending() {
+        NONE
+    } else {
+        result
+    }
+}
+
+/// Upper bound for `indent`: a pathological level must not exhaust memory.
+const MAX_JSON_INDENT: usize = 256;
+
+/// Formatting options of `json.dumps`/`json.dump`.
+///
+/// The frontend reorders keyword arguments into positional slots and pads the
+/// omitted ones with `None`, so every option is `None`-able and trailing
+/// `None` values keep the CPython defaults.
+struct JsonOptions {
+    indent: Option<usize>,
+    ensure_ascii: bool,
+    sort_keys: bool,
+    item_separator: String,
+    key_separator: String,
+}
+
+impl JsonOptions {
+    fn defaults() -> JsonOptions {
+        JsonOptions {
+            indent: None,
+            ensure_ascii: true,
+            sort_keys: false,
+            item_separator: ", ".to_string(),
+            key_separator: ": ".to_string(),
+        }
+    }
+}
+
+fn json_option_type_error(function: &str, option: &str, expected: &str, received: i64) -> i64 {
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "{function}() argument '{option}' must be {expected}, not {}",
+            value::type_name(received)
+        ),
+    )
+}
+
+/// Decodes `indent`, `ensure_ascii`, `separators` and `sort_keys` starting at
+/// `offset` in `args`. Absent or `None` slots select the CPython defaults.
+fn json_options(args: &[i64], offset: usize, function: &str) -> Result<JsonOptions, i64> {
+    let mut options = JsonOptions::defaults();
+    if let Some(&indent) = args.get(offset) {
+        if indent != NONE {
+            let Some(level) = value::as_integer(indent) else {
+                return Err(json_option_type_error(
+                    function,
+                    "indent",
+                    "an integer or None",
+                    indent,
+                ));
+            };
+            options.indent = Some(usize::try_from(level).unwrap_or(0).min(MAX_JSON_INDENT));
+        }
+    }
+    if let Some(&ensure_ascii) = args.get(offset + 1) {
+        if ensure_ascii != NONE {
+            options.ensure_ascii = value::truthy(ensure_ascii);
+        }
+    }
+    if let Some(&separators) = args.get(offset + 2) {
+        if separators != NONE {
+            let Some(items) = value::as_tuple(separators).or_else(|| value::as_list(separators))
+            else {
+                return Err(json_option_type_error(
+                    function,
+                    "separators",
+                    "a tuple",
+                    separators,
+                ));
+            };
+            let (Some(item_separator), Some(key_separator)) = (
+                items.first().and_then(|item| value::as_str(*item)),
+                items.get(1).and_then(|item| value::as_str(*item)),
+            ) else {
+                return Err(exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("{function}() argument 'separators' must be a tuple of two strings"),
+                ));
+            };
+            options.item_separator = item_separator.to_string();
+            options.key_separator = key_separator.to_string();
+        }
+    }
+    if let Some(&sort_keys) = args.get(offset + 3) {
+        if sort_keys != NONE {
+            options.sort_keys = value::truthy(sort_keys);
+        }
+    }
+    Ok(options)
+}
+
+/// Validates the `file` argument of `json.dump`/`json.load`.
+fn json_file(file: i64, function: &str) -> Result<&'static value::FileState, i64> {
+    match value::as_file(file) {
+        Some(state) => Ok(state),
+        None => Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "{function}() argument 'file' must be a file object, not {}",
+                value::type_name(file)
+            ),
+        )),
+    }
+}
+
+/// `json.dump(obj, file, indent=None, ensure_ascii=True, separators=None,
+/// sort_keys=False)`: serialises like [`json_dumps`] and writes the result
+/// with a single `FileState::write` call.
+fn json_dump(args: &[i64]) -> i64 {
+    let state = match json_file(args[1], "dump") {
+        Ok(state) => state,
+        Err(err) => return err,
+    };
+    let options = match json_options(args, 2, "dump") {
+        Ok(options) => options,
+        Err(err) => return err,
+    };
+    let mut out = String::new();
+    let mut stack: Vec<i64> = Vec::new();
+    if let Err(err) = dumps_value(args[0], 0, &mut stack, &mut out, &options) {
+        return err;
+    }
+    match state.write(&out) {
+        Ok(_) => NONE,
+        Err(error) => value::raise_file_error(error),
+    }
+}
+
+/// `json.load(file)`: reads the remaining file text and parses it with the
+/// same parser as [`json_loads`].
+fn json_load(file: i64) -> i64 {
+    let state = match json_file(file, "load") {
+        Ok(state) => state,
+        Err(err) => return err,
+    };
+    match state.read(None) {
+        Ok(source) => parse_json(source, JsonDecoderOptions::defaults()),
+        Err(error) => value::raise_file_error(error),
+    }
+}
+
+/// `json.dumps(obj, indent=None, ensure_ascii=True, separators=None,
+/// sort_keys=False)`: CPython defaults are `", "`/`": "` separators, insertion
+/// order and `ensure_ascii=True`.
+fn json_dumps(args: &[i64]) -> i64 {
+    let options = match json_options(args, 1, "dumps") {
+        Ok(options) => options,
+        Err(err) => return err,
+    };
+    let mut out = String::new();
+    let mut stack: Vec<i64> = Vec::new();
+    match dumps_value(args[0], 0, &mut stack, &mut out, &options) {
+        Ok(()) => value::str_alloc(out),
+        Err(err) => err,
+    }
+}
+
+/// Appends `width * depth` spaces; `indent` is already clamped by
+/// [`json_options`], so the repeated push stays bounded.
+fn write_indent(out: &mut String, width: usize, depth: usize) {
+    for _ in 0..width.saturating_mul(depth) {
+        out.push(' ');
+    }
+}
+
+/// Appends the JSON form of `v`. Only heap objects created through
+/// [`dumps_value`]'s errors can trigger a collection here, so the borrows into
+/// containers taken below are never read again after an allocation.
+fn dumps_value(
+    v: i64,
+    depth: usize,
+    stack: &mut Vec<i64>,
+    out: &mut String,
+    options: &JsonOptions,
+) -> Result<(), i64> {
+    if v == NONE {
+        out.push_str("null");
+        return Ok(());
+    }
+    if v == TRUE {
+        out.push_str("true");
+        return Ok(());
+    }
+    if v == FALSE {
+        out.push_str("false");
+        return Ok(());
+    }
+    if let Some(n) = value::as_integer(v) {
+        out.push_str(&n.to_string());
+        return Ok(());
+    }
+    if let Some(n) = value::as_bigint(v) {
+        // Arbitrary-precision integers keep their exact decimal form.
+        out.push_str(&n.to_string());
+        return Ok(());
+    }
+    if let Some(s) = value::as_str(v) {
+        write_json_string(s, options.ensure_ascii, out);
+        return Ok(());
+    }
+    if let Some(f) = value::as_float(v) {
+        out.push_str(&json_float(f));
+        return Ok(());
+    }
+    if let Some(items) = value::as_list(v).or_else(|| value::as_tuple(v)) {
+        if depth >= MAX_JSON_DEPTH || stack.contains(&v) {
+            return Err(circular_error());
+        }
+        stack.push(v);
+        out.push('[');
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                if options.indent.is_some() {
+                    out.push(',');
+                } else {
+                    out.push_str(&options.item_separator);
+                }
+            }
+            if let Some(level) = options.indent {
+                out.push('\n');
+                write_indent(out, level, depth + 1);
+            }
+            dumps_value(*item, depth + 1, stack, out, options)?;
+        }
+        if let Some(level) = options.indent {
+            if !items.is_empty() {
+                out.push('\n');
+                write_indent(out, level, depth);
+            }
+        }
+        out.push(']');
+        stack.pop();
+        return Ok(());
+    }
+    if let Some(pairs) = value::as_dict(v) {
+        if depth >= MAX_JSON_DEPTH || stack.contains(&v) {
+            return Err(circular_error());
+        }
+        // Render the keys once; `sort_keys` then only reorders this table.
+        // Rendering allocates Rust strings (never Hydro objects), so the values
+        // stay reachable through the dict while the table is built.
+        let mut entries: Vec<(String, i64)> = Vec::with_capacity(pairs.len());
+        for (key, item) in pairs.iter() {
+            entries.push((json_key(*key, options.ensure_ascii)?, *item));
+        }
+        if options.sort_keys {
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+        }
+        stack.push(v);
+        out.push('{');
+        for (index, (key, item)) in entries.iter().enumerate() {
+            if index > 0 {
+                if options.indent.is_some() {
+                    out.push(',');
+                } else {
+                    out.push_str(&options.item_separator);
+                }
+            }
+            if let Some(level) = options.indent {
+                out.push('\n');
+                write_indent(out, level, depth + 1);
+            }
+            out.push_str(key);
+            out.push_str(&options.key_separator);
+            dumps_value(*item, depth + 1, stack, out, options)?;
+        }
+        if let Some(level) = options.indent {
+            if !entries.is_empty() {
+                out.push('\n');
+                write_indent(out, level, depth);
+            }
+        }
+        out.push('}');
+        stack.pop();
+        return Ok(());
+    }
+    Err(serialize_error(v))
+}
+
+/// Renders a dict key. Scalars are accepted and always emitted as a quoted
+/// JSON string; other types raise CPython's key `TypeError`.
+fn json_key(key: i64, ensure_ascii: bool) -> Result<String, i64> {
+    if let Some(s) = value::as_str(key) {
+        let mut out = String::new();
+        write_json_string(s, ensure_ascii, &mut out);
+        return Ok(out);
+    }
+    let scalar = if key == NONE {
+        Some("null".to_string())
+    } else if key == TRUE {
+        Some("true".to_string())
+    } else if key == FALSE {
+        Some("false".to_string())
+    } else if let Some(n) = value::as_integer(key) {
+        Some(n.to_string())
+    } else if let Some(n) = value::as_bigint(key) {
+        Some(n.to_string())
+    } else {
+        value::as_float(key).map(json_float)
+    };
+    match scalar {
+        Some(text) => {
+            let mut out = String::with_capacity(text.len() + 2);
+            out.push('"');
+            out.push_str(&text);
+            out.push('"');
+            Ok(out)
+        }
+        None => Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "keys must be str, int, float, bool or None, not {}",
+                value::type_name(key)
+            ),
+        )),
+    }
+}
+
+/// CPython's json float rendering: shortest round-tripping representation
+/// with `NaN`/`Infinity` spellings.
+fn json_float(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".to_string();
+    }
+    if f.is_infinite() {
+        return if f.is_sign_negative() {
+            "-Infinity".to_string()
+        } else {
+            "Infinity".to_string()
+        };
+    }
+    value::format_float(f)
+}
+
+/// Appends `s` as a JSON string. With `ensure_ascii` everything outside
+/// printable ASCII is written as `\uXXXX` (surrogate pairs above the BMP);
+/// without it non-ASCII text stays raw while control characters keep their
+/// escapes.
+fn write_json_string(s: &str, ensure_ascii: bool, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => write_unicode_escape(ch as u32, out),
+            ch if ensure_ascii && (ch as u32) >= 0x7f => write_unicode_escape(ch as u32, out),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+fn write_unicode_escape(code: u32, out: &mut String) {
+    use std::fmt::Write as _;
+    if code <= 0xffff {
+        // Writing into a String cannot fail.
+        let _ = write!(out, "\\u{code:04x}");
+        return;
+    }
+    let rest = code - 0x10000;
+    let high = 0xd800 + (rest >> 10);
+    let low = 0xdc00 + (rest & 0x3ff);
+    let _ = write!(out, "\\u{high:04x}\\u{low:04x}");
+}
+
+/// `json.loads(s, *, object_hook=None, parse_float=None, parse_int=None,
+/// parse_constant=None, object_pairs_hook=None, cls=None)`: parses a `str`
+/// into runtime values, applying the keyword-only decoder hooks.
+fn json_loads(args: &[i64]) -> i64 {
+    let options = JsonDecoderOptions::from_args(args);
+    let Some(&input) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "loads() missing required argument 's'");
+    };
+    let Some(text) = value::as_str(input) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "the JSON object must be str, bytes or bytearray, not {}",
+                value::type_name(input)
+            ),
+        );
+    };
+    if options.cls != NONE {
+        return json_decode_with_class(options.cls, text, options);
+    }
+    // Copy the input before the first allocation: the parser must not depend
+    // on a reference into a heap object while new objects are being created.
+    parse_json(text.to_string(), options)
+}
+
+/// Parses a complete JSON document (shared by `loads` and file `load`).
+fn parse_json(source: String, options: JsonDecoderOptions) -> i64 {
+    let mut parser = JsonParser {
+        source,
+        pos: 0,
+        options,
+    };
+    match parser.parse_document() {
+        Ok(result) => result,
+        Err(err) => err,
+    }
+}
+
+struct JsonParser {
+    source: String,
+    pos: usize,
+    options: JsonDecoderOptions,
+}
+
+impl JsonParser {
+    fn bytes(&self) -> &[u8] {
+        self.source.as_bytes()
+    }
+
+    /// Current byte, or `None` at end of input.
+    fn byte(&self) -> Option<u8> {
+        self.bytes().get(self.pos).copied()
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.byte(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn consume(&mut self, word: &str) -> bool {
+        // `pos` is always on a char boundary and `word` is ASCII.
+        if self.source[self.pos..].starts_with(word) {
+            self.pos += word.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn literal(&mut self, word: &str) -> Result<(), i64> {
+        if self.consume(word) {
+            Ok(())
+        } else {
+            Err(json_parse_error("Expecting value"))
+        }
+    }
+
+    fn parse_document(&mut self) -> Result<i64, i64> {
+        self.skip_whitespace();
+        if self.byte().is_none() {
+            return Err(json_parse_error("Expecting value"));
+        }
+        let result = self.parse_value(0)?;
+        self.skip_whitespace();
+        if self.pos < self.bytes().len() {
+            return Err(json_parse_error("Extra data"));
+        }
+        Ok(result)
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<i64, i64> {
+        self.skip_whitespace();
+        match self.byte() {
+            Some(b'{') => self.parse_object(depth),
+            Some(b'[') => self.parse_array(depth),
+            Some(b'"') => {
+                let text = self.parse_string()?;
+                Ok(value::str_alloc(text))
+            }
+            Some(b't') => {
+                self.literal("true")?;
+                Ok(TRUE)
+            }
+            Some(b'f') => {
+                self.literal("false")?;
+                Ok(FALSE)
+            }
+            Some(b'n') => {
+                self.literal("null")?;
+                Ok(NONE)
+            }
+            Some(b'N') => {
+                self.literal("NaN")?;
+                self.constant("NaN", f64::NAN)
+            }
+            Some(b'I') => {
+                self.literal("Infinity")?;
+                self.constant("Infinity", f64::INFINITY)
+            }
+            Some(b'-') if self.source[self.pos..].starts_with("-Infinity") => {
+                self.pos += "-Infinity".len();
+                self.constant("-Infinity", f64::NEG_INFINITY)
+            }
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            _ => Err(json_parse_error("Expecting value")),
+        }
+    }
+
+    /// Builds `NaN`/`Infinity`/`-Infinity`, applying `parse_constant` when the
+    /// caller supplied one. CPython passes the token text to the hook.
+    fn constant(&mut self, text: &str, fallback: f64) -> Result<i64, i64> {
+        if self.options.parse_constant != NONE {
+            return json_hook(
+                self.options.parse_constant,
+                value::str_alloc(text.to_string()),
+            );
+        }
+        Ok(value::float_new(fallback))
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<i64, i64> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(json_parse_error("Maximum nesting depth exceeded"));
+        }
+        self.pos += 1; // '['
+        let array = value::list_new(Vec::new());
+        self.skip_whitespace();
+        if self.byte() == Some(b']') {
+            self.pos += 1;
+            return Ok(array);
+        }
+        loop {
+            let item = self.parse_value(depth + 1)?;
+            if let Some(mut items) = value::list_items_mut(array) {
+                items.push(item);
+                crate::heap::write_barrier_edge(array, item);
+            }
+            self.skip_whitespace();
+            match self.byte() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(array);
+                }
+                _ => return Err(json_parse_error("Expecting ',' delimiter")),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<i64, i64> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(json_parse_error("Maximum nesting depth exceeded"));
+        }
+        self.pos += 1; // '{'
+        let object = value::dict_new(Vec::new());
+        // `object_pairs_hook` sees the raw pairs in source order, including
+        // duplicate keys, and replaces the dict. The tuples are appended to a
+        // list as they are parsed, so the collector reaches them through the
+        // tagged local instead of an unscanned Rust vector.
+        let pairs = (self.options.object_pairs_hook != NONE).then(|| value::list_new(Vec::new()));
+        self.skip_whitespace();
+        if self.byte() == Some(b'}') {
+            self.pos += 1;
+            return self.finish_object(object, pairs);
+        }
+        loop {
+            self.skip_whitespace();
+            if self.byte() != Some(b'"') {
+                return Err(json_parse_error(
+                    "Expecting property name enclosed in double quotes",
+                ));
+            }
+            let raw_key = self.parse_string()?;
+            // Root the key in a tagged local while the value is parsed.
+            let key = value::str_alloc(raw_key);
+            self.skip_whitespace();
+            if self.byte() != Some(b':') {
+                return Err(json_parse_error("Expecting ':' delimiter"));
+            }
+            self.pos += 1;
+            let item = self.parse_value(depth + 1)?;
+            if let Some(mut pairs) = value::dict_pairs_mut(object) {
+                crate::container::dict_insert_barrier(object, &mut pairs, key, item);
+            }
+            if let Some(pairs) = pairs {
+                let pair = value::tuple_new(vec![key, item]);
+                crate::container::list_append(pairs, pair);
+            }
+            self.skip_whitespace();
+            match self.byte() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return self.finish_object(object, pairs);
+                }
+                _ => return Err(json_parse_error("Expecting ',' delimiter")),
+            }
+        }
+    }
+
+    /// Applies the object hooks to a finished object.
+    ///
+    /// `object_pairs_hook` receives the raw `(key, value)` list (duplicates
+    /// included) and replaces the result; `object_hook` receives the dict the
+    /// parser built and is ignored when `object_pairs_hook` is set, matching
+    /// CPython's decoder.
+    fn finish_object(&self, object: i64, pairs: Option<i64>) -> Result<i64, i64> {
+        if self.options.object_pairs_hook != NONE {
+            return json_hook(self.options.object_pairs_hook, pairs.unwrap_or(NONE));
+        }
+        if self.options.object_hook != NONE {
+            return json_hook(self.options.object_hook, object);
+        }
+        Ok(object)
+    }
+
+    fn parse_number(&mut self) -> Result<i64, i64> {
+        let start = self.pos;
+        if self.byte() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.byte() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(self.byte(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(json_parse_error("Expecting value")),
+        }
+        let mut is_float = false;
+        if self.byte() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            let digits = self.pos;
+            while matches!(self.byte(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == digits {
+                return Err(json_parse_error("Expecting value"));
+            }
+        }
+        if matches!(self.byte(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.byte(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let digits = self.pos;
+            while matches!(self.byte(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == digits {
+                return Err(json_parse_error("Expecting value"));
+            }
+        }
+        // Copy the token before any allocation: `text` borrows `self.source`.
+        let text = self.source[start..self.pos].to_string();
+        if is_float {
+            if self.options.parse_float != NONE {
+                return json_hook(self.options.parse_float, value::str_alloc(text));
+            }
+            match text.parse::<f64>() {
+                Ok(f) => Ok(value::float_new(f)),
+                Err(_) => Err(json_parse_error("Expecting value")),
+            }
+        } else {
+            if self.options.parse_int != NONE {
+                return json_hook(self.options.parse_int, value::str_alloc(text));
+            }
+            match text.parse::<num_bigint::BigInt>() {
+                // `bigint_new` normalizes values inside the tagged range to
+                // immediates, so small integers keep the fast path.
+                Ok(n) => Ok(value::bigint_new(n)),
+                Err(_) => Err(json_parse_error("Expecting value")),
+            }
+        }
+    }
+
+    /// Parses a quoted string. `self.pos` must point at the opening quote.
+    fn parse_string(&mut self) -> Result<String, i64> {
+        self.pos += 1; // opening quote
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let Some(byte) = self.byte() else {
+                return Err(json_parse_error("Unterminated string starting at"));
+            };
+            match byte {
+                b'"' => {
+                    self.pos += 1;
+                    return match String::from_utf8(out) {
+                        Ok(text) => Ok(text),
+                        Err(_) => Err(json_parse_error("Invalid UTF-8 sequence")),
+                    };
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    self.parse_escape(&mut out)?;
+                }
+                0x00..=0x1f => {
+                    return Err(json_parse_error("Invalid control character at"));
+                }
+                _ => {
+                    // Copy one complete UTF-8 scalar verbatim. The input is a
+                    // Rust `String`, so `pos` is always on a char boundary.
+                    let ch = self.source[self.pos..].chars().next().unwrap_or('\u{fffd}');
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+    }
+
+    /// Handles the escape sequence after a backslash (`self.pos` is past it).
+    fn parse_escape(&mut self, out: &mut Vec<u8>) -> Result<(), i64> {
+        let Some(byte) = self.byte() else {
+            return Err(json_parse_error("Unterminated string starting at"));
+        };
+        self.pos += 1;
+        match byte {
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'/' => out.push(b'/'),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => {
+                let Some(code) = self.parse_hex4() else {
+                    return Err(json_parse_error("Invalid \\uXXXX escape"));
+                };
+                let scalar = if (0xd800..=0xdbff).contains(&code) {
+                    // A high surrogate must be followed by a low surrogate;
+                    // lone and invalid pairs become U+FFFD because Rust strings
+                    // cannot store surrogate code points.
+                    let saved = self.pos;
+                    if self.consume("\\u") {
+                        match self.parse_hex4() {
+                            Some(low) if (0xdc00..=0xdfff).contains(&low) => {
+                                0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+                            }
+                            _ => {
+                                self.pos = saved;
+                                0xfffd
+                            }
+                        }
+                    } else {
+                        0xfffd
+                    }
+                } else if (0xdc00..=0xdfff).contains(&code) {
+                    0xfffd
+                } else {
+                    code
+                };
+                push_scalar(out, scalar);
+            }
+            _ => return Err(json_parse_error("Invalid \\escape")),
+        }
+        Ok(())
+    }
+
+    /// Reads exactly four hex digits, leaving `pos` untouched on failure.
+    fn parse_hex4(&mut self) -> Option<u32> {
+        let bytes = self.bytes();
+        if self.pos + 4 > bytes.len() {
+            return None;
+        }
+        let mut code = 0u32;
+        for index in 0..4 {
+            let digit = (bytes[self.pos + index] as char).to_digit(16)?;
+            code = code * 16 + digit;
+        }
+        self.pos += 4;
+        Some(code)
+    }
+}
+
+fn push_scalar(out: &mut Vec<u8>, scalar: u32) {
+    let ch = char::from_u32(scalar).unwrap_or('\u{fffd}');
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+}
+
+/// Keyword dispatch for `json`/`_json`.
+///
+/// The spec declares the keyword names, so the generic binder has already
+/// moved every supplied name into its positional slot. A name left here
+/// belongs to no JSON signature and raises CPython's `TypeError`.
+fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if let Some((name, _)) = keywords.first() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("{function}() got an unexpected keyword argument '{name}'"),
+        );
+    }
+    json_call(function, args)
+}
+
+/// `constant_value`'s `json` arm: `JSONDecodeError` is `ValueError`.
+fn constant_module(module: &str, name: &str) -> Option<i64> {
+    match (module, name) {
+        ("json" | "_json", "JSONDecodeError") => {
+            Some(crate::exc::exception_class(crate::exc::VALUE_ERROR))
+        }
+        _ => None,
+    }
+}
+
+/// Entry points consumed by the shared dispatcher through the generated
+/// registry (`crate::modules::registry`).
+pub(crate) static DEF: ModuleDef = ModuleDef {
+    call: Some(json_call),
+    call_kw: Some(call_kw),
+    constant_module: Some(constant_module),
+    ..ModuleDef::EMPTY
+};
+
+#[cfg(test)]
+mod tests;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::modules::helpers::test_support::*;
 
 fn strings(list: i64) -> Vec<&'static str> {
     value::as_list(list)
@@ -72,4 +73,48 @@ fn unknown_names_raise_attribute_error() {
     constant("missing");
     assert!(exc::pending());
     exc::clear();
+}
+
+#[test]
+fn future_and_types_are_reachable() {
+    exc::init();
+    // CPython exposes every feature as a `__future__._Feature` instance
+    // (never a boolean); the record's `compiler_flag` identifies it.
+    for (name, flag) in [
+        ("annotations", 0x1000000),
+        ("generator_stop", 0x800000),
+        ("division", 0x20000),
+        ("absolute_import", 0x40000),
+        ("print_function", 0x100000),
+        ("unicode_literals", 0x200000),
+    ] {
+        let feature = get("__future__", name);
+        assert!(!exc::pending(), "{name}");
+        assert_eq!(
+            value::instance_class_name(feature),
+            Some("_Feature"),
+            "{name} must be a _Feature instance"
+        );
+        assert_eq!(
+            value::instance_attr(feature, "compiler_flag"),
+            Some(int(flag)),
+            "{name} compiler_flag"
+        );
+    }
+    // `barry_as_FLUFL` is a feature record too, not `False`.
+    assert_eq!(
+        value::instance_class_name(get("__future__", "barry_as_FLUFL")),
+        Some("_Feature")
+    );
+
+    let class = value::as_class(get("types", "TracebackType")).expect("class value");
+    assert_eq!(class.name, "TracebackType");
+
+    let mapping = value::dict_new(vec![(string("a"), int(1))]);
+    let namespace = call("types", "SimpleNamespace", &[mapping]);
+    assert_eq!(
+        value::as_namespace(namespace).map(|pairs| pairs.len()),
+        Some(1)
+    );
+    assert!(!exc::pending());
 }

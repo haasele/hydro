@@ -122,6 +122,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use super::ModuleDef;
+use super::*;
+mod specs;
+use specs::function_spec;
 use crate::exc::{
     self, ATTRIBUTE_ERROR, CONNECTION_RESET_ERROR, EXCEPTION, OS_ERROR, TYPE_ERROR, VALUE_ERROR,
 };
@@ -5496,6 +5499,588 @@ fn https_connection_class() -> i64 {
     )
 }
 
+// `http.HTTPStatus`
+//
+// `http/__init__.py` defines an `IntEnum`; the native `http` module has no
+// Python source, so the status class is built here as a real `int` subclass
+// whose members carry CPython's names, phrases and descriptions. Enum-style
+// lookups (`HTTPStatus(404)`) and attributes keep working through the class
+// and member state.
+
+const HTTP_STATUSES: [(&str, i64, &str, &str); 66] = [
+    (
+        "CONTINUE",
+        100,
+        "Continue",
+        "Request received, please continue",
+    ),
+    (
+        "SWITCHING_PROTOCOLS",
+        101,
+        "Switching Protocols",
+        "Switching to new protocol; obey Upgrade header",
+    ),
+    (
+        "PROCESSING",
+        102,
+        "Processing",
+        "Server is processing the request",
+    ),
+    (
+        "EARLY_HINTS",
+        103,
+        "Early Hints",
+        "Headers sent to prepare for the response",
+    ),
+    ("OK", 200, "OK", "Request fulfilled, document follows"),
+    ("CREATED", 201, "Created", "Document created, URL follows"),
+    (
+        "ACCEPTED",
+        202,
+        "Accepted",
+        "Request accepted, processing continues off-line",
+    ),
+    (
+        "NON_AUTHORITATIVE_INFORMATION",
+        203,
+        "Non-Authoritative Information",
+        "Request fulfilled from cache",
+    ),
+    (
+        "NO_CONTENT",
+        204,
+        "No Content",
+        "Request fulfilled, nothing follows",
+    ),
+    (
+        "RESET_CONTENT",
+        205,
+        "Reset Content",
+        "Clear input form for further input",
+    ),
+    (
+        "PARTIAL_CONTENT",
+        206,
+        "Partial Content",
+        "Partial content follows",
+    ),
+    (
+        "MULTI_STATUS",
+        207,
+        "Multi-Status",
+        "Response contains multiple statuses in the body",
+    ),
+    (
+        "ALREADY_REPORTED",
+        208,
+        "Already Reported",
+        "Operation has already been reported",
+    ),
+    (
+        "IM_USED",
+        226,
+        "IM Used",
+        "Request completed using instance manipulations",
+    ),
+    (
+        "MULTIPLE_CHOICES",
+        300,
+        "Multiple Choices",
+        "Object has several resources -- see URI list",
+    ),
+    (
+        "MOVED_PERMANENTLY",
+        301,
+        "Moved Permanently",
+        "Object moved permanently -- see URI list",
+    ),
+    (
+        "FOUND",
+        302,
+        "Found",
+        "Object moved temporarily -- see URI list",
+    ),
+    (
+        "SEE_OTHER",
+        303,
+        "See Other",
+        "Object moved -- see Method and URL list",
+    ),
+    (
+        "NOT_MODIFIED",
+        304,
+        "Not Modified",
+        "Document has not changed since given time",
+    ),
+    (
+        "USE_PROXY",
+        305,
+        "Use Proxy",
+        "You must use proxy specified in Location to access this resource",
+    ),
+    (
+        "TEMPORARY_REDIRECT",
+        307,
+        "Temporary Redirect",
+        "Object moved temporarily -- see URI list",
+    ),
+    (
+        "PERMANENT_REDIRECT",
+        308,
+        "Permanent Redirect",
+        "Object moved permanently -- see URI list",
+    ),
+    (
+        "BAD_REQUEST",
+        400,
+        "Bad Request",
+        "Bad request syntax or unsupported method",
+    ),
+    (
+        "UNAUTHORIZED",
+        401,
+        "Unauthorized",
+        "No permission -- see authorization schemes",
+    ),
+    (
+        "PAYMENT_REQUIRED",
+        402,
+        "Payment Required",
+        "No payment -- see charging schemes",
+    ),
+    (
+        "FORBIDDEN",
+        403,
+        "Forbidden",
+        "Request forbidden -- authorization will not help",
+    ),
+    (
+        "NOT_FOUND",
+        404,
+        "Not Found",
+        "Nothing matches the given URI",
+    ),
+    (
+        "METHOD_NOT_ALLOWED",
+        405,
+        "Method Not Allowed",
+        "Specified method is invalid for this resource",
+    ),
+    (
+        "NOT_ACCEPTABLE",
+        406,
+        "Not Acceptable",
+        "URI not available in preferred format",
+    ),
+    (
+        "PROXY_AUTHENTICATION_REQUIRED",
+        407,
+        "Proxy Authentication Required",
+        "You must authenticate with this proxy before proceeding",
+    ),
+    (
+        "REQUEST_TIMEOUT",
+        408,
+        "Request Timeout",
+        "Request timed out; try again later",
+    ),
+    ("CONFLICT", 409, "Conflict", "Request conflict"),
+    (
+        "GONE",
+        410,
+        "Gone",
+        "URI no longer exists and has been permanently removed",
+    ),
+    (
+        "LENGTH_REQUIRED",
+        411,
+        "Length Required",
+        "Client must specify Content-Length",
+    ),
+    (
+        "PRECONDITION_FAILED",
+        412,
+        "Precondition Failed",
+        "Precondition in headers is false",
+    ),
+    (
+        "CONTENT_TOO_LARGE",
+        413,
+        "Content Too Large",
+        "Content is too large",
+    ),
+    (
+        "REQUEST_ENTITY_TOO_LARGE",
+        413,
+        "Content Too Large",
+        "Content is too large",
+    ),
+    ("URI_TOO_LONG", 414, "URI Too Long", "URI is too long"),
+    (
+        "REQUEST_URI_TOO_LONG",
+        414,
+        "URI Too Long",
+        "URI is too long",
+    ),
+    (
+        "UNSUPPORTED_MEDIA_TYPE",
+        415,
+        "Unsupported Media Type",
+        "Entity body in unsupported format",
+    ),
+    (
+        "RANGE_NOT_SATISFIABLE",
+        416,
+        "Range Not Satisfiable",
+        "Cannot satisfy request range",
+    ),
+    (
+        "REQUESTED_RANGE_NOT_SATISFIABLE",
+        416,
+        "Range Not Satisfiable",
+        "Cannot satisfy request range",
+    ),
+    (
+        "EXPECTATION_FAILED",
+        417,
+        "Expectation Failed",
+        "Expect condition could not be satisfied",
+    ),
+    (
+        "IM_A_TEAPOT",
+        418,
+        "I'm a Teapot",
+        "Server refuses to brew coffee because it is a teapot",
+    ),
+    (
+        "MISDIRECTED_REQUEST",
+        421,
+        "Misdirected Request",
+        "Server is not able to produce a response",
+    ),
+    (
+        "UNPROCESSABLE_CONTENT",
+        422,
+        "Unprocessable Content",
+        "Server is not able to process the contained instructions",
+    ),
+    (
+        "UNPROCESSABLE_ENTITY",
+        422,
+        "Unprocessable Content",
+        "Server is not able to process the contained instructions",
+    ),
+    ("LOCKED", 423, "Locked", "Resource of a method is locked"),
+    (
+        "FAILED_DEPENDENCY",
+        424,
+        "Failed Dependency",
+        "Dependent action of the request failed",
+    ),
+    (
+        "TOO_EARLY",
+        425,
+        "Too Early",
+        "Server refuses to process a request that might be replayed",
+    ),
+    (
+        "UPGRADE_REQUIRED",
+        426,
+        "Upgrade Required",
+        "Server refuses to perform the request using the current protocol",
+    ),
+    (
+        "PRECONDITION_REQUIRED",
+        428,
+        "Precondition Required",
+        "The origin server requires the request to be conditional",
+    ),
+    (
+        "TOO_MANY_REQUESTS",
+        429,
+        "Too Many Requests",
+        "The user has sent too many requests in a given amount of time (\"rate limiting\")",
+    ),
+    (
+        "REQUEST_HEADER_FIELDS_TOO_LARGE",
+        431,
+        "Request Header Fields Too Large",
+        "The server is unwilling to process the request because its header fields are too large",
+    ),
+    (
+        "UNAVAILABLE_FOR_LEGAL_REASONS",
+        451,
+        "Unavailable For Legal Reasons",
+        "The server is denying access to the resource as a consequence of a legal demand",
+    ),
+    (
+        "INTERNAL_SERVER_ERROR",
+        500,
+        "Internal Server Error",
+        "Server got itself in trouble",
+    ),
+    (
+        "NOT_IMPLEMENTED",
+        501,
+        "Not Implemented",
+        "Server does not support this operation",
+    ),
+    (
+        "BAD_GATEWAY",
+        502,
+        "Bad Gateway",
+        "Invalid responses from another server/proxy",
+    ),
+    (
+        "SERVICE_UNAVAILABLE",
+        503,
+        "Service Unavailable",
+        "The server cannot process the request due to a high load",
+    ),
+    (
+        "GATEWAY_TIMEOUT",
+        504,
+        "Gateway Timeout",
+        "The gateway server did not receive a timely response",
+    ),
+    (
+        "HTTP_VERSION_NOT_SUPPORTED",
+        505,
+        "HTTP Version Not Supported",
+        "Cannot fulfill request",
+    ),
+    (
+        "VARIANT_ALSO_NEGOTIATES",
+        506,
+        "Variant Also Negotiates",
+        "Server has an internal configuration error",
+    ),
+    (
+        "INSUFFICIENT_STORAGE",
+        507,
+        "Insufficient Storage",
+        "Server is not able to store the representation",
+    ),
+    (
+        "LOOP_DETECTED",
+        508,
+        "Loop Detected",
+        "Server encountered an infinite loop while processing a request",
+    ),
+    (
+        "NOT_EXTENDED",
+        510,
+        "Not Extended",
+        "Request does not meet the resource access policy",
+    ),
+    (
+        "NETWORK_AUTHENTICATION_REQUIRED",
+        511,
+        "Network Authentication Required",
+        "The client needs to authenticate to gain network access",
+    ),
+];
+
+fn http_status_class() -> i64 {
+    const KEY: &str = "http.HTTPStatus.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    // `__init__` fills the member metadata; the range predicates are
+    // properties, like CPython's `@property` accessors.
+    let mut methods: Vec<(String, i64, hydro_ir::MethodKind)> = vec![
+        (
+            "__init__".to_string(),
+            value::native_function_new("http", "HTTPStatus.__init__", 2),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__repr__".to_string(),
+            value::native_function_new("http", "HTTPStatus.__repr__", 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__str__".to_string(),
+            value::native_function_new("http", "HTTPStatus.__str__", 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+    ];
+    for (name, native) in [
+        ("is_informational", "HTTPStatus.is_informational"),
+        ("is_success", "HTTPStatus.is_success"),
+        ("is_redirection", "HTTPStatus.is_redirection"),
+        ("is_client_error", "HTTPStatus.is_client_error"),
+        ("is_server_error", "HTTPStatus.is_server_error"),
+    ] {
+        methods.push((
+            name.to_string(),
+            value::native_function_new("http", native, 1),
+            hydro_ir::MethodKind::Property,
+        ));
+    }
+    let class = value::class_new_full(
+        "HTTPStatus".to_string(),
+        value::native_class("int"),
+        methods,
+        Vec::new(),
+    );
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    let members = value::dict_new(Vec::new());
+    let value_map = value::dict_new(Vec::new());
+    let member_names = value::list_new(Vec::new());
+    let roots = heap::root_values(&[members, value_map, member_names]);
+    for (name, code, phrase, description) in HTTP_STATUSES {
+        let number = encode_int(code);
+        let number_roots = heap::root_values(&[number]);
+        let member = crate::core::builtins::scalar_instance_new(
+            class,
+            1,
+            std::slice::from_ref(&number).as_ptr(),
+        )
+        .unwrap_or(NONE);
+        let member_roots = heap::root_values(&[member]);
+        value::instance_setattr(
+            member,
+            "name".to_string(),
+            value::str_alloc(name.to_string()),
+        );
+        value::instance_setattr(
+            member,
+            "_name_".to_string(),
+            value::str_alloc(name.to_string()),
+        );
+        value::instance_setattr(member, "value".to_string(), number);
+        value::instance_setattr(member, "_value_".to_string(), number);
+        value::instance_setattr(
+            member,
+            "phrase".to_string(),
+            value::str_alloc(phrase.to_string()),
+        );
+        value::instance_setattr(
+            member,
+            "description".to_string(),
+            value::str_alloc(description.to_string()),
+        );
+        value::class_set_attr(class, name.to_string(), member);
+        let key = value::str_alloc(name.to_string());
+        let key_roots = heap::root_values(&[key]);
+        container::dict_set(members, key, member);
+        heap::release_roots(key_roots);
+        let present = value::as_dict(value_map)
+            .is_some_and(|pairs| pairs.iter().any(|(existing, _)| *existing == number));
+        if !present {
+            let value_key = encode_int(code);
+            let key_roots = heap::root_values(&[value_key]);
+            container::dict_set(value_map, value_key, member);
+            heap::release_roots(key_roots);
+        }
+        let name_value = value::str_alloc(name.to_string());
+        let name_roots = heap::root_values(&[name_value]);
+        container::list_append(member_names, name_value);
+        heap::release_roots(name_roots);
+        heap::release_roots(member_roots);
+        heap::release_roots(number_roots);
+    }
+    value::class_set_attr(class, "__members__".to_string(), members);
+    value::class_set_attr(class, "_member_map_".to_string(), members);
+    value::class_set_attr(class, "_value2member_map_".to_string(), value_map);
+    value::class_set_attr(class, "_member_names_".to_string(), member_names);
+    value::class_set_attr(
+        class,
+        "__module__".to_string(),
+        value::str_alloc("http".to_string()),
+    );
+    value::class_set_attr(
+        class,
+        "__qualname__".to_string(),
+        value::str_alloc("HTTPStatus".to_string()),
+    );
+    globals::registry_set(KEY, class);
+    heap::release_roots(roots);
+    heap::release_roots(class_roots);
+    class
+}
+
+fn http_status_call(function: &str, args: &[i64]) -> Option<i64> {
+    let member_value = args.first().copied().unwrap_or(NONE);
+    // `scalar_payload` returns the *tagged* immediate of an int subclass;
+    // formatting it directly would print `200 << 3`. `as_integer` unwraps the
+    // scalar payload to the Python integer, which is what IntEnum renders.
+    let code = value::as_integer(member_value)
+        .or_else(|| value::instance_attr(member_value, "_value_").and_then(value::as_integer))
+        .or_else(|| value::scalar_payload(member_value).and_then(value::as_integer));
+    Some(match function {
+        "HTTPStatus.__init__" => {
+            let given = args.get(1).copied().unwrap_or(NONE);
+            let code = value::as_integer(given)
+                .unwrap_or_else(|| value::scalar_payload(member_value).unwrap_or_default());
+            http_status_populate(member_value, code);
+            NONE
+        }
+        "HTTPStatus.__repr__" => {
+            // Aliases share the canonical member's repr in CPython, so the
+            // first table entry with this code supplies the display name.
+            let name = code
+                .and_then(|code| {
+                    HTTP_STATUSES
+                        .iter()
+                        .find(|(_, status, _, _)| *status == code)
+                        .map(|(name, _, _, _)| *name)
+                })
+                .map(str::to_string)
+                .or_else(|| {
+                    value::instance_attr(member_value, "name")
+                        .and_then(value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "HTTPStatus".to_string());
+            value::str_alloc(format!("<HTTPStatus.{name}: {}>", code.unwrap_or_default()))
+        }
+        "HTTPStatus.__str__" => value::str_alloc(format!("{}", code.unwrap_or_default())),
+        "HTTPStatus.is_informational" => value::bool_value(range(code, 100, 199)),
+        "HTTPStatus.is_success" => value::bool_value(range(code, 200, 299)),
+        "HTTPStatus.is_redirection" => value::bool_value(range(code, 300, 399)),
+        "HTTPStatus.is_client_error" => value::bool_value(range(code, 400, 499)),
+        "HTTPStatus.is_server_error" => value::bool_value(range(code, 500, 599)),
+        _ => return None,
+    })
+}
+
+fn http_status_populate(member: i64, code: i64) {
+    let Some((name, _, phrase, description)) = HTTP_STATUSES
+        .iter()
+        .find(|(_, status, _, _)| *status == code)
+        .copied()
+    else {
+        return;
+    };
+    let number = encode_int(code);
+    let roots = heap::root_values(&[member, number]);
+    value::instance_setattr(
+        member,
+        "name".to_string(),
+        value::str_alloc(name.to_string()),
+    );
+    value::instance_setattr(
+        member,
+        "_name_".to_string(),
+        value::str_alloc(name.to_string()),
+    );
+    value::instance_setattr(member, "value".to_string(), number);
+    value::instance_setattr(member, "_value_".to_string(), number);
+    value::instance_setattr(
+        member,
+        "phrase".to_string(),
+        value::str_alloc(phrase.to_string()),
+    );
+    value::instance_setattr(
+        member,
+        "description".to_string(),
+        value::str_alloc(description.to_string()),
+    );
+    heap::release_roots(roots);
+}
+
 /// Module-aware positional dispatch for `http` and `http.client`.
 fn call_module(module: &str, function: &str, args: &[i64]) -> i64 {
     match module {
@@ -5506,7 +6091,7 @@ fn call_module(module: &str, function: &str, args: &[i64]) -> i64 {
             "_create_https_context" => call("client_create_https_context", args),
             _ => crate::modules::missing_attribute("http.client", function),
         },
-        "http" => match crate::modules::http_status_call(function, args) {
+        "http" => match http_status_call(function, args) {
             Some(result) => result,
             None => call(function, args),
         },
@@ -5552,7 +6137,7 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
 /// return, so the ordinary missing-attribute path applies.
 fn getattr_module(module: &str, name: &str) -> Option<i64> {
     match (module, name) {
-        ("http", "HTTPStatus") => Some(crate::modules::http_status_class()),
+        ("http", "HTTPStatus") => Some(http_status_class()),
         ("http", "cookies" | "cookiejar") => {
             let full = format!("http.{name}");
             if let Some(loaded) = crate::modules::registry_lookup(&full) {
@@ -5574,6 +6159,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw_module: Some(call_kw_module),
     constant_module: Some(constant_module),
     getattr_module: Some(getattr_module),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

@@ -1,6 +1,13 @@
 use super::*;
+use crate::modules::helpers::test_support::*;
+use crate::modules::helpers::test_support::call as test_call;
 use crate::exc::MODULE_NOT_FOUND_ERROR;
 use crate::value::{as_dict, as_module, as_namespace, encode_int, str_alloc};
+
+/// Existing tests exercise this module's positional dispatcher directly.
+fn call(function: &str, args: &[i64]) -> i64 {
+    super::call(function, args)
+}
 
 fn text(s: &str) -> i64 {
     str_alloc(s.to_string())
@@ -445,4 +452,299 @@ fn run_module_redirects_packages_to_main() {
 
     crate::core::globals::reset();
     exc::init();
+}
+
+#[test]
+fn importlib_and_fractions_are_reachable() {
+    exc::init();
+    let table = test_call(
+        "importlib",
+        "import_module",
+        &[string("rich._unicode_data")],
+    );
+    assert!(value::as_namespace(table).is_some());
+    let math = test_call("importlib", "import_module", &[string("math")]);
+    assert_eq!(
+        value::as_module(math).map(|module| module.name()),
+        Some("math")
+    );
+    assert_eq!(
+        value::as_float(test_call("fractions", "Fraction", &[int(1), int(4)])),
+        Some(0.25)
+    );
+    assert!(!exc::pending());
+}
+
+#[test]
+fn frozen_importlib_gcd_import_resolves_absolute_and_relative_names() {
+    exc::init();
+    let math = test_call("_frozen_importlib", "_gcd_import", &[string("math")]);
+    assert_eq!(
+        value::as_module(math).map(|module| module.name()),
+        Some("math")
+    );
+    // A non-zero level resolves against the package; an empty relative
+    // name resolves to the package itself, and the entry module always
+    // exists, so this needs no registry fixture.
+    let main = test_call(
+        "_frozen_importlib",
+        "_gcd_import",
+        &[string(""), string("__main__"), int(1)],
+    );
+    assert_eq!(
+        value::as_module(main).map(|module| module.name()),
+        Some("__main__")
+    );
+    assert!(!exc::pending());
+
+    // `_sanity_check` errors.
+    exc::init();
+    assert_eq!(
+        test_call("_frozen_importlib", "_gcd_import", &[string("")]),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    exc::clear();
+
+    assert_eq!(
+        test_call(
+            "_frozen_importlib",
+            "_gcd_import",
+            &[string("math"), NONE, int(-1)]
+        ),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    exc::clear();
+
+    assert_eq!(
+        test_call(
+            "_frozen_importlib",
+            "_gcd_import",
+            &[string("math"), NONE, int(1)]
+        ),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert_eq!(message(), "__package__ not set to a string");
+    exc::clear();
+
+    // More levels than the package has segments.
+    assert_eq!(
+        test_call(
+            "_frozen_importlib",
+            "_gcd_import",
+            &[string(""), string("__main__"), int(2)]
+        ),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), IMPORT_ERROR as i64);
+    exc::clear();
+}
+
+#[test]
+fn importlib_submodules_resolve_to_native_modules() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    globals::reset();
+    exc::init();
+    for name in [
+        "importlib.util",
+        "importlib.machinery",
+        "importlib.metadata",
+        "importlib.resources",
+    ] {
+        let module = test_call("importlib", "import_module", &[string(name)]);
+        assert_eq!(
+            value::as_module(module).map(|module| module.name()),
+            Some(name),
+            "{name}"
+        );
+        // Importing the CPython package would surface its files as origin.
+        let spec = get(name, "__spec__");
+        assert_eq!(
+            value::instance_attr(spec, "origin"),
+            Some(NONE),
+            "{name} must be native, not a package file"
+        );
+        assert_eq!(value::as_str(get(name, "__name__")), Some(name));
+        assert_eq!(
+            get(name, "__loader__"),
+            get("importlib.machinery", "BuiltinImporter")
+        );
+        assert!(!exc::pending(), "{name}");
+    }
+
+    // `importlib.util` and friends are attributes of the parent module.
+    for short in ["util", "machinery", "metadata", "resources"] {
+        let expected = format!("importlib.{short}");
+        let module = get("importlib", short);
+        assert_eq!(
+            value::as_module(module).map(|module| module.name()),
+            Some(expected.as_str()),
+            "{expected}"
+        );
+        assert_eq!(Some(module), crate::modules::registry_lookup(&expected));
+    }
+    assert_eq!(
+        value::as_str(get("importlib", "__package__")),
+        Some("importlib")
+    );
+    assert_eq!(
+        value::as_str(get("importlib.util", "__package__")),
+        Some("importlib")
+    );
+}
+
+
+#[test]
+fn importlib_decode_source_honours_bom_cookies_and_errors() {
+    exc::init();
+    let bytes = |data: &[u8]| value::bytes_new(data.to_vec());
+
+    let plain = test_call("importlib.util", "decode_source", &[bytes(b"x = 1\n")]);
+    assert!(!exc::pending());
+    assert_eq!(value::as_str(plain), Some("x = 1\n"));
+
+    // A UTF-8 BOM is stripped before decoding.
+    let bom = test_call(
+        "importlib.util",
+        "decode_source",
+        &[bytes(b"\xef\xbb\xbfx = 1\n")],
+    );
+    assert_eq!(value::as_str(bom), Some("x = 1\n"));
+
+    // Universal newlines are translated.
+    let newlines = test_call("importlib.util", "decode_source", &[bytes(b"a\r\nb\rc\n")]);
+    assert_eq!(value::as_str(newlines), Some("a\nb\nc\n"));
+
+    // A coding cookie on the first or second line selects the codec.
+    let latin1 = test_call(
+        "importlib.util",
+        "decode_source",
+        &[bytes(b"# -*- coding: latin-1 -*-\nname = '\xe9'\n")],
+    );
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(latin1),
+        Some("# -*- coding: latin-1 -*-\nname = '\u{e9}'\n")
+    );
+    let second_line = test_call(
+        "importlib.util",
+        "decode_source",
+        &[bytes(b"# comment\n# coding: iso-8859-1\nname = '\xe9'\n")],
+    );
+    assert!(
+        value::as_str(second_line).is_some_and(|text| text.ends_with("'\u{e9}'\n")),
+        "{second_line:?}"
+    );
+
+    // Unknown codecs are a SyntaxError; bad data is a UnicodeDecodeError.
+    assert_eq!(
+        test_call(
+            "importlib.util",
+            "decode_source",
+            &[bytes(b"# coding: klingon\n")]
+        ),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), i64::from(crate::exc::SYNTAX_ERROR));
+    assert_eq!(message(), "unknown encoding: klingon");
+
+    // A BOM contradicting the cookie is rejected, like tokenize.
+    exc::init();
+    assert_eq!(
+        test_call(
+            "importlib.util",
+            "decode_source",
+            &[bytes(b"\xef\xbb\xbf# coding: latin-1\n")]
+        ),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), i64::from(crate::exc::SYNTAX_ERROR));
+    assert_eq!(message(), "encoding problem: utf-8");
+
+    // Invalid UTF-8 data raises the codec error.
+    exc::init();
+    assert_eq!(
+        test_call("importlib.util", "decode_source", &[bytes(b"\xff")]),
+        NONE
+    );
+    assert_eq!(
+        exc::pending_tag(),
+        i64::from(crate::exc::UNICODE_DECODE_ERROR)
+    );
+
+    // A decodable cookie line followed by invalid UTF-8 propagates the
+    // codec error.
+    exc::init();
+    assert_eq!(
+        test_call(
+            "importlib.util",
+            "decode_source",
+            &[bytes(b"# coding: utf-8\n\xff\n")]
+        ),
+        NONE
+    );
+    assert_eq!(
+        exc::pending_tag(),
+        i64::from(crate::exc::UNICODE_DECODE_ERROR)
+    );
+    assert!(
+        message().contains("'utf-8' codec can't decode byte 0xff"),
+        "{}",
+        message()
+    );
+}
+
+#[test]
+fn importlib_frozen_surface_and_textwrap_keywords_are_wired() {
+    exc::init();
+    // `sys.path_hooks` is a real, identity-stable empty list.
+    let hooks = get("sys", "path_hooks");
+    assert!(value::as_list(hooks).is_some());
+    assert!(value::as_list(hooks).expect("list").is_empty());
+    assert_eq!(get("sys", "path_hooks"), hooks);
+
+    // `importlib._bootstrap` is a module-like value.
+    let bootstrap = get("importlib", "_bootstrap");
+    assert_eq!(
+        value::as_module(bootstrap).map(|module| module.name()),
+        Some("importlib._bootstrap")
+    );
+    assert_eq!(get("importlib", "_bootstrap"), bootstrap);
+
+    // Machinery loader/finder classes and the zip cache resolve, also
+    // through the accelerator alias spellings.
+    for name in ["PathFinder", "FileFinder", "SourcelessFileLoader"] {
+        assert!(
+            value::as_class(get("importlib.machinery", name)).is_some(),
+            "{name}"
+        );
+    }
+    let cache = get("importlib.machinery", "_zip_directory_cache");
+    assert!(value::as_dict(cache).is_some());
+    assert_eq!(
+        get("_frozen_importlib_external", "_zip_directory_cache"),
+        cache
+    );
+
+    // `textwrap` accepts the wrapper keywords through dispatch_kw.
+    let text = string("one two three four five");
+    let keyword_call = call_kw("textwrap", "wrap", &[text], &[("width", int(10))]);
+    let positional = test_call("textwrap", "wrap", &[text, int(10)]);
+    assert_eq!(
+        value::repr(keyword_call),
+        value::repr(positional),
+        "keyword and positional wrap differ"
+    );
+
+    // `runpy` calls reach the importlib runner (missing module surfaces as
+    // an import failure, not an AttributeError for the function name).
+    let _ = test_call(
+        "runpy",
+        "run_module",
+        &[string("hydro_no_such_runpy_module")],
+    );
+    assert!(exc::pending());
+    exc::clear();
 }

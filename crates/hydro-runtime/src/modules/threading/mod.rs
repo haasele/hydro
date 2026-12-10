@@ -1,0 +1,1234 @@
+//! `threading`: threads, locks, barriers, semaphores and introspection.
+
+use super::ModuleDef;
+use super::*;
+
+pub(crate) static THREAD_STACK_SIZE: AtomicI64 = AtomicI64::new(0);
+
+/// Smallest stack size `threading.stack_size` accepts. `PTHREAD_STACK_MIN` is
+/// lower on Linux, but CPython documents 32 KiB as the smallest value that
+/// leaves room for the interpreter itself.
+const MIN_THREAD_STACK_SIZE: i64 = 32768;
+
+/// `threading.stack_size([size])`: read or set the stack size for new threads.
+///
+/// With no argument it returns the current setting (`0` = platform default).
+/// With one it validates the value — `0` or at least 32 KiB, CPython's rule —
+/// stores it, and returns the previous setting. [`spawn_thread`] passes the
+/// value to `std::thread::Builder::stack_size`, so the setting really applies
+/// to threads created afterwards.
+fn threading_stack_size(args: &[i64]) -> i64 {
+    let current = THREAD_STACK_SIZE.load(Ordering::Acquire);
+    let Some(&argument) = args.first() else {
+        return encode_int(current);
+    };
+    let Some(number) = value::to_bigint(argument) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "'{}' object cannot be interpreted as an integer",
+                value::type_name(argument)
+            ),
+        );
+    };
+    let Some(size) = number.to_i64() else {
+        return exc::raise_with_message(OVERFLOW_ERROR, "Python int too large to convert to C int");
+    };
+    if size < 0 || (size != 0 && size < MIN_THREAD_STACK_SIZE) {
+        return exc::raise_with_message(VALUE_ERROR, "size must be positive");
+    }
+    THREAD_STACK_SIZE.store(size, Ordering::Release);
+    encode_int(current)
+}
+
+fn threading_call(function: &str, args: &[i64]) -> i64 {
+    match function {
+        "stack_size" => threading_stack_size(args),
+        "Thread" => {
+            let target_arg = crate::modules::_thread::optional(args, 0);
+            // `Thread()` (or an explicit `target=None`) runs an empty body,
+            // exactly like CPython's default `run`.
+            let mut target = if target_arg == NONE {
+                value::native_function_new("threading", "_thread_noop", 0)
+            } else {
+                match crate::modules::_thread::callable_argument("Thread()", target_arg) {
+                    Ok(target) => target,
+                    Err(err) => return err,
+                }
+            };
+            let argv = match crate::modules::_thread::argument_sequence("Thread()", crate::modules::_thread::optional(args, 1)) {
+                Ok(argv) => argv,
+                Err(err) => return err,
+            };
+            let name = match crate::modules::_thread::thread_name(
+                "Thread()",
+                crate::modules::_thread::optional(args, 2),
+                "Thread",
+                crate::modules::_thread::default_thread_counter(),
+            ) {
+                Ok(name) => name,
+                Err(err) => return err,
+            };
+            // `daemon=None` inherits `current_thread().daemon`, exactly like
+            // `Thread.__init__`; any other value is stored as a bool.
+            let daemon = match crate::modules::_thread::optional(args, 3) {
+                NONE => current_thread_daemon(),
+                flag => value::truthy(flag),
+            };
+            // `kwargs` binds by name and is merged onto the target call:
+            // binding it as a partial keeps the native thread's positional
+            // argument list and makes `target(*args, **kwargs)` exact.
+            let kwargs_arg = crate::modules::_thread::optional(args, 4);
+            if kwargs_arg != NONE {
+                let Some(pairs) = value::as_dict(kwargs_arg) else {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "Thread() argument 'kwargs' must be a dict, not {}",
+                            value::type_name(kwargs_arg)
+                        ),
+                    );
+                };
+                let mut keywords = Vec::with_capacity(pairs.len());
+                for &(key, item) in pairs {
+                    let Some(keyword) = value::as_str(key) else {
+                        return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+                    };
+                    keywords.push((keyword.to_string(), item));
+                }
+                let mut roots_source = Vec::with_capacity(2 + keywords.len());
+                roots_source.push(target);
+                roots_source.push(kwargs_arg);
+                roots_source.extend(keywords.iter().map(|(_, item)| *item));
+                let roots = heap::root_values(&roots_source);
+                target = value::partial_new_with_keywords(target, Vec::new(), keywords);
+                heap::release_roots(roots);
+            }
+            value::thread_new_with_daemon(target, argv, name, daemon)
+        }
+        "Lock" => value::lock_new(),
+        "RLock" => value::lock_new_reentrant(),
+        "Event" | "Condition" => value::event_new(),
+        // `Semaphore`/`BoundedSemaphore` are class values (see
+        // `semaphore_class`), so a module call constructs through the class
+        // and runs the native `__init__`.
+        "Semaphore" => crate::builtins::call(semaphore_class(false), args.len(), args.as_ptr()),
+        "BoundedSemaphore" => {
+            crate::builtins::call(semaphore_class(true), args.len(), args.as_ptr())
+        }
+        "_semaphore_init" => semaphore_init(args, false),
+        "_semaphore_bounded_init" => semaphore_init(args, true),
+        "_semaphore_acquire" => semaphore_acquire(args),
+        "_semaphore_release" => semaphore_release(args),
+        "_semaphore_enter" => semaphore_enter(args),
+        "_semaphore_exit" => semaphore_exit(args),
+        "_semaphore_value" => semaphore_value(args),
+        "_semaphore_initial" => semaphore_initial(args),
+        "_semaphore_repr" => semaphore_repr(args),
+        "_thread_noop" => NONE,
+        "excepthook" | "__excepthook__" => threading_excepthook(args),
+        // `Barrier` is a class value (see `barrier_class`), so a module call
+        // constructs through the class and runs the native `__init__`.
+        "Barrier" => crate::builtins::call(barrier_class(), args.len(), args.as_ptr()),
+        "_barrier_init" => barrier_init(args),
+        "_barrier_wait" => barrier_wait(args),
+        "_barrier_reset" => barrier_reset(args),
+        "_barrier_abort" => barrier_abort(args),
+        "_barrier_parties" => barrier_parties(args),
+        "_barrier_n_waiting" => barrier_n_waiting(args),
+        "_barrier_broken" => barrier_broken(args),
+        "get_ident" => encode_int(heap::current_thread_id()),
+        "current_thread" => threading_current_thread(),
+        "main_thread" => threading_thread_for_ident(1),
+        "active_count" => encode_int(heap::active_threads() as i64),
+        "_threadbase_init" => NONE,
+        "_threadbase_run" => NONE,
+        "_threadbase_start" => crate::modules::_thread::threadbase_start(args),
+        "_threadbase_join" => crate::modules::_thread::threadbase_join(args),
+        "_threadbase_is_alive" => crate::modules::_thread::threadbase_is_alive(args),
+        _ => missing_attribute("threading", function),
+    }
+}
+
+/// Serialises creation of the per-ident `Thread` objects.
+static THREAD_OBJECTS_LOCK: Mutex<()> = Mutex::new(());
+
+/// Returns (creating on first use) the `Thread` object registered for `ident`.
+///
+/// The object is a real native `threading.Thread` (its `ident` attribute is
+/// the requested id) and is cached in the rooted module registry, so repeated
+/// `current_thread()` calls in one thread return the same object. The main
+/// thread (id 1) is named `MainThread`, worker placeholders `Thread-<id>`.
+/// The daemon flag comes from the registry entry `spawn_thread` publishes, so
+/// `current_thread().daemon` matches the `Thread` object that was started.
+/// Limitation: a `threading.Thread` object started by user code is not the
+/// same object as its worker's placeholder, because the native `start` path
+/// lives in `core::methods` and does not hand the object to the child.
+fn threading_thread_for_ident(ident: i64) -> i64 {
+    let key = format!("threading.thread.{ident}");
+    let _guard = THREAD_OBJECTS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(thread) = globals::registry_get(&key) {
+        return thread;
+    }
+    let name = if ident == 1 {
+        "MainThread".to_string()
+    } else {
+        format!("Thread-{ident}")
+    };
+    let daemon = globals::registry_get(&format!("threading.daemon.{ident}")) == Some(TRUE);
+    let thread = value::thread_new_with_daemon(NONE, Vec::new(), name, daemon);
+    if let Some(state) = value::as_thread(thread) {
+        state.id.store(ident, Ordering::Release);
+    }
+    globals::registry_set(&key, thread);
+    thread
+}
+
+/// `Thread.daemon` inherited by a thread created with an omitted `daemon`
+/// argument: CPython's `Thread.__init__` copies `current_thread().daemon`.
+fn current_thread_daemon() -> bool {
+    let ident = heap::current_thread_id();
+    globals::registry_get(&format!("threading.daemon.{ident}")) == Some(TRUE)
+}
+
+/// `threading.current_thread()`: the `Thread` object for the running thread.
+fn threading_current_thread() -> i64 {
+    threading_thread_for_ident(heap::current_thread_id())
+}
+
+// threading.Barrier
+
+/// Mutable part of a barrier, protected by its mutex.
+///
+/// `state` mirrors CPython's `Barrier._state`: `0` filling, `1` draining,
+/// `-1` resetting and `-2` broken. Hydro adds `2` for "the release action is
+/// running": CPython holds the condition lock across the action, which a
+/// callback could not use to inspect the barrier, so the action runs outside
+/// the mutex while every waiter stays parked. `count` is the number of threads
+/// that have entered the current generation.
+struct BarrierInner {
+    state: i8,
+    count: usize,
+}
+
+/// Shared state of a `threading.Barrier`.
+///
+/// The state lives for as long as any thread can reach the barrier: methods
+/// clone the `Arc` out of the table before blocking, so a concurrent `reset`
+/// or `abort` never invalidates a waiter's state. Like `EventState`, the
+/// condition variable is independent of the heap, and waiters park for the
+/// collector through `blocking_enter`/`blocking_leave`.
+struct BarrierState {
+    parties: usize,
+    timeout: Option<Duration>,
+    inner: Mutex<BarrierInner>,
+    changed: Condvar,
+}
+
+impl BarrierState {
+    fn new(parties: usize, timeout: Option<Duration>) -> BarrierState {
+        BarrierState {
+            parties,
+            timeout,
+            inner: Mutex::new(BarrierInner { state: 0, count: 0 }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BarrierInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// CPython's `_exit`: the last leaver of a draining/resetting generation
+    /// returns the barrier to the filling state and wakes threads waiting in
+    /// `_enter`.
+    fn exit(&self, inner: &mut BarrierInner) {
+        if inner.count == 0 && (inner.state == -1 || inner.state == 1) {
+            inner.state = 0;
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// Identifier source for entries of [`barrier_table`]. Identifiers are never
+/// reused, so a table lookup can never observe the state of a dead barrier.
+fn barrier_ids() -> &'static AtomicU64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    &NEXT
+}
+
+/// Rust-side state of every live barrier, keyed by the id stored on the
+/// instance. Only plain data is held here (no Hydro values), so the map never
+/// needs collector tracing.
+///
+/// The collector has no finalizer hook for native state, so an entry outlives
+/// its Python instance; each is a few dozen bytes, and re-initialising an
+/// instance replaces its entry instead of adding another.
+fn barrier_table() -> &'static Mutex<HashMap<u64, Arc<BarrierState>>> {
+    static TABLE: LazyLock<Mutex<HashMap<u64, Arc<BarrierState>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &TABLE
+}
+
+/// Registers a fresh barrier state and returns its tagged id.
+fn barrier_register(state: BarrierState) -> i64 {
+    let id = barrier_ids().fetch_add(1, Ordering::Relaxed);
+    barrier_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, Arc::new(state));
+    encode_int(id as i64)
+}
+
+/// Looks up the state of `instance` from the id `__init__` stored on it.
+fn barrier_state(instance: i64) -> Option<Arc<BarrierState>> {
+    let id = value::as_integer(value::instance_attr(instance, "_hydro_barrier_id")?)?;
+    let id = u64::try_from(id).ok()?;
+    barrier_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&id)
+        .cloned()
+}
+
+/// Converts a Python timeout argument. `None` means "wait forever"; negative
+/// values are clamped to zero (CPython's `Condition.wait` treats them as an
+/// immediate expiration), and finite values are clamped so `Instant +
+/// Duration` cannot overflow.
+fn barrier_timeout(arg: i64) -> Result<Option<Duration>, i64> {
+    if arg == NONE {
+        return Ok(None);
+    }
+    let seconds =
+        value::as_float(arg).or_else(|| value::as_integer(arg).map(|number| number as f64));
+    let Some(seconds) = seconds else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "timeout must be a float or int, not {}",
+                value::type_name(arg)
+            ),
+        ));
+    };
+    let seconds = if seconds.is_nan() {
+        0.0
+    } else {
+        seconds.clamp(0.0, 10.0 * 365.0 * 86_400.0)
+    };
+    Ok(Some(Duration::from_secs_f64(seconds)))
+}
+
+/// The cached `threading.BrokenBarrierError` class.
+///
+/// It derives from the native `RuntimeError` class, so the frontend's
+/// `RuntimeError` approximation of user-class handlers matches, while
+/// `except threading.BrokenBarrierError` and `type()` observe the real class.
+fn broken_barrier_class() -> i64 {
+    const KEY: &str = "threading.BrokenBarrierError.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    // `exc::exception_class` keeps the base class rooted in its own cache.
+    let class = value::class_new(
+        "BrokenBarrierError".to_string(),
+        exc::exception_class(RUNTIME_ERROR),
+        Vec::new(),
+    );
+    let roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    heap::release_roots(roots);
+    class
+}
+
+/// Raises `threading.BrokenBarrierError`, preserving the Python class on the
+/// exception payload.
+fn raise_broken_barrier() -> i64 {
+    let instance = crate::builtins::call(broken_barrier_class(), 0, std::ptr::null());
+    if exc::pending() {
+        return instance;
+    }
+    exc::raise_value(instance)
+}
+
+fn barrier_native(name: &'static str, arity: usize) -> i64 {
+    value::native_function_new("threading", name, arity)
+}
+
+/// The cached `threading.Barrier` class.
+///
+/// The class carries the native methods plus the `parties`/`n_waiting`/
+/// `broken` properties, so `type(b)`, `isinstance(b, threading.Barrier)` and
+/// attribute reads behave like CPython. Construction runs the native
+/// `__init__`, which registers the barrier state.
+fn barrier_class() -> i64 {
+    const KEY: &str = "threading.Barrier.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let methods = vec![
+        (
+            "__init__".to_string(),
+            barrier_native("_barrier_init", 4),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "wait".to_string(),
+            barrier_native("_barrier_wait", 2),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "reset".to_string(),
+            barrier_native("_barrier_reset", 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "abort".to_string(),
+            barrier_native("_barrier_abort", 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+    ];
+    let parties_getter = barrier_native("_barrier_parties", 1);
+    let waiting_getter = barrier_native("_barrier_n_waiting", 1);
+    let broken_getter = barrier_native("_barrier_broken", 1);
+    // Every value created here lives on the Rust stack until the class is
+    // built, which the collector does not scan; root them across the
+    // allocations below.
+    let mut roots = Vec::with_capacity(methods.len() + 6);
+    roots.extend(methods.iter().map(|(_, function, _)| *function));
+    roots.extend_from_slice(&[parties_getter, waiting_getter, broken_getter]);
+    let function_roots = heap::root_values(&roots);
+    let attrs = vec![
+        (
+            "parties".to_string(),
+            value::property_new(parties_getter, NONE, NONE),
+        ),
+        (
+            "n_waiting".to_string(),
+            value::property_new(waiting_getter, NONE, NONE),
+        ),
+        (
+            "broken".to_string(),
+            value::property_new(broken_getter, NONE, NONE),
+        ),
+    ];
+    let descriptors: Vec<i64> = attrs.iter().map(|(_, descriptor)| *descriptor).collect();
+    let descriptor_roots = heap::root_values(&descriptors);
+    let class = value::class_new_full("Barrier".to_string(), NONE, methods, attrs);
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(descriptor_roots);
+    heap::release_roots(function_roots);
+    class
+}
+
+/// `Barrier.__init__(parties, action=None, timeout=None)`.
+fn barrier_init(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Barrier.__init__() missing self");
+    };
+    let parties = match args.get(1).copied().and_then(value::as_integer) {
+        Some(parties) if parties >= 1 => usize::try_from(parties).unwrap_or(usize::MAX),
+        Some(_) => {
+            return exc::raise_with_message(VALUE_ERROR, "parties must be >= 1");
+        }
+        None => {
+            return exc::raise_with_message(TYPE_ERROR, "Barrier() argument 1 must be an integer");
+        }
+    };
+    let action = crate::modules::_thread::optional(args, 2);
+    let timeout_arg = crate::modules::_thread::optional(args, 3);
+    let timeout = match barrier_timeout(timeout_arg) {
+        Ok(timeout) => timeout,
+        Err(err) => return err,
+    };
+    // Re-initialising an existing barrier discards its old state.
+    if let Some(old) = value::instance_attr(instance, "_hydro_barrier_id")
+        .and_then(value::as_integer)
+        .and_then(|old| u64::try_from(old).ok())
+    {
+        barrier_table()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&old);
+    }
+    let id = barrier_register(BarrierState::new(parties, timeout));
+    value::instance_setattr(instance, "_hydro_barrier_id".to_string(), id);
+    value::instance_setattr(instance, "_action".to_string(), action);
+    NONE
+}
+
+/// `Barrier.wait(timeout=None)`: blocks until `parties` threads arrive or the
+/// wait expires, returning this thread's arrival index (`0..parties-1`).
+fn barrier_wait(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Barrier.wait() missing self");
+    };
+    let Some(state) = barrier_state(instance) else {
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            "Barrier is not initialised: call Barrier(parties) first",
+        );
+    };
+    let timeout = match args.get(1).copied() {
+        None | Some(NONE) => state.timeout,
+        Some(arg) => match barrier_timeout(arg) {
+            Ok(timeout) => timeout,
+            Err(err) => return err,
+        },
+    };
+    // The state mutex/condition are outside the heap, and the thread parks for
+    // the collector while it may block. That bracket must not allocate, so the
+    // release action and the exception construction run after it ends.
+    heap::blocking_enter();
+    let step = barrier_wait_step(&state, timeout);
+    heap::blocking_leave();
+    match step {
+        BarrierStep::Released(index) => encode_int(index),
+        BarrierStep::Broken => raise_broken_barrier(),
+        BarrierStep::Trip(index) => {
+            let failure = barrier_run_action(instance);
+            heap::blocking_enter();
+            barrier_finish_release(&state, failure.is_some());
+            heap::blocking_leave();
+            match failure {
+                Some(result) => result,
+                None => encode_int(index),
+            }
+        }
+    }
+}
+
+/// Outcome of one non-allocating step of `Barrier.wait`.
+enum BarrierStep {
+    /// The generation released this thread; the value is its arrival index.
+    Released(i64),
+    /// The barrier is broken (or broke while this thread waited).
+    Broken,
+    /// This thread is the last arrival and must run the release action.
+    Trip(i64),
+}
+
+/// Waits for the generation while parked for the collector.
+///
+/// Every outcome is allocation-free: the caller leaves the parking bracket
+/// before running the action or raising `BrokenBarrierError`.
+fn barrier_wait_step(state: &BarrierState, timeout: Option<Duration>) -> BarrierStep {
+    let parties = state.parties;
+    let mut inner = state.lock();
+    // CPython's `_enter`: an in-flight generation drains (or resets) before a
+    // new arrival may join it. State `2` is Hydro's private "action running"
+    // marker (CPython instead holds the condition lock while it runs).
+    while inner.state == -1 || inner.state == 1 || inner.state == 2 {
+        inner = state
+            .changed
+            .wait(inner)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    if inner.state < 0 {
+        drop(inner);
+        return BarrierStep::Broken;
+    }
+    let index = inner.count;
+    inner.count += 1;
+    if index + 1 == parties {
+        // `_release`: the last arrival trips the generation. The action runs
+        // outside the barrier mutex (so a callback that inspects the barrier
+        // cannot deadlock) in the "action running" state, which keeps every
+        // waiter asleep until it finishes; an action that raises breaks the
+        // generation, exactly like CPython.
+        inner.state = 2;
+        drop(inner);
+        return BarrierStep::Trip(index as i64);
+    }
+    // `_wait`: sleep until the generation drains, breaks, or the timeout
+    // expires.
+    let mut timed_out = false;
+    match timeout {
+        None => {
+            while inner.state == 0 || inner.state == 2 {
+                inner = state
+                    .changed
+                    .wait(inner)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        Some(timeout) => {
+            // CPython applies the timeout to the wait phase, after `_enter`.
+            let deadline = Instant::now() + timeout;
+            while inner.state == 0 || inner.state == 2 {
+                // A release action that is still running is about to wake
+                // this waiter; CPython cannot time out while it holds the
+                // condition lock, so wait for it without the deadline.
+                if inner.state == 2 {
+                    inner = state
+                        .changed
+                        .wait(inner)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    break;
+                }
+                let (next, _) = state
+                    .changed
+                    .wait_timeout(inner, deadline - now)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                inner = next;
+            }
+        }
+    }
+    if timed_out {
+        // A waiter that gives up breaks the generation, exactly like CPython.
+        inner.state = -2;
+        inner.count = inner.count.saturating_sub(1);
+        state.changed.notify_all();
+        state.exit(&mut inner);
+        drop(inner);
+        return BarrierStep::Broken;
+    }
+    inner.count = inner.count.saturating_sub(1);
+    let broken = inner.state < 0;
+    state.exit(&mut inner);
+    drop(inner);
+    if broken {
+        BarrierStep::Broken
+    } else {
+        BarrierStep::Released(index as i64)
+    }
+}
+
+/// Runs the barrier's release action, returning the pending exception on
+/// failure.
+fn barrier_run_action(instance: i64) -> Option<i64> {
+    let action = value::instance_attr(instance, "_action").unwrap_or(NONE);
+    if action == NONE || !value::truthy(action) {
+        return None;
+    }
+    // The attribute read above is the only reference held on the Rust stack;
+    // root it across the call so a collection cannot drop it.
+    let action_roots = heap::root_values(&[action]);
+    let result = crate::builtins::call(action, 0, std::ptr::null());
+    heap::release_roots(action_roots);
+    if exc::pending() {
+        Some(result)
+    } else {
+        None
+    }
+}
+
+/// Completes the trip of a generation after its action ran: drains (or
+/// breaks) the generation and decrements the releaser's arrival count.
+fn barrier_finish_release(state: &BarrierState, failed: bool) {
+    let mut inner = state.lock();
+    inner.count = inner.count.saturating_sub(1);
+    if inner.state == 2 {
+        // A concurrent `abort` may already have broken the generation; keep
+        // its verdict.
+        inner.state = if failed { -2 } else { 1 };
+    }
+    state.changed.notify_all();
+    state.exit(&mut inner);
+}
+
+/// `Barrier.reset()`: return the barrier to its initial state, breaking any
+/// threads currently waiting on it.
+fn barrier_reset(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Barrier.reset() missing self");
+    };
+    let Some(state) = barrier_state(instance) else {
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            "Barrier is not initialised: call Barrier(parties) first",
+        );
+    };
+    let mut inner = state.lock();
+    if inner.count > 0 {
+        if inner.state == 0 || inner.state == -2 {
+            inner.state = -1;
+        }
+    } else {
+        inner.state = 0;
+    }
+    state.changed.notify_all();
+    NONE
+}
+
+/// `Barrier.abort()`: put the barrier into the broken state.
+fn barrier_abort(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Barrier.abort() missing self");
+    };
+    let Some(state) = barrier_state(instance) else {
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            "Barrier is not initialised: call Barrier(parties) first",
+        );
+    };
+    let mut inner = state.lock();
+    inner.state = -2;
+    state.changed.notify_all();
+    NONE
+}
+
+/// `Barrier.parties` property.
+fn barrier_parties(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Barrier.parties missing self");
+    };
+    match barrier_state(instance) {
+        Some(state) => encode_int(state.parties as i64),
+        None => exc::raise_with_message(ATTRIBUTE_ERROR, "Barrier has no state"),
+    }
+}
+
+/// `Barrier.n_waiting` property.
+fn barrier_n_waiting(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Barrier.n_waiting missing self");
+    };
+    match barrier_state(instance) {
+        Some(state) => {
+            let waiting = {
+                let inner = state.lock();
+                if inner.state == 0 || inner.state == 2 {
+                    inner.count
+                } else {
+                    0
+                }
+            };
+            encode_int(waiting as i64)
+        }
+        None => exc::raise_with_message(ATTRIBUTE_ERROR, "Barrier has no state"),
+    }
+}
+
+/// `Barrier.broken` property.
+fn barrier_broken(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Barrier.broken missing self");
+    };
+    match barrier_state(instance) {
+        Some(state) => {
+            let broken = { state.lock().state == -2 };
+            value::bool_value(broken)
+        }
+        None => exc::raise_with_message(ATTRIBUTE_ERROR, "Barrier has no state"),
+    }
+}
+
+// threading.Semaphore
+
+/// Counter and wakeup condition of a `threading.Semaphore`.
+///
+/// The value lives in Rust memory (not on the heap) and is shared by every
+/// thread that holds the instance; the condition variable parks waiters for
+/// the collector through `heap::blocking_enter`/`blocking_leave`. `initial`
+/// is `Some` only for `BoundedSemaphore`, whose `release` may not take the
+/// counter above that value.
+struct SemaphoreState {
+    value: Mutex<i64>,
+    changed: Condvar,
+    initial: Option<i64>,
+}
+
+impl SemaphoreState {
+    fn lock(&self) -> MutexGuard<'_, i64> {
+        self.value
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn current(&self) -> i64 {
+        *self.lock()
+    }
+}
+
+/// Identifier source for entries of [`semaphore_table`].
+fn semaphore_ids() -> &'static AtomicU64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    &NEXT
+}
+
+/// Rust-side state of every live semaphore, keyed by the id stored on the
+/// instance. Only plain data is held here, so the map never needs collector
+/// tracing.
+fn semaphore_table() -> &'static Mutex<HashMap<u64, Arc<SemaphoreState>>> {
+    static TABLE: LazyLock<Mutex<HashMap<u64, Arc<SemaphoreState>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &TABLE
+}
+
+fn semaphore_register(state: SemaphoreState) -> i64 {
+    let id = semaphore_ids().fetch_add(1, Ordering::Relaxed);
+    semaphore_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, Arc::new(state));
+    encode_int(id as i64)
+}
+
+/// Looks up the state of `instance` from the id `__init__` stored on it.
+fn semaphore_state(instance: i64) -> Option<Arc<SemaphoreState>> {
+    let id = value::as_integer(value::instance_attr(instance, "_hydro_semaphore_id")?)?;
+    let id = u64::try_from(id).ok()?;
+    semaphore_table()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&id)
+        .cloned()
+}
+
+fn semaphore_native(name: &'static str, arity: usize) -> i64 {
+    value::native_function_new("threading", name, arity)
+}
+
+/// The cached `threading.Semaphore`/`BoundedSemaphore` class.
+///
+/// The class carries the native methods, the `_value` property and (for the
+/// bounded flavour) `_initial_value`, so `type(sem)`, `isinstance` and
+/// attribute reads behave like CPython. Construction runs the native
+/// `__init__`, which registers the shared counter.
+fn semaphore_class(bounded: bool) -> i64 {
+    let key = if bounded {
+        "threading.BoundedSemaphore.class"
+    } else {
+        "threading.Semaphore.class"
+    };
+    if let Some(cached) = globals::registry_get(key) {
+        return cached;
+    }
+    let init_name = if bounded {
+        "_semaphore_bounded_init"
+    } else {
+        "_semaphore_init"
+    };
+    let methods = vec![
+        (
+            "__init__".to_string(),
+            semaphore_native(init_name, 2),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "acquire".to_string(),
+            semaphore_native("_semaphore_acquire", 3),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "release".to_string(),
+            semaphore_native("_semaphore_release", 2),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__enter__".to_string(),
+            semaphore_native("_semaphore_enter", 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__exit__".to_string(),
+            semaphore_native("_semaphore_exit", 4),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__repr__".to_string(),
+            semaphore_native("_semaphore_repr", 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+    ];
+    let value_getter = semaphore_native("_semaphore_value", 1);
+    let initial_getter = semaphore_native("_semaphore_initial", 1);
+    let mut roots: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
+    roots.push(value_getter);
+    roots.push(initial_getter);
+    let function_roots = heap::root_values(&roots);
+    let mut attrs = vec![(
+        "_value".to_string(),
+        value::property_new(value_getter, NONE, NONE),
+    )];
+    if bounded {
+        attrs.push((
+            "_initial_value".to_string(),
+            value::property_new(initial_getter, NONE, NONE),
+        ));
+    }
+    let descriptors: Vec<i64> = attrs.iter().map(|(_, descriptor)| *descriptor).collect();
+    let descriptor_roots = heap::root_values(&descriptors);
+    let name = if bounded {
+        "BoundedSemaphore"
+    } else {
+        "Semaphore"
+    };
+    let class = value::class_new_full(name.to_string(), NONE, methods, attrs);
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(key, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(descriptor_roots);
+    heap::release_roots(function_roots);
+    class
+}
+
+/// `Semaphore.__init__(value=1)` / `BoundedSemaphore.__init__(value=1)`.
+fn semaphore_init(args: &[i64], bounded: bool) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Semaphore.__init__() missing self");
+    };
+    let value = match args.get(1).copied() {
+        None | Some(NONE) => 1,
+        Some(argument) => match value::as_integer(argument) {
+            Some(value) => value,
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        value::type_name(argument)
+                    ),
+                )
+            }
+        },
+    };
+    if value < 0 {
+        return exc::raise_with_message(VALUE_ERROR, "semaphore initial value must be >= 0");
+    }
+    // Re-initialising an existing semaphore discards its old state.
+    if let Some(old) = value::instance_attr(instance, "_hydro_semaphore_id")
+        .and_then(value::as_integer)
+        .and_then(|old| u64::try_from(old).ok())
+    {
+        semaphore_table()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&old);
+    }
+    let id = semaphore_register(SemaphoreState {
+        value: Mutex::new(value),
+        changed: Condvar::new(),
+        initial: if bounded { Some(value) } else { None },
+    });
+    value::instance_setattr(instance, "_hydro_semaphore_id".to_string(), id);
+    NONE
+}
+
+/// Numeric timeout argument, clamped like `Condition.wait` (negative and NaN
+/// mean "already expired"; the upper clamp keeps `Instant` arithmetic safe).
+fn semaphore_timeout(arg: i64) -> Result<Duration, i64> {
+    let seconds = value::as_float(arg).or_else(|| value::as_integer(arg).map(|n| n as f64));
+    let Some(seconds) = seconds else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "timeout must be a float or int, not {}",
+                value::type_name(arg)
+            ),
+        ));
+    };
+    let seconds = if seconds.is_nan() {
+        0.0
+    } else {
+        seconds.clamp(0.0, 10.0 * 365.0 * 86_400.0)
+    };
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+/// Non-allocating wait step, run between `blocking_enter`/`blocking_leave`.
+fn semaphore_acquire_step(
+    state: &SemaphoreState,
+    blocking: bool,
+    timeout: Option<Duration>,
+) -> bool {
+    let mut value = state.lock();
+    if *value > 0 {
+        *value -= 1;
+        return true;
+    }
+    if !blocking {
+        return false;
+    }
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    loop {
+        match deadline {
+            None => {
+                value = state
+                    .changed
+                    .wait(value)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (guard, _) = state
+                    .changed
+                    .wait_timeout(value, deadline - now)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                value = guard;
+            }
+        }
+        if *value > 0 {
+            *value -= 1;
+            return true;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+    }
+}
+
+/// `Semaphore.acquire(blocking=True, timeout=None)`.
+fn semaphore_acquire(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Semaphore.acquire() missing self");
+    };
+    let Some(state) = semaphore_state(instance) else {
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            "Semaphore is not initialised: construct it through threading.Semaphore()",
+        );
+    };
+    // Keyword binding pads omitted slots with `None`, which is also the
+    // default for both parameters.
+    let blocking = match args.get(1).copied() {
+        None | Some(NONE) => true,
+        Some(argument) => value::truthy(argument),
+    };
+    let timeout = match args.get(2).copied() {
+        None | Some(NONE) => None,
+        Some(argument) => match semaphore_timeout(argument) {
+            Ok(timeout) => Some(timeout),
+            Err(err) => return err,
+        },
+    };
+    if !blocking && timeout.is_some() {
+        return exc::raise_with_message(
+            VALUE_ERROR,
+            "can't specify timeout for non-blocking acquire",
+        );
+    }
+    heap::blocking_enter();
+    let acquired = semaphore_acquire_step(&state, blocking, timeout);
+    heap::blocking_leave();
+    value::bool_value(acquired)
+}
+
+/// `Semaphore.release(n=1)`.
+fn semaphore_release(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Semaphore.release() missing self");
+    };
+    let n = match args.get(1).copied() {
+        None | Some(NONE) => 1,
+        Some(argument) => match value::as_integer(argument) {
+            Some(n) => n,
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        value::type_name(argument)
+                    ),
+                )
+            }
+        },
+    };
+    if n < 1 {
+        return exc::raise_with_message(VALUE_ERROR, "n must be one or more");
+    }
+    let Some(state) = semaphore_state(instance) else {
+        return exc::raise_with_message(ATTRIBUTE_ERROR, "Semaphore has no state");
+    };
+    let mut value = state.lock();
+    if let Some(initial) = state.initial {
+        match value.checked_add(n) {
+            Some(updated) if updated <= initial => *value = updated,
+            _ => {
+                drop(value);
+                return exc::raise_with_message(VALUE_ERROR, "Semaphore released too many times");
+            }
+        }
+    } else {
+        match value.checked_add(n) {
+            Some(updated) => *value = updated,
+            None => {
+                drop(value);
+                return exc::raise_with_message(OVERFLOW_ERROR, "semaphore value overflow");
+            }
+        }
+    }
+    state.changed.notify_all();
+    NONE
+}
+
+/// `Semaphore.__enter__`: the blocking acquire, returning `True`.
+fn semaphore_enter(args: &[i64]) -> i64 {
+    match args.first() {
+        Some(instance) => semaphore_acquire(&[*instance]),
+        None => exc::raise_with_message(TYPE_ERROR, "Semaphore.__enter__() missing self"),
+    }
+}
+
+/// `Semaphore.__exit__`: releases once; the exception (if any) propagates.
+fn semaphore_exit(args: &[i64]) -> i64 {
+    match args.first() {
+        Some(instance) => semaphore_release(&[*instance]),
+        None => exc::raise_with_message(TYPE_ERROR, "Semaphore.__exit__() missing self"),
+    }
+}
+
+/// `Semaphore._value` property.
+fn semaphore_value(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Semaphore._value missing self");
+    };
+    match semaphore_state(instance) {
+        Some(state) => ops::int_result(state.current()),
+        None => exc::raise_with_message(ATTRIBUTE_ERROR, "Semaphore has no state"),
+    }
+}
+
+/// `BoundedSemaphore._initial_value` property.
+fn semaphore_initial(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Semaphore._initial_value missing self");
+    };
+    match semaphore_state(instance) {
+        Some(state) => ops::int_result(state.initial.unwrap_or(0)),
+        None => exc::raise_with_message(ATTRIBUTE_ERROR, "Semaphore has no state"),
+    }
+}
+
+/// `Semaphore.__repr__`: `<threading.Semaphore at 0x...: value=N>` (and
+/// `value=N/initial` for the bounded flavour).
+fn semaphore_repr(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Semaphore.__repr__ missing self");
+    };
+    let Some(state) = semaphore_state(instance) else {
+        return exc::raise_with_message(ATTRIBUTE_ERROR, "Semaphore has no state");
+    };
+    let current = state.current();
+    let address = (instance & !value::TAG_MASK) as usize;
+    let text = match state.initial {
+        Some(initial) => {
+            format!("<threading.BoundedSemaphore at {address:#x}: value={current}/{initial}>")
+        }
+        None => format!("<threading.Semaphore at {address:#x}: value={current}>"),
+    };
+    value::str_alloc(text)
+}
+
+// threading.excepthook / threading._dangling
+
+/// `threading.excepthook(args)`: the default worker-exception reporter.
+///
+/// `args` is an `ExceptHookArgs` sequence (or the equivalent namespace). Only
+/// the first three fields — `exc_type`, `exc_value`, `exc_traceback` — reach
+/// the shared exception printer; `thread` selects the "Exception in thread"
+/// heading in CPython and is not re-rendered here.
+fn threading_excepthook(args: &[i64]) -> i64 {
+    let Some(&hook_args) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "excepthook() missing required argument 'args' (pos 1)",
+        );
+    };
+    let mut fields = [NONE; 3];
+    if let Some(items) = value::as_tuple(hook_args).or_else(|| value::as_list(hook_args)) {
+        for (slot, item) in fields.iter_mut().zip(items.iter()) {
+            *slot = *item;
+        }
+    } else if let Some(pairs) = value::as_namespace(hook_args) {
+        for (name, item) in pairs {
+            match name.as_str() {
+                "exc_type" => fields[0] = *item,
+                "exc_value" => fields[1] = *item,
+                "exc_traceback" => fields[2] = *item,
+                _ => {}
+            }
+        }
+    } else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "excepthook() argument must be ExceptHookArgs, not {}",
+                value::type_name(hook_args)
+            ),
+        );
+    }
+    if fields[0] == NONE && fields[1] == NONE {
+        return NONE;
+    }
+    exc::excepthook(fields[0], fields[1], fields[2])
+}
+
+/// `threading._dangling`: a list holding the main thread, the object
+/// introspection code iterates. CPython uses a weak set; Hydro has no weak
+/// references, so the list is identity-stable and grows no further.
+fn threading_dangling() -> i64 {
+    const KEY: &str = "threading._dangling";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let main = threading_thread_for_ident(1);
+    let roots = heap::root_values(&[main]);
+    let list = value::list_new(vec![main]);
+    globals::registry_set(KEY, list);
+    heap::release_roots(roots);
+    list
+}
+
+/// Keyword-capable adapter for `threading`: named parameters are bound by the
+/// generic binder, so any leftover keyword matches no signature.
+fn threading_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if let Some((name, _)) = keywords.first() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("{function}() got an unexpected keyword argument '{name}'"),
+        );
+    }
+    threading_call(function, args)
+}
+
+/// `threading`'s class-valued and runtime-materialised constants.
+fn threading_constant(name: &str) -> Option<i64> {
+    match name {
+        // `threading.local` is an empty base class: it exists so thread-local
+        // subclasses (`class X(threading.local)`) and `local()` calls work.
+        "local" => Some(value::class_new("local".to_string(), NONE, Vec::new())),
+        "BrokenBarrierError" => Some(broken_barrier_class()),
+        "_dangling" => Some(threading_dangling()),
+        _ => None,
+    }
+}
+
+/// `threading`'s class attributes: the constructors are declared by the spec
+/// as functions, but the module value must expose the cached classes.
+fn threading_getattr(name: &str) -> Option<i64> {
+    match name {
+        "Barrier" => Some(barrier_class()),
+        "Semaphore" => Some(semaphore_class(false)),
+        "BoundedSemaphore" => Some(semaphore_class(true)),
+        _ => None,
+    }
+}
+
+/// Entry point consumed by the shared dispatcher through the generated
+/// registry (`crate::modules::registry`).
+pub(crate) static DEF: ModuleDef = ModuleDef {
+    call: Some(threading_call),
+    call_kw: Some(threading_call_kw),
+    constant: Some(threading_constant),
+    getattr: Some(threading_getattr),
+    ..ModuleDef::EMPTY
+};
+
+#[cfg(test)]
+mod tests;
+

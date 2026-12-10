@@ -1,0 +1,3 @@
+names = ["_thread"]
+origin = "rust"
+official_tests = []

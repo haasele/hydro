@@ -1,4 +1,8 @@
 use super::*;
+use crate::modules::helpers::test_support::*;
+// The directory's own module dispatcher shadows the test-support helper.
+use super::call;
+
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     crate::heap::heap_reset_test_guard()
 }
@@ -361,4 +365,103 @@ fn standard_run_reports_failures_without_a_hook() {
     assert!(value::to_string(exc::pending_value()).contains("1 test(s) failed"));
     exc::clear();
     reset();
+}
+
+#[test]
+fn unittest_test_suite_container_and_run() {
+    exc::init();
+    let suite_class = get("unittest", "TestSuite");
+    assert!(value::as_class(suite_class).is_some());
+    // Repeated reads share one class value, so `is` and subclasses agree.
+    assert_eq!(get("unittest", "TestSuite"), suite_class);
+
+    // `TestSuite()` starts empty, with `_tests` as a real list.
+    let suite = call_value(suite_class, &[]);
+    assert!(!exc::pending());
+    assert!(value::as_instance(suite).is_some());
+    assert!(value::as_list(value::instance_attr(suite, "_tests").expect("_tests")).is_some());
+    assert_eq!(as_int(crate::builtins::len(suite)), 0);
+    assert_eq!(as_int(method(suite, "countTestCases", &[])), 0);
+
+    // `addTest` and `addTests` keep insertion order.
+    let first = call_value(get("unittest", "TestCase"), &[]);
+    let second = call_value(get("unittest", "TestCase"), &[]);
+    assert_eq!(method(suite, "addTest", &[first]), NONE);
+    let more = value::list_new(vec![second]);
+    let roots = heap::root_values(&[more]);
+    assert_eq!(method(suite, "addTests", &[more]), NONE);
+    heap::release_roots(roots);
+    assert_eq!(as_int(crate::builtins::len(suite)), 2);
+    assert_eq!(as_int(method(suite, "countTestCases", &[])), 2);
+
+    // Iteration yields the stored tests in order.
+    let iterator = crate::iter::iter_new(suite);
+    let mut produced = Vec::new();
+    loop {
+        let mut item = NONE;
+        if crate::iter::iter_next(iterator, &mut item) == 0 {
+            break;
+        }
+        produced.push(item);
+    }
+    assert_eq!(produced, vec![first, second]);
+
+    // `TestSuite(tests)` copies the constructor argument.
+    let source = value::list_new(vec![second]);
+    let roots = heap::root_values(&[source]);
+    let copied = call_value(suite_class, &[source]);
+    heap::release_roots(roots);
+    assert_eq!(as_int(crate::builtins::len(copied)), 1);
+    assert_eq!(as_int(method(copied, "countTestCases", &[])), 1);
+
+    // A subclass inherits the container (doctest's `_DocTestSuite`).
+    let derived = value::class_new("DerivedSuite".to_string(), suite_class, Vec::new());
+    let derived_roots = heap::root_values(&[derived]);
+    let instance = call_value(derived, &[]);
+    // The instance lives only in this Rust local; without an explicit
+    // root a collection triggered by the `addTest` call can reclaim it
+    // (the `derived` class is rooted, but the instance is not).
+    let instance_roots = heap::root_values(std::slice::from_ref(&instance));
+    heap::release_roots(derived_roots);
+    assert_eq!(as_int(crate::builtins::len(instance)), 0);
+    assert_eq!(method(instance, "addTest", &[first]), NONE);
+    assert_eq!(as_int(crate::builtins::len(instance)), 1);
+    heap::release_roots(instance_roots);
+
+    // Counts aggregate recursively through nested suites.
+    let nested_list = value::list_new(vec![first, second]);
+    let roots = heap::root_values(&[nested_list]);
+    let nested = call_value(suite_class, &[nested_list]);
+    heap::release_roots(roots);
+    let outer_list = value::list_new(vec![nested]);
+    let roots = heap::root_values(&[outer_list]);
+    let outer = call_value(suite_class, &[outer_list]);
+    heap::release_roots(roots);
+    assert_eq!(as_int(method(outer, "countTestCases", &[])), 2);
+
+    // `run(result)` forwards the caller's result object to nested suites
+    // and returns it unchanged.
+    let empty = call_value(suite_class, &[]);
+    let runner_list = value::list_new(vec![empty]);
+    let roots = heap::root_values(&[runner_list]);
+    let runner = call_value(suite_class, &[runner_list]);
+    heap::release_roots(roots);
+    let result = string("result");
+    let run_roots = heap::root_values(&[runner, result]);
+    assert_eq!(method(runner, "run", &[result]), result);
+    heap::release_roots(run_roots);
+    assert!(!exc::pending());
+
+    // A native `TestCase` now implements `run(result)`, so running one
+    // with a non-result object reports the same error CPython does:
+    // `TestCase.run` asks the result object for `startTest`, which a
+    // string does not have.
+    let cases_list = value::list_new(vec![first]);
+    let roots = heap::root_values(&[cases_list]);
+    let cases = call_value(suite_class, &[cases_list]);
+    heap::release_roots(roots);
+    let run_roots = heap::root_values(&[cases, result]);
+    assert_eq!(method(cases, "run", &[result]), NONE);
+    heap::release_roots(run_roots);
+    assert_eq!(exc::pending_tag(), ATTRIBUTE_ERROR as i64);
 }

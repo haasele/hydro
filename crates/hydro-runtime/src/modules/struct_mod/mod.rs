@@ -28,6 +28,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::ModuleDef;
+use super::*;
+mod specs;
+use specs::function_spec;
 
 use hydro_ir::{MethodKind, ParamKind};
 use num_bigint::BigInt;
@@ -1891,5 +1894,6 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
         }
     }),
     getattr: Some(|name| class_value("struct", name)),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };

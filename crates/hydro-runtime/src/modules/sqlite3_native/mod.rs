@@ -76,6 +76,10 @@ use crate::ops;
 use crate::value::{self, FALSE, NONE, TRUE};
 
 use super::ModuleDef;
+use super::*;
+
+mod specs;
+use specs::function_spec;
 
 const MODULE: &str = "sqlite3";
 
@@ -2981,6 +2985,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw: Some(call_kw),
     constant: Some(constant),
     getattr_module: Some(class_value),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

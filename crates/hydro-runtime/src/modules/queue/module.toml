@@ -1,0 +1,3 @@
+names = ["queue", "_queue"]
+origin = "rust"
+official_tests = []

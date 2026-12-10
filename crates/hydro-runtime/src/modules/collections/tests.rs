@@ -1167,3 +1167,65 @@ mod count_elements_tests {
         assert!(value::as_function(function).is_some());
     }
 }
+
+#[cfg(test)]
+mod pprint_dispatch_moved_tests {
+    use super::*;
+    use crate::modules::helpers::test_support::{
+        as_int, attribute, call, call_value, get, int, method, string,
+    };
+
+    #[test]
+    fn collections_pprint_dispatch_classes_expose_stable_reprs() {
+        exc::init();
+        // `defaultdict` is a class value, not the bare constructor function.
+        let class = get("collections", "defaultdict");
+        assert!(value::as_class(class).is_some());
+        assert_eq!(get("_collections", "defaultdict"), class);
+        let repr_function = attribute(class, "__repr__");
+        assert!(value::as_function(repr_function).is_some());
+        // The attribute is stored as plain data, so repeated reads share
+        // identity (pprint keys its dispatch table by this value).
+        assert_eq!(attribute(class, "__repr__"), repr_function);
+        // `type(defaultdict_value).__repr__` is the same object.
+        let mapping = call("collections", "defaultdict", &[NONE]);
+        assert!(value::as_defaultdict(mapping).is_some());
+        let runtime_class = value::type_class(mapping);
+        assert_eq!(attribute(runtime_class, "__repr__"), repr_function);
+        assert_eq!(value::repr(mapping), "defaultdict(None, {})");
+        // Calling the class value still constructs a real defaultdict.
+        let constructed = call_value(class, &[NONE]);
+        assert!(value::as_defaultdict(constructed).is_some());
+        let constructed = call_value(class, &[NONE, value::dict_new(vec![(string("a"), int(1))])]);
+        assert!(value::as_defaultdict(constructed).is_some());
+
+        // The placeholders expose the same stable attribute shape.
+        for (name, expected) in [("deque", "deque([])"), ("ChainMap", "ChainMap({})")] {
+            let placeholder = get("collections", name);
+            assert!(value::as_class(placeholder).is_some(), "{name}");
+            let repr_function = attribute(placeholder, "__repr__");
+            assert!(value::as_function(repr_function).is_some(), "{name}");
+            assert_eq!(attribute(placeholder, "__repr__"), repr_function);
+            let instance = value::instance_new(placeholder);
+            assert_eq!(
+                value::as_str(call_value(repr_function, &[instance])),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn collections_userdict_is_a_class_with_native_methods() {
+        exc::init();
+        let class = get("collections", "UserDict");
+        assert!(value::as_class(class).is_some());
+        assert_eq!(class, get("_collections", "UserDict"));
+        let source = value::dict_new(vec![(string("a"), int(1))]);
+        let instance = call_value(class, &[source]);
+        assert!(value::as_instance(instance).is_some());
+        let stored = method(instance, "get", &[string("a")]);
+        assert_eq!(as_int(stored), 1);
+        let length = method(instance, "__len__", &[]);
+        assert_eq!(as_int(length), 1);
+    }
+}

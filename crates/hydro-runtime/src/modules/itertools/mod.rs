@@ -23,7 +23,9 @@
 use super::ModuleDef;
 
 use crate::builtins;
+use crate::container;
 use crate::exc::{self, ATTRIBUTE_ERROR, TYPE_ERROR, VALUE_ERROR};
+use crate::heap;
 use crate::iter;
 use crate::ops;
 use crate::value::{self, NONE};
@@ -688,22 +690,543 @@ fn batched(args: &[i64], strict: i64) -> i64 {
     result
 }
 
-/// Registry adapter: the legacy `itertools` dispatch arm routes through the
-/// central combinators (`permutations`, `product`, ...) and falls back to this
-/// module's own [`call`].
-fn call_central(function: &str, args: &[i64]) -> i64 {
-    crate::modules::itertools_call(function, args)
+fn itertools_collect(iterable: i64) -> Result<i64, i64> {
+    let iterator = iter::iter_of(iterable);
+    if exc::pending() {
+        return Err(NONE);
+    }
+    let result = value::list_new(Vec::new());
+    let roots = heap::root_values(&[result]);
+    loop {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            heap::release_roots(roots);
+            return Err(NONE);
+        }
+        if status == 0 {
+            break;
+        }
+        container::list_append(result, item);
+        if exc::pending() {
+            heap::release_roots(roots);
+            return Err(NONE);
+        }
+    }
+    heap::release_roots(roots);
+    Ok(result)
 }
 
-/// Registry adapter matching the legacy keyword arm; the central helper takes
-/// ownership of the keywords.
-fn call_kw_central(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
-    crate::modules::itertools_call_kw(function, args, keywords.to_vec())
+fn itertools_call(function: &str, args: &[i64]) -> i64 {
+    match function {
+        "permutations" => itertools_permutations(args),
+        "combinations" => itertools_combinations(args),
+        "combinations_with_replacement" => itertools_combinations_with_replacement(args),
+        "product" => itertools_product(args, 1),
+        "takewhile" => itertools_takewhile(args),
+        "dropwhile" => itertools_dropwhile(args),
+        "groupby" => itertools_groupby(args),
+        _ => call(function, args),
+    }
 }
+
+/// Keyword-aware `itertools` dispatch: `product` is the only combinator with
+/// a keyword-only parameter (`repeat`).
+fn itertools_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if function == "groupby" {
+        let mut bound = args.to_vec();
+        for (name, item) in keywords {
+            if name.as_str() != "key" {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("groupby() got an unexpected keyword argument '{name}'"),
+                );
+            }
+            if bound.len() > 1 {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "groupby() got multiple values for argument 'key'",
+                );
+            }
+            bound.push(*item);
+        }
+        return itertools_groupby(&bound);
+    }
+    if function == "zip_longest" {
+        let mut fill = NONE;
+        for (name, argument) in keywords {
+            if name.as_str() != "fillvalue" {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("zip_longest() got an unexpected keyword argument '{name}'"),
+                );
+            }
+            fill = *argument;
+        }
+        return zip_longest(args, fill);
+    }
+    if function != "product" {
+        return call_kw(function, args, keywords);
+    }
+    let mut repeat = 1i64;
+    for (name, argument) in keywords {
+        if name.as_str() != "repeat" {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("product() got an unexpected keyword argument '{name}'"),
+            );
+        }
+        match value::as_integer(*argument) {
+            Some(value) => repeat = value,
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "integer argument expected, got {}",
+                        value::type_name(*argument)
+                    ),
+                )
+            }
+        }
+    }
+    itertools_product(args, repeat)
+}
+
+/// `permutations(iterable, r=None)`: every length-`r` arrangement of the input
+/// positions, in the lexicographic order `itertools.permutations` yields.
+///
+/// The index/cycle scheme is CPython's documented recipe: `indices` always
+/// holds `n` positions ordered by their current selection priority, so the
+/// first `r` entries are the emitted selection, and `cycles` counts how many
+/// swaps remain for each of those slots. Rotating the tail reselects a fresh
+/// combination once a slot is exhausted, which is what keeps `r < n` results
+/// lexicographic instead of cycling through the initial `r` positions only.
+fn itertools_permutations(args: &[i64]) -> i64 {
+    let source = match itertools_collect(args[0]) {
+        Ok(source) => source,
+        Err(error) => return error,
+    };
+    let roots = heap::root_values(&[source]);
+    let items: Vec<i64> = value::as_list(source)
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    let n = items.len();
+    let r = match args.get(1).copied() {
+        None | Some(NONE) => n,
+        Some(argument) => match value::as_integer(argument) {
+            Some(r) if r >= 0 => usize::try_from(r).unwrap_or(usize::MAX),
+            Some(_) => {
+                heap::release_roots(roots);
+                return exc::raise_with_message(VALUE_ERROR, "r must be non-negative");
+            }
+            None => {
+                heap::release_roots(roots);
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "integer argument expected, got {}",
+                        value::type_name(argument)
+                    ),
+                );
+            }
+        },
+    };
+    let result = value::list_new(Vec::new());
+    if r > n {
+        // CPython yields nothing when `r` exceeds the pool; no tuple is built.
+        heap::release_roots(roots);
+        return result;
+    }
+    let result_roots = heap::root_values(&[result]);
+    // `indices` holds every pool position, so a slot that runs out of swaps can
+    // be refilled from the tail; only its first `r` entries are emitted.
+    let mut indices: Vec<usize> = (0..n).collect();
+    let mut cycles: Vec<usize> = (0..r).map(|offset| n - offset).collect();
+    loop {
+        let tuple = value::tuple_new(
+            indices[..r]
+                .iter()
+                .map(|index| items[*index])
+                .collect::<Vec<i64>>(),
+        );
+        container::list_append(result, tuple);
+        // Advance to the next arrangement. Exhausting the leftmost slot ends
+        // the sequence; `r == 0` emits the single empty tuple above and then
+        // finds no slot to advance.
+        let mut advanced = false;
+        for slot in (0..r).rev() {
+            cycles[slot] -= 1;
+            if cycles[slot] == 0 {
+                // Every rotation of this slot is used up: rotate the tail so
+                // the slot's position takes the next pool value.
+                indices[slot..].rotate_left(1);
+                cycles[slot] = n - slot;
+            } else {
+                let swap = n - cycles[slot];
+                indices.swap(slot, swap);
+                advanced = true;
+                break;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    heap::release_roots(result_roots);
+    heap::release_roots(roots);
+    result
+}
+
+/// `combinations(iterable, r)`: the length-`r` subsets of the input positions,
+/// in the lexicographic order `itertools.combinations` yields.
+fn itertools_combinations(args: &[i64]) -> i64 {
+    itertools_combinations_impl(args, false)
+}
+
+/// `combinations_with_replacement(iterable, r)`: the length-`r` selections that
+/// may reuse a position, in lexicographic order.
+fn itertools_combinations_with_replacement(args: &[i64]) -> i64 {
+    itertools_combinations_impl(args, true)
+}
+
+/// Shared implementation of the two combination combinators.
+///
+/// `indices` holds the pool positions currently selected. Emitting is simply
+/// reading them; advancing finds the rightmost slot that still has room and
+/// refills the tail with the smallest legal positions, which is exactly the
+/// lexicographic successor of the current selection. Without replacement a
+/// slot `i` stops at `n - r + i` (it must leave room for the slots after it),
+/// with replacement at `n - 1` (the tail repeats the advanced position).
+fn itertools_combinations_impl(args: &[i64], replacement: bool) -> i64 {
+    let source = match itertools_collect(args[0]) {
+        Ok(source) => source,
+        Err(error) => return error,
+    };
+    let roots = heap::root_values(&[source]);
+    let items: Vec<i64> = value::as_list(source)
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    let n = items.len();
+    let r = match value::as_integer(args[1]) {
+        Some(r) if r >= 0 => usize::try_from(r).unwrap_or(usize::MAX),
+        Some(_) => {
+            heap::release_roots(roots);
+            return exc::raise_with_message(VALUE_ERROR, "r must be non-negative");
+        }
+        None => {
+            heap::release_roots(roots);
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "integer argument expected, got {}",
+                    value::type_name(args[1])
+                ),
+            );
+        }
+    };
+    let result = value::list_new(Vec::new());
+    // Without replacement `r > n` yields nothing; with replacement the empty
+    // pool is the only pool that cannot supply `r` positions.
+    if (r > n && !replacement) || (n == 0 && r > 0) {
+        heap::release_roots(roots);
+        return result;
+    }
+    let result_roots = heap::root_values(&[result]);
+    // `r == 0` starts (and ends) with the empty selection below, emitting the
+    // single empty tuple CPython yields.
+    let mut indices: Vec<usize> = if replacement {
+        vec![0; r]
+    } else {
+        (0..r).collect()
+    };
+    loop {
+        let tuple = value::tuple_new(
+            indices
+                .iter()
+                .map(|index| items[*index])
+                .collect::<Vec<i64>>(),
+        );
+        container::list_append(result, tuple);
+        let mut advanced = false;
+        for slot in (0..r).rev() {
+            if replacement {
+                if indices[slot] + 1 < n {
+                    indices[slot] += 1;
+                    let start = indices[slot];
+                    for tail in &mut indices[slot + 1..] {
+                        *tail = start;
+                    }
+                    advanced = true;
+                    break;
+                }
+            } else if indices[slot] < n - r + slot {
+                indices[slot] += 1;
+                let start = indices[slot] + 1;
+                for (offset, tail) in indices[slot + 1..].iter_mut().enumerate() {
+                    *tail = start + offset;
+                }
+                advanced = true;
+                break;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    heap::release_roots(result_roots);
+    heap::release_roots(roots);
+    result
+}
+
+/// `product(*iterables, repeat=1)`: the Cartesian product, with the rightmost
+/// pool varying fastest (the order `itertools.product` yields).
+fn itertools_product(args: &[i64], repeat: i64) -> i64 {
+    if repeat < 0 {
+        return exc::raise_with_message(VALUE_ERROR, "repeat argument cannot be negative");
+    }
+    let repeat = usize::try_from(repeat).unwrap_or(usize::MAX);
+    let mut sources = Vec::with_capacity(args.len());
+    let mut source_roots = Vec::with_capacity(args.len());
+    for &argument in args {
+        match itertools_collect(argument) {
+            Ok(source) => {
+                // Each source must stay reachable while the next iterable is
+                // materialised (which allocates and may collect).
+                source_roots.push(heap::root_values(&[source]));
+                sources.push(source);
+            }
+            Err(error) => {
+                for start in source_roots.into_iter().rev() {
+                    heap::release_roots(start);
+                }
+                return error;
+            }
+        }
+    }
+    let pools: Vec<Vec<i64>> = sources
+        .iter()
+        .map(|&source| {
+            value::as_list(source)
+                .map(|items| items.to_vec())
+                .unwrap_or_default()
+        })
+        .collect();
+    let result = value::list_new(Vec::new());
+    let result_roots = heap::root_values(&[result]);
+    let count = pools.len().saturating_mul(repeat);
+    let empty_pool = pools.iter().any(|pool| pool.is_empty());
+    if count == 0 {
+        // `product()` and `product(..., repeat=0)` both yield one empty tuple.
+        let tuple = value::tuple_new(Vec::new());
+        container::list_append(result, tuple);
+    } else if !empty_pool {
+        let mut indices = vec![0usize; count];
+        loop {
+            let tuple = value::tuple_new(
+                indices
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, index)| {
+                        let pool = &pools[slot % pools.len()];
+                        pool[*index]
+                    })
+                    .collect(),
+            );
+            container::list_append(result, tuple);
+            let mut slot = count;
+            let mut done = false;
+            while slot > 0 {
+                slot -= 1;
+                let length = pools[slot % pools.len()].len();
+                indices[slot] += 1;
+                if indices[slot] < length {
+                    break;
+                }
+                indices[slot] = 0;
+                if slot == 0 {
+                    done = true;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+    }
+    heap::release_roots(result_roots);
+    for start in source_roots.into_iter().rev() {
+        heap::release_roots(start);
+    }
+    result
+}
+
+/// `takewhile(predicate, iterable)`: the longest prefix the predicate accepts.
+fn itertools_takewhile(args: &[i64]) -> i64 {
+    let predicate = args[0];
+    let iterator = iter::iter_of(args[1]);
+    if exc::pending() {
+        return NONE;
+    }
+    let result = value::list_new(Vec::new());
+    let roots = heap::root_values(&[result]);
+    loop {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            heap::release_roots(roots);
+            return NONE;
+        }
+        if status == 0 {
+            break;
+        }
+        let keep = crate::builtins::call(predicate, 1, [item].as_ptr());
+        if exc::pending() {
+            heap::release_roots(roots);
+            return keep;
+        }
+        if !value::truthy(keep) {
+            break;
+        }
+        container::list_append(result, item);
+    }
+    heap::release_roots(roots);
+    result
+}
+
+/// `dropwhile(predicate, iterable)`: everything after the longest prefix the
+/// predicate accepts.
+///
+/// The predicate is consulted only until it first rejects an element; that
+/// element and the whole remaining stream are emitted without further calls,
+/// as CPython's lazy iterator does when it is consumed.
+fn itertools_dropwhile(args: &[i64]) -> i64 {
+    let predicate = args[0];
+    let iterator = iter::iter_of(args[1]);
+    if exc::pending() {
+        return NONE;
+    }
+    let result = value::list_new(Vec::new());
+    let roots = heap::root_values(&[result]);
+    let mut dropping = true;
+    loop {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            heap::release_roots(roots);
+            return NONE;
+        }
+        if status == 0 {
+            break;
+        }
+        if dropping {
+            let keep = crate::builtins::call(predicate, 1, [item].as_ptr());
+            if exc::pending() {
+                heap::release_roots(roots);
+                return keep;
+            }
+            dropping = value::truthy(keep);
+        }
+        if !dropping {
+            container::list_append(result, item);
+        }
+    }
+    heap::release_roots(roots);
+    result
+}
+
+/// Builds one `(key, group)` result: the group is itself an iterator over the
+/// consecutive run of equal keys.
+fn itertools_group_pair(key: i64, items: &mut Vec<i64>) -> i64 {
+    let members = value::list_new(std::mem::take(items));
+    let group = iter::iter_of(members);
+    if exc::pending() {
+        return NONE;
+    }
+    value::tuple_new(vec![key, group])
+}
+
+/// `groupby(iterable, key=None)`: consecutive runs of equal keys.
+///
+/// The runtime materialises the grouping eagerly (Hydro iterators are not
+/// user-subclassable); every group is a real iterator over its members, so
+/// `for key, group in groupby(...)` and `list(group)` match CPython's values.
+fn itertools_groupby(args: &[i64]) -> i64 {
+    let iterator = iter::iter_of(args[0]);
+    if exc::pending() {
+        return NONE;
+    }
+    let key_function = args.get(1).copied().unwrap_or(NONE);
+    // Root every produced key/member explicitly: the bookkeeping vectors live
+    // on the Rust heap and are invisible to the conservative scanner.
+    let mark = heap::root_values(&[]);
+    let result = value::list_new(Vec::new());
+    heap::push_scoped_root(result);
+    let mut current_key = NONE;
+    let mut group: Vec<i64> = Vec::new();
+    let mut open = false;
+    loop {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            heap::release_roots(mark);
+            return NONE;
+        }
+        if status == 0 {
+            break;
+        }
+        heap::push_scoped_root(item);
+        let key = if key_function == NONE {
+            item
+        } else {
+            let produced = crate::builtins::call(key_function, 1, [item].as_ptr());
+            if exc::pending() {
+                heap::release_roots(mark);
+                return produced;
+            }
+            heap::push_scoped_root(produced);
+            produced
+        };
+        let same = if open {
+            let equal = ops::binop(ops::OP_EQ, current_key, key);
+            if exc::pending() {
+                heap::release_roots(mark);
+                return NONE;
+            }
+            value::truthy(equal)
+        } else {
+            false
+        };
+        if open && !same {
+            let pair = itertools_group_pair(current_key, &mut group);
+            if exc::pending() {
+                heap::release_roots(mark);
+                return NONE;
+            }
+            container::list_append(result, pair);
+        }
+        if !open || !same {
+            current_key = key;
+            open = true;
+        }
+        group.push(item);
+    }
+    if open {
+        let pair = itertools_group_pair(current_key, &mut group);
+        if exc::pending() {
+            heap::release_roots(mark);
+            return NONE;
+        }
+        container::list_append(result, pair);
+    }
+    heap::release_roots(mark);
+    iter::iter_of(result)
+}
+
+mod specs;
 
 pub(crate) static DEF: ModuleDef = ModuleDef {
-    call: Some(call_central),
-    call_kw: Some(call_kw_central),
+    call: Some(itertools_call),
+    call_kw: Some(itertools_call_kw),
+    function_spec: Some(specs::function_spec),
     ..ModuleDef::EMPTY
 };
 

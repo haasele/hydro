@@ -26,14 +26,16 @@ use crate::builtins;
 use crate::container;
 use crate::core::globals;
 use crate::exc::{
-    self, ASSERTION_ERROR, ATTRIBUTE_ERROR, BASE_EXCEPTION, EXCEPTION, KEYBOARD_INTERRUPT, SKIPPED,
-    TYPE_ERROR, VALUE_ERROR,
+    self, ASSERTION_ERROR, ATTRIBUTE_ERROR, BASE_EXCEPTION, EXCEPTION, KEYBOARD_INTERRUPT,
+    OVERFLOW_ERROR, SKIPPED, TYPE_ERROR, VALUE_ERROR,
 };
 use crate::heap;
 use crate::iter;
 use crate::methods;
 use crate::ops;
 use crate::value::{self, FALSE, NONE, NOT_IMPLEMENTED, TRUE};
+
+mod specs;
 
 /// Hidden native method that identifies a `TestCase`-derived class.
 const CASE_MARKER: &str = "__unittest_case__";
@@ -779,7 +781,7 @@ pub(crate) fn test_loader_class() -> i64 {
     value::class_set_attr(
         class,
         "suiteClass".to_string(),
-        crate::modules::unittest_test_suite_class(),
+        unittest_test_suite_class(),
     );
     value::class_set_attr(class, "testNamePatterns".to_string(), NONE);
     value::class_set_attr(class, "_top_level_dir".to_string(), NONE);
@@ -5152,7 +5154,7 @@ fn make_suite(tests: Vec<i64>) -> i64 {
     // The test values are not owned by anything until the list copies them;
     // every allocation below may collect, so root the input before any of it.
     let test_roots = heap::root_values(&tests);
-    let class = crate::modules::unittest_test_suite_class();
+    let class = unittest_test_suite_class();
     let instance = value::instance_new(class);
     let list = value::list_new(tests);
     let roots = heap::root_values(&[instance, list]);
@@ -6597,26 +6599,451 @@ fn encode_int(value_to_encode: i64) -> i64 {
     value::encode_int(value_to_encode).unwrap_or(NONE)
 }
 
+pub(crate) fn unittest_test_suite_class() -> i64 {
+    const KEY: &str = "unittest.TestSuite.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    // (Python name, dispatch name, minimum argc including `self`).
+    const METHODS: [(&str, &str, usize); 9] = [
+        ("__init__", "TestSuite.__init__", 1),
+        ("addTest", "TestSuite.addTest", 2),
+        ("addTests", "TestSuite.addTests", 2),
+        ("countTestCases", "TestSuite.countTestCases", 1),
+        ("run", "TestSuite.run", 2),
+        ("__call__", "TestSuite.__call__", 2),
+        ("__iter__", "TestSuite.__iter__", 1),
+        ("__len__", "TestSuite.__len__", 1),
+        ("__repr__", "TestSuite.__repr__", 1),
+    ];
+    let mut functions = [NONE; METHODS.len()];
+    for (slot, (_, native, arity)) in functions.iter_mut().zip(METHODS) {
+        *slot = value::native_function_new("unittest", native, arity);
+    }
+    let method_values = functions.to_vec();
+    let method_roots = heap::root_values(&method_values);
+    let methods = METHODS
+        .iter()
+        .zip(functions)
+        .map(|((python_name, _, _), function)| ((*python_name).to_string(), function))
+        .collect();
+    let class = value::class_new("TestSuite".to_string(), NONE, methods);
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(method_roots);
+    class
+}
+
+/// Dispatches the native surface of the `unittest.result` submodule.
+///
+/// The three result/runner classes are re-exported constants (see
+/// [`constant_value`]), so only CPython's `failfast` decorator needs a call
+/// path here.
+fn unittest_result_call(function: &str, args: &[i64]) -> i64 {
+    match function {
+        "failfast" => unittest_result_failfast(args),
+        "_failfast_apply" => unittest_result_failfast_apply(args),
+        _ => crate::modules::missing_attribute("unittest.result", function),
+    }
+}
+
+/// `failfast(method)`: CPython's `unittest.result.failfast` decorator.
+///
+/// Hydro has no runtime function factory, so the wrapper is a
+/// `functools.partial` of [`unittest_result_failfast_apply`] carrying the
+/// decorated callable. The observable contract is CPython's: when the
+/// receiver's `failfast` attribute is truthy the result is stopped before the
+/// decorated method runs, and the method's result is forwarded.
+fn unittest_result_failfast(args: &[i64]) -> i64 {
+    let Some(&method) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "failfast() missing 1 required positional argument: 'method'",
+        );
+    };
+    let apply = value::native_function_new("unittest.result", "_failfast_apply", usize::MAX);
+    value::partial_new(apply, vec![method])
+}
+
+/// The body of the `failfast` wrapper: `apply(method, self, *args)`.
+fn unittest_result_failfast_apply(args: &[i64]) -> i64 {
+    let (Some(&method), Some(&receiver)) = (args.first(), args.get(1)) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "failfast wrapper missing the decorated method",
+        );
+    };
+    // CPython reads `getattr(self, 'failfast', False)`: a missing attribute
+    // means "not fail-fast", never an error.
+    let flag = crate::methods::getattr(receiver, "failfast".as_ptr(), 8);
+    if exc::pending() {
+        exc::clear();
+    } else if value::truthy(flag) {
+        let stop = crate::methods::getattr(receiver, "stop".as_ptr(), 4);
+        if exc::pending() {
+            return NONE;
+        }
+        crate::builtins::call(stop, 0, std::ptr::null());
+        if exc::pending() {
+            return NONE;
+        }
+    }
+    let rest = &args[1..];
+    crate::builtins::call(method, rest.len(), rest.as_ptr())
+}
+
+/// Dispatches the native methods of `unittest.TestSuite`.
+///
+/// Returns `None` for every name that is not a suite method, so the caller
+/// falls back to the rest of the `unittest` module table.
+fn unittest_suite_call(function: &str, args: &[i64]) -> Option<i64> {
+    Some(match function {
+        "TestSuite.__init__" => unittest_suite_init(args),
+        "TestSuite.addTest" => unittest_suite_add_test(args),
+        "TestSuite.addTests" => unittest_suite_add_tests(args),
+        "TestSuite.countTestCases" => unittest_suite_count(args),
+        "TestSuite.run" | "TestSuite.__call__" => unittest_suite_run(args),
+        "TestSuite.__iter__" => unittest_suite_iter(args),
+        "TestSuite.__len__" => unittest_suite_len(args),
+        "TestSuite.__repr__" => unittest_suite_repr(args),
+        _ => return None,
+    })
+}
+
+/// The `_tests` list of a suite instance.
+///
+/// `None` means the instance has no usable `_tests` list; the
+/// `AttributeError`/`TypeError` is already pending.
+fn unittest_suite_tests(instance: i64) -> Option<i64> {
+    match value::instance_attr(instance, "_tests") {
+        Some(tests) if value::as_list(tests).is_some() => Some(tests),
+        Some(_) => {
+            exc::raise_with_message(TYPE_ERROR, "TestSuite._tests must be a list");
+            None
+        }
+        None => {
+            exc::raise_with_message(
+                ATTRIBUTE_ERROR,
+                &format!(
+                    "'{}' object has no attribute '_tests'",
+                    value::type_name(instance)
+                ),
+            );
+            None
+        }
+    }
+}
+
+/// A required argument of a suite method. The central spec already validates
+/// arity for real calls; this only guards direct dispatch.
+fn unittest_suite_argument(args: &[i64], index: usize, method: &str) -> Option<i64> {
+    match args.get(index) {
+        Some(&argument) => Some(argument),
+        None => {
+            exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("unittest.TestSuite.{method}() received too few arguments"),
+            );
+            None
+        }
+    }
+}
+
+/// `TestSuite.__init__(tests=())`: installs `_tests` as a copy of `tests`.
+///
+/// The empty list is stored before the iterable is consumed, so a failing
+/// iteration leaves a suite whose `_tests` exists; CPython likewise assigns
+/// `self._tests = []` and then extends it.
+fn unittest_suite_init(args: &[i64]) -> i64 {
+    let Some(instance) = unittest_suite_argument(args, 0, "__init__") else {
+        return NONE;
+    };
+    let tests = value::list_new(Vec::new());
+    let roots = heap::root_values(&[tests]);
+    value::instance_setattr(instance, "_tests".to_string(), tests);
+    let result = match args.get(1) {
+        Some(&given) => unittest_suite_extend(tests, given),
+        None => NONE,
+    };
+    heap::release_roots(roots);
+    result
+}
+
+/// Appends every element of the iterable `tests` to the list `list`.
+fn unittest_suite_extend(list: i64, tests: i64) -> i64 {
+    let roots = heap::root_values(&[list, tests]);
+    let iterator = iter::iter_new(tests);
+    if exc::pending() {
+        heap::release_roots(roots);
+        return NONE;
+    }
+    let iterator_roots = heap::root_values(&[iterator]);
+    loop {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        if exc::pending() || status == 0 {
+            break;
+        }
+        let item_roots = heap::root_values(&[item]);
+        container::list_append(list, item);
+        heap::release_roots(item_roots);
+        if exc::pending() {
+            break;
+        }
+    }
+    heap::release_roots(iterator_roots);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `TestSuite.addTest(test)`: appends one test.
+fn unittest_suite_add_test(args: &[i64]) -> i64 {
+    let Some(instance) = unittest_suite_argument(args, 0, "addTest") else {
+        return NONE;
+    };
+    let Some(test) = unittest_suite_argument(args, 1, "addTest") else {
+        return NONE;
+    };
+    let Some(tests) = unittest_suite_tests(instance) else {
+        return NONE;
+    };
+    let roots = heap::root_values(&[tests, test]);
+    let result = container::list_append(tests, test);
+    heap::release_roots(roots);
+    result
+}
+
+/// `TestSuite.addTests(tests)`: appends every test of an iterable.
+fn unittest_suite_add_tests(args: &[i64]) -> i64 {
+    let Some(instance) = unittest_suite_argument(args, 0, "addTests") else {
+        return NONE;
+    };
+    let Some(given) = unittest_suite_argument(args, 1, "addTests") else {
+        return NONE;
+    };
+    let Some(tests) = unittest_suite_tests(instance) else {
+        return NONE;
+    };
+    unittest_suite_extend(tests, given)
+}
+
+/// `TestSuite.countTestCases()`: the sum of the elements' own counts.
+fn unittest_suite_count(args: &[i64]) -> i64 {
+    let Some(instance) = unittest_suite_argument(args, 0, "countTestCases") else {
+        return NONE;
+    };
+    let Some(tests) = unittest_suite_tests(instance) else {
+        return NONE;
+    };
+    let items: Vec<i64> = value::as_list(tests)
+        .map(<[i64]>::to_vec)
+        .unwrap_or_default();
+    let roots = heap::root_values(&items);
+    let mut total: i64 = 0;
+    for item in items {
+        let item_roots = heap::root_values(&[item]);
+        let count = unittest_test_count(item);
+        heap::release_roots(item_roots);
+        let Some(count) = count else {
+            heap::release_roots(roots);
+            return NONE;
+        };
+        let Some(sum) = total.checked_add(count) else {
+            heap::release_roots(roots);
+            return exc::raise_with_message(OVERFLOW_ERROR, "integer overflow");
+        };
+        total = sum;
+    }
+    heap::release_roots(roots);
+    crate::modules::encode_int(total)
+}
+
+/// Number of test cases behind one suite element: the element's own
+/// `countTestCases()` when it defines one, otherwise 1 (the `TestCase`
+/// default). `None` means an exception is pending.
+fn unittest_test_count(test: i64) -> Option<i64> {
+    let Some(instance) = value::as_instance(test) else {
+        return Some(1);
+    };
+    if !unittest_test_method(instance.class, test, "countTestCases") {
+        return Some(1);
+    }
+    let count = crate::core::methods::call(
+        test,
+        b"countTestCases".as_ptr(),
+        "countTestCases".len(),
+        0,
+        std::ptr::null(),
+    );
+    if exc::pending() {
+        return None;
+    }
+    match value::as_integer(count) {
+        Some(count) => Some(count),
+        None => {
+            exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "countTestCases() returned non-integer '{}'",
+                    value::type_name(count)
+                ),
+            );
+            None
+        }
+    }
+}
+
+/// Whether `obj.name` resolves to a class-namespace entry or an instance
+/// attribute. `methods::call` then performs the binding (descriptors,
+/// staticmethod/classmethod) exactly as a Python attribute call would.
+fn unittest_test_method(class: i64, instance: i64, name: &str) -> bool {
+    value::class_lookup(class, name).is_some() || value::instance_attr(instance, name).is_some()
+}
+
+/// `TestSuite.run(result, debug=False)`: runs every element against `result`.
+///
+/// The loop is CPython's: every element receives the caller's result object,
+/// so the outcome of each test accumulates there, and the unchanged result is
+/// returned. An element that defines `run` is called as `run(result)`, which
+/// is also how a nested suite forwards the same result; a callable element is
+/// called as `test(result)` (CPython's `TestSuite.__call__` protocol). Any
+/// other element raises `TypeError` instead of being skipped, because Hydro's
+/// native `unittest.TestCase` has no `run(result)`, and therefore no result to
+/// report into. `debug=True` calls the element's `debug()` when it has one.
+fn unittest_suite_run(args: &[i64]) -> i64 {
+    let Some(instance) = unittest_suite_argument(args, 0, "run") else {
+        return NONE;
+    };
+    let Some(result) = unittest_suite_argument(args, 1, "run") else {
+        return NONE;
+    };
+    if result == NONE {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "TestSuite.run() requires a result object, not None",
+        );
+    }
+    let debug = args.get(2).copied().is_some_and(value::truthy);
+    let Some(tests) = unittest_suite_tests(instance) else {
+        return NONE;
+    };
+    // Snapshot: a test may add more tests to the suite while it runs.
+    let items: Vec<i64> = value::as_list(tests)
+        .map(<[i64]>::to_vec)
+        .unwrap_or_default();
+    let roots = heap::root_values(&items);
+    for test in items {
+        let test_roots = heap::root_values(&[test]);
+        unittest_suite_run_test(test, result, debug);
+        let failed = exc::pending();
+        heap::release_roots(test_roots);
+        if failed {
+            // The element's own `run` reports failures in the result object,
+            // as CPython's `TestCase.run` does; an exception that escapes it
+            // aborts the suite with that exception.
+            heap::release_roots(roots);
+            return NONE;
+        }
+    }
+    heap::release_roots(roots);
+    result
+}
+
+/// Runs one element of a suite against `result`.
+fn unittest_suite_run_test(test: i64, result: i64, debug: bool) -> i64 {
+    if let Some(instance) = value::as_instance(test) {
+        if debug && unittest_test_method(instance.class, test, "debug") {
+            return crate::core::methods::call(
+                test,
+                b"debug".as_ptr(),
+                "debug".len(),
+                0,
+                std::ptr::null(),
+            );
+        }
+        if unittest_test_method(instance.class, test, "run") {
+            let argv = [result];
+            return crate::core::methods::call(
+                test,
+                b"run".as_ptr(),
+                "run".len(),
+                1,
+                argv.as_ptr(),
+            );
+        }
+    }
+    // Everything else is called with the result object, so an object that
+    // implements `__call__` runs and one that does not raises the same
+    // `TypeError` CPython's loop would.
+    let argv = [result];
+    crate::builtins::call(test, 1, argv.as_ptr())
+}
+
+/// `TestSuite.__iter__()`: iterates over the suite's tests.
+fn unittest_suite_iter(args: &[i64]) -> i64 {
+    let Some(instance) = unittest_suite_argument(args, 0, "__iter__") else {
+        return NONE;
+    };
+    let Some(tests) = unittest_suite_tests(instance) else {
+        return NONE;
+    };
+    let roots = heap::root_values(&[tests]);
+    let iterator = iter::iter_new(tests);
+    heap::release_roots(roots);
+    iterator
+}
+
+/// `TestSuite.__len__()`: the number of tests stored in the suite.
+fn unittest_suite_len(args: &[i64]) -> i64 {
+    let Some(instance) = unittest_suite_argument(args, 0, "__len__") else {
+        return NONE;
+    };
+    let Some(tests) = unittest_suite_tests(instance) else {
+        return NONE;
+    };
+    crate::modules::encode_int(value::as_list(tests).map_or(0, |items| items.len() as i64))
+}
+
+/// `TestSuite.__repr__()`: `"<TestSuite tests=[...]>"`, like CPython.
+fn unittest_suite_repr(args: &[i64]) -> i64 {
+    let Some(instance) = unittest_suite_argument(args, 0, "__repr__") else {
+        return NONE;
+    };
+    let Some(tests) = unittest_suite_tests(instance) else {
+        return NONE;
+    };
+    let roots = heap::root_values(&[tests]);
+    let text = format!(
+        "<{} tests={}>",
+        value::instance_class_name(instance).unwrap_or("TestSuite"),
+        value::repr(tests)
+    );
+    heap::release_roots(roots);
+    value::str_alloc(text)
+}
+
 /// Entry points for the parent registry dispatchers.
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call_module: Some(call_module),
     call_kw_module: Some(call_kw_module),
     constant_module: Some(constant_module),
     getattr_module: Some(getattr_module),
+    function_spec: Some(specs::function_spec),
     ..ModuleDef::EMPTY
 };
 
 /// Positional dispatch for the three import spellings this directory owns.
 fn call_module(module: &str, function: &str, args: &[i64]) -> i64 {
     match module {
-        // The suite methods are native functions dispatched by the parent
-        // module; every other name is an ordinary `unittest` function.
-        "unittest" => match crate::modules::unittest_suite_call(function, args) {
+        // The suite methods are native functions of this directory; every
+        // other name is an ordinary `unittest` function.
+        "unittest" => match unittest_suite_call(function, args) {
             Some(result) => result,
             None => call(function, args),
         },
         "unittest.util" => util_call(function, args),
-        "unittest.result" => crate::modules::unittest_result_call(function, args),
+        "unittest.result" => unittest_result_call(function, args),
         _ => crate::modules::missing_attribute(module, function),
     }
 }
@@ -6644,7 +7071,7 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
     let value = match module {
         "unittest" => match name {
             "TestCase" => test_case(),
-            "TestSuite" | "BaseTestSuite" => crate::modules::unittest_test_suite_class(),
+            "TestSuite" | "BaseTestSuite" => unittest_test_suite_class(),
             "TestResult" => test_result_class(),
             "TextTestResult" => text_test_result_class(),
             "TextTestRunner" => text_test_runner_class(),
@@ -6676,7 +7103,7 @@ fn getattr_module(module: &str, name: &str) -> Option<i64> {
     let value = match module {
         "unittest" => match name {
             "TestCase" => test_case(),
-            "TestSuite" | "BaseTestSuite" => crate::modules::unittest_test_suite_class(),
+            "TestSuite" | "BaseTestSuite" => unittest_test_suite_class(),
             "TestResult" => test_result_class(),
             "TextTestResult" => text_test_result_class(),
             "TextTestRunner" => text_test_runner_class(),

@@ -14,6 +14,7 @@
 //! attributes.
 
 use super::ModuleDef;
+use super::*;
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -2873,6 +2874,263 @@ fn zipimporter_load_module(args: &[i64]) -> i64 {
     ))
 }
 
+fn importlib_bootstrap_external_call(function: &str, args: &[i64]) -> Option<i64> {
+    if function == "_set_bootstrap_module" {
+        let _ = args;
+        return Some(NONE);
+    }
+    if function == "_pack_uint32" {
+        return Some(match value::as_integer(args[0]) {
+            Some(value) => value::bytes_new((value as u32).to_le_bytes().to_vec()),
+            None => {
+                exc::raise_with_message(TYPE_ERROR, "_pack_uint32() argument must be an integer")
+            }
+        });
+    }
+    if function == "_unpack_uint32" {
+        let Some(bytes) = value::as_bytes(args[0]) else {
+            return Some(exc::raise_with_message(
+                TYPE_ERROR,
+                "_unpack_uint32() argument must be bytes",
+            ));
+        };
+        if bytes.len() != 4 {
+            return Some(exc::raise_with_message(
+                exc::VALUE_ERROR,
+                "_unpack_uint32() requires exactly 4 bytes",
+            ));
+        }
+        return Some(encode_int(i64::from(u32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ]))));
+    }
+    if function == "_calc_mode" {
+        let Some(path) = path_argument(args[0]) else {
+            return Some(exc::raise_with_message(
+                TYPE_ERROR,
+                "_calc_mode() path must be str",
+            ));
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .map(|metadata| metadata.permissions().mode() & 0o777)
+                .unwrap_or(0o666);
+            return Some(encode_int(i64::from(mode | 0o200)));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            return Some(encode_int(0o666 | 0o200));
+        }
+    }
+    if function == "_write_atomic" {
+        return Some(bootstrap_write_atomic(args));
+    }
+    if function == "_code_to_timestamp_pyc" {
+        let mut data = importlib_util::MAGIC_NUMBER_BYTES.to_vec();
+        // Timestamp-based pyc: flags 0, mtime and source size.
+        data.extend_from_slice(&0u32.to_le_bytes());
+        let mtime = args
+            .get(1)
+            .and_then(|value| value::as_integer(*value))
+            .unwrap_or(0);
+        let size = args
+            .get(2)
+            .and_then(|value| value::as_integer(*value))
+            .unwrap_or(0);
+        data.extend_from_slice(&(mtime as u32).to_le_bytes());
+        data.extend_from_slice(&(size as u32).to_le_bytes());
+        let payload = marshal::call("dumps", &[args[0]]);
+        if failed() {
+            return Some(NONE);
+        }
+        let Some(payload) = value::as_bytes(payload) else {
+            return Some(exc::raise_with_message(
+                TYPE_ERROR,
+                "_code_to_timestamp_pyc() marshal result must be bytes",
+            ));
+        };
+        data.extend_from_slice(payload);
+        return Some(value::bytes_new(data));
+    }
+    if function == "_code_to_hash_pyc" {
+        let Some(hash) = value::as_bytes(args[1]) else {
+            return Some(exc::raise_with_message(
+                TYPE_ERROR,
+                "_code_to_hash_pyc() source_hash must be bytes",
+            ));
+        };
+        if hash.len() != 8 {
+            return Some(exc::raise_with_message(
+                exc::VALUE_ERROR,
+                "_code_to_hash_pyc() source_hash must be 8 bytes",
+            ));
+        }
+        let checked = args.get(2).copied().map(value::truthy).unwrap_or(true);
+        let mut data = importlib_util::MAGIC_NUMBER_BYTES.to_vec();
+        let flags: u32 = 0b1 | (u32::from(checked) << 1);
+        data.extend_from_slice(&flags.to_le_bytes());
+        data.extend_from_slice(hash);
+        let payload = marshal::call("dumps", &[args[0]]);
+        if failed() {
+            return Some(NONE);
+        }
+        let Some(payload) = value::as_bytes(payload) else {
+            return Some(exc::raise_with_message(
+                TYPE_ERROR,
+                "_code_to_hash_pyc() marshal result must be bytes",
+            ));
+        };
+        data.extend_from_slice(payload);
+        return Some(value::bytes_new(data));
+    }
+    if function != "_classify_pyc" {
+        return None;
+    }
+    if args.len() != 3 {
+        return Some(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("_classify_pyc() takes 3 arguments ({} given)", args.len()),
+        ));
+    }
+    let Some(data) = value::as_bytes(args[0])
+        .map(|bytes| bytes.to_vec())
+        .or_else(|| value::as_bytearray(args[0]).cloned())
+    else {
+        return Some(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "a bytes-like object is required, not '{}'",
+                value::type_name_of(args[0])
+            ),
+        ));
+    };
+    let name = match value::as_str(args[1]) {
+        Some(name) => name,
+        None => {
+            return Some(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("name must be str, not {}", value::type_name_of(args[1])),
+            ))
+        }
+    };
+    // Pyc magic is the four-byte little-endian token `importlib.util`
+    // publishes; anything else (including a short buffer) is a bad magic.
+    if data.len() < 4 || data[..4] != importlib_util::MAGIC_NUMBER_BYTES {
+        let magic = value::bytes_new(data[..data.len().min(4)].to_vec());
+        return Some(exc::raise_with_message(
+            exc::IMPORT_ERROR,
+            &format!(
+                "bad magic number in {}: {}",
+                value::repr(value::str_alloc(name.to_string())),
+                value::repr(magic)
+            ),
+        ));
+    }
+    if data.len() < 16 {
+        return Some(exc::raise_with_message(
+            exc::EOF_ERROR,
+            &format!(
+                "reached EOF while reading pyc header of {}",
+                value::repr(value::str_alloc(name.to_string()))
+            ),
+        ));
+    }
+    let flags = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    if flags & !0b11 != 0 {
+        return Some(exc::raise_with_message(
+            exc::IMPORT_ERROR,
+            &format!(
+                "invalid flags {flags} in {}",
+                value::repr(value::str_alloc(name.to_string()))
+            ),
+        ));
+    }
+    Some(encode_int(i64::from(flags)))
+}
+
+/// Converts a path argument (`str`, `bytes`, or path-like) for the
+/// `_bootstrap_external` helpers.
+fn path_argument(argument: i64) -> Option<std::path::PathBuf> {
+    let argument = os_fspath(argument);
+    if failed() {
+        return None;
+    }
+    if let Some(text) = value::as_str(argument) {
+        return Some(std::path::PathBuf::from(text));
+    }
+    value::as_bytes(argument).map(|bytes| {
+        use std::os::unix::ffi::OsStrExt;
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    })
+}
+
+/// `_bootstrap_external._write_atomic(path, data, mode=0o666)`.
+fn bootstrap_write_atomic(args: &[i64]) -> i64 {
+    let Some(path) = path_argument(args[0]) else {
+        return exc::raise_with_message(TYPE_ERROR, "_write_atomic() path must be str");
+    };
+    let Some(data) = value::as_bytes(args[1])
+        .map(|bytes| bytes.to_vec())
+        .or_else(|| value::as_bytearray(args[1]).cloned())
+    else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "_write_atomic() data must be a bytes-like object",
+        );
+    };
+    let mode = args
+        .get(2)
+        .and_then(|value| value::as_integer(*value))
+        .unwrap_or(0o666) as u32
+        & 0o666;
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("pyc");
+    let temp = path.with_extension(format!("{extension}.{}.tmp", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&temp)?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, &path)
+    };
+    match write() {
+        Ok(()) => NONE,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            os_error_from_io("_write_atomic", error, path.to_str())
+        }
+    }
+}
+
+pub(crate) fn importlib_bootstrap_external_module() -> i64 {
+    const KEY: &str = "importlib._bootstrap_external.module";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let module = module_value_by_name("importlib._bootstrap_external");
+    globals::registry_set(KEY, module);
+    module
+}
+
 // -------------------------------------------------------------------------
 // Registry entry points
 // -------------------------------------------------------------------------
@@ -2882,7 +3140,7 @@ fn zipimporter_load_module(args: &[i64]) -> i64 {
 /// precedence over the loaders and finders implemented here, exactly like the
 /// legacy dispatch arm.
 fn dispatch_call(function: &str, args: &[i64]) -> i64 {
-    match crate::modules::importlib_bootstrap_external_call(function, args) {
+    match importlib_bootstrap_external_call(function, args) {
         Some(result) => result,
         None => call(function, args),
     }
@@ -2917,12 +3175,15 @@ fn attribute(name: &str) -> Option<i64> {
     }
 }
 
+mod specs;
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(dispatch_call),
     constant: Some(dispatch_constant),
     getattr: Some(attribute),
+    function_spec: Some(specs::function_spec),
     ..ModuleDef::EMPTY
 };
 

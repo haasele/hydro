@@ -44,6 +44,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use hydro_ir::{Builtin, MethodKind};
 
 use super::ModuleDef;
+use super::*;
+mod specs;
+use specs::function_spec;
+
 use crate::builtins;
 use crate::core::globals;
 use crate::exc::{self, ATTRIBUTE_ERROR, TYPE_ERROR};
@@ -107,6 +111,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     constant: Some(|name| Some(constant(name))),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

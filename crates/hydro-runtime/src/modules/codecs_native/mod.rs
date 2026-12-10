@@ -48,6 +48,10 @@ use std::os::raw::c_char;
 use hydro_ir::MethodKind;
 
 use super::ModuleDef;
+use super::*;
+
+mod specs;
+use specs::function_spec;
 
 use crate::builtins as core_builtins;
 use crate::core::globals;
@@ -65,6 +69,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_module: Some(call),
     call_kw_module: Some(call_kw),
     constant_module: Some(constant),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

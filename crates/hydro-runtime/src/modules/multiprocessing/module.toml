@@ -1,0 +1,3 @@
+names = ["multiprocessing", "_multiprocessing"]
+origin = "rust"
+official_tests = []

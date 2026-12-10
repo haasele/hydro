@@ -1,4 +1,11 @@
 use super::*;
+use crate::modules::helpers::test_support::*;
+
+use crate::iter;
+use crate::modules::helpers::test_support::{call as module_call, call_kw as module_call_kw};
+// The module's positional dispatcher (`call("pow", ...)`) must stay visible:
+// an explicit import wins over the test-support glob.
+use super::call;
 
 fn string(text: &str) -> i64 {
     value::str_from_bytes(text.as_bytes())
@@ -254,4 +261,101 @@ fn pow_supports_two_and_three_argument_forms() {
     assert_eq!(call("pow", &[value::float_new(2.0), int(3), int(5)]), NONE);
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     exc::clear();
+}
+
+#[test]
+fn builtins_module_materializes_native_functions() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    globals::reset();
+    exc::init();
+    assert!(stdlib::module("builtins").is_some());
+    assert_eq!(value::as_str(get("builtins", "__name__")), Some("builtins"));
+    for name in [
+        "len",
+        "print",
+        "open",
+        "setattr",
+        "compile",
+        "classmethod",
+        "staticmethod",
+        "property",
+    ] {
+        assert_eq!(
+            value::type_name(get("builtins", name)),
+            "function",
+            "{name} must materialize from the builtins spec"
+        );
+    }
+    // `object` is the cached universal base class, not a native function.
+    let object = get("builtins", "object");
+    assert_eq!(
+        value::class_display_name(object),
+        Some("object"),
+        "builtins.object must be a class"
+    );
+    assert_eq!(value::type_name(object), "type");
+    assert!(!exc::pending());
+}
+
+#[test]
+fn builtins_enumerate_start_format_and_compile_keywords() {
+    exc::init();
+    let items = value::list_new(vec![string("a"), string("b")]);
+    let enumerated = module_call_kw("builtins", "enumerate", &[items], &[("start", int(5))]);
+    assert!(!exc::pending());
+    // The runtime's `enumerate` builds its result eagerly; wrap it in the
+    // standard iterator protocol before draining.
+    let iterator = iter::iter_of(enumerated);
+    let mut seen = Vec::new();
+    loop {
+        let mut item = NONE;
+        if iter::iter_next(iterator, &mut item) == 0 {
+            break;
+        }
+        let pair = value::as_tuple(item).expect("enumerate pair");
+        seen.push((
+            as_int(pair[0]),
+            value::as_str(pair[1]).unwrap_or_default().to_string(),
+        ));
+    }
+    assert_eq!(seen, vec![(5, "a".to_string()), (6, "b".to_string())]);
+
+    assert_eq!(
+        value::as_str(module_call("builtins", "format", &[int(7)])),
+        Some("7")
+    );
+    assert_eq!(
+        value::as_str(module_call_kw(
+            "builtins",
+            "format",
+            &[int(255)],
+            &[("format_spec", string("x"))],
+        )),
+        Some("ff")
+    );
+
+    // `compile` builds a real runtime unit; the keyword-only `optimize`
+    // value is accepted (the evaluator keeps asserts and annotations as
+    // written, like `optimize=-1`).
+    let result = module_call_kw(
+        "builtins",
+        "compile",
+        &[string("x = 1"), string("<test>"), string("exec")],
+        &[("optimize", int(1))],
+    );
+    assert!(!exc::pending(), "{}", message());
+    let code = value::as_code(result).expect("compile returns a code object");
+    assert_eq!(code.filename, "<test>");
+}
+
+#[test]
+fn builtins_encoding_warning_is_the_warnings_class() {
+    exc::init();
+    let builtin = get("builtins", "EncodingWarning");
+    assert!(value::as_class(builtin).is_some());
+    assert_eq!(builtin, get("warnings", "EncodingWarning"));
+    assert_eq!(
+        value::as_class(builtin).map(|class| class.name.clone()),
+        Some("EncodingWarning".to_string())
+    );
 }

@@ -1,0 +1,2613 @@
+//! `io`/`_io`: the stream hierarchy and `open`.
+//!
+//! Hydro's in-memory and file-backed streams are native objects sharing the
+//! CPython class names. `io.open` accepts the full mode syntax but only
+//! implements buffering itself: `buffering`, `errors` and `newline` mean
+//! "use the default" for every optional argument. Universal-newline
+//! translation is not implemented: `newline` is accepted and ignored for text
+//! mode, as are `errors`. Binary mode rejects `encoding`, `newline` and
+//! `errors` with `ValueError`, like CPython.
+
+use super::ModuleDef;
+use super::*;
+mod specs;
+
+/// `io.open(file, mode="r", encoding=None, newline=None, errors=None)`.
+///
+/// UTF-8 text mode (`r`, `w`, `a`, `x`, optionally with `t`) and binary mode
+/// (the same letters with `b`) are implemented. A keyword call arrives with
+/// `None` in every omitted slot (the frontend fills the gaps), so `None` means
+/// "use the default" for every optional argument. Universal-newline
+/// translation is not implemented: `newline` is accepted and ignored for text
+/// mode, as are `errors`. Binary mode rejects `encoding`, `newline` and
+/// `errors` with `ValueError`, like CPython.
+/// `io.UnsupportedOperation`: an `OSError`/`ValueError` subclass used by the
+/// `_pyio` file objects.
+fn io_unsupported_operation_class() -> i64 {
+    let key = "io.UnsupportedOperation";
+    if let Some(class) = globals::registry_get(key) {
+        return class;
+    }
+    let base = exc::exception_class(exc::OS_ERROR);
+    let class = value::class_new("UnsupportedOperation".to_string(), base, Vec::new());
+    globals::registry_set(key, class);
+    class
+}
+
+fn io_call(function: &str, args: &[i64]) -> i64 {
+    if let Some(method) = function.strip_prefix("StringIO.") {
+        return string_io_method(method, args);
+    }
+    if let Some(method) = function.strip_prefix("BytesIO.") {
+        return bytes_io_method(method, args);
+    }
+    if let Some(method) = function.strip_prefix("TextIOWrapper.") {
+        return text_io_wrapper_method(method, args);
+    }
+    if let Some(method) = function.strip_prefix("IncrementalNewlineDecoder.") {
+        return incremental_newline_decoder_method(method, args);
+    }
+    match function {
+        "open" => io_open(args),
+        "StringIO" => string_io_new(args),
+        "BytesIO" => bytes_io_new(args),
+        "TextIOWrapper" => text_io_wrapper_new(args),
+        "IncrementalNewlineDecoder" => incremental_newline_decoder_new(args),
+        "FileIO" => file_io_new(args),
+        "BufferedReader" => buffered_reader_new(args),
+        "BufferedWriter" => buffered_writer_new(args),
+        "text_encoding" => io_text_encoding(args),
+        "open_code" => io_open_code(args),
+        _ => missing_attribute("io", function),
+    }
+}
+
+/// Keyword-aware `io` dispatch.
+///
+/// `io.open`'s declared parameters are bound into positional slots by the ABI
+/// binder (with `None` padding for omitted ones), so normally no keyword name
+/// reaches this point. A name that remains is either a duplicate of a
+/// positional parameter or unknown; both are rejected the way CPython's
+/// argument clinic does.
+fn io_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if let Some((name, _)) = keywords.first() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("{function}() got an unexpected keyword argument '{name}'"),
+        );
+    }
+    io_call(function, args)
+}
+
+/// `io.__all__`: the names this runtime's `io` module actually resolves.
+fn io_all_list() -> i64 {
+    if let Some(cached) = globals::registry_get("io.__all__") {
+        return cached;
+    }
+    let names = [
+        "open",
+        "open_code",
+        "text_encoding",
+        "DEFAULT_BUFFER_SIZE",
+        "BytesIO",
+        "StringIO",
+        "BufferedIOBase",
+        "BufferedWriter",
+        "BufferedReader",
+        "FileIO",
+        "IncrementalNewlineDecoder",
+        "IOBase",
+        "RawIOBase",
+        "TextIOBase",
+        "TextIOWrapper",
+        "Reader",
+        "Writer",
+        "SEEK_SET",
+        "SEEK_CUR",
+        "SEEK_END",
+    ];
+    let mut values = Vec::with_capacity(names.len());
+    let mut roots = Vec::with_capacity(names.len());
+    for name in names {
+        // Every listed name is one the module really resolves; a failure means
+        // a runtime arm is missing, so propagate it rather than advertising a
+        // name that would raise on access.
+        let resolved = module_get_default_named("io", name);
+        if exc::pending() {
+            for root in roots.into_iter().rev() {
+                heap::release_roots(root);
+            }
+            return NONE;
+        }
+        // `__all__` is a list of names, not the resolved objects. Resolve
+        // each name first so a missing implementation is still reported
+        // instead of advertising a name that would fail on access.
+        let _ = resolved;
+        let item = value::str_alloc(name.to_string());
+        roots.push(heap::root_values(&[item]));
+        values.push(item);
+    }
+    let list = value::list_new(values);
+    globals::registry_set("io.__all__", list);
+    for root in roots.into_iter().rev() {
+        heap::release_roots(root);
+    }
+    list
+}
+
+/// `io.text_encoding(encoding, stacklevel=2)`: returns `encoding` unchanged or
+/// `"locale"` for `None`. Hydro's `sys.flags.warn_default_encoding` is 0, so no
+/// `EncodingWarning` is emitted (and `stacklevel` is accepted and ignored).
+fn io_text_encoding(args: &[i64]) -> i64 {
+    let encoding = args.first().copied().unwrap_or(NONE);
+    if encoding == NONE {
+        return value::str_from_bytes(b"locale");
+    }
+    match value::as_str(encoding) {
+        Some(text) => value::str_alloc(text.to_string()),
+        None => exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "text_encoding() argument must be str or None, not {}",
+                value::type_name(encoding)
+            ),
+        ),
+    }
+}
+
+/// `io.open_code(path)`: opens `path` for binary reading through the normal
+/// file API.
+fn io_open_code(args: &[i64]) -> i64 {
+    let mode = value::str_from_bytes(b"rb");
+    io_open(&[args[0], mode])
+}
+
+/// Cached native `io` class. Stream instances compare by class identity, so
+/// every access must return the same class value.
+fn in_memory_class(name: &str, base: i64, methods: Vec<(String, i64)>) -> i64 {
+    let key = format!("io.{name}");
+    if let Some(cached) = globals::registry_get(&key) {
+        return cached;
+    }
+    // The method table holds freshly allocated native functions; root them
+    // while the class object itself is being allocated and registered.
+    let mut method_values: Vec<i64> = methods.iter().map(|(_, value)| *value).collect();
+    let module = value::str_alloc("io".to_string());
+    method_values.push(module);
+    let method_roots = heap::root_values(&method_values);
+    let methods = methods
+        .into_iter()
+        .map(|(name, function)| (name, function, hydro_ir::MethodKind::Normal))
+        .collect();
+    let class = value::class_new_full(
+        name.to_string(),
+        base,
+        methods,
+        vec![("__module__".to_string(), module)],
+    );
+    let class_roots = heap::root_values(&[class]);
+    globals::registry_set(&key, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(method_roots);
+    class
+}
+
+/// Cached `io` base class. The hierarchy matches CPython where the runtime
+/// can express it: `RawIOBase`, `TextIOBase` and `BufferedIOBase` derive from
+/// `IOBase`, and the concrete stream classes derive from those.
+fn io_base_class(name: &str) -> i64 {
+    let base = match name {
+        "IOBase" => NONE,
+        "RawIOBase" | "TextIOBase" | "BufferedIOBase" => io_base_class("IOBase"),
+        _ => NONE,
+    };
+    in_memory_class(name, base, Vec::new())
+}
+
+/// `io.Reader` / `io.Writer`: `abc.ABC` subclasses with the CPython protocol
+/// body and a structural `__subclasshook__`. The single abstract method is
+/// declared so the class shape matches `Lib/io.py`; Hydro has no abstract
+/// instantiation check, so the body returns `None` like the source's `pass`.
+fn io_protocol_class(name: &str) -> i64 {
+    let key = format!("io.{name}");
+    if let Some(cached) = globals::registry_get(&key) {
+        return cached;
+    }
+    let (method_name, method_entry, hook_entry, signature): (
+        &str,
+        extern "C" fn(*const i64) -> i64,
+        extern "C" fn(*const i64) -> i64,
+        Vec<value::ParamMeta>,
+    ) = if name == "Reader" {
+        (
+            "read",
+            io_reader_read_entry,
+            io_reader_subclasshook_entry,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: hydro_ir::ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "size".to_string(),
+                    kind: hydro_ir::ParamKind::PosOnly,
+                    default: Some(NONE),
+                },
+            ],
+        )
+    } else {
+        (
+            "write",
+            io_writer_write_entry,
+            io_writer_subclasshook_entry,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: hydro_ir::ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "data".to_string(),
+                    kind: hydro_ir::ParamKind::PosOnly,
+                    default: None,
+                },
+            ],
+        )
+    };
+    let method_name_static = if name == "Reader" {
+        "_io_reader_read"
+    } else {
+        "_io_writer_write"
+    };
+    let hook_name_static = if name == "Reader" {
+        "_io_reader_subclasshook"
+    } else {
+        "_io_writer_subclasshook"
+    };
+    let method = value::native_function_new("io", method_name_static, usize::MAX);
+    value::function_set_signature(method, signature);
+    value::function_set_full_entry(method, method_entry as *const () as usize);
+    let hook = value::native_function_new("io", hook_name_static, 2);
+    value::function_set_signature(
+        hook,
+        vec![
+            value::ParamMeta {
+                name: "cls".to_string(),
+                kind: hydro_ir::ParamKind::Positional,
+                default: None,
+            },
+            value::ParamMeta {
+                name: "candidate".to_string(),
+                kind: hydro_ir::ParamKind::Positional,
+                default: None,
+            },
+        ],
+    );
+    value::function_set_full_entry(hook, hook_entry as *const () as usize);
+    let base = abc::constant("ABC");
+    let slots = value::tuple_new(Vec::new());
+    let roots = heap::root_values(&[base, method, hook, slots]);
+    let class = value::class_new_multi(
+        name.to_string(),
+        vec![base],
+        NONE,
+        vec![
+            (
+                method_name.to_string(),
+                method,
+                hydro_ir::MethodKind::Normal,
+            ),
+            (
+                "__subclasshook__".to_string(),
+                hook,
+                hydro_ir::MethodKind::Classmethod,
+            ),
+        ],
+        vec![("__slots__".to_string(), slots)],
+    );
+    if !exc::pending() {
+        let class_roots = heap::root_values(&[class]);
+        globals::registry_set(&key, class);
+        heap::release_roots(class_roots);
+    }
+    heap::release_roots(roots);
+    class
+}
+
+extern "C" fn io_reader_read_entry(_argv: *const i64) -> i64 {
+    NONE
+}
+
+extern "C" fn io_writer_write_entry(_argv: *const i64) -> i64 {
+    NONE
+}
+
+extern "C" fn io_reader_subclasshook_entry(argv: *const i64) -> i64 {
+    // SAFETY: the classmethod binder passes `(cls, candidate)`.
+    io_protocol_subclasshook(unsafe { *argv.add(1) }, "read")
+}
+
+extern "C" fn io_writer_subclasshook_entry(argv: *const i64) -> i64 {
+    // SAFETY: the classmethod binder passes `(cls, candidate)`.
+    io_protocol_subclasshook(unsafe { *argv.add(1) }, "write")
+}
+
+fn io_protocol_subclasshook(candidate: i64, method: &str) -> i64 {
+    if value::as_class(candidate).is_none() {
+        return value::NOT_IMPLEMENTED;
+    }
+    if value::class_lookup(candidate, method).is_some() {
+        TRUE
+    } else {
+        value::NOT_IMPLEMENTED
+    }
+}
+
+const IND_DECODER: &str = "_hydro_ind_decoder";
+const IND_TRANSLATE: &str = "_hydro_ind_translate";
+const IND_PENDING: &str = "_hydro_ind_pending";
+const IND_SEEN: &str = "_hydro_ind_seen";
+
+/// The cached `io.IncrementalNewlineDecoder` class.
+///
+/// The instance state lives in attributes: the wrapped decoder, the
+/// `translate` flag, the pending trailing `\r` and the newline-kind flags
+/// behind the public `newlines` attribute. `doctest` constructs it with
+/// `decoder=None`, which decodes `str` input directly.
+fn incremental_newline_decoder_class() -> i64 {
+    in_memory_class(
+        "IncrementalNewlineDecoder",
+        value::object_class(),
+        vec![
+            (
+                "__init__".to_string(),
+                value::native_function_new("io", "IncrementalNewlineDecoder.__init__", usize::MAX),
+            ),
+            (
+                "decode".to_string(),
+                value::native_function_new("io", "IncrementalNewlineDecoder.decode", usize::MAX),
+            ),
+            (
+                "getstate".to_string(),
+                value::native_function_new("io", "IncrementalNewlineDecoder.getstate", 1),
+            ),
+            (
+                "setstate".to_string(),
+                value::native_function_new("io", "IncrementalNewlineDecoder.setstate", 2),
+            ),
+            (
+                "reset".to_string(),
+                value::native_function_new("io", "IncrementalNewlineDecoder.reset", 1),
+            ),
+        ],
+    )
+}
+
+/// `IncrementalNewlineDecoder(decoder, translate, errors='strict')`.
+fn incremental_newline_decoder_new(args: &[i64]) -> i64 {
+    let instance = value::instance_new(incremental_newline_decoder_class());
+    let roots = heap::root_values(&[instance]);
+    incremental_newline_decoder_init(instance, args, 0);
+    heap::release_roots(roots);
+    if exc::pending() {
+        NONE
+    } else {
+        instance
+    }
+}
+
+/// `IncrementalNewlineDecoder.__init__`: shared by the module-call constructor
+/// and by a class call through a first-class class value.
+fn incremental_newline_decoder_init(instance: i64, args: &[i64], start: usize) -> i64 {
+    let decoder = args.get(start).copied().unwrap_or(NONE);
+    let translate = args
+        .get(start + 1)
+        .copied()
+        .map(value::truthy)
+        .unwrap_or(false);
+    io_store(instance, IND_DECODER, decoder);
+    io_store(instance, IND_TRANSLATE, value::bool_value(translate));
+    io_store(instance, IND_PENDING, value::str_from_bytes(b""));
+    io_store(instance, IND_SEEN, encode_int(0));
+    io_store(instance, "newlines", NONE);
+    NONE
+}
+
+fn incremental_newline_decoder_method(method: &str, args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("IncrementalNewlineDecoder.{method}() missing self"),
+        );
+    };
+    match method {
+        "__init__" => incremental_newline_decoder_init(instance, args, 1),
+        "decode" => incremental_newline_decoder_decode(instance, args),
+        "getstate" => {
+            // CPython's state is `(buffer, flag)`: the undecoded buffer of
+            // the wrapped decoder (empty for `decoder=None`) and the
+            // decoder's own flag shifted left one bit, with the pending `\r`
+            // for a split `\r\n` in bit 0.
+            let decoder = value::instance_attr(instance, IND_DECODER).unwrap_or(NONE);
+            let pending = value::instance_attr(instance, IND_PENDING)
+                .and_then(value::as_str)
+                .unwrap_or("");
+            let (buffer, flag) = if decoder == NONE {
+                (value::bytes_from_slice(b""), 0)
+            } else {
+                let getstate = crate::core::methods::getattr(decoder, b"getstate".as_ptr(), 8);
+                if exc::pending() {
+                    return NONE;
+                }
+                let state = crate::core::builtins::call(getstate, 0, std::ptr::null());
+                if exc::pending() {
+                    return NONE;
+                }
+                match value::as_tuple(state).or_else(|| value::as_list(state)) {
+                    Some(items) if items.len() >= 2 => {
+                        (items[0], value::as_integer(items[1]).unwrap_or(0))
+                    }
+                    _ => {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!(
+                                "getstate() must return a tuple, not {}",
+                                value::type_name(state)
+                            ),
+                        )
+                    }
+                }
+            };
+            let mut flag = flag.wrapping_shl(1);
+            if !pending.is_empty() {
+                flag |= 1;
+            }
+            value::tuple_new(vec![buffer, ops::int_result(flag)])
+        }
+        "setstate" => {
+            let Some(state) = args.get(1).copied() else {
+                return exc::raise_with_message(TYPE_ERROR, "setstate() missing required argument");
+            };
+            let items = value::as_tuple(state).or_else(|| value::as_list(state));
+            let Some(items) = items else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "setstate() argument must be a tuple, not {}",
+                        value::type_name(state)
+                    ),
+                );
+            };
+            if items.len() < 2 {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "setstate() argument must be a 2-tuple",
+                );
+            }
+            let Some(flag) = value::as_integer(items[1]) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "setstate() flag must be an integer, not {}",
+                        value::type_name(items[1])
+                    ),
+                );
+            };
+            // Bit 0 is the pending `\r`; the rest is the wrapped decoder's
+            // own state. `newlines` is not part of the state (like CPython).
+            io_store(
+                instance,
+                IND_PENDING,
+                if flag & 1 != 0 {
+                    value::str_from_bytes(b"\r")
+                } else {
+                    value::str_from_bytes(b"")
+                },
+            );
+            let decoder = value::instance_attr(instance, IND_DECODER).unwrap_or(NONE);
+            if decoder != NONE {
+                let setstate = crate::core::methods::getattr(decoder, b"setstate".as_ptr(), 8);
+                if exc::pending() {
+                    return NONE;
+                }
+                let inner = value::tuple_new(vec![items[0], ops::int_result(flag >> 1)]);
+                let argv = [inner];
+                let result = crate::core::builtins::call(setstate, argv.len(), argv.as_ptr());
+                if exc::pending() {
+                    return NONE;
+                }
+                let _ = result;
+            }
+            NONE
+        }
+        "reset" => {
+            io_store(instance, IND_PENDING, value::str_from_bytes(b""));
+            io_store(instance, IND_SEEN, encode_int(0));
+            io_store(instance, "newlines", NONE);
+            NONE
+        }
+        _ => missing_attribute("io", method),
+    }
+}
+
+fn incremental_newline_decoder_decode(instance: i64, args: &[i64]) -> i64 {
+    let input = args.get(1).copied().unwrap_or(NONE);
+    let final_input = args.get(2).copied().map(value::truthy).unwrap_or(false);
+    let decoder = value::instance_attr(instance, IND_DECODER).unwrap_or(NONE);
+    let decoded = if decoder == NONE {
+        match value::as_str(input) {
+            Some(text) => text.to_string(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "decoder should return a string result, not '{}'",
+                        value::type_name(input)
+                    ),
+                )
+            }
+        }
+    } else {
+        let decode = crate::core::methods::getattr(decoder, b"decode".as_ptr(), 6);
+        if exc::pending() {
+            return NONE;
+        }
+        let argv = [input, value::bool_value(final_input)];
+        let result = crate::core::builtins::call(decode, argv.len(), argv.as_ptr());
+        if exc::pending() {
+            return NONE;
+        }
+        match value::as_str(result) {
+            Some(text) => text.to_string(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "decoder should return a string result, not '{}'",
+                        value::type_name(result)
+                    ),
+                )
+            }
+        }
+    };
+    let translate = value::instance_attr(instance, IND_TRANSLATE)
+        .map(value::truthy)
+        .unwrap_or(false);
+    let pending = value::instance_attr(instance, IND_PENDING)
+        .and_then(value::as_str)
+        .unwrap_or("");
+    let mut text = String::with_capacity(pending.len() + decoded.len());
+    text.push_str(pending);
+    text.push_str(&decoded);
+    // Hold a trailing `\r` until the next chunk (or the final call) so a
+    // split `\r\n` is never mistaken for two line endings.
+    let mut pending = String::new();
+    if !final_input && text.ends_with('\r') {
+        text.pop();
+        pending.push('\r');
+    }
+    incremental_record_newlines(instance, &text);
+    if translate {
+        text = translate_newlines_for_decoder(&text);
+    }
+    io_store(
+        instance,
+        IND_PENDING,
+        value::str_from_bytes(pending.as_bytes()),
+    );
+    value::str_alloc(text)
+}
+
+/// Universal-newline translation for the decoder (`translate=True`).
+fn translate_newlines_for_decoder(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_string();
+    }
+    let mut translated = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            translated.push('\n');
+        } else {
+            translated.push(ch);
+        }
+    }
+    translated
+}
+
+/// Records the newline kinds in `text` and refreshes the public `newlines`
+/// attribute. The flag bits mirror CPython's decoder: `\r` = 1, `\n` = 2,
+/// `\r\n` = 4.
+fn incremental_record_newlines(instance: i64, text: &str) {
+    let mut seen = value::instance_attr(instance, IND_SEEN)
+        .and_then(value::as_integer)
+        .unwrap_or(0);
+    let before = seen;
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\r' => {
+                if chars.get(index + 1) == Some(&'\n') {
+                    seen |= 4;
+                    index += 1;
+                } else {
+                    seen |= 1;
+                }
+            }
+            '\n' => seen |= 2,
+            _ => {}
+        }
+        index += 1;
+    }
+    if seen == before {
+        return;
+    }
+    io_store(instance, IND_SEEN, ops::int_result(seen));
+    incremental_store_newlines(instance, seen);
+}
+
+/// Publishes the `newlines` attribute for the newline-kind flag bits.
+fn incremental_store_newlines(instance: i64, seen: i64) {
+    let mut names: Vec<&str> = Vec::new();
+    if seen & 1 != 0 {
+        names.push("\r");
+    }
+    if seen & 2 != 0 {
+        names.push("\n");
+    }
+    if seen & 4 != 0 {
+        names.push("\r\n");
+    }
+    let newlines = match names.as_slice() {
+        [] => NONE,
+        [only] => value::str_from_bytes(only.as_bytes()),
+        names => value::tuple_new(
+            names
+                .iter()
+                .map(|name| value::str_from_bytes(name.as_bytes()))
+                .collect(),
+        ),
+    };
+    io_store(instance, "newlines", newlines);
+}
+
+/// The cached class for a file object's current state. Used by `type()`,
+/// `isinstance` and the module lookup for the class constants.
+pub(crate) fn io_file_class(class: value::FileClass) -> i64 {
+    match class {
+        value::FileClass::FileIO => {
+            in_memory_class("FileIO", io_base_class("RawIOBase"), Vec::new())
+        }
+        value::FileClass::BufferedReader => in_memory_class(
+            "BufferedReader",
+            io_base_class("BufferedIOBase"),
+            Vec::new(),
+        ),
+        value::FileClass::BufferedWriter => in_memory_class(
+            "BufferedWriter",
+            io_base_class("BufferedIOBase"),
+            Vec::new(),
+        ),
+        value::FileClass::TextIOWrapper => text_io_wrapper_class(),
+    }
+}
+
+fn string_io_class() -> i64 {
+    in_memory_class(
+        "StringIO",
+        io_base_class("TextIOBase"),
+        vec![
+            (
+                "write".to_string(),
+                value::native_function_new("io", "StringIO.write", 2),
+            ),
+            (
+                "read".to_string(),
+                value::native_function_new("io", "StringIO.read", 2),
+            ),
+            (
+                "readline".to_string(),
+                value::native_function_new("io", "StringIO.readline", 2),
+            ),
+            (
+                "getvalue".to_string(),
+                value::native_function_new("io", "StringIO.getvalue", 1),
+            ),
+            (
+                "seek".to_string(),
+                value::native_function_new("io", "StringIO.seek", 3),
+            ),
+            (
+                "tell".to_string(),
+                value::native_function_new("io", "StringIO.tell", 1),
+            ),
+            (
+                "close".to_string(),
+                value::native_function_new("io", "StringIO.close", 1),
+            ),
+            (
+                "flush".to_string(),
+                value::native_function_new("io", "StringIO.flush", 1),
+            ),
+            (
+                "readable".to_string(),
+                value::native_function_new("io", "StringIO.readable", 1),
+            ),
+            (
+                "writable".to_string(),
+                value::native_function_new("io", "StringIO.writable", 1),
+            ),
+            (
+                "seekable".to_string(),
+                value::native_function_new("io", "StringIO.seekable", 1),
+            ),
+            (
+                "__enter__".to_string(),
+                value::native_function_new("io", "StringIO.__enter__", 1),
+            ),
+            (
+                "__exit__".to_string(),
+                value::native_function_new("io", "StringIO.__exit__", 4),
+            ),
+        ],
+    )
+}
+
+fn bytes_io_class() -> i64 {
+    in_memory_class(
+        "BytesIO",
+        io_base_class("BufferedIOBase"),
+        vec![
+            (
+                "write".to_string(),
+                value::native_function_new("io", "BytesIO.write", 2),
+            ),
+            (
+                "read".to_string(),
+                value::native_function_new("io", "BytesIO.read", 2),
+            ),
+            (
+                "readline".to_string(),
+                value::native_function_new("io", "BytesIO.readline", 2),
+            ),
+            (
+                "getvalue".to_string(),
+                value::native_function_new("io", "BytesIO.getvalue", 1),
+            ),
+            (
+                "seek".to_string(),
+                value::native_function_new("io", "BytesIO.seek", 3),
+            ),
+            (
+                "tell".to_string(),
+                value::native_function_new("io", "BytesIO.tell", 1),
+            ),
+            (
+                "close".to_string(),
+                value::native_function_new("io", "BytesIO.close", 1),
+            ),
+            (
+                "flush".to_string(),
+                value::native_function_new("io", "BytesIO.flush", 1),
+            ),
+            (
+                "readable".to_string(),
+                value::native_function_new("io", "BytesIO.readable", 1),
+            ),
+            (
+                "writable".to_string(),
+                value::native_function_new("io", "BytesIO.writable", 1),
+            ),
+            (
+                "seekable".to_string(),
+                value::native_function_new("io", "BytesIO.seekable", 1),
+            ),
+            (
+                "__enter__".to_string(),
+                value::native_function_new("io", "BytesIO.__enter__", 1),
+            ),
+            (
+                "__exit__".to_string(),
+                value::native_function_new("io", "BytesIO.__exit__", 4),
+            ),
+        ],
+    )
+}
+
+const IO_DATA: &str = "_hydro_io_data";
+const IO_POS: &str = "_hydro_io_pos";
+const IO_CLOSED: &str = "closed";
+
+/// Raises `ValueError` when an in-memory stream has been closed.
+pub(crate) fn io_open_check(instance: i64) -> Option<i64> {
+    match value::instance_attr(instance, IO_CLOSED) {
+        Some(closed) if closed == TRUE => Some(exc::raise_with_message(
+            VALUE_ERROR,
+            "I/O operation on closed file.",
+        )),
+        _ => None,
+    }
+}
+
+fn io_store(instance: i64, name: &str, value: i64) {
+    let roots = heap::root_values(&[value]);
+    value::instance_setattr(instance, name.to_string(), value);
+    heap::release_roots(roots);
+}
+
+pub(crate) fn io_data(instance: i64) -> i64 {
+    value::instance_attr(instance, IO_DATA).unwrap_or(NONE)
+}
+
+pub(crate) fn io_pos(instance: i64) -> usize {
+    value::instance_attr(instance, IO_POS)
+        .and_then(value::as_integer)
+        .and_then(|pos| usize::try_from(pos).ok())
+        .unwrap_or(0)
+}
+
+pub(crate) fn io_set_pos(instance: i64, pos: usize) {
+    io_store(instance, IO_POS, ops::int_result(pos as i64));
+}
+
+fn io_size_arg(value: i64) -> Result<i64, i64> {
+    match value::as_integer(value) {
+        Some(size) => Ok(size),
+        None => Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "argument should be integer or None, not {}",
+                value::type_name(value)
+            ),
+        )),
+    }
+}
+
+/// `io` seek offset: a heap `BigInt` is an integer but does not fit the
+/// platform position type, so it raises `OverflowError` like CPython rather
+/// than the generic "expected integer" `TypeError`.
+fn io_seek_int(value: i64) -> Result<i64, i64> {
+    if let Some(integer) = value::as_integer(value) {
+        return Ok(integer);
+    }
+    if value::as_bigint(value).is_some() {
+        return Err(exc::raise_with_message(
+            OVERFLOW_ERROR,
+            "Python int too large to convert to C ssize_t",
+        ));
+    }
+    Err(exc::raise_with_message(
+        TYPE_ERROR,
+        &format!("integer argument expected, got {}", value::type_name(value)),
+    ))
+}
+
+fn io_seek(instance: i64, args: &[i64], length: usize) -> i64 {
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    let offset = match args.get(1).copied() {
+        Some(value) => match io_seek_int(value) {
+            Ok(offset) => offset,
+            Err(error) => return error,
+        },
+        None => {
+            return exc::raise_with_message(TYPE_ERROR, "seek() missing required argument 'pos'")
+        }
+    };
+    let whence = match args.get(2).copied() {
+        None | Some(NONE) => 0,
+        Some(value) => match io_seek_int(value) {
+            Ok(whence) => whence,
+            Err(error) => return error,
+        },
+    };
+    let base = match whence {
+        0 => 0,
+        1 => io_pos(instance) as i64,
+        2 => length as i64,
+        other => {
+            return exc::raise_with_message(
+                VALUE_ERROR,
+                &format!("invalid whence ({other}, should be 0, 1 or 2)"),
+            )
+        }
+    };
+    let target = base.saturating_add(offset);
+    if target < 0 {
+        return exc::raise_with_message(VALUE_ERROR, &format!("negative seek position {target}"));
+    }
+    io_set_pos(instance, target as usize);
+    ops::int_result(target)
+}
+
+fn io_tell(instance: i64) -> i64 {
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    ops::int_result(io_pos(instance) as i64)
+}
+
+fn io_close(instance: i64) -> i64 {
+    io_store(instance, IO_CLOSED, TRUE);
+    NONE
+}
+
+fn io_enter(instance: i64) -> i64 {
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    instance
+}
+
+fn io_exit(instance: i64) -> i64 {
+    io_close(instance);
+    FALSE
+}
+
+fn io_probe(instance: i64) -> i64 {
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    TRUE
+}
+
+/// `io.StringIO(initial_value="", newline="\n")`.
+fn string_io_new(args: &[i64]) -> i64 {
+    let instance = value::instance_new(string_io_class());
+    string_io_init(instance, args.first().copied())
+}
+
+fn string_io_init(instance: i64, initial: Option<i64>) -> i64 {
+    let roots = heap::root_values(&[instance]);
+    let result = string_io_init_attrs(instance, initial);
+    heap::release_roots(roots);
+    result
+}
+
+fn string_io_init_attrs(instance: i64, initial: Option<i64>) -> i64 {
+    let initial = match initial {
+        None | Some(NONE) => String::new(),
+        Some(value) => match value::as_str(value) {
+            Some(text) => text.to_string(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "initial_value should be a string, not {}",
+                        value::type_name(value)
+                    ),
+                )
+            }
+        },
+    };
+    io_store(instance, IO_DATA, value::str_from_bytes(initial.as_bytes()));
+    io_set_pos(instance, 0);
+    io_store(instance, IO_CLOSED, FALSE);
+    instance
+}
+
+fn string_io_method(method: &str, args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, &format!("StringIO.{method}() missing self"));
+    };
+    match method {
+        "write" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            let Some(value) = args.get(1).copied() else {
+                return exc::raise_with_message(TYPE_ERROR, "write() missing required argument");
+            };
+            let Some(text) = value::as_str(value) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "string argument expected, got '{}'",
+                        value::type_name(value)
+                    ),
+                );
+            };
+            let text = text.to_string();
+            let mut chars: Vec<char> = value::as_str(io_data(instance))
+                .unwrap_or_default()
+                .chars()
+                .collect();
+            let pos = io_pos(instance);
+            while chars.len() < pos {
+                chars.push('\0');
+            }
+            let written = text.chars().count();
+            for (index, ch) in text.chars().enumerate() {
+                let at = pos + index;
+                if at < chars.len() {
+                    chars[at] = ch;
+                } else {
+                    chars.push(ch);
+                }
+            }
+            io_store(
+                instance,
+                IO_DATA,
+                value::str_alloc(chars.into_iter().collect()),
+            );
+            io_set_pos(instance, pos + written);
+            ops::int_result(written as i64)
+        }
+        "read" | "readline" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            let data: Vec<char> = value::as_str(io_data(instance))
+                .unwrap_or_default()
+                .chars()
+                .collect();
+            let pos = io_pos(instance).min(data.len());
+            let limit = match args.get(1).copied() {
+                None | Some(NONE) => -1,
+                Some(value) => match io_size_arg(value) {
+                    Ok(size) => size,
+                    Err(error) => return error,
+                },
+            };
+            let end = if method == "readline" {
+                let mut end = data.len();
+                if limit >= 0 {
+                    end = end.min(pos.saturating_add(limit as usize));
+                }
+                match data[pos..end].iter().position(|ch| *ch == '\n') {
+                    Some(offset) => pos + offset + 1,
+                    None => end,
+                }
+            } else if limit < 0 {
+                data.len()
+            } else {
+                data.len().min(pos.saturating_add(limit as usize))
+            };
+            let text: String = data[pos..end].iter().collect();
+            io_set_pos(instance, end);
+            value::str_alloc(text)
+        }
+        "getvalue" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            match value::instance_attr(instance, IO_DATA) {
+                Some(data) => data,
+                None => value::str_alloc(String::new()),
+            }
+        }
+        "seek" => {
+            let length = value::as_str(io_data(instance))
+                .unwrap_or_default()
+                .chars()
+                .count();
+            io_seek(instance, args, length)
+        }
+        "tell" => io_tell(instance),
+        "close" => io_close(instance),
+        "flush" => match io_open_check(instance) {
+            Some(error) => error,
+            None => NONE,
+        },
+        "readable" | "writable" | "seekable" => io_probe(instance),
+        "__enter__" => io_enter(instance),
+        "__exit__" => io_exit(instance),
+        _ => missing_attribute("io", method),
+    }
+}
+
+/// `io.BytesIO(initial_bytes=b"")`.
+fn bytes_io_new(args: &[i64]) -> i64 {
+    let instance = value::instance_new(bytes_io_class());
+    bytes_io_init(instance, args.first().copied())
+}
+
+fn bytes_io_init(instance: i64, initial: Option<i64>) -> i64 {
+    let roots = heap::root_values(&[instance]);
+    let result = bytes_io_init_attrs(instance, initial);
+    heap::release_roots(roots);
+    result
+}
+
+fn bytes_io_init_attrs(instance: i64, initial: Option<i64>) -> i64 {
+    let initial = match initial {
+        None | Some(NONE) => Vec::new(),
+        Some(value) => match value::as_bytes(value) {
+            Some(bytes) => bytes.to_vec(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "a bytes-like object is required, not '{}'",
+                        value::type_name(value)
+                    ),
+                )
+            }
+        },
+    };
+    io_store(instance, IO_DATA, value::bytes_new(initial));
+    io_set_pos(instance, 0);
+    io_store(instance, IO_CLOSED, FALSE);
+    instance
+}
+
+fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, &format!("BytesIO.{method}() missing self"));
+    };
+    match method {
+        "write" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            let Some(value) = args.get(1).copied() else {
+                return exc::raise_with_message(TYPE_ERROR, "write() missing required argument");
+            };
+            let Some(data) = value::as_bytes(value) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "a bytes-like object is required, not '{}'",
+                        value::type_name(value)
+                    ),
+                );
+            };
+            let data = data.to_vec();
+            let mut bytes: Vec<u8> = value::as_bytes(io_data(instance)).unwrap_or(&[]).to_vec();
+            let pos = io_pos(instance);
+            while bytes.len() < pos {
+                bytes.push(0);
+            }
+            for (index, byte) in data.iter().enumerate() {
+                let at = pos + index;
+                if at < bytes.len() {
+                    bytes[at] = *byte;
+                } else {
+                    bytes.push(*byte);
+                }
+            }
+            let written = data.len();
+            io_store(instance, IO_DATA, value::bytes_new(bytes));
+            io_set_pos(instance, pos + written);
+            ops::int_result(written as i64)
+        }
+        "read" | "readline" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            let data: Vec<u8> = value::as_bytes(io_data(instance)).unwrap_or(&[]).to_vec();
+            let pos = io_pos(instance).min(data.len());
+            let limit = match args.get(1).copied() {
+                None | Some(NONE) => -1,
+                Some(value) => match io_size_arg(value) {
+                    Ok(size) => size,
+                    Err(error) => return error,
+                },
+            };
+            let end = if method == "readline" {
+                let mut end = data.len();
+                if limit >= 0 {
+                    end = end.min(pos.saturating_add(limit as usize));
+                }
+                match data[pos..end].iter().position(|byte| *byte == b'\n') {
+                    Some(offset) => pos + offset + 1,
+                    None => end,
+                }
+            } else if limit < 0 {
+                data.len()
+            } else {
+                data.len().min(pos.saturating_add(limit as usize))
+            };
+            let slice = data[pos..end].to_vec();
+            io_set_pos(instance, end);
+            value::bytes_new(slice)
+        }
+        "getvalue" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            match value::instance_attr(instance, IO_DATA) {
+                Some(data) => data,
+                None => value::bytes_new(Vec::new()),
+            }
+        }
+        "seek" => {
+            let length = value::as_bytes(io_data(instance)).unwrap_or(&[]).len();
+            io_seek(instance, args, length)
+        }
+        "tell" => io_tell(instance),
+        "close" => io_close(instance),
+        "flush" => match io_open_check(instance) {
+            Some(error) => error,
+            None => NONE,
+        },
+        "readable" | "writable" | "seekable" => io_probe(instance),
+        "__enter__" => io_enter(instance),
+        "__exit__" => io_exit(instance),
+        _ => missing_attribute("io", method),
+    }
+}
+
+const TW_BUFFER: &str = "_hydro_tw_buffer";
+const TW_ERRORS: &str = "_hydro_tw_errors";
+const TW_NEWLINE: &str = "_hydro_tw_newline";
+const TW_SEEN: &str = "_hydro_tw_seen";
+
+/// The cached `io.TextIOWrapper` class. Instances are ordinary native class
+/// instances; the wrapped file object lives in an instance attribute, so the
+/// wrapper's lifetime keeps the buffer reachable.
+fn text_io_wrapper_class() -> i64 {
+    let native = |name: &'static str, arity: usize| value::native_function_new("io", name, arity);
+    let mut methods = vec![
+        ("read".to_string(), native("TextIOWrapper.read", 2)),
+        ("readline".to_string(), native("TextIOWrapper.readline", 2)),
+        (
+            "readlines".to_string(),
+            native("TextIOWrapper.readlines", 2),
+        ),
+        ("write".to_string(), native("TextIOWrapper.write", 2)),
+        (
+            "writelines".to_string(),
+            native("TextIOWrapper.writelines", 2),
+        ),
+        ("close".to_string(), native("TextIOWrapper.close", 1)),
+        ("flush".to_string(), native("TextIOWrapper.flush", 1)),
+        ("seek".to_string(), native("TextIOWrapper.seek", 3)),
+        ("tell".to_string(), native("TextIOWrapper.tell", 1)),
+        ("readable".to_string(), native("TextIOWrapper.readable", 1)),
+        ("writable".to_string(), native("TextIOWrapper.writable", 1)),
+        ("seekable".to_string(), native("TextIOWrapper.seekable", 1)),
+        ("isatty".to_string(), native("TextIOWrapper.isatty", 1)),
+        ("detach".to_string(), native("TextIOWrapper.detach", 1)),
+        (
+            "__enter__".to_string(),
+            native("TextIOWrapper.__enter__", 1),
+        ),
+        ("__exit__".to_string(), native("TextIOWrapper.__exit__", 4)),
+        ("__iter__".to_string(), native("TextIOWrapper.__iter__", 1)),
+        ("__next__".to_string(), native("TextIOWrapper.__next__", 1)),
+    ];
+    let init = value::native_function_new("io", "TextIOWrapper.__init__", 7);
+    let params = vec![
+        value::ParamMeta {
+            name: "self".to_string(),
+            kind: hydro_ir::ParamKind::Positional,
+            default: None,
+        },
+        value::ParamMeta {
+            name: "buffer".to_string(),
+            kind: hydro_ir::ParamKind::Positional,
+            default: None,
+        },
+        value::ParamMeta {
+            name: "encoding".to_string(),
+            kind: hydro_ir::ParamKind::Positional,
+            default: Some(NONE),
+        },
+        value::ParamMeta {
+            name: "errors".to_string(),
+            kind: hydro_ir::ParamKind::Positional,
+            default: Some(NONE),
+        },
+        value::ParamMeta {
+            name: "newline".to_string(),
+            kind: hydro_ir::ParamKind::Positional,
+            default: Some(NONE),
+        },
+        value::ParamMeta {
+            name: "line_buffering".to_string(),
+            kind: hydro_ir::ParamKind::Positional,
+            default: Some(value::FALSE),
+        },
+        value::ParamMeta {
+            name: "write_through".to_string(),
+            kind: hydro_ir::ParamKind::Positional,
+            default: Some(value::FALSE),
+        },
+    ];
+    value::function_set_signature(init, params);
+    value::function_set_full_entry(init, text_io_wrapper_init_entry as *const () as usize);
+    methods.push(("__init__".to_string(), init));
+    in_memory_class("TextIOWrapper", io_base_class("TextIOBase"), methods)
+}
+
+/// Snapshot of the remaining buffer content and the position it started at.
+struct TwRead {
+    /// Decoded text (never newline-translated).
+    text: String,
+    /// Character position the read started at (bytes for a binary buffer).
+    start: usize,
+    /// Byte length of `text` in the buffer encoding (binary buffers only).
+    bytes: usize,
+    /// True when the wrapped object stores raw bytes.
+    binary: bool,
+}
+
+fn tw_buffer(instance: i64) -> Option<i64> {
+    value::instance_attr(instance, TW_BUFFER).filter(|buffer| *buffer != NONE)
+}
+
+pub(crate) fn tw_file(instance: i64) -> Option<&'static value::FileState> {
+    value::as_file(tw_buffer(instance)?)
+}
+
+fn tw_newline(instance: i64) -> Option<String> {
+    match value::instance_attr(instance, TW_NEWLINE) {
+        Some(value) if value != NONE => value::as_str(value).map(str::to_string),
+        _ => None,
+    }
+}
+
+fn tw_errors(instance: i64) -> i64 {
+    value::instance_attr(instance, TW_ERRORS).unwrap_or(NONE)
+}
+
+/// Raises `ValueError` when the wrapper or its buffer is closed.
+fn tw_check_open(instance: i64) -> Option<i64> {
+    let closed = value::instance_attr(instance, "closed") == Some(TRUE);
+    let buffer = tw_buffer(instance);
+    let buffer_closed = match buffer {
+        Some(buffer) if bytes_io_instance(buffer).is_some() => {
+            value::instance_attr(buffer, IO_CLOSED) == Some(TRUE)
+        }
+        Some(buffer) => match value::as_file(buffer) {
+            Some(file) => file.closed(),
+            None => true,
+        },
+        None => true,
+    };
+    if closed || buffer_closed {
+        return Some(exc::raise_with_message(
+            VALUE_ERROR,
+            "I/O operation on closed file.",
+        ));
+    }
+    None
+}
+
+/// `io.TextIOWrapper(buffer, encoding=None, errors=None, newline=None,
+/// line_buffering=False, write_through=False)`.
+fn text_io_wrapper_new(args: &[i64]) -> i64 {
+    text_io_wrapper_init(NONE, args)
+}
+
+extern "C" fn text_io_wrapper_init_entry(argv: *const i64) -> i64 {
+    // SAFETY: the class binder supplies `(self, buffer, encoding, errors,
+    // newline, line_buffering, write_through)`.
+    let instance = unsafe { *argv };
+    let args = unsafe { std::slice::from_raw_parts(argv.add(1), 6) };
+    text_io_wrapper_init(instance, args)
+}
+
+fn text_io_wrapper_init(existing: i64, args: &[i64]) -> i64 {
+    let Some(&buffer) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "TextIOWrapper() missing buffer argument");
+    };
+    let file = value::as_file(buffer);
+    if file.is_none() && bytes_io_instance(buffer).is_none() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "TextIOWrapper() buffer must be a file object, not {}",
+                value::type_name(buffer)
+            ),
+        );
+    }
+    let encoding = match args.get(1).copied() {
+        None | Some(NONE) => "utf-8".to_string(),
+        Some(value) => {
+            let Some(name) = value::as_str(value) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "TextIOWrapper() encoding must be str or None, not {}",
+                        value::type_name(value)
+                    ),
+                );
+            };
+            let normalized = name.to_ascii_lowercase();
+            if normalized != "utf-8" && normalized != "utf8" {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("unsupported encoding: '{name}'"),
+                );
+            }
+            "utf-8".to_string()
+        }
+    };
+    let errors = match args.get(2).copied() {
+        None | Some(NONE) => value::str_from_bytes(b"strict"),
+        Some(value) => match value::as_str(value) {
+            Some(_) => value,
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "TextIOWrapper() errors must be str or None, not {}",
+                        value::type_name(value)
+                    ),
+                )
+            }
+        },
+    };
+    let newline = match args.get(3).copied() {
+        None | Some(NONE) => NONE,
+        Some(value) => {
+            let Some(text) = value::as_str(value) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "TextIOWrapper() newline must be str or None, not {}",
+                        value::type_name(value)
+                    ),
+                );
+            };
+            match text {
+                "" | "\n" | "\r" | "\r\n" => value,
+                _ => {
+                    return exc::raise_with_message(
+                        VALUE_ERROR,
+                        &format!("illegal newline value: {text}"),
+                    )
+                }
+            }
+        }
+    };
+    let line_buffering = args.get(4).copied().is_some_and(value::truthy);
+    let write_through = args.get(5).copied().is_some_and(value::truthy);
+    // Snapshot the buffer's metadata before allocating the instance. A
+    // BytesIO sink has no path and is a binary write stream.
+    let (name, mode, binary) = match file {
+        Some(file) => (file.path().to_string(), file.mode(), file.binary()),
+        None => (String::new(), 'w', true),
+    };
+    let instance = if existing == NONE {
+        value::instance_new(text_io_wrapper_class())
+    } else {
+        existing
+    };
+    let roots = heap::root_values(&[instance, buffer]);
+    io_store(instance, TW_BUFFER, buffer);
+    io_store(instance, "buffer", buffer);
+    io_store(instance, TW_ERRORS, errors);
+    io_store(instance, TW_NEWLINE, newline);
+    io_store(instance, TW_SEEN, encode_int(0));
+    io_store(instance, "closed", FALSE);
+    io_store(instance, "name", value::str_from_bytes(name.as_bytes()));
+    io_store(
+        instance,
+        "mode",
+        value::str_alloc(format!("{mode}{}", if binary { "b" } else { "" })),
+    );
+    io_store(
+        instance,
+        "encoding",
+        value::str_from_bytes(encoding.as_bytes()),
+    );
+    io_store(instance, "errors", errors);
+    io_store(instance, "newlines", NONE);
+    io_store(
+        instance,
+        "line_buffering",
+        value::bool_value(line_buffering),
+    );
+    io_store(instance, "write_through", value::bool_value(write_through));
+    heap::release_roots(roots);
+    instance
+}
+
+/// `io.FileIO(file, mode="r", closefd=True, opener=None)`.
+///
+/// FileIO is CPython's raw binary stream, so the returned object stays binary
+/// even when the mode omits `b`. Read mode snapshots the content like
+/// `io.open`; write modes keep the OS handle. `closefd=False` only makes sense
+/// for a file descriptor and `opener` needs a callable open hook, so both are
+/// rejected instead of being silently ignored.
+fn file_io_new(args: &[i64]) -> i64 {
+    let Some(&file_arg) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "FileIO() missing required argument 'file'");
+    };
+    let Some(path) = value::as_str(file_arg) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "FileIO() argument 'file' must be str, not {}",
+                value::type_name_of(file_arg)
+            ),
+        );
+    };
+    let path = path.to_string();
+    let mode_text = match args.get(1).copied() {
+        None | Some(NONE) => "r".to_string(),
+        Some(mode) => match value::as_str(mode) {
+            Some(text) => text.to_string(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "FileIO() argument 'mode' must be str, not {}",
+                        value::type_name_of(mode)
+                    ),
+                )
+            }
+        },
+    };
+    // FileIO has no text mode; `t` is only valid for `io.open`.
+    if mode_text.contains('t') {
+        return exc::raise_with_message(VALUE_ERROR, &format!("invalid mode: '{mode_text}'"));
+    }
+    let mode = match parse_mode(&mode_text) {
+        Ok(mode) => mode,
+        Err(message) => return exc::raise_with_message(VALUE_ERROR, &message),
+    };
+    if let Some(&closefd) = args.get(2) {
+        if closefd != NONE && !value::truthy(closefd) {
+            return exc::raise_with_message(VALUE_ERROR, "Cannot use closefd=False with file name");
+        }
+    }
+    if let Some(&opener) = args.get(3) {
+        if opener != NONE {
+            return exc::raise_with_message(TYPE_ERROR, "FileIO() opener is not supported");
+        }
+    }
+    let opened = match mode.base {
+        'r' => match std::fs::read(&path) {
+            Ok(content) => value::file_new_read_bytes(path, content),
+            Err(error) => return os_failure(&path, &error),
+        },
+        base => {
+            let opened = match base {
+                'w' => std::fs::File::create(&path),
+                'a' => std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(&path),
+                'x' => std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path),
+                // `parse_mode` only returns one of the four letters above.
+                _ => {
+                    return exc::raise_with_message(
+                        VALUE_ERROR,
+                        &format!("invalid mode: '{mode_text}'"),
+                    )
+                }
+            };
+            match opened {
+                Ok(file) => value::file_new_write(path, base, file, true),
+                Err(error) => return os_failure(&path, &error),
+            }
+        }
+    };
+    if let Some(file) = value::as_file(opened) {
+        file.set_class(value::FileClass::FileIO);
+    }
+    opened
+}
+
+/// Validates an optional `buffer_size` argument. Both buffered constructors
+/// ignore the value (the native file object is not a separately buffered
+/// wrapper) but reject non-integers and non-positive sizes like CPython.
+fn buffered_size_arg(args: &[i64], constructor: &str) -> Result<(), i64> {
+    match args.get(1).copied() {
+        None | Some(NONE) => Ok(()),
+        Some(argument) => match value::as_integer(argument) {
+            Some(size) if size > 0 => Ok(()),
+            Some(_) => Err(exc::raise_with_message(
+                VALUE_ERROR,
+                "buffer size must be strictly positive",
+            )),
+            None => Err(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "{constructor}() buffer size must be an integer, not {}",
+                    value::type_name_of(argument)
+                ),
+            )),
+        },
+    }
+}
+
+/// `io.BufferedReader(raw, buffer_size=DEFAULT_BUFFER_SIZE)`.
+///
+/// Hydro's file object already holds the buffered content, so the constructor
+/// returns a second view with the buffered class that shares the raw stream's
+/// body and cursor. Only binary, readable streams can be wrapped.
+fn buffered_reader_new(args: &[i64]) -> i64 {
+    let Some(&raw) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BufferedReader() missing required argument 'raw'",
+        );
+    };
+    let Some(file) = value::as_file(raw) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "BufferedReader() raw must be a binary file object, not {}",
+                value::type_name_of(raw)
+            ),
+        );
+    };
+    if !file.binary() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BufferedReader() raw must be a binary file object",
+        );
+    }
+    if file.mode() != 'r' {
+        return exc::raise_with_message(VALUE_ERROR, "underlying stream is not readable");
+    }
+    if file.closed() {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    }
+    if let Err(raised) = buffered_size_arg(args, "BufferedReader") {
+        return raised;
+    }
+    match value::file_wrap(raw, value::FileClass::BufferedReader) {
+        Some(wrapped) => wrapped,
+        None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
+    }
+}
+
+/// Whether `value` is an `io.BytesIO` instance. BytesIO stores its bytes in
+/// the same instance attribute table as the io classes; wrappers treat it as
+/// the raw binary stream.
+fn bytes_io_instance(value: i64) -> Option<i64> {
+    let class = value::instance_class_value(value)?;
+    (value::class_display_name(class) == Some("BytesIO")).then_some(value)
+}
+
+/// `io.BufferedWriter(raw, buffer_size=DEFAULT_BUFFER_SIZE)`.
+///
+/// Like [`buffered_reader_new`], this returns a second view of the existing
+/// binary stream with the buffered class; a read-only stream cannot be
+/// wrapped.
+fn buffered_writer_new(args: &[i64]) -> i64 {
+    let Some(&raw) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BufferedWriter() missing required argument 'raw'",
+        );
+    };
+    if let Some(stream) = bytes_io_instance(raw) {
+        if let Err(raised) = buffered_size_arg(args, "BufferedWriter") {
+            return raised;
+        }
+        // `StdIOBuffer` builds `BufferedWriter(BytesIO())`; the BytesIO is
+        // already the writable binary sink, and exposing itself as `raw`
+        // preserves `wrapper.buffer.raw.getvalue()`.
+        io_store(stream, "raw", stream);
+        return stream;
+    }
+    let Some(file) = value::as_file(raw) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "BufferedWriter() raw must be a binary file object, not {}",
+                value::type_name_of(raw)
+            ),
+        );
+    };
+    if !file.binary() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BufferedWriter() raw must be a binary file object",
+        );
+    }
+    if file.mode() == 'r' {
+        return exc::raise_with_message(VALUE_ERROR, "underlying stream is not writable");
+    }
+    if file.closed() {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    }
+    if let Err(raised) = buffered_size_arg(args, "BufferedWriter") {
+        return raised;
+    }
+    match value::file_wrap(raw, value::FileClass::BufferedWriter) {
+        Some(wrapped) => wrapped,
+        None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
+    }
+}
+
+/// Decodes raw buffer bytes through the existing native UTF-8 codec so the
+/// `strict`/`ignore`/`replace` (and registered) error handlers are the ones
+/// `codecs` already implements.
+fn tw_decode(data: &[u8], errors: i64) -> Result<String, i64> {
+    let bytes = value::bytes_new(data.to_vec());
+    let args = [bytes, errors, TRUE];
+    let decoded = codecs::call("utf_8_decode", &args);
+    if exc::pending() {
+        return Err(NONE);
+    }
+    let Some(items) = value::as_tuple(decoded) else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            "UTF-8 decoder returned a non-tuple",
+        ));
+    };
+    match items.first().copied().and_then(value::as_str) {
+        Some(text) => Ok(text.to_string()),
+        None => Err(exc::raise_with_message(
+            TYPE_ERROR,
+            "UTF-8 decoder returned a non-string",
+        )),
+    }
+}
+
+/// Reads the rest of the buffer from the current position. The cursor is left
+/// at end-of-file; callers reposition it once they know the consumed prefix.
+fn tw_read_remaining(instance: i64) -> Result<TwRead, i64> {
+    if let Some(error) = tw_check_open(instance) {
+        return Err(error);
+    }
+    let Some(file) = tw_file(instance) else {
+        return Err(exc::raise_with_message(
+            VALUE_ERROR,
+            "I/O operation on closed file.",
+        ));
+    };
+    let start = match file.tell() {
+        Ok(position) => position,
+        Err(error) => return Err(value::raise_file_error(error)),
+    };
+    let binary = file.binary();
+    if binary {
+        let data = match file.read_bytes(None) {
+            Ok(data) => data,
+            Err(error) => return Err(value::raise_file_error(error)),
+        };
+        let bytes = data.len();
+        let text = tw_decode(&data, tw_errors(instance))?;
+        Ok(TwRead {
+            text,
+            start,
+            bytes,
+            binary,
+        })
+    } else {
+        match file.read(None) {
+            Ok(text) => Ok(TwRead {
+                text,
+                start,
+                bytes: 0,
+                binary,
+            }),
+            Err(error) => Err(value::raise_file_error(error)),
+        }
+    }
+}
+
+/// Repositions the buffer to `start + consumed` so an under-read does not
+/// discard unread data.
+fn tw_reposition(instance: i64, start: usize, consumed: usize) -> Option<i64> {
+    let file = tw_file(instance)?;
+    let target = i64::try_from(start.saturating_add(consumed)).unwrap_or(value::MAX_INT);
+    match file.seek(target, 0) {
+        Ok(()) => None,
+        Err(error) => Some(value::raise_file_error(error)),
+    }
+}
+
+fn tw_consumed(read: &TwRead, prefix: &str, chars: usize) -> usize {
+    if !read.binary {
+        return chars;
+    }
+    if chars == read.text.chars().count() {
+        read.bytes
+    } else {
+        // The buffer encoding is UTF-8, so re-encoding the consumed prefix
+        // yields its byte length for valid input.
+        prefix.len()
+    }
+}
+
+/// Translates universal-newline input for the text layer: `newline=None`
+/// folds `\r\n` and `\r` to `\n`, while `newline=''` and an explicit newline
+/// leave the data untouched (CPython returns it untranslated too).
+fn tw_translate_read(text: &str, newline: Option<&str>) -> String {
+    if newline.is_some() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
+/// Applies the write-side newline translation: `None` uses the platform line
+/// separator, `''`/`'\n'` keep `\n`, and explicit `'\r'`/`'\r\n'` replace it.
+fn tw_translate_write(text: &str, newline: Option<&str>) -> String {
+    let replacement = match newline {
+        None => {
+            if cfg!(windows) {
+                "\r\n"
+            } else {
+                "\n"
+            }
+        }
+        Some("") | Some("\n") => "\n",
+        Some("\r") => "\r",
+        Some("\r\n") => "\r\n",
+        // Validated by the constructor.
+        Some(_) => "\n",
+    };
+    text.replace('\n', replacement)
+}
+
+/// Index one past the last character of the first line in `chars`.
+fn tw_line_end(chars: &[char], newline: Option<&str>) -> usize {
+    match newline {
+        None | Some("") => {
+            for (index, character) in chars.iter().enumerate() {
+                if *character == '\n' {
+                    return index + 1;
+                }
+                if *character == '\r' {
+                    return if chars.get(index + 1) == Some(&'\n') {
+                        index + 2
+                    } else {
+                        index + 1
+                    };
+                }
+            }
+            chars.len()
+        }
+        Some(separator) => {
+            let target: Vec<char> = separator.chars().collect();
+            if target.is_empty() {
+                return chars.len();
+            }
+            for index in 0..chars.len() {
+                if index + target.len() <= chars.len()
+                    && &chars[index..index + target.len()] == target.as_slice()
+                {
+                    return index + target.len();
+                }
+            }
+            chars.len()
+        }
+    }
+}
+
+/// Updates the `newlines` attribute with the newline kinds observed so far.
+fn tw_record_newlines(instance: i64, text: &str) {
+    // CPython tracks the observed line endings only in universal-newline
+    // modes (`newline=None` or `newline=''`); with an explicit terminator the
+    // attribute stays `None`.
+    if let Some(separator) = tw_newline(instance) {
+        if !separator.is_empty() {
+            return;
+        }
+    }
+    let mut seen = value::instance_attr(instance, TW_SEEN)
+        .and_then(value::as_integer)
+        .unwrap_or(0);
+    let before = seen;
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\r' => {
+                if chars.get(index + 1) == Some(&'\n') {
+                    seen |= 4;
+                    index += 1;
+                } else {
+                    seen |= 2;
+                }
+            }
+            '\n' => seen |= 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    if seen == before {
+        return;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    if seen & 4 != 0 {
+        names.push("\r\n");
+    }
+    if seen & 2 != 0 {
+        names.push("\r");
+    }
+    if seen & 1 != 0 {
+        names.push("\n");
+    }
+    let newlines = match names.as_slice() {
+        [] => NONE,
+        [only] => value::str_from_bytes(only.as_bytes()),
+        names => value::tuple_new(
+            names
+                .iter()
+                .map(|name| value::str_from_bytes(name.as_bytes()))
+                .collect(),
+        ),
+    };
+    io_store(instance, TW_SEEN, encode_int(seen));
+    io_store(instance, "newlines", newlines);
+}
+
+fn tw_limit(args: &[i64], index: usize) -> Result<i64, i64> {
+    match args.get(index).copied() {
+        None | Some(NONE) => Ok(-1),
+        Some(value) => match value::as_integer(value) {
+            Some(limit) => Ok(limit),
+            None => Err(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "argument should be integer or None, not {}",
+                    value::type_name(value)
+                ),
+            )),
+        },
+    }
+}
+
+/// `TextIOWrapper.read(size=-1)`.
+fn tw_read(instance: i64, limit: i64) -> i64 {
+    let read = match tw_read_remaining(instance) {
+        Ok(read) => read,
+        Err(error) => return error,
+    };
+    let total = read.text.chars().count();
+    let take = if limit < 0 {
+        total
+    } else {
+        usize::try_from(limit).unwrap_or(usize::MAX).min(total)
+    };
+    let prefix: String = read.text.chars().take(take).collect();
+    let consumed = tw_consumed(&read, &prefix, take);
+    if let Some(error) = tw_reposition(instance, read.start, consumed) {
+        return error;
+    }
+    tw_record_newlines(instance, &prefix);
+    let newline = tw_newline(instance);
+    value::str_alloc(tw_translate_read(&prefix, newline.as_deref()))
+}
+
+/// `TextIOWrapper.readline(size=-1)`.
+fn tw_readline(instance: i64, limit: i64) -> i64 {
+    let read = match tw_read_remaining(instance) {
+        Ok(read) => read,
+        Err(error) => return error,
+    };
+    let total = read.text.chars().count();
+    let cap = if limit < 0 {
+        total
+    } else {
+        usize::try_from(limit).unwrap_or(usize::MAX).min(total)
+    };
+    let chars: Vec<char> = read.text.chars().take(cap).collect();
+    let newline = tw_newline(instance);
+    let end = tw_line_end(&chars, newline.as_deref());
+    let prefix: String = chars[..end].iter().collect();
+    let consumed = tw_consumed(&read, &prefix, end);
+    if let Some(error) = tw_reposition(instance, read.start, consumed) {
+        return error;
+    }
+    tw_record_newlines(instance, &prefix);
+    value::str_alloc(tw_translate_read(&prefix, newline.as_deref()))
+}
+
+/// `TextIOWrapper.readlines(hint=-1)`.
+fn tw_readlines(instance: i64, hint: i64) -> i64 {
+    let result = value::list_new(Vec::new());
+    let roots = heap::root_values(&[result]);
+    let mut total = 0usize;
+    loop {
+        let line = tw_readline(instance, -1);
+        if exc::pending() {
+            heap::release_roots(roots);
+            return NONE;
+        }
+        let Some(text) = value::as_str(line) else {
+            heap::release_roots(roots);
+            return NONE;
+        };
+        if text.is_empty() {
+            break;
+        }
+        total = total.saturating_add(text.chars().count());
+        container::list_append(result, line);
+        if hint > 0 && total >= usize::try_from(hint).unwrap_or(usize::MAX) {
+            break;
+        }
+    }
+    heap::release_roots(roots);
+    result
+}
+
+/// `TextIOWrapper.write(text)`.
+fn tw_write(instance: i64, argument: i64) -> i64 {
+    if let Some(error) = tw_check_open(instance) {
+        return error;
+    }
+    let Some(text) = value::as_str(argument) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "write() argument must be str, not {}",
+                value::type_name(argument)
+            ),
+        );
+    };
+    let text = text.to_string();
+    let newline = tw_newline(instance);
+    let translated = tw_translate_write(&text, newline.as_deref());
+    if let Some(stream) = tw_buffer(instance).and_then(bytes_io_instance) {
+        let bytes = value::bytes_new(translated.into_bytes());
+        let result = bytes_io_method("write", &[stream, bytes]);
+        if exc::pending() {
+            return result;
+        }
+        return encode_int(text.chars().count() as i64);
+    }
+    let Some(file) = tw_file(instance) else {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    };
+    let written = if file.binary() {
+        file.write_bytes(translated.as_bytes())
+    } else {
+        file.write(&translated)
+    };
+    match written {
+        Ok(_) => encode_int(text.chars().count() as i64),
+        Err(error) => value::raise_file_error(error),
+    }
+}
+
+/// `TextIOWrapper.writelines(lines)`.
+fn tw_writelines(instance: i64, argument: i64) -> i64 {
+    let items = value::as_list(argument)
+        .or_else(|| value::as_tuple(argument))
+        .or_else(|| value::as_set(argument));
+    let Some(items) = items else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "writelines() argument must be an iterable of strings, not {}",
+                value::type_name(argument)
+            ),
+        );
+    };
+    let items = items.to_vec();
+    for item in items {
+        let result = tw_write(instance, item);
+        if exc::pending() {
+            return result;
+        }
+    }
+    NONE
+}
+
+fn tw_close(instance: i64) -> i64 {
+    if value::instance_attr(instance, "closed") == Some(TRUE) {
+        return NONE;
+    }
+    if let Some(stream) = tw_buffer(instance).and_then(bytes_io_instance) {
+        bytes_io_method("close", &[stream]);
+    } else if let Some(file) = tw_file(instance) {
+        file.close();
+    }
+    io_store(instance, "closed", TRUE);
+    NONE
+}
+
+/// Dispatches `io.TextIOWrapper.<method>`; the receiver is `args[0]`.
+fn text_io_wrapper_method(method: &str, args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("TextIOWrapper.{method}() missing self"),
+        );
+    };
+    match method {
+        "read" => {
+            let limit = match tw_limit(args, 1) {
+                Ok(limit) => limit,
+                Err(error) => return error,
+            };
+            tw_read(instance, limit)
+        }
+        "readline" => {
+            let limit = match tw_limit(args, 1) {
+                Ok(limit) => limit,
+                Err(error) => return error,
+            };
+            tw_readline(instance, limit)
+        }
+        "readlines" => {
+            let hint = match tw_limit(args, 1) {
+                Ok(hint) => hint,
+                Err(error) => return error,
+            };
+            tw_readlines(instance, hint)
+        }
+        "write" => {
+            let Some(argument) = args.get(1).copied() else {
+                return exc::raise_with_message(TYPE_ERROR, "write() missing required argument");
+            };
+            tw_write(instance, argument)
+        }
+        "writelines" => {
+            let Some(argument) = args.get(1).copied() else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "writelines() missing required argument",
+                );
+            };
+            tw_writelines(instance, argument)
+        }
+        "close" => tw_close(instance),
+        "flush" => {
+            if let Some(error) = tw_check_open(instance) {
+                return error;
+            }
+            if let Some(stream) = tw_buffer(instance).and_then(bytes_io_instance) {
+                return bytes_io_method("flush", &[stream]);
+            }
+            match tw_file(instance).map(|file| file.flush()) {
+                Some(Ok(())) => NONE,
+                Some(Err(error)) => value::raise_file_error(error),
+                None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
+            }
+        }
+        "seek" => {
+            if let Some(error) = tw_check_open(instance) {
+                return error;
+            }
+            let Some(&offset) = args.get(1) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "seek() missing required argument 'pos'",
+                );
+            };
+            let Some(offset) = value::as_integer(offset) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "integer argument expected, got {}",
+                        value::type_name(offset)
+                    ),
+                );
+            };
+            let whence = match args.get(2).copied() {
+                None | Some(NONE) => 0,
+                Some(value) => match value::as_integer(value) {
+                    Some(whence) => whence,
+                    None => {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!("integer argument expected, got {}", value::type_name(value)),
+                        )
+                    }
+                },
+            };
+            let Some(file) = tw_file(instance) else {
+                return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+            };
+            match file.seek(offset, whence) {
+                Ok(()) => match file.tell() {
+                    Ok(position) => encode_int(i64::try_from(position).unwrap_or(value::MAX_INT)),
+                    Err(error) => value::raise_file_error(error),
+                },
+                Err(error) => value::raise_file_error(error),
+            }
+        }
+        "tell" => {
+            if let Some(error) = tw_check_open(instance) {
+                return error;
+            }
+            match tw_file(instance).map(|file| file.tell()) {
+                Some(Ok(position)) => encode_int(i64::try_from(position).unwrap_or(value::MAX_INT)),
+                Some(Err(error)) => value::raise_file_error(error),
+                None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
+            }
+        }
+        "readable" | "writable" | "seekable" => {
+            if let Some(error) = tw_check_open(instance) {
+                return error;
+            }
+            let Some(file) = tw_file(instance) else {
+                return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+            };
+            let mode = file.mode();
+            value::bool_value(match method {
+                "readable" => mode == 'r',
+                "writable" => mode != 'r',
+                _ => true,
+            })
+        }
+        "isatty" => {
+            if let Some(error) = tw_check_open(instance) {
+                return error;
+            }
+            FALSE
+        }
+        "detach" => {
+            let Some(buffer) = tw_buffer(instance) else {
+                return exc::raise_with_message(VALUE_ERROR, "underlying buffer has been detached");
+            };
+            io_store(instance, TW_BUFFER, NONE);
+            io_store(instance, "buffer", NONE);
+            io_store(instance, "closed", TRUE);
+            buffer
+        }
+        "__enter__" => {
+            if let Some(error) = tw_check_open(instance) {
+                return error;
+            }
+            instance
+        }
+        "__exit__" => {
+            tw_close(instance);
+            FALSE
+        }
+        "__iter__" => {
+            if let Some(error) = tw_check_open(instance) {
+                return error;
+            }
+            instance
+        }
+        "__next__" => {
+            let line = tw_readline(instance, -1);
+            if exc::pending() {
+                return line;
+            }
+            match value::as_str(line) {
+                Some("") => exc::raise_with_message(exc::STOP_ITERATION, ""),
+                _ => line,
+            }
+        }
+        _ => missing_attribute("io", method),
+    }
+}
+
+pub(crate) fn io_open(args: &[i64]) -> i64 {
+    // `io.open` runs every path argument through the filesystem path
+    // protocol: `str`, `bytes` and any `os.PathLike` (a native path value or
+    // an object with `__fspath__`). Bytes paths keep their raw encoding.
+    let Some(path_os) = os_path_os_string(args[0]) else {
+        if exc::pending() {
+            return NONE;
+        }
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "expected str, bytes or os.PathLike object, not {}",
+                value::type_name(args[0])
+            ),
+        );
+    };
+    let path = path_os.to_string_lossy().into_owned();
+
+    let mode_text = match args.get(1).copied() {
+        None | Some(NONE) => "r".to_string(),
+        Some(mode) => match value::as_str(mode) {
+            Some(text) => text.to_string(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "open() argument 'mode' must be str, not {}",
+                        value::type_name(mode)
+                    ),
+                )
+            }
+        },
+    };
+    let mode = match parse_mode(&mode_text) {
+        Ok(mode) => mode,
+        Err(message) => return exc::raise_with_message(VALUE_ERROR, &message),
+    };
+
+    // Text mode defaults to UTF-8; an explicit name is resolved before the
+    // file is opened so an unknown codec leaves no file behind.
+    let mut file_encoding = value::FileEncoding::Utf8;
+
+    if mode.binary {
+        // CPython rejects every text-only argument in binary mode instead of
+        // ignoring it, so a caller cannot assume an encoding was applied.
+        // Slot 2 is `buffering`; encoding/errors/newline follow in CPython's
+        // declared order.
+        for (slot, name, article) in [
+            (3usize, "encoding", "an"),
+            (4usize, "errors", "an"),
+            (5usize, "newline", "a"),
+        ] {
+            if let Some(&arg) = args.get(slot) {
+                if arg != NONE {
+                    return exc::raise_with_message(
+                        VALUE_ERROR,
+                        &format!("binary mode doesn't take {article} {name} argument"),
+                    );
+                }
+            }
+        }
+    } else {
+        // Slot 2 is `buffering`; an integer (or `None`) is accepted and the
+        // runtime's own buffering is used.
+        if let Some(arg) = args.get(2).copied() {
+            if arg != NONE && value::as_integer(arg).is_none() {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "open() argument 'buffering' must be an integer, not {}",
+                        value::type_name(arg)
+                    ),
+                );
+            }
+        }
+        // Slot 3 is `encoding`; the name is resolved before the file is
+        // opened, so an unknown codec raises `LookupError` without creating
+        // or truncating the path.
+        if let Some(arg) = args.get(3).copied() {
+            if arg != NONE {
+                let Some(name) = value::as_str(arg) else {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "open() argument 'encoding' must be str or None, not {}",
+                            value::type_name(arg)
+                        ),
+                    );
+                };
+                match value::FileEncoding::from_name(name) {
+                    Some(encoding) => file_encoding = encoding,
+                    None => {
+                        return exc::raise_with_message(
+                            LOOKUP_ERROR,
+                            &format!("unknown encoding: {name}"),
+                        )
+                    }
+                }
+            }
+        }
+        // `errors` and `newline` are accepted for API compatibility; text mode
+        // reads and writes the file unchanged, so they only need type checking.
+        for (slot, name) in [(4usize, "errors"), (5usize, "newline")] {
+            if let Some(&arg) = args.get(slot) {
+                if arg != NONE && value::as_str(arg).is_none() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "open() argument '{name}' must be str or None, not {}",
+                            value::type_name(arg)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    match (mode.base, mode.binary, mode.plus) {
+        ('r', binary, false) => match std::fs::read(&path) {
+            Ok(content) if binary => value::file_new_read_bytes(path, content),
+            Ok(content) => value::file_new_read_encoded(path, content, file_encoding),
+            Err(error) => os_failure(&path, &error),
+        },
+        (base, binary, plus) => {
+            // Update modes open one real read/write descriptor; plain write
+            // modes keep the write-only body.
+            let opened = match (base, mode.plus) {
+                ('r', true) => std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path),
+                ('w', false) => std::fs::File::create(&path),
+                ('w', true) => std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path),
+                ('a', false) => std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(&path),
+                ('a', true) => std::fs::OpenOptions::new()
+                    .append(true)
+                    .read(true)
+                    .create(true)
+                    .open(&path),
+                ('x', false) => std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path),
+                ('x', true) => std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path),
+                // `parse_mode` only returns one of the four letters above.
+                _ => {
+                    return exc::raise_with_message(
+                        VALUE_ERROR,
+                        &format!("invalid mode: '{mode_text}'"),
+                    )
+                }
+            };
+            match opened {
+                Ok(file) if plus => {
+                    value::file_new_read_write_encoded(path, base, file, binary, file_encoding)
+                }
+                Ok(file) => value::file_new_write_encoded(path, base, file, binary, file_encoding),
+                Err(error) => os_failure(&path, &error),
+            }
+        }
+    }
+}
+
+/// Raises `OSError` for a failed `open`, naming the path.
+fn os_failure(path: &str, error: &std::io::Error) -> i64 {
+    exc::raise_with_message(OS_ERROR, &format!("{error}: '{path}'"))
+}
+
+/// Parsed `io.open` mode string.
+pub(crate) struct OpenMode {
+    /// One of `r`, `w`, `a`, `x`.
+    pub(crate) base: char,
+    /// `true` for `b`, `false` for text (the default and explicit `t`).
+    pub(crate) binary: bool,
+    /// `true` when the mode contains `+` (open for reading and writing).
+    pub(crate) plus: bool,
+}
+
+/// Validates a mode string and returns its base letter plus binary flag.
+///
+/// Exactly one base letter and at most one of `b`/`t` are allowed (so `bt` is
+/// invalid); `b` and `t` may appear in any position relative to the base.
+/// A single `+` selects read/write mode.
+pub(crate) fn parse_mode(mode: &str) -> Result<OpenMode, String> {
+    let mut base = None;
+    let mut binary = None;
+    let mut plus = false;
+    for ch in mode.chars() {
+        match ch {
+            'r' | 'w' | 'a' | 'x' => {
+                if base.is_some() {
+                    return Err(format!("invalid mode: '{mode}'"));
+                }
+                base = Some(ch);
+            }
+            'b' | 't' => {
+                if binary.is_some() {
+                    return Err(format!("invalid mode: '{mode}'"));
+                }
+                binary = Some(ch == 'b');
+            }
+            '+' => {
+                if plus {
+                    return Err(format!("invalid mode: '{mode}'"));
+                }
+                plus = true;
+            }
+            _ => return Err(format!("invalid mode: '{mode}'")),
+        }
+    }
+    let base = base.ok_or_else(|| format!("invalid mode: '{mode}'"))?;
+    Ok(OpenMode {
+        base,
+        binary: binary.unwrap_or(false),
+        plus,
+    })
+}
+
+// -------------------------------------------------------------------------
+// Registry hooks
+// -------------------------------------------------------------------------
+
+/// Positional `io`/`_io` dispatch; both import spellings share one
+/// implementation.
+fn io_call_module(_module: &str, function: &str, args: &[i64]) -> i64 {
+    io_call(function, args)
+}
+
+/// Keyword-aware `io`/`_io` dispatch. The ABI binder has already moved the
+/// declared parameter names into positional slots, so `io_call_kw` only has to
+/// reject the names that remain.
+fn io_call_kw_module(
+    _module: &str,
+    function: &str,
+    args: &[i64],
+    keywords: &[(String, i64)],
+) -> i64 {
+    io_call_kw(function, args, keywords)
+}
+
+/// Materialises the class values the central spec declares as constructors,
+/// plus the `_io` underscore aliases. Both spellings share the cached class
+/// objects, so identity and `isinstance` hold across `io` and `_io`.
+fn io_getattr(module: &str, name: &str) -> Option<i64> {
+    if module == "_io" {
+        match name {
+            "_IOBase" => return Some(io_base_class("IOBase")),
+            "_RawIOBase" => return Some(io_base_class("RawIOBase")),
+            "_TextIOBase" => return Some(io_base_class("TextIOBase")),
+            "_BufferedIOBase" => return Some(io_base_class("BufferedIOBase")),
+            "_BytesIO" => return Some(bytes_io_class()),
+            "_StringIO" => return Some(string_io_class()),
+            "_TextIOWrapper" => return Some(text_io_wrapper_class()),
+            "_IncrementalNewlineDecoder" => return Some(incremental_newline_decoder_class()),
+            "_FileIO" => return Some(io_file_class(value::FileClass::FileIO)),
+            "_BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
+            "_BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
+            _ => {}
+        }
+    }
+    if matches!(module, "io" | "_io") {
+        match name {
+            "IOBase" => return Some(io_base_class("IOBase")),
+            "RawIOBase" => return Some(io_base_class("RawIOBase")),
+            "TextIOBase" => return Some(io_base_class("TextIOBase")),
+            "BufferedIOBase" => return Some(io_base_class("BufferedIOBase")),
+            "StringIO" => return Some(string_io_class()),
+            "BytesIO" => return Some(bytes_io_class()),
+            "TextIOWrapper" => return Some(text_io_wrapper_class()),
+            "IncrementalNewlineDecoder" => return Some(incremental_newline_decoder_class()),
+            "FileIO" => return Some(io_file_class(value::FileClass::FileIO)),
+            "BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
+            "BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
+            // `Lib/io.py`'s simple blocking-I/O ABCs; pure Python, so `_io`
+            // does not expose them.
+            "Reader" if module == "io" => return Some(io_protocol_class("Reader")),
+            "Writer" if module == "io" => return Some(io_protocol_class("Writer")),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The `io`/`_io` constants. `SEEK_*` also live on `os`; `DEFAULT_BUFFER_SIZE`,
+/// `UnsupportedOperation` and `__all__` are only declared by `io`.
+fn io_constant(module: &str, name: &str) -> Option<i64> {
+    if !matches!(module, "io" | "_io") {
+        return None;
+    }
+    match name {
+        "SEEK_SET" => return Some(encode_int(0)),
+        "SEEK_CUR" => return Some(encode_int(1)),
+        "SEEK_END" => return Some(encode_int(2)),
+        _ => {}
+    }
+    if module != "io" {
+        return None;
+    }
+    match name {
+        "DEFAULT_BUFFER_SIZE" => Some(encode_int(8192)),
+        "UnsupportedOperation" => Some(io_unsupported_operation_class()),
+        "__all__" => Some(io_all_list()),
+        _ => None,
+    }
+}
+
+/// Entry points consumed by the shared dispatcher through the generated
+/// registry (`crate::modules::registry`).
+pub(crate) static DEF: ModuleDef = ModuleDef {
+    call_module: Some(io_call_module),
+    call_kw_module: Some(io_call_kw_module),
+    getattr_module: Some(io_getattr),
+    constant_module: Some(io_constant),
+    function_spec: Some(specs::function_spec),
+    ..ModuleDef::EMPTY
+};
+
+#[cfg(test)]
+mod tests;

@@ -40,6 +40,9 @@
 //! `_types.SimpleNamespace.__repr__` while the module body runs.
 
 use super::ModuleDef;
+use super::*;
+mod specs;
+use specs::function_spec;
 
 use hydro_ir::{MethodKind, ParamKind};
 
@@ -1404,6 +1407,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     constant: Some(|name| Some(constant(name))),
     getattr: Some(attribute),
     names: Some(names),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

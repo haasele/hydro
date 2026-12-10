@@ -36,6 +36,9 @@ use std::collections::VecDeque;
 use regex::{bytes as regex_bytes, Regex, RegexBuilder};
 
 use super::ModuleDef;
+use super::*;
+mod specs;
+use specs::function_spec;
 
 use crate::core::globals;
 use crate::exc::{self, ATTRIBUTE_ERROR, INDEX_ERROR, OVERFLOW_ERROR, TYPE_ERROR, VALUE_ERROR};
@@ -3668,6 +3671,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_module: Some(call_module),
     constant_module: Some(constant_module),
     getattr_module: Some(getattr_module),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

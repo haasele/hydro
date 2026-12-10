@@ -1,4 +1,5 @@
 use super::*;
+use crate::modules::helpers::test_support::*;
 
 #[test]
 fn parses_request_line_headers_and_query() {
@@ -189,5 +190,36 @@ fn client_classes_are_cached_and_wired() {
     assert_eq!(constant("HTTP_PORT"), client_integer(80));
     assert_eq!(constant("responses"), responses_dict());
     assert_eq!(constant("error"), http_exception_class());
+    assert!(!exc::pending());
+}
+
+#[test]
+fn http_status_members_str_repr_and_int_semantics() {
+    exc::init();
+    let class = get("http", "HTTPStatus");
+    assert!(value::as_class(class).is_some());
+    let ok = match value::class_lookup(class, "OK") {
+        Some(value::ClassEntry::Attr(member)) => member,
+        _ => panic!("HTTPStatus.OK missing"),
+    };
+    // Numeric semantics stay those of the wrapped int.
+    assert_eq!(value::as_integer(ok), Some(200));
+    // `str()`/`repr()` must not leak the tagged immediate (`200 << 3`).
+    assert_eq!(value::to_string(ok), "200");
+    assert_eq!(value::repr(ok), "<HTTPStatus.OK: 200>");
+    // `format()` follows int formatting, with and without a presentation
+    // type.
+    let formatted = crate::core::builtins::format_builtin(ok, string(""), 0);
+    assert_eq!(value::to_string(formatted), "200");
+    let decimal = crate::core::builtins::format_builtin(ok, string("d"), 0);
+    assert_eq!(value::to_string(decimal), "200");
+    // Aliases display the canonical member name, like CPython's IntEnum.
+    let alias = match value::class_lookup(class, "REQUEST_ENTITY_TOO_LARGE") {
+        Some(value::ClassEntry::Attr(member)) => member,
+        _ => panic!("HTTPStatus.REQUEST_ENTITY_TOO_LARGE missing"),
+    };
+    assert_eq!(value::as_integer(alias), Some(413));
+    assert_eq!(value::to_string(alias), "413");
+    assert_eq!(value::repr(alias), "<HTTPStatus.CONTENT_TOO_LARGE: 413>");
     assert!(!exc::pending());
 }

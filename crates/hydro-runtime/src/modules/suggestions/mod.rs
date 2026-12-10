@@ -17,6 +17,9 @@
 //! a nearer candidate that comes later.
 
 use super::ModuleDef;
+use super::*;
+mod specs;
+use specs::function_spec;
 
 use crate::exc::{self, ATTRIBUTE_ERROR, TYPE_ERROR};
 use crate::value::{self, NONE};
@@ -217,6 +220,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     getattr: Some(attribute),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

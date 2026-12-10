@@ -1,0 +1,33 @@
+//! Function/arity table for the `types` constructors the central spec does not
+//! model.
+
+use super::*;
+
+static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
+    (
+        "CellType",
+        stdlib::FunctionSpec {
+            name: "CellType",
+            min_args: 0,
+            max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "ModuleType.__init__",
+        stdlib::FunctionSpec {
+            name: "ModuleType.__init__",
+            min_args: 2,
+            max_args: 3,
+            ret: hydro_ir::Type::None,
+            params: &["self", "name", "doc"],
+            dynamic_keywords: false,
+        },
+    ),
+];
+
+pub(crate) fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {
+    SPECS.iter().find(|(n, _)| *n == name).map(|(_, s)| s)
+}

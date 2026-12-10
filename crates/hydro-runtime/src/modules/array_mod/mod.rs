@@ -17,6 +17,10 @@
 //! runtime.
 
 use super::ModuleDef;
+use super::*;
+
+mod specs;
+use specs::function_spec;
 
 use hydro_ir::MethodKind;
 use num_bigint::{BigInt, Sign};
@@ -2362,6 +2366,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     constant: Some(constant),
     getattr: Some(attribute),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

@@ -1,0 +1,3 @@
+names = ["random", "_random"]
+origin = "rust"
+official_tests = []

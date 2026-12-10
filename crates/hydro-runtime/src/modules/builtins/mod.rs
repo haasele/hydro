@@ -47,6 +47,9 @@ use crate::modules;
 use crate::ops;
 use crate::value::{self, NONE, NOT_IMPLEMENTED};
 
+mod specs;
+use specs::function_spec;
+
 /// Copies `args`, replacing a leading native scalar subclass instance with the
 /// builtin value it wraps.
 ///
@@ -1067,24 +1070,75 @@ pub(crate) fn import_from_core(args: &[i64]) -> i64 {
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
-    call: Some(dispatch),
-    call_kw: Some(dispatch_kw),
+    call: Some(builtins_dispatch),
+    call_kw: Some(builtins_dispatch_kw),
     constant: Some(constant_hook),
     getattr: Some(attribute),
     names: Some(names),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 
-/// Positional dispatch adapter: the legacy `builtins` arm as well as the
-/// runtime-only `format(value)` shape and the `__code_init__` no-op.
-fn dispatch(function: &str, args: &[i64]) -> i64 {
-    crate::modules::builtins_dispatch(function, args)
+/// `builtins` positional dispatch plus the runtime-only shape `format(value)`
+/// (CPython's `format_spec` defaults to the empty string).
+fn builtins_dispatch(function: &str, args: &[i64]) -> i64 {
+    // `types.CodeType.__init__` (the wrapper descriptor mock.py inspects):
+    // code objects are immutable, so the initializer is a no-op.
+    if function == "__code_init__" {
+        return NONE;
+    }
+    if function == "format" && args.len() == 1 {
+        let argv = [args[0], value::str_from_bytes(b"")];
+        return core_builtins::call_builtin(Builtin::Format, 2, argv.as_ptr());
+    }
+    call(function, args)
 }
 
-/// Keyword dispatch adapter: the legacy `builtins` arm, including the
-/// duplicate-parameter and keyword-only bindings.
-fn dispatch_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
-    crate::modules::builtins_dispatch_kw(function, args, keywords)
+/// Keyword dispatch for `builtins`.
+///
+/// The generic binder moves declared leading parameters into their positional
+/// slots, so an empty keyword list means "call the positional implementation".
+/// The remaining names are either duplicate spellings of a declared parameter
+/// or the keyword-only `compile(..., _feature_version=...)`.
+fn builtins_dispatch_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if keywords.is_empty() {
+        return builtins_dispatch(function, args);
+    }
+    let mut bound = args.to_vec();
+    for (name, item) in keywords {
+        let slot = match (function, name.as_str()) {
+            ("enumerate", "start") => 1,
+            // `pow(base, exp, mod=None)` binds all three by name.
+            ("pow", "base") => 0,
+            ("pow", "exp") => 1,
+            ("pow", "mod") => 2,
+            ("format", "value") => 0,
+            ("format", "format_spec") => 1,
+            // `exec(source, globals=None, locals=None, /, *, closure=None)`:
+            // the keyword-only closure slot. The frontend usually binds it
+            // positionally already; this covers dynamic calls.
+            ("exec", "closure") => 3,
+            // `compile`'s only keyword-only parameter; the compiler accepts
+            // any feature version and ignores it. Every other parameter was
+            // already bound to its positional slot.
+            ("compile", "_feature_version") => continue,
+            // `dict(**kwargs)` and `type(name, bases, ns, **kwds)` keep their
+            // dynamic names for the module's keyword dispatcher; for any
+            // other builtin it reports the unexpected name.
+            _ => return call_kw(function, args, keywords),
+        };
+        while bound.len() <= slot {
+            bound.push(NONE);
+        }
+        if bound[slot] != NONE {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("{function}() got multiple values for argument '{name}'"),
+            );
+        }
+        bound[slot] = *item;
+    }
+    builtins_dispatch(function, &bound)
 }
 
 /// Constant adapter for the legacy `constant_value` arms.

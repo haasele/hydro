@@ -54,6 +54,10 @@
 //!   module from one thread, as CPython requires.
 
 use super::ModuleDef;
+use super::*;
+
+mod specs;
+use specs::function_spec;
 
 #[cfg(unix)]
 mod unix {
@@ -2539,6 +2543,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     constant: Some(|name| Some(constant(name))),
     getattr_module: Some(class_value),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

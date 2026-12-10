@@ -70,6 +70,9 @@
 //!   walks the registry (`_clear_cache` is therefore a no-op).
 
 use super::ModuleDef;
+use super::*;
+
+mod specs;
 
 use hydro_ir::ParamKind;
 
@@ -3191,14 +3194,245 @@ pub(crate) fn call(function: &str, args: &[i64]) -> Option<i64> {
     })
 }
 
+/// Dispatches a native `functools` function.
+///
+/// `cache`/`lru_cache` build real memoising `_lru_cache_wrapper` values in
+/// [`call`]. `wraps(wrapped)` returns the decorator that applies
+/// `update_wrapper` (see [`wraps_decorator`]), so the wrapper gets
+/// the wrapped function's metadata and its `__wrapped__` back-reference.
+///
+/// `partial(f, *args, **kwargs)` stores the keyword values by name; applying
+/// them happens when the partial is called (see
+/// `value::partial_new_with_keywords`).
+///
+/// `cached_property(func)` builds the real descriptor defined in
+/// [`cached_property_class`]; the module form and the class value
+/// (`module_get` returns the class) construct the same state.
+fn functools_call(function: &str, args: &[i64]) -> i64 {
+    if let Some(result) = call(function, args) {
+        return result;
+    }
+    match function {
+        "reduce" => reduce(args),
+        "wraps" => wraps_decorator(args[0], args.get(1).copied(), args.get(2).copied()),
+        "partial" => value::partial_new(args[0], args[1..].to_vec()),
+        "cmp_to_key" => functools_cmp_to_key(args[0]),
+        // Native `KeyWrapper` methods (values carry these dotted names).
+        "_cmp_key_call" => cmp_key_call(args),
+        "_cmp_key_lt" => cmp_key_lt(args),
+        "_cmp_key_gt" => cmp_key_gt(args),
+        "_cmp_key_le" => cmp_key_le(args),
+        "_cmp_key_ge" => cmp_key_ge(args),
+        "_cmp_key_eq" => cmp_key_eq(args),
+        _ => missing_attribute("functools", function),
+    }
+}
+
+/// Cached `functools.KeyWrapper` class used by `cmp_to_key`.
+///
+/// A wrapper instance stores the comparison callable in `cmp`; calling it with
+/// a value produces a key instance that also carries `obj`. Every comparison
+/// operator calls the comparator with the two keys' `obj` values and tests the
+/// result against zero, exactly like CPython's old-style key class.
+fn cmp_key_class() -> i64 {
+    if let Some(cached) = globals::registry_get("functools.KeyWrapper") {
+        return cached;
+    }
+    let methods = [
+        ("__call__", "_cmp_key_call"),
+        ("__lt__", "_cmp_key_lt"),
+        ("__gt__", "_cmp_key_gt"),
+        ("__le__", "_cmp_key_le"),
+        ("__ge__", "_cmp_key_ge"),
+        ("__eq__", "_cmp_key_eq"),
+    ];
+    let mut entries = Vec::with_capacity(methods.len());
+    let mut values = Vec::with_capacity(methods.len());
+    for (name, native) in methods {
+        let function = value::native_function_new("functools", native, 2);
+        values.push(function);
+        entries.push((name.to_string(), function));
+    }
+    let roots = heap::root_values(&values);
+    let class = value::class_new("KeyWrapper".to_string(), NONE, entries);
+    let class_roots = heap::root_values(&[class]);
+    globals::registry_set("functools.KeyWrapper", class);
+    heap::release_roots(class_roots);
+    heap::release_roots(roots);
+    class
+}
+
+/// `functools.cmp_to_key(mycmp)`: returns a callable wrapper for the
+/// comparison function.
+fn functools_cmp_to_key(comparator: i64) -> i64 {
+    let wrapper = value::instance_new(cmp_key_class());
+    let roots = heap::root_values(&[wrapper]);
+    value::instance_setattr(wrapper, "cmp".to_string(), comparator);
+    value::instance_setattr(wrapper, "obj".to_string(), NONE);
+    value::instance_setattr(wrapper, "is_key".to_string(), FALSE);
+    heap::release_roots(roots);
+    wrapper
+}
+
+/// `KeyWrapper.__call__(obj)`: builds a comparison key carrying `obj`.
+fn cmp_key_call(args: &[i64]) -> i64 {
+    let Some(&wrapper) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "KeyWrapper.__call__() requires self");
+    };
+    let Some(&obj) = args.get(1) else {
+        return exc::raise_with_message(TYPE_ERROR, "KeyWrapper.__call__() requires an argument");
+    };
+    let Some(comparator) = value::instance_attr(wrapper, "cmp") else {
+        return exc::raise_with_message(TYPE_ERROR, "KeyWrapper has no comparator");
+    };
+    // Use the wrapper's own class: a concurrent `globals::reset` may publish a
+    // fresh cached class, and keys must keep the methods their wrapper has.
+    let class = value::instance_class_value(wrapper).unwrap_or_else(cmp_key_class);
+    let key = value::instance_new(class);
+    let roots = heap::root_values(&[key, comparator, obj]);
+    value::instance_setattr(key, "cmp".to_string(), comparator);
+    value::instance_setattr(key, "obj".to_string(), obj);
+    value::instance_setattr(key, "is_key".to_string(), TRUE);
+    heap::release_roots(roots);
+    key
+}
+
+/// Shared body of the key comparison operators.
+///
+/// Any instance carrying `obj` (and using this path) compares through the
+/// left key's comparator, so a class rebuilt by a cache reset cannot turn the
+/// operation into `NotImplemented`.
+fn cmp_key_compare(args: &[i64], compare: u32) -> i64 {
+    let Some(&left) = args.first() else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let other = args.get(1).copied().unwrap_or(NONE);
+    let (Some(left_obj), Some(comparator)) = (
+        value::instance_attr(left, "obj"),
+        value::instance_attr(left, "cmp"),
+    ) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let Some(right_obj) = value::instance_attr(other, "obj") else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let call_args = [left_obj, right_obj];
+    let result = crate::builtins::call(comparator, 2, call_args.as_ptr());
+    if exc::pending() {
+        return NONE;
+    }
+    let outcome = ops::binop(compare, result, encode_int(0));
+    if exc::pending() {
+        return NONE;
+    }
+    // The six operators must always produce a real bool (`True`/`False`).
+    value::bool_value(value::truthy(outcome))
+}
+
+fn cmp_key_lt(args: &[i64]) -> i64 {
+    cmp_key_compare(args, ops::OP_LT)
+}
+
+fn cmp_key_gt(args: &[i64]) -> i64 {
+    cmp_key_compare(args, ops::OP_GT)
+}
+
+fn cmp_key_le(args: &[i64]) -> i64 {
+    cmp_key_compare(args, ops::OP_LE)
+}
+
+fn cmp_key_ge(args: &[i64]) -> i64 {
+    cmp_key_compare(args, ops::OP_GE)
+}
+
+fn cmp_key_eq(args: &[i64]) -> i64 {
+    cmp_key_compare(args, ops::OP_EQ)
+}
+
+/// Keyword-aware `functools` dispatch: `partial` forwards names,
+/// `partialmethod` stores them and `cached_property` binds `func`.
+fn functools_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
+    match function {
+        "partial" => value::partial_new_with_keywords(args[0], args[1..].to_vec(), keywords),
+        "partialmethod" => new_partialmethod(args, &keywords),
+        "cached_property" => new_cached_property(args, &keywords),
+        // The single-argument decorators accept their parameter by name, like
+        // CPython's `def singledispatch(func)`.
+        "singledispatch" => match single_argument(args, &keywords, "func") {
+            Some(func) => new_singledispatch(func),
+            None => NONE,
+        },
+        "singledispatchmethod" => match single_argument(args, &keywords, "func") {
+            Some(func) => new_singledispatchmethod(func),
+            None => NONE,
+        },
+        "total_ordering" => match single_argument(args, &keywords, "cls") {
+            Some(class) => total_ordering(class),
+            None => NONE,
+        },
+        _ => exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("functools.{function}() does not accept keyword arguments"),
+        ),
+    }
+}
+
+/// `functools.reduce(function, iterable[, initial])`.
+fn reduce(args: &[i64]) -> i64 {
+    let function = args[0];
+    if value::as_function(function).is_none() {
+        return exc::raise_with_message(TYPE_ERROR, "reduce() arg 1 must be a function");
+    }
+    let iterator = iter::iter_new(args[1]);
+    if failed() {
+        return NONE;
+    }
+
+    let mut accumulator;
+    if args.len() == 3 {
+        accumulator = args[2];
+    } else {
+        let mut first = NONE;
+        let status = iter::iter_next(iterator, &mut first);
+        if failed() {
+            return NONE;
+        }
+        if status == 0 {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                "reduce() of empty iterable with no initial value",
+            );
+        }
+        accumulator = first;
+    }
+
+    loop {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        if failed() {
+            return NONE;
+        }
+        if status == 0 {
+            break;
+        }
+        let call_args = [accumulator, item];
+        let next = crate::builtins::call(function, 2, call_args.as_ptr());
+        if failed() {
+            return NONE;
+        }
+        accumulator = next;
+    }
+    accumulator
+}
+
 /// Positional module dispatch: the legacy `functools_call` arm.
 fn call_adapter(function: &str, args: &[i64]) -> i64 {
-    crate::modules::functools_call(function, args)
+    functools_call(function, args)
 }
 
 /// Keyword dispatch: the legacy `functools_call_kw` arm.
 fn call_kw_adapter(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
-    crate::modules::functools_call_kw(function, args, keywords.to_vec())
+    functools_call_kw(function, args, keywords.to_vec())
 }
 
 /// Attribute values the central spec resolves to native classes.
@@ -3220,6 +3454,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw: Some(call_kw_adapter),
     constant: Some(|name| Some(constant(name))),
     getattr: Some(module_attribute),
+    function_spec: Some(specs::function_spec),
     ..ModuleDef::EMPTY
 };
 

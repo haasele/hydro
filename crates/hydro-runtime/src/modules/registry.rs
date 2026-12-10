@@ -16,6 +16,14 @@ use std::sync::LazyLock;
 
 use hydro_ir::stdlib;
 
+// Directory modules are declared inside this module (see the generated file
+// below), so their `use super::*;` resolves here. Re-exporting the parent
+// namespace keeps the shared runtime bindings (`value`, `exc`, `container`,
+// ...) and private helpers (`encode_int`, `missing_attribute`, ...) reachable
+// from every directory exactly as they were from `modules/mod.rs`.
+#[allow(unused_imports)]
+use super::*;
+
 /// Positional `module.function(...)` dispatch signature.
 pub(crate) type CallFn = fn(&str, &[i64]) -> i64;
 /// Keyword-capable `module.function(..., name=value)` dispatch signature.
@@ -212,11 +220,16 @@ mod tests {
             let entry = entry.expect("modules entry");
             let path = entry.path();
             if path.is_dir() {
-                directories += 1;
                 let name = path
                     .file_name()
                     .and_then(|name| name.to_str())
                     .expect("UTF-8 module directory");
+                // `helpers/` holds shared engines, not a registry module; it
+                // deliberately has no manifest or DEF.
+                if name == "helpers" {
+                    continue;
+                }
+                directories += 1;
                 let manifest = path.join("module.toml");
                 assert!(
                     manifest.is_file(),
@@ -288,8 +301,6 @@ mod tests {
             "dispatch_kw",
             "constant_value",
             "module_get_default_named",
-            "runtime_extra_constant",
-            "supplemental_value",
         ];
         let bodies: Vec<(&str, &str)> = functions
             .iter()

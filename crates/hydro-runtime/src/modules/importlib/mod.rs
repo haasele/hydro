@@ -39,13 +39,17 @@ use crate::value;
 use crate::value::NONE;
 
 use super::ModuleDef;
+use super::*;
 use crate::modules::importlib_machinery as machinery;
 use crate::modules::importlib_util;
+
+mod specs;
 
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call_module: Some(call_module),
     constant_module: Some(constant_module),
     getattr_module: Some(getattr_module),
+    function_spec: Some(specs::function_spec),
     ..ModuleDef::EMPTY
 };
 
@@ -58,7 +62,7 @@ fn call_module(_module: &str, function: &str, args: &[i64]) -> i64 {
     match function {
         // `_frozen_importlib` aliases `importlib`, and both spellings reach
         // the bootstrap import primitive through this arm.
-        "_gcd_import" => crate::modules::importlib_gcd_import(args),
+        "_gcd_import" => importlib_gcd_import(args),
         "_find_spec" => crate::modules::importlib_util::call(
             "find_spec",
             &args[..args.len().min(1)],
@@ -88,8 +92,8 @@ fn constant_module(_module: &str, name: &str) -> Option<i64> {
 /// value.
 fn getattr_module(_module: &str, name: &str) -> Option<i64> {
     match name {
-        "_bootstrap" => Some(crate::modules::importlib_bootstrap_module()),
-        "_bootstrap_external" => Some(crate::modules::importlib_bootstrap_external_module()),
+        "_bootstrap" => Some(importlib_bootstrap_module()),
+        "_bootstrap_external" => Some(machinery::importlib_bootstrap_external_module()),
         "_gcd_import" => Some(value::native_function_new("importlib", "_gcd_import", 3)),
         _ => None,
     }
@@ -678,6 +682,92 @@ fn module_globals_dict(
     let result = value::dict_new(pairs);
     crate::heap::release_roots(roots);
     result
+}
+
+fn importlib_bootstrap_module() -> i64 {
+    const KEY: &str = "importlib._bootstrap.module";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let module = value::module_value("importlib._bootstrap".to_string());
+    globals::registry_set(KEY, module);
+    module
+}
+
+fn importlib_gcd_import(args: &[i64]) -> i64 {
+    let name_arg = args.first().copied().unwrap_or(NONE);
+    let Some(name) = value::as_str(name_arg) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "module name must be str, not {}",
+                value::type_name(name_arg)
+            ),
+        );
+    };
+    let level = match args.get(2).copied() {
+        None | Some(NONE) => 0,
+        Some(level) => match value::as_integer(level) {
+            Some(level) => level,
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("level must be an integer, not {}", value::type_name(level)),
+                )
+            }
+        },
+    };
+    if level < 0 {
+        return exc::raise_with_message(VALUE_ERROR, "level must be >= 0");
+    }
+    let package_arg = args.get(1).copied().unwrap_or(NONE);
+    if level > 0 {
+        let Some(package) = value::as_str(package_arg) else {
+            return exc::raise_with_message(TYPE_ERROR, "__package__ not set to a string");
+        };
+        if package.is_empty() {
+            return exc::raise_with_message(
+                IMPORT_ERROR,
+                "attempted relative import with no known parent package",
+            );
+        }
+        // `_resolve_name`: `package.rsplit('.', level - 1)` keeps the
+        // leftmost piece as the anchor. `rsplitn(level, ...)` yields the same
+        // pieces right-to-left, without materialising `level` dots first.
+        let Ok(level_width) = usize::try_from(level) else {
+            return exc::raise_with_message(
+                IMPORT_ERROR,
+                "attempted relative import beyond top-level package",
+            );
+        };
+        let mut bits: Vec<&str> = package.rsplitn(level_width, '.').collect();
+        if bits.len() < level_width {
+            return exc::raise_with_message(
+                IMPORT_ERROR,
+                "attempted relative import beyond top-level package",
+            );
+        }
+        let Some(base) = bits.pop() else {
+            return exc::raise_with_message(
+                IMPORT_ERROR,
+                "attempted relative import beyond top-level package",
+            );
+        };
+        let resolved = if name.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}.{name}")
+        };
+        let resolved = value::str_alloc(resolved);
+        let roots = heap::root_values(&[resolved]);
+        let result = call("import_module", &[resolved, NONE]);
+        heap::release_roots(roots);
+        return result;
+    }
+    if name.is_empty() {
+        return exc::raise_with_message(VALUE_ERROR, "Empty module name");
+    }
+    call("import_module", &[name_arg, package_arg])
 }
 
 #[cfg(test)]

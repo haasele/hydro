@@ -1,0 +1,3 @@
+names = ["statistics", "_statistics"]
+origin = "rust"
+official_tests = []

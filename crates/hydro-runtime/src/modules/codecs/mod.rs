@@ -615,7 +615,7 @@ fn codec_call(args: &[i64], member: &str) -> i64 {
         return NONE;
     }
     let entry =
-        if value::instance_class_value(info) == Some(crate::modules::codecs_codecinfo_class()) {
+        if value::instance_class_value(info) == Some(codecs_codecinfo_class()) {
             crate::core::methods::getattr(info, member.as_ptr(), member.len())
         } else if let Some(items) = value::as_tuple(info) {
             if items.len() != 4 {
@@ -2866,7 +2866,7 @@ fn lookup(args: &[i64]) -> i64 {
         // A search function may return a plain 4-tuple, which CPython
         // returns verbatim (all-`None` entries included), or the
         // `codecs.CodecInfo` entry `encodings.search_function` builds.
-        if value::instance_class_value(result) == Some(crate::modules::codecs_codecinfo_class()) {
+        if value::instance_class_value(result) == Some(codecs_codecinfo_class()) {
             crate::heap::release_roots(roots);
             return result;
         }
@@ -2883,6 +2883,108 @@ fn lookup(args: &[i64]) -> i64 {
     }
     crate::heap::release_roots(roots);
     lookup_error_message(&format!("unknown encoding: {name}"))
+}
+
+/// Cached `codecs.CodecInfo` class value.
+///
+/// CPython's `CodecInfo` is a `tuple` subclass carrying the first four codec
+/// functions as its sequence and the remaining fields as attributes. Hydro
+/// has one native instance representation, so the class stores every field as
+/// an instance attribute; `isinstance(entry, codecs.CodecInfo)` and attribute
+/// reads behave like CPython, and `codecs.lookup` accepts these entries from
+/// registered search functions.
+pub(crate) fn codecs_codecinfo_class() -> i64 {
+    const KEY: &str = "codecs.CodecInfo.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let class = value::class_new_full(
+        "CodecInfo".to_string(),
+        NONE,
+        Vec::new(),
+        // CPython's class-level default: codecs are text encodings unless a
+        // constructor argument overrides it.
+        vec![("_is_text_encoding".to_string(), value::TRUE)],
+    );
+    globals::registry_set(KEY, class);
+    class
+}
+
+/// `CodecInfo(encode, decode, streamreader=None, streamwriter=None,
+/// incrementalencoder=None, incrementaldecoder=None, name=None,
+/// *, _is_text_encoding=None)`.
+///
+/// Every argument is stored on the instance, including the defaulted `None`
+/// slots; `_is_text_encoding` defaults to `True` like the class attribute in
+/// CPython (`None` leaves it unset, so the class default applies).
+pub(crate) fn codecs_codecinfo_new(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if args.len() < 2 || args.len() > 7 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "CodecInfo() takes 2 to 7 positional arguments ({} given)",
+                args.len()
+            ),
+        );
+    }
+    let mut slots = args.to_vec();
+    slots.resize(7, NONE);
+    let mut is_text = NONE;
+    for (name, item) in keywords {
+        let slot = match name.as_str() {
+            "encode" => 0,
+            "decode" => 1,
+            "streamreader" => 2,
+            "streamwriter" => 3,
+            "incrementalencoder" => 4,
+            "incrementaldecoder" => 5,
+            "name" => 6,
+            "_is_text_encoding" => {
+                is_text = *item;
+                continue;
+            }
+            _ => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("CodecInfo() got an unexpected keyword argument '{name}'"),
+                )
+            }
+        };
+        while slots.len() <= slot {
+            slots.push(NONE);
+        }
+        if slot < args.len() {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("CodecInfo() got multiple values for argument '{name}'"),
+            );
+        }
+        slots[slot] = *item;
+    }
+    let instance = value::instance_new(codecs_codecinfo_class());
+    let roots = heap::root_values(&[instance]);
+    let mut values = slots.clone();
+    if is_text != NONE {
+        values.push(is_text);
+    }
+    let value_roots = heap::root_values(&values);
+    for (name, item) in [
+        ("encode", slots[0]),
+        ("decode", slots[1]),
+        ("streamreader", slots[2]),
+        ("streamwriter", slots[3]),
+        ("incrementalencoder", slots[4]),
+        ("incrementaldecoder", slots[5]),
+        ("name", slots[6]),
+    ] {
+        value::instance_setattr(instance, name.to_string(), item);
+    }
+    if is_text != NONE {
+        value::instance_setattr(instance, "_is_text_encoding".to_string(), is_text);
+    }
+    heap::release_roots(value_roots);
+    heap::release_roots(roots);
+    instance
 }
 
 /// Cached `CodecInfo` for a built-in codec.
@@ -2920,7 +3022,7 @@ fn codec_info(codec: Codec) -> i64 {
     // `CodecInfo(encode, decode, streamreader=None, streamwriter=None,
     // incrementalencoder=None, incrementaldecoder=None, name=<canonical>,
     // _is_text_encoding=<flag>)`, the shape `Lib/codecs.py` documents.
-    let info = crate::modules::codecs_codecinfo_new(
+    let info = codecs_codecinfo_new(
         &[encode, decode, NONE, NONE, NONE, NONE, name_value],
         &[("_is_text_encoding".to_string(), is_text)],
     );
@@ -3499,7 +3601,7 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
         }
     }
     if name == "CodecInfo" {
-        return Some(crate::modules::codecs_codecinfo_class());
+        return Some(codecs_codecinfo_class());
     }
     None
 }
@@ -3508,7 +3610,7 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
 /// `CodecInfo` class value.
 fn getattr_module(_module: &str, name: &str) -> Option<i64> {
     match name {
-        "CodecInfo" => Some(crate::modules::codecs_codecinfo_class()),
+        "CodecInfo" => Some(codecs_codecinfo_class()),
         _ => None,
     }
 }

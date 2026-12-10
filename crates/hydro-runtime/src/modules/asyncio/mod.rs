@@ -1390,6 +1390,9 @@ pub(crate) fn coroutines_constant(name: &str) -> Option<i64> {
 /// cache-backed sentinel, so a failure to produce it surfaces as the same
 /// `AttributeError` the legacy arm raised.
 fn constant_module(module: &str, name: &str) -> Option<i64> {
+    if module == "asyncio.events" && name == "_event_loop_policy" {
+        return Some(NONE);
+    }
     if module == "asyncio" && name == "CancelledError" {
         return Some(exc::exception_class(CANCELLED_ERROR));
     }
