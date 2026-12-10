@@ -8,8 +8,10 @@
 //! boundaries are the real event sources: a `call` event is dispatched once an
 //! activation has published its code metadata, a `line` event when generated
 //! code reports a new source line, and a `return` event before the activation
-//! is popped. No event is fabricated for a boundary the runtime does not cross
-//! (there is no `exception` or `opcode` hook).
+//! is popped. An activation that leaves with an exception in flight reports an
+//! `exception` event before its `return`. Native calls report CPython's
+//! `c_call`/`c_return`/`c_exception` events through [`c_call_event`] and its
+//! siblings; no `opcode` event exists because there is no bytecode.
 //!
 //! Events are only delivered while the global callback is installed and the
 //! runtime is not already inside a callback: CPython suspends tracing/profiling
@@ -38,21 +40,37 @@ pub(crate) struct OriginFrame {
 thread_local! {
     /// The installed `sys.settrace` callback, or `None`.
     static TRACE: Cell<i64> = const { Cell::new(NONE) };
+    /// Persistent-root slot keeping [`TRACE`] reachable, or [`NO_ROOT`].
+    static TRACE_ROOT: Cell<usize> = const { Cell::new(NO_ROOT) };
     /// The installed `sys.setprofile` callback, or `None`.
     static PROFILE: Cell<i64> = const { Cell::new(NONE) };
+    /// Persistent-root slot keeping [`PROFILE`] reachable, or [`NO_ROOT`].
+    static PROFILE_ROOT: Cell<usize> = const { Cell::new(NO_ROOT) };
     /// `sys.set_coroutine_origin_tracking_depth`'s per-thread depth.
     static ORIGIN_DEPTH: Cell<i64> = const { Cell::new(0) };
     /// Non-zero while a trace/profile callback runs; suppresses nested events.
     static HOOK_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
+/// Sentinel for "this thread registration owns no persistent root".
+///
+/// [`crate::heap::add_persistent_root`] returns this outside the runtime, and
+/// both root setters would reject it, so every use is guarded.
+const NO_ROOT: usize = usize::MAX;
+
 /// Drops every per-thread tracing value. Called from [`exc::init`] before the
 /// heap that owns the callback objects is freed.
 pub(crate) fn reset() {
+    // The heap is about to be freed, so the slots (and the objects they pin)
+    // are gone with it; there is nothing to release here.
     TRACE.with(|slot| slot.set(NONE));
+    TRACE_ROOT.with(|slot| slot.set(NO_ROOT));
     PROFILE.with(|slot| slot.set(NONE));
+    PROFILE_ROOT.with(|slot| slot.set(NO_ROOT));
     ORIGIN_DEPTH.with(|slot| slot.set(0));
     HOOK_DEPTH.with(|slot| slot.set(0));
+    C_EVENT_DEPTH.with(|slot| slot.set(0));
+    EXCEPTION_REPORTED.with(|seen| seen.borrow_mut().clear());
 }
 
 fn in_hook() -> bool {
@@ -91,12 +109,57 @@ enum Slot {
     Profile,
 }
 
+/// Whether `value` can be called, matching [`crate::builtins::call`]'s
+/// dispatch rather than [`crate::builtins::callable`] (which omits instances
+/// whose class defines `__call__`, the form `sys.setprofile(A())` uses).
+fn is_callable(candidate: i64) -> bool {
+    crate::builtins::callable(candidate) == value::TRUE
+        || value::as_instance(candidate)
+            .is_some_and(|instance| value::class_lookup(instance.class, "__call__").is_some())
+}
+
+/// Whether replacing `candidate` can run a `__del__` finalizer, which CPython
+/// triggers immediately when the replaced callback loses its last reference.
+fn has_finalizer(candidate: i64) -> bool {
+    value::as_instance(candidate)
+        .is_some_and(|instance| value::class_lookup(instance.class, "__del__").is_some())
+}
+
 fn install(slot: Slot, callback: i64) -> i64 {
-    if callback != NONE && crate::builtins::callable(callback) != value::TRUE {
+    if callback != NONE && !is_callable(callback) {
         return exc::raise_with_message(
             crate::exc::TYPE_ERROR,
             &format!("'{}' object is not callable", value::type_name_of(callback)),
         );
+    }
+    let previous = match slot {
+        Slot::Trace => TRACE.with(Cell::get),
+        Slot::Profile => PROFILE.with(Cell::get),
+    };
+    if previous == callback {
+        return NONE;
+    }
+    // CPython's decref can run the replaced callback's `__del__` here; that
+    // finalizer may install another hook. A collection only runs it when the
+    // object is actually unreachable, so collecting after the replacement
+    // preserves CPython's ordering. Limit the pause to the rare
+    // finalizer-bearing callback.
+    let finalize_previous = previous != NONE && has_finalizer(previous);
+    // A replaced callback must stop being rooted: CPython drops the old
+    // callable here, and a `__del__` that installs another hook observes the
+    // replacement. The slot is overwritten before anything can allocate.
+    if previous != NONE {
+        let root = match slot {
+            Slot::Trace => TRACE_ROOT.with(Cell::get),
+            Slot::Profile => PROFILE_ROOT.with(Cell::get),
+        };
+        if root != NO_ROOT {
+            crate::heap::release_persistent_root(root, previous);
+        }
+        match slot {
+            Slot::Trace => TRACE_ROOT.with(|cell| cell.set(NO_ROOT)),
+            Slot::Profile => PROFILE_ROOT.with(|cell| cell.set(NO_ROOT)),
+        }
     }
     match slot {
         Slot::Trace => TRACE.with(|cell| cell.set(callback)),
@@ -104,8 +167,16 @@ fn install(slot: Slot, callback: i64) -> i64 {
     }
     if callback != NONE {
         // The callback lives in Rust-side thread state the collector cannot
-        // scan; keep it reachable for the lifetime of the thread registration.
-        crate::heap::add_thread_root(callback);
+        // scan. A persistent slot (unlike a permanent root) can be released
+        // when the hook is replaced or cleared.
+        let root = crate::heap::add_persistent_root(callback);
+        match slot {
+            Slot::Trace => TRACE_ROOT.with(|cell| cell.set(root)),
+            Slot::Profile => PROFILE_ROOT.with(|cell| cell.set(root)),
+        }
+    }
+    if finalize_previous {
+        crate::heap::collect();
     }
     NONE
 }
@@ -253,19 +324,26 @@ pub(crate) fn call_event_for(data: Option<Arc<FrameData>>) {
         return;
     };
     let frame = exc::frame_object(data.clone());
+    let in_flight = exc::pending_value();
     if profile != NONE {
         let _ = invoke(profile, frame, b"call", NONE);
-        if exc::pending() {
+        if exc::pending_value() != in_flight {
             return;
         }
     }
     if trace != NONE {
         let local = invoke(trace, frame, b"call", NONE);
-        if exc::pending() {
+        if exc::pending_value() != in_flight {
+            // A raising trace function's exception must not be reported back
+            // to the same frame while it unwinds.
+            mark_exception(&data, exc::pending_value());
             return;
         }
         if local != NONE {
-            crate::heap::add_global_root(local);
+            // Deduplicated permanent root: the same callback value is returned
+            // on every call event, so a plain root push would grow without
+            // bound.
+            crate::heap::add_thread_root(local);
         }
         *data
             .trace
@@ -302,12 +380,14 @@ pub(crate) fn line_event() {
         return;
     }
     let frame = exc::frame_object(data.clone());
+    let in_flight = exc::pending_value();
     let next = invoke(local, frame, b"line", NONE);
-    if exc::pending() {
+    if exc::pending_value() != in_flight {
+        mark_exception(&data, exc::pending_value());
         return;
     }
     if next != NONE {
-        crate::heap::add_global_root(next);
+        crate::heap::add_thread_root(next);
     }
     *data
         .trace
@@ -333,13 +413,29 @@ pub(crate) fn return_event(argument: i64) {
         return;
     };
     let frame = exc::frame_object(data.clone());
-    let local = *data
+    let _forget = ForgetException(&data);
+    let mut local = *data
         .trace
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // An activation unwinding with an exception in flight reports that
+    // exception before its return. When an earlier hook (codegen's raise path)
+    // already reported it, do not deliver it twice.
+    let in_flight = exc::pending_value();
+    if trace != NONE && local != NONE && in_flight != NONE && !exception_seen(&data, in_flight) {
+        local = deliver_exception(&data, local, in_flight);
+        if exc::pending_value() != in_flight {
+            // The trace function raised: like CPython, the new exception
+            // replaces the one the frame was unwinding.
+            return;
+        }
+    }
+    if in_hook() {
+        return;
+    }
     if profile != NONE {
         let _ = invoke(profile, frame, b"return", argument);
-        if exc::pending() {
+        if exc::pending_value() != in_flight {
             return;
         }
     }
@@ -350,7 +446,17 @@ pub(crate) fn return_event(argument: i64) {
     }
 }
 
-/// Dispatches the `return` half of a generator/coroutine suspension.
+/// Clears an activation's "exception already reported" marker when the
+/// activation leaves, including on the early returns of [`return_event`].
+struct ForgetException<'a>(&'a Arc<FrameData>);
+
+impl Drop for ForgetException<'_> {
+    fn drop(&mut self) {
+        forget_exception(self.0);
+    }
+}
+
+/// Dispatches a `return` half of a generator/coroutine suspension.
 pub(crate) fn suspend_event(yielded: i64) {
     if in_hook() {
         return;
@@ -359,4 +465,455 @@ pub(crate) fn suspend_event(yielded: i64) {
         return;
     }
     return_event(yielded);
+}
+
+/// Dispatches an `exception` trace event for the innermost activation.
+///
+/// `exception` is the value being raised. The callback receives CPython's
+/// `(type, value, traceback)` triple. Profile hooks never observe exception
+/// events; the caller must invoke this from the instruction that raised, while
+/// the raising activation is still the innermost one.
+pub(crate) fn exception_event(exception: i64) {
+    if in_hook() || gettrace() == NONE || exception == NONE {
+        return;
+    }
+    let Some(data) = exc::top_frame() else {
+        return;
+    };
+    let local = *data
+        .trace
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if local == NONE {
+        return;
+    }
+    mark_exception(&data, exception);
+    let in_flight = exc::pending_value();
+    let next = deliver_exception(&data, local, exception);
+    if exc::pending_value() != in_flight {
+        mark_exception(&data, exc::pending_value());
+        return;
+    }
+    if next != NONE {
+        crate::heap::add_thread_root(next);
+    }
+    *data
+        .trace
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+}
+
+/// Like [`exception_event`], but does nothing when this activation already
+/// reported `exception`.
+///
+/// A runtime that observes a pending exception through a general
+/// `pending()`/call-result check would otherwise deliver the same event again
+/// for every probe. The raise site itself should still use
+/// [`exception_event`] (a bare `raise` of the same object is a new event).
+pub(crate) fn exception_event_once(exception: i64) {
+    if in_hook() || gettrace() == NONE || exception == NONE {
+        return;
+    }
+    let Some(data) = exc::top_frame() else {
+        return;
+    };
+    if exception_seen(&data, exception) {
+        return;
+    }
+    let local = *data
+        .trace
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if local == NONE {
+        return;
+    }
+    exception_event(exception);
+}
+
+/// Delivers one `exception` event to `local` and returns its replacement
+/// (`f_trace`). Both the exception and every temporary are rooted.
+fn deliver_exception(data: &Arc<FrameData>, local: i64, exception: i64) -> i64 {
+    let start = crate::heap::root_values(&[exception, local]);
+    let type_ = if value::as_exc_instance(exception).is_some() {
+        value::type_class(exception)
+    } else {
+        NONE
+    };
+    crate::heap::push_scoped_root(type_);
+    let traceback = exc::exception_attr(exception, "__traceback__").unwrap_or(NONE);
+    crate::heap::push_scoped_root(traceback);
+    let argument = value::tuple_new(vec![type_, exception, traceback]);
+    crate::heap::push_scoped_root(argument);
+    let frame = exc::frame_object(data.clone());
+    let next = invoke(local, frame, b"exception", argument);
+    crate::heap::release_roots(start);
+    next
+}
+
+thread_local! {
+    /// `(activation, exception)` pairs already reported by
+    /// [`exception_event`], keyed by the `FrameData` address. `return_event`
+    /// consults it so unwinding the same exception does not report it twice,
+    /// while a different exception raised later in the same frame still gets
+    /// its event.
+    static EXCEPTION_REPORTED: std::cell::RefCell<Vec<(usize, i64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn exception_seen(data: &Arc<FrameData>, exception: i64) -> bool {
+    let key = Arc::as_ptr(data) as usize;
+    EXCEPTION_REPORTED.with(|seen| {
+        seen.borrow()
+            .iter()
+            .any(|&(frame, reported)| frame == key && reported == exception)
+    })
+}
+
+fn mark_exception(data: &Arc<FrameData>, exception: i64) {
+    let key = Arc::as_ptr(data) as usize;
+    EXCEPTION_REPORTED.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if !seen
+            .iter()
+            .any(|&(frame, reported)| frame == key && reported == exception)
+        {
+            seen.push((key, exception));
+        }
+    });
+}
+
+fn forget_exception(data: &Arc<FrameData>) {
+    let key = Arc::as_ptr(data) as usize;
+    EXCEPTION_REPORTED.with(|seen| {
+        seen.borrow_mut().retain(|&(frame, _)| frame != key);
+    });
+}
+
+thread_local! {
+    /// Non-zero while a `CALL_FUNCTION_EX`-style star call dispatches.
+    ///
+    /// CPython 3.14 profiles the callee of an instrumented
+    /// `CALL_FUNCTION_EX` before unpacking the callable, so that call emits no
+    /// `c_call`/`c_return` pair. Generated code runs the same operation
+    /// through [`without_c_events`] to keep the observable event sequence
+    /// identical.
+    static C_EVENT_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Runs a star-call dispatch with native `c_*` profile events suppressed.
+pub(crate) fn without_c_events<T>(dispatch: impl FnOnce() -> T) -> T {
+    C_EVENT_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    let _guard = CEventGuard;
+    dispatch()
+}
+
+struct CEventGuard;
+
+impl Drop for CEventGuard {
+    fn drop(&mut self) {
+        C_EVENT_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+fn c_events_suppressed() -> bool {
+    C_EVENT_DEPTH.with(Cell::get) != 0
+}
+
+/// `c_call`: a native (C) callable is about to run from the innermost frame.
+///
+/// The caller must invoke this from the native-call boundary; generated Python
+/// frames report their own `call` event through [`call_event`] instead, so a
+/// wrapper must not emit both. Only the profile hook observes `c_*` events.
+pub(crate) fn c_call_event(callable: i64) {
+    profile_c_event(b"c_call", callable);
+}
+
+/// `c_return`: the native callable returned normally.
+pub(crate) fn c_return_event(callable: i64) {
+    profile_c_event(b"c_return", callable);
+}
+
+/// `c_exception`: the native callable raised. CPython reports no `c_return`
+/// for the same call.
+pub(crate) fn c_exception_event(callable: i64) {
+    profile_c_event(b"c_exception", callable);
+}
+
+fn profile_c_event(event: &[u8], callable: i64) {
+    if in_hook() || c_events_suppressed() {
+        return;
+    }
+    let profile = getprofile();
+    if profile == NONE {
+        return;
+    }
+    let Some(data) = exc::top_frame() else {
+        return;
+    };
+    let frame = exc::frame_object(data);
+    // CPython's argument for every `c_*` event is the C callable itself.
+    let _ = invoke(profile, frame, event, callable);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// `(event, f_lineno at the event, argument)` of every delivered event.
+    type Event = (String, i64, i64);
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        static TRACE_RESULT: Cell<i64> = const { Cell::new(NONE) };
+    }
+
+    fn clear_events() {
+        EVENTS.with(|events| events.borrow_mut().clear());
+    }
+
+    fn events() -> Vec<Event> {
+        EVENTS.with(|events| events.borrow().clone())
+    }
+
+    fn names() -> Vec<String> {
+        events().into_iter().map(|(event, _, _)| event).collect()
+    }
+
+    fn record(argv: *const i64) {
+        if argv.is_null() {
+            return;
+        }
+        // The trace/profile ABI is `(frame, event, arg)`; the tests install
+        // three-argument wrapper functions.
+        let args = unsafe { std::slice::from_raw_parts(argv, 3) };
+        let event = value::as_str(args[1]).unwrap_or("?").to_string();
+        let line = exc::frame_attr(args[0], "f_lineno")
+            .and_then(value::as_integer)
+            .unwrap_or(-1);
+        EVENTS.with(|events| events.borrow_mut().push((event, line, args[2])));
+    }
+
+    extern "C" fn trace_recorder(argv: *const i64) -> i64 {
+        record(argv);
+        TRACE_RESULT.with(Cell::get)
+    }
+
+    extern "C" fn trace_none_recorder(argv: *const i64) -> i64 {
+        record(argv);
+        NONE
+    }
+
+    extern "C" fn profile_recorder(argv: *const i64) -> i64 {
+        record(argv);
+        NONE
+    }
+
+    fn callback(entry: extern "C" fn(*const i64) -> i64) -> i64 {
+        value::function_new(entry as *const () as usize, 3, "hook".to_string())
+    }
+
+    fn enter(name: &[u8], line: u32) {
+        exc::set_line(line);
+        exc::frame_enter_ptr(name.as_ptr(), name.len());
+        exc::frame_bind(
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+            line,
+        );
+    }
+
+    #[test]
+    fn install_accepts_callable_instances_and_rejects_non_callables() {
+        exc::init();
+        let not_callable = value::encode_int(1).expect("tagged int");
+        assert_eq!(setprofile(not_callable), NONE);
+        assert_eq!(exc::pending_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "'int' object is not callable"
+        );
+        assert_eq!(getprofile(), NONE, "a failed install leaves the hook alone");
+        exc::clear();
+
+        // `sys.setprofile(A())` where `A.__call__` exists is callable even
+        // though it is not a function, class or extension callable.
+        let profile = callback(profile_recorder);
+        let class = value::class_new(
+            "A".to_string(),
+            NONE,
+            vec![("__call__".to_string(), profile)],
+        );
+        let instance = value::instance_new(class);
+        assert_eq!(setprofile(instance), NONE);
+        assert!(!exc::pending());
+        assert_eq!(getprofile(), instance);
+
+        // Clearing releases the hook and the getter follows.
+        assert_eq!(setprofile(NONE), NONE);
+        assert_eq!(getprofile(), NONE);
+
+        // A replaced callback is observable immediately, like CPython's
+        // decref; the getter returns the newest hook.
+        let first = callback(profile_recorder);
+        let second = callback(trace_recorder);
+        assert_eq!(setprofile(first), NONE);
+        assert_eq!(setprofile(second), NONE);
+        assert_eq!(getprofile(), second);
+        assert_eq!(setprofile(NONE), NONE);
+        exc::init();
+    }
+
+    #[test]
+    fn trace_dispatch_reports_call_line_and_return() {
+        exc::init();
+        clear_events();
+        let trace = callback(trace_recorder);
+        TRACE_RESULT.with(|slot| slot.set(trace));
+        assert_eq!(settrace(trace), NONE);
+        assert_eq!(gettrace(), trace);
+
+        enter(b"outer", 1);
+        exc::set_line(2);
+        exc::frame_leave();
+
+        assert_eq!(names(), ["call", "line", "return"]);
+        let events = events();
+        assert_eq!(events[0].1, 1, "call reports the first body line");
+        assert_eq!(events[1].1, 2, "line reports the new source line");
+        assert_eq!(events[2].1, 2, "return reports the current line");
+        assert_eq!(events[0].2, NONE, "call argument is None");
+        assert_eq!(events[2].2, NONE, "non-generator return argument is None");
+        assert_eq!(gettrace(), trace);
+        assert_eq!(settrace(NONE), NONE);
+        exc::init();
+    }
+
+    #[test]
+    fn trace_call_returning_none_stops_line_and_return_events() {
+        exc::init();
+        clear_events();
+        let trace = callback(trace_none_recorder);
+        assert_eq!(settrace(trace), NONE);
+
+        enter(b"quiet", 3);
+        exc::set_line(4);
+        exc::frame_leave();
+
+        assert_eq!(names(), ["call"], "no local callback means no later events");
+        assert_eq!(settrace(NONE), NONE);
+        exc::init();
+    }
+
+    #[test]
+    fn profile_dispatch_reports_call_return_and_c_events() {
+        exc::init();
+        clear_events();
+        let profile = callback(profile_recorder);
+        assert_eq!(setprofile(profile), NONE);
+
+        enter(b"profiled", 5);
+        // Profile hooks never receive line events.
+        exc::set_line(6);
+        c_call_event(profile);
+        c_return_event(profile);
+        c_exception_event(profile);
+        exc::frame_leave();
+
+        assert_eq!(
+            names(),
+            ["call", "c_call", "c_return", "c_exception", "return"]
+        );
+        let events = events();
+        assert_eq!(events[0].2, NONE, "profile call argument is None");
+        assert_eq!(events[1].2, profile, "c_call argument is the callable");
+        assert_eq!(events[2].2, profile, "c_return argument is the callable");
+        assert_eq!(events[3].2, profile, "c_exception argument is the callable");
+        assert_eq!(events[4].2, NONE, "profile return argument is None");
+        assert_eq!(setprofile(NONE), NONE);
+        exc::init();
+    }
+
+    #[test]
+    fn c_events_are_suppressed_during_star_call_dispatch() {
+        exc::init();
+        clear_events();
+        let profile = callback(profile_recorder);
+        assert_eq!(setprofile(profile), NONE);
+
+        enter(b"star", 8);
+        without_c_events(|| {
+            c_call_event(profile);
+            c_return_event(profile);
+        });
+        c_call_event(profile);
+        exc::frame_leave();
+
+        assert_eq!(
+            names(),
+            ["call", "c_call", "return"],
+            "the star-call callee emits no c events, later calls still do"
+        );
+        assert_eq!(setprofile(NONE), NONE);
+        exc::init();
+    }
+
+    #[test]
+    fn exception_event_reports_the_cpython_triple_and_unwinding_does_not_duplicate() {
+        exc::init();
+        clear_events();
+        let trace = callback(trace_recorder);
+        TRACE_RESULT.with(|slot| slot.set(trace));
+        assert_eq!(settrace(trace), NONE);
+
+        enter(b"raising", 7);
+        let exception = exc::exception_value(crate::exc::VALUE_ERROR, "boom", Vec::new());
+        exception_event(exception);
+        // A general pending-exception probe must not repeat the event the
+        // raise site already delivered.
+        exception_event_once(exception);
+        // The caller (codegen's raise path) already reported the exception, so
+        // the frame's return must not report it again.
+        exc::frame_leave();
+
+        assert_eq!(names(), ["call", "exception", "return"]);
+        let events = events();
+        let triple = value::as_tuple(events[1].2).expect("exception argument is a triple");
+        assert_eq!(triple.len(), 3);
+        assert_eq!(triple[1], exception);
+        assert_eq!(setprofile(NONE), NONE);
+        assert_eq!(settrace(NONE), NONE);
+        exc::init();
+    }
+
+    #[test]
+    fn unwinding_with_a_pending_exception_reports_it_before_return() {
+        exc::init();
+        clear_events();
+        let trace = callback(trace_recorder);
+        TRACE_RESULT.with(|slot| slot.set(trace));
+        assert_eq!(settrace(trace), NONE);
+
+        enter(b"unwinding", 9);
+        exc::set_line(10);
+        exc::raise_with_message(crate::exc::TYPE_ERROR, "boom");
+        let pending = exc::pending_value();
+        exc::frame_leave();
+
+        assert_eq!(names(), ["call", "line", "exception", "return"]);
+        let events = events();
+        assert_eq!(events[2].1, 10, "exception reports the raising line");
+        let triple = value::as_tuple(events[2].2).expect("exception argument is a triple");
+        assert_eq!(triple[1], pending);
+        assert!(exc::pending(), "delivering the event keeps the exception");
+        exc::clear();
+        assert_eq!(settrace(NONE), NONE);
+        exc::init();
+    }
 }

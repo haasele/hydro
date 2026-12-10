@@ -1013,7 +1013,9 @@ pub extern "C" fn hydro_call(function: i64, argc: usize, argv: *const i64) -> i6
 /// responsibility (callee, then `args`, then `star`).
 #[no_mangle]
 pub extern "C" fn hydro_call_star(function: i64, argc: usize, argv: *const i64, star: i64) -> i64 {
-    builtins::call_star(function, argc, argv, star)
+    // CPython 3.14 profiles `CALL_FUNCTION_EX` before unpacking the callable,
+    // so the callee's own `c_*` events are not reported for a starred call.
+    crate::core::trace::without_c_events(|| builtins::call_star(function, argc, argv, star))
 }
 
 /// `f(args..., name=value...)` for a function value.
@@ -1046,7 +1048,11 @@ pub extern "C" fn hydro_call_star_kw(
     kw_argv: *const i64,
     star_map: i64,
 ) -> i64 {
-    crate::core::builtins::call_star_kw(function, argc, argv, star, kwargc, kw_argv, star_map)
+    // Same `CALL_FUNCTION_EX` rule as [`hydro_call_star`]: the starred
+    // dispatch does not report the callee's own `c_*` events.
+    crate::core::trace::without_c_events(|| {
+        crate::core::builtins::call_star_kw(function, argc, argv, star, kwargc, kw_argv, star_map)
+    })
 }
 
 /// A call whose operands the frontend could not bind: the runtime callable has

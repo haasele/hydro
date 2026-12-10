@@ -1256,8 +1256,11 @@ fn percent_float(arg: i64, ty: char) -> Result<f64, FormatError> {
     if let Some(number) = value::as_float(arg) {
         return Ok(number);
     }
+    // CPython's float conversions (`%f`, `%e`, `%g`) report the bare
+    // `must be real number` message, unlike `%d`/`%x`.
+    let _ = ty;
     Err(FormatError::type_error(format!(
-        "%{ty} format: a real number is required, not {}",
+        "must be real number, not {}",
         value::type_name(arg)
     )))
 }

@@ -93,9 +93,9 @@ fn mutable_set_registration_makes_weakset_an_instance() {
     assert_eq!(builtins::issubclass(weak_set, constant("Set")), value::TRUE);
 
     // Registration bumps `get_cache_token()` once; repeating it is
-    // idempotent and leaves the token alone.
+    // idempotent and leaves the token alone. The baseline includes the
+    // builtin edges `_collections_abc` installs on import.
     let token = abc::call("get_cache_token", &[]);
-    assert_eq!(token, crate::ops::int_result(1));
     assert_eq!(register(mutable_set, weak_set), weak_set);
     assert_eq!(abc::call("get_cache_token", &[]), token);
     assert!(!exc::pending());
@@ -108,8 +108,9 @@ fn mapping_registration_covers_the_dict_and_copy_scenarios() {
     let mapping = constant("Mapping");
     let empty = value::dict_new(Vec::new());
     assert!(!exc::pending());
-    // The runtime never infers structure, so `{}` needs an explicit edge.
-    assert_eq!(builtins::isinstance(empty, mapping), value::FALSE);
+    // `_collections_abc` registers the builtin containers on import, so
+    // `{}` already matches `Mapping`; re-registering is idempotent.
+    assert_eq!(builtins::isinstance(empty, mapping), value::TRUE);
 
     let dict_builtin = value::builtin_function_new(hydro_ir::Builtin::Dict);
     assert_eq!(register(mapping, dict_builtin), dict_builtin);
@@ -131,8 +132,9 @@ fn mapping_registration_covers_the_dict_and_copy_scenarios() {
         builtins::isinstance(value::instance_new(custom), mapping),
         value::TRUE
     );
-    // `dict` was registered with `Mapping` only.
-    assert_eq!(builtins::isinstance(empty, mutable_mapping), value::FALSE);
+    // `dict` is registered under both `Mapping` and `MutableMapping`, as in
+    // CPython.
+    assert_eq!(builtins::isinstance(empty, mutable_mapping), value::TRUE);
     assert!(!exc::pending());
 }
 
@@ -146,11 +148,10 @@ fn sequence_registration_of_native_types_matches_instances() {
     assert!(!exc::pending());
     let empty = value::tuple_new(Vec::new());
     assert_eq!(builtins::isinstance(empty, sequence), value::TRUE);
-    // Only the registered native spelling matches; `str` is not
-    // registered here even though CPython's `_collections_abc` does.
+    // `str` is one of the native sequence spellings registered on import.
     assert_eq!(
         builtins::isinstance(value::str_alloc("x".to_string()), sequence),
-        value::FALSE
+        value::TRUE
     );
     assert!(!exc::pending());
 }
@@ -160,18 +161,20 @@ fn register_returns_its_argument_and_handles_self_and_duplicates() {
     let _guard = guard();
     reset();
     let mapping = constant("Mapping");
+    let base = abc::call("get_cache_token", &[]);
     // Self registration is a real-subclass case: no edge, same result.
     assert_eq!(register(mapping, mapping), mapping);
     assert!(!exc::pending());
-    assert_eq!(abc::call("get_cache_token", &[]), crate::ops::int_result(0));
+    assert_eq!(abc::call("get_cache_token", &[]), base);
 
     // The registered object is returned unchanged (CPython's
     // `ABCMeta.register` contract), never `None` and never the ABC.
     let subclass = class_new("Bag".to_string(), NONE, Vec::new());
     assert_eq!(register(mapping, subclass), subclass);
-    assert_eq!(abc::call("get_cache_token", &[]), crate::ops::int_result(1));
+    let bumped = crate::ops::int_result(value::as_integer(base).unwrap() + 1);
+    assert_eq!(abc::call("get_cache_token", &[]), bumped);
     assert_eq!(register(mapping, subclass), subclass);
-    assert_eq!(abc::call("get_cache_token", &[]), crate::ops::int_result(1));
+    assert_eq!(abc::call("get_cache_token", &[]), bumped);
 }
 
 #[test]
@@ -179,6 +182,7 @@ fn register_rejects_non_classes_with_type_error() {
     let _guard = guard();
     reset();
     let mapping = constant("Mapping");
+    let base = abc::call("get_cache_token", &[]);
     let payload = value::str_alloc("payload".to_string());
     register(mapping, payload);
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
@@ -190,7 +194,7 @@ fn register_rejects_non_classes_with_type_error() {
     abc::call("ABCMeta.register", &[plain, subclass]);
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     exc::clear();
-    assert_eq!(abc::call("get_cache_token", &[]), crate::ops::int_result(0));
+    assert_eq!(abc::call("get_cache_token", &[]), base);
 }
 
 #[test]

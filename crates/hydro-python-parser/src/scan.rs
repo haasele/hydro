@@ -150,6 +150,32 @@ fn newline_error(
     }
 }
 
+/// Whether `close` matches the delimiter `open`.
+fn closes(open: char, close: char) -> bool {
+    matches!((open, close), ('(', ')') | ('[', ']') | ('{', '}'))
+}
+
+/// CPython's diagnostic for a closing delimiter that was never opened inside
+/// an f-string replacement field (`f'{)}'`).
+fn unmatched_close_error(close: char, pos: TextSize) -> LexicalError {
+    LexicalError {
+        error: LexicalErrorType::OtherError(format!("f-string: unmatched '{close}'")),
+        location: pos,
+    }
+}
+
+/// CPython's diagnostic for a closing delimiter of the wrong kind inside an
+/// f-string replacement field (`f'{a[4)}'`). Unlike the other f-string
+/// diagnostics it is not prefixed with `f-string:`.
+fn mismatched_close_error(open: char, close: char, pos: TextSize) -> LexicalError {
+    LexicalError {
+        error: LexicalErrorType::OtherError(format!(
+            "closing parenthesis '{close}' does not match opening parenthesis '{open}'"
+        )),
+        location: pos,
+    }
+}
+
 /// CPython reports "expecting '}'" when a nested literal reuses the enclosing
 /// f/t-string quote and ends the input before the replacement field closes.
 fn expected_rbrace_error(kind: ScanErrorKind, prefix: char, pos: TextSize) -> LexicalError {
@@ -381,10 +407,40 @@ fn scan_body<C: CharCursor>(
         }
 
         // Inside a replacement field: copy raw text and track structure.
-        out.push(ch);
         let in_spec = frames.last().expect("non-empty").in_spec;
         if in_spec {
+            // A format spec is literal text, but the enclosing literal's
+            // closing quote still terminates it. Stop before the quote and let
+            // the string parser report the unclosed field: it knows whether a
+            // format spec was in progress, which selects the exact diagnostic.
+            if ch == quote
+                && (!triple
+                    || (cursor.peek_at(0) == Some(quote) && cursor.peek_at(1) == Some(quote)))
+            {
+                if triple {
+                    if include_closing_quote {
+                        out.push(ch);
+                        out.push(cursor.advance().expect("peeked quote"));
+                        out.push(cursor.advance().expect("peeked quote"));
+                    } else {
+                        cursor.advance();
+                        cursor.advance();
+                    }
+                } else if include_closing_quote {
+                    out.push(ch);
+                }
+                return Ok(());
+            }
+            out.push(ch);
             match ch {
+                // A backslash escapes the next character for tokenization
+                // purposes, so an escaped quote does not end the literal. A
+                // brace after a backslash is still a replacement field.
+                '\\' => match cursor.peek_at(0) {
+                    Some('{') | Some('}') => {}
+                    Some(_) => out.push(cursor.advance().expect("peeked char")),
+                    None => {}
+                },
                 '{' => frames.push(Frame::default()),
                 '}' => {
                     frames.pop();
@@ -394,6 +450,7 @@ fn scan_body<C: CharCursor>(
             continue;
         }
 
+        out.push(ch);
         match ch {
             '\'' | '"' => {
                 // `out` already ends with the nested literal's opening quote,
@@ -402,18 +459,24 @@ fn scan_body<C: CharCursor>(
                     .map(|kind| kind.is_any_fstring() || kind.is_any_tstring())
                     .unwrap_or(false);
                 let nested_triple = cursor.peek_at(0) == Some(ch) && cursor.peek_at(1) == Some(ch);
+                let nested_start = out.len() - ch.len_utf8();
                 match scan_quoted_string(cursor, out, ch, kind, depth + 1) {
                     Ok(()) => {}
-                    // A plain nested literal that reuses the enclosing quote
-                    // and runs out of input before the field closes means the
-                    // closing quote was really meant for the outer literal.
-                    // Nested interpolating literals report their own errors.
                     Err(err)
                         if !nested_interpolating
                             && ch == quote
                             && nested_triple == triple
                             && is_unterminated_string_error(&err.error) =>
                     {
+                        // The quote that would start a nested literal is
+                        // really the enclosing literal's closing quote and the
+                        // literal ends at the end of input. Drop the failed
+                        // nested literal and let the string parser diagnose the
+                        // still-open replacement field.
+                        if cursor.peek_at(0).is_none() {
+                            out.truncate(nested_start);
+                            return Ok(());
+                        }
                         return Err(expected_rbrace_error(kind, prefix, err.location));
                     }
                     Err(err) => return Err(err),
@@ -464,19 +527,25 @@ fn scan_body<C: CharCursor>(
                 frame.brackets.push(ch);
             }
             '}' | ']' | ')' => {
-                let has_open_delimiter = frames
+                let top = frames
                     .last()
-                    .map(|frame| frame.bracket_depth > 0)
-                    .unwrap_or(false);
-                if has_open_delimiter {
-                    if let Some(frame) = frames.last_mut() {
+                    .and_then(|frame| frame.brackets.last().copied());
+                match top {
+                    Some(open) if closes(open, ch) => {
+                        let frame = frames.last_mut().expect("non-empty");
                         frame.bracket_depth -= 1;
                         frame.brackets.pop();
                     }
-                } else if ch == '}' {
-                    frames.pop();
+                    Some(open) => {
+                        return Err(mismatched_close_error(open, ch, cursor.position()));
+                    }
+                    None if ch == '}' => {
+                        frames.pop();
+                    }
+                    None => {
+                        return Err(unmatched_close_error(ch, cursor.position()));
+                    }
                 }
-                // Unmatched `)`/`]` are left for the expression parser.
             }
             ':' => {
                 let at_field_top = frames

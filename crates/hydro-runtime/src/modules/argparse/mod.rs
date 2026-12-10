@@ -458,6 +458,9 @@ fn argument_parser_class() -> i64 {
         ));
     }
     methods.push(("__repr__".to_string(), functions[1], MethodKind::Normal));
+    // `object.__str__` is `type(self).__repr__(self)`, so mirror CPython's
+    // `str(parser)` output through the same renderer.
+    methods.push(("__str__".to_string(), functions[1], MethodKind::Normal));
     // `__init__` is the class constructor slot.
     methods.push(("__init__".to_string(), functions[0], MethodKind::Normal));
     let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
@@ -764,11 +767,11 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "Action.__repr__" => args
             .first()
             .map_or(NONE, |&instance| action_repr_entry(&instance as *const i64)),
-        "handle.add_argument" => {
+        name if name.starts_with("handle.") => {
             let Some((&receiver, rest)) = args.split_first() else {
-                return type_error("group.add_argument() missing receiver");
+                return type_error("group method call missing receiver");
             };
-            handle_method(receiver, "add_argument", rest)
+            handle_method(receiver, &name["handle.".len()..], rest)
         }
         "Namespace.__eq__" if args.len() == 2 => namespace_eq_entry(args.as_ptr()),
         "Namespace.__ne__" if args.len() == 2 => namespace_ne_entry(args.as_ptr()),
@@ -793,6 +796,20 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 /// Keyword-aware module call: only `Namespace(**kwargs)` takes keywords.
 pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     match function {
+        name if name.starts_with("handle.") => {
+            let Some((&receiver, rest)) = args.split_first() else {
+                return type_error("group method call missing receiver");
+            };
+            let mut rest = rest.to_vec();
+            handle_method_kw(
+                receiver,
+                &name["handle.".len()..],
+                &mut rest,
+                &KeywordArgs {
+                    items: keywords.to_vec(),
+                },
+            )
+        }
         "ArgumentParser" => {
             let instance = value::instance_new(argument_parser_class());
             let roots = crate::heap::root_values(std::slice::from_ref(&instance));
@@ -1676,6 +1693,7 @@ fn action_class() -> i64 {
     let methods = vec![
         ("__init__".to_string(), init, MethodKind::Normal),
         ("__repr__".to_string(), repr_fn, MethodKind::Normal),
+        ("__str__".to_string(), repr_fn, MethodKind::Normal),
         ("__call__".to_string(), call_fn, MethodKind::Normal),
     ];
     let class = value::class_new_full(
@@ -2314,6 +2332,23 @@ pub(crate) fn handle_method_kw(
 }
 
 extern "C" fn namespace_add_argument_entry(argv: *const i64) -> i64 {
+    namespace_handle_entry("add_argument", argv)
+}
+
+extern "C" fn namespace_add_argument_group_entry(argv: *const i64) -> i64 {
+    namespace_handle_entry("add_argument_group", argv)
+}
+
+extern "C" fn namespace_add_mutually_exclusive_group_entry(argv: *const i64) -> i64 {
+    namespace_handle_entry("add_mutually_exclusive_group", argv)
+}
+
+extern "C" fn namespace_add_parser_entry(argv: *const i64) -> i64 {
+    namespace_handle_entry("add_parser", argv)
+}
+
+/// Shared trampoline for the group/subparsers handle methods.
+fn namespace_handle_entry(name: &str, argv: *const i64) -> i64 {
     // SAFETY: the method signature is `(self, *args, **kwargs)`.
     let receiver = unsafe { *argv };
     let mut positionals = unsafe { value::as_list(*argv.add(1)) }
@@ -2329,7 +2364,7 @@ extern "C" fn namespace_add_argument_entry(argv: *const i64) -> i64 {
     }
     handle_method_kw(
         receiver,
-        "add_argument",
+        name,
         &mut positionals,
         &KeywordArgs { items: keywords },
     )
@@ -2385,6 +2420,58 @@ fn is_callable(value: i64) -> bool {
             .is_some_and(|state| value::class_lookup(state.class, "__call__").is_some())
 }
 
+/// Whether `value` is `argparse.BooleanOptionalAction` (the class object is a
+/// documented `action=` value). The class uses a dedicated native
+/// implementation instead of the generic custom-action path.
+fn is_boolean_optional_class(value: i64) -> bool {
+    if value::as_class(value).is_none() {
+        return false;
+    }
+    if value::class_display_name(value) != Some("BooleanOptionalAction") {
+        return false;
+    }
+    // Only the module's own class, not an unrelated user class of the same
+    // name: the cached class is the `argparse` module constant.
+    let module = crate::core::methods::getattr(value, b"__module__".as_ptr(), 10);
+    if exc::pending() {
+        exc::clear();
+        return false;
+    }
+    value::as_str(module) == Some("argparse")
+        || value == cached_module_class("BooleanOptionalAction")
+}
+
+/// CPython's `getattr(action.type, '__name__', repr(action.type))` spelling
+/// used by the invalid-value message.
+fn type_display_name(value: i64) -> String {
+    if let Some(function) = value::as_function(value) {
+        return function.name.clone();
+    }
+    let name = crate::core::methods::getattr(value, b"__name__".as_ptr(), 8);
+    if exc::pending() {
+        exc::clear();
+    } else if let Some(text) = value::as_str(name) {
+        return text.to_string();
+    }
+    value::repr(value)
+}
+
+/// CPython's action-class spelling for `TypeError` messages.
+fn action_class_display(action: ActionKind) -> &'static str {
+    match action {
+        ActionKind::Store => "_StoreAction",
+        ActionKind::StoreTrue => "_StoreTrueAction",
+        ActionKind::StoreFalse => "_StoreFalseAction",
+        ActionKind::StoreConst => "_StoreConstAction",
+        ActionKind::Append => "_AppendAction",
+        ActionKind::AppendConst => "_AppendConstAction",
+        ActionKind::Count => "_CountAction",
+        ActionKind::Help => "_HelpAction",
+        ActionKind::Version => "_VersionAction",
+        ActionKind::BooleanOptional => "BooleanOptionalAction",
+    }
+}
+
 /// Resolves `action=` to a built-in [`ActionKind`] or, for a user-defined or
 /// registered class, the class value that must be instantiated.
 fn action_from_value(
@@ -2395,6 +2482,9 @@ fn action_from_value(
         return Ok((None, NONE));
     }
     let Some(name) = value::as_str(value) else {
+        if is_boolean_optional_class(value) {
+            return Ok((Some(ActionKind::BooleanOptional), NONE));
+        }
         if is_callable(value) {
             return Ok((Some(ActionKind::Store), value));
         }
@@ -2433,8 +2523,8 @@ fn action_from_value(
                     .map(|(_, _, item)| *item)
             });
             return match resolved {
-                Some(class) => Ok((Some(ActionKind::Store), class)),
-                None => Err(value_error(&format!("unknown action {name:?}"))),
+                Some(class) if is_callable(class) => Ok((Some(ActionKind::Store), class)),
+                Some(_) | None => Err(value_error(&format!("unknown action {name:?}"))),
             };
         }
     };
@@ -2512,9 +2602,30 @@ fn choices_from_value(value: i64) -> Result<Option<Vec<i64>>, i64> {
 }
 
 /// Validates the `%(name)s` substitutions argparse accepts in `help=` and
-/// subparser help text. A bare `%Y` or an unknown/typed substitution is a
-/// malformed help string in CPython.
-fn valid_help_format(text: &str) -> bool {
+/// subparser help text. CPython expands the string through `%` and re-raises
+/// every failure as `ValueError('badly formed help string')` chained to the
+/// original error, which the tests inspect through `__context__`.
+fn check_help(text: &str) -> Result<(), i64> {
+    let Some((tag, message)) = help_format_error(text) else {
+        return Ok(());
+    };
+    // Build the failure the way `%` formatting would, then chain the public
+    // ValueError to it via `raise ... from exc`. Raising only publishes the
+    // exception as the pending error and returns `None`, so read the pending
+    // value before clearing it.
+    exc::raise_with_message(tag, &message);
+    let underlying = exc::pending_value();
+    let roots = crate::heap::root_values(&[underlying]);
+    exc::clear();
+    exc::raise_with_message(VALUE_ERROR, "badly formed help string");
+    let bad = exc::pending_value();
+    exc::raise_injected(bad, Some(underlying));
+    crate::heap::release_roots(roots);
+    Err(NONE)
+}
+
+/// The error CPython's `%` expansion would raise for `text`, if any.
+fn help_format_error(text: &str) -> Option<(u32, String)> {
     const KEYS: [&str; 7] = [
         "prog", "default", "type", "choices", "const", "dest", "metavar",
     ];
@@ -2527,14 +2638,17 @@ fn valid_help_format(text: &str) -> bool {
         }
         index += 1;
         if index >= bytes.len() {
-            return false;
+            return Some((VALUE_ERROR, "incomplete format".to_string()));
         }
         if bytes[index] == b'%' {
             index += 1;
             continue;
         }
         if bytes[index] != b'(' {
-            return false;
+            return Some((
+                VALUE_ERROR,
+                "unsupported format character".to_string(),
+            ));
         }
         index += 1;
         let start = index;
@@ -2542,19 +2656,34 @@ fn valid_help_format(text: &str) -> bool {
             index += 1;
         }
         if index >= bytes.len() {
-            return false;
+            return Some((VALUE_ERROR, "incomplete format key".to_string()));
         }
         let key = &text[start..index];
         if !KEYS.contains(&key) {
-            return false;
+            return Some((exc::KEY_ERROR, format!("'{key}'")));
         }
         index += 1;
-        if index >= bytes.len() || bytes[index] != b's' {
-            return false;
+        if index >= bytes.len() {
+            return Some((VALUE_ERROR, "incomplete format".to_string()));
         }
+        let conversion = bytes[index];
         index += 1;
+        if matches!(conversion, b's' | b'r' | b'a') {
+            continue;
+        }
+        if conversion.is_ascii_alphabetic() {
+            // `%(prog)d` applies a numeric conversion to a str argument.
+            return Some((
+                TYPE_ERROR,
+                "%d format: a real number is required, not str".to_string(),
+            ));
+        }
+        return Some((
+            VALUE_ERROR,
+            "unsupported format character".to_string(),
+        ));
     }
-    true
+    None
 }
 
 fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: usize) -> i64 {
@@ -2587,6 +2716,7 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
     let mut required: Option<bool> = None;
     let mut action_value: Option<ActionKind> = None;
     let mut custom_action_value = NONE;
+    let mut action_raw = NONE;
     let mut help_text: Option<String> = None;
     let mut dest: Option<String> = None;
     let mut nargs: Option<Nargs> = None;
@@ -2624,10 +2754,10 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
                     || value::as_function(*argument)
                         .is_some_and(|function| function.name == "FileType");
                 if file_type_value {
-                    return type_error(
-                        "<class 'argparse.FileType'> is a FileType class object, \
-                         instance of it must be passed",
-                    );
+                    return type_error(&format!(
+                        "{} is a FileType class object, instance of it must be passed",
+                        value::repr(*argument)
+                    ));
                 }
                 type_fn = *argument;
             }
@@ -2637,12 +2767,15 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
                 Ok((action, custom)) => {
                     action_value = action;
                     custom_action_value = custom;
+                    action_raw = *argument;
                 }
                 Err(err) => return err,
             },
             "help" => match value::as_str(*argument) {
-                Some(text) if valid_help_format(text) => help_text = Some(text.to_string()),
-                Some(_) => return value_error("badly formed help string"),
+                Some(text) => match check_help(text) {
+                    Ok(()) => help_text = Some(text.to_string()),
+                    Err(err) => return err,
+                },
                 None => return type_error("add_argument() help must be str"),
             },
             "dest" => match value::as_str(*argument) {
@@ -2757,53 +2890,67 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
         }
     }
     if positional && required == Some(true) {
-        return type_error("required is an invalid keyword argument for positional arguments");
+        return type_error("'required' is an invalid argument for positionals");
+    }
+    if positional && nargs == Some(Nargs::Exact(0)) {
+        return value_error("nargs for positionals must be != 0");
     }
 
     let action = action_value.unwrap_or(ActionKind::Store);
-    let action_name = match action {
-        ActionKind::StoreTrue => "store_true",
-        ActionKind::StoreFalse => "store_false",
-        ActionKind::StoreConst => "store_const",
-        ActionKind::AppendConst => "append_const",
-        ActionKind::Count => "count",
-        ActionKind::Help => "help",
-        ActionKind::Version => "version",
-        _ => "",
-    };
-    if !action_name.is_empty() {
-        let const_invalid = const_value.is_some()
-            && !matches!(action, ActionKind::StoreConst | ActionKind::AppendConst);
-        if nargs.is_some() || const_invalid || type_fn != NONE || choices.is_some() {
-            return type_error(&format!(
-                "nargs/const/type/choices are invalid for action '{action_name}'"
-            ));
+    let custom = custom_action_value != NONE;
+    if !custom {
+        // CPython's built-in actions are classes with their own `__init__`
+        // signature; a keyword the class does not declare is a TypeError
+        // rather than silently accepted.
+        for (name, _) in keywords {
+            let allowed = match name.as_str() {
+                "type" | "choices" | "nargs" => {
+                    matches!(action, ActionKind::Store | ActionKind::Append)
+                }
+                "const" => matches!(
+                    action,
+                    ActionKind::Store
+                        | ActionKind::Append
+                        | ActionKind::StoreConst
+                        | ActionKind::AppendConst
+                ),
+                "metavar" => matches!(
+                    action,
+                    ActionKind::Store
+                        | ActionKind::Append
+                        | ActionKind::StoreConst
+                        | ActionKind::AppendConst
+                ),
+                "required" => !matches!(action, ActionKind::Help | ActionKind::Version),
+                "version" => action == ActionKind::Version,
+                "deprecated" => action != ActionKind::Version,
+                "default" | "help" | "dest" | "action" => true,
+                _ => false,
+            };
+            if !allowed {
+                return type_error(&format!(
+                    "{}() got an unexpected keyword argument '{name}'",
+                    action_class_display(action)
+                ));
+            }
         }
         if positional {
             if matches!(action, ActionKind::Help | ActionKind::Version) {
                 return type_error(&format!(
-                    "action '{action_name}' is not valid for positional arguments"
+                    "{}() got an unexpected keyword argument 'required'",
+                    action_class_display(action)
                 ));
             }
-            return value_error(&format!(
-                "action '{action_name}' is not valid for positional arguments"
-            ));
+            if action.takes_no_value() {
+                return value_error(&format!(
+                    "action {} is not valid for positional arguments",
+                    value::repr(action_raw)
+                ));
+            }
         }
-    }
-    if matches!(action, ActionKind::Store | ActionKind::Append)
-        && const_value.is_some()
-        && nargs != Some(Nargs::Optional)
-    {
-        return value_error("const is only valid with nargs='?'");
-    }
-    if positional && !matches!(action, ActionKind::Store | ActionKind::Append) {
-        return type_error("only store/append actions are supported for positional arguments");
-    }
-    if nargs == Some(Nargs::Exact(0)) {
-        if positional {
-            return value_error("nargs for positionals must be != 0");
-        }
-        if matches!(action, ActionKind::Store | ActionKind::Append) {
+        if matches!(action, ActionKind::Store | ActionKind::Append)
+            && nargs == Some(Nargs::Exact(0))
+        {
             let name = if action == ActionKind::Append {
                 "append"
             } else {
@@ -2814,6 +2961,12 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
                  store, actions such as store true or store const may be more \
                  appropriate"
             ));
+        }
+        if matches!(action, ActionKind::Store | ActionKind::Append)
+            && const_value.is_some()
+            && nargs != Some(Nargs::Optional)
+        {
+            return value_error("nargs must be '?' to supply const");
         }
     }
     if action == ActionKind::Version && version.is_none() {
@@ -2839,20 +2992,25 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
     let mut flags = names;
     let mut negative_flags: Vec<String> = Vec::new();
     if action == ActionKind::BooleanOptional && !positional {
+        // CPython lists every negative spelling immediately after its positive
+        // one (`--foo, --no-foo`), and only for long options.
         let prefix = flags
             .iter()
             .find(|flag| is_long_flag(flag.as_str(), &prefixes))
             .and_then(|flag| flag.chars().next())
             .unwrap_or('-');
-        let mut positives = Vec::new();
+        let mut expanded = Vec::with_capacity(flags.len() * 2);
         for flag in flags.drain(..) {
-            if is_long_flag(&flag, &prefixes) {
+            let long = is_long_flag(&flag, &prefixes);
+            expanded.push(flag.clone());
+            if long {
                 let body: String = flag.chars().skip_while(|c| *c == prefix).collect();
-                negative_flags.push(format!("{prefix}{prefix}no-{body}"));
+                let negative = format!("{prefix}{prefix}no-{body}");
+                negative_flags.push(negative.clone());
+                expanded.push(negative);
             }
-            positives.push(flag);
         }
-        flags = positives;
+        flags = expanded;
     }
 
     let nargs = nargs.unwrap_or(Nargs::Single);
@@ -2881,9 +3039,11 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
     };
     let const_value = const_value.unwrap_or(NONE);
     let required = if positional {
+        // CPython's `_get_positional_kwargs`: `PARSER` arguments are still
+        // required; only these nargs spellings mark a positional optional.
         !matches!(
             nargs,
-            Nargs::Optional | Nargs::ZeroOrMore | Nargs::Remainder | Nargs::Parser
+            Nargs::Optional | Nargs::ZeroOrMore | Nargs::Remainder
         )
     } else {
         required.unwrap_or(false)
@@ -3174,6 +3334,19 @@ fn add_argument_group(
                 None => return type_error("add_argument_group() description must be str"),
             },
             "required" if mutex => required = value::truthy(*argument),
+            // `_ArgumentGroup` accepts the container's settings as keyword
+            // arguments; `prefix_chars` is documented as deprecated.
+            "prefix_chars" if !mutex => {
+                if value::as_str(*argument).is_none() {
+                    return type_error("add_argument_group() prefix_chars must be str");
+                }
+                warn_callsite(
+                    "The use of the undocumented 'prefix_chars' parameter in \
+                     ArgumentParser.add_argument_group() is deprecated.",
+                    exc::DEPRECATION_WARNING,
+                );
+            }
+            "conflict_handler" | "argument_default" if !mutex => {}
             _ => {
                 return type_error(&format!(
                     "add_argument_group() got an unexpected keyword argument '{name}'"
@@ -3224,14 +3397,65 @@ fn handle_namespace(parser: i64, group: usize, kind: &str) -> i64 {
     let handle = value::namespace_new(pairs);
     // Group objects are raw namespace payloads, not `argparse.Namespace`
     // class instances, so expose the handle methods directly as bound native
-    // functions.
-    let add = value::native_function_new("argparse", "handle.add_argument", usize::MAX);
-    value::function_set_signature(add, method_signature());
-    value::function_set_full_entry(add, namespace_add_argument_entry as *const () as usize);
-    let bound = value::partial_new(add, vec![handle]);
-    if let Some(mut pairs) = value::namespace_pairs_mut(handle) {
-        pairs.pairs.push(("add_argument".to_string(), bound));
+    // functions. Reading them as attributes (`group.add_argument`) must work
+    // even before the call, so each spelling is a namespace pair.
+    let methods: Vec<(&str, usize)> = match kind {
+        "subparsers" => vec![(
+            "add_parser",
+            namespace_add_parser_entry as *const () as usize,
+        )],
+        "mutex" => vec![
+            (
+                "add_argument",
+                namespace_add_argument_entry as *const () as usize,
+            ),
+            (
+                "add_mutually_exclusive_group",
+                namespace_add_mutually_exclusive_group_entry as *const () as usize,
+            ),
+        ],
+        _ => vec![
+            (
+                "add_argument",
+                namespace_add_argument_entry as *const () as usize,
+            ),
+            (
+                "add_argument_group",
+                namespace_add_argument_group_entry as *const () as usize,
+            ),
+            (
+                "add_mutually_exclusive_group",
+                namespace_add_mutually_exclusive_group_entry as *const () as usize,
+            ),
+        ],
+    };
+    let mut bound_methods = Vec::with_capacity(methods.len());
+    for (display, entry) in methods {
+        let function_name = match display {
+            "add_argument" => "handle.add_argument",
+            "add_argument_group" => "handle.add_argument_group",
+            "add_mutually_exclusive_group" => "handle.add_mutually_exclusive_group",
+            "add_parser" => "handle.add_parser",
+            _ => "handle.method",
+        };
+        let function = value::native_function_new("argparse", function_name, usize::MAX);
+        value::function_set_signature(function, method_signature());
+        value::function_set_full_entry(function, entry);
+        let bound = value::partial_new(function, vec![handle]);
+        bound_methods.push((display.to_string(), bound, function));
     }
+    let roots = crate::heap::root_values(
+        &bound_methods
+            .iter()
+            .flat_map(|(_, bound, function)| [*bound, *function])
+            .collect::<Vec<_>>(),
+    );
+    if let Some(mut pairs) = value::namespace_pairs_mut(handle) {
+        for (display, bound, _) in &bound_methods {
+            pairs.pairs.push((display.clone(), *bound));
+        }
+    }
+    crate::heap::release_roots(roots);
     handle
 }
 
@@ -3266,8 +3490,10 @@ fn add_subparsers(parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 
                 None => return type_error("add_subparsers() metavar must be str"),
             },
             "help" => match value::as_str(*argument) {
-                Some(text) if valid_help_format(text) => help = text.to_string(),
-                Some(_) => return value_error("badly formed help string"),
+                Some(text) => match check_help(text) {
+                    Ok(()) => help = text.to_string(),
+                    Err(err) => return err,
+                },
                 None => return type_error("add_subparsers() help must be str"),
             },
             "prog" => match value::as_str(*argument) {
@@ -3358,8 +3584,10 @@ fn add_parser(parser: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
             "suggest_on_error" => slots[13] = *argument,
             "color" => slots[14] = *argument,
             "help" => match value::as_str(*argument) {
-                Some(text) if valid_help_format(text) => help_text = text.to_string(),
-                Some(_) => return value_error("badly formed help string"),
+                Some(text) => match check_help(text) {
+                    Ok(()) => help_text = text.to_string(),
+                    Err(err) => return err,
+                },
                 None => return type_error("add_parser() help must be str"),
             },
             "aliases" => {
@@ -4204,6 +4432,9 @@ struct Scan<'a> {
     warned: Vec<String>,
     /// Attributes written by a custom action's namespace during parsing.
     custom_pairs: Vec<(String, i64)>,
+    /// Action/parser defaults in CPython's pre-parse namespace order. Custom
+    /// actions receive a namespace already carrying these values.
+    seed_pairs: Vec<(String, i64)>,
 }
 
 impl<'a> Scan<'a> {
@@ -4215,6 +4446,69 @@ impl<'a> Scan<'a> {
         if value != NONE {
             root_value(self.roots, value);
         }
+    }
+
+    /// The namespace CPython hands a custom action: every action/parser
+    /// default plus the values parsed so far.
+    fn custom_namespace(&self) -> i64 {
+        let mut pairs = self.seed_pairs.clone();
+        for (index, spec) in self.view.options.iter().enumerate() {
+            if let Some(value) = self.values[index] {
+                upsert(&mut pairs, &spec.dest, value);
+            }
+        }
+        for (name, value) in &self.custom_pairs {
+            upsert(&mut pairs, name, *value);
+        }
+        if let Some(subparsers) = &self.view.subparsers {
+            if let Some(dest) = &subparsers.dest {
+                if let Some(command) = &self.subcommand {
+                    upsert(&mut pairs, dest, text_value(command));
+                }
+            }
+        }
+        namespace_instance(&pairs)
+    }
+
+    /// Runs a user-defined/registered action and records the attributes it
+    /// wrote into the namespace.
+    fn invoke_custom(
+        &mut self,
+        spec: &ArgSpec,
+        values: i64,
+        option_string: i64,
+    ) -> Result<(), i64> {
+        if spec.custom_action == NONE {
+            return Ok(());
+        }
+        let namespace = self.custom_namespace();
+        let initial = namespace_attributes(namespace);
+        let roots = crate::heap::root_values(&[namespace, values, option_string]);
+        let argv = [self.parser, namespace, values, option_string];
+        crate::methods::call(
+            spec.custom_action,
+            b"__call__".as_ptr(),
+            8,
+            argv.len(),
+            argv.as_ptr(),
+        );
+        crate::heap::release_roots(roots);
+        if exc::pending() {
+            return Err(NONE);
+        }
+        for (name, item) in namespace_attributes(namespace) {
+            if name.starts_with('\u{0}') {
+                continue;
+            }
+            let unchanged = initial
+                .iter()
+                .any(|(old_name, old)| *old_name == name && container::equals(*old, item));
+            if !unchanged {
+                self.root(item);
+                upsert(&mut self.custom_pairs, &name, item);
+            }
+        }
+        Ok(())
     }
 
     /// CPython's `ArgumentParser._warning`: write `prog: warning: ...` to
@@ -4230,13 +4524,20 @@ impl<'a> Scan<'a> {
         );
     }
 
-    /// Converts one raw argument according to the action's `type`.
+    /// Converts one raw argument according to the action's live `type`.
     fn convert(&self, spec: &ArgSpec, raw: i64) -> Result<i64, i64> {
-        if spec.type_fn == NONE {
+        // CPython reads `action.type` at conversion time, so mutating the
+        // action object returned by `add_argument` changes the parser.
+        let type_fn = if spec.action_obj != NONE {
+            try_action_attr(spec.action_obj, "type").unwrap_or(spec.type_fn)
+        } else {
+            spec.type_fn
+        };
+        if type_fn == NONE {
             return Ok(raw);
         }
         // `FileType` markers open the file with the recorded mode.
-        if let Some(pairs) = value::as_namespace(spec.type_fn) {
+        if let Some(pairs) = value::as_namespace(type_fn) {
             if let Some((_, mode)) = pairs.iter().find(|(name, _)| name.as_str() == FILE_TYPE) {
                 let mode = *mode;
                 let get = |key: &str, fallback: i64| {
@@ -4264,15 +4565,44 @@ impl<'a> Scan<'a> {
                 return Ok(opened);
             }
         }
+        if !is_callable(type_fn) {
+            // A TypeError, not an ArgumentError: `_get_value` checks the
+            // callable before attempting the conversion.
+            return Err(type_error(&format!(
+                "{} is not callable",
+                value::repr(type_fn)
+            )));
+        }
         let argv = [raw];
-        let converted = builtins::call(spec.type_fn, 1, argv.as_ptr());
+        let converted = builtins::call(type_fn, 1, argv.as_ptr());
         if exc::pending() {
-            let detail = pending_message();
-            exc::clear();
-            return Err(self.fail(
-                VALUE_ERROR,
-                &format!("argument {}: {detail}", self.action_name(spec)),
-            ));
+            let pending = exc::pending_value();
+            let tag = exc::pending_tag();
+            if tag == i64::from(TYPE_ERROR) || tag == i64::from(VALUE_ERROR) {
+                exc::clear();
+                let name = type_display_name(type_fn);
+                return Err(self.fail(
+                    VALUE_ERROR,
+                    &format!(
+                        "argument {}: invalid {} value: {}",
+                        self.action_name(spec),
+                        name,
+                        value::repr(raw)
+                    ),
+                ));
+            }
+            if value::as_exc_instance(pending)
+                .is_some_and(|state| state.class == argument_type_error_class())
+            {
+                let detail = pending_message();
+                exc::clear();
+                return Err(self.fail(
+                    VALUE_ERROR,
+                    &format!("argument {}: {detail}", self.action_name(spec)),
+                ));
+            }
+            // Any other exception propagates unchanged.
+            return Err(NONE);
         }
         Ok(converted)
     }
@@ -4308,7 +4638,7 @@ impl<'a> Scan<'a> {
         // The displayed choices are `repr(str(choice))`, matching CPython.
         let rendered: Vec<String> = choices
             .iter()
-            .map(|choice| value::repr(text_value(&value::to_string(*choice))))
+            .map(|choice| value::repr(text_value(&str_choice(*choice))))
             .collect();
         let mut message = format!(
             "argument {}: invalid choice: {}",
@@ -4377,30 +4707,8 @@ impl<'a> Scan<'a> {
                 None => spec.const_value,
             };
             self.root(values);
-            let namespace = namespace_instance(&[]);
             let option = matched_flag.map_or(NONE, text_value);
-            let argv = [
-                self.parser,
-                namespace,
-                values,
-                option,
-            ];
-            let roots = crate::heap::root_values(&argv);
-            crate::methods::call(
-                spec.custom_action,
-                b"__call__".as_ptr(),
-                8,
-                argv.len(),
-                argv.as_ptr(),
-            );
-            crate::heap::release_roots(roots);
-            if exc::pending() {
-                return Err(NONE);
-            }
-            for (name, item) in namespace_attributes(namespace) {
-                self.root(item);
-                upsert(&mut self.custom_pairs, &name, item);
-            }
+            self.invoke_custom(&spec, values, option)?;
             return Ok(());
         }
 
@@ -4596,6 +4904,25 @@ impl<'a> Scan<'a> {
             }
         }
         self.seen[index] = true;
+        if spec.custom_action != NONE {
+            let values = if raw.is_empty() {
+                if spec.nargs == Nargs::ZeroOrMore && spec.default == NONE {
+                    let empty = value::list_new(Vec::new());
+                    self.root(empty);
+                    empty
+                } else {
+                    spec.default
+                }
+            } else {
+                match self.converted_value(&spec, raw)? {
+                    Some(value) => value,
+                    None => spec.const_value,
+                }
+            };
+            self.root(values);
+            self.invoke_custom(&spec, values, NONE)?;
+            return Ok(());
+        }
         if matches!(
             spec.nargs,
             Nargs::ZeroOrMore
@@ -4803,6 +5130,37 @@ fn parse_tokens(
     } else {
         tokens
     };
+    // CPython builds the arg-string pattern up front: the first `--` is the
+    // sole terminator marker and every token after it is an ordinary
+    // positional argument. Recording it before the scan lets the lookahead
+    // collectors below know where option recognition stops.
+    let terminator = tokens
+        .iter()
+        .position(|token| value::as_str(*token) == Some("--"));
+    // CPython seeds the parse namespace with every action/parser default
+    // before scanning; custom actions observe those attributes.
+    let mut seed_pairs: Vec<(String, i64)> = Vec::new();
+    for spec in &view.options {
+        if matches!(spec.action, ActionKind::Help | ActionKind::Version) {
+            continue;
+        }
+        if value::as_str(spec.default) == Some(SUPPRESS) {
+            continue;
+        }
+        upsert(&mut seed_pairs, &spec.dest, spec.default);
+    }
+    for (name, value) in &view.defaults {
+        if !seed_pairs.iter().any(|(key, _)| key == name) {
+            seed_pairs.push((name.clone(), *value));
+        }
+    }
+    if let Some(subparsers) = &view.subparsers {
+        if let Some(dest) = &subparsers.dest {
+            if !seed_pairs.iter().any(|(key, _)| key == dest) {
+                seed_pairs.push((dest.clone(), NONE));
+            }
+        }
+    }
     let mut scan = Scan {
         view,
         parser,
@@ -4814,9 +5172,10 @@ fn parse_tokens(
         help_requested: false,
         subcommand: None,
         child_pairs: Vec::new(),
-        terminator: None,
+        terminator,
         warned: Vec::new(),
         custom_pairs: Vec::new(),
+        seed_pairs,
     };
 
     let positionals: Vec<usize> = view
@@ -4827,7 +5186,6 @@ fn parse_tokens(
         .map(|(index, _)| index)
         .collect();
     let mut position = 0usize;
-    let mut only_positional = false;
     let mut index = 0usize;
 
     while index < tokens.len() {
@@ -4840,15 +5198,12 @@ fn parse_tokens(
         // stream: CPython's argument pattern still lets positional matching
         // consume it (and strips it afterwards unless the action is
         // REMAINDER).
-        let is_terminator = !only_positional && text == "--";
-        if is_terminator {
-            only_positional = true;
-            if scan.terminator.is_none() {
-                scan.terminator = Some(index);
-            }
-        }
+        let is_terminator = terminator == Some(index);
+        // CPython marks every token after the first `--` as a positional
+        // argument even when it looks like an option.
+        let after_terminator = terminator.is_some_and(|stop| index > stop);
 
-        if !is_terminator && note_option_like(&text, view) {
+        if !is_terminator && !after_terminator && note_option_like(&text, view) {
             match handle_option(&mut scan, tokens, index)? {
                 OptionStep::Consumed(next) => {
                     index = next;
@@ -4959,16 +5314,16 @@ fn parse_tokens(
             Nargs::Exact(count) => {
                 let mut raw = Vec::with_capacity(count);
                 let mut cursor = index;
-                let mut skipped_terminator = false;
                 while raw.len() < count && cursor < tokens.len() {
                     let candidate = tokens[cursor];
                     let candidate_text = value::as_str(candidate).unwrap_or("");
-                    if scan.terminator == Some(cursor) && !skipped_terminator {
-                        skipped_terminator = true;
+                    if terminator == Some(cursor) {
                         cursor += 1;
                         continue;
                     }
-                    if !only_positional && note_option_like(candidate_text, view) {
+                    if terminator.is_none_or(|stop| cursor < stop)
+                        && note_option_like(candidate_text, view)
+                    {
                         break;
                     }
                     raw.push(candidate);
@@ -4986,12 +5341,15 @@ fn parse_tokens(
                 scan.apply_positional(spec_index, &raw)?;
                 position += 1;
                 index = cursor;
-                if scan.terminator == Some(index) {
+                if terminator == Some(index) {
                     index += 1;
                 }
             }
             Nargs::Remainder | Nargs::Parser => {
-                let raw = tokens[index..].to_vec();
+                let mut raw = tokens[index..].to_vec();
+                if spec.nargs == Nargs::Parser && terminator == Some(index) && !raw.is_empty() {
+                    raw.remove(0);
+                }
                 scan.apply_positional(spec_index, &raw)?;
                 position += 1;
                 index = tokens.len();
@@ -5001,9 +5359,12 @@ fn parse_tokens(
                 let reserve = minimum_required_after(view, &positionals, position + 1);
                 let mut raw = Vec::new();
                 while index + raw.len() < tokens.len() {
-                    let candidate = tokens[index + raw.len()];
+                    let candidate_index = index + raw.len();
+                    let candidate = tokens[candidate_index];
                     let candidate_text = value::as_str(candidate).unwrap_or("");
-                    if !only_positional && note_option_like(candidate_text, view) {
+                    if terminator.is_none_or(|stop| candidate_index < stop)
+                        && note_option_like(candidate_text, view)
+                    {
                         break;
                     }
                     raw.push(candidate);
@@ -5195,6 +5556,7 @@ fn intermixed_tokens(
         terminator: None,
         warned: Vec::new(),
         custom_pairs: Vec::new(),
+        seed_pairs: Vec::new(),
     };
     let mut option_tokens = Vec::new();
     let mut positional_tokens = Vec::new();
@@ -5323,7 +5685,10 @@ fn handle_option(scan: &mut Scan<'_>, tokens: &[i64], index: usize) -> Result<Op
             return Ok(OptionStep::Consumed(index + 1));
         }
         if let Some(inline) = &inline {
-            if !matches!(spec.nargs, Nargs::Single | Nargs::Optional) {
+            // CPython matches an explicit `--opt=value` against the pattern
+            // for a single 'A' token: every action accepts it except an
+            // exact count other than one.
+            if matches!(spec.nargs, Nargs::Exact(count) if count != 1) {
                 return Err(scan.fail(
                     VALUE_ERROR,
                     &format!(
@@ -5342,11 +5707,13 @@ fn handle_option(scan: &mut Scan<'_>, tokens: &[i64], index: usize) -> Result<Op
         return Ok(OptionStep::Consumed(index + 1 + consumed));
     }
 
-    // Short option cluster (`-abc`).
-    if inline.is_none() {
-        if let Some(step) = handle_cluster(scan, tokens, index)? {
-            return Ok(step);
-        }
+    // Short option cluster (`-abc`). The whole token is scanned even when it
+    // contains `=`: CPython's short-option tuples keep the text after the
+    // first two characters as the explicit argument (`-ku=nknown` is `-k`
+    // plus the extra `-u=nknown`), and the later characters can reopen the
+    // parse (`-kn=ew` is `-k`, then `-n` with explicit `=ew`).
+    if let Some(step) = handle_cluster(scan, tokens, index)? {
+        return Ok(step);
     }
     Ok(OptionStep::Unknown)
 }
@@ -5464,7 +5831,9 @@ fn handle_cluster(
             continue;
         }
         if !attached.is_empty() {
-            let attached = attached.trim_start_matches('=').to_string();
+            // CPython removes exactly one `=` when it reopens the parse,
+            // so `-c==x` passes `=x` to the action.
+            let attached = attached.strip_prefix('=').unwrap_or(&attached).to_string();
             let raw = text_value(&attached);
             scan.root(raw);
             scan.apply_option(spec_index, Some(flag.as_str()), &[raw])?;
@@ -5555,15 +5924,34 @@ fn collect_operands(
 // Help and usage rendering
 // -------------------------------------------------------------------------
 
+/// `str(choice)` for choice display. A scalar subclass (`StrEnum`, `IntEnum`)
+/// whose `__str__` is the wrapped scalar's native slot renders as the payload:
+/// the generic `to_string` path would otherwise invoke that slot unbound.
+fn str_choice(value: i64) -> String {
+    if let Some(payload) = value::scalar_payload(value) {
+        let class = value::type_class(value);
+        let scalar_slot = match value::class_lookup(class, "__str__") {
+            Some(value::ClassEntry::Method(_, function)) => {
+                value::function_native_name(function) == Some("__scalar_str__")
+            }
+            Some(value::ClassEntry::Attr(item)) => {
+                value::function_native_name(item) == Some("__scalar_str__")
+            }
+            _ => false,
+        };
+        if scalar_slot {
+            return value::to_string(payload);
+        }
+    }
+    value::to_string(value)
+}
+
 fn metavar_for(view: &View, spec: &ArgSpec) -> String {
     if let Some(metavar) = &spec.metavar {
         return metavar.clone();
     }
     if let Some(choices) = &spec.choices {
-        let rendered: Vec<String> = choices
-            .iter()
-            .map(|choice| value::to_string(*choice))
-            .collect();
+        let rendered: Vec<String> = choices.iter().map(|choice| str_choice(*choice)).collect();
         return format!("{{{}}}", rendered.join(","));
     }
     if view.metavar_formatter() && spec.type_fn != NONE {
@@ -5579,10 +5967,7 @@ fn positional_metavar(view: &View, spec: &ArgSpec) -> String {
         return metavar.clone();
     }
     if let Some(choices) = &spec.choices {
-        let rendered: Vec<String> = choices
-            .iter()
-            .map(|choice| value::to_string(*choice))
-            .collect();
+        let rendered: Vec<String> = choices.iter().map(|choice| str_choice(*choice)).collect();
         return format!("{{{}}}", rendered.join(","));
     }
     if view.metavar_formatter() && spec.type_fn != NONE {
@@ -5667,13 +6052,9 @@ fn summary_usage_part(
     let style = option_style(palette, &first);
     let body = if spec.action.takes_no_value() {
         if spec.action == ActionKind::BooleanOptional {
-            let text = spec
-                .flags
-                .iter()
-                .chain(spec.negative_flags.iter())
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" | ");
+            // `flags` already carries every positive/negative spelling in
+            // CPython's interleaved order.
+            let text = spec.flags.join(" | ");
             palette.paint(style, &text)
         } else {
             palette.paint(style, &first)
@@ -6072,13 +6453,8 @@ fn help_invocation(view: &View, spec: &ArgSpec) -> String {
         return positional_metavar(view, spec);
     }
     if spec.action == ActionKind::BooleanOptional {
-        return spec
-            .flags
-            .iter()
-            .chain(spec.negative_flags.iter())
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
+        // `flags` holds the interleaved positive/negative spellings.
+        return spec.flags.join(", ");
     }
     if spec.action.takes_no_value() {
         return spec.flags.join(", ");
@@ -6112,7 +6488,6 @@ fn help_invocation_colored(view: &View, spec: &ArgSpec, palette: &Palette) -> St
         return spec
             .flags
             .iter()
-            .chain(spec.negative_flags.iter())
             .map(paint_flag)
             .collect::<Vec<_>>()
             .join(", ");
@@ -6217,7 +6592,7 @@ fn expand_help(view: &View, spec: &ArgSpec, text: &str) -> String {
                 .map(|choices| {
                     choices
                         .iter()
-                        .map(|choice| value::to_string(*choice))
+                        .map(|choice| str_choice(*choice))
                         .collect::<Vec<_>>()
                         .join(", ")
                 })
@@ -6705,6 +7080,12 @@ fn constant_marker(name: &str) -> Option<i64> {
 /// and the class-method function values (`ArgumentParser.add_argument`,
 /// `Action.__call__`, ...).
 fn attribute(name: &str) -> Option<i64> {
+    // Constants the central spec may not list (the nargs sentinels, `__all__`,
+    // the formatter/action classes) resolve through the module's own table so
+    // `from argparse import ONE_OR_MORE` and `hasattr` work.
+    if let Some(value) = constant_marker(name) {
+        return Some(value);
+    }
     if matches!(name, "ArgumentParser" | "Namespace" | "FileType") {
         return Some(constant(name));
     }

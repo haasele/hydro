@@ -1078,10 +1078,10 @@ fn membership_diagnostics_follow_operand_types() {
         check_errors("print(1 in 'abc')\n"),
         vec!["'in <str>' requires string left operand, not int"]
     );
-    assert_eq!(
-        check_errors("print(1 in 2)\n"),
-        vec!["'int' object is not iterable"]
-    );
+    // A non-iterable right operand is a runtime `TypeError`: CPython compiles
+    // `1 in 2` and a short-circuited comparison chain never evaluates it.
+    let program = crate::check_source("x = 1 in 2\n", "test.py").expect("valid program");
+    assert_eq!(assigned_type(&program, 0), Type::Bool);
     assert_eq!(
         check_errors("print([1] in {1})\n"),
         vec!["unhashable type: 'list'"]
@@ -1141,6 +1141,24 @@ fn ord_and_chr_have_concrete_result_types() {
     let program = crate::check_source(source, "test.py").expect("valid program");
     assert_eq!(assigned_type(&program, 0), Type::Int);
     assert_eq!(assigned_type(&program, 1), Type::Str);
+}
+
+#[test]
+fn ord_accepts_one_byte_bytes_and_bytearray() {
+    // CPython's `ord` takes a one-character `str` or a one-byte
+    // `bytes`/`bytearray`; the result is always an `int`.
+    let source = "a = ord('A')\nb = ord(b'A')\nc = ord(bytearray(b'A'))\n";
+    let program = crate::check_source(source, "test.py").expect("valid ord calls");
+    for index in 0..3 {
+        assert_eq!(assigned_type(&program, index), Type::Int);
+    }
+}
+
+#[test]
+fn type_arity_is_deferred_to_the_runtime() {
+    // CPython's compiler accepts every arity and the call raises
+    // `TypeError: type() takes 1 or 3 arguments` only when it executes.
+    assert!(check_errors("type()\ntype('A', ())\ntype('A', (), {}, ())\n").is_empty());
 }
 
 #[test]
@@ -1595,10 +1613,8 @@ fn range_operators_outside_membership_are_rejected() {
         check_errors("r = range(3)\nx = r + 1\n"),
         vec!["unsupported operand type(s) for +: 'range' and 'int'"]
     );
-    assert_eq!(
-        check_errors("r = range(3)\nx = -r\n"),
-        vec!["bad operand type for unary -: 'range'"]
-    );
+    // CPython's compiler accepts `-r` and raises `TypeError` when it runs.
+    assert!(check_errors("r = range(3)\nx = -r\n").is_empty());
 }
 
 #[test]
@@ -2868,16 +2884,15 @@ fn repr_returns_a_str() {
 }
 
 #[test]
-fn invert_requires_an_int_operand() {
+fn invert_defers_non_int_operands_to_the_runtime() {
+    // CPython has no compile-time unary type check: `~1.5`/`~'s'` compile and
+    // raise `TypeError` when evaluated. An int operand is still typed.
     assert!(check_errors("x = ~1\ny = ~True\n").is_empty());
-    assert_eq!(
-        check_errors("x = ~1.5\n"),
-        vec!["bad operand type for unary ~: 'float'"]
-    );
-    assert_eq!(
-        check_errors("x = ~'s'\n"),
-        vec!["bad operand type for unary ~: 'str'"]
-    );
+    assert!(check_errors("x = ~1.5\ny = ~'s'\nz = ~[1]\n").is_empty());
+    let source = "x = ~1\ny = ~1.5\n";
+    let program = crate::check_source(source, "test.py").expect("valid program");
+    assert_eq!(assigned_type(&program, 0), Type::Int);
+    assert_eq!(assigned_type(&program, 1), Type::Any);
 }
 
 #[test]

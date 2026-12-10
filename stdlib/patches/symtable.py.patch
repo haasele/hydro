@@ -1,14 +1,16 @@
 --- a/symtable.py
 +++ b/symtable.py
-@@ -1,9 +1,20 @@
+@@ -1,9 +1,22 @@
 +# Hydro-native emulation of CPython 3.14.9's ``symtable`` module.
 +#
 +# The public wrapper is the CPython 3.14 API.  It consumes the raw table
 +# hierarchy produced by Hydro's pure-Python ``_symtable`` scanner instead of
 +# CPython's parser-backed builtin.  The adaptations are the memo cache in
-+# ``SymbolTableFactory`` (a plain dict instead of a
-+# ``weakref.WeakValueDictionary``, which Hydro does not provide) and an
-+# explicit flag-name table instead of inspecting ``globals()``.
++# ``SymbolTableFactory`` (a plain table-id-keyed dict instead of a
++# ``weakref.WeakValueDictionary``, which Hydro does not provide), an
++# explicit flag-name table instead of inspecting ``globals()``, and a CLI
++# that derives type names from the raw constants and writes through
++# ``sys.stdout`` so redirected output is captured.
 +# Copyright (c) 2001 Python Software Foundation; All Rights Reserved.
 +# Licensed under the PSF License Version 2 -- see stdlib/LICENSE.
 +
@@ -22,7 +24,7 @@
      DEF_NONLOCAL, DEF_LOCAL,
      DEF_PARAM, DEF_TYPE_PARAM, DEF_FREE_CLASS,
      DEF_IMPORT, DEF_BOUND, DEF_ANNOT,
-@@ -12,11 +23,11 @@
+@@ -12,11 +25,11 @@
      FREE, LOCAL, GLOBAL_IMPLICIT, GLOBAL_EXPLICIT, CELL
  )
  
@@ -35,7 +37,7 @@
  def symtable(code, filename, compile_type):
      """ Return the toplevel *SymbolTable* for the source code.
  
-@@ -26,9 +37,19 @@
+@@ -26,9 +39,19 @@
      top = _symtable.symtable(code, filename, compile_type)
      return _newSymbolTable(top, filename)
  
@@ -56,13 +58,19 @@
  
      def new(self, table, filename):
          if table.type == _symtable.TYPE_FUNCTION:
-@@ -38,12 +59,14 @@
+@@ -38,12 +61,20 @@
          return SymbolTable(table, filename)
  
      def __call__(self, table, filename):
 -        key = table, filename
 -        obj = self.__memo.get(key, None)
-+        key = (table, filename)
++        # Key by the raw table id rather than by the table object or `id()`:
++        # some runtimes hand back a fresh wrapper for the same logical table
++        # on each container read, so object identity is not stable there. The
++        # scanner's table ids are unique per table and copied with the table,
++        # and a memo entry owns the wrapper (which owns the table), so an id
++        # cannot be recycled while the entry is live.
++        key = (table.id, filename)
 +        obj = self._memo.get(key)
          if obj is None:
 -            obj = self.__memo[key] = self.new(table, filename)
@@ -74,7 +82,7 @@
  _newSymbolTable = SymbolTableFactory()
  
  
-@@ -74,9 +97,12 @@
+@@ -74,9 +105,12 @@
              return "<{0}SymbolTable for module {1}>".format(kind, self._filename)
          else:
              return "<{0}SymbolTable for {1} in {2}>".format(kind,
@@ -89,7 +97,7 @@
      def get_type(self):
          """Return the type of the symbol table.
  
-@@ -97,7 +123,7 @@
+@@ -97,7 +131,7 @@
              return SymbolTableType.TYPE_PARAMETERS
          if self._table.type == _symtable.TYPE_TYPE_VARIABLE:
              return SymbolTableType.TYPE_VARIABLE
@@ -98,7 +106,25 @@
  
      def get_id(self):
          """Return an identifier for the table.
-@@ -251,31 +277,32 @@
+@@ -161,9 +195,14 @@
+         return [self.lookup(ident) for ident in self.get_identifiers()]
+ 
+     def __check_children(self, name):
+-        return [_newSymbolTable(st, self._filename)
+-                for st in self._table.children
+-                if st.name == name]
++        # Explicit loop: the table name is compared against a method argument,
++        # and the plain comprehension form does not reliably capture that
++        # argument in every runtime.
++        children = []
++        for st in self._table.children:
++            if st.name == name:
++                children.append(_newSymbolTable(st, self._filename))
++        return children
+ 
+     def get_children(self):
+         """Return a list of the nested symbol tables.
+@@ -251,31 +290,32 @@
                  return ((flags >> SCOPE_OFF) & SCOPE_MASK) == LOCAL
  
              for st in self._table.children:
@@ -156,7 +182,7 @@
              self.__methods = tuple(d)
          return self.__methods
  
-@@ -283,101 +310,104 @@
+@@ -283,101 +323,104 @@
  class Symbol:
  
      def __init__(self, name, flags, namespaces=None, *, module_scope=False):
@@ -286,7 +312,7 @@
  
      def is_namespace(self):
          """Returns *True* if name binding introduces new namespace.
-@@ -390,11 +420,11 @@
+@@ -390,11 +433,11 @@
          objects, like an int or list, that does not introduce a new
          namespace.
          """
@@ -300,7 +326,7 @@
  
      def get_namespace(self):
          """Return the single namespace bound to this name.
-@@ -402,30 +432,52 @@
+@@ -402,35 +445,79 @@
          Raises ValueError if the name is bound to multiple namespaces
          or no namespace.
          """
@@ -341,23 +367,52 @@
 +    CELL: 'CELL',
 +}
  
++# Plain names for the raw table types. Reading ``SymbolTableType.value`` is not
++# portable across runtimes (an instance that subclasses ``str`` can expose the
++# class-level descriptor instead of running it), so the CLI derives the
++# spelling from the raw type constant.
++_type_to_name = {
++    _symtable.TYPE_MODULE: 'module',
++    _symtable.TYPE_FUNCTION: 'function',
++    _symtable.TYPE_CLASS: 'class',
++    _symtable.TYPE_ANNOTATION: 'annotation',
++    _symtable.TYPE_TYPE_ALIAS: 'type alias',
++    _symtable.TYPE_TYPE_PARAMETERS: 'type parameters',
++    _symtable.TYPE_TYPE_VARIABLE: 'type variable',
++}
  
++
  def main(args):
      import sys
++
++    # Write through ``sys.stdout`` rather than the ``print`` builtin: the CLI
++    # output must be capturable by ``contextlib.redirect_stdout`` and by the
++    # test suite's ``support.captured_stdout``.
++    stdout = sys.stdout
++
++    def emit(text):
++        stdout.write(text + '\n')
 +
      def print_symbols(table, level=0):
          indent = '    ' * level
          nested = "nested " if table.is_nested() else ""
 -        if table.get_type() == 'module':
-+        # `.value` is the plain string member: formatting a ``str`` subclass
-+        # instance is not reliable across every runtime.
-+        kind = table.get_type().value
++        kind = _type_to_name.get(table._table.type)
++        if kind is None:
++            kind = str(table.get_type())
 +        if kind == 'module':
              what = f'from file {table._filename!r}'
          else:
              what = f'{table.get_name()!r}'
 -        print(f'{indent}symbol table for {nested}{table.get_type()} {what}:')
-+        print(f'{indent}symbol table for {nested}{kind} {what}:')
++        emit(f'{indent}symbol table for {nested}{kind} {what}:')
          for ident in table.get_identifiers():
              symbol = table.lookup(ident)
              flags = ', '.join(symbol._flags_str()).lower()
+-            print(f'    {indent}{symbol._scope_str().lower()} symbol {symbol.get_name()!r}: {flags}')
+-        print()
++            emit(f'    {indent}{symbol._scope_str().lower()} symbol {symbol.get_name()!r}: {flags}')
++        emit('')
+ 
+         for table2 in table.get_children():
+             print_symbols(table2, level + 1)

@@ -4674,6 +4674,40 @@ fn make_failed_import_test(loader: i64, name: &str, error: i64) -> i64 {
     make_failed_test(loader, name, error, message)
 }
 
+/// CPython's `_make_skipped_test`: a module that raised `unittest.SkipTest`
+/// while it was imported (typically a top-level `skip_if_missing(...)`) is
+/// reported as one skipped test named after the module, not as an error.
+fn make_skipped_module_test(method_name: &str, reason: &str) -> i64 {
+    // `case.skip(reason)` replaces the method with a wrapper carrying the
+    // skip attributes; the runner reports the reason without calling it.
+    // The decorated item must be a function value that can carry attributes;
+    // the skip wrapper never calls it.
+    let stub = value::identity_function_new("testSkipped");
+    let method = apply_skip(stub, reason);
+    let name = value::str_alloc(method_name.to_string());
+    let roots = heap::root_values(&[method, name]);
+    let class = value::class_new(
+        "ModuleSkipped".to_string(),
+        test_case(),
+        vec![(method_name.to_string(), method)],
+    );
+    heap::push_scoped_root(class);
+    let instance = builtins::call(class, 1, std::slice::from_ref(&name).as_ptr());
+    heap::release_roots(roots);
+    make_suite(vec![instance])
+}
+
+/// Converts a failed module import into the suite CPython's loader builds:
+/// a skipped module for `SkipTest`, a failed-import test for every other
+/// exception (never masking an ordinary import error as a skip).
+fn import_failure_suite(loader: i64, name: &str, error: i64) -> i64 {
+    if value::exception_data(error).map(|data| data.tag) == Some(SKIPPED) {
+        make_skipped_module_test(name, &error_text(error))
+    } else {
+        make_failed_import_test(loader, name, error)
+    }
+}
+
 /// Imports `name` and returns the module value, or `None` with the pending
 /// exception left for the caller.
 fn import_module_value(name: &str) -> Option<i64> {
@@ -4809,6 +4843,12 @@ fn load_tests_from_name(loader: i64, name_value: i64, module_value: i64) -> i64 
                 }
                 None => {
                     let error = take_pending();
+                    // A module that raises `SkipTest` while it is imported is
+                    // a skipped module, exactly like CPython's discovery
+                    // path; every other failure stays a failed import test.
+                    if value::exception_data(error).map(|data| data.tag) == Some(SKIPPED) {
+                        return make_skipped_module_test(&candidate, &error_text(error));
+                    }
                     error_case = make_failed_import_test(loader, &parts[count - 1], error);
                     error_message = format!("Failed to import test module: {}", parts[count - 1]);
                     if count == 1 {
@@ -4863,7 +4903,7 @@ fn discover_tests(loader: i64, start_dir: i64, pattern: i64) -> i64 {
     // Dotted module name: load it and recurse into its loaded children.
     let Some(module) = import_module_value(&start) else {
         let error = take_pending();
-        return make_failed_import_test(loader, &start, error);
+        return import_failure_suite(loader, &start, error);
     };
     // CPython's discover passes the discovery pattern through to `load_tests`.
     let pattern_value = value::str_alloc(pattern.clone());
@@ -4972,7 +5012,7 @@ fn discover_directory(loader: i64, start_dir: &str, pattern: &str) -> i64 {
                 }
                 None => {
                     let error = take_pending();
-                    suites.push(make_failed_import_test(loader, &name, error));
+                    suites.push(import_failure_suite(loader, &name, error));
                 }
             }
             continue;
@@ -4990,7 +5030,7 @@ fn discover_directory(loader: i64, start_dir: &str, pattern: &str) -> i64 {
             }
             None => {
                 let error = take_pending();
-                suites.push(make_failed_import_test(loader, &module_name, error));
+                suites.push(import_failure_suite(loader, &module_name, error));
             }
         }
     }

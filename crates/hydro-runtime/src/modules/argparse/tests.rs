@@ -147,3 +147,58 @@ fn every_all_name_resolves() {
         assert!(!exc::pending(), "{name}");
     }
 }
+
+#[test]
+fn strip_terminator_removes_only_a_marker_inside_the_slice() {
+    let marker = text_value("--");
+    let tokens = vec![
+        text_value("a"),
+        marker,
+        text_value("b"),
+        marker,
+        text_value("c"),
+    ];
+    // The marker inside the slice is removed; later literal `--` tokens stay.
+    let applied = strip_terminator(Some(1), 0, &tokens);
+    let rendered: Vec<&str> = applied
+        .iter()
+        .map(|item| value::as_str(*item).unwrap_or(""))
+        .collect();
+    assert_eq!(rendered, vec!["a", "b", "--", "c"]);
+    // A marker outside the slice leaves the values untouched.
+    let applied = strip_terminator(Some(3), 1, &tokens[1..3]);
+    assert_eq!(applied.len(), 2);
+}
+
+#[test]
+fn help_format_errors_are_classified_like_percent_expansion() {
+    assert!(help_format_error("%(prog)s").is_none());
+    assert!(help_format_error("%(default)r").is_none());
+    assert_eq!(
+        help_format_error("%Y-%m-%d").map(|(tag, _)| tag),
+        Some(VALUE_ERROR)
+    );
+    assert_eq!(
+        help_format_error("%(spam)s").map(|(tag, _)| tag),
+        Some(exc::KEY_ERROR)
+    );
+    assert_eq!(
+        help_format_error("%(prog)d").map(|(tag, _)| tag),
+        Some(TYPE_ERROR)
+    );
+}
+
+#[test]
+fn check_help_chains_the_format_failure_beneath_the_value_error() {
+    exc::init();
+    assert!(check_help("%(spam)s").is_err());
+    assert!(exc::pending());
+    let raised = exc::pending_value();
+    assert_eq!(value::to_string(raised), "badly formed help string");
+    let context = value::exception_data(raised)
+        .expect("exception payload")
+        .context
+        .expect("chained context");
+    assert_eq!(value::to_string(context), "'spam'");
+    exc::clear();
+}

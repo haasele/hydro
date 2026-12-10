@@ -497,8 +497,8 @@ fn ast_parse_reports_syntax_errors_and_unsupported_statements() {
     module_kw("ast", "parse", &[text("(")], &[("mode", text("eval"))]);
     expect_error(SYNTAX_ERROR);
 
-    // `def` is part of the runtime AST surface; statements the surface does
-    // not model yet still raise NotImplementedError instead of mis-parsing.
+    // `match` is part of the runtime AST surface; a match without a `case`
+    // is a syntax error, exactly like CPython.
     module("ast", "parse", &[text("match x:\n    pass\n")]);
-    expect_error(NOT_IMPLEMENTED_ERROR);
+    expect_error(SYNTAX_ERROR);
 }

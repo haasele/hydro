@@ -107,7 +107,23 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             let class = args.first().copied().unwrap_or_else(value::object_class);
             value::instance_new(class)
         }
-        "__object_init__" => NONE,
+        // `object.__init__`: extra arguments are rejected exactly when the
+        // receiver's type does not override `object.__new__` (CPython's
+        // `tp_new != object_new` test). The allocator of a class that does
+        // override it already consumed the arguments.
+        "__object_init__" => {
+            if let Some(&receiver) = args.first() {
+                if args.len() > 1
+                    && value::as_instance(receiver).is_some()
+                    && !value::class_has_custom_new(value::type_class(receiver))
+                {
+                    return type_error(
+                        "object.__init__() takes exactly one argument (the instance to initialize)",
+                    );
+                }
+            }
+            NONE
+        }
         "__exception_init__" => match args.split_first() {
             Some((receiver, rest)) => {
                 crate::exc::exception_method_call(*receiver, "__init__", rest).unwrap_or(NONE)
@@ -782,7 +798,6 @@ fn exception_tag(name: &str) -> Option<u32> {
         "BrokenPipeError" => exc::BROKEN_PIPE_ERROR,
         "BufferError" => exc::BUFFER_ERROR,
         "BytesWarning" => exc::BYTES_WARNING,
-        "CancelledError" => exc::CANCELLED_ERROR,
         "ChildProcessError" => exc::CHILD_PROCESS_ERROR,
         "ConnectionAbortedError" => exc::CONNECTION_ABORTED_ERROR,
         "ConnectionError" => exc::CONNECTION_ERROR,
@@ -843,9 +858,9 @@ fn exception_tag(name: &str) -> Option<u32> {
         "ValueError" => exc::VALUE_ERROR,
         "Warning" => exc::WARNING,
         "ZeroDivisionError" => exc::ZERO_DIVISION_ERROR,
-        // Runtime-internal exception tags that libraries probe by name.
-        "Skipped" => exc::SKIPPED,
-        "XFailed" => exc::XFAILED,
+        // Runtime-internal `CancelledError`/`Skipped`/`XFailed` keep their
+        // tags but are not builtins constants: `asyncio` exposes
+        // `CancelledError` and `unittest` exposes the other two.
         _ => return None,
     })
 }
@@ -941,6 +956,18 @@ fn dir(args: &[i64]) -> i64 {
                 )
             }
         }
+    } else if matches!(
+        value::type_name(object),
+        "NoneType" | "NotImplementedType"
+    ) {
+        // `None`/`NotImplemented` inherit the object protocol; `dir()` reports
+        // it (plus their own `__bool__`) instead of raising.
+        names.extend(
+            core_builtins::OBJECT_PROTOCOL_NAMES
+                .iter()
+                .map(|name| (*name).to_string()),
+        );
+        names.push("__bool__".to_string());
     } else {
         return exc::raise_with_message(
             NOT_IMPLEMENTED_ERROR,
@@ -1193,6 +1220,19 @@ fn attribute(name: &str) -> Option<i64> {
         "object" => Some(value::object_class()),
         "eval" => Some(value::builtin_function_new(Builtin::Eval)),
         "exec" => Some(value::builtin_function_new(Builtin::Exec)),
+        // Native exception slots installed on every exception class. Method
+        // binding resolves their `builtins` module spelling through this
+        // table, so `super().__new__(...)` and `__init__` stay callable.
+        "__exception_new__" => Some(value::native_function_new(
+            "builtins",
+            "__exception_new__",
+            usize::MAX,
+        )),
+        "__exception_init__" => Some(value::native_function_new(
+            "builtins",
+            "__exception_init__",
+            usize::MAX,
+        )),
         // The CPython 3.14 exception additions are not in the central spec
         // (no `ExcKind` tag); serve them as derived class values so
         // `getattr(builtins, name)` and `dir(builtins)` observe them.
@@ -1212,3 +1252,39 @@ fn names() -> &'static [&'static str] {
 
 #[cfg(test)]
 mod tests;
+
+/// `object.__init__` arity: extra arguments are tolerated only when the
+/// receiver's type overrides `object.__new__` (CPython's `tp_new != object_new`
+/// test), because that allocator already consumed them.
+#[cfg(test)]
+mod object_init_tests {
+    use super::*;
+
+    #[test]
+    fn object_init_rejects_extra_arguments_without_a_custom_new() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let class = value::class_new("Plain".to_string(), NONE, Vec::new());
+        let instance = value::instance_new(class);
+        let extra = value::encode_int(1).expect("representable");
+        assert_eq!(call("__object_init__", &[instance, extra]), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "object.__init__() takes exactly one argument (the instance to initialize)"
+        );
+
+        // A class that supplies its own allocator already consumed the extra
+        // arguments, so the inherited initializer accepts them.
+        exc::init();
+        let new = value::function_new(1, 1, "__new__".to_string());
+        let custom = value::class_new(
+            "Custom".to_string(),
+            NONE,
+            vec![("__new__".to_string(), new)],
+        );
+        let instance = value::instance_new(custom);
+        assert_eq!(call("__object_init__", &[instance, extra]), NONE);
+        assert!(!exc::pending(), "{}", value::to_string(exc::pending_value()));
+    }
+}

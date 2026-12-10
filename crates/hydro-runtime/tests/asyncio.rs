@@ -495,13 +495,19 @@ fn async_generator_anext_asend_and_completion() {
     let _rt = RuntimeTest::new();
     let agen = async_gen(async_sent_values, &[]);
     assert_eq!(method(agen, "__aiter__", &[]), agen);
-    assert_eq!(decode(method(agen, "__anext__", &[])), 1);
-    assert_eq!(decode(method(agen, "asend", &[int(5)])), 5);
-    assert_eq!(method(agen, "__anext__", &[]), hydro_none());
+    // `__anext__`/`asend` return the async-generator method awaitable; the
+    // driver awaits it, which is where the item / StopAsyncIteration surfaces.
+    let step = method(agen, "__anext__", &[]);
+    assert_eq!(decode(hydro_await(step)), 1);
+    let step = method(agen, "asend", &[int(5)]);
+    assert_eq!(decode(hydro_await(step)), 5);
+    let step = method(agen, "__anext__", &[]);
+    assert_eq!(hydro_await(step), hydro_none());
     assert_eq!(pending_tag(), 18);
     hydro_exc_clear();
     // An exhausted async generator keeps raising StopAsyncIteration.
-    assert_eq!(method(agen, "__anext__", &[]), hydro_none());
+    let step = method(agen, "__anext__", &[]);
+    assert_eq!(hydro_await(step), hydro_none());
     assert_eq!(pending_tag(), 18);
 }
 
@@ -509,22 +515,27 @@ fn async_generator_anext_asend_and_completion() {
 fn async_generator_athrow_and_aclose() {
     let _rt = RuntimeTest::new();
     let thrown = async_gen(async_sent_values, &[]);
-    assert_eq!(decode(method(thrown, "__anext__", &[])), 1);
+    let step = method(thrown, "__anext__", &[]);
+    assert_eq!(decode(hydro_await(step)), 1);
     let exception = make_exception(0, "thrown");
-    assert_eq!(method(thrown, "athrow", &[exception]), hydro_none());
+    let step = method(thrown, "athrow", &[exception]);
+    assert_eq!(hydro_await(step), hydro_none());
     assert_eq!(pending_tag(), 0);
     assert_message(hydro_exc_value(), "thrown");
     hydro_exc_clear();
 
     let closed = async_gen(async_two_values, &[]);
-    assert_eq!(decode(method(closed, "__anext__", &[])), 1);
-    assert_eq!(method(closed, "aclose", &[]), hydro_none());
+    let step = method(closed, "__anext__", &[]);
+    assert_eq!(decode(hydro_await(step)), 1);
+    let step = method(closed, "aclose", &[]);
+    assert_eq!(hydro_await(step), hydro_none());
     // The body yielded again instead of exiting, which CPython reports as a
     // RuntimeError from aclose().
     assert_eq!(pending_tag(), 3);
     assert_message(hydro_exc_value(), "async generator ignored GeneratorExit");
     hydro_exc_clear();
-    assert_eq!(method(closed, "__anext__", &[]), hydro_none());
+    let step = method(closed, "__anext__", &[]);
+    assert_eq!(hydro_await(step), hydro_none());
     assert_eq!(pending_tag(), 18);
     hydro_exc_clear();
 
@@ -543,12 +554,15 @@ fn async_generator_survives_gc_while_suspended() {
     let _rt = RuntimeTest::with_stress(true);
     let agen = async_gen(async_two_values, &[]);
     set_global("agen", agen);
-    assert_eq!(decode(method(agen, "__anext__", &[])), 1);
+    let step = method(agen, "__anext__", &[]);
+    assert_eq!(decode(hydro_await(step)), 1);
     hydro_gc_collect();
     let agen = get_global("agen");
-    assert_eq!(decode(method(agen, "__anext__", &[])), 2);
+    let step = method(agen, "__anext__", &[]);
+    assert_eq!(decode(hydro_await(step)), 2);
     hydro_gc_collect();
-    assert_eq!(method(agen, "__anext__", &[]), hydro_none());
+    let step = method(agen, "__anext__", &[]);
+    assert_eq!(hydro_await(step), hydro_none());
     assert_eq!(pending_tag(), 18);
 }
 

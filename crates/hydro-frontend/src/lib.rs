@@ -2399,49 +2399,6 @@ fn module_search_roots(importer_dir: &Path, module_root: &Path) -> Vec<PathBuf> 
     )
 }
 
-/// Roots searched to decide whether a module has a Python source
-/// implementation: `<root>/<dotted path>.py` or
-/// `<root>/<dotted path>/__init__.py`.
-///
-/// This is the standard-library tail of [`module_search_roots_from`] without
-/// the importing file's directory and package root (a native module spec has
-/// no source location of its own): `HYDRO_SITE_PACKAGES`, the site-packages
-/// directories of `VIRTUAL_ENV` and `CONDA_PREFIX`, `PYTHONPATH`, and the
-/// vendored `stdlib/py` tree ([`bundled_stdlib_root`]). Missing and
-/// non-directory entries are dropped and duplicates are searched only once
-/// (compared after canonicalization), so a symlinked tree is represented
-/// exactly like the module loader sees it.
-pub(crate) fn python_source_roots() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(list) = std::env::var_os("HYDRO_SITE_PACKAGES") {
-        roots.extend(std::env::split_paths(&list));
-    }
-    for prefix in [
-        std::env::var_os("VIRTUAL_ENV").map(PathBuf::from),
-        std::env::var_os("CONDA_PREFIX").map(PathBuf::from),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        roots.extend(lower::prefix_site_packages(&prefix));
-    }
-    if let Some(list) = std::env::var_os("PYTHONPATH") {
-        roots.extend(std::env::split_paths(&list));
-    }
-    if let Some(root) = bundled_stdlib_root() {
-        roots.push(root);
-    }
-    let mut seen = HashSet::new();
-    roots.retain(|root| {
-        if root.as_os_str().is_empty() || !root.is_dir() {
-            return false;
-        }
-        let key = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        seen.insert(key)
-    });
-    roots
-}
-
 /// Directory of the pure-Python standard library modules vendored with Hydro
 /// (`stdlib/py` in the repository).
 ///

@@ -173,6 +173,10 @@ pub struct Lexer<T: Iterator<Item = char>> {
     indentations: Indentations,
     // Pending list of tokens to be returned.
     pending: Vec<Spanned>,
+    // Kind of the most recently produced string literal, used to reject
+    // bytes/non-bytes implicit concatenation before the parser groups the
+    // literals (`f'' b''`).
+    last_string: Option<StringKind>,
     // The current location.
     location: TextSize,
 }
@@ -216,6 +220,83 @@ pub fn lex_starts_at(
     SoftKeywordTransformer::new(Lexer::new(source.chars(), start_offset), mode)
 }
 
+/// One part of a string-literal prefix.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefixKind {
+    Raw,
+    Bytes,
+    FString,
+    Template,
+    Unicode,
+}
+
+impl PrefixKind {
+    fn letter(self) -> char {
+        match self {
+            PrefixKind::Raw => 'r',
+            PrefixKind::Bytes => 'b',
+            PrefixKind::FString => 'f',
+            PrefixKind::Template => 't',
+            PrefixKind::Unicode => 'u',
+        }
+    }
+}
+
+/// CPython's `prefixes are incompatible` diagnostic for a run of prefix
+/// letters that cannot be combined (`fu''`, `bf''`, `ufr''`).
+///
+/// A repeated letter (`rr''`) is not a prefix at all and stays a name followed
+/// by a string, so it is reported as generic invalid syntax like CPython.
+fn incompatible_string_prefix(name: &str) -> Option<String> {
+    let mut kinds: Vec<PrefixKind> = Vec::with_capacity(name.chars().count());
+    for ch in name.chars() {
+        let kind = match ch {
+            'r' | 'R' => PrefixKind::Raw,
+            'b' | 'B' => PrefixKind::Bytes,
+            'f' | 'F' => PrefixKind::FString,
+            't' | 'T' => PrefixKind::Template,
+            'u' | 'U' => PrefixKind::Unicode,
+            _ => return None,
+        };
+        if kinds.contains(&kind) {
+            return None;
+        }
+        kinds.push(kind);
+    }
+    if kinds.len() < 2 {
+        return None;
+    }
+    let has = |kind: PrefixKind| kinds.contains(&kind);
+    // `r` combines with one of b/f/t. `u` combines with nothing, and the
+    // remaining three cannot combine with each other.
+    let (first, second) = if has(PrefixKind::Unicode) {
+        if has(PrefixKind::Raw) {
+            (PrefixKind::Unicode, PrefixKind::Raw)
+        } else if has(PrefixKind::Bytes) {
+            (PrefixKind::Unicode, PrefixKind::Bytes)
+        } else if has(PrefixKind::FString) {
+            (PrefixKind::Unicode, PrefixKind::FString)
+        } else if has(PrefixKind::Template) {
+            (PrefixKind::Unicode, PrefixKind::Template)
+        } else {
+            return None;
+        }
+    } else if has(PrefixKind::Bytes) && has(PrefixKind::FString) {
+        (PrefixKind::Bytes, PrefixKind::FString)
+    } else if has(PrefixKind::Bytes) && has(PrefixKind::Template) {
+        (PrefixKind::Bytes, PrefixKind::Template)
+    } else if has(PrefixKind::FString) && has(PrefixKind::Template) {
+        (PrefixKind::FString, PrefixKind::Template)
+    } else {
+        return None;
+    };
+    Some(format!(
+        "'{}' and '{}' prefixes are incompatible",
+        first.letter(),
+        second.letter()
+    ))
+}
+
 impl<T> Lexer<T>
 where
     T: Iterator<Item = char>,
@@ -230,6 +311,7 @@ where
             // Usually we have less than 5 tokens pending.
             pending: Vec::with_capacity(5),
             location: start,
+            last_string: None,
             window: CharWindow::new(input),
         };
         // Fill the window.
@@ -268,6 +350,18 @@ where
             name.push(self.next_char().unwrap());
         }
         let end_pos = self.get_pos();
+
+        // A run of string-prefix letters directly before a quote that cannot
+        // be combined is CPython's "prefixes are incompatible" error, not an
+        // identifier followed by a string (`fu''`, `bf''`, `ufr''`).
+        if matches!(self.window[0], Some('\'' | '"')) {
+            if let Some(message) = incompatible_string_prefix(&name) {
+                return Err(LexicalError {
+                    error: LexicalErrorType::OtherError(message),
+                    location: start_pos,
+                });
+            }
+        }
 
         if let Some(tok) = KEYWORDS.get(&name) {
             Ok((tok.clone(), TextRange::new(start_pos, end_pos)))
@@ -497,6 +591,23 @@ where
     /// Lex a string literal.
     fn lex_string(&mut self, kind: StringKind) -> LexResult {
         let start_pos = self.get_pos();
+        // Implicit concatenation cannot mix bytes with non-bytes literals.
+        // `parse_strings` enforces this for a complete literal group; checking
+        // adjacent tokens here also catches a literal the grammar may not group
+        // (the reported `SyntaxError not raised` for `f'' b''`/`b'' f''`).
+        let mixed = self.last_string.is_some_and(|previous| {
+            !kind.is_any_tstring()
+                && !previous.is_any_tstring()
+                && previous.is_any_bytes() != kind.is_any_bytes()
+        });
+        if mixed {
+            return Err(LexicalError {
+                error: LexicalErrorType::OtherError(
+                    "cannot mix bytes and nonbytes literals".to_owned(),
+                ),
+                location: start_pos,
+            });
+        }
         for _ in 0..u32::from(kind.prefix_len()) {
             self.next_char();
         }
@@ -614,6 +725,10 @@ where
             }
 
             self.consume_normal()?;
+            self.last_string = match self.pending.last() {
+                Some((Tok::String { kind, .. }, _)) => Some(*kind),
+                _ => None,
+            };
         }
 
         Ok(self.pending.remove(0))
@@ -1342,6 +1457,8 @@ pub enum LexicalErrorType {
     DuplicateArgumentError(String),
     /// A positional argument follows a keyword argument.
     PositionalArgumentError,
+    /// A positional argument follows keyword argument unpacking.
+    PositionalArgumentAfterUnpackedError,
     /// An iterable argument unpacking `*args` follows keyword argument unpacking `**kwargs`.
     UnpackedArgumentError,
     /// A keyword argument was repeated.
@@ -1391,6 +1508,9 @@ impl std::fmt::Display for LexicalErrorType {
             }
             LexicalErrorType::PositionalArgumentError => {
                 write!(f, "positional argument follows keyword argument")
+            }
+            LexicalErrorType::PositionalArgumentAfterUnpackedError => {
+                write!(f, "positional argument follows keyword argument unpacking")
             }
             LexicalErrorType::UnpackedArgumentError => {
                 write!(

@@ -469,10 +469,42 @@ fn same_target(left: i64, right: i64) -> bool {
     if left == right {
         return true;
     }
+    // A native type has two spellings: the builtin function value (`dict`) and
+    // its native class object. Registering either must be idempotent.
+    if let (Some(left_name), Some(right_name)) = (native_spelling(left), native_spelling(right))
+    {
+        return left_name == right_name;
+    }
     match (value::as_ext_object(left), value::as_ext_object(right)) {
         (Some(left), Some(right)) => left.object == right.object,
         _ => false,
     }
+}
+
+/// The builtin type name of either spelling of a native type: the builtin
+/// function value or its native class object.
+fn native_spelling(v: i64) -> Option<&'static str> {
+    if let Some(name) = native_type_target(v) {
+        return Some(name);
+    }
+    let name = value::class_display_name(v)?;
+    matches!(
+        name,
+        "int"
+            | "float"
+            | "complex"
+            | "bool"
+            | "str"
+            | "bytes"
+            | "bytearray"
+            | "list"
+            | "dict"
+            | "tuple"
+            | "set"
+            | "frozenset"
+            | "memoryview"
+    )
+    .then_some(name)
 }
 
 // -------------------------------------------------------------------------

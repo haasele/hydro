@@ -9,7 +9,7 @@ use num_bigint::BigInt;
 
 use super::compile_runtime;
 use crate::container;
-use crate::core::globals;
+use crate::core::{globals, trace};
 use crate::exc::{
     self, ATTRIBUTE_ERROR, IMPORT_ERROR, NAME_ERROR, NOT_IMPLEMENTED_ERROR, OS_ERROR,
     OVERFLOW_ERROR, RUNTIME_ERROR, TYPE_ERROR, VALUE_ERROR, ZERO_DIVISION_ERROR,
@@ -36,8 +36,54 @@ fn render_args(argv: &[i64]) -> String {
     out
 }
 
-/// `print(*argv)`: space-separated `str()` output plus a newline, flushed.
-/// Returns `None`.
+/// Writes `text` to the process' standard output and flushes it.
+fn write_native_stdout(text: &str) -> i64 {
+    let stdout = std::io::stdout();
+    let mut stdout = stdout.lock();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.flush();
+    NONE
+}
+
+/// Writes `text` to the current `sys.stdout`.
+///
+/// The native descriptor is used only while `sys.stdout` still resolves to the
+/// original standard stream (the common case). A rebinding such as
+/// `contextlib.redirect_stdout` or `test.support.captured_stdout` installs a
+/// different object, which receives the text through its `write` method — and
+/// its `flush` when the caller asked for one.
+fn write_default_stdout(text: String, flush: bool) -> i64 {
+    // A program rebinding (`contextlib.redirect_stdout`, `test.support
+    // .captured_stdout`) is stored as the `sys.stdout` attribute override;
+    // without one, `sys.stdout` is still the original native stream.
+    let file = match globals::attribute_override("sys", "stdout") {
+        Some(file) => file,
+        None => return write_native_stdout(&text),
+    };
+    if let Some(stream) = value::as_std_stream(file) {
+        if stream.fd() == 1 {
+            return write_native_stdout(&text);
+        }
+    }
+    let written = value::str_alloc(text);
+    let roots = crate::heap::root_values(&[file, written]);
+    let arguments = [written];
+    let _ = methods::call(
+        file,
+        b"write".as_ptr(),
+        "write".len(),
+        arguments.len(),
+        arguments.as_ptr(),
+    );
+    if !exc::pending() && flush {
+        let _ = methods::call(file, b"flush".as_ptr(), "flush".len(), 0, std::ptr::null());
+    }
+    crate::heap::release_roots(roots);
+    NONE
+}
+
+/// `print(*argv)`: space-separated `str()` output plus a newline, written to
+/// the current `sys.stdout`. Returns `None`.
 pub(crate) fn print(argc: usize, argv: *const i64) -> i64 {
     let args: &[i64] = if argc == 0 || argv.is_null() {
         &[]
@@ -47,11 +93,7 @@ pub(crate) fn print(argc: usize, argv: *const i64) -> i64 {
     };
     let mut text = render_args(args);
     text.push('\n');
-    let stdout = std::io::stdout();
-    let mut stdout = stdout.lock();
-    let _ = stdout.write_all(text.as_bytes());
-    let _ = stdout.flush();
-    NONE
+    write_default_stdout(text, false)
 }
 
 /// `print(*args, sep=..., end=..., file=..., flush=...)`.
@@ -118,13 +160,11 @@ pub(crate) fn print_with_keywords(
     }
     text.push_str(&end);
     if file == NONE {
-        let stdout = std::io::stdout();
-        let mut stdout = stdout.lock();
-        let _ = stdout.write_all(text.as_bytes());
-        // The existing positional `print` always flushes; keep that behaviour
-        // (and honour an explicit `flush=True`).
-        let _ = stdout.flush();
-        return NONE;
+        // `file` not supplied: write to the current `sys.stdout`, which a
+        // program may have rebound (`contextlib.redirect_stdout`). The native
+        // descriptor stays the fast path only while it is still the original
+        // stream; an explicit `flush=True` reaches a rebound object too.
+        return write_default_stdout(text, flush);
     }
     let written = value::str_alloc(text);
     let arguments = [written];
@@ -338,11 +378,26 @@ pub(crate) fn len(v: i64) -> i64 {
     )
 }
 
-/// `ord(c)`: the Unicode scalar value of a one-character string.
+/// `ord(c)`: the scalar value of a one-character string or bytes-like value.
 ///
-/// A string with any other length (including the empty string) raises
-/// `TypeError`, as does a non-string argument.
+/// CPython accepts a one-character `str` (its Unicode code point), or a
+/// one-byte `bytes`/`bytearray` (its byte value). Any other length raises the
+/// "expected a character" `TypeError`, as does a value of another type.
 pub(crate) fn ord_value(v: i64) -> i64 {
+    // `bytes`/`bytearray` first, like CPython's `builtin_ord`: the payload is
+    // a single byte whose unsigned value is the result.
+    if let Some(bytes) = value::as_bytes(v) {
+        return match bytes {
+            [byte] => ops::int_result(i64::from(*byte)),
+            _ => exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "ord() expected a character, but string of length {} found",
+                    bytes.len()
+                ),
+            ),
+        };
+    }
     // Code-point view: lone surrogates are stored as mirror scalars, so the
     // raw UTF-8 view would report the wrong length/value for them.
     let Some(codes) = value::as_str_codes(v) else {
@@ -1859,6 +1914,55 @@ fn super_unbound(class: i64) -> i64 {
     value::super_new(class, NONE)
 }
 
+/// Whether a `Builtin` value names a callable type rather than a C function.
+///
+/// CPython profiles the call of a C function object (`len`, `repr`, ...) but
+/// not construction through a type object's `tp_call` slot, so the builtin
+/// type spellings (`list`, `range`, `super`, ...) stay silent.
+fn builtin_names_type(builtin: Builtin) -> bool {
+    value::is_builtin_type(&builtin)
+        || matches!(
+            builtin,
+            Builtin::Object
+                | Builtin::Super
+                | Builtin::Reversed
+                | Builtin::Enumerate
+                | Builtin::Zip
+                | Builtin::Map
+                | Builtin::Filter
+                | Builtin::Classmethod
+                | Builtin::Staticmethod
+                | Builtin::Property
+        )
+}
+
+/// Runs a native target with CPython's `c_*` profile events.
+///
+/// The callable argument is the value the caller invoked, exactly like
+/// CPython's profiler. `c_exception` replaces `c_return` when the target left
+/// an exception pending. [`trace::without_c_events`] suppresses both, so a
+/// starred call that already ran inside that guard does not double-report.
+fn call_with_c_events(callable: i64, dispatch: impl FnOnce() -> i64) -> i64 {
+    trace::c_call_event(callable);
+    let result = dispatch();
+    if exc::pending() {
+        trace::c_exception_event(callable);
+    } else {
+        trace::c_return_event(callable);
+    }
+    result
+}
+
+/// Calls one builtin value, reporting `c_*` profile events for the builtin
+/// functions while leaving the builtin types' construction silent.
+fn call_builtin_traced(builtin: Builtin, callable: i64, argc: usize, argv: *const i64) -> i64 {
+    if builtin_names_type(builtin) {
+        call_builtin(builtin, argc, argv)
+    } else {
+        call_with_c_events(callable, || call_builtin(builtin, argc, argv))
+    }
+}
+
 /// `fn(args...)`: calls a function value.
 ///
 /// Wrapper functions have the C signature `extern "C" fn(*const i64) -> i64`
@@ -1893,7 +1997,9 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
         return instantiate(function, argc, argv);
     }
     if let Some(state) = value::as_ext_function(function) {
-        return modules::extension::call_value(state, argc, argv);
+        return call_with_c_events(function, || {
+            modules::extension::call_value(state, argc, argv)
+        });
     }
     if let Some(instance) = value::as_instance(function) {
         if value::class_lookup(instance.class, "__call__").is_some() {
@@ -2104,16 +2210,16 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
             }
             modules::call_native(module, name, argc, argv)
         }
-        FunctionBody::Hna { module, index } => {
+        FunctionBody::Hna { module, index } => call_with_c_events(function, || {
             crate::native::call_function(*module, *index, argc, argv)
-        }
+        }),
         FunctionBody::BoundMethod { receiver, method } => {
             crate::core::methods::call(*receiver, method.as_ptr(), method.len(), argc, argv)
         }
         FunctionBody::ContextFunction { manager, function } => {
             crate::modules::contextmanager_run(*manager, *function, argc, argv)
         }
-        FunctionBody::Builtin(builtin) => call_builtin(*builtin, argc, argv),
+        FunctionBody::Builtin(builtin) => call_builtin_traced(*builtin, function, argc, argv),
         FunctionBody::AttributeGetter { names } => attribute_getter_call(names, argc, argv),
         FunctionBody::ItemGetter { keys } => item_getter_call(keys, argc, argv),
         FunctionBody::MethodCaller { name } => {
@@ -2260,16 +2366,83 @@ fn exec_name_error(name: &str) -> i64 {
     exc::raise_with_message(NAME_ERROR, &format!("name '{name}' is not defined"))
 }
 
+/// Recovers the parameter metadata of a function value that lost it.
+///
+/// A registry-reconstructed value (unpickled function, spawn import) keeps only
+/// its wrapper address and name. A live prototype with the same generated
+/// wrapper entry runs the same code, so its signature is authoritative; the
+/// search goes through the globals store because the name is the only binding
+/// a serialized value carries.
+fn recover_function_signature(function: i64) -> Option<Vec<value::ParamMeta>> {
+    let func = value::as_function(function)?;
+    let FunctionBody::Wrapper { entry, captures } = &func.body else {
+        return None;
+    };
+    if *entry == 0 || !captures.is_empty() {
+        return None;
+    }
+    let name = value::function_name(function);
+    if name.is_empty() {
+        return None;
+    }
+    for module in globals::module_names() {
+        let Some(candidate) = globals::lookup(&module, &name) else {
+            continue;
+        };
+        let Some(candidate_func) = value::as_function(candidate) else {
+            continue;
+        };
+        let FunctionBody::Wrapper {
+            entry: candidate_entry,
+            captures: candidate_captures,
+        } = &candidate_func.body
+        else {
+            continue;
+        };
+        if candidate_entry != entry
+            || !candidate_captures.is_empty()
+            || candidate_func.arity != func.arity
+        {
+            continue;
+        }
+        let signature = value::function_signature(candidate);
+        if !signature.is_empty() {
+            return Some(
+                signature
+                    .iter()
+                    .map(|param| value::ParamMeta {
+                        name: param.name.clone(),
+                        kind: param.kind,
+                        default: param.default,
+                    })
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
+/// The name CPython reports when argument binding fails: the function's
+/// `__name__`, never its `Class.method` qualname. Hydro stores the qualified
+/// name on a method value, so the last component is the plain name; a
+/// reassigned `__name__` wins over the definition name.
+fn call_binder_name(function: i64) -> String {
+    let name = value::function_name(function);
+    match name.rsplit_once('.') {
+        Some((_, plain)) if !plain.is_empty() => plain.to_string(),
+        _ => name,
+    }
+}
+
 /// Calls `target` with `args` plus keyword pairs bound by parameter name.
 ///
-/// Used by `functools.partial`: only a generated wrapper with a plain
-/// positional signature carries its parameter names (codegen attaches them
-/// through `hydro_function_params`). Every keyword must name a parameter that is
-/// not already filled by a positional argument; a hole before a named
-/// parameter would need the target's defaults, which are applied by the
-/// wrapper, so it is reported as a missing argument. A callable without
-/// parameter names (native function, builtin, getter or a dynamic signature)
-/// raises `TypeError` instead of dropping the keywords.
+/// Used by `functools.partial`: a generated wrapper binds by the parameter
+/// names codegen attaches through `hydro_function_params`, and a function
+/// with full signature metadata binds through the shared [`call_kw`] binder.
+/// Every keyword must name a parameter that is not already filled by a
+/// positional argument. A callable without parameter names (native function,
+/// builtin, getter or a dynamic signature) raises `TypeError` instead of
+/// dropping the keywords.
 fn call_with_keywords(target: i64, args: Vec<i64>, keywords: &[(String, i64)]) -> i64 {
     if let Some(func) = value::as_function(target) {
         if let FunctionBody::BoundMethod { receiver, method } = &func.body {
@@ -2305,8 +2478,16 @@ fn call_with_keywords(target: i64, args: Vec<i64>, keywords: &[(String, i64)]) -
                 );
             }
         }
-        if !value::function_signature(target).is_empty() && value::function_full_entry(target) != 0
-        {
+        // A value with declared parameter metadata binds every keyword by
+        // name. The signature may be missing on a closure or a
+        // registry-reconstructed function while its user-visible positional
+        // names remain attached; [`call_kw`] synthesizes parameter metadata
+        // from those names instead of rejecting the call.
+        let has_signature = !value::function_signature(target).is_empty();
+        let has_params = !value::function_params(target).is_empty()
+            && func.flags & value::FUNCTION_FLAG_VARARGS == 0
+            && matches!(&func.body, FunctionBody::Wrapper { .. });
+        if has_signature || has_params {
             let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
             for (name, value) in keywords {
                 pairs.push(value::str_alloc(name.clone()));
@@ -2321,74 +2502,22 @@ fn call_with_keywords(target: i64, args: Vec<i64>, keywords: &[(String, i64)]) -
             );
         }
     }
-    let Some(func) = value::as_function(target) else {
+    if value::as_function(target).is_none() {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!("'{}' object is not callable", value::type_name_of(target)),
         );
-    };
-    let name = func.name.clone();
-    let varargs = func.flags & value::FUNCTION_FLAG_VARARGS != 0;
-    if varargs || !matches!(&func.body, FunctionBody::Wrapper { .. }) {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!("{name}() does not accept keyword arguments"),
-        );
     }
-    let params = value::function_params(target);
-    // Positional-only parameters never receive a keyword value; they always
-    // form the leading run of the positional names.
-    let posonly = value::function_posonly_count(target);
-    let mut slots: Vec<Option<i64>> = vec![None; params.len()];
-    for (index, &arg) in args.iter().enumerate() {
-        let Some(slot) = slots.get_mut(index) else {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &format!(
-                    "{name}() takes {} positional arguments ({} given)",
-                    params.len(),
-                    args.len()
-                ),
-            );
-        };
-        *slot = Some(arg);
-    }
-    for (keyword, value) in keywords {
-        let Some(index) = params
-            .iter()
-            .skip(posonly)
-            .position(|param| param == keyword)
-            .map(|offset| offset + posonly)
-        else {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &format!("{name}() got an unexpected keyword argument '{keyword}'"),
-            );
-        };
-        if slots[index].is_some() {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &format!("{name}() got multiple values for argument '{keyword}'"),
-            );
-        }
-        slots[index] = Some(*value);
-    }
-    let mut bound: Vec<i64> = Vec::with_capacity(slots.len());
-    for (index, slot) in slots.into_iter().enumerate() {
-        match slot {
-            Some(value) => bound.push(value),
-            None => {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!(
-                        "{name}() missing required positional argument '{}'",
-                        params[index]
-                    ),
-                )
-            }
-        }
-    }
-    call(target, bound.len(), bound.as_ptr())
+    // Varargs wrappers bind `*args`/`**kwargs` through their dynamic prologue,
+    // and a callable without parameter metadata (native getter, identity
+    // callable) has no names to bind.
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "{}() does not accept keyword arguments",
+            call_binder_name(target)
+        ),
+    )
 }
 
 /// Materialises the operand of a starred call into positional values.
@@ -2730,6 +2859,34 @@ pub(crate) fn call_kw(
         }
         if let Some(tag) = exc::exception_tag_of_class(class) {
             return instantiate_exception_kw(tag, &args, &keywords);
+        }
+        // A user class derived from a native exception class packages its
+        // keywords through the same subclass-aware exception payload as the
+        // positional constructor, so `MyError(msg, name=...)` keeps the
+        // class identity and the group/OSError parsers see the real class.
+        if let Some(tag) = value::exception_tag_of_derived_class(class) {
+            if let Some(result) = call_user_new(class, &args, &keywords) {
+                return result;
+            }
+            let plain = exc::exception_value_from_subclass_call(class, tag, &args, &keywords);
+            if exc::pending() {
+                return NONE;
+            }
+            let Some(data) = value::exception_clone(plain) else {
+                return plain;
+            };
+            let instance = value::exc_instance_new(class, data);
+            if let Some((kind, init)) = value::class_member(class, "__init__") {
+                if !value::function_signature(init).is_empty()
+                    && value::function_full_entry(init) != 0
+                {
+                    let _ = methods::call_user_method(
+                        instance, class, kind, init, "__init__", &args, &keywords,
+                    );
+                    return if exc::pending() { NONE } else { instance };
+                }
+            }
+            return instance;
         }
         // `functools.partial` is a real class value (its type checks and PEP
         // 604 union membership need one), so calling the value must still
@@ -3307,7 +3464,7 @@ pub(crate) fn call_kw(
                 .take(provided)
                 .map(|slot| slot.unwrap_or(NONE))
                 .collect();
-            return call_builtin(*builtin, bound.len(), bound.as_ptr());
+            return call_builtin_traced(*builtin, function, bound.len(), bound.as_ptr());
         }
         // `int(x, base=10)`: `base` is the only keyword CPython accepts.
         if matches!(builtin, Builtin::Int) {
@@ -3360,7 +3517,7 @@ pub(crate) fn call_kw(
             if let Some(base) = base {
                 bound.push(base);
             }
-            return call_builtin(*builtin, bound.len(), bound.as_ptr());
+            return call_builtin_traced(*builtin, function, bound.len(), bound.as_ptr());
         }
         // `sum(iterable, /, start=0)`: `start` is the only named parameter
         // (CPython 3.14 makes it keyword-or-positional).
@@ -3413,7 +3570,7 @@ pub(crate) fn call_kw(
             } else if argc == 2 {
                 bound.push(unsafe { *argv.add(1) });
             }
-            return call_builtin(Builtin::Sum, bound.len(), bound.as_ptr());
+            return call_builtin_traced(Builtin::Sum, function, bound.len(), bound.as_ptr());
         }
         // `round(number, ndigits=None)`: both parameters may be passed by
         // name (the keyword-only form is used by `decimal` and test suites).
@@ -3475,7 +3632,9 @@ pub(crate) fn call_kw(
         // `max`/`min` bind `key=` and the keyword-only `default=` here; the
         // direct lowering path appends the key slot instead.
         if matches!(builtin, Builtin::Max | Builtin::Min) {
-            return extremum_keywords(*builtin, argc, argv, kwargc, kw_argv);
+            return call_with_c_events(function, || {
+                extremum_keywords(*builtin, argc, argv, kwargc, kw_argv)
+            });
         }
         if *builtin == Builtin::Sorted {
             return sorted_keywords(argc, argv, kwargc, kw_argv);
@@ -3543,7 +3702,7 @@ pub(crate) fn call_kw(
                 return value::str_alloc(String::new());
             };
             if slots[1].is_none() && slots[2].is_none() {
-                return call_builtin(Builtin::Str, 1, &object);
+                return call_builtin_traced(Builtin::Str, function, 1, &object);
             }
             if slots[1].is_none() {
                 // `errors=` without `encoding=` decodes as UTF-8.
@@ -3551,85 +3710,56 @@ pub(crate) fn call_kw(
             }
             let bound: Vec<i64> = slots.into_iter().flatten().collect();
             let roots = crate::heap::root_values(&bound);
-            let result = call_builtin(Builtin::Str, bound.len(), bound.as_ptr());
+            let result = call_builtin_traced(Builtin::Str, function, bound.len(), bound.as_ptr());
             crate::heap::release_roots(roots);
             return result;
         }
     }
-    let signature = value::function_signature(function);
+    let attached = value::function_signature(function);
     let assigned_kwdefaults = value::function_kwdefaults_slot(function);
     let entry = value::function_full_entry(function);
-    if signature.is_empty() {
-        // Closures have no full signature metadata, but their user-visible
-        // positional names are stored separately. Bind keyword arguments to
-        // those positions and let the wrapper prepend captured values.
+    let display = call_binder_name(function);
+    // Full signature metadata carries the declared parameter kinds. A value
+    // without it — a closure created before metadata attachment, or a
+    // registry-reconstructed/unpickled function — may still carry its
+    // user-visible positional names; synthesize positional metadata from them
+    // so keyword binding keeps working. Only a callable with neither form of
+    // metadata rejects keywords outright.
+    let owned: Vec<value::ParamMeta>;
+    let signature = if attached.is_empty() {
         let names = value::function_params(function);
-        if !names.is_empty() {
-            if argc > 0 && argv.is_null() {
-                return exc::raise_with_message(TYPE_ERROR, "missing argument buffer");
-            }
-            let mut slots: Vec<Option<i64>> = vec![None; names.len()];
-            let args = if argc == 0 {
-                Vec::new()
-            } else {
-                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
-            };
-            for (index, value) in args.iter().copied().enumerate().take(names.len()) {
-                slots[index] = Some(value);
-            }
-            let pairs = if kwargc == 0 {
-                &[][..]
-            } else {
-                unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) }
-            };
-            for pair in pairs.as_chunks::<2>().0 {
-                let Some(keyword) = value::as_str(pair[0]) else {
-                    return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
-                };
-                let Some(index) = names.iter().position(|candidate| candidate == keyword) else {
-                    return exc::raise_with_message(
-                        TYPE_ERROR,
-                        &format!("{name}() got an unexpected keyword argument '{keyword}'"),
-                    );
-                };
-                if slots[index].is_some() {
-                    return exc::raise_with_message(
-                        TYPE_ERROR,
-                        &format!("{name}() got multiple values for argument '{keyword}'"),
-                    );
-                }
-                slots[index] = Some(pair[1]);
-            }
-            // CPython processes keyword arguments before the positional
-            // arity and missing-argument checks.
-            if args.len() > names.len() {
+        if names.is_empty() {
+            // A serialized function keeps no attached names; recover the
+            // declaration from a live prototype with the same wrapper entry.
+            let Some(recovered) = recover_function_signature(function) else {
                 return exc::raise_with_message(
                     TYPE_ERROR,
-                    &too_many_positional_message(&name, names.len(), 0, args.len(), 0),
+                    &format!("{display}() does not accept keyword arguments"),
                 );
-            }
-            let missing: Vec<&str> = slots
+            };
+            owned = recovered;
+        } else {
+            owned = names
                 .iter()
                 .enumerate()
-                .filter(|(_, slot)| slot.is_none())
-                .map(|(index, _)| names[index].as_str())
+                .map(|(index, param)| value::ParamMeta {
+                    name: param.clone(),
+                    // The declared positional-only prefix, when the value
+                    // exposes one, never accepts a keyword; the remaining
+                    // names are positional-or-keyword parameters.
+                    kind: if index < value::function_posonly_count(function) {
+                        ParamKind::PosOnly
+                    } else {
+                        ParamKind::Positional
+                    },
+                    default: None,
+                })
                 .collect();
-            if let Some(message) = missing_arguments_message(&name, "positional", &missing) {
-                return exc::raise_with_message(TYPE_ERROR, &message);
-            }
-            let mut bound = Vec::with_capacity(names.len());
-            for slot in slots {
-                bound.extend(slot);
-            }
-            return call(function, bound.len(), bound.as_ptr());
         }
-    }
-    if signature.is_empty() || entry == 0 {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!("{name}() does not accept keyword arguments"),
-        );
-    }
+        owned.as_slice()
+    } else {
+        attached
+    };
     let args = if argc == 0 {
         Vec::new()
     } else {
@@ -3679,22 +3809,39 @@ pub(crate) fn call_kw(
     // missing-argument checks (`initialize_locals` in Python/ceval.c).
     let has_kwargs = signature.iter().any(|param| param.kind == ParamKind::KwArg);
     let mut extra_keywords: Vec<(String, i64)> = Vec::new();
+    let mut positional_only_keywords: Vec<String> = Vec::new();
+    let mut unexpected: Option<String> = None;
     for (keyword, argument) in &keywords {
         let mut matched = false;
         for (index, param) in signature.iter().enumerate() {
-            if param.kind != ParamKind::Positional && param.kind != ParamKind::KwOnly {
+            if param.name != *keyword {
                 continue;
             }
-            if param.name == *keyword {
-                if slots[index].is_some() {
-                    return exc::raise_with_message(
-                        TYPE_ERROR,
-                        &format!("{name}() got multiple values for argument '{keyword}'"),
-                    );
+            match param.kind {
+                // A keyword that names a positional-only parameter never binds
+                // it: CPython collects every such keyword and reports them
+                // together, in signature order. With `**kwargs` the name goes
+                // into the dict instead, exactly like any other unmatched
+                // keyword.
+                ParamKind::PosOnly => {
+                    if !has_kwargs {
+                        positional_only_keywords.push(keyword.clone());
+                    }
+                    matched = !has_kwargs;
+                    break;
                 }
-                slots[index] = Some(*argument);
-                matched = true;
-                break;
+                ParamKind::Positional | ParamKind::KwOnly => {
+                    if slots[index].is_some() {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!("{display}() got multiple values for argument '{keyword}'"),
+                        );
+                    }
+                    slots[index] = Some(*argument);
+                    matched = true;
+                    break;
+                }
+                ParamKind::VarArg | ParamKind::KwArg => {}
             }
         }
         if matched {
@@ -3704,33 +3851,31 @@ pub(crate) fn call_kw(
             extra_keywords.push((keyword.clone(), *argument));
             continue;
         }
-        // A keyword that names a positional-only parameter never binds it;
-        // CPython reports every such keyword at once.
-        if signature
-            .iter()
-            .any(|param| param.kind == ParamKind::PosOnly && param.name == *keyword)
-        {
-            let conflicts: Vec<&str> = signature
-                .iter()
-                .filter(|param| param.kind == ParamKind::PosOnly)
-                .filter(|param| {
-                    keywords
-                        .iter()
-                        .any(|(candidate, _)| *candidate == param.name)
-                })
-                .map(|param| param.name.as_str())
-                .collect();
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &format!(
-                    "{name}() got some positional-only arguments passed as keyword arguments: '{}'",
-                    conflicts.join(", ")
-                ),
-            );
+        if unexpected.is_none() {
+            unexpected = Some(keyword.clone());
         }
+    }
+    // A positional-only name passed by keyword wins over an unrelated
+    // unexpected keyword, whatever the call-site order.
+    if !positional_only_keywords.is_empty() {
+        let conflicts: Vec<&str> = signature
+            .iter()
+            .filter(|param| param.kind == ParamKind::PosOnly)
+            .filter(|param| positional_only_keywords.contains(&param.name))
+            .map(|param| param.name.as_str())
+            .collect();
         return exc::raise_with_message(
             TYPE_ERROR,
-            &format!("{name}() got an unexpected keyword argument '{keyword}'"),
+            &format!(
+                "{display}() got some positional-only arguments passed as keyword arguments: '{}'",
+                conflicts.join(", ")
+            ),
+        );
+    }
+    if let Some(keyword) = unexpected {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("{display}() got an unexpected keyword argument '{keyword}'"),
         );
     }
 
@@ -3754,7 +3899,7 @@ pub(crate) fn call_kw(
         return exc::raise_with_message(
             TYPE_ERROR,
             &too_many_positional_message(
-                &name,
+                &display,
                 positional_count,
                 defaults,
                 args.len(),
@@ -3770,7 +3915,7 @@ pub(crate) fn call_kw(
         .filter(|(index, _)| slots[*index].is_none())
         .map(|(_, param)| param.name.as_str())
         .collect();
-    if let Some(message) = missing_arguments_message(&name, "positional", &missing_positional) {
+    if let Some(message) = missing_arguments_message(&display, "positional", &missing_positional) {
         return exc::raise_with_message(TYPE_ERROR, &message);
     }
     let missing_keyword_only: Vec<&str> = signature
@@ -3783,7 +3928,9 @@ pub(crate) fn call_kw(
         .filter(|(index, _)| slots[*index].is_none())
         .map(|(_, param)| param.name.as_str())
         .collect();
-    if let Some(message) = missing_arguments_message(&name, "keyword-only", &missing_keyword_only) {
+    if let Some(message) =
+        missing_arguments_message(&display, "keyword-only", &missing_keyword_only)
+    {
         return exc::raise_with_message(TYPE_ERROR, &message);
     }
 
@@ -3822,7 +3969,7 @@ pub(crate) fn call_kw(
             None => {
                 return exc::raise_with_message(
                     TYPE_ERROR,
-                    &format!("{name}() missing required argument '{}'", param.name),
+                    &format!("{display}() missing required argument '{}'", param.name),
                 );
             }
         }
@@ -3863,6 +4010,11 @@ pub(crate) fn call_kw(
         }
         return call(function, full.len(), full.as_ptr());
     }
+    if entry == 0 {
+        // A registry-reconstructed function has no full-argv trampoline; the
+        // bound positional vector goes through its regular wrapper.
+        return call(function, full.len(), full.as_ptr());
+    }
     call_full_entry(entry, &full)
 }
 
@@ -3888,8 +4040,9 @@ pub(crate) fn call_full_entry(entry: usize, args: &[i64]) -> i64 {
 /// Resolves a name bound by an import that was deferred at compile time.
 ///
 /// The loader links every module that is part of the program, so a deferred
-/// import is served from the runtime module registry (`sys.modules`), never by
-/// compiling at runtime:
+/// import is served from the runtime module registry (`sys.modules`). A name
+/// that is not registered but names a source module on `sys.path` is handed to
+/// the import machinery, which materialises and executes it:
 ///
 /// - a module alias returns the module value;
 /// - `from pkg import sub` returns the registered submodule when it was
@@ -3898,8 +4051,9 @@ pub(crate) fn call_full_entry(entry: usize, args: &[i64]) -> i64 {
 ///   chains (`from pkg import sub.value`);
 /// - a compiled extension named by `path` materialises its module value, and
 ///   `from ext import member` reads the extension attribute lazily;
-/// - a module that is not registered raises `ModuleNotFoundError` carrying the
-///   exact name, while a member an existing module does not provide raises
+/// - a module that neither the registry nor the search roots provide raises
+///   `ModuleNotFoundError` carrying the exact name, while a member an existing
+///   module does not provide raises
 ///   `ImportError` (`cannot import name '<member>' from '<module>'`), so
 ///   `except ImportError` handlers run with CPython's error taxonomy. A
 ///   parent that never published `__name__` is still initializing, so the
@@ -3925,11 +4079,37 @@ pub(crate) fn deferred_import(module: &str, member: Option<&str>, path: Option<&
         };
     }
     let Some(member) = member else {
-        return match modules::registry_lookup(module) {
-            Some(value) => value,
-            None => module_not_found(module),
-        };
+        if let Some(value) = modules::registry_lookup(module) {
+            return value;
+        }
+        // A module that is not part of the linked program may still be a
+        // source file on `sys.path` (the Tools/cases_generator helpers are
+        // imported this way). Let the import machinery find, materialise and
+        // execute it; a name nobody can satisfy still raises
+        // `ModuleNotFoundError` with the exact requested name.
+        let name_value = value::str_alloc(module.to_string());
+        let roots = crate::heap::root_values(&[name_value]);
+        let imported = modules::importlib::call("import_module", &[name_value]);
+        crate::heap::release_roots(roots);
+        if exc::pending() {
+            return NONE;
+        }
+        return modules::registry_lookup(module).unwrap_or(imported);
     };
+    // `from <module> import <member>`: a base module the program did not link
+    // may still be a source file on `sys.path` (the Tools helpers imported
+    // below `test_tools.imports_under_tool`). Import it first so its members
+    // are real bindings; a name the machinery cannot find reports the usual
+    // `ModuleNotFoundError`.
+    if modules::registry_lookup(module).is_none() && stdlib::module(module).is_none() {
+        let name_value = value::str_alloc(module.to_string());
+        let roots = crate::heap::root_values(&[name_value]);
+        let _ = modules::importlib::call("import_module", &[name_value]);
+        crate::heap::release_roots(roots);
+        if exc::pending() {
+            return NONE;
+        }
+    }
     // Walk the member chain one component at a time: each leading component
     // that names a registered module becomes the new receiver, so
     // `from pkg import sub` and `from pkg import sub.value` share one path.
@@ -4163,31 +4343,6 @@ fn instantiate_exception_kw(tag: u32, args: &[i64], keywords: &[(String, i64)]) 
     // the class-specific keyword set (`AttributeError(name=...)`,
     // `SyntaxError(filename=...)`, ...), exactly like `BaseException_new`.
     exc::exception_value_from_call(tag, args, keywords)
-}
-
-/// Builds the native payload for a user-defined exception class.
-///
-/// Unlike the built-in exception constructors this accepts any argument count
-/// (matching a Python class deriving from `BaseException`): every rendered
-/// argument becomes an `args` element and the first one is the message.
-fn derived_exception_payload(tag: u32, argc: usize, argv: *const i64) -> i64 {
-    if argc == 0 || argv.is_null() {
-        return exc::exception_value(tag, "", Vec::new());
-    }
-    if argc > isize::MAX as usize / std::mem::size_of::<i64>() {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            "exception instantiation has too many arguments",
-        );
-    }
-    // SAFETY: ABI contract: `argv` points at `argc` readable values.
-    let values = unsafe { std::slice::from_raw_parts(argv, argc) };
-    // An OSError subclass parses the same member positions as `OSError` but
-    // keeps its own identity (no errno-to-subclass mapping).
-    if exc::is_os_error_tag(tag) {
-        return exc::os_error_from_subclass_call(tag, values);
-    }
-    exc::exception_value_from_call(tag, values, &[])
 }
 
 /// Constructs a TypedDict class call. TypedDict classes are annotation-only
@@ -5064,10 +5219,23 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     // `raise MyError('x')`, `type(e) is MyError`, `isinstance(e, MyError)` and
     // the native `except ValueError:` ancestry all hold.
     if let Some(tag) = value::exception_tag_of_derived_class(class) {
+        let call_args: &[i64] = if argc == 0 {
+            &[]
+        } else {
+            // SAFETY: checked above for NULL; caller contract.
+            unsafe { std::slice::from_raw_parts(argv, argc) }
+        };
+        // `type.__call__` runs a compiled `__new__` before the native payload
+        // exists: a subclass may build itself (for example through
+        // `super().__new__(cls, *args)`), and `__init__` then runs on the
+        // returned instance inside `call_user_new`.
+        if let Some(result) = call_user_new(class, call_args, &[]) {
+            return result;
+        }
         // User exception classes accept any number of constructor arguments;
-        // the native payload records the rendered `args` and the first one as
-        // the message, while a user `__init__` (below) sees the values.
-        let plain = derived_exception_payload(tag, argc, argv);
+        // the subclass-aware payload keeps the group/OSError parsing and the
+        // class identity, while a user `__init__` (below) sees the values.
+        let plain = exc::exception_value_from_subclass_call(class, tag, call_args, &[]);
         if exc::pending() {
             return NONE;
         }
@@ -5081,12 +5249,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         if let Some((kind, init)) = value::class_member(class, "__init__") {
             if !value::function_signature(init).is_empty() && value::function_full_entry(init) != 0
             {
-                let args = if argc == 0 {
-                    Vec::new()
-                } else {
-                    // SAFETY: checked above; caller contract.
-                    unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
-                };
+                let args = call_args.to_vec();
                 let _ =
                     methods::call_user_method(instance, class, kind, init, "__init__", &args, &[]);
                 return if exc::pending() { NONE } else { instance };
@@ -5236,6 +5399,12 @@ fn type_three_arg(name: i64, bases: i64, namespace: i64) -> i64 {
     type_new_impl(NONE, name, bases, namespace, true, false, &[])
 }
 
+/// CPython's `type_call` arity diagnostic. Unlike the generic builtin arity
+/// helper it carries no "N given" suffix.
+fn type_arity_error() -> i64 {
+    exc::raise_with_message(TYPE_ERROR, "type() takes 1 or 3 arguments")
+}
+
 /// `type(name, bases, namespace, **kwds)`: CPython forwards the class-header
 /// keywords to the metaclass selected from `bases`, so
 /// `EnumType.__new__(..., boundary=..., _simple=...)` sees them. Like the
@@ -5259,11 +5428,11 @@ fn type_build_kw(argc: usize, argv: *const i64, keywords: &[(String, i64)]) -> i
 /// Keyword form of `type(...)` over a decoded argument slice, shared by the
 /// builtin value path and the `builtins` module dispatcher.
 pub(crate) fn type_build_keywords(args: &[i64], keywords: &[(String, i64)]) -> i64 {
-    if args.len() == 1 {
-        return exc::raise_with_message(TYPE_ERROR, "type() takes no keyword arguments");
-    }
+    // `type(x, **kwds)` cannot use the one-argument form, and CPython reports
+    // the ordinary arity error rather than a keyword-specific one. A
+    // three-argument call forwards the keywords to the metaclass.
     if args.len() != 3 {
-        return builtin_arity_error("type", "1 or 3", args.len());
+        return type_arity_error();
     }
     type_three_arg_kw(args[0], args[1], args[2], keywords)
 }
@@ -5526,6 +5695,54 @@ fn insert_namespace_pair(namespace: i64, name: &str, item: i64) {
     crate::heap::release_roots(roots);
 }
 
+/// CPython's attribute surface of `object`, which every builtin type inherits.
+///
+/// Used for builtin receivers whose type has no method table in Hydro yet
+/// (`NoneType`, `NotImplementedType`). Kept in one place so the core builtin
+/// and the `builtins` module dispatcher agree.
+pub(crate) const OBJECT_PROTOCOL_NAMES: &[&str] = &[
+    "__class__",
+    "__delattr__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__le__",
+    "__lt__",
+    "__ne__",
+    "__new__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+];
+
+/// Whether a builtin receiver's type inherits the object protocol but adds no
+/// method table of its own.
+///
+/// `NoneType` (and the other truth-tested singleton types) also defines
+/// `__bool__`, which `dir()` reports alongside the inherited names.
+fn builtin_scalar_dir_names(type_name: &str, names: &mut Vec<String>) -> bool {
+    match type_name {
+        "NoneType" | "NotImplementedType" => {
+            names.extend(OBJECT_PROTOCOL_NAMES.iter().map(|name| (*name).to_string()));
+            names.push("__bool__".to_string());
+            true
+        }
+        _ => false,
+    }
+}
+
 /// `dir(object)`: sorted attribute names of a module, class or instance.
 ///
 /// Builtin values (lists, strings, integers, ...) are not class instances, so
@@ -5627,7 +5844,7 @@ fn dir_value(object: i64) -> i64 {
                 .into_iter()
                 .map(|(name, _)| name),
         );
-    } else {
+    } else if !builtin_scalar_dir_names(value::type_name(object), &mut names) {
         return exc::raise_with_message(
             NOT_IMPLEMENTED_ERROR,
             &format!(
@@ -7073,7 +7290,7 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         Builtin::Type => match args {
             [value] => value::type_reference(*value),
             [name, bases, namespace] => type_three_arg(*name, *bases, *namespace),
-            _ => builtin_arity_error("type", "1 or 3", argc),
+            _ => type_arity_error(),
         },
         Builtin::Super => match args {
             [class, object] => super_two_arg(*class, *object),
@@ -7175,15 +7392,23 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         },
         // `globals()` carries the module name as its hidden trailing argument
         // (see the frontend call lowering). A first-class `globals` value has
-        // no module context, so it fails loudly instead of returning a fake
-        // empty namespace.
+        // no compiled-in module, so recover the owning module from the
+        // innermost running frame, exactly like CPython's frame-based lookup.
         Builtin::Globals => match args {
             [module] => globals_builtin(*module),
-            [] => exc::raise_with_message(
-                RUNTIME_ERROR,
-                "globals() has no module context when called through a first-class value; \
-                 call globals() directly",
-            ),
+            [] => {
+                // The innermost activation with a module key is the frame
+                // CPython would read `f_globals` from; an ABI-only frame
+                // carries none, so skip past it.
+                match (0..exc::frame_depth()).find_map(exc::frame_module_at) {
+                    Some(module) => globals::view(&module),
+                    None => exc::raise_with_message(
+                        RUNTIME_ERROR,
+                        "globals() has no module context when called through a first-class value; \
+                         call globals() directly",
+                    ),
+                }
+            }
             _ => builtin_arity_error("globals", "no", argc),
         },
         // Direct `locals()` is materialised by codegen from the live local
@@ -9402,6 +9627,160 @@ mod tests {
             pending_message(),
             "f() takes from 2 to 3 positional arguments but 4 positional arguments \
              (and 2 keyword-only arguments) were given"
+        );
+    }
+
+    #[test]
+    fn keyword_binder_uses_the_plain_function_name() {
+        // CPython names the function, not its `Class.method` qualname, and
+        // reports positional-only conflicts in signature order whatever the
+        // call-site order.
+        exc::init();
+        let function = signature_function(
+            "Example.f",
+            params(&[("a", ParamKind::PosOnly), ("b", ParamKind::PosOnly)]),
+        );
+        let pairs = [string("b"), int(1), string("a"), int(2)];
+        let _ = call_kw(function, 0, std::ptr::null(), 2, pairs.as_ptr());
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "f() got some positional-only arguments passed as keyword arguments: 'a, b'"
+        );
+    }
+
+    #[test]
+    fn keyword_binder_prefers_positional_only_conflicts_over_unknown_names() {
+        exc::init();
+        let function = signature_function(
+            "f",
+            params(&[("a", ParamKind::PosOnly), ("b", ParamKind::Positional)]),
+        );
+        let pairs = [string("x"), int(3), string("a"), int(1)];
+        let _ = call_kw(function, 0, std::ptr::null(), 2, pairs.as_ptr());
+        assert_eq!(
+            pending_message(),
+            "f() got some positional-only arguments passed as keyword arguments: 'a'"
+        );
+
+        // Without a positional-only conflict the first unknown name is
+        // reported, exactly like CPython.
+        exc::init();
+        let pairs = [string("x"), int(3)];
+        let _ = call_kw(function, 0, std::ptr::null(), 1, pairs.as_ptr());
+        assert_eq!(
+            pending_message(),
+            "f() got an unexpected keyword argument 'x'"
+        );
+    }
+
+    #[test]
+    fn keyword_binder_synthesizes_names_without_a_signature() {
+        // A registry-reconstructed function has no full signature but keeps
+        // its user-visible positional names; keyword binding must use them.
+        exc::init();
+        let function =
+            value::function_new(first_argument as *const () as usize, 2, "f".to_string());
+        value::function_set_params(function, vec!["a".to_string(), "b".to_string()]);
+        let args = [int(1)];
+        let pairs = [string("b"), int(2)];
+        let result = call_kw(function, 1, args.as_ptr(), 1, pairs.as_ptr());
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(result, int(1));
+
+        exc::init();
+        let function = value::function_new(
+            first_argument as *const () as usize,
+            2,
+            "Example.f".to_string(),
+        );
+        value::function_set_params(function, vec!["a".to_string(), "b".to_string()]);
+        let pairs = [string("x"), int(2)];
+        let _ = call_kw(function, 0, std::ptr::null(), 1, pairs.as_ptr());
+        assert_eq!(
+            pending_message(),
+            "f() got an unexpected keyword argument 'x'"
+        );
+    }
+
+    #[test]
+    fn keyword_binder_recovers_a_reconstructed_function_signature() {
+        // A serialized function keeps only its wrapper entry, arity and name.
+        // A live prototype with the same entry describes the same code, so the
+        // binder recovers the declared kinds instead of rejecting keywords.
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let prototype = signature_function(
+            "recovered_f",
+            params(&[("a", ParamKind::PosOnly), ("b", ParamKind::Positional)]),
+        );
+        globals::set("metadata_recovery_test", "recovered_f", prototype);
+        let reconstructed = value::function_new(
+            first_argument as *const () as usize,
+            0,
+            "recovered_f".to_string(),
+        );
+        let pairs = [string("a"), int(1)];
+        let _ = call_kw(reconstructed, 0, std::ptr::null(), 1, pairs.as_ptr());
+        assert_eq!(
+            pending_message(),
+            "recovered_f() got some positional-only arguments passed as keyword arguments: 'a'"
+        );
+        globals::remove("metadata_recovery_test", "recovered_f");
+    }
+
+    #[test]
+    fn closure_keyword_binder_binds_parameter_kinds() {
+        // Closures carry captured values in leading defaulted slots; their
+        // declared parameter kinds still drive keyword binding.
+        let closure = |signature: Vec<value::ParamMeta>| {
+            let function = value::closure_new_with_flags(
+                first_argument as *const () as usize,
+                0,
+                "g".to_string(),
+                vec![int(9)],
+                0,
+            );
+            value::function_set_signature(function, signature);
+            value::function_set_params(function, vec!["b".to_string()]);
+            value::function_set_full_entry(function, first_argument as *const () as usize);
+            function
+        };
+        let signature = || {
+            vec![
+                value::ParamMeta {
+                    name: "\u{0}capture0".to_string(),
+                    kind: ParamKind::KwOnly,
+                    default: Some(int(9)),
+                },
+                value::ParamMeta {
+                    name: "a".to_string(),
+                    kind: ParamKind::PosOnly,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "b".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+            ]
+        };
+
+        exc::init();
+        let function = closure(signature());
+        let args = [int(1)];
+        let pairs = [string("b"), int(2)];
+        let result = call_kw(function, 1, args.as_ptr(), 1, pairs.as_ptr());
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(result, int(9), "the capture stays in the leading slot");
+
+        exc::init();
+        let function = closure(signature());
+        let pairs = [string("a"), int(1)];
+        let _ = call_kw(function, 0, std::ptr::null(), 1, pairs.as_ptr());
+        assert_eq!(
+            pending_message(),
+            "g() got some positional-only arguments passed as keyword arguments: 'a'"
         );
     }
 
@@ -12032,7 +12411,7 @@ mod tests {
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
         assert_eq!(
             pending_message(),
-            "pair() missing required positional argument 'left'"
+            "pair() missing 1 required positional argument: 'left'"
         );
         exc::init();
 
@@ -12185,6 +12564,49 @@ mod tests {
         assert_eq!(
             pending_message(),
             "ord() expected string of length 1, but int found"
+        );
+    }
+
+    #[test]
+    fn ord_accepts_one_byte_bytes_and_bytearray() {
+        // CPython's `ord` also accepts a one-byte `bytes`/`bytearray` and
+        // returns the unsigned byte value.
+        exc::init();
+        for (byte, expected) in [(b' ', 32), (b'A', 65), (0x80, 128), (0xFF, 255)] {
+            let bytes = value::bytes_new(vec![byte]);
+            assert_eq!(
+                value::as_integer(builtin_call(Builtin::Ord, &[bytes])),
+                Some(expected)
+            );
+            let array = value::bytearray_new(vec![byte]);
+            assert_eq!(
+                value::as_integer(builtin_call(Builtin::Ord, &[array])),
+                Some(expected)
+            );
+        }
+        assert!(!exc::pending());
+
+        // A bytes value of another length reports the character error, not a
+        // type error.
+        exc::init();
+        assert_eq!(
+            builtin_call(Builtin::Ord, &[value::bytes_new(Vec::new())]),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "ord() expected a character, but string of length 0 found"
+        );
+
+        exc::init();
+        assert_eq!(
+            builtin_call(Builtin::Ord, &[value::bytes_new(vec![b'a', b'b'])]),
+            NONE
+        );
+        assert_eq!(
+            pending_message(),
+            "ord() expected a character, but string of length 2 found"
         );
     }
 
@@ -12565,6 +12987,52 @@ mod tests {
         crate::exc::clear();
     }
 
+    /// `print` without `file=` must follow a rebound `sys.stdout`
+    /// (`contextlib.redirect_stdout`, `test.support.captured_stdout`) instead
+    /// of writing straight to the native descriptor.
+    #[test]
+    fn print_writes_to_the_current_sys_stdout() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        globals::reset();
+        SINK.with(|sink| *sink.borrow_mut() = (String::new(), 0));
+        let sink = sink_instance();
+        globals::set_attribute_override("sys", "stdout", sink);
+
+        let args = [string("hello"), int(7)];
+        assert_eq!(builtin_call(Builtin::Print, &args), NONE);
+        assert!(!exc::pending());
+        SINK.with(|sink| {
+            let state = sink.borrow();
+            assert_eq!(state.0, "hello 7\n");
+            // The positional form does not flush a rebound stream.
+            assert_eq!(state.1, 0);
+        });
+
+        // The keyword form uses the same default target and forwards an
+        // explicit flush.
+        SINK.with(|sink| *sink.borrow_mut() = (String::new(), 0));
+        let print_function = value::builtin_function_new(Builtin::Print);
+        let keywords = [string("sep"), string("-"), string("flush"), TRUE];
+        let result = call_kw(
+            print_function,
+            args.len(),
+            args.as_ptr(),
+            2,
+            keywords.as_ptr(),
+        );
+        assert_eq!(result, NONE);
+        assert!(!exc::pending());
+        SINK.with(|sink| {
+            let state = sink.borrow();
+            assert_eq!(state.0, "hello-7\n");
+            assert_eq!(state.1, 1);
+        });
+
+        globals::reset();
+        exc::init();
+    }
+
     #[test]
     fn globals_view_reads_the_store_and_publishes_dynamic_writes() {
         // The global store is process-wide: hold the runtime-state lock while
@@ -12629,6 +13097,23 @@ mod tests {
         assert!(names
             .iter()
             .any(|name| value::as_str(*name) == Some("method")));
+
+        // `dir(None)` reports NoneType's object-protocol surface instead of
+        // raising NotImplementedError.
+        let names = builtin_call(Builtin::Dir, &[NONE]);
+        assert!(!exc::pending());
+        let names = value::as_list(names).expect("dir() returns a list");
+        for expected in ["__bool__", "__class__", "__subclasshook__"] {
+            assert!(
+                names
+                    .iter()
+                    .any(|name| value::as_str(*name) == Some(expected)),
+                "dir(None) lacks {expected}"
+            );
+        }
+        assert!(!names
+            .iter()
+            .any(|name| value::as_str(*name) == Some("__dict__")));
 
         // `builtins.__dict__` carries the actual builtin values, including
         // the ones without a central spec entry.

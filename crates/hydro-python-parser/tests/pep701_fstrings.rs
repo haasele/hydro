@@ -283,3 +283,168 @@ fn debug_expression_preserves_tab_whitespace() {
         "expected the tab to be part of the debug text: {joined:?}"
     );
 }
+
+/// CPython-compatible f-string diagnostics (test_fstring's error cases).
+#[test]
+fn cpython_fstring_diagnostics() {
+    let cases: &[(&str, &str)] = &[
+        // Delimiter balance inside replacement fields.
+        (r"f'{)'", "f-string: unmatched ')'"),
+        (r"f'{)#}'", "f-string: unmatched ')'"),
+        (r"f'{]}'", "f-string: unmatched ']'"),
+        (
+            r"f'{(}'",
+            "closing parenthesis '}' does not match opening parenthesis '('",
+        ),
+        (
+            r"f'{a[4)}'",
+            "closing parenthesis ')' does not match opening parenthesis '['",
+        ),
+        (
+            r"f'{a(4]}'",
+            "closing parenthesis ']' does not match opening parenthesis '('",
+        ),
+        (
+            r"f'{a[4}'",
+            "closing parenthesis '}' does not match opening parenthesis '['",
+        ),
+        // Unterminated replacement fields and format specs.
+        (r"f'{x'", "f-string: expecting '}'"),
+        (r"f'{1!s'", "f-string: expecting '}'"),
+        (r"f'{1:'", "f-string: expecting '}', or format specs"),
+        (r"f'{3!s:'", "f-string: expecting '}', or format specs"),
+        (r"f'''{1:'''", "f-string: expecting '}', or format specs"),
+        // Malformed replacement-field expressions.
+        (r"f'{1;'", "f-string: expecting '=', or '!', or ':', or '}'"),
+        (
+            r"f'{1;}'",
+            "f-string: expecting '=', or '!', or ':', or '}'",
+        ),
+        (
+            r"f'{a $ b}'",
+            "f-string: expecting '=', or '!', or ':', or '}'",
+        ),
+        (
+            r"f'{;'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (
+            r"f'{,}'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (
+            r"f'{.}'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (
+            r"f'{3:{{>10}'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (
+            r"f'{lambda x:x}'",
+            "f-string: lambda expressions are not allowed without parentheses",
+        ),
+        (
+            r"f'{1, lambda:x}'",
+            "f-string: lambda expressions are not allowed without parentheses",
+        ),
+        (
+            r"f'{+ lambda:None}'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (r"f'{*a}'", "can't use starred expression here"),
+        (
+            r"f'{**a}'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (
+            r"f'{\}'",
+            "unexpected character after line continuation character",
+        ),
+        // An earlier field does not change the later one's diagnostic.
+        (
+            r"f'{1=}{1;'",
+            "f-string: expecting '=', or '!', or ':', or '}'",
+        ),
+        (
+            r"f'{1=}{;'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        // Literal and format-spec diagnostics.
+        (
+            "f'{1:d\n}'",
+            "newlines are not allowed in format specifiers",
+        ),
+        (r"f'{{}'", "f-string: single '}' is not allowed"),
+        (r"f'{3:}}>10}'", "f-string: single '}' is not allowed"),
+        ("f'''{\u{a0}}'''", "invalid non-printable character U+00A0"),
+        (r"f'\N'", "malformed \\N character escape"),
+        (r"f'\N{'", "malformed \\N character escape"),
+        (r"f'\N{NOT A NAME}'", "unknown Unicode character name"),
+    ];
+    for (source, expected) in cases {
+        let Err(error) = Expr::parse(source, "<test>") else {
+            panic!("expected {source:?} to be rejected");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains(expected),
+            "expected {expected:?} for {source:?}, got {message:?}"
+        );
+    }
+}
+
+/// PEP 701 quote reuse must keep working: the closing quote of a nested string
+/// is only the enclosing literal's delimiter when the nested literal cannot be
+/// terminated.
+#[test]
+fn nested_string_may_reuse_enclosing_quote() {
+    for source in [
+        r"f'{'a'}'",
+        r"f'{'a'+'b'}'",
+        r"f'''{'''x'''}'''",
+        r"f'{f'{1}'}'",
+    ] {
+        let _ = parse_expr(source);
+    }
+}
+
+/// Format-spec literal text is escape-decoded for non-raw f-strings and kept
+/// verbatim for raw ones (test_fstring.test_raw_fstring_format_spec and
+/// test_custom_format_specifier).
+#[test]
+fn format_spec_text_decodes_escapes_unless_raw() {
+    fn spec_constant(source: &str) -> String {
+        let expr = parse_expr(source);
+        let Expr::JoinedStr(joined) = expr else {
+            panic!("expected JoinedStr for {source:?}");
+        };
+        let value = joined
+            .values
+            .iter()
+            .find_map(|value| match value {
+                Expr::FormattedValue(value) => Some(value),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no interpolation in {source:?}"));
+        let Expr::JoinedStr(spec) = value
+            .format_spec
+            .as_ref()
+            .unwrap_or_else(|| panic!("no format spec in {source:?}"))
+            .as_ref()
+        else {
+            panic!("expected JoinedStr format spec in {source:?}");
+        };
+        match spec.values.first() {
+            Some(Expr::Constant(constant)) => match &constant.value {
+                ast::Constant::Str(text) => text.clone(),
+                other => panic!("unexpected constant {other:?} in {source:?}"),
+            },
+            other => panic!("unexpected format spec value {other:?} in {source:?}"),
+        }
+    }
+
+    assert_eq!(spec_constant(r"f'{x:\n}'"), "\n");
+    assert_eq!(spec_constant(r"f'{x:\x41}'"), "A");
+    assert_eq!(spec_constant(r"rf'{x:\n}'"), "\\n");
+}

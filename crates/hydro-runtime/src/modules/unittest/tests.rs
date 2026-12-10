@@ -519,3 +519,56 @@ fn unittest_test_suite_container_and_run() {
     heap::release_roots(run_roots);
     assert_eq!(exc::pending_tag(), ATTRIBUTE_ERROR as i64);
 }
+
+#[test]
+fn module_level_skip_becomes_a_skipped_test() {
+    let _guard = serial();
+    reset();
+    exc::init();
+    let suite = make_skipped_module_test(
+        "test.test_clinic",
+        "clinic directory could not be found",
+    );
+    assert!(
+        !exc::pending(),
+        "{}",
+        value::to_string(exc::pending_value())
+    );
+    let tests = value::instance_attr(suite, "_tests")
+        .and_then(value::as_list)
+        .expect("suite tests");
+    assert_eq!(tests.len(), 1);
+    let instance = tests[0];
+    let class = value::as_instance(instance).expect("test instance").class;
+    assert_eq!(class_name(class), "ModuleSkipped");
+    let method = value::class_lookup(class, "test.test_clinic").expect("skipped method");
+    let function = match method {
+        value::ClassEntry::Method(_, function) => function,
+        value::ClassEntry::Attr(function) => function,
+    };
+    assert!(attr_truthy(function, "__unittest_skip__"));
+    assert_eq!(
+        function_attr_text(function, "__unittest_skip_why__").as_deref(),
+        Some("clinic directory could not be found")
+    );
+    reset();
+}
+
+#[test]
+fn import_failures_are_not_reported_as_skips() {
+    let _guard = serial();
+    reset();
+    exc::init();
+    let loader = value::instance_new(test_loader_class());
+    let error = exc::exception_value(crate::exc::IMPORT_ERROR, "boom", vec!["boom".to_string()]);
+    let suite = import_failure_suite(loader, "broken_module", error);
+    assert!(!exc::pending());
+    let tests = value::instance_attr(suite, "_tests")
+        .and_then(value::as_list)
+        .expect("suite tests");
+    let class = value::as_instance(tests[0])
+        .map(|state| state.class)
+        .expect("failed-test instance");
+    assert_eq!(class_name(class), "_FailedTest");
+    reset();
+}

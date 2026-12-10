@@ -109,6 +109,17 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         },
     ),
     (
+        "StringIO.truncate",
+        stdlib::FunctionSpec {
+            name: "StringIO.truncate",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::Int,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
         "StringIO.seek",
         stdlib::FunctionSpec {
             name: "StringIO.seek",

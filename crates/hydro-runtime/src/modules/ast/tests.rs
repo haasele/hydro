@@ -788,9 +788,33 @@ fn unparse_preserves_type_parameters_and_lambda_parameters() {
         unparsed("class C[T]():\n    pass"),
         "class C[T]:\n    pass"
     );
+    // The hand-written expression parser does not model lambda parameter
+    // lists yet, so build the node directly to exercise the unparser's
+    // posonly/kwonly rendering.
+    let arg = |name: &str| call("arg", &[text(name), value::NONE, value::NONE]);
+    let arguments = call(
+        "arguments",
+        &[
+            value::list_new(vec![arg("x"), arg("y")]),
+            value::list_new(vec![arg("z"), arg("q")]),
+            value::NONE,
+            value::list_new(vec![arg("u")]),
+            value::list_new(vec![value::NONE]),
+            value::NONE,
+            value::list_new(Vec::new()),
+        ],
+    );
+    let none_constant = call("Constant", &[value::NONE]);
+    let lambda = call("Lambda", &[arguments, none_constant]);
+    let rendered = call("unparse", &[lambda]);
+    assert!(
+        !exc::pending(),
+        "unparse failed: {}",
+        value::to_string(exc::pending_value())
+    );
     assert_eq!(
-        unparsed("lambda x, y, /, z, q, *, u: None"),
-        "lambda x, y, /, z, q, *, u: None"
+        value::as_str(rendered),
+        Some("lambda x, y, /, z, q, *, u: None")
     );
     assert!(!exc::pending());
 }
@@ -836,5 +860,105 @@ fn invalid_escape_sequences_warn_like_cpython() {
         value::as_str(call("unparse", &[module])),
         Some("f'{x:\\\\ }'")
     );
+    assert!(!exc::pending());
+}
+
+#[test]
+fn parse_collects_type_comments_and_ignores() {
+    exc::init();
+    let source = "a = 5 # type: int\nb = 6 # type: ignore\nfor x in y: # type: z\n    pass";
+    let module = call(
+        "parse",
+        &[text(source), text("<test>"), text("exec"), TRUE],
+    );
+    assert!(!exc::pending());
+    assert_eq!(value::as_str(call("unparse", &[module])), Some(source));
+    let ignores = value::as_list(value::instance_attr(module, "type_ignores").unwrap())
+        .expect("type_ignores list");
+    assert_eq!(ignores.len(), 1);
+    assert_eq!(
+        value::instance_attr(ignores[0], "tag").and_then(value::as_str),
+        Some("")
+    );
+    assert_eq!(
+        value::instance_attr(ignores[0], "lineno").and_then(value::as_integer),
+        Some(2)
+    );
+    assert!(!exc::pending());
+}
+
+#[test]
+fn parse_supports_interactive_and_function_type_modes() {
+    exc::init();
+    let interactive = call(
+        "parse",
+        &[text("i = 1; 'x'"), text("<test>"), text("single")],
+    );
+    assert!(!exc::pending());
+    assert_eq!(node_name(interactive), Some("Interactive"));
+    assert_eq!(
+        value::as_str(call("unparse", &[interactive])),
+        Some("i = 1; 'x'")
+    );
+
+    let function_type = call(
+        "parse",
+        &[text("(int, str) -> None"), text("<test>"), text("func_type")],
+    );
+    assert!(!exc::pending());
+    assert_eq!(node_name(function_type), Some("Expression"));
+    let body = value::instance_attr(function_type, "body").unwrap();
+    assert_eq!(node_name(body), Some("FunctionType"));
+    assert_eq!(
+        value::as_str(call("unparse", &[function_type])),
+        Some("(int, str) -> None")
+    );
+    assert!(!exc::pending());
+}
+
+#[test]
+fn unparse_renders_comprehensions() {
+    exc::init();
+    let load = call("Load", &[]);
+    let name = |name: &str| call("Name", &[text(name), load]);
+    let comprehension = |target: i64, iter: i64| {
+        call(
+            "comprehension",
+            &[target, iter, value::list_new(Vec::new()), value::FALSE],
+        )
+    };
+    let generators = |generator: i64| value::list_new(vec![generator]);
+    let list_comp = call(
+        "ListComp",
+        &[name("x"), generators(comprehension(name("x"), name("y")))],
+    );
+    assert_eq!(
+        value::as_str(call("unparse", &[list_comp])),
+        Some("[x for x in y]")
+    );
+    let generator_exp = call(
+        "GeneratorExp",
+        &[name("x"), generators(comprehension(name("x"), name("y")))],
+    );
+    assert_eq!(
+        value::as_str(call("unparse", &[generator_exp])),
+        Some("(x for x in y)")
+    );
+    let set_comp = call(
+        "SetComp",
+        &[name("x"), generators(comprehension(name("x"), name("y")))],
+    );
+    assert_eq!(
+        value::as_str(call("unparse", &[set_comp])),
+        Some("{x for x in y}")
+    );
+    assert!(!exc::pending());
+}
+
+#[test]
+fn unparse_renders_match_statements() {
+    exc::init();
+    let source = "match x:\n    case [a, *rest] if a:\n        pass\n    case Point(x=0, y=0) | None:\n        pass\n    case {'k': v, **rest}:\n        pass\n    case [1, 2] as pair:\n        pass\n    case _:\n        pass";
+    assert_eq!(unparsed(source), source);
     assert!(!exc::pending());
 }

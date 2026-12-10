@@ -777,8 +777,9 @@ module builtins
   fn issubclass min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn open min=1 max=8 ret=Any params=["file", "mode", "buffering", "encoding", "errors", "newline", "closefd", "opener"] dynamic_keywords=false
   fn __object_new__ min=0 max=1 ret=Any params=[] dynamic_keywords=false
-  fn __object_init__ min=0 max=1 ret=None params=[] dynamic_keywords=false
+  fn __object_init__ min=0 max=18446744073709551615 ret=None params=[] dynamic_keywords=false
   fn __exception_init__ min=0 max=18446744073709551615 ret=None params=[] dynamic_keywords=false
+  fn __exception_new__ min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
   fn __object_str__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn __object_repr__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn __object_format__ min=1 max=2 ret=Str params=[] dynamic_keywords=false
@@ -803,7 +804,6 @@ module builtins
   const BrokenPipeError ty=Any
   const BufferError ty=Any
   const BytesWarning ty=Any
-  const CancelledError ty=Any
   const ChildProcessError ty=Any
   const ConnectionAbortedError ty=Any
   const ConnectionError ty=Any
@@ -844,7 +844,6 @@ module builtins
   const ResourceWarning ty=Any
   const RuntimeError ty=Any
   const RuntimeWarning ty=Any
-  const Skipped ty=Any
   const StopAsyncIteration ty=Any
   const StopIteration ty=Any
   const SyntaxError ty=Any
@@ -862,7 +861,6 @@ module builtins
   const UserWarning ty=Any
   const ValueError ty=Any
   const Warning ty=Any
-  const XFailed ty=Any
   const ZeroDivisionError ty=Any
   const None ty=None
   const True ty=Bool
@@ -1786,6 +1784,9 @@ module argparse
   fn _ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn Action.__repr__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn handle.add_argument min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn handle.add_parser min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn handle.add_argument_group min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn handle.add_mutually_exclusive_group min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
   fn Namespace.__eq__ min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn Namespace.__ne__ min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn Namespace.__contains__ min=2 max=2 ret=Bool params=[] dynamic_keywords=false
@@ -6681,3 +6682,26 @@ module _hydro_sidecar
   fn alive min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   const PROTOCOL_VERSION ty=Int
   const MAX_FRAME ty=Int
+module _testcapi
+  fn config_get min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn pyobject_vectorcall min=3 max=3 ret=Any params=[] dynamic_keywords=false
+  fn remove_mem_hooks min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn set_nomemory min=1 max=2 ret=None params=[] dynamic_keywords=false
+  fn run_in_subinterp min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  const WITH_PYMALLOC ty=Bool
+  const WITH_MIMALLOC ty=Bool
+  const UCHAR_MAX ty=Int
+  const SHRT_MIN ty=Int
+  const SHRT_MAX ty=Int
+  const USHRT_MAX ty=Int
+  const INT_MIN ty=Int
+  const INT_MAX ty=Int
+  const UINT_MAX ty=Int
+  const LONG_MIN ty=Int
+  const LONG_MAX ty=Int
+  const ULONG_MAX ty=Int
+  const LLONG_MIN ty=Int
+  const LLONG_MAX ty=Int
+  const ULLONG_MAX ty=Int
+  const PY_SSIZE_T_MIN ty=Int
+  const PY_SSIZE_T_MAX ty=Int

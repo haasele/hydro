@@ -3,9 +3,11 @@
 # The public wrapper is the CPython 3.14 API.  It consumes the raw table
 # hierarchy produced by Hydro's pure-Python ``_symtable`` scanner instead of
 # CPython's parser-backed builtin.  The adaptations are the memo cache in
-# ``SymbolTableFactory`` (a plain dict instead of a
-# ``weakref.WeakValueDictionary``, which Hydro does not provide) and an
-# explicit flag-name table instead of inspecting ``globals()``.
+# ``SymbolTableFactory`` (a plain table-id-keyed dict instead of a
+# ``weakref.WeakValueDictionary``, which Hydro does not provide), an
+# explicit flag-name table instead of inspecting ``globals()``, and a CLI
+# that derives type names from the raw constants and writes through
+# ``sys.stdout`` so redirected output is captured.
 # Copyright (c) 2001 Python Software Foundation; All Rights Reserved.
 # Licensed under the PSF License Version 2 -- see stdlib/LICENSE.
 
@@ -59,7 +61,13 @@ class SymbolTableFactory:
         return SymbolTable(table, filename)
 
     def __call__(self, table, filename):
-        key = (table, filename)
+        # Key by the raw table id rather than by the table object or `id()`:
+        # some runtimes hand back a fresh wrapper for the same logical table
+        # on each container read, so object identity is not stable there. The
+        # scanner's table ids are unique per table and copied with the table,
+        # and a memo entry owns the wrapper (which owns the table), so an id
+        # cannot be recycled while the entry is live.
+        key = (table.id, filename)
         obj = self._memo.get(key)
         if obj is None:
             obj = self.new(table, filename)
@@ -187,9 +195,14 @@ class SymbolTable:
         return [self.lookup(ident) for ident in self.get_identifiers()]
 
     def __check_children(self, name):
-        return [_newSymbolTable(st, self._filename)
-                for st in self._table.children
-                if st.name == name]
+        # Explicit loop: the table name is compared against a method argument,
+        # and the plain comprehension form does not reliably capture that
+        # argument in every runtime.
+        children = []
+        for st in self._table.children:
+            if st.name == name:
+                children.append(_newSymbolTable(st, self._filename))
+        return children
 
     def get_children(self):
         """Return a list of the nested symbol tables.
@@ -463,26 +476,48 @@ _scopes_value_to_name = {
     CELL: 'CELL',
 }
 
+# Plain names for the raw table types. Reading ``SymbolTableType.value`` is not
+# portable across runtimes (an instance that subclasses ``str`` can expose the
+# class-level descriptor instead of running it), so the CLI derives the
+# spelling from the raw type constant.
+_type_to_name = {
+    _symtable.TYPE_MODULE: 'module',
+    _symtable.TYPE_FUNCTION: 'function',
+    _symtable.TYPE_CLASS: 'class',
+    _symtable.TYPE_ANNOTATION: 'annotation',
+    _symtable.TYPE_TYPE_ALIAS: 'type alias',
+    _symtable.TYPE_TYPE_PARAMETERS: 'type parameters',
+    _symtable.TYPE_TYPE_VARIABLE: 'type variable',
+}
+
 
 def main(args):
     import sys
 
+    # Write through ``sys.stdout`` rather than the ``print`` builtin: the CLI
+    # output must be capturable by ``contextlib.redirect_stdout`` and by the
+    # test suite's ``support.captured_stdout``.
+    stdout = sys.stdout
+
+    def emit(text):
+        stdout.write(text + '\n')
+
     def print_symbols(table, level=0):
         indent = '    ' * level
         nested = "nested " if table.is_nested() else ""
-        # `.value` is the plain string member: formatting a ``str`` subclass
-        # instance is not reliable across every runtime.
-        kind = table.get_type().value
+        kind = _type_to_name.get(table._table.type)
+        if kind is None:
+            kind = str(table.get_type())
         if kind == 'module':
             what = f'from file {table._filename!r}'
         else:
             what = f'{table.get_name()!r}'
-        print(f'{indent}symbol table for {nested}{kind} {what}:')
+        emit(f'{indent}symbol table for {nested}{kind} {what}:')
         for ident in table.get_identifiers():
             symbol = table.lookup(ident)
             flags = ', '.join(symbol._flags_str()).lower()
-            print(f'    {indent}{symbol._scope_str().lower()} symbol {symbol.get_name()!r}: {flags}')
-        print()
+            emit(f'    {indent}{symbol._scope_str().lower()} symbol {symbol.get_name()!r}: {flags}')
+        emit('')
 
         for table2 in table.get_children():
             print_symbols(table2, level + 1)

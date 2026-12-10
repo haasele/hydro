@@ -719,6 +719,10 @@ fn string_io_class() -> i64 {
                 value::native_function_new("io", "StringIO.getvalue", 1),
             ),
             (
+                "truncate".to_string(),
+                value::native_function_new("io", "StringIO.truncate", 2),
+            ),
+            (
                 "seek".to_string(),
                 value::native_function_new("io", "StringIO.seek", 3),
             ),
@@ -861,7 +865,7 @@ fn io_size_arg(value: i64) -> Result<i64, i64> {
         None => Err(exc::raise_with_message(
             TYPE_ERROR,
             &format!(
-                "argument should be integer or None, not {}",
+                "argument should be integer or None, not '{}'",
                 value::type_name(value)
             ),
         )),
@@ -1081,6 +1085,50 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
                 Some(data) => data,
                 None => value::str_alloc(String::new()),
             }
+        }
+        "truncate" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            // `size` defaults to the current position; a `None` in the slot
+            // means the caller omitted it (or passed `None`, which CPython
+            // treats the same way).
+            let size = match args.get(1).copied() {
+                None | Some(NONE) => io_pos(instance) as i64,
+                Some(size_value) => {
+                    // An integer too large for the platform position type is
+                    // still an integer; CPython reports the overflow rather
+                    // than a type mismatch.
+                    if value::as_integer(size_value).is_none()
+                        && value::as_bigint(size_value).is_some()
+                    {
+                        return exc::raise_with_message(
+                            OVERFLOW_ERROR,
+                            "Python int too large to convert to C ssize_t",
+                        );
+                    }
+                    match io_size_arg(size_value) {
+                        Ok(size) => size,
+                        Err(error) => return error,
+                    }
+                }
+            };
+            if size < 0 {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("Negative size value {size}"),
+                );
+            }
+            // Like CPython's `_io.StringIO.truncate`, this only shrinks the
+            // buffer; the current position is left untouched, and a size
+            // beyond the buffer is a no-op that just returns the size.
+            let size = size as usize;
+            let data = value::as_str(io_data(instance)).unwrap_or_default();
+            if size < data.chars().count() {
+                let text: String = data.chars().take(size).collect();
+                io_store(instance, IO_DATA, value::str_alloc(text));
+            }
+            ops::int_result(size as i64)
         }
         "seek" => {
             let length = value::as_str(io_data(instance))
@@ -2455,9 +2503,35 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
     }
 }
 
-/// Raises `OSError` for a failed `open`, naming the path.
+/// Raises the errno-mapped `OSError` subclass for a failed `open`, naming the
+/// path. `std::io::Error` keeps the raw errno, so `OSError(errno, strerror,
+/// filename)` goes through the same constructor CPython uses; the runtime's
+/// PEP 3151 mapping then selects `FileNotFoundError`, `PermissionError`, …
 fn os_failure(path: &str, error: &std::io::Error) -> i64 {
-    exc::raise_with_message(OS_ERROR, &format!("{error}: '{path}'"))
+    let Some(errno) = error.raw_os_error() else {
+        return exc::raise_with_message(OS_ERROR, &format!("{error}: '{path}'"));
+    };
+    // `std::io::Error`'s display appends " (os error N)"; `strerror` is the
+    // bare platform text.
+    let display = error.to_string();
+    let strerror = display
+        .split_once(" (os error ")
+        .map_or(display.as_str(), |(text, _)| text);
+    let errno_value = ops::int_result(i64::from(errno));
+    let strerror_value = value::str_alloc(strerror.to_string());
+    let filename_value = value::str_alloc(path.to_string());
+    let roots = crate::heap::root_values(&[errno_value, strerror_value, filename_value]);
+    let exception =
+        exc::os_error_from_call(OS_ERROR, &[errno_value, strerror_value, filename_value], &[]);
+    if exception == NONE {
+        crate::heap::release_roots(roots);
+        return NONE;
+    }
+    let exception_roots = crate::heap::root_values(&[exception]);
+    crate::heap::release_roots(roots);
+    let raised = exc::raise_value(exception);
+    crate::heap::release_roots(exception_roots);
+    raised
 }
 
 /// Parsed `io.open` mode string.

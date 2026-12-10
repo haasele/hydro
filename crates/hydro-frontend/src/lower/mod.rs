@@ -1012,6 +1012,15 @@ struct ClassNs {
     /// Names bound anywhere in the class body (methods, assignments, loop and
     /// handler targets).
     bindings: HashSet<String>,
+    /// The body can rewrite its namespace through `locals()`/`vars()`/
+    /// `exec()`/`eval()`, so a name the body does not statically bind may
+    /// still be present in the namespace (`locals()['x'] = 43; y = x`).
+    /// Every read then probes the namespace first, CPython's `LOAD_NAME`.
+    escapes: bool,
+    /// Lower a parameter default evaluated in this body: a name the body
+    /// statically binds is read straight from the namespace at the `def`
+    /// statement.
+    default_lookup: bool,
     /// Method bodies by definition span start: the binding the class
     /// namespace must receive.
     methods: HashMap<u32, ClassMethodBinding>,
@@ -1128,207 +1137,6 @@ static TYPES_CELLTYPE_MEMBER: FunctionSpec = FunctionSpec {
     params: &[],
     dynamic_keywords: false,
 };
-
-/// Native modules whose CPython implementation is a builtin, a C extension or
-/// a frozen module (`socket` is the deliberate exception: Hydro's table covers
-/// the C-level surface and stays authoritative for it).
-///
-/// The `hydro_ir::stdlib` tables for these modules are authoritative: a name
-/// the table does not list is a typo, so an unknown member keeps the
-/// compile-time diagnostic. Everything else is a Python-source module whose
-/// table is only an approximation of a `Lib/*.py` file; an unknown member
-/// there resolves at runtime and raises the same `AttributeError` CPython
-/// raises.
-fn native_module(name: &str) -> bool {
-    matches!(
-        name,
-        // Builtins and core C accelerators.
-        "sys"
-            | "builtins"
-            | "math"
-            | "cmath"
-            | "time"
-            | "itertools"
-            | "_functools"
-            | "_operator"
-            | "_thread"
-            | "_signal"
-            | "_io"
-            | "_socket"
-            | "select"
-            | "errno"
-            | "_bisect"
-            | "_heapq"
-            | "_stat"
-            | "binascii"
-            | "_collections"
-            | "_codecs"
-            | "_imp"
-            | "_opcode"
-            | "_string"
-            | "_weakref"
-            | "_warnings"
-            | "marshal"
-            | "_tokenize"
-            | "gc"
-            | "atexit"
-            | "_contextvars"
-            | "_ctypes"
-            | "_decimal"
-            | "_struct"
-            | "struct"
-            | "unicodedata"
-            | "zlib"
-            | "mmap"
-            | "_abc"
-            | "_datetime"
-            | "_locale"
-            | "_types"
-            | "_typing"
-            | "_sre"
-            | "_ssl"
-            | "posix"
-            | "zipimport"
-            | "_sysconfig"
-            | "faulthandler"
-            | "_suggestions"
-            | "_json"
-            | "_csv"
-            | "_pickle"
-            | "_random"
-            | "_statistics"
-            | "_queue"
-            | "_asyncio"
-            | "_multiprocessing"
-            | "_zoneinfo"
-            | "_ast"
-            | "_testinternalcapi"
-            | "_testbuffer"
-            // POSIX and platform modules implemented by C extensions.
-            | "pwd"
-            | "grp"
-            | "resource"
-            | "fcntl"
-            | "syslog"
-            | "termios"
-            | "array"
-            | "readline"
-            | "_curses"
-            | "pyexpat"
-            // Hashing, compression and database accelerators.
-            | "_hashlib"
-            | "_sha1"
-            | "_sha2"
-            | "_sha3"
-            | "_md5"
-            | "_blake2"
-            | "_hmac"
-            | "_uuid"
-            | "_bz2"
-            | "_lzma"
-            | "_zstd"
-            | "_sqlite3"
-            | "_gdbm"
-            | "_dbm"
-            | "_codecs_cn"
-            | "_codecs_jp"
-            | "_codecs_kr"
-            | "_codecs_tw"
-            | "_codecs_hk"
-            | "_codecs_iso2022"
-            | "_multibytecodec"
-            // Frozen import machinery.
-            | "_frozen_importlib"
-            | "_frozen_importlib_external"
-            // Hydro's own native modules (no CPython `Lib` source exists).
-            | "socket"
-            | "os.path"
-            | "postgres"
-            | "memcached"
-            | "_hydro_sidecar"
-    )
-}
-
-/// Memoized filesystem decisions for [`python_source_module`].
-///
-/// The search roots and one boolean per module name are kept for the process,
-/// so an attribute read never stats the filesystem more than once per module.
-/// The environment snapshot that selected the roots is part of the cache: when
-/// a caller changes `HYDRO_STDLIB_DIR`, `PYTHONPATH` or the site-packages
-/// variables (tests do), the roots and decisions are recomputed instead of
-/// reporting a stale answer.
-#[derive(Default)]
-struct PythonSourceCache {
-    env: Vec<Option<std::ffi::OsString>>,
-    roots: Option<Vec<PathBuf>>,
-    modules: HashMap<String, bool>,
-}
-
-static PYTHON_SOURCE_CACHE: std::sync::LazyLock<std::sync::Mutex<PythonSourceCache>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(PythonSourceCache::default()));
-
-/// Environment variables [`crate::python_source_roots`] reads, in the order
-/// the cache must notice a change to them.
-fn python_source_env() -> Vec<Option<std::ffi::OsString>> {
-    [
-        "HYDRO_SITE_PACKAGES",
-        "VIRTUAL_ENV",
-        "CONDA_PREFIX",
-        "PYTHONPATH",
-        "HYDRO_STDLIB_DIR",
-    ]
-    .into_iter()
-    .map(std::env::var_os)
-    .collect()
-}
-
-/// Whether `name` is a module whose CPython implementation is Python source.
-///
-/// A module is dynamic when `<root>/<dotted path>.py` or
-/// `<root>/<dotted path>/__init__.py` exists under any root returned by
-/// [`crate::python_source_roots`] (`HYDRO_SITE_PACKAGES`, venv/conda
-/// site-packages, `PYTHONPATH`, and the vendored `stdlib/py` tree). Every
-/// absent member resolves at runtime now, so the predicate is only a fast path
-/// in [`Lowerer::module_spec_attr_expr`]; the answer is cached per module for
-/// the process.
-fn python_source_module(name: &str) -> bool {
-    if native_module(name) || !crate::is_dotted_identifier(name) {
-        return false;
-    }
-    let env = python_source_env();
-    let mut cache = PYTHON_SOURCE_CACHE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if cache.env != env {
-        cache.env = env;
-        cache.roots = None;
-        cache.modules.clear();
-    }
-    if let Some(dynamic) = cache.modules.get(name) {
-        return *dynamic;
-    }
-    if cache.roots.is_none() {
-        cache.roots = Some(crate::python_source_roots());
-    }
-    let dynamic = {
-        let roots = cache.roots.as_deref().expect("search roots initialized");
-        module_source_exists(name, roots)
-    };
-    cache.modules.insert(name.to_string(), dynamic);
-    dynamic
-}
-
-/// Whether `<root>/<dotted path>.py` or `<root>/<dotted path>/__init__.py`
-/// exists under any search root.
-fn module_source_exists(name: &str, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|root| {
-        let mut path = root.clone();
-        for part in name.split('.') {
-            path.push(part);
-        }
-        path.with_extension("py").is_file() || path.join("__init__.py").is_file()
-    })
-}
 
 /// Members CPython exposes only on some builds.
 ///
@@ -2406,6 +2214,14 @@ struct DeferredImport {
     /// runtime then materialises the extension module value (or its attribute)
     /// instead of failing with `No module named ...`.
     path: Option<String>,
+    /// The import statement executes in the module body (possibly inside a
+    /// module-level `if`/`try`/`with`), so it publishes the binding in the
+    /// runtime global table where it runs. Reads then use that table instead
+    /// of importing again at the use site: a conditional import of a module
+    /// that is only on `sys.path` while the statement runs (`with
+    /// imports_under_tool(...): import parser`) must resolve there, not after
+    /// the path is restored.
+    eager: bool,
 }
 
 /// One name bound by a module-level `from <module> import *` statement.
@@ -3092,12 +2908,12 @@ impl<'a> Lowerer<'a> {
     /// When the loader deferred the submodule `module.member`, CPython imports
     /// that module before reading a package attribute, so the stub targets the
     /// submodule itself; otherwise it reads the member from the base module.
-    fn record_deferred_from(&mut self, binding: &str, module: &str, member: &str) {
+    fn record_deferred_from(&mut self, binding: &str, module: &str, member: &str, eager: bool) {
         let submodule = format!("{module}.{member}");
         if self.deferred_modules.contains(&submodule) {
-            self.record_deferred(binding, &submodule, None);
+            self.record_deferred(binding, &submodule, None, eager);
         } else {
-            self.record_deferred(binding, module, Some(member));
+            self.record_deferred(binding, module, Some(member), eager);
         }
     }
 
@@ -5452,7 +5268,7 @@ impl<'a> Lowerer<'a> {
         if self.has_import_binding(binding) {
             return;
         }
-        self.record_deferred(binding, module, member);
+        self.record_deferred(binding, module, member, false);
     }
 
     /// Whether `name` already resolves through an import, a definition or a
@@ -5535,16 +5351,41 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// The deferred import a *read* must resolve through the runtime import
+    /// stub. An `eager` binding is published in the module's global table by
+    /// its import statement, so its reads use the ordinary global read (a
+    /// skipped conditional branch leaves it unbound, like CPython).
+    fn deferred_import_stub(&self, name: &str) -> Option<&DeferredImport> {
+        self.deferred_imports
+            .get(name)
+            .filter(|binding| !binding.eager)
+    }
+
     /// Records a name bound by an import nested inside a function, class or
     /// compound body that could not be linked, so reading it raises the runtime
     /// import error.
-    fn record_deferred(&mut self, binding: &str, module: &str, member: Option<&str>) {
+    ///
+    /// `eager` marks a binding whose import statement executes in the module
+    /// body (possibly inside a module-level `if`/`try`/`with`): the statement
+    /// publishes the value in the runtime global table where it runs, and
+    /// reads resolve that binding there instead of importing again at the use
+    /// site. Every other deferred binding (a function/class-body import, or a
+    /// dead conditional branch) keeps resolving at the read.
+    fn record_deferred(&mut self, binding: &str, module: &str, member: Option<&str>, eager: bool) {
+        if eager {
+            // The import statement publishes the name; a read before it (or
+            // after a skipped conditional branch) sees an unbound global,
+            // exactly like CPython's `NameError`.
+            self.global_names.insert(binding.to_string());
+            self.used_globals.insert(binding.to_string());
+        }
         self.deferred_imports.insert(
             binding.to_string(),
             DeferredImport {
                 module: module.to_string(),
                 member: member.map(str::to_string),
                 path: None,
+                eager,
             },
         );
     }
@@ -5777,7 +5618,7 @@ impl<'a> Lowerer<'a> {
                 // failure. A conditional module-level import behaves the same
                 // way when the loader recorded it as deferred.
                 if self.may_defer_at(imported, nested) {
-                    self.record_deferred(binding, module, None);
+                    self.record_deferred(binding, module, None, scope == ImportScope::Module);
                     return;
                 }
                 self.error_incompatible_extension(alias.range, &path, &reason);
@@ -5816,7 +5657,7 @@ impl<'a> Lowerer<'a> {
         if self.may_defer_at(imported, nested) {
             // The loader did not execute the import, so the module is not
             // linked: bind the alias to the runtime error stub.
-            self.record_deferred(binding, module, None);
+            self.record_deferred(binding, module, None, scope == ImportScope::Module);
             return;
         }
         self.error_unsupported_module(alias.range, imported);
@@ -5865,7 +5706,12 @@ impl<'a> Lowerer<'a> {
                 if !self.claim_import_binding(binding, nested) {
                     continue;
                 }
-                self.record_deferred(binding, "__main__", Some(member));
+                self.record_deferred(
+                    binding,
+                    "__main__",
+                    Some(member),
+                    scope == ImportScope::Module,
+                );
             }
             return;
         }
@@ -5987,7 +5833,12 @@ impl<'a> Lowerer<'a> {
                     }
                     ExtensionLookup::Incompatible { path, reason } => {
                         if self.may_defer_at(imported, nested) {
-                            self.record_deferred(binding, imported, Some(member));
+                            self.record_deferred(
+                                binding,
+                                imported,
+                                Some(member),
+                                scope == ImportScope::Module,
+                            );
                         } else {
                             self.error_incompatible_extension(alias.range, &path, &reason);
                         }
@@ -6073,7 +5924,12 @@ impl<'a> Lowerer<'a> {
                         // submodule, so bind the runtime import error instead
                         // of rejecting the whole program.
                         if self.may_defer_at(&submodule, nested) {
-                            self.record_deferred(binding, imported, Some(member));
+                            self.record_deferred(
+                                binding,
+                                imported,
+                                Some(member),
+                                scope == ImportScope::Module,
+                            );
                         } else {
                             self.pending_self_imports.push((
                                 binding.to_string(),
@@ -6083,7 +5939,12 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                     None if self.may_defer_from(imported, member, nested) => {
-                        self.record_deferred_from(binding, imported, member);
+                        self.record_deferred_from(
+                            binding,
+                            imported,
+                            member,
+                            scope == ImportScope::Module,
+                        );
                     }
                     // The module is linked, but the loader lowers its unit
                     // *after* this one (an import cycle). Its export table is
@@ -6178,7 +6039,12 @@ impl<'a> Lowerer<'a> {
                     }
                     ExtensionLookup::Incompatible { path, reason } => {
                         if self.may_defer_at(imported, nested) {
-                            self.record_deferred(binding, imported, Some(member));
+                            self.record_deferred(
+                                binding,
+                                imported,
+                                Some(member),
+                                scope == ImportScope::Module,
+                            );
                         } else {
                             self.error_incompatible_extension(alias.range, &path, &reason);
                         }
@@ -6227,7 +6093,12 @@ impl<'a> Lowerer<'a> {
                     if !self.claim_import_binding(binding, nested) {
                         continue;
                     }
-                    self.record_deferred(binding, imported, Some(member));
+                    self.record_deferred(
+                        binding,
+                        imported,
+                        Some(member),
+                        scope == ImportScope::Module,
+                    );
                 }
             }
             ExtensionLookup::Incompatible { path, reason } => {
@@ -6265,7 +6136,12 @@ impl<'a> Lowerer<'a> {
                         continue;
                     }
                     if self.may_defer_from(imported, member, nested) {
-                        self.record_deferred_from(binding, imported, member);
+                        self.record_deferred_from(
+                            binding,
+                            imported,
+                            member,
+                            scope == ImportScope::Module,
+                        );
                     } else {
                         self.error_unsupported_module(alias.range, imported);
                     }
@@ -6829,6 +6705,53 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Publishes a deferred import binding where its statement runs.
+    ///
+    /// The binding could not be linked at compile time (the loader recorded
+    /// the module as deferred), but its statement still executes in the module
+    /// body. Evaluating the [`HExprKind::DeferredImport`] value there imports
+    /// the module while the surrounding context is active — `with
+    /// imports_under_tool(...): import parser` extends `sys.path` only for the
+    /// block — and stores the result in this unit's runtime global table, so
+    /// every later read (already lowered to a global read) sees it.
+    ///
+    /// Returns false for a binding that is not an eager deferred import, or
+    /// when its statement is not lowered at module level.
+    fn push_deferred_import_store(
+        &mut self,
+        stores: &mut Vec<HStmt>,
+        fs: &FuncState,
+        binding: &str,
+        line: u32,
+        col: u32,
+    ) -> bool {
+        let Some(deferred) = self.deferred_imports.get(binding).cloned() else {
+            return false;
+        };
+        if !deferred.eager {
+            return false;
+        }
+        let value = self.deferred_import_expr(
+            &deferred.module,
+            deferred.member.as_deref(),
+            deferred.path.as_deref(),
+            line,
+            col,
+        );
+        if let Some(local) = fs.lookup(binding) {
+            stores.push(HStmt {
+                kind: HStmtKind::Assign {
+                    target: local,
+                    value: value.clone(),
+                },
+                line,
+                col,
+            });
+        }
+        stores.push(self.session_global_store(binding, value, line, col));
+        true
+    }
+
     /// Lowers a module-level `import` statement.
     ///
     /// The imported value is stored into the module body's local slot when
@@ -6848,6 +6771,9 @@ impl<'a> Lowerer<'a> {
         let mut stores = Vec::new();
         for alias in &s.names {
             let binding = import_binding(alias);
+            if self.push_deferred_import_store(&mut stores, fs, &binding, line, col) {
+                continue;
+            }
             let value = if let Some(module) = self.user_module_aliases.get(&binding).cloned() {
                 self.module_ref_expr(&module, line, col)
             } else if let Some(module) = self.module_aliases.get(&binding).copied() {
@@ -6947,6 +6873,9 @@ impl<'a> Lowerer<'a> {
                 continue;
             }
             let binding = import_binding(alias);
+            if self.push_deferred_import_store(&mut stores, fs, &binding, line, col) {
+                continue;
+            }
             let value = if let Some(&function) = self.imported_user_functions.get(&binding) {
                 HExpr {
                     kind: HExprKind::FunctionRef(function),
@@ -7369,7 +7298,7 @@ impl<'a> Lowerer<'a> {
                 if fs.lookup(name.id.as_str()).is_some() {
                     return None;
                 }
-                let binding = self.deferred_imports.get(name.id.as_str())?;
+                let binding = self.deferred_import_stub(name.id.as_str())?;
                 Some((
                     binding.module.clone(),
                     binding.member.clone(),
@@ -9392,7 +9321,18 @@ impl<'a> Lowerer<'a> {
         if !self.default_reads_class_scope(default, fs) {
             return;
         }
-        let Some(value) = self.lowered_default(Some(default), Some(&mut *fs)) else {
+        // A dynamic body stores its class attributes in a namespace dict; a
+        // default that reads one of them is a direct lookup at this `def`
+        // statement (the binding already ran on this path).
+        let previous = fs
+            .class_ns
+            .as_mut()
+            .map(|state| std::mem::replace(&mut state.default_lookup, true));
+        let value = self.lowered_default(Some(default), Some(&mut *fs));
+        if let (Some(previous), Some(state)) = (previous, fs.class_ns.as_mut()) {
+            state.default_lookup = previous;
+        }
+        let Some(value) = value else {
             return;
         };
         if let Some(param) = self.functions[function as usize].params.get_mut(slot) {
@@ -12791,9 +12731,18 @@ impl<'a> Lowerer<'a> {
             }
         }
         let previous = fs.class_ns.take();
+        // Names the class machinery itself installs in the namespace before or
+        // while the body runs; a body read must find them there.
+        let mut bindings = plan.bindings.clone();
+        if module_docstring(&s.body).is_some() {
+            bindings.insert("__doc__".to_string());
+        }
+        bindings.insert("__annotations__".to_string());
         fs.class_ns = Some(ClassNs {
             ns,
-            bindings: plan.bindings.clone(),
+            bindings,
+            escapes: class_body_escapes_namespace(&s.body),
+            default_lookup: false,
             methods,
             qualname,
             globals: class_globals,
@@ -18875,51 +18824,6 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// `locals()` for an ordinary function frame: a fresh dict of the visible
-    /// local names with their current values.
-    ///
-    /// Codegen's generic materialiser reads the raw local slots, so a cell
-    /// (`y` captured by a nested function and rebound here) would appear as the
-    /// cell object instead of the value it holds. Reading through
-    /// [`Self::local_read`] dereferences cells; hidden compiler temporaries
-    /// (`$...`) are not Python identifiers and stay out, matching
-    /// `locals()`/`dir()`.
-    fn frame_locals_expr(&self, fs: &FuncState, line: u32, col: u32) -> HExpr {
-        let function = &self.functions[fs.fid as usize];
-        let mut seen = HashSet::new();
-        let mut entries = Vec::new();
-        for (index, local) in function.locals.iter().enumerate() {
-            if !is_visible_frame_local_name(&local.name) {
-                continue;
-            }
-            if !seen.insert(local.name.clone()) {
-                continue;
-            }
-            let value = self.local_read(
-                fs,
-                index as LocalId,
-                Ty::Concrete(Type::Any),
-                line,
-                col,
-            );
-            entries.push((
-                HExpr {
-                    kind: HExprKind::Const(Const::Str(local.name.clone())),
-                    ty: Ty::Concrete(Type::Str),
-                    line,
-                    col,
-                },
-                value,
-            ));
-        }
-        HExpr {
-            kind: HExprKind::Dict(entries),
-            ty: Ty::Concrete(Type::Dict),
-            line,
-            col,
-        }
-    }
-
     fn expr(&mut self, e: &ast::Expr, fs: &mut FuncState) -> HExpr {
         let (line, col) = self.span(e.range());
         match e {
@@ -18946,11 +18850,8 @@ impl<'a> Lowerer<'a> {
                 // when the name is absent. `global` declarations are
                 // `LOAD_GLOBAL` and bypass the namespace entirely.
                 if fs.class_ns.is_some() {
-                    if fs
-                        .class_ns
-                        .as_ref()
-                        .is_some_and(|state| state.globals.contains(name))
-                    {
+                    let state = fs.class_ns.as_ref().expect("class namespace checked above");
+                    if state.globals.contains(name) {
                         self.used_globals.insert(name.to_string());
                         return HExpr {
                             kind: HExprKind::GlobalGet {
@@ -18962,16 +18863,28 @@ impl<'a> Lowerer<'a> {
                             col,
                         };
                     }
-                    let ns = fs
-                        .class_ns
-                        .as_ref()
-                        .expect("class namespace checked above")
-                        .ns;
+                    let ns = state.ns;
+                    // A parameter default evaluated at a `def` statement reads
+                    // a class-body binding straight from the namespace: the
+                    // binding already ran on this path, and CPython's
+                    // `LOAD_NAME` would find it there.
+                    if state.default_lookup && state.bindings.contains(name) {
+                        return class_namespace_read(ns, name, line, col);
+                    }
+                    let escaped = state.escapes;
+                    let bound = state.bindings.contains(name);
                     // Resolve the fallback with the class namespace disabled;
                     // the wrapper only evaluates it when the namespace misses.
                     let previous = fs.class_ns.take();
                     let fallback = self.expr(e, fs);
                     fs.class_ns = previous;
+                    // A name the body never binds, in a body that cannot
+                    // rewrite its namespace, cannot be in it either: the read
+                    // is the enclosing scope's value, exactly like CPython's
+                    // `LOAD_NAME` after the (always empty) namespace probe.
+                    if !escaped && !bound {
+                        return fallback;
+                    }
                     return self.class_namespace_load_or(ns, name, fallback, line, col);
                 }
                 // A class body resolves names against its own namespace
@@ -19116,7 +19029,7 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     }
-                } else if let Some(binding) = self.deferred_imports.get(name) {
+                } else if let Some(binding) = self.deferred_import_stub(name) {
                     let module = binding.module.clone();
                     let member = binding.member.clone();
                     let path = binding.path.clone();
@@ -21270,15 +21183,12 @@ impl<'a> Lowerer<'a> {
                 let Some(name) = keyword.arg.as_ref() else {
                     return true;
                 };
-                match spec.params.iter().position(|param| *param == name.as_str()) {
-                    Some(index) => {
-                        if fixed[index] {
-                            return true;
-                        }
-                        fixed[index] = true;
+                // An unknown name is forwarded to the callee unchanged.
+                if let Some(index) = spec.params.iter().position(|param| *param == name.as_str()) {
+                    if fixed[index] {
+                        return true;
                     }
-                    // An unknown name is forwarded to the callee unchanged.
-                    None => {}
+                    fixed[index] = true;
                 }
             }
             // A required leading parameter that neither stream filled raises
@@ -21570,6 +21480,152 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The builtin a class-body read of `name` falls back to when the class
+    /// namespace does not hold the name, or `None` when an enclosing or
+    /// imported binding shadows the builtin.
+    ///
+    /// This mirrors the tail of [`Self::expr`]'s `LOAD_NAME` resolution. Only
+    /// the four builtins that expose the executing frame's namespace are
+    /// interesting here: their runtime entry points refuse a first-class call
+    /// because Hydro keeps no Python frame.
+    fn class_body_builtin_fallback(&self, name: &str, fs: &FuncState) -> Option<Builtin> {
+        let builtin = builtin_by_name(name).filter(|builtin| *builtin != Builtin::Object)?;
+        if !matches!(
+            builtin,
+            Builtin::Globals | Builtin::Locals | Builtin::Vars | Builtin::Dir
+        ) {
+            return None;
+        }
+        if fs.lookup(name).is_some()
+            || fs.is_global(name)
+            || fs.type_param_locals.contains_key(name)
+            || self.unit_shadows_builtin(name)
+            || self.global_names.contains(name)
+            || self.fn_ids.contains_key(name)
+            || self.decorated_functions.contains_key(name)
+            || self.imported_user_functions.contains_key(name)
+            || self.imported_user_globals.contains_key(name)
+            || self.imported_functions.contains_key(name)
+            || self.imported_constants.contains_key(name)
+            || self.imported_extension_members.contains_key(name)
+            || self.module_aliases.contains_key(name)
+            || self.user_module_aliases.contains_key(name)
+            || self.extension_aliases.contains_key(name)
+            || self.deferred_import_stub(name).is_some()
+            || self
+                .extension_star_bindings
+                .iter()
+                .any(|(bound, _)| bound == name)
+        {
+            return None;
+        }
+        Some(builtin)
+    }
+
+    /// Lowers a zero-argument `locals()`/`vars()`/`dir()`/`globals()` call
+    /// inside a dynamic class body.
+    ///
+    /// A class body runs with its namespace as the frame locals, so
+    /// `locals()`/`vars()` return that namespace and `dir()` its sorted keys.
+    /// CPython's `LOAD_NAME` still lets a class-namespace binding shadow the
+    /// builtin, so the namespace is probed first and the builtin's own value
+    /// is only used when the name is absent. The builtin is lowered directly:
+    /// its runtime entry point has no frame and refuses a first-class call.
+    fn class_body_frame_builtin_call(
+        &mut self,
+        builtin: Builtin,
+        name: &str,
+        fs: &mut FuncState,
+        line: u32,
+        col: u32,
+    ) -> HExpr {
+        let state = fs.class_ns.as_ref().expect("a class body is active");
+        let namespace = state.ns;
+        let escaped = state.escapes;
+        let bound = state.bindings.contains(name);
+        let ns_expr = HExpr {
+            kind: HExprKind::Local(namespace),
+            ty: Ty::Concrete(Type::Dict),
+            line,
+            col,
+        };
+        let direct = match builtin {
+            Builtin::Locals | Builtin::Vars => ns_expr.clone(),
+            Builtin::Dir => HExpr {
+                kind: HExprKind::Call {
+                    callee: Callee::Builtin(Builtin::Sorted),
+                    args: vec![ns_expr.clone()],
+                },
+                ty: Ty::Concrete(Type::List),
+                line,
+                col,
+            },
+            _ => HExpr {
+                kind: HExprKind::Call {
+                    callee: Callee::Builtin(Builtin::Globals),
+                    args: vec![HExpr {
+                        kind: HExprKind::Const(Const::Str(self.dunder_name.clone())),
+                        ty: Ty::Concrete(Type::Str),
+                        line,
+                        col,
+                    }],
+                },
+                ty: Ty::Concrete(Type::Dict),
+                line,
+                col,
+            },
+        };
+        // A body that never rewrites its namespace and never binds the name
+        // cannot hold it, so the builtin is the only possible callee.
+        if !escaped && !bound {
+            return direct;
+        }
+        let key = HExpr {
+            kind: HExprKind::Const(Const::Str(name.to_string())),
+            ty: Ty::Concrete(Type::Str),
+            line,
+            col,
+        };
+        let present = HExpr {
+            kind: HExprKind::Bin {
+                op: BinOp::In,
+                lhs: Box::new(key.clone()),
+                rhs: Box::new(ns_expr.clone()),
+            },
+            ty: Ty::Concrete(Type::Bool),
+            line,
+            col,
+        };
+        let namespace_call = HExpr {
+            kind: HExprKind::IndirectCall {
+                callee: Box::new(HExpr {
+                    kind: HExprKind::Subscript {
+                        object: Box::new(ns_expr),
+                        index: Box::new(key),
+                    },
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                }),
+                args: Vec::new(),
+                star: None,
+            },
+            ty: self.infer.fresh(),
+            line,
+            col,
+        };
+        HExpr {
+            kind: HExprKind::IfExp {
+                test: Box::new(present),
+                then: Box::new(namespace_call),
+                orelse: Box::new(direct),
+            },
+            ty: self.infer.fresh(),
+            line,
+            col,
+        }
+    }
+
     fn call_expr(
         &mut self,
         call: &ast::ExprCall,
@@ -21659,14 +21715,29 @@ impl<'a> Lowerer<'a> {
             }
         }
         // A name bound by the current dynamic class body resolves through the
-        // class namespace before module bindings and builtins (`LOAD_NAME`).
-        // That includes calling a class-body function such as
+        // class namespace before module bindings and builtins (`LOAD_NAME`),
+        // and a body that can rewrite its namespace keeps the probe for every
+        // name. That includes calling a class-body function such as
         // `__add__ = _make_binop(ast.Add())`.
         if let ast::Expr::Name(name) = &*call.func {
+            let name_id = name.id.as_str();
+            // A zero-argument call of a frame-introspection builtin inside a
+            // dynamic class body returns the class namespace. Its runtime
+            // entry point has no frame and refuses a first-class call, so the
+            // builtin is lowered directly after the `LOAD_NAME` probe.
+            if fs.class_ns.is_some()
+                && call.args.is_empty()
+                && call.keywords.is_empty()
+                && !call_has_dynamic_arguments(call)
+            {
+                if let Some(builtin) = self.class_body_builtin_fallback(name_id, fs) {
+                    return self.class_body_frame_builtin_call(builtin, name_id, fs, line, col);
+                }
+            }
             if fs
                 .class_ns
                 .as_ref()
-                .is_some_and(|state| state.bindings.contains(name.id.as_str()))
+                .is_some_and(|state| state.escapes || state.bindings.contains(name_id))
             {
                 if call_has_dynamic_arguments(call) {
                     return self.lower_dynamic_call(call, fs, line, col);
@@ -22418,7 +22489,7 @@ impl<'a> Lowerer<'a> {
             return self.error_expr(call.range);
         }
 
-        if let Some(binding) = self.deferred_imports.get(name).cloned() {
+        if let Some(binding) = self.deferred_import_stub(name).cloned() {
             let (callee_line, callee_col) = self.span(name_expr.range);
             let callee = self.deferred_import_expr(
                 &binding.module,
@@ -24706,7 +24777,7 @@ impl<'a> Lowerer<'a> {
             if call.args.len() > 4 {
                 return true;
             }
-            let mut filled = vec![false; 4];
+            let mut filled = [false; 4];
             for slot in filled.iter_mut().take(call.args.len()) {
                 *slot = true;
             }
@@ -24757,6 +24828,22 @@ impl<'a> Lowerer<'a> {
             }
             return false;
         }
+        // CPython's compiler never validates call arity: a fixed positional
+        // count outside the declared parameter range only raises `TypeError`
+        // when the call executes (`tuple(a, b, ..., kwargs)`,
+        // `type('A', ())`). The direct builtin ABI asserts the declared range,
+        // so route such a call through the runtime binder instead.
+        if let Some(spec) = stdlib::function("builtins", builtin.name()) {
+            let count = call.args.len();
+            if count < spec.min_args || count > spec.max_args {
+                return true;
+            }
+        }
+        // `type(x)` inspects and `type(name, bases, ns, **kwds)` builds; every
+        // other positional count is a runtime `TypeError` in CPython.
+        if builtin == Builtin::Type && !matches!(call.args.len(), 1 | 3) {
+            return true;
+        }
         // Builtins whose `builtins` spec names their parameters bind through
         // the shared positional-slot binder.
         if !call.keywords.is_empty() {
@@ -24805,10 +24892,7 @@ impl<'a> Lowerer<'a> {
                 return true;
             }
         }
-        if accepts_key && call.args.is_empty() {
-            return true;
-        }
-        false
+        accepts_key && call.args.is_empty()
     }
 
     fn builtin_call_arguments(
@@ -25313,6 +25397,29 @@ fn class_namespace_store(ns: LocalId, name: &str, value: HExpr, line: u32, col: 
     }
 }
 
+/// One `namespace[name]` read of an already-bound dynamic class namespace.
+fn class_namespace_read(ns: LocalId, name: &str, line: u32, col: u32) -> HExpr {
+    HExpr {
+        kind: HExprKind::Subscript {
+            object: Box::new(HExpr {
+                kind: HExprKind::Local(ns),
+                ty: Ty::Concrete(Type::Dict),
+                line,
+                col,
+            }),
+            index: Box::new(HExpr {
+                kind: HExprKind::Const(Const::Str(name.to_string())),
+                ty: Ty::Concrete(Type::Str),
+                line,
+                col,
+            }),
+        },
+        ty: Ty::Concrete(Type::Any),
+        line,
+        col,
+    }
+}
+
 /// Wraps a sequence of class-body statements into one `if True:` statement so
 /// it can be returned from `lower_stmt`.
 fn class_namespace_block(statements: Vec<HStmt>, line: u32, col: u32) -> HStmt {
@@ -25404,6 +25511,21 @@ fn class_body_blocks(stmt: &ast::Stmt) -> Vec<&[ast::Stmt]> {
         _ => {}
     }
     blocks
+}
+
+/// Whether a class body can rewrite its own namespace through the builtins
+/// that expose the executing frame's locals (`locals()`, `vars()`, `exec`,
+/// `eval`). Such a body makes names the compiled code never binds visible to
+/// `LOAD_NAME` reads (`locals()['x'] = 43; y = x`), so every read in it keeps
+/// the namespace probe. The scan is conservative: it also sees names that a
+/// method body reads (a separate scope), which only adds a harmless probe.
+fn class_body_escapes_namespace(body: &[ast::Stmt]) -> bool {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    walk_free_stmts(body, &HashSet::new(), &mut names, &mut seen);
+    names
+        .iter()
+        .any(|name| matches!(name.as_str(), "locals" | "vars" | "exec" | "eval"))
 }
 
 /// Whether a class body needs the runtime-namespace path.
@@ -26358,7 +26480,9 @@ fn try_parts_have_yield(
 }
 
 /// True when `expr` contains a `yield` (or `yield from`) outside a nested
-/// scope. Comprehensions and lambdas are nested scopes and are not inspected.
+/// scope. A comprehension's outermost iterable runs in the enclosing scope and
+/// is inspected; its element, filters and later clauses are not. Lambdas are
+/// nested scopes and are not inspected.
 fn expr_has_yield(expr: &ast::Expr) -> bool {
     match expr {
         ast::Expr::Yield(_) | ast::Expr::YieldFrom(_) => true,
@@ -26397,15 +26521,27 @@ fn expr_has_yield(expr: &ast::Expr) -> bool {
             .into_iter()
             .flatten()
             .any(expr_has_yield),
-        // Nested scopes and constant/name leaves.
-        ast::Expr::Lambda(_)
-        | ast::Expr::ListComp(_)
-        | ast::Expr::SetComp(_)
-        | ast::Expr::DictComp(_)
-        | ast::Expr::GeneratorExp(_)
-        | ast::Expr::Constant(_)
-        | ast::Expr::Name(_) => false,
+        // Nested scopes and constant/name leaves. A comprehension is its own
+        // scope, but its *outermost iterable* is evaluated eagerly in the
+        // enclosing scope, so a `yield` there belongs to the enclosing
+        // function (`def g(): [x for x in [(yield 1)]]`).
+        ast::Expr::ListComp(c) => first_comp_iterable_has_yield(&c.generators),
+        ast::Expr::SetComp(c) => first_comp_iterable_has_yield(&c.generators),
+        ast::Expr::DictComp(c) => first_comp_iterable_has_yield(&c.generators),
+        ast::Expr::GeneratorExp(c) => first_comp_iterable_has_yield(&c.generators),
+        ast::Expr::Lambda(_) | ast::Expr::Constant(_) | ast::Expr::Name(_) => false,
     }
+}
+
+/// Whether the outermost iterable of a comprehension contains a `yield`.
+///
+/// That iterable is evaluated in the enclosing frame, unlike the element, the
+/// filters and the later clauses, which belong to the comprehension's own
+/// (synthetic) generator scope.
+fn first_comp_iterable_has_yield(generators: &[ast::Comprehension]) -> bool {
+    generators
+        .first()
+        .is_some_and(|generator| expr_has_yield(&generator.iter))
 }
 
 /// Whether any statement of this unit loads `name`, including the bodies of

@@ -787,9 +787,7 @@ enum AwaitRestriction {
 impl AwaitRestriction {
     fn message(self) -> &'static str {
         match self {
-            AwaitRestriction::TypeAlias => {
-                "await expression cannot be used within a type alias"
-            }
+            AwaitRestriction::TypeAlias => "await expression cannot be used within a type alias",
             AwaitRestriction::TypeVarBound => {
                 "await expression cannot be used within a TypeVar bound"
             }
@@ -1611,9 +1609,7 @@ impl<'a> Validator<'a> {
                     return Err(self.issue_at("'return' outside function", ret.range));
                 }
                 if context.in_async_generator && ret.value.is_some() {
-                    return Err(
-                        self.issue_at("'return' with value in async generator", ret.range)
-                    );
+                    return Err(self.issue_at("'return' with value in async generator", ret.range));
                 }
                 if let Some(value) = &ret.value {
                     self.visit_expr(value, context, scope)?;
@@ -1865,7 +1861,38 @@ impl<'a> Validator<'a> {
     /// Validates PEP 695 type parameters. Their scope is never async, so
     /// `await` there gets a construct-specific error message.
     fn visit_type_params(&self, params: &[ast::TypeParam]) -> Result<(), Issue> {
+        // CPython validates every name first, then the PEP 696 ordering: a
+        // duplicate after a default reports the duplicate, not the ordering.
+        let mut seen: HashSet<&str> = HashSet::new();
         for param in params {
+            let name = match param {
+                ast::TypeParam::TypeVar(p) => p.name.as_str(),
+                ast::TypeParam::TypeVarTuple(p) => p.name.as_str(),
+                ast::TypeParam::ParamSpec(p) => p.name.as_str(),
+            };
+            if !seen.insert(name) {
+                return Err(
+                    self.issue_at(format!("duplicate type parameter '{name}'"), param.range())
+                );
+            }
+        }
+        let mut default_seen = false;
+        for param in params {
+            let name = match param {
+                ast::TypeParam::TypeVar(p) => p.name.as_str(),
+                ast::TypeParam::TypeVarTuple(p) => p.name.as_str(),
+                ast::TypeParam::ParamSpec(p) => p.name.as_str(),
+            };
+            let default = self.type_param_defaults.for_param(param);
+            if default.is_none() && default_seen {
+                return Err(self.issue_at(
+                    format!("non-default type parameter '{name}' follows default type parameter"),
+                    param.range(),
+                ));
+            }
+            if default.is_some() {
+                default_seen = true;
+            }
             let default_restriction = match param {
                 ast::TypeParam::TypeVar(_) => AwaitRestriction::TypeVarDefault,
                 ast::TypeParam::TypeVarTuple(_) => AwaitRestriction::TypeVarTupleDefault,
@@ -1873,12 +1900,8 @@ impl<'a> Validator<'a> {
             };
             if let ast::TypeParam::TypeVar(type_var) = param {
                 if let Some(bound) = &type_var.bound {
-                    let mut scope = Scope::new(
-                        ScopeKind::Function,
-                        HashSet::new(),
-                        HashSet::new(),
-                        None,
-                    );
+                    let mut scope =
+                        Scope::new(ScopeKind::Function, HashSet::new(), HashSet::new(), None);
                     self.visit_expr(
                         bound,
                         WalkContext::restricted(AwaitRestriction::TypeVarBound),
@@ -1886,7 +1909,7 @@ impl<'a> Validator<'a> {
                     )?;
                 }
             }
-            if let Some(default) = self.type_param_defaults.for_param(param) {
+            if let Some(default) = default {
                 let mut scope =
                     Scope::new(ScopeKind::Function, HashSet::new(), HashSet::new(), None);
                 self.visit_expr(
@@ -1934,11 +1957,7 @@ impl<'a> Validator<'a> {
 
     /// A bare `*` must be followed by keyword-only parameters; `def f(*, **kw)`
     /// is rejected even though the parser accepts the shape.
-    fn check_bare_star(
-        &self,
-        args: &ast::Arguments,
-        search_start: usize,
-    ) -> Result<(), Issue> {
+    fn check_bare_star(&self, args: &ast::Arguments, search_start: usize) -> Result<(), Issue> {
         if args.vararg.is_some() || !args.kwonlyargs.is_empty() {
             return Ok(());
         }
@@ -2173,7 +2192,11 @@ impl<'a> Validator<'a> {
                     Scope::new(ScopeKind::Function, params.clone(), params, Some(scope));
                 lambda_scope.comprehension_iterations.clear();
                 lambda_scope.class_comprehension = false;
-                self.visit_expr(&expr.body, WalkContext::function(false, false), &mut lambda_scope)
+                self.visit_expr(
+                    &expr.body,
+                    WalkContext::function(false, false),
+                    &mut lambda_scope,
+                )
             }
             ast::Expr::IfExp(expr) => {
                 self.visit_expr(&expr.test, context, scope)?;
@@ -2261,9 +2284,7 @@ impl<'a> Validator<'a> {
                     return Err(self.issue_at("'yield' outside function", expr.range));
                 }
                 if context.in_async_function {
-                    return Err(
-                        self.issue_at("'yield from' inside async function", expr.range)
-                    );
+                    return Err(self.issue_at("'yield from' inside async function", expr.range));
                 }
                 self.visit_expr(&expr.value, context, scope)
             }
@@ -2551,12 +2572,35 @@ fn emit_syntax_warning(filename: &str, message: &str, line: usize) -> Option<Str
         value::NONE,
         value::NONE,
     ];
-    crate::modules::warnings::call("warn_explicit", &args);
+    // Prefer the Python-level `warnings.warn_explicit`: filters installed by
+    // `warnings.simplefilter`/`catch_warnings` live in that module (and a
+    // filter with action `error` raises the category there). Calling the
+    // native dispatcher directly would bypass the Python wrapper and silently
+    // emit a warning when the user asked for an exception. Fall back to the
+    // native entry point before `warnings` has been imported.
+    let warnings = modules::module_value_by_name("warnings");
+    let function = if warnings != value::NONE {
+        methods::getattr(warnings, b"warn_explicit".as_ptr(), "warn_explicit".len())
+    } else {
+        value::NONE
+    };
+    if exc::pending() {
+        exc::clear();
+    }
+    let function_roots = heap::root_values(std::slice::from_ref(&function));
+    if value::as_function(function).is_some() {
+        let _ = runtime_builtins::call(function, args.len(), args.as_ptr());
+    } else {
+        crate::modules::warnings::call("warn_explicit", &args);
+    }
+    heap::release_roots(function_roots);
     heap::release_roots(roots);
     if !exc::pending() {
         return None;
     }
-    let escalated = exc::pending_tag() == i64::from(exc::SYNTAX_WARNING);
+    let tag = exc::pending_tag();
+    let escalated =
+        u32::try_from(tag).is_ok_and(|tag| exc::tag_is_subclass(tag, exc::SYNTAX_WARNING));
     exc::clear();
     escalated.then(|| syntax_message_from_warning(message))
 }
@@ -2636,11 +2680,7 @@ fn emit_lexical_warnings(source: &str, filename: &str) -> Option<Issue> {
             while cursor < chars.len() {
                 if chars[cursor] == '\\' {
                     cursor += 2;
-                } else if chars[cursor] == ch {
-                    content_end = cursor;
-                    cursor += 1;
-                    break;
-                } else if chars[cursor] == '\n' {
+                } else if chars[cursor] == ch || chars[cursor] == '\n' {
                     content_end = cursor;
                     cursor += 1;
                     break;
@@ -2683,9 +2723,7 @@ fn first_invalid_escape(chars: &[char], start: usize, end: usize) -> Option<(usi
             index += 1;
             continue;
         }
-        let Some(&next) = chars.get(index + 1) else {
-            return None;
-        };
+        let &next = chars.get(index + 1)?;
         match next {
             '\\' | '\'' | '"' | 'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' | '\n' => {
                 index += 2;
@@ -3154,6 +3192,78 @@ fn operator_issue(text: &str, position: usize, message: &str) -> Issue {
     issue
 }
 
+/// CPython's `expected ':'` for a compound-statement header that reaches its
+/// newline without the colon.
+///
+/// LALRPOP only names the expected terminal when the parser state allows
+/// exactly one, so the message is recovered from the header line itself.
+/// Headers that CPython reports as generic invalid syntax (a bare `if`, a
+/// `case` outside a `match`) are left alone.
+fn missing_colon_issue(text: &str, offset: usize) -> Option<Issue> {
+    let (line, _) = line_column_of(text, offset);
+    let header = text.lines().nth(line.checked_sub(1)?)?;
+    if !is_compound_header(header) || has_top_level_colon(header) {
+        return None;
+    }
+    let column = header.chars().count();
+    let mut issue = Issue::syntax("expected ':'");
+    issue.line = line;
+    issue.offset = Some(column + 1);
+    issue.end_line = Some(line);
+    issue.end_offset = Some(column + 2);
+    issue.text = source_line_text(text, line);
+    Some(issue)
+}
+
+/// Whether `line` begins a compound-statement header whose missing colon
+/// CPython reports as `expected ':'`.
+fn is_compound_header(line: &str) -> bool {
+    let line = line.trim_start();
+    let word_len = line
+        .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .unwrap_or(line.len());
+    let word = &line[..word_len];
+    let rest = line[word_len..].trim_start();
+    match word {
+        // `try` takes no operand, yet CPython expects the colon.
+        "try" => true,
+        // Contextual clauses: the parser knows they belong to an enclosing
+        // statement, so the colon is the only expected token.
+        "else" | "finally" => true,
+        "if" | "elif" | "while" | "for" | "with" | "def" | "class" | "match" | "except" => {
+            !rest.is_empty()
+        }
+        "async" => matches!(rest.split_whitespace().next(), Some("def" | "for" | "with")),
+        _ => false,
+    }
+}
+
+/// Whether `line` contains a `:` outside brackets and string literals.
+fn has_top_level_colon(line: &str) -> bool {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if let Some(quote_char) = quote {
+            if ch == '\\' {
+                chars.next();
+            } else if ch == quote_char {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ':' if depth == 0 => return true,
+            '#' => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Translates a parser error into CPython's message and position.
 fn parse_issue(text: &str, error: &ParseError) -> Issue {
     let (line, column) = line_column_of(text, byte_offset(error.offset));
@@ -3181,6 +3291,16 @@ fn parse_issue(text: &str, error: &ParseError) -> Issue {
             }
             if expected.as_deref() == Some(":") {
                 Issue::syntax("expected ':'")
+            } else if *token == Tok::Newline {
+                // LALRPOP only names the expected terminal when the parser
+                // state has exactly one, so a compound-statement header that
+                // runs into its newline (`try` on its own line) can lose
+                // CPython's `expected ':'` diagnostic. Recover it from the
+                // header line.
+                match missing_colon_issue(text, byte_offset(error.offset)) {
+                    Some(issue) => return issue,
+                    None => Issue::syntax(error.error.to_string()),
+                }
             } else if token_is_control(token) {
                 Issue::syntax(format!("invalid non-printable character {token}"))
             } else {
@@ -3241,7 +3361,7 @@ fn parse_error_is_incomplete(text: &str, error: &ParseError) -> bool {
             // CPython only reports a single-quoted literal that runs off the
             // end of input as incomplete when it contains an escape (a plain
             // unterminated literal is an immediate tokenizer error).
-            chars[start..].iter().any(|ch| *ch == '\\')
+            chars[start..].contains(&'\\')
         }
         ParseErrorType::Lexical(LexicalErrorType::FStringError(_))
         | ParseErrorType::Lexical(LexicalErrorType::TemplateError(_)) => {
@@ -3759,7 +3879,7 @@ fn module_future_flags(module: &ast::Mod) -> i64 {
                 || import
                     .module
                     .as_ref()
-                    .map_or(true, |name| name.as_str() != "__future__")
+                    .is_none_or(|name| name.as_str() != "__future__")
             {
                 continue;
             }
@@ -3895,6 +4015,7 @@ fn run_registered(entry: &RegisteredDef, all: &[i64]) -> i64 {
         String::new(),
         false,
         entry.templates.clone(),
+        None,
     );
     for (name, item) in entry.slot_names.iter().zip(params) {
         interp.set_local(name, *item);
@@ -3944,6 +4065,11 @@ struct Interp {
     /// First bound parameter of the running runtime-compiled method. Zero-arg
     /// `super()` uses it as `__self__`; `NONE` outside a method body.
     receiver: i64,
+    /// Class-body cells (`__class__`, `__classdict__`). CPython keeps these in
+    /// cells, not in the class namespace: the body itself cannot read them, but
+    /// functions and comprehensions defined in the body can. `Some` only for a
+    /// class-body activation.
+    cells: Option<i64>,
     /// PEP 750 template literals of the running unit; placeholder `Name`
     /// expressions resolve through this table.
     templates: Arc<Vec<TemplateString>>,
@@ -3959,11 +4085,12 @@ impl Interp {
         filename: String,
         single: bool,
         templates: Arc<Vec<TemplateString>>,
+        cells: Option<i64>,
     ) -> Interp {
         let mut roots = Roots::new();
         roots.push(globals_ns);
         roots.push(locals_ns);
-        for env in &captures {
+        for env in captures.iter().chain(cells.iter()) {
             roots.push(*env);
         }
         Interp {
@@ -3979,13 +4106,25 @@ impl Interp {
             nonlocal_names: Vec::new(),
             receiver: value::NONE,
             templates,
+            cells,
             roots,
         }
     }
 
+    /// Environments a nested scope closes over, innermost first.
+    ///
+    /// A class body is not a closure in CPython: names bound in its namespace
+    /// are invisible to functions and comprehensions defined there. Its cells
+    /// (`__class__`, `__classdict__`) are visible instead, and come before the
+    /// enclosing scopes so a class's own cell wins over an outer class's cell.
     fn environment(&self) -> Vec<i64> {
-        let mut envs = Vec::with_capacity(self.captures.len() + 1);
-        envs.push(self.locals);
+        let mut envs = Vec::with_capacity(self.captures.len() + 2);
+        if self.cells.is_none() {
+            envs.push(self.locals);
+        }
+        if let Some(cells) = self.cells {
+            envs.push(cells);
+        }
         envs.extend_from_slice(&self.captures);
         envs
     }
@@ -4123,6 +4262,25 @@ impl Interp {
                     node.name.to_string(),
                     &node.args,
                     &node.decorator_list,
+                    false,
+                )?;
+                self.bind(&node.name, function);
+                Ok(())
+            }
+            ast::Stmt::AsyncFunctionDef(node) => {
+                // An `async def` is an ordinary function value carrying
+                // `FUNCTION_FLAG_ASYNC`; the shared binder then turns a call
+                // into a lazy coroutine fiber, exactly as for generated code.
+                let def = DynDef::Function {
+                    args: (*node.args).clone(),
+                    body: node.body.clone(),
+                };
+                let function = self.make_function(
+                    def,
+                    node.name.to_string(),
+                    &node.args,
+                    &node.decorator_list,
+                    true,
                 )?;
                 self.bind(&node.name, function);
                 Ok(())
@@ -4190,18 +4348,8 @@ impl Interp {
                 self.exec_try(&node.body, &node.handlers, &node.orelse, &node.finalbody)
             }
             ast::Stmt::With(node) => self.exec_with(&node.items, &node.body),
-            ast::Stmt::AsyncFunctionDef(_) => Err(raise_tag(
-                ExcKind::NotImplementedError,
-                "async def inside runtime-compiled source",
-            )),
-            ast::Stmt::AsyncFor(_) => Err(raise_tag(
-                ExcKind::NotImplementedError,
-                "async for inside runtime-compiled source",
-            )),
-            ast::Stmt::AsyncWith(_) => Err(raise_tag(
-                ExcKind::NotImplementedError,
-                "async with inside runtime-compiled source",
-            )),
+            ast::Stmt::AsyncFor(node) => self.exec_async_for(node),
+            ast::Stmt::AsyncWith(node) => self.exec_async_with(&node.items, &node.body),
             ast::Stmt::Match(node) => self.exec_match(node),
             ast::Stmt::TryStar(_) => Err(raise_tag(
                 ExcKind::NotImplementedError,
@@ -4544,6 +4692,163 @@ impl Interp {
         result
     }
 
+    fn exec_async_for(&mut self, node: &ast::StmtAsyncFor) -> ExecResult {
+        let iterable = self.eval(&node.iter)?;
+        self.roots.push(iterable);
+        let iterator = methods::call(
+            iterable,
+            b"__aiter__".as_ptr(),
+            "__aiter__".len(),
+            0,
+            std::ptr::null(),
+        );
+        if exc::pending() {
+            return Err(Flow::Raise);
+        }
+        self.roots.push(iterator);
+        let mut broke = false;
+        while let Some(item) = self.next_async_item(iterator)? {
+            self.roots.push(item);
+            self.assign(&node.target, item)?;
+            match self.exec_stmts(&node.body) {
+                Ok(()) => {}
+                Err(Flow::Break) => {
+                    broke = true;
+                    break;
+                }
+                Err(Flow::Continue) => continue,
+                Err(other) => return Err(other),
+            }
+        }
+        if broke || node.orelse.is_empty() {
+            Ok(())
+        } else {
+            self.exec_stmts(&node.orelse)
+        }
+    }
+
+    /// Advances one async iterator by awaiting `__anext__()`.
+    ///
+    /// `StopAsyncIteration` ends the iteration; every other pending exception
+    /// propagates. The returned item is unrooted, like [`Self::next_item`].
+    fn next_async_item(&mut self, iterator: i64) -> Result<Option<i64>, Flow> {
+        let awaitable = methods::call(
+            iterator,
+            b"__anext__".as_ptr(),
+            "__anext__".len(),
+            0,
+            std::ptr::null(),
+        );
+        if exc::pending() {
+            if exc::pending_tag() == ExcKind::StopAsyncIteration.tag() as i64 {
+                exc::clear();
+                return Ok(None);
+            }
+            return Err(Flow::Raise);
+        }
+        self.roots.push(awaitable);
+        let item = fiber::await_value(awaitable);
+        if exc::pending() {
+            if exc::pending_tag() == ExcKind::StopAsyncIteration.tag() as i64 {
+                exc::clear();
+                return Ok(None);
+            }
+            return Err(Flow::Raise);
+        }
+        Ok(Some(item))
+    }
+
+    fn exec_async_with(&mut self, items: &[ast::WithItem], body: &[ast::Stmt]) -> ExecResult {
+        let mut managers: Vec<i64> = Vec::new();
+        let mut result: ExecResult = Ok(());
+        for item in items {
+            let manager = match self.eval(&item.context_expr) {
+                Ok(item) => item,
+                Err(flow) => {
+                    result = Err(flow);
+                    break;
+                }
+            };
+            self.roots.push(manager);
+            managers.push(manager);
+            let awaitable = methods::call(
+                manager,
+                b"__aenter__".as_ptr(),
+                "__aenter__".len(),
+                0,
+                std::ptr::null(),
+            );
+            if exc::pending() {
+                result = Err(Flow::Raise);
+                break;
+            }
+            self.roots.push(awaitable);
+            let entered = fiber::await_value(awaitable);
+            if exc::pending() {
+                result = Err(Flow::Raise);
+                break;
+            }
+            self.roots.push(entered);
+            if let Some(target) = &item.optional_vars {
+                if let Err(flow) = self.assign(target, entered) {
+                    result = Err(flow);
+                    break;
+                }
+            }
+        }
+        if result.is_ok() {
+            result = self.exec_stmts(body);
+        }
+        let mut exception = None;
+        if matches!(result, Err(Flow::Raise)) {
+            let item = abi::hydro_exc_value();
+            self.roots.push(item);
+            abi::hydro_exc_clear();
+            exception = Some(item);
+        }
+        let mut suppressed = false;
+        let mut exit_raised = false;
+        for manager in managers.iter().rev() {
+            let (type_value, value_value) = match exception {
+                Some(item) => (value::type_class(item), item),
+                None => (value::NONE, value::NONE),
+            };
+            let mut args = [type_value, value_value, value::NONE];
+            let awaitable = methods::call(
+                *manager,
+                b"__aexit__".as_ptr(),
+                "__aexit__".len(),
+                3,
+                args.as_mut_ptr(),
+            );
+            if exc::pending() {
+                exit_raised = true;
+                break;
+            }
+            self.roots.push(awaitable);
+            let outcome = fiber::await_value(awaitable);
+            if exc::pending() {
+                exit_raised = true;
+                break;
+            }
+            if exception.is_some() && value::truthy(outcome) {
+                suppressed = true;
+            }
+        }
+        if exit_raised {
+            return Err(Flow::Raise);
+        }
+        if exception.is_some() {
+            if suppressed {
+                return Ok(());
+            }
+            let item = exception.unwrap_or(value::NONE);
+            abi::hydro_raise_value(item);
+            return Err(Flow::Raise);
+        }
+        result
+    }
+
     fn delete_target(&mut self, target: &ast::Expr) -> ExecResult {
         match target {
             ast::Expr::Name(name) => {
@@ -4731,6 +5036,17 @@ impl Interp {
         ]);
         self.roots.push(namespace);
 
+        // Class-body cells: `__classdict__` is the namespace being built and
+        // is readable from nested scopes immediately; `__class__` is filled in
+        // once `__build_class__` returns. Neither is a namespace entry, so the
+        // body itself cannot read them before they are bound, matching CPython.
+        let key_classdict = value::str_alloc("__classdict__".to_string());
+        self.roots.push(key_classdict);
+        let cells = value::dict_new(vec![(key_classdict, namespace)]);
+        self.roots.push(cells);
+
+        // The class namespace is not a closure: pass the enclosing scopes and
+        // the cells, not this namespace, to nested scopes.
         let envs = self.environment();
         {
             let mut body = Interp::new(
@@ -4741,6 +5057,7 @@ impl Interp {
                 self.filename.clone(),
                 false,
                 self.templates.clone(),
+                Some(cells),
             );
             body.exec_stmts(&node.body)?;
         }
@@ -4821,6 +5138,9 @@ impl Interp {
             return Err(Flow::Raise);
         }
         self.roots.push(class);
+        // The class now exists: fill the `__class__` cell that methods and
+        // nested functions defined in the body captured by reference.
+        let _ = dict_set_str(cells, &mut self.roots, "__class__", class);
         for decorator in node.decorator_list.iter().rev() {
             let function = self.eval(decorator)?;
             self.roots.push(function);
@@ -4838,6 +5158,7 @@ impl Interp {
         name: String,
         args: &ast::Arguments,
         decorators: &[ast::Expr],
+        is_async: bool,
     ) -> EvalResult {
         let envs = self.environment();
         let hidden = 2 + envs.len();
@@ -4925,6 +5246,9 @@ impl Interp {
         let mut flags = value::FUNCTION_FLAG_VARARGS | value::FUNCTION_FLAG_DYNAMIC_DEFAULTS;
         if generator {
             flags |= value::FUNCTION_FLAG_GENERATOR;
+        }
+        if is_async {
+            flags |= value::FUNCTION_FLAG_ASYNC;
         }
         let function = value::function_new_with_flags(0, arity, name, flags);
         self.roots.push(function);
@@ -5109,6 +5433,7 @@ impl Interp {
                 "<lambda>".to_string(),
                 &lambda.args,
                 &[],
+                false,
             ),
             ast::Expr::JoinedStr(joined) => self.eval_joined_str(&joined.values),
             ast::Expr::FormattedValue(_) => Err(raise_tag(
@@ -5140,7 +5465,20 @@ impl Interp {
                 )?;
                 Ok(iter::iter_new(list))
             }
-            ast::Expr::Await(_) => Err(raise_tag(ExcKind::NotImplementedError, "await")),
+            ast::Expr::Await(node) => {
+                // `await` shares the runtime's one await driver: inside a
+                // coroutine fiber it suspends outward as the awaited object
+                // requires; at the top level (PyCF_ALLOW_TOP_LEVEL_AWAIT) it
+                // services the suspension synchronously.
+                let awaited = self.eval(&node.value)?;
+                self.roots.push(awaited);
+                let result = fiber::await_value(awaited);
+                if exc::pending() {
+                    return Err(Flow::Raise);
+                }
+                self.roots.push(result);
+                Ok(result)
+            }
             ast::Expr::Yield(node) => {
                 // `yield`/`yield value` lowers to the fiber suspension point
                 // used by generated code. The produced value is rooted while
@@ -5279,6 +5617,31 @@ impl Interp {
     fn eval_call(&mut self, call: &ast::ExprCall) -> EvalResult {
         let function = self.eval(&call.func)?;
         self.roots.push(function);
+        // The static frontend materialises `locals()`/`dir()`/`vars()` from
+        // live slots and appends the owning module name to `globals()`. The
+        // runtime compiler has no frame and no codegen pass, but the activation
+        // already holds both namespace mappings: serve a direct, unshadowed
+        // call from them instead of letting the builtin take its "first-class
+        // value has no frame context" path.
+        if call.args.is_empty() && call.keywords.is_empty() {
+            if let ast::Expr::Name(name) = &*call.func {
+                let builtin = match name.id.as_str() {
+                    "globals" => Some(Builtin::Globals),
+                    "locals" => Some(Builtin::Locals),
+                    "dir" => Some(Builtin::Dir),
+                    "vars" => Some(Builtin::Vars),
+                    _ => None,
+                };
+                if let Some(builtin) = builtin {
+                    // Builtin function values are canonical singletons, so a
+                    // rebound `globals`/`locals` name is not mistaken for the
+                    // builtin.
+                    if function == value::builtin_function_new(builtin) {
+                        return self.namespace_builtin(builtin);
+                    }
+                }
+            }
+        }
         let mut args: Vec<i64> = Vec::with_capacity(call.args.len());
         for argument in &call.args {
             match argument {
@@ -5333,6 +5696,35 @@ impl Interp {
             return Ok(proxy);
         }
         self.call_value(function, args, keywords)
+    }
+
+    /// `globals()`, `locals()`, `dir()` and `vars()` without arguments, served
+    /// from the activation's namespace mappings.
+    ///
+    /// `globals()` must return the mapping `eval`/`exec` received (or the
+    /// module's live view), not a fresh dict: callers read and write it through
+    /// the returned object. `locals()`/`vars()` are the current locals mapping,
+    /// and `dir()` is its sorted key list, exactly like CPython's frame-local
+    /// behaviour for the module and class scopes the runtime compiler runs.
+    fn namespace_builtin(&mut self, builtin: Builtin) -> EvalResult {
+        match builtin {
+            Builtin::Globals => Ok(self.globals),
+            Builtin::Locals | Builtin::Vars => Ok(self.locals),
+            Builtin::Dir => {
+                let mut names: Vec<String> = value::as_dict(self.locals)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|(key, _)| value::as_str(*key).map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                names.sort_unstable();
+                let items = names.into_iter().map(value::str_alloc).collect();
+                Ok(value::list_new(items))
+            }
+            _ => unreachable!("not a namespace builtin"),
+        }
     }
 
     /// `match subject:` for the pattern forms the bounded runtime evaluator
@@ -5515,12 +5907,6 @@ impl Interp {
         if generators.is_empty() {
             return Err(raise_syntax("comprehension without a generator"));
         }
-        if generators.iter().any(|generator| generator.is_async) {
-            return Err(raise_tag(
-                ExcKind::NotImplementedError,
-                "an async comprehension",
-            ));
-        }
         let output = match &kind {
             CompKind::List(_) => value::list_new(Vec::new()),
             CompKind::Set(_) => value::set_new(Vec::new()),
@@ -5539,6 +5925,7 @@ impl Interp {
             self.filename.clone(),
             false,
             self.templates.clone(),
+            None,
         );
         inner.roots.push(output);
         inner.run_comprehension(generators, 0, &kind, output)?;
@@ -5583,12 +5970,34 @@ impl Interp {
         let generator = &generators[index];
         let iterable = self.eval(&generator.iter)?;
         self.roots.push(iterable);
-        let iterator = iter::iter_new(iterable);
+        let iterator = if generator.is_async {
+            let iterator = methods::call(
+                iterable,
+                b"__aiter__".as_ptr(),
+                "__aiter__".len(),
+                0,
+                std::ptr::null(),
+            );
+            if exc::pending() {
+                return Err(Flow::Raise);
+            }
+            iterator
+        } else {
+            iter::iter_new(iterable)
+        };
         if exc::pending() {
             return Err(Flow::Raise);
         }
         self.roots.push(iterator);
-        while let Some(item) = self.next_item(iterator)? {
+        loop {
+            let item = if generator.is_async {
+                self.next_async_item(iterator)?
+            } else {
+                self.next_item(iterator)?
+            };
+            let Some(item) = item else {
+                break;
+            };
             self.assign(&generator.target, item)?;
             let mut keep = true;
             for condition in &generator.ifs {
@@ -5851,6 +6260,7 @@ fn run_unit(unit: &Unit, globals_ns: i64, locals_ns: i64, mirror: Option<String>
         unit.filename.clone(),
         unit.mode == UnitMode::Single,
         unit.templates.clone(),
+        None,
     );
     match &unit.module {
         ast::Mod::Module(module) => {
@@ -6035,6 +6445,68 @@ fn raise_incomplete_input(issue: &Issue, filename: &str) -> i64 {
     raise_issue(&fallback, filename)
 }
 
+/// CPython's interactive-mode (`compile(..., "single")`) rules the LALR grammar
+/// leaves to the compiler: exactly one top-level statement, and a `DEDENT` at
+/// end of input only if `PyCF_DONT_IMPLY_DEDENT` is clear.
+fn single_mode_issue(module: &ast::Mod, text: &str, flags: i64) -> Option<Issue> {
+    let ast::Mod::Interactive(interactive) = module else {
+        return None;
+    };
+    if interactive.body.len() > 1 {
+        // A `;`-separated line is one statement list; a second logical line is
+        // a second statement.
+        let first = &interactive.body[0];
+        let second = &interactive.body[1];
+        let first_line = line_column_of(text, byte_offset(first.range().start())).0;
+        let second_line = line_column_of(text, byte_offset(second.range().start())).0;
+        if second_line != first_line {
+            let message = if is_compound_statement(first) {
+                "invalid syntax"
+            } else {
+                "multiple statements found while compiling a single statement"
+            };
+            return Some(Issue::syntax(message).at(text, second.range()));
+        }
+    }
+    let last = interactive.body.last()?;
+    // Without an implied final newline CPython's tokenizer reports a compound
+    // statement that ends at EOF as incomplete input (or generic invalid
+    // syntax when incomplete input is not allowed).
+    if flags & PYCF_DONT_IMPLY_DEDENT == 0 || text.ends_with('\n') || !is_compound_statement(last) {
+        return None;
+    }
+    let line = 1 + text.matches('\n').count();
+    let column = text.rsplit('\n').next().unwrap_or("").chars().count();
+    let mut issue = Issue::syntax("invalid syntax");
+    issue.incomplete = flags & PYCF_ALLOW_INCOMPLETE_INPUT != 0;
+    issue.line = line;
+    issue.offset = Some(column + 1);
+    issue.end_line = Some(line);
+    issue.end_offset = Some(column + 2);
+    issue.text = source_line_text(text, line);
+    Some(issue)
+}
+
+/// Whether `statement` owns a suite (so interactive mode needs the implied
+/// final newline to close it).
+fn is_compound_statement(statement: &ast::Stmt) -> bool {
+    matches!(
+        statement,
+        ast::Stmt::FunctionDef(_)
+            | ast::Stmt::AsyncFunctionDef(_)
+            | ast::Stmt::ClassDef(_)
+            | ast::Stmt::If(_)
+            | ast::Stmt::While(_)
+            | ast::Stmt::For(_)
+            | ast::Stmt::AsyncFor(_)
+            | ast::Stmt::With(_)
+            | ast::Stmt::AsyncWith(_)
+            | ast::Stmt::Try(_)
+            | ast::Stmt::TryStar(_)
+            | ast::Stmt::Match(_)
+    )
+}
+
 /// `compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1)`.
 ///
 /// Returns a real code object whose metadata reflects the source. The AST is
@@ -6136,21 +6608,24 @@ pub(crate) fn builtin_compile(args: &[i64]) -> i64 {
     }
     let barry_flag = flags & CO_FUTURE_BARRY_AS_BDFL != 0;
     let allow_top_level_await = flags & PYCF_ALLOW_TOP_LEVEL_AWAIT != 0;
-    let (module, templates) = match parse_checked_full(
-        &text,
-        mode,
-        filename,
-        barry_flag,
-        allow_top_level_await,
-    ) {
-        Ok(parsed) => parsed,
-        Err(issue) => {
+    let (module, templates) =
+        match parse_checked_full(&text, mode, filename, barry_flag, allow_top_level_await) {
+            Ok(parsed) => parsed,
+            Err(issue) => {
+                if issue.incomplete && flags & PYCF_ALLOW_INCOMPLETE_INPUT != 0 {
+                    return raise_incomplete_input(&issue, filename);
+                }
+                return raise_issue(&issue, filename);
+            }
+        };
+    if mode == UnitMode::Single {
+        if let Some(issue) = single_mode_issue(&module, &text, flags) {
             if issue.incomplete && flags & PYCF_ALLOW_INCOMPLETE_INPUT != 0 {
                 return raise_incomplete_input(&issue, filename);
             }
             return raise_issue(&issue, filename);
         }
-    };
+    }
     let key = CompileKey {
         source: text.clone(),
         filename: filename.to_string(),
@@ -6419,6 +6894,53 @@ mod validation_tests {
     }
 
     #[test]
+    fn interactive_mode_enforces_a_single_statement() {
+        let source = "a = 1; b = 2";
+        let module = parse_checked(source, UnitMode::Single, "<test>", false)
+            .expect("a semicolon statement list is one statement");
+        assert!(single_mode_issue(&module, source, 0).is_none());
+
+        let source = "a = 1\nb = 2";
+        let module = parse_checked(source, UnitMode::Single, "<test>", false)
+            .expect("two statements parse individually");
+        let issue = single_mode_issue(&module, source, 0).expect("second line is rejected");
+        assert_eq!(
+            issue.message,
+            "multiple statements found while compiling a single statement"
+        );
+    }
+
+    #[test]
+    fn interactive_mode_needs_an_implied_final_newline() {
+        let source = "def f():\n    pass";
+        let module = parse_checked(source, UnitMode::Single, "<test>", false)
+            .expect("the compound statement parses");
+        assert!(single_mode_issue(&module, source, 0).is_none());
+        let issue = single_mode_issue(
+            &module,
+            source,
+            PYCF_DONT_IMPLY_DEDENT | PYCF_ALLOW_INCOMPLETE_INPUT,
+        )
+        .expect("a compound statement at EOF is incomplete");
+        assert!(issue.incomplete);
+
+        let source = "def f():\n    pass\n";
+        let module = parse_checked(source, UnitMode::Single, "<test>", false)
+            .expect("the compound statement parses");
+        assert!(single_mode_issue(&module, source, PYCF_DONT_IMPLY_DEDENT).is_none());
+    }
+
+    #[test]
+    fn missing_colon_after_a_compound_header() {
+        // test_syntax.test_barry_as_flufl_with_syntax_errors: the `!=` above
+        // must not change the diagnostic for the `try` without its colon.
+        let source = "def func1():\n    if a != b:\n        raise ValueError\n\ndef func2():\n    try\n        return 1\n    finally:\n        pass\n";
+        let issue = rejection(source);
+        assert_eq!(issue.message, "expected ':'");
+        assert_eq!(issue.line, 6);
+    }
+
+    #[test]
     fn barry_swaps_the_inequality_operator() {
         let issue = parse_checked("2 != 3", UnitMode::Exec, "<test>", true)
             .expect_err("barry mode rejects !=");
@@ -6665,11 +7187,62 @@ mod validation_tests {
     }
 
     #[test]
+    fn type_parameters_validate_names_and_defaults() {
+        assert_eq!(
+            rejection("def f[T, T](): pass\n").message,
+            "duplicate type parameter 'T'"
+        );
+        assert_eq!(
+            rejection("class C[*A, **A]: pass\n").message,
+            "duplicate type parameter 'A'"
+        );
+        assert_eq!(
+            rejection("type X[**P, P] = int\n").message,
+            "duplicate type parameter 'P'"
+        );
+        assert_eq!(
+            rejection("def f[T=int, U](): pass\n").message,
+            "non-default type parameter 'U' follows default type parameter"
+        );
+        assert_eq!(
+            rejection("def f[*Ts=(), **P](): pass\n").message,
+            "non-default type parameter 'P' follows default type parameter"
+        );
+        accepts("def f[T: int, U](): pass\n");
+        accepts("def f[T=int, U=str](): pass\n");
+        accepts("def f[T, U=int](): pass\n");
+        accepts("def f[T=int, *Ts=(), **P=...](): pass\n");
+    }
+
+    #[test]
+    fn syntax_warning_becomes_syntax_error_under_error_filter() {
+        crate::exc::init();
+        let action = value::str_alloc("error".to_string());
+        let category = crate::exc::exception_class(crate::exc::SYNTAX_WARNING);
+        let roots = crate::heap::root_values(&[action, category]);
+        crate::modules::warnings::call("resetwarnings", &[]);
+        crate::modules::warnings::call("simplefilter", &[action, category]);
+        let issue = rejection("1 is 1");
+        crate::modules::warnings::call("resetwarnings", &[]);
+        crate::heap::release_roots(roots);
+        assert_eq!(
+            issue.message,
+            "\"is\" with 'int' literal. Did you mean \"==\"?"
+        );
+    }
+
+    #[test]
     fn top_level_await_flag_is_honored() {
         parse_checked_full("await x", UnitMode::Exec, "<test>", false, true)
             .expect("top-level await compiles with PyCF_ALLOW_TOP_LEVEL_AWAIT");
-        parse_checked_full("[await x for x in y]", UnitMode::Exec, "<test>", false, true)
-            .expect("top-level async comprehension compiles with the flag");
+        parse_checked_full(
+            "[await x for x in y]",
+            UnitMode::Exec,
+            "<test>",
+            false,
+            true,
+        )
+        .expect("top-level async comprehension compiles with the flag");
         let issue = parse_checked_full("class C:\n await x", UnitMode::Exec, "<test>", false, true)
             .expect_err("a class body is not an async scope");
         assert_eq!(issue.message, "'await' outside function");
@@ -6690,5 +7263,182 @@ mod validation_tests {
         accepts("def f(p, *, k=1, **kwargs):\n pass\n");
         accepts("def f(a: '*,', **kwargs):\n pass\n");
         accepts("def f(a: int * 2 = 1, **kwargs):\n pass\n");
+    }
+}
+
+#[cfg(test)]
+mod async_exec_tests {
+    use super::*;
+
+    /// Runs `source` in a fresh dict and returns that namespace.
+    fn exec_source(source: &str) -> i64 {
+        let source_value = value::str_alloc(source.to_string());
+        let globals_ns = value::dict_new(Vec::new());
+        let roots = crate::heap::root_values(&[source_value, globals_ns]);
+        let _ = builtin_exec(&[source_value, globals_ns]);
+        crate::heap::release_roots(roots);
+        globals_ns
+    }
+
+    #[test]
+    fn async_def_creates_a_drivable_coroutine() {
+        // The heap is process-wide; the guard keeps a concurrently running
+        // reset test from freeing these objects mid-test.
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let globals_ns = exec_source("async def f():\n    return 7\n");
+        let roots = crate::heap::root_values(&[globals_ns]);
+        assert!(!crate::exc::pending(), "exec(async def) failed");
+        let function = dict_lookup(globals_ns, "f").expect("f is bound");
+        let function_roots = crate::heap::root_values(std::slice::from_ref(&function));
+        let flags = value::as_function(function).expect("function value").flags;
+        assert_ne!(flags & value::FUNCTION_FLAG_ASYNC, 0);
+        assert_eq!(flags & value::FUNCTION_FLAG_GENERATOR, 0);
+        let coroutine = runtime_builtins::call(function, 0, std::ptr::null());
+        assert!(
+            !crate::exc::pending(),
+            "calling the coroutine function failed"
+        );
+        let coroutine_roots = crate::heap::root_values(std::slice::from_ref(&coroutine));
+        assert_eq!(
+            value::as_fiber(coroutine).map(|fiber| fiber.kind),
+            Some(fiber::FiberKind::Coroutine)
+        );
+        let result = fiber::await_value(coroutine);
+        assert!(!crate::exc::pending(), "awaiting the coroutine failed");
+        assert_eq!(value::as_integer(result), Some(7));
+        crate::heap::release_roots(coroutine_roots);
+        crate::heap::release_roots(function_roots);
+        crate::heap::release_roots(roots);
+    }
+
+    /// The runtime compiler serves `globals()`/`locals()` from the namespace
+    /// the caller supplied, not from a missing frame (test_builtin's
+    /// `eval("globals()['A']", globals=data)`).
+    #[test]
+    fn namespaces_serve_direct_globals_and_locals() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let key = value::str_alloc("A".to_string());
+        let item = int_value(7);
+        let globals = value::dict_new(vec![(key, item)]);
+        let roots = crate::heap::root_values(&[globals]);
+        let source = value::str_alloc("globals()['A']".to_string());
+        let source_roots = crate::heap::root_values(std::slice::from_ref(&source));
+        let result = builtin_eval(&[source, globals]);
+        assert!(!crate::exc::pending(), "eval(globals()...) failed");
+        assert_eq!(value::as_integer(result), Some(7));
+
+        let same = value::str_alloc("globals() is locals()".to_string());
+        let same_roots = crate::heap::root_values(std::slice::from_ref(&same));
+        let result = builtin_eval(&[same, globals]);
+        assert_eq!(result, value::TRUE);
+
+        let dir_source = value::str_alloc("dir()".to_string());
+        let dir_roots = crate::heap::root_values(std::slice::from_ref(&dir_source));
+        let result = builtin_eval(&[dir_source, globals]);
+        let names: Vec<&str> = value::as_list(result)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|name| value::as_str(*name))
+            .collect();
+        assert!(names.contains(&"A"), "dir() names: {names:?}");
+        crate::heap::release_roots(dir_roots);
+        crate::heap::release_roots(same_roots);
+        crate::heap::release_roots(source_roots);
+        crate::heap::release_roots(roots);
+    }
+
+    /// A class body's `__class__`/`__classdict__` cells are visible to nested
+    /// scopes, while the body itself still cannot read `__class__` before the
+    /// class exists (test_listcomps' class-scope cases).
+    #[test]
+    fn class_body_cells_are_visible_to_nested_scopes() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let globals = exec_source(
+            "class C:\n    f = lambda: __class__\n    d = [(lambda: __classdict__)() for _ in [1]][0]\n",
+        );
+        let roots = crate::heap::root_values(&[globals]);
+        assert!(!crate::exc::pending(), "class body failed");
+        let class = dict_lookup(globals, "C").expect("C is bound");
+        let class_roots = crate::heap::root_values(std::slice::from_ref(&class));
+        let namespace = value::class_namespace(class);
+        let function = namespace
+            .iter()
+            .find(|(name, _)| name == "f")
+            .map(|(_, item)| *item)
+            .expect("f is a class attribute");
+        let function_roots = crate::heap::root_values(std::slice::from_ref(&function));
+        let class_value = runtime_builtins::call(function, 0, std::ptr::null());
+        assert!(!crate::exc::pending(), "lexical __class__ lookup failed");
+        assert_eq!(class_value, class);
+        let dict = namespace
+            .iter()
+            .find(|(name, _)| name == "d")
+            .map(|(_, item)| *item)
+            .expect("d is a class attribute");
+        let dict_roots = crate::heap::root_values(std::slice::from_ref(&dict));
+        assert!(
+            value::as_dict(dict)
+                .unwrap_or(&[])
+                .iter()
+                .any(|(key, _)| value::as_str(*key) == Some("f")),
+            "__classdict__ is the class body namespace"
+        );
+
+        let failed = exec_source("class D:\n    value = __class__\n");
+        assert_eq!(crate::exc::pending_tag(), ExcKind::NameError.tag() as i64);
+        crate::exc::clear();
+        crate::heap::release_roots(crate::heap::root_values(&[failed]));
+        crate::heap::release_roots(dict_roots);
+        crate::heap::release_roots(function_roots);
+        crate::heap::release_roots(class_roots);
+        crate::heap::release_roots(roots);
+    }
+
+    #[test]
+    fn async_generator_yields_items() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let globals_ns = exec_source("async def g():\n    yield 1\n    yield 2\n");
+        let roots = crate::heap::root_values(&[globals_ns]);
+        assert!(!crate::exc::pending(), "exec(async gen) failed");
+        let function = dict_lookup(globals_ns, "g").expect("g is bound");
+        let function_roots = crate::heap::root_values(std::slice::from_ref(&function));
+        let flags = value::as_function(function).expect("function value").flags;
+        assert_ne!(flags & value::FUNCTION_FLAG_ASYNC, 0);
+        assert_ne!(flags & value::FUNCTION_FLAG_GENERATOR, 0);
+        let agen = runtime_builtins::call(function, 0, std::ptr::null());
+        assert!(!crate::exc::pending(), "calling the async generator failed");
+        let agen_roots = crate::heap::root_values(std::slice::from_ref(&agen));
+        assert_eq!(
+            value::as_fiber(agen).map(|fiber| fiber.kind),
+            Some(fiber::FiberKind::AsyncGenerator)
+        );
+        let mut items = Vec::new();
+        loop {
+            let awaitable = methods::call(
+                agen,
+                b"__anext__".as_ptr(),
+                "__anext__".len(),
+                0,
+                std::ptr::null(),
+            );
+            let item = fiber::await_value(awaitable);
+            if crate::exc::pending() {
+                assert_eq!(
+                    crate::exc::pending_tag(),
+                    ExcKind::StopAsyncIteration.tag() as i64
+                );
+                crate::exc::clear();
+                break;
+            }
+            items.push(value::as_integer(item).expect("integer item"));
+        }
+        assert_eq!(items, vec![1, 2]);
+        crate::heap::release_roots(agen_roots);
+        crate::heap::release_roots(function_roots);
+        crate::heap::release_roots(roots);
     }
 }

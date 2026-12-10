@@ -33,6 +33,7 @@ use num_bigint::{BigInt, Sign};
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::core::globals;
+use crate::core::trace;
 
 pub(crate) mod extension;
 // Generated registry for directory-owned modules (`modules/*/module.toml`);
@@ -861,7 +862,14 @@ pub(crate) fn module_dict(module: &str) -> i64 {
         crate::heap::release_roots(roots);
         return dict;
     };
-    let mut names: Vec<&'static str> = spec.functions.iter().map(|f| f.name).collect();
+    // Dotted spec names are internal dispatch spellings (`Class.method`,
+    // `handle.add_argument`), never Python attributes of the module.
+    let mut names: Vec<&'static str> = spec
+        .functions
+        .iter()
+        .map(|f| f.name)
+        .filter(|name| !name.contains('.'))
+        .collect();
     names.extend(spec.constants.iter().map(|c| c.name));
     if let Some(definition) = registry::lookup(module) {
         if let Some(extra) = definition.names {
@@ -884,6 +892,7 @@ pub(crate) fn module_dict(module: &str) -> i64 {
         .functions
         .iter()
         .map(|function| function.name)
+        .filter(|name| !name.contains('.'))
         .chain(spec.constants.iter().map(|constant| constant.name));
     for name in spec_names {
         let present = value::as_dict(dict).is_some_and(|pairs| {
@@ -1002,7 +1011,40 @@ fn call_native_at(
         // SAFETY: ABI contract: `argv..argv+argc` is readable; length checked above.
         unsafe { std::slice::from_raw_parts(argv, argc) }
     };
-    dispatch(module_name, function_name, args)
+    // CPython profiles a call of a C function object but not construction
+    // through the `tp_call` slot of a type, so the builtin type spellings
+    // dispatched here (`builtins.list`, `builtins.object`, ...) stay silent.
+    if native_name_is_type(module_name, function_name) {
+        return dispatch(module_name, function_name, args);
+    }
+    trace::c_call_event(NONE);
+    let result = dispatch(module_name, function_name, args);
+    if exc::pending() {
+        trace::c_exception_event(NONE);
+    } else {
+        trace::c_return_event(NONE);
+    }
+    result
+}
+
+/// Whether a native function name denotes a callable type rather than a C
+/// function.
+///
+/// Every `builtins` member that spells a type answers through the module
+/// dispatcher, but CPython profiles only `builtin_function_or_method` calls;
+/// `list()` or `object()` raise no `c_call`. The set is the type spellings in
+/// `builtins` that have no [`hydro_ir::Builtin`] variant of their own plus the
+/// callable types that do.
+fn native_name_is_type(module: &str, function: &str) -> bool {
+    if module != "builtins" {
+        return false;
+    }
+    match function {
+        "object" | "super" | "reversed" | "enumerate" | "zip" | "map" | "filter"
+        | "classmethod" | "staticmethod" | "property" | "slice" | "complex" => true,
+        _ => hydro_ir::Builtin::from_name(function)
+            .is_some_and(|builtin| value::is_builtin_type(&builtin)),
+    }
 }
 
 /// Keyword variant of [`call_native`] for a native function value.
@@ -2488,6 +2530,109 @@ mod tests {
     }
 
     #[test]
+    fn native_calls_emit_c_profile_events() {
+        thread_local! {
+            static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        extern "C" fn recorder(argv: *const i64) -> i64 {
+            if argv.is_null() {
+                return NONE;
+            }
+            // SAFETY: the profile ABI passes `(frame, event, arg)`.
+            let args = unsafe { std::slice::from_raw_parts(argv, 3) };
+            let event = value::as_str(args[1]).unwrap_or("?").to_string();
+            EVENTS.with(|events| events.borrow_mut().push(event));
+            NONE
+        }
+        let events = || EVENTS.with(|events| events.borrow().clone());
+
+        exc::init();
+        EVENTS.with(|events| events.borrow_mut().clear());
+        let hook = value::function_new(recorder as *const () as usize, 3, "hook".to_string());
+        assert_eq!(crate::core::trace::setprofile(hook), NONE);
+        exc::frame_enter_ptr(b"profiled".as_ptr(), 8);
+        exc::frame_bind(
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+            1,
+        );
+
+        // A C function reports the pair around its dispatch.
+        assert_eq!(as_float(call("math", "sqrt", &[int(36)])), 6.0);
+        // A native call that raises reports `c_exception` instead of
+        // `c_return`.
+        assert_eq!(call("math", "sqrt", &[int(-1)]), NONE);
+        exc::clear();
+        // Constructing through a type stays silent, exactly like CPython.
+        assert!(value::as_list(call("builtins", "list", &[])).is_some());
+        // First-class builtin functions take the same wrapper.
+        let repr = value::builtin_function_new(hydro_ir::Builtin::Repr);
+        assert_eq!(value::to_string(call_value(repr, &[int(5)])), "5");
+
+        exc::frame_leave();
+        assert_eq!(crate::core::trace::setprofile(NONE), NONE);
+        assert_eq!(
+            events(),
+            [
+                "call",
+                "c_call",
+                "c_return",
+                "c_call",
+                "c_exception",
+                "c_call",
+                "c_return",
+                "return",
+            ]
+        );
+        exc::init();
+    }
+
+    #[test]
+    fn first_class_globals_recovers_the_frame_module() {
+        // The global store is process-wide; serialise with the tests that
+        // reset it (they take the same guard).
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        // A frame registered by generated code or the tree-walk interpreter
+        // carries its module key; `globals` used as a value has no hidden
+        // module argument, so it reads the innermost frame's key.
+        let module = b"hydro_frame_module_test";
+        globals::set(
+            std::str::from_utf8(module).expect("utf-8"),
+            "answer",
+            int(42),
+        );
+        exc::frame_enter_ptr(b"globals_probe".as_ptr(), 13);
+        exc::frame_bind(
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            module.as_ptr(),
+            module.len(),
+            1,
+        );
+        let globals_fn = value::builtin_function_new(hydro_ir::Builtin::Globals);
+        let view = call_value(globals_fn, &[]);
+        let answer = value::as_dict(view).and_then(|pairs| {
+            pairs
+                .iter()
+                .find_map(|(key, item)| (value::as_str(*key) == Some("answer")).then_some(*item))
+        });
+        assert_eq!(answer, Some(int(42)));
+        exc::frame_leave();
+        exc::init();
+    }
+
+    #[test]
     fn native_functions_survive_gc_in_containers() {
         exc::init();
         let sqrt = get("math", "sqrt");
@@ -2702,7 +2847,7 @@ mod tests {
     fn async_generator_aclose_before_start_is_an_awaitable_coroutine() {
         exc::init();
         let agen = value::fiber_async_generator_new(
-            unstarted_asyncgen_entry as usize,
+            unstarted_asyncgen_entry as *const () as usize,
             "gen".to_string(),
             Vec::new(),
         )
@@ -2728,7 +2873,7 @@ mod tests {
         // A not-yet-awaited coroutine reports completion through
         // `send(None)` and refuses a second resume.
         let other = value::fiber_async_generator_new(
-            unstarted_asyncgen_entry as usize,
+            unstarted_asyncgen_entry as *const () as usize,
             "gen".to_string(),
             Vec::new(),
         )

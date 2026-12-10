@@ -1583,9 +1583,7 @@ fn sequence_type_error() -> i64 {
 
 fn sequence_self(args: &[i64]) -> Option<i64> {
     let receiver = argument(args, 0);
-    if value::as_instance(receiver).is_none() {
-        return None;
-    }
+    value::as_instance(receiver)?;
     value::instance_attr(receiver, SEQUENCE_INSNS)?;
     Some(receiver)
 }

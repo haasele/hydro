@@ -73,6 +73,12 @@ pub(crate) fn call(
     // `dict.__repr__(value)` lowers to a method call on the builtin type
     // value instead of an attribute read, so dispatch the type-level `repr`
     // slot here as well as through `getattr`.
+    // Code objects expose their introspection methods (`co_lines()`,
+    // `co_positions()`, `replace(**changes)`); the attribute read returns the
+    // bound method and this dispatch runs it.
+    if value::as_code(obj).is_some() {
+        return code_method(obj, &method, argc, argv);
+    }
     if method == "__repr__" {
         if let Some(function) = value::as_function(obj) {
             if matches!(
@@ -248,11 +254,7 @@ pub(crate) fn call(
                     rest.len()
                 ));
             }
-            return builtins::call_builtin(
-                hydro_ir::Builtin::Dir,
-                1,
-                &receiver as *const i64,
-            );
+            return builtins::call_builtin(hydro_ir::Builtin::Dir, 1, &receiver as *const i64);
         }
         if !args.is_empty() {
             return type_error(format!(
@@ -264,15 +266,16 @@ pub(crate) fn call(
     }
     if obj == NONE && matches!(method.as_str(), "__eq__" | "__ne__") {
         if args.len() != 1 {
-            return type_error(format!(
-                "expected 1 argument, got {}",
-                args.len()
-            ));
+            return type_error(format!("expected 1 argument, got {}", args.len()));
         }
         // CPython's NoneType slots: only another `None` compares, and every
         // other operand is left to the reflected operation.
         if args[0] == NONE {
-            return if method == "__eq__" { value::TRUE } else { value::FALSE };
+            return if method == "__eq__" {
+                value::TRUE
+            } else {
+                value::FALSE
+            };
         }
         return value::NOT_IMPLEMENTED;
     }
@@ -858,6 +861,18 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
     let Some(class) = value::instance_class_value(obj) else {
         return attribute_error(obj, method);
     };
+    // CPython 3.12+ deprecates `gen.throw(typ, val, tb)`; the coroutine
+    // wrapper sees the raw call-site arity here, before the signature binder
+    // fills the optional slots with their `None` defaults.
+    if method == "throw"
+        && argc > 1
+        && matches!(
+            value::class_lookup(class, "__coroutine_wrapper__"),
+            Some(value::ClassEntry::Attr(marker)) if marker == value::TRUE
+        )
+    {
+        warn_throw_signature("throw");
+    }
     let entry = value::class_lookup(class, method);
     // CPython's `object.__init__`: extra arguments are tolerated only when the
     // type overrides `object.__new__` — the allocator consumed them already
@@ -1564,6 +1579,20 @@ fn call_with_keywords(target: i64, args: &[i64], keywords: &[(String, i64)]) -> 
 /// `AttributeError` here. A name missing from the class namespace is resolved
 /// on the metaclass, where the class itself is the receiver.
 fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) -> i64 {
+    // `type(it).__anext__(it)` / `type(gen).__next__(gen)`: the fiber type
+    // classes expose unbound protocol methods, and a call through the class
+    // forwards to the receiver's own dispatcher.
+    if value::class_display_name(class)
+        .is_some_and(|name| matches!(name, "generator" | "coroutine" | "async_generator"))
+    {
+        // The class stores the protocol methods unbound, so the explicit
+        // receiver is the first argument; calling the function value directly
+        // runs the same entry point an attribute read would return.
+        if let Some(value::ClassEntry::Method(_, function)) = value::class_lookup(class, method) {
+            return builtins::call(function, argc, argv);
+        }
+        return attribute_error(class, method);
+    }
     // `io.IOBase.register(Sub)` is a virtual-ABC registration. The cached
     // `IOBase` has no `ABCMeta`, so accept the subclass directly; `_pyio` uses
     // this only to declare its pure-Python class as the virtual base.
@@ -1883,32 +1912,72 @@ fn call_user_method_kw(
     }
 
     let mut extra_keywords: Vec<(String, i64)> = Vec::new();
+    let mut positional_only_keywords: Vec<String> = Vec::new();
+    let mut unexpected: Option<String> = None;
+    // With `**kwargs`, a keyword naming a positional-only parameter is not a
+    // conflict: CPython collects it into the kwargs dict instead, exactly like
+    // the plain-function binder in `builtins::call_kw`.
+    let has_kwargs = signature
+        .iter()
+        .skip(receiver_count)
+        .any(|param| param.kind == ParamKind::KwArg);
     for (name, argument) in &keywords.items {
         let mut matched = false;
         for (index, param) in signature.iter().enumerate().skip(receiver_count) {
-            if param.kind != ParamKind::Positional && param.kind != ParamKind::KwOnly {
+            if param.name != *name {
                 continue;
             }
-            if param.name == *name {
-                if slots[index].is_some() {
-                    return type_error(format!(
-                        "{receiver_name}.{method}() got multiple values for argument '{name}'"
-                    ));
+            // A positional-only parameter never accepts a keyword: CPython
+            // collects the names and reports them together after binding, or
+            // forwards the value to `**kwargs` when that slot exists.
+            if param.kind == ParamKind::PosOnly {
+                if has_kwargs {
+                    break;
                 }
-                slots[index] = Some(*argument);
+                positional_only_keywords.push(name.clone());
                 matched = true;
                 break;
             }
-        }
-        if !matched {
-            if signature.iter().any(|param| param.kind == ParamKind::KwArg) {
-                extra_keywords.push((name.clone(), *argument));
-            } else {
+            if param.kind != ParamKind::Positional && param.kind != ParamKind::KwOnly {
+                continue;
+            }
+            if slots[index].is_some() {
                 return type_error(format!(
-                    "{receiver_name}.{method}() got an unexpected keyword argument '{name}'"
+                    "{receiver_name}.{method}() got multiple values for argument '{name}'"
                 ));
             }
+            slots[index] = Some(*argument);
+            matched = true;
+            break;
         }
+        if !matched {
+            if has_kwargs {
+                extra_keywords.push((name.clone(), *argument));
+            } else if unexpected.is_none() {
+                unexpected = Some(name.clone());
+            }
+        }
+    }
+    // A positional-only name passed by keyword wins over an unrelated
+    // unexpected keyword, whatever the call-site order (CPython reports the
+    // collected names in signature order).
+    if !positional_only_keywords.is_empty() {
+        let conflicts: Vec<&str> = signature
+            .iter()
+            .skip(receiver_count)
+            .filter(|param| param.kind == ParamKind::PosOnly)
+            .filter(|param| positional_only_keywords.contains(&param.name))
+            .map(|param| param.name.as_str())
+            .collect();
+        return type_error(format!(
+            "{receiver_name}.{method}() got some positional-only arguments passed as keyword arguments: '{}'",
+            conflicts.join(", ")
+        ));
+    }
+    if let Some(name) = unexpected {
+        return type_error(format!(
+            "{receiver_name}.{method}() got an unexpected keyword argument '{name}'"
+        ));
     }
 
     let vararg_index = signature
@@ -2137,6 +2206,9 @@ pub(crate) fn call_kw(
         Ok(keywords) => keywords,
         Err(err) => return err,
     };
+    if value::as_code(obj).is_some() {
+        return code_method_kw(obj, &method, &args, &keywords.items);
+    }
     // Unbound native `dict` mapping methods (see `value::dict_native_class`).
     if value::is_dict_method_receiver(obj) {
         let roots = crate::heap::root_values(&args);
@@ -2410,6 +2482,16 @@ pub(crate) fn call_kw(
             if let Some(value::ClassEntry::Attr(item)) = value::class_lookup(state.class, &method) {
                 if let Some(resolved) = descriptor_get(item, obj, state.class) {
                     return builtins::call_kw(resolved, argc, argv, kwargc, kw_argv);
+                }
+                // A class stored as a class attribute (`class Outer: class
+                // Inner: ...`) is returned unchanged by attribute access, so
+                // `self.Inner(value=...)` calls the class value itself with no
+                // receiver. The positional path already runs
+                // `builtins::call(item, ...)` through `call_bound_entry`; the
+                // keyword path must forward the names to the class constructor
+                // (which binds `__init__`) instead of rejecting them.
+                if value::as_class(item).is_some() {
+                    return builtins::call_kw(item, argc, argv, kwargc, kw_argv);
                 }
                 // A decorated method is stored as a plain attribute whose
                 // value is a callable wrapper (`@contextmanager` stores a
@@ -3421,7 +3503,17 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         if let Some(class) = value::instance_class_value(obj) {
             if let Some(entry) = value::class_lookup(class, attr) {
                 match entry {
-                    value::ClassEntry::Attr(item) => return item,
+                    // A class attribute may be a descriptor (`property(...)`,
+                    // `classmethod(...)`, `staticmethod(...)`, or a user
+                    // object with `__get__`): bind it to the instance exactly
+                    // like CPython, so `StrEnum`'s `.value` does not leak the
+                    // property object. Plain values stay untouched.
+                    value::ClassEntry::Attr(item) => {
+                        return match descriptor_get(item, obj, class) {
+                            Some(resolved) => resolved,
+                            None => item,
+                        }
+                    }
                     value::ClassEntry::Method(kind, function) => {
                         return match kind {
                             hydro_ir::MethodKind::Normal => value::partial_new(function, vec![obj]),
@@ -3468,6 +3560,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     if let Some(fiber) = value::as_fiber(obj) {
         if fiber.kind == crate::fiber::FiberKind::Generator {
             match attr {
+                "__name__" | "__qualname__" => return value::str_alloc(fiber.name.clone()),
                 "gi_running" => return value::bool_value(crate::fiber::is_running(obj)),
                 "gi_yieldfrom" => return crate::fiber::yieldfrom_value(obj),
                 "gi_code" => return crate::fiber::code_value(obj),
@@ -3475,8 +3568,22 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 _ => {}
             }
         }
-        if fiber.kind == crate::fiber::FiberKind::Coroutine && attr == "cr_origin" {
-            return crate::fiber::origin_value(obj);
+        if fiber.kind == crate::fiber::FiberKind::Coroutine {
+            match attr {
+                "__name__" | "__qualname__" => return value::str_alloc(fiber.name.clone()),
+                "cr_origin" => return crate::fiber::origin_value(obj),
+                "cr_running" => return value::bool_value(crate::fiber::is_running(obj)),
+                "cr_code" => return crate::fiber::code_value(obj),
+                "cr_frame" => return crate::fiber::frame_value(obj),
+                "cr_await" => return fiber.awaiting,
+                // `coro.__await__()` builds the iterator wrapper that drives
+                // the coroutine through the raw `send`/`throw`/`close`
+                // protocol (CPython's `coroutine_wrapper`).
+                "__await__" if !fiber.owned => {
+                    return value::bound_method_new(obj, attr.to_string())
+                }
+                _ => {}
+            }
         }
         if fiber.kind == crate::fiber::FiberKind::AsyncGenerator {
             match attr {
@@ -3485,6 +3592,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 // name only.
                 "__name__" | "__qualname__" => return value::str_alloc(fiber.name.clone()),
                 "ag_running" => return value::bool_value(crate::fiber::is_running(obj)),
+                "ag_frame" => return crate::fiber::frame_value(obj),
+                "ag_code" => return crate::fiber::code_value(obj),
+                "ag_await" => return NONE,
                 _ => {}
             }
         }
@@ -3496,6 +3606,11 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         return attribute_error(obj, attr);
     }
     if value::as_code(obj).is_some() {
+        // `co_lines`, `co_positions` and `replace` are methods, not data
+        // attributes; the other `co_*` slots come from the code state.
+        if matches!(attr, "co_lines" | "co_positions" | "replace") {
+            return value::bound_method_new(obj, attr.to_string());
+        }
         if let Some(attribute) = exc::code_attr(obj, attr) {
             return attribute;
         }
@@ -4222,6 +4337,18 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             };
         }
         return match attr {
+            // CPython's `classmethod`/`staticmethod` objects expose the
+            // callable they wrap through `__func__` (and the `__wrapped__`
+            // alias). A module-level `@staticmethod def f` therefore keeps
+            // `f.__func__.__code__` introspection working.
+            "__func__" | "__wrapped__"
+                if matches!(
+                    state.kind,
+                    value::DescriptorKind::Classmethod | value::DescriptorKind::Staticmethod
+                ) =>
+            {
+                state.target
+            }
             "__get__" | "__set__" if state.kind == value::DescriptorKind::TypeAnnotations => {
                 value::bound_method_new(obj, attr.to_string())
             }
@@ -4385,6 +4512,18 @@ pub(crate) fn setattr(obj: i64, name: *const u8, name_len: usize, new_value: i64
 fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
     if let Some(result) = crate::modules::argparse::handle_setattr(obj, attr, new_value) {
         return result;
+    }
+    // Generator/coroutine/async-generator objects expose a writable
+    // `__name__`/`__qualname__` (CPython 3.11+ for async generators). The
+    // runtime stores one bare name, so both spellings update it.
+    if value::as_fiber(obj).is_some() && matches!(attr, "__name__" | "__qualname__") {
+        let Some(text) = value::as_str(new_value) else {
+            return type_error(format!("{attr} must be a string"));
+        };
+        if let Some(state) = value::fiber_state_mut(obj) {
+            state.name = text.to_string();
+        }
+        return NONE;
     }
     // Exception members (`StopIteration.value`, `__context__`, `__cause__`,
     // `__suppress_context__`) are writable C-level slots, not instance-dict
@@ -11514,12 +11653,9 @@ fn glob_match_chars(pattern: &[char], text: &[char]) -> bool {
 
 /// Methods of a generator object (`generator.send/throw/close`).
 ///
-/// Only positional arguments are supported. `throw` accepts an exception
-/// *instance* only: Hydro has no exception class objects, so the supported form
-/// is `gen.throw(e)` where `e` is an exception object obtained from
-/// `except ... as e` (or another runtime-provided exception value).
-/// `throw` takes exactly one argument; the CPython 3-argument form (type,
-/// value, traceback) is not available.
+/// Only positional arguments are supported. `throw` accepts the legacy
+/// `(type[, value[, traceback]])` forms too: like CPython they emit a
+/// `DeprecationWarning`, and an instance may not carry a separate value.
 fn generator_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     match method {
         // Generators are their own iterators.
@@ -11542,10 +11678,19 @@ fn generator_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             crate::fiber::send_value(obj, args[0])
         }
         "throw" => {
-            if let Some(err) = check_arity("generator", method, args.len(), 1, 1) {
+            if let Some(err) = check_arity("generator", method, args.len(), 1, 3) {
                 return err;
             }
-            crate::fiber::throw_value(obj, args[0])
+            if args.len() > 1 {
+                warn_throw_signature("throw");
+            }
+            let val = args.get(1).copied().unwrap_or(NONE);
+            let tb = args.get(2).copied().unwrap_or(NONE);
+            let exception = exception_from_throw(args[0], val, tb);
+            if exc::pending() {
+                return NONE;
+            }
+            crate::fiber::throw_value(obj, exception)
         }
         "close" => {
             if let Some(err) = check_arity("generator", method, args.len(), 0, 0) {
@@ -11579,26 +11724,18 @@ fn async_generator_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             crate::fiber::asend_value(obj, args[0])
         }
         "athrow" => {
-            if let Some(err) = check_arity("async_generator", method, args.len(), 1, 1) {
+            if let Some(err) = check_arity("async_generator", method, args.len(), 1, 3) {
                 return err;
             }
-            crate::fiber::athrow_value(obj, args[0])
+            athrow_method(obj, args)
         }
         "aclose" => {
             if let Some(err) = check_arity("async_generator", method, args.len(), 0, 0) {
                 return err;
             }
-            if !crate::fiber::is_started(obj) {
-                // Closing a never-started generator produces a coroutine that
-                // only marks it closed. Model it as a real awaitable: an
-                // unawaited one warns when collected, exactly like CPython's
-                // `async_generator_athrow` in `aclose()` mode.
-                let result = crate::fiber::aclose_value(obj);
-                if exc::pending() {
-                    return result;
-                }
-                return asyncgen_method_awaitable(obj, "aclose");
-            }
+            // Always a real awaitable, like CPython's `async_generator_athrow`
+            // in `aclose()` mode: it runs the close (and its `finally` awaits)
+            // when awaited or sent into, and warns when collected unawaited.
             crate::fiber::aclose_value(obj)
         }
         "__name__" | "__qualname__" => {
@@ -11615,22 +11752,33 @@ fn async_generator_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 }
 
 // -------------------------------------------------------------------------
-// Async-generator method coroutines (`agen.aclose()`)
+// Async-generator method awaitables (`agen.__anext__()`/`asend()`/...)
 // -------------------------------------------------------------------------
 
 /// Class-namespace marker identifying an async-generator method awaitable.
 const AGEN_METHOD_MARKER: &str = "__asyncgen_method__";
-/// `0` while the coroutine has not run, `1` once awaited/closed/thrown into.
+/// `0` while the awaitable has not run, `1` while driving, `2` once closed.
 const AGEN_METHOD_STATE: &str = "_state";
-/// The async generator the coroutine drives.
+/// The async generator the awaitable drives.
 const AGEN_METHOD_GENERATOR: &str = "_generator";
-/// The method name used by the unawaited warning (`aclose`).
+/// Awaitable kind: `anext`, `asend`, `athrow` or `aclose`.
 const AGEN_METHOD_NAME: &str = "_method";
+/// Initial send value (`asend(value)`), or `None`.
+const AGEN_METHOD_SENDVAL: &str = "_sendval";
+/// Exception raised at the first resume (`athrow(exception)`), or `None`.
+const AGEN_METHOD_INJECT: &str = "_inject";
+/// Whether this is an `aclose()` awaitable (CPython's aclose mode).
+const AGEN_METHOD_CLOSING: &str = "_closing";
 
-/// Awaited/closed state value for the method coroutine.
-const AGEN_METHOD_PENDING: i64 = 0;
+const AGEN_METHOD_INIT: i64 = 0;
+const AGEN_METHOD_ITER: i64 = 1;
+const AGEN_METHOD_CLOSED: i64 = 2;
 
-fn agen_method_self_parameter() -> value::ParamMeta {
+fn agen_int(value: i64) -> i64 {
+    ops::int_result(value)
+}
+
+fn agen_self_parameter() -> value::ParamMeta {
     value::ParamMeta {
         name: "self".to_string(),
         kind: ParamKind::Positional,
@@ -11638,7 +11786,7 @@ fn agen_method_self_parameter() -> value::ParamMeta {
     }
 }
 
-fn agen_method_parameter(name: &str) -> value::ParamMeta {
+fn agen_parameter(name: &str) -> value::ParamMeta {
     value::ParamMeta {
         name: name.to_string(),
         kind: ParamKind::Positional,
@@ -11646,7 +11794,7 @@ fn agen_method_parameter(name: &str) -> value::ParamMeta {
     }
 }
 
-fn agen_method_default_parameter(name: &str) -> value::ParamMeta {
+fn agen_default_parameter(name: &str) -> value::ParamMeta {
     value::ParamMeta {
         name: name.to_string(),
         kind: ParamKind::Positional,
@@ -11654,66 +11802,86 @@ fn agen_method_default_parameter(name: &str) -> value::ParamMeta {
     }
 }
 
-fn agen_method_native(
+fn agen_native_method(
     name: &str,
     function: &'static str,
     entry: extern "C" fn(*const i64) -> i64,
     signature: Vec<value::ParamMeta>,
 ) -> (String, i64, MethodKind) {
-    let function_value = value::native_function_new("asyncio", function, usize::MAX);
+    let function_value = value::native_function_new("builtins", function, usize::MAX);
     value::function_set_signature(function_value, signature);
     value::function_set_full_entry(function_value, entry as *const () as usize);
     (name.to_string(), function_value, MethodKind::Normal)
 }
 
-/// The cached native `async_generator_athrow` class: the awaitable returned by
-/// an async generator's `aclose()` before the generator has started.
-fn asyncgen_method_class() -> i64 {
-    let key = "asyncio.AsyncGenMethod";
+/// The cached awaitable class for an async-generator method.
+///
+/// `asend` selects CPython's `async_generator_asend` (the object returned by
+/// `__anext__()`/`asend()`); otherwise the `async_generator_athrow` class
+/// (`athrow()` and `aclose()`) is built.
+fn asyncgen_method_class(asend: bool) -> i64 {
+    let key = if asend {
+        "asyncio.AsyncGenASend"
+    } else {
+        "asyncio.AsyncGenAThrow"
+    };
     if let Some(cached) = crate::core::globals::registry_get(key) {
         return cached;
     }
-    let methods = vec![
-        agen_method_native(
+    let mut methods = vec![
+        agen_native_method(
             "send",
             "_asyncgen_method_send",
             agen_method_send_entry,
-            vec![agen_method_self_parameter(), agen_method_parameter("value")],
+            vec![agen_self_parameter(), agen_parameter("value")],
         ),
-        agen_method_native(
+        agen_native_method(
             "throw",
             "_asyncgen_method_throw",
             agen_method_throw_entry,
             vec![
-                agen_method_self_parameter(),
-                agen_method_parameter("typ"),
-                agen_method_default_parameter("val"),
-                agen_method_default_parameter("tb"),
+                agen_self_parameter(),
+                agen_parameter("typ"),
+                agen_default_parameter("val"),
+                agen_default_parameter("tb"),
             ],
         ),
-        agen_method_native(
+        agen_native_method(
             "close",
             "_asyncgen_method_close",
             agen_method_close_entry,
-            vec![agen_method_self_parameter()],
+            vec![agen_self_parameter()],
         ),
-        agen_method_native(
+        agen_native_method(
             "__await__",
             "_asyncgen_method_await",
             agen_method_await_entry,
-            vec![agen_method_self_parameter()],
+            vec![agen_self_parameter()],
         ),
-        agen_method_native(
+        agen_native_method(
             "__del__",
             "_asyncgen_method_del",
             agen_method_del_entry,
-            vec![agen_method_self_parameter()],
+            vec![agen_self_parameter()],
         ),
     ];
+    if asend {
+        methods.push(agen_native_method(
+            "__next__",
+            "_asyncgen_method_next",
+            agen_method_next_entry,
+            vec![agen_self_parameter()],
+        ));
+    }
     let values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
     let roots = crate::heap::root_values(&values);
+    let name = if asend {
+        "async_generator_asend"
+    } else {
+        "async_generator_athrow"
+    };
     let class = value::class_new_full(
-        "async_generator_athrow".to_string(),
+        name.to_string(),
         NONE,
         methods,
         vec![(AGEN_METHOD_MARKER.to_string(), value::TRUE)],
@@ -11725,16 +11893,23 @@ fn asyncgen_method_class() -> i64 {
     class
 }
 
-/// Builds the `aclose()` coroutine object for `generator`.
-fn asyncgen_method_awaitable(generator: i64, method: &'static str) -> i64 {
-    let class = asyncgen_method_class();
-    let roots = crate::heap::root_values(&[class, generator]);
+/// Builds the awaitable for one async-generator method call.
+pub(crate) fn asyncgen_method_awaitable(
+    generator: i64,
+    method: &'static str,
+    sendval: i64,
+    inject: i64,
+    closing: bool,
+) -> i64 {
+    let asend = matches!(method, "anext" | "asend");
+    let class = asyncgen_method_class(asend);
+    let roots = crate::heap::root_values(&[class, generator, sendval, inject]);
     let instance = value::instance_new(class);
     let instance_roots = crate::heap::root_values(&[instance]);
     value::instance_setattr(
         instance,
         AGEN_METHOD_STATE.to_string(),
-        ops::int_result(AGEN_METHOD_PENDING),
+        agen_int(AGEN_METHOD_INIT),
     );
     value::instance_setattr(instance, AGEN_METHOD_GENERATOR.to_string(), generator);
     value::instance_setattr(
@@ -11742,12 +11917,19 @@ fn asyncgen_method_awaitable(generator: i64, method: &'static str) -> i64 {
         AGEN_METHOD_NAME.to_string(),
         value::str_alloc(method.to_string()),
     );
+    value::instance_setattr(instance, AGEN_METHOD_SENDVAL.to_string(), sendval);
+    value::instance_setattr(instance, AGEN_METHOD_INJECT.to_string(), inject);
+    value::instance_setattr(
+        instance,
+        AGEN_METHOD_CLOSING.to_string(),
+        value::bool_value(closing),
+    );
     crate::heap::release_roots(instance_roots);
     crate::heap::release_roots(roots);
     instance
 }
 
-/// Whether `value` is one of the async-generator method coroutines.
+/// Whether `value` is one of the async-generator method awaitables.
 fn is_asyncgen_method(value: i64) -> bool {
     let Some(instance) = value::as_instance(value) else {
         return false;
@@ -11758,79 +11940,330 @@ fn is_asyncgen_method(value: i64) -> bool {
     )
 }
 
-/// Consumes an async-generator method coroutine awaited through `await`.
+fn agen_attr(instance: i64, name: &str) -> i64 {
+    value::instance_attr(instance, name).unwrap_or(NONE)
+}
+
+fn agen_state(instance: i64) -> i64 {
+    value::as_integer(agen_attr(instance, AGEN_METHOD_STATE)).unwrap_or(AGEN_METHOD_INIT)
+}
+
+fn agen_set_state(instance: i64, state: i64) {
+    value::instance_setattr(instance, AGEN_METHOD_STATE.to_string(), agen_int(state));
+}
+
+fn agen_method_name(instance: i64) -> String {
+    value::as_str(agen_attr(instance, AGEN_METHOD_NAME))
+        .map(str::to_string)
+        .unwrap_or_else(|| "aclose".to_string())
+}
+
+fn agen_is_closing(instance: i64) -> bool {
+    value::truthy(agen_attr(instance, AGEN_METHOD_CLOSING))
+}
+
+fn agen_generator(instance: i64) -> i64 {
+    agen_attr(instance, AGEN_METHOD_GENERATOR)
+}
+
+fn agen_reuse_message(instance: i64) -> &'static str {
+    match agen_method_name(instance).as_str() {
+        "anext" | "asend" => "cannot reuse already awaited __anext__()/asend()",
+        _ => "cannot reuse already awaited aclose()/athrow()",
+    }
+}
+
+fn agen_running_message(instance: i64) -> &'static str {
+    match agen_method_name(instance).as_str() {
+        "anext" | "asend" => "anext(): asynchronous generator is already running",
+        "aclose" => "aclose(): asynchronous generator is already running",
+        _ => "athrow(): asynchronous generator is already running",
+    }
+}
+
+/// Marks the awaitable closed and, when it was driving the generator, releases
+/// its ownership (`ag_running_async`).
+fn agen_close_out(instance: i64) {
+    let generator = agen_generator(instance);
+    // A wrapper that failed its `INIT` running check never owned the
+    // generator; clearing the flag here would steal it from the active owner.
+    if agen_state(instance) == AGEN_METHOD_ITER {
+        crate::fiber::set_agen_running_async(generator, false);
+    }
+    agen_set_state(instance, AGEN_METHOD_CLOSED);
+}
+
+fn agen_detached(tag: u32, message: &str) -> i64 {
+    exc::raise_with_message(tag, message);
+    let value = exc::pending_value();
+    let _ = exc::clear();
+    value
+}
+
+fn agen_raise_detached(error: i64) -> i64 {
+    let roots = crate::heap::root_values(&[error]);
+    exc::raise_value_unchained(error);
+    crate::heap::release_roots(roots);
+    NONE
+}
+
+/// Whether an error ending an `aclose()` awaitable means a normal close.
+fn agen_close_suppresses(error: i64) -> bool {
+    matches!(
+        value::exception_data(error).map(|data| data.tag),
+        Some(exc::GENERATOR_EXIT) | Some(exc::STOP_ASYNC_ITERATION)
+    )
+}
+
+/// One resume of the awaitable's async generator.
+enum AgenWrapperStep {
+    /// The generator suspended on an `await`; the value is handed outward.
+    Sent(i64),
+    /// The generator yielded one of its own items.
+    Item(i64),
+    /// The generator suspended on an asyncio wait request.
+    Request,
+    /// The generator finished.
+    Done(i64),
+    /// The resume raised; the exception was detached from the fiber.
+    Failed(i64),
+}
+
+/// Resumes the awaitable. `value` is the send value, `thrown` an exception to
+/// raise at the suspension point (`NONE` when none).
+fn agen_wrapper_step(instance: i64, value: i64, thrown: i64) -> AgenWrapperStep {
+    let generator = agen_generator(instance);
+    let closing = agen_is_closing(instance);
+    let state = agen_state(instance);
+    if state == AGEN_METHOD_CLOSED {
+        return AgenWrapperStep::Failed(agen_detached(RUNTIME_ERROR, agen_reuse_message(instance)));
+    }
+    let (sent, inject) = if state == AGEN_METHOD_INIT {
+        if crate::fiber::agen_running_async(generator) {
+            agen_set_state(instance, AGEN_METHOD_CLOSED);
+            return AgenWrapperStep::Failed(agen_detached(
+                RUNTIME_ERROR,
+                agen_running_message(instance),
+            ));
+        }
+        if closing {
+            crate::fiber::agen_mark_closed(generator);
+        }
+        agen_set_state(instance, AGEN_METHOD_ITER);
+        if thrown != NONE {
+            (NONE, thrown)
+        } else if closing {
+            (NONE, agen_detached(exc::GENERATOR_EXIT, ""))
+        } else {
+            let sendval = agen_attr(instance, AGEN_METHOD_SENDVAL);
+            let inject = agen_attr(instance, AGEN_METHOD_INJECT);
+            (if value != NONE { value } else { sendval }, inject)
+        }
+    } else if thrown != NONE {
+        (NONE, thrown)
+    } else {
+        (value, NONE)
+    };
+    // CPython's awaitables claim the generator before resuming it, so a
+    // second awaitable started from the running body reports "already
+    // running" instead of trying to resume the executing fiber.
+    crate::fiber::set_agen_running_async(generator, true);
+    match crate::fiber::async_gen_step(generator, sent, inject, closing) {
+        crate::fiber::AsyncGenStep::Item(item) => AgenWrapperStep::Item(item),
+        crate::fiber::AsyncGenStep::Awaited(value) => AgenWrapperStep::Sent(value),
+        crate::fiber::AsyncGenStep::Request => AgenWrapperStep::Request,
+        crate::fiber::AsyncGenStep::Done(result) => AgenWrapperStep::Done(result),
+        crate::fiber::AsyncGenStep::Failed(error) => AgenWrapperStep::Failed(error),
+    }
+}
+
+/// Whether this is an `athrow()` awaitable already facing an async generator
+/// that ran to completion.
 ///
-/// Hydro's `await` returns non-fiber values unchanged; this awaitable is the
-/// one exception, because its eager `aclose()` already ran and the object only
-/// exists to report an unawaited call at collection time. Returns `Some(None)`
-/// (the coroutine's result) when `value` is such an object.
-pub(crate) fn consume_awaited_asyncgen_method(value: i64) -> Option<i64> {
+/// CPython's `async_gen_athrow_send` checks `FRAME_STATE_FINISHED` before it
+/// claims the generator and reports `StopIteration`, so awaiting
+/// `athrow()`/`aclose()` on an exhausted generator completes normally, while
+/// an `asend()`/`__anext__()` awaitable still reports `StopAsyncIteration`.
+fn agen_athrow_on_finished(instance: i64) -> bool {
+    !agen_is_closing(instance)
+        && crate::fiber::agen_is_finished(agen_generator(instance))
+        && agen_method_name(instance) == "athrow"
+}
+
+/// `send`/`throw`/`__next__` of an async-generator method awaitable.
+fn agen_wrapper_resume(instance: i64, value: i64, thrown: i64) -> i64 {
+    let generator = agen_generator(instance);
+    let closing = agen_is_closing(instance);
+    let finished_athrow = agen_athrow_on_finished(instance);
+    match agen_wrapper_step(instance, value, thrown) {
+        AgenWrapperStep::Sent(value) => {
+            crate::fiber::set_agen_running_async(generator, true);
+            value
+        }
+        AgenWrapperStep::Item(item) => {
+            agen_close_out(instance);
+            exc::raise_stop_iteration(item)
+        }
+        AgenWrapperStep::Request => {
+            crate::fiber::set_agen_running_async(generator, true);
+            NONE
+        }
+        AgenWrapperStep::Done(_) => {
+            agen_close_out(instance);
+            if closing || finished_athrow {
+                exc::raise_stop_iteration(NONE)
+            } else {
+                exc::raise_with_message(exc::STOP_ASYNC_ITERATION, "")
+            }
+        }
+        AgenWrapperStep::Failed(error) => {
+            agen_close_out(instance);
+            if closing && agen_close_suppresses(error) {
+                exc::raise_stop_iteration(NONE)
+            } else {
+                agen_raise_detached(error)
+            }
+        }
+    }
+}
+
+/// Awaits an async-generator method awaitable to completion.
+///
+/// This is `hydro_await`'s path for these objects: values yielded by an
+/// `await` inside the generator body are propagated outward through the
+/// awaiting fiber, and wait requests suspend it with the same request so the
+/// enclosing asyncio driver services it.
+pub(crate) fn await_asyncgen_method(value: i64) -> Option<i64> {
     if !is_asyncgen_method(value) {
         return None;
     }
-    mark_asyncgen_method_closed(value);
-    Some(NONE)
+    Some(agen_wrapper_await(value))
 }
 
-fn asyncgen_method_state(instance: i64) -> i64 {
-    value::instance_attr(instance, AGEN_METHOD_STATE)
-        .and_then(value::as_integer)
-        .unwrap_or(AGEN_METHOD_PENDING)
-}
-
-fn mark_asyncgen_method_closed(instance: i64) {
-    value::instance_setattr(
-        instance,
-        AGEN_METHOD_STATE.to_string(),
-        ops::int_result(AGEN_METHOD_PENDING + 1),
-    );
+fn agen_wrapper_await(instance: i64) -> i64 {
+    let mut next_send = NONE;
+    let mut next_throw = NONE;
+    // Captured before the first resume: CPython's athrow awaitable only
+    // completes normally when the generator was *already* finished.
+    let finished_athrow = agen_athrow_on_finished(instance);
+    loop {
+        let generator = agen_generator(instance);
+        let state = agen_state(instance);
+        if state == AGEN_METHOD_CLOSED {
+            return exc::raise_with_message(RUNTIME_ERROR, agen_reuse_message(instance));
+        }
+        let closing = agen_is_closing(instance);
+        let thrown = std::mem::replace(&mut next_throw, NONE);
+        match agen_wrapper_step(instance, next_send, thrown) {
+            AgenWrapperStep::Sent(value) => {
+                crate::fiber::set_agen_running_async(generator, true);
+                next_throw = NONE;
+                match crate::fiber::await_yield(value) {
+                    Some(sent) => {
+                        if exc::pending() {
+                            // The driver threw into the awaiting coroutine at
+                            // its suspension point: forward that exception to
+                            // the async generator, exactly like CPython's
+                            // asend awaitable (`gen_throw`).
+                            next_throw = exc::pending_value();
+                            let _ = exc::clear();
+                            next_send = NONE;
+                            continue;
+                        }
+                        next_send = sent;
+                    }
+                    None => next_send = NONE,
+                }
+            }
+            AgenWrapperStep::Item(item) => {
+                agen_close_out(instance);
+                return item;
+            }
+            AgenWrapperStep::Request => {
+                let request = crate::fiber::take_request(generator);
+                if let Some(request) = request {
+                    crate::fiber::set_agen_running_async(generator, true);
+                    let _ = crate::fiber::suspend_current(Some(request));
+                    if exc::pending() {
+                        // The asyncio driver resolved the wait by throwing
+                        // into the awaiting coroutine (task cancellation):
+                        // deliver that exception to the async generator's
+                        // suspension point so its `finally` blocks run,
+                        // mirroring the awaitable's `throw()`.
+                        next_throw = exc::pending_value();
+                        let _ = exc::clear();
+                        next_send = NONE;
+                        continue;
+                    }
+                }
+                next_send = NONE;
+            }
+            AgenWrapperStep::Done(_) => {
+                agen_close_out(instance);
+                if closing || finished_athrow {
+                    return NONE;
+                }
+                return exc::raise_with_message(exc::STOP_ASYNC_ITERATION, "");
+            }
+            AgenWrapperStep::Failed(error) => {
+                agen_close_out(instance);
+                if closing && agen_close_suppresses(error) {
+                    let _ = exc::clear();
+                    return NONE;
+                }
+                return agen_raise_detached(error);
+            }
+        }
+    }
 }
 
 extern "C" fn agen_method_send_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self, value]`.
-    let instance = unsafe { *argv };
-    if asyncgen_method_state(instance) != AGEN_METHOD_PENDING {
-        return exc::raise_with_message(
-            RUNTIME_ERROR,
-            "cannot reuse already awaited aclose()/athrow()",
-        );
-    }
-    mark_asyncgen_method_closed(instance);
-    // `aclose()` mode reports completion as a bare `StopIteration`.
-    exc::raise_stop_iteration(NONE)
+    let (instance, value) = unsafe { (*argv, *argv.add(1)) };
+    agen_wrapper_resume(instance, value, NONE)
+}
+
+extern "C" fn agen_method_next_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    agen_wrapper_resume(unsafe { *argv }, NONE, NONE)
 }
 
 extern "C" fn agen_method_throw_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self, typ, val, tb]`.
-    let (instance, typ) = unsafe { (*argv, *argv.add(1)) };
-    if asyncgen_method_state(instance) != AGEN_METHOD_PENDING {
-        return exc::raise_with_message(
-            RUNTIME_ERROR,
-            "cannot reuse already awaited aclose()/athrow()",
-        );
+    let (instance, typ, val, tb) = unsafe { (*argv, *argv.add(1), *argv.add(2), *argv.add(3)) };
+    let exception = exception_from_throw(typ, val, tb);
+    if exc::pending() {
+        return NONE;
     }
-    mark_asyncgen_method_closed(instance);
-    let exception = if value::exception_data(typ).is_some() {
-        typ
-    } else if exc::is_exception_class(typ) {
-        let raised = builtins::call(typ, 0, std::ptr::null());
-        if exc::pending() {
-            return NONE;
-        }
-        raised
-    } else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            "exceptions must be classes or instances deriving from BaseException",
-        );
-    };
-    exc::raise_value_unchained(exception)
+    agen_wrapper_resume(instance, NONE, exception)
 }
 
 extern "C" fn agen_method_close_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
-    mark_asyncgen_method_closed(unsafe { *argv });
-    NONE
+    let instance = unsafe { *argv };
+    if agen_state(instance) == AGEN_METHOD_CLOSED {
+        return NONE;
+    }
+    let exception = agen_detached(exc::GENERATOR_EXIT, "");
+    match agen_wrapper_step(instance, NONE, exception) {
+        AgenWrapperStep::Sent(_) | AgenWrapperStep::Item(_) => {
+            agen_close_out(instance);
+            exc::raise_with_message(RUNTIME_ERROR, "coroutine ignored GeneratorExit")
+        }
+        AgenWrapperStep::Request | AgenWrapperStep::Done(_) => {
+            agen_close_out(instance);
+            NONE
+        }
+        AgenWrapperStep::Failed(error) => {
+            agen_close_out(instance);
+            if agen_close_suppresses(error) {
+                let _ = exc::clear();
+                NONE
+            } else {
+                agen_raise_detached(error)
+            }
+        }
+    }
 }
 
 extern "C" fn agen_method_await_entry(argv: *const i64) -> i64 {
@@ -11841,21 +12274,396 @@ extern "C" fn agen_method_await_entry(argv: *const i64) -> i64 {
 extern "C" fn agen_method_del_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let instance = unsafe { *argv };
-    if asyncgen_method_state(instance) != AGEN_METHOD_PENDING {
+    if agen_state(instance) != AGEN_METHOD_INIT {
         return NONE;
     }
-    mark_asyncgen_method_closed(instance);
-    let generator = value::instance_attr(instance, AGEN_METHOD_GENERATOR).unwrap_or(NONE);
-    let method = value::instance_attr(instance, AGEN_METHOD_NAME)
-        .and_then(value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| "aclose".to_string());
+    agen_set_state(instance, AGEN_METHOD_CLOSED);
+    let generator = agen_generator(instance);
+    let method = match agen_method_name(instance).as_str() {
+        // CPython's `__anext__()` awaitable is an `asend` object and warns
+        // with that method name.
+        "anext" => "asend".to_string(),
+        other => other.to_string(),
+    };
     let qualname = value::fiber_state_mut(generator)
         .map(|state| state.name.clone())
         .unwrap_or_default();
     let message = format!("coroutine method '{method}' of '{qualname}' was never awaited");
     crate::modules::warnings::warn_category(&message, exc::RUNTIME_WARNING);
     NONE
+}
+
+// -------------------------------------------------------------------------
+// Fiber type classes (`type(gen).__next__`, `type(agen).__anext__`)
+// -------------------------------------------------------------------------
+
+/// One unbound protocol method on a fiber's native class.
+///
+/// The class is read directly (`type(it).__anext__`) and the resulting
+/// function value is called with the receiver explicitly, so it must be a
+/// plain wrapper function (`FunctionBody::Wrapper`) whose entry reads
+/// `argv[0]`, not a native full-entry method (those only work when bound to an
+/// instance).
+fn fiber_type_method(
+    name: &str,
+    entry: extern "C" fn(*const i64) -> i64,
+    arity: usize,
+) -> (String, i64, MethodKind) {
+    (
+        name.to_string(),
+        value::function_new(entry as *const () as usize, arity, name.to_string()),
+        MethodKind::Normal,
+    )
+}
+
+/// Builds the native class `type()` reports for a generator, coroutine or
+/// async generator, with the protocol methods as unbound callables.
+pub(crate) fn fiber_type_class(name: &str) -> i64 {
+    let mut methods: Vec<(String, i64, MethodKind)> = Vec::new();
+    match name {
+        "async_generator" => {
+            methods.push(fiber_type_method("__aiter__", fiber_type_aiter_entry, 1));
+            methods.push(fiber_type_method("__anext__", fiber_type_anext_entry, 1));
+            methods.push(fiber_type_method("asend", fiber_type_asend_entry, 2));
+            methods.push(fiber_type_method("athrow", fiber_type_athrow_entry, 2));
+            methods.push(fiber_type_method("aclose", fiber_type_aclose_entry, 1));
+        }
+        "generator" => {
+            methods.push(fiber_type_method("__iter__", fiber_type_self_entry, 1));
+            methods.push(fiber_type_method("__next__", fiber_type_gen_next_entry, 1));
+            methods.push(fiber_type_method("send", fiber_type_gen_send_entry, 2));
+            methods.push(fiber_type_method("throw", fiber_type_gen_throw_entry, 2));
+            methods.push(fiber_type_method("close", fiber_type_gen_close_entry, 1));
+        }
+        "coroutine" => {
+            methods.push(fiber_type_method(
+                "__await__",
+                fiber_type_coro_await_entry,
+                1,
+            ));
+            methods.push(fiber_type_method("send", fiber_type_gen_send_entry, 2));
+            methods.push(fiber_type_method("throw", fiber_type_gen_throw_entry, 2));
+            methods.push(fiber_type_method("close", fiber_type_gen_close_entry, 1));
+        }
+        _ => return value::object_class(),
+    }
+    let values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
+    let roots = crate::heap::root_values(&values);
+    let class = value::class_new_full(name.to_string(), NONE, methods, Vec::new());
+    crate::heap::release_roots(roots);
+    class
+}
+
+extern "C" fn fiber_type_aiter_entry(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper arity is 1 and the caller supplies the receiver.
+    crate::fiber::async_generator_aiter(unsafe { *argv })
+}
+
+extern "C" fn fiber_type_anext_entry(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper arity is 1 and the caller supplies the receiver.
+    crate::fiber::async_generator_next(unsafe { *argv })
+}
+
+extern "C" fn fiber_type_asend_entry(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper arity is 2.
+    let (generator, value) = unsafe { (*argv, *argv.add(1)) };
+    crate::fiber::asend_value(generator, value)
+}
+
+extern "C" fn fiber_type_athrow_entry(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper arity is 2.
+    let (generator, typ) = unsafe { (*argv, *argv.add(1)) };
+    let exception = exception_from_throw(typ, NONE, NONE);
+    if exc::pending() {
+        return NONE;
+    }
+    crate::fiber::athrow_value(generator, exception)
+}
+
+extern "C" fn fiber_type_aclose_entry(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper arity is 1.
+    crate::fiber::aclose_value(unsafe { *argv })
+}
+
+extern "C" fn fiber_type_self_entry(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper arity is 1.
+    unsafe { *argv }
+}
+
+extern "C" fn fiber_type_gen_next_entry(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper arity is 1.
+    crate::fiber::send_value(unsafe { *argv }, NONE)
+}
+
+extern "C" fn fiber_type_gen_send_entry(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper arity is 2.
+    let (generator, value) = unsafe { (*argv, *argv.add(1)) };
+    crate::fiber::send_value(generator, value)
+}
+
+extern "C" fn fiber_type_gen_throw_entry(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper arity is 2.
+    let (generator, typ) = unsafe { (*argv, *argv.add(1)) };
+    let exception = exception_from_throw(typ, NONE, NONE);
+    if exc::pending() {
+        return NONE;
+    }
+    crate::fiber::throw_value(generator, exception)
+}
+
+extern "C" fn fiber_type_gen_close_entry(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper arity is 1.
+    crate::fiber::close_value(unsafe { *argv })
+}
+
+extern "C" fn fiber_type_coro_await_entry(argv: *const i64) -> i64 {
+    // SAFETY: the wrapper arity is 1.
+    coroutine_wrapper_new(unsafe { *argv })
+}
+
+// -------------------------------------------------------------------------
+// Coroutine awaitable wrapper (`coro.__await__()`)
+// -------------------------------------------------------------------------
+
+/// The coroutine the wrapper drives.
+const CORO_WRAPPER_TARGET: &str = "_coroutine";
+
+fn coroutine_wrapper_class() -> i64 {
+    let key = "asyncio.CoroutineWrapper";
+    if let Some(cached) = crate::core::globals::registry_get(key) {
+        return cached;
+    }
+    let methods = vec![
+        agen_native_method(
+            "send",
+            "_coro_wrapper_send",
+            coroutine_wrapper_send_entry,
+            vec![agen_self_parameter(), agen_parameter("value")],
+        ),
+        agen_native_method(
+            "throw",
+            "_coro_wrapper_throw",
+            coroutine_wrapper_throw_entry,
+            vec![
+                agen_self_parameter(),
+                agen_parameter("typ"),
+                agen_default_parameter("val"),
+                agen_default_parameter("tb"),
+            ],
+        ),
+        agen_native_method(
+            "close",
+            "_coro_wrapper_close",
+            coroutine_wrapper_close_entry,
+            vec![agen_self_parameter()],
+        ),
+        agen_native_method(
+            "__iter__",
+            "_coro_wrapper_iter",
+            coroutine_wrapper_self_entry,
+            vec![agen_self_parameter()],
+        ),
+        agen_native_method(
+            "__next__",
+            "_coro_wrapper_next",
+            coroutine_wrapper_next_entry,
+            vec![agen_self_parameter()],
+        ),
+        agen_native_method(
+            "__await__",
+            "_coro_wrapper_await",
+            coroutine_wrapper_self_entry,
+            vec![agen_self_parameter()],
+        ),
+    ];
+    let values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
+    let roots = crate::heap::root_values(&values);
+    let class = value::class_new_full(
+        "coroutine_wrapper".to_string(),
+        NONE,
+        methods,
+        vec![("__coroutine_wrapper__".to_string(), value::TRUE)],
+    );
+    let class_roots = crate::heap::root_values(std::slice::from_ref(&class));
+    crate::core::globals::registry_set(key, class);
+    crate::heap::release_roots(class_roots);
+    crate::heap::release_roots(roots);
+    class
+}
+
+/// Builds `coro.__await__()`: an iterator that drives `coroutine`.
+pub(crate) fn coroutine_wrapper_new(coroutine: i64) -> i64 {
+    let class = coroutine_wrapper_class();
+    let roots = crate::heap::root_values(&[class, coroutine]);
+    let instance = value::instance_new(class);
+    value::instance_setattr(instance, CORO_WRAPPER_TARGET.to_string(), coroutine);
+    crate::heap::release_roots(roots);
+    instance
+}
+
+fn coroutine_wrapper_target(instance: i64) -> i64 {
+    value::instance_attr(instance, CORO_WRAPPER_TARGET).unwrap_or(NONE)
+}
+
+extern "C" fn coroutine_wrapper_send_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self, value]`.
+    let (instance, value) = unsafe { (*argv, *argv.add(1)) };
+    crate::fiber::send_value(coroutine_wrapper_target(instance), value)
+}
+
+extern "C" fn coroutine_wrapper_throw_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self, typ, val, tb]`.
+    let (instance, typ, val, tb) = unsafe { (*argv, *argv.add(1), *argv.add(2), *argv.add(3)) };
+    let exception = exception_from_throw(typ, val, tb);
+    if exc::pending() {
+        return NONE;
+    }
+    crate::fiber::throw_value(coroutine_wrapper_target(instance), exception)
+}
+
+extern "C" fn coroutine_wrapper_close_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    let instance = unsafe { *argv };
+    crate::fiber::close_value(coroutine_wrapper_target(instance))
+}
+
+extern "C" fn coroutine_wrapper_self_entry(argv: *const i64) -> i64 {
+    unsafe { *argv }
+}
+
+extern "C" fn coroutine_wrapper_next_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    let instance = unsafe { *argv };
+    crate::fiber::send_value(coroutine_wrapper_target(instance), NONE)
+}
+
+/// Reports CPython's deprecation of the legacy `(type, exc, tb)` signature.
+fn warn_throw_signature(method: &str) {
+    crate::modules::warnings::warn_category(
+        &format!(
+            "the (type, exc, tb) signature of {method}() is deprecated, \
+             use the single-arg signature instead."
+        ),
+        exc::DEPRECATION_WARNING,
+    );
+}
+
+/// Coerces `throw(typ[, val[, tb]])` / `athrow(typ[, val[, tb]])` to a value
+/// to raise.
+///
+/// Mirrors CPython's `_gen_throw`/`_PyErr_NormalizeException`: the traceback
+/// slot must hold a traceback object (or `None`), an exception instance may
+/// not carry a separate value, a class is instantiated through the usual
+/// normalization rules (a matching instance is reused unchanged, a tuple is
+/// unpacked into the constructor, anything else becomes its only argument),
+/// and any other value reports CPython's `TypeError` naming its type.
+///
+/// Errors that CPython raises from `throw()` itself (the traceback check, the
+/// instance/value conflict and the non-exception value) are left pending so
+/// the caller reports them without resuming the generator. A constructor that
+/// raises, or that returns something other than a `BaseException` instance,
+/// yields the resulting exception *value* instead: CPython throws it at the
+/// suspension point.
+fn exception_from_throw(typ: i64, val: i64, tb: i64) -> i64 {
+    if tb != NONE && !exc::is_traceback(tb) {
+        exc::raise_with_message(
+            TYPE_ERROR,
+            "throw() third argument must be a traceback object",
+        );
+        return NONE;
+    }
+    if value::exception_data(typ).is_some() {
+        if val != NONE {
+            exc::raise_with_message(
+                TYPE_ERROR,
+                "instance exception may not have a separate value",
+            );
+            return NONE;
+        }
+        if tb != NONE {
+            exc::set_exception_traceback(typ, tb);
+        }
+        return typ;
+    }
+    if exc::is_exception_class(typ) {
+        if val != NONE {
+            let matches = builtins::isinstance(val, typ);
+            if exc::pending() {
+                return NONE;
+            }
+            if value::truthy(matches) {
+                if tb != NONE {
+                    exc::set_exception_traceback(val, tb);
+                }
+                return val;
+            }
+        }
+        let raised = if val == NONE {
+            builtins::call(typ, 0, std::ptr::null())
+        } else if let Some(items) = value::as_tuple(val) {
+            let roots = crate::heap::root_values(items);
+            let raised = builtins::call(typ, items.len(), items.as_ptr());
+            crate::heap::release_roots(roots);
+            raised
+        } else {
+            builtins::call(typ, 1, &val)
+        };
+        if exc::pending() {
+            // A constructor that raised: CPython throws its error into the
+            // generator rather than reporting it from the `throw()` call.
+            let error = exc::pending_value();
+            let _ = exc::clear();
+            return error;
+        }
+        if value::exception_data(raised).is_none() {
+            let type_name = if value::as_class(raised).is_some() {
+                "type".to_string()
+            } else {
+                value::type_name_of(raised)
+            };
+            let message = format!(
+                "calling {} should have returned an instance of BaseException, not {type_name}",
+                value::repr(typ)
+            );
+            return agen_detached(TYPE_ERROR, &message);
+        }
+        if tb != NONE {
+            exc::set_exception_traceback(raised, tb);
+        }
+        return raised;
+    }
+    let type_name = if value::as_class(typ).is_some() {
+        "type".to_string()
+    } else {
+        value::type_name_of(typ)
+    };
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "exceptions must be classes or instances deriving from BaseException, not {type_name}"
+        ),
+    );
+    NONE
+}
+
+/// `agen.athrow(typ[, val[, tb]])`: builds the athrow awaitable.
+fn athrow_method(generator: i64, args: &[i64]) -> i64 {
+    if args.len() > 1 {
+        warn_throw_signature("athrow");
+    }
+    if args[0] == NONE {
+        // CPython keeps the raw argument tuple and only rejects `None` when
+        // the awaitable is first driven; Hydro stores the initial exception,
+        // so keep it as "no exception" until then.
+        return crate::fiber::athrow_value(generator, NONE);
+    }
+    let val = args.get(1).copied().unwrap_or(NONE);
+    let tb = args.get(2).copied().unwrap_or(NONE);
+    let exception = exception_from_throw(args[0], val, tb);
+    if exc::pending() {
+        return NONE;
+    }
+    crate::fiber::athrow_value(generator, exception)
 }
 
 /// Methods of a task (a coroutine fiber scheduled by asyncio).
@@ -11908,6 +12716,213 @@ fn coroutine_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             crate::fiber::exception_value(obj)
         }
+        // A plain coroutine (not a scheduler-owned task) exposes the raw
+        // coroutine protocol: `send`, `throw`, `close` and `__await__`.
+        "send" if !is_task_fiber(obj) => {
+            if let Some(err) = check_arity("coroutine", method, args.len(), 1, 1) {
+                return err;
+            }
+            crate::fiber::send_value(obj, args[0])
+        }
+        "throw" if !is_task_fiber(obj) => {
+            if let Some(err) = check_arity("coroutine", method, args.len(), 1, 3) {
+                return err;
+            }
+            if args.len() > 1 {
+                warn_throw_signature("throw");
+            }
+            let val = args.get(1).copied().unwrap_or(NONE);
+            let tb = args.get(2).copied().unwrap_or(NONE);
+            let exception = exception_from_throw(args[0], val, tb);
+            if exc::pending() {
+                return NONE;
+            }
+            crate::fiber::throw_value(obj, exception)
+        }
+        "close" if !is_task_fiber(obj) => {
+            if let Some(err) = check_arity("coroutine", method, args.len(), 0, 0) {
+                return err;
+            }
+            crate::fiber::close_value(obj)
+        }
+        "__await__" if !is_task_fiber(obj) => {
+            if let Some(err) = check_arity("coroutine", method, args.len(), 0, 0) {
+                return err;
+            }
+            coroutine_wrapper_new(obj)
+        }
+        _ => attribute_error(obj, method),
+    }
+}
+
+/// Whether `value` is an asyncio task (a scheduler-owned coroutine fiber).
+fn is_task_fiber(value: i64) -> bool {
+    value::as_fiber(value)
+        .map(|fiber| fiber.owned)
+        .unwrap_or(false)
+}
+
+/// Converts a `co_*` integer argument, or raises `TypeError`.
+fn code_count(item: i64, field: &str) -> Option<usize> {
+    match value::as_integer(item).and_then(|n| usize::try_from(n).ok()) {
+        Some(n) => Some(n),
+        None => {
+            exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("{field} must be a non-negative integer"),
+            );
+            None
+        }
+    }
+}
+
+/// Converts a tuple of strings (`co_varnames`, `co_names`, ...), or raises.
+fn code_strings(item: i64, field: &str) -> Option<Vec<String>> {
+    let Some(items) = value::as_tuple(item) else {
+        exc::raise_with_message(TYPE_ERROR, &format!("{field} must be a tuple"));
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for &entry in items {
+        match value::as_str(entry) {
+            Some(text) => out.push(text.to_string()),
+            None => {
+                exc::raise_with_message(TYPE_ERROR, &format!("{field} must be a tuple of str"));
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// `code.replace(**changes)`: a code object with the named fields replaced.
+///
+/// Hydro code objects are derived metadata with no bytecode, so the
+/// instruction/line/exception tables are accepted and not stored; every field
+/// the runtime does model is copied unchanged unless the caller replaces it.
+fn code_replace(code: i64, args: &[i64], changes: &[(String, i64)]) -> i64 {
+    if !args.is_empty() {
+        return type_error("code.replace() takes no positional arguments".to_string());
+    }
+    let Some(state) = value::as_code(code) else {
+        return attribute_error(code, "replace");
+    };
+    let mut next = value::CodeState {
+        name: state.name.clone(),
+        qualname: state.qualname.clone(),
+        filename: state.filename.clone(),
+        first_line: state.first_line,
+        argcount: state.argcount,
+        posonlyargcount: state.posonlyargcount,
+        kwonlyargcount: state.kwonlyargcount,
+        flags: state.flags,
+        nlocals: state.nlocals,
+        varnames: state.varnames.clone(),
+        source: state.source.clone(),
+    };
+    let text = |field: &str, item: i64| -> Option<String> {
+        match value::as_str(item) {
+            Some(text) => Some(text.to_string()),
+            None => {
+                exc::raise_with_message(TYPE_ERROR, &format!("{field} must be a str"));
+                None
+            }
+        }
+    };
+    for (name, item) in changes {
+        match name.as_str() {
+            "co_name" => match text("co_name", *item) {
+                Some(value) => next.name = value,
+                None => return NONE,
+            },
+            "co_qualname" => match text("co_qualname", *item) {
+                Some(value) => next.qualname = value,
+                None => return NONE,
+            },
+            "co_filename" => match text("co_filename", *item) {
+                Some(value) => next.filename = value,
+                None => return NONE,
+            },
+            "co_firstlineno" => match code_count(*item, "co_firstlineno") {
+                Some(value) => next.first_line = value as u32,
+                None => return NONE,
+            },
+            "co_argcount" => match code_count(*item, "co_argcount") {
+                Some(value) => next.argcount = value,
+                None => return NONE,
+            },
+            "co_posonlyargcount" => match code_count(*item, "co_posonlyargcount") {
+                Some(value) => next.posonlyargcount = value,
+                None => return NONE,
+            },
+            "co_kwonlyargcount" => match code_count(*item, "co_kwonlyargcount") {
+                Some(value) => next.kwonlyargcount = value,
+                None => return NONE,
+            },
+            "co_nlocals" => match code_count(*item, "co_nlocals") {
+                Some(value) => next.nlocals = value,
+                None => return NONE,
+            },
+            "co_flags" => match code_count(*item, "co_flags") {
+                Some(value) => next.flags = value as u32,
+                None => return NONE,
+            },
+            "co_varnames" => match code_strings(*item, "co_varnames") {
+                Some(value) => next.varnames = value,
+                None => return NONE,
+            },
+            // Accepted for CPython compatibility. The runtime keeps no
+            // bytecode, constants, cell/free variable tables, line table or
+            // exception table, so these fields have no stored counterpart.
+            "co_code" | "co_consts" | "co_names" | "co_freevars" | "co_cellvars"
+            | "co_linetable" | "co_exceptiontable" | "co_stacksize" => {}
+            _ => {
+                return type_error(format!(
+                    "code.replace() got an unexpected keyword argument '{name}'"
+                ))
+            }
+        }
+    }
+    value::code_new(next)
+}
+
+/// Keyword-aware dispatch for code-object methods.
+fn code_method_kw(obj: i64, method: &str, args: &[i64], changes: &[(String, i64)]) -> i64 {
+    match method {
+        "replace" => code_replace(obj, args, changes),
+        _ => {
+            if changes.is_empty() {
+                code_method(obj, method, args.len(), args.as_ptr())
+            } else {
+                type_error(format!("code.{method}() takes no keyword arguments"))
+            }
+        }
+    }
+}
+
+/// Methods of a code object.
+fn code_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64 {
+    let args: &[i64] = if argc == 0 {
+        &[]
+    } else if argv.is_null() {
+        return type_error(format!(
+            "code.{method}() received {argc} argument(s) without an argument buffer"
+        ));
+    } else {
+        // SAFETY: the ABI guarantees `argv..argv+argc` is readable.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    match method {
+        // The runtime's code objects describe no instructions, so the line
+        // and position iterators are empty; the calls still exist and return
+        // the documented iterable shape.
+        "co_lines" | "co_positions" => {
+            if let Some(err) = check_arity("code", method, args.len(), 0, 0) {
+                return err;
+            }
+            value::list_new(Vec::new())
+        }
+        "replace" => code_replace(obj, args, &[]),
         _ => attribute_error(obj, method),
     }
 }
@@ -13177,6 +14192,358 @@ mod tests {
     }
 
     #[test]
+    fn method_keyword_binder_reports_positional_only_arguments() {
+        reset();
+        // `class C: def f(self, a, /, b): ...`
+        let function = value::native_function_new("test", "f", usize::MAX);
+        value::function_set_signature(
+            function,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "a".to_string(),
+                    kind: ParamKind::PosOnly,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "b".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+            ],
+        );
+        // The binder runs before the entry is invoked; a real full entry
+        // routes the keyword call through it (it receives the bound slots).
+        value::function_set_full_entry(function, first_argument as *const () as usize);
+        let class = value::class_new_full(
+            "C".to_string(),
+            NONE,
+            vec![("f".to_string(), function, MethodKind::Normal)],
+            Vec::new(),
+        );
+        let instance = value::instance_new(class);
+
+        // `c.f(1, a=2)` names the positional-only `a`: CPython collects the
+        // names and reports them with the method's qualified spelling.
+        let pairs = [string("a"), int(2)];
+        let arg = int(1);
+        let result = call_kw(
+            instance,
+            b"f".as_ptr(),
+            1,
+            1,
+            &arg as *const i64,
+            1,
+            pairs.as_ptr(),
+        );
+        assert_eq!(result, NONE);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "C.f() got some positional-only arguments passed as keyword arguments: 'a'"
+        );
+
+        // A normal positional-or-keyword parameter still binds.
+        crate::exc::clear();
+        let pairs = [string("b"), int(3)];
+        let result = call_kw(
+            instance,
+            b"f".as_ptr(),
+            1,
+            1,
+            &arg as *const i64,
+            1,
+            pairs.as_ptr(),
+        );
+        assert_eq!(result, instance);
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    #[test]
+    fn descriptor_objects_expose_the_wrapped_function() {
+        reset();
+        // `@staticmethod def tricky(...)` leaves a descriptor object at module
+        // scope; CPython exposes the function through `__func__` and
+        // `__wrapped__`, and `test_dis` reads `tricky.__func__.__code__`.
+        let target = value::function_new(
+            first_argument as *const () as usize,
+            1,
+            "tricky".to_string(),
+        );
+        value::function_set_signature(
+            target,
+            vec![value::ParamMeta {
+                name: "x".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            }],
+        );
+        value::function_set_full_entry(target, first_argument as *const () as usize);
+        for descriptor in [
+            value::staticmethod_new(target),
+            value::classmethod_new(target),
+        ] {
+            assert_eq!(getattr(descriptor, b"__func__".as_ptr(), 8), target);
+            assert_eq!(getattr(descriptor, b"__wrapped__".as_ptr(), 11), target);
+            assert!(!crate::exc::pending(), "{}", message());
+        }
+
+        // The wrapped function keeps its signature-derived code metadata.
+        let code = getattr(target, b"__code__".as_ptr(), 8);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(
+            value::as_integer(getattr(code, b"co_argcount".as_ptr(), 11)),
+            Some(1)
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    #[test]
+    fn method_keyword_binder_rejects_duplicate_and_unknown_names() {
+        reset();
+        // `class C: def f(self, a, b, /, c, *, d, e): ...`
+        let function = value::function_new(keyword_six as *const () as usize, 6, "f".to_string());
+        value::function_set_signature(
+            function,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "a".to_string(),
+                    kind: ParamKind::PosOnly,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "b".to_string(),
+                    kind: ParamKind::PosOnly,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "c".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "d".to_string(),
+                    kind: ParamKind::KwOnly,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "e".to_string(),
+                    kind: ParamKind::KwOnly,
+                    default: None,
+                },
+            ],
+        );
+        value::function_set_full_entry(function, keyword_six as *const () as usize);
+        let class = value::class_new_full(
+            "C".to_string(),
+            NONE,
+            vec![("f".to_string(), function, MethodKind::Normal)],
+            Vec::new(),
+        );
+        let instance = value::instance_new(class);
+        let args = [int(1), int(2), int(3)];
+
+        // A keyword naming a positional-only parameter reports the collected
+        // conflict, even when the positional slot already holds a value.
+        let pairs = [string("a"), int(9)];
+        let result = call_kw(
+            instance,
+            b"f".as_ptr(),
+            1,
+            args.len(),
+            args.as_ptr(),
+            1,
+            pairs.as_ptr(),
+        );
+        assert_eq!(result, NONE);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "C.f() got some positional-only arguments passed as keyword arguments: 'a'"
+        );
+
+        // A positional-or-keyword parameter supplied both ways is a duplicate.
+        crate::exc::clear();
+        let pairs = [string("c"), int(4)];
+        let result = call_kw(
+            instance,
+            b"f".as_ptr(),
+            1,
+            args.len(),
+            args.as_ptr(),
+            1,
+            pairs.as_ptr(),
+        );
+        assert_eq!(result, NONE);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(message(), "C.f() got multiple values for argument 'c'");
+
+        // An unknown keyword without a `**kwargs` slot is rejected.
+        crate::exc::clear();
+        let pairs = [string("z"), int(0)];
+        let result = call_kw(
+            instance,
+            b"f".as_ptr(),
+            1,
+            args.len(),
+            args.as_ptr(),
+            1,
+            pairs.as_ptr(),
+        );
+        assert_eq!(result, NONE);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(message(), "C.f() got an unexpected keyword argument 'z'");
+    }
+
+    #[test]
+    fn method_keyword_binder_forwards_positional_only_names_to_kwargs() {
+        reset();
+        // `class C: def g(self, a, /, b=None, **kwargs): ...` — a keyword
+        // naming the positional-only `a` goes into `**kwargs` like CPython,
+        // instead of reporting the positional-only conflict.
+        let function = value::function_new(keyword_quad as *const () as usize, 4, "g".to_string());
+        value::function_set_signature(
+            function,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "a".to_string(),
+                    kind: ParamKind::PosOnly,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "b".to_string(),
+                    kind: ParamKind::Positional,
+                    default: Some(NONE),
+                },
+                value::ParamMeta {
+                    name: "kwargs".to_string(),
+                    kind: ParamKind::KwArg,
+                    default: None,
+                },
+            ],
+        );
+        value::function_set_full_entry(function, keyword_quad as *const () as usize);
+        let class = value::class_new_full(
+            "C".to_string(),
+            NONE,
+            vec![("g".to_string(), function, MethodKind::Normal)],
+            Vec::new(),
+        );
+        let instance = value::instance_new(class);
+        let arg = int(1);
+        let pairs = [string("a"), int(2)];
+        let result = call_kw(
+            instance,
+            b"g".as_ptr(),
+            1,
+            1,
+            &arg as *const i64,
+            1,
+            pairs.as_ptr(),
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        let slots = value::as_tuple(result).expect("tuple result");
+        assert_eq!(slots[0], instance);
+        assert_eq!(slots[1], int(1));
+        assert_eq!(slots[2], NONE);
+        assert_eq!(value::to_string(slots[3]), "{'a': 2}");
+    }
+
+    #[test]
+    fn instance_attribute_class_constructor_binds_keywords() {
+        reset();
+        // `class Outer: class Dummy: def __init__(self, value=None): ...`
+        // reached through `self.Dummy(value=...)`: the attribute holds the
+        // class value, so the call must bind the keywords on the nested
+        // class's `__init__` instead of reporting an unknown name.
+        let init = value::function_new(
+            keyword_pair as *const () as usize,
+            2,
+            "__init__".to_string(),
+        );
+        value::function_set_signature(
+            init,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "value".to_string(),
+                    kind: ParamKind::Positional,
+                    default: Some(NONE),
+                },
+            ],
+        );
+        value::function_set_full_entry(init, keyword_pair as *const () as usize);
+        let inner = value::class_new_full(
+            "Dummy".to_string(),
+            NONE,
+            vec![("__init__".to_string(), init, MethodKind::Normal)],
+            Vec::new(),
+        );
+        let outer = value::class_new_full(
+            "Outer".to_string(),
+            NONE,
+            Vec::new(),
+            vec![("Dummy".to_string(), inner)],
+        );
+        let instance = value::instance_new(outer);
+        let pairs = [string("value"), int(7)];
+        let result = call_kw(
+            instance,
+            b"Dummy".as_ptr(),
+            5,
+            0,
+            std::ptr::null(),
+            1,
+            pairs.as_ptr(),
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(value::instance_class_value(result), Some(inner));
+    }
+
+    #[test]
+    fn native_container_subclass_attributes_bind_descriptors() {
+        reset();
+        // `class D(dict): pr = property(lambda self: self); plain = 7`
+        let getter = value::function_new(first_argument as *const () as usize, 1, "pr".to_string());
+        let base = value::dict_class();
+        let derived = value::class_new_full(
+            "D".to_string(),
+            base,
+            Vec::new(),
+            vec![
+                ("pr".to_string(), value::property_new(getter, NONE, NONE)),
+                ("plain".to_string(), int(7)),
+            ],
+        );
+        let instance = value::instance_new(derived);
+
+        // The property binds to the instance (the getter returns `self`)
+        // instead of exposing the descriptor object through the container
+        // subclass fast path; plain class attributes are returned unchanged.
+        assert_eq!(getattr(instance, b"pr".as_ptr(), 2), instance);
+        assert_eq!(getattr(instance, b"plain".as_ptr(), 5), int(7));
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    #[test]
     fn user_dict_subclasses_own_real_mapping_storage() {
         reset();
         // `class D(dict): pass`
@@ -13802,6 +15169,13 @@ mod tests {
         let (first, second, third, fourth) =
             unsafe { (*args, *args.add(1), *args.add(2), *args.add(3)) };
         value::tuple_new(vec![first, second, third, fourth])
+    }
+
+    /// Returns all six slots of a six-parameter trampoline probe.
+    extern "C" fn keyword_six(args: *const i64) -> i64 {
+        // SAFETY: signature-declared trampolines receive one slot per parameter.
+        let slots: Vec<i64> = (0..6).map(|index| unsafe { *args.add(index) }).collect();
+        value::tuple_new(slots)
     }
 
     /// Returns `(slot0, slot1, slot2)`: a three-parameter trampoline probe.
@@ -16079,13 +17453,13 @@ mod tests {
             items: vec![("buffering".to_string(), int(-1))],
         };
         let _ = super::path_method_kw(path, "open", &mut args, &keywords);
-        assert_eq!(error_tag(), crate::exc::OS_ERROR as i64);
+        assert_eq!(error_tag(), crate::exc::FILE_NOT_FOUND_ERROR as i64);
         crate::exc::clear();
 
         // Five positional slots map onto mode, buffering, encoding, errors
         // and newline, matching `io.open`'s signature.
         invoke(path, "open", &[string("r"), int(-1), NONE, NONE, NONE]);
-        assert_eq!(error_tag(), crate::exc::OS_ERROR as i64);
+        assert_eq!(error_tag(), crate::exc::FILE_NOT_FOUND_ERROR as i64);
         crate::exc::clear();
         invoke(
             path,
@@ -16838,7 +18212,10 @@ mod tests {
         assert_eq!(value::as_tuple(positional), Some(&expected_slots[..]));
 
         // `None` makes every keyword-only parameter required again.
-        assert_eq!(setattr(function, b"__kwdefaults__".as_ptr(), 14, NONE), NONE);
+        assert_eq!(
+            setattr(function, b"__kwdefaults__".as_ptr(), 14, NONE),
+            NONE
+        );
         assert_eq!(getattr(function, b"__kwdefaults__".as_ptr(), 14), NONE);
         crate::builtins::call_kw(function, 1, args.as_ptr(), 0, std::ptr::null());
         assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
@@ -16875,7 +18252,8 @@ mod tests {
         extern "C" fn two_slot(_args: *const i64) -> i64 {
             encode_int(2).expect("representable")
         }
-        let bool_false = value::function_new(false_slot as *const () as usize, 1, "__bool__".into());
+        let bool_false =
+            value::function_new(false_slot as *const () as usize, 1, "__bool__".into());
         let len_zero = value::function_new(zero_slot as *const () as usize, 1, "__len__".into());
         let len_two = value::function_new(two_slot as *const () as usize, 1, "__len__".into());
 
@@ -16914,5 +18292,201 @@ mod tests {
         let plain = value::class_new("P".to_string(), NONE, Vec::new());
         assert!(value::truthy(value::instance_new(plain)));
         assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    #[test]
+    fn code_replace_copies_unchanged_fields_and_co_lines_is_callable() {
+        reset();
+        let code = value::code_new(value::CodeState {
+            name: "orig".to_string(),
+            qualname: "orig".to_string(),
+            filename: "<test>".to_string(),
+            first_line: 3,
+            argcount: 2,
+            posonlyargcount: 1,
+            kwonlyargcount: 0,
+            flags: 0x0043,
+            nlocals: 2,
+            varnames: vec!["a".to_string(), "b".to_string()],
+            source: None,
+        });
+
+        // `co_lines()` is a method returning an iterable of ranges (empty for
+        // the runtime's instruction-free code objects), both through the
+        // attribute read and through the direct method call.
+        let bound = getattr(code, b"co_lines".as_ptr(), 8);
+        assert!(!crate::exc::pending(), "{}", message());
+        let lines = crate::builtins::call(bound, 0, std::ptr::null());
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(value::as_list(lines).map(|items| items.len()), Some(0));
+        let direct = invoke(code, "co_lines", &[]);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(value::as_list(direct).map(|items| items.len()), Some(0));
+
+        // `code.replace(co_name=..., co_linetable=...)` returns a new code
+        // object with the changed fields and every other field copied.
+        let name = string("renamed");
+        let table = value::bytes_new(vec![0xf8]);
+        let pairs = [string("co_name"), name, string("co_linetable"), table];
+        let replaced = call_kw(
+            code,
+            b"replace".as_ptr(),
+            7,
+            0,
+            std::ptr::null(),
+            2,
+            pairs.as_ptr(),
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        let state = value::as_code(replaced).expect("new code object");
+        assert_eq!(state.name, "renamed");
+        assert_eq!(state.qualname, "orig");
+        assert_eq!(state.filename, "<test>");
+        assert_eq!(state.first_line, 3);
+        assert_eq!(state.argcount, 2);
+        assert_eq!(state.posonlyargcount, 1);
+        assert_eq!(state.varnames, vec!["a".to_string(), "b".to_string()]);
+        let original = value::as_code(code).expect("original code object");
+        assert_eq!(original.name, "orig");
+
+        // Unknown fields are rejected with CPython's message.
+        let unknown = [string("co_bogus"), int(1)];
+        let rejected = call_kw(
+            code,
+            b"replace".as_ptr(),
+            7,
+            0,
+            std::ptr::null(),
+            1,
+            unknown.as_ptr(),
+        );
+        assert_eq!(rejected, NONE);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "code.replace() got an unexpected keyword argument 'co_bogus'"
+        );
+    }
+
+    #[test]
+    fn throw_arguments_are_validated_like_cpython() {
+        reset();
+        super::exception_from_throw(int(1), NONE, int(0));
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "throw() third argument must be a traceback object"
+        );
+
+        reset();
+        let type_error = crate::exc::exception_class(crate::exc::TYPE_ERROR);
+        let instance = crate::builtins::call(type_error, 0, std::ptr::null());
+        assert!(!crate::exc::pending());
+        assert!(value::exception_data(instance).unwrap().args.is_empty());
+        super::exception_from_throw(instance, int(1), NONE);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "instance exception may not have a separate value"
+        );
+
+        reset();
+        super::exception_from_throw(int(0), NONE, NONE);
+        assert_eq!(
+            message(),
+            "exceptions must be classes or instances deriving from BaseException, not int"
+        );
+
+        reset();
+        super::exception_from_throw(string("abc"), NONE, NONE);
+        assert_eq!(
+            message(),
+            "exceptions must be classes or instances deriving from BaseException, not str"
+        );
+
+        reset();
+        super::exception_from_throw(NONE, NONE, NONE);
+        assert_eq!(
+            message(),
+            "exceptions must be classes or instances deriving from BaseException, not NoneType"
+        );
+    }
+
+    #[test]
+    fn throw_normalizes_classes_and_values() {
+        reset();
+        let value_error = crate::exc::exception_class(crate::exc::VALUE_ERROR);
+        let type_error = crate::exc::exception_class(crate::exc::TYPE_ERROR);
+
+        // A value that is not an instance of the target class is passed to the
+        // constructor, so the target class wins.
+        let mismatched = crate::builtins::call(type_error, 1, &int(1));
+        assert!(!crate::exc::pending());
+        let raised = super::exception_from_throw(value_error, mismatched, NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(
+            value::class_display_name(value::type_class(raised)),
+            Some("ValueError")
+        );
+        assert_eq!(value::to_string(raised), "1");
+
+        // A matching instance is reused unchanged.
+        let matching = crate::builtins::call(value_error, 0, std::ptr::null());
+        assert_eq!(
+            super::exception_from_throw(value_error, matching, NONE),
+            matching
+        );
+
+        // A tuple value is unpacked into the constructor.
+        let raised = super::exception_from_throw(value_error, tuple(&[int(1), int(2)]), NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+        let data = value::exception_data(raised).expect("exception instance");
+        assert_eq!(data.args, vec!["1".to_string(), "2".to_string()]);
+    }
+
+    /// Async-generator body: yields one item, then returns.
+    extern "C" fn async_generator_yields_once(_argv: *const i64) -> i64 {
+        crate::fiber::yield_value(int(1));
+        NONE
+    }
+
+    #[test]
+    fn athrow_and_aclose_on_exhausted_async_generator_complete_normally() {
+        reset();
+        let agen = value::fiber_async_generator_new(
+            async_generator_yields_once as *const () as usize,
+            "agen".to_string(),
+            Vec::new(),
+        )
+        .expect("async generator");
+
+        let first = crate::fiber::asend_value(agen, NONE);
+        assert_eq!(crate::fiber::await_value(first), int(1));
+        assert!(!crate::exc::pending());
+
+        // Exhausting the generator through `asend()` still reports
+        // `StopAsyncIteration`.
+        let exhausted = crate::fiber::asend_value(agen, NONE);
+        assert_eq!(crate::fiber::await_value(exhausted), NONE);
+        assert_eq!(error_tag(), crate::exc::STOP_ASYNC_ITERATION as i64);
+        let _ = crate::exc::clear();
+
+        // `athrow()` on the exhausted generator completes normally.
+        let value_error = crate::exc::exception_class(crate::exc::VALUE_ERROR);
+        let instance = crate::builtins::call(value_error, 0, std::ptr::null());
+        let athrow = crate::fiber::athrow_value(agen, instance);
+        assert_eq!(crate::fiber::await_value(athrow), NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+
+        // So does `aclose()`.
+        let aclose = crate::fiber::aclose_value(agen);
+        assert_eq!(crate::fiber::await_value(aclose), NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+
+        // `asend()` keeps reporting `StopAsyncIteration`.
+        let again = crate::fiber::asend_value(agen, NONE);
+        assert_eq!(crate::fiber::await_value(again), NONE);
+        assert_eq!(error_tag(), crate::exc::STOP_ASYNC_ITERATION as i64);
+        let _ = crate::exc::clear();
     }
 }

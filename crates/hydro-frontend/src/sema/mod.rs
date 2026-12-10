@@ -2032,25 +2032,13 @@ impl<'a> Checker<'a> {
                     self.force_any(iterable.ty);
                 }
                 let iterable_ty = self.inf.resolve(iterable.ty);
+                // A non-iterable operand is legal Python: CPython raises
+                // `TypeError` when the loop executes, never at compile time.
                 match iterable_ty {
-                    Ty::Concrete(Type::List)
-                    | Ty::Concrete(Type::Str)
-                    | Ty::Concrete(Type::Bytes)
-                    | Ty::Concrete(Type::Dict)
-                    | Ty::Concrete(Type::Tuple)
-                    | Ty::Concrete(Type::Set)
-                    | Ty::Concrete(Type::Range)
-                    | Ty::Concrete(Type::Any) => {}
                     Ty::Var(_) => {
                         let _ = self.inf.unify(iterable.ty, Ty::Concrete(Type::Any));
                     }
-                    Ty::Concrete(got) => {
-                        self.error(
-                            iterable.line,
-                            iterable.col,
-                            format!("'{}' object is not iterable", got.name()),
-                        );
-                    }
+                    Ty::Concrete(_) => {}
                 }
                 let var_ty = f.locals[*var as usize].ty;
                 // The loop target is assigned on every iteration.
@@ -2345,50 +2333,22 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Validate a comprehension's clauses outward-in. Each iterable must be
-    /// iterable; targets are dynamic; conditions accept any truthy value.
+    /// Validate a comprehension's clauses outward-in. Iterability is a runtime
+    /// check (CPython compiles a non-iterable operand); targets are dynamic;
+    /// conditions accept any truthy value.
     fn check_comp_clauses(&mut self, clauses: &[HCompClause], f: &HFunction) {
         for clause in clauses {
             self.check_expr(&clause.iterable, f);
             if self.inf.is_gradual(clause.iterable.ty) {
                 self.force_any(clause.iterable.ty);
             }
-            if clause.is_async {
-                // An asynchronous iterable only needs `__aiter__`; library and
-                // user objects are dynamically typed, so only a concrete
-                // builtin that has no such protocol is statically impossible.
-                match self.inf.resolve(clause.iterable.ty) {
-                    Ty::Var(_) => {
-                        let _ = self.inf.unify(clause.iterable.ty, Ty::Concrete(Type::Any));
-                    }
-                    Ty::Concrete(Type::Any) => {}
-                    Ty::Concrete(got) => self.error(
-                        clause.iterable.line,
-                        clause.iterable.col,
-                        format!("'{}' object is not async iterable", got.name()),
-                    ),
+            // A non-iterable operand is legal Python: CPython raises
+            // `TypeError` when the comprehension runs, never at compile time.
+            match self.inf.resolve(clause.iterable.ty) {
+                Ty::Var(_) => {
+                    let _ = self.inf.unify(clause.iterable.ty, Ty::Concrete(Type::Any));
                 }
-            } else {
-                match self.inf.resolve(clause.iterable.ty) {
-                    Ty::Concrete(Type::List)
-                    | Ty::Concrete(Type::Tuple)
-                    | Ty::Concrete(Type::Set)
-                    | Ty::Concrete(Type::Range)
-                    | Ty::Concrete(Type::Str)
-                    | Ty::Concrete(Type::Bytes)
-                    | Ty::Concrete(Type::Dict)
-                    | Ty::Concrete(Type::Any) => {}
-                    Ty::Var(_) => {
-                        let _ = self.inf.unify(clause.iterable.ty, Ty::Concrete(Type::Any));
-                    }
-                    Ty::Concrete(got) => {
-                        self.error(
-                            clause.iterable.line,
-                            clause.iterable.col,
-                            format!("'{}' object is not iterable", got.name()),
-                        );
-                    }
-                }
+                Ty::Concrete(_) => {}
             }
             match &clause.target {
                 HCompTarget::Name(id) => {
@@ -3592,8 +3552,13 @@ impl<'a> Checker<'a> {
     }
 
     /// Validate `left in right` for concrete operand types, reporting the
-    /// Python-style diagnostic when the right operand cannot be iterated or
-    /// the left operand is not hashable/str where required.
+    /// Python-style diagnostic when the left operand is not hashable/str where
+    /// the container requires it.
+    ///
+    /// A right operand that is not iterable is legal Python: CPython compiles
+    /// the expression and raises `TypeError` only when it executes, which a
+    /// short-circuited comparison chain may never do. The result type is
+    /// therefore still `bool`.
     fn membership_result(&mut self, left: Type, right: Type, line: u32, col: u32) -> Option<Type> {
         match right {
             Type::Any | Type::List | Type::Tuple => Some(Type::Bool),
@@ -3641,14 +3606,10 @@ impl<'a> Checker<'a> {
                     Some(Type::Bool)
                 }
             }
-            other => {
-                self.error(
-                    line,
-                    col,
-                    format!("'{}' object is not iterable", other.name()),
-                );
-                None
-            }
+            // A non-iterable right operand is a runtime `TypeError` in
+            // CPython, never a compile-time rejection: a short-circuited
+            // chain such as `1 < 1 in 1` never evaluates the membership.
+            _ => Some(Type::Bool),
         }
     }
 
@@ -3877,16 +3838,10 @@ impl<'a> Checker<'a> {
             Builtin::Type => {
                 // `type(x)` reports an object's type; `type(name, bases, ns)`
                 // creates a class and may forward class-header keywords to the
-                // metaclass (checked by the runtime).
-                if count != 1 && count != 3 {
-                    self.error_code(
-                        line,
-                        col,
-                        codes::CALL,
-                        format!("type() takes 1 or 3 arguments ({count} given)"),
-                    );
-                    return;
-                }
+                // metaclass. CPython's compiler accepts every arity and the
+                // call raises `TypeError: type() takes 1 or 3 arguments` only
+                // when it executes (`assertRaises(TypeError): type()`), so the
+                // runtime owns the check.
                 let _ = self.inf.unify(out, Ty::Concrete(Type::Any));
             }
             Builtin::Super => {
@@ -4518,7 +4473,10 @@ impl<'a> Checker<'a> {
                     Ty::Var(_) => {
                         let _ = self.inf.unify(ty, Ty::Concrete(Type::Str));
                     }
+                    // CPython's `ord` also accepts a `bytes`/`bytearray`
+                    // payload of length one (`ord(b'A') == 65`).
                     Ty::Concrete(Type::Str)
+                    | Ty::Concrete(Type::Bytes)
                     | Ty::Concrete(Type::Any)
                     | Ty::Concrete(Type::Never) => {}
                     Ty::Concrete(t) => self.error(
@@ -4971,17 +4929,14 @@ impl<'a> Checker<'a> {
                 Ty::Concrete(Type::BigInt) => {
                     self.bind_type(op.out, Type::BigInt, op.line, op.col);
                 }
-                Ty::Concrete(t) => {
+                Ty::Concrete(_) => {
+                    // CPython's compiler does not type-check a unary operand:
+                    // `~'s'`/`-[]` compile and raise `TypeError` when the
+                    // operation executes, so only its result is unknown here.
                     if self.inf.is_gradual(op.a) {
                         // An unannotated parameter is gradual; a callsite
                         // narrowing it to a non-int is not a static contract.
                         self.force_any(op.a);
-                    } else {
-                        self.error(
-                            op.line,
-                            op.col,
-                            format!("bad operand type for unary ~: '{}'", t.name()),
-                        );
                     }
                     self.force_any(op.out);
                 }
@@ -5002,19 +4957,12 @@ impl<'a> Checker<'a> {
                     };
                     self.bind_type(op.out, result, op.line, op.col);
                 }
-                Ty::Concrete(t) => {
+                Ty::Concrete(_) => {
+                    // Unary `+`/`-` on a non-numeric value is a runtime
+                    // `TypeError` in CPython (`-[]`, `+'s'` compile fine), so
+                    // the result is dynamic, not a compile error.
                     if self.inf.is_gradual(op.a) {
                         self.force_any(op.a);
-                    } else {
-                        self.error(
-                            op.line,
-                            op.col,
-                            format!(
-                                "bad operand type for unary {}: '{}'",
-                                unary.symbol(),
-                                t.name()
-                            ),
-                        );
                     }
                     self.force_any(op.out);
                 }
@@ -5130,24 +5078,10 @@ impl<'a> Checker<'a> {
                     // `int` byte value.
                     Type::Bytes => {}
                     // Any value is accepted; the runtime decides membership.
-                    Type::List | Type::Tuple | Type::Dict | Type::Set | Type::Range => {}
-                    _ => {
-                        let known_slot = if var_is_lhs { op.b } else { op.a };
-                        if self.inf.is_gradual(known_slot) {
-                            // A call site narrowed an unannotated parameter to
-                            // a non-iterable; its runtime value may differ.
-                            self.force_any(known_slot);
-                            self.force_any(op.out);
-                            return;
-                        }
-                        self.error(
-                            op.line,
-                            op.col,
-                            format!("'{}' object is not iterable", known.name()),
-                        );
-                        self.force_any(op.out);
-                        return;
-                    }
+                    // A non-iterable operand is a runtime TypeError in CPython
+                    // and may be short-circuited, so it is never a compile
+                    // error.
+                    _ => {}
                 }
             }
             // The right side may be any iterable; the result is always bool.

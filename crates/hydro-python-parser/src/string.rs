@@ -41,6 +41,205 @@ fn identifier_continue(c: char) -> bool {
     matches!(c, 'a'..='z' | 'A'..='Z' | '_' | '0'..='9') || is_xid_continue(c)
 }
 
+/// True when a replacement field expression contains no tokens at all.
+///
+/// Only the characters CPython's tokenizer treats as whitespace are ignored;
+/// `str::trim` would also swallow e.g. U+00A0, which CPython reports as
+/// `invalid non-printable character U+00A0` instead of an empty expression.
+fn blank_expression(expression: &str) -> bool {
+    expression.chars().all(field_whitespace)
+}
+
+/// Whether `text` contains a `lambda` keyword that starts one of its
+/// top-level expressions (the field itself or a tuple element).
+///
+/// CPython only reports `lambda expressions are not allowed without
+/// parentheses` from its `invalid_expression` rule, which is entered at an
+/// expression start: `f'{lambda x:x}'` and `f'{1, lambda:x}'` are rejected,
+/// while `f'{+ lambda:None}'` and `f'{1 + lambda:2}'` take the generic
+/// malformed-field diagnostics.
+fn has_top_level_lambda(text: &str) -> bool {
+    let mut depth = 0i32;
+    let mut previous: Option<char> = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\'' | '"' => {
+                let quote = ch;
+                while let Some((_, next)) = chars.next() {
+                    if next == '\\' {
+                        chars.next();
+                    } else if next == quote {
+                        break;
+                    }
+                }
+                previous = Some(quote);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                previous = Some(ch);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                previous = Some(ch);
+            }
+            _ if depth == 0 && (ch.is_alphabetic() || ch == '_') => {
+                let mut end = index + ch.len_utf8();
+                while let Some(&(offset, next)) = chars.peek() {
+                    if next == '_' || next.is_alphanumeric() {
+                        end = offset + next.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if &text[index..end] == "lambda" && matches!(previous, None | Some(',')) {
+                    return true;
+                }
+                previous = Some('a');
+            }
+            _ if ch.is_whitespace() => {}
+            _ => previous = Some(ch),
+        }
+    }
+    false
+}
+
+/// Whether `text` is a single starred expression (`*a`), which CPython rejects
+/// with its dedicated `can't use starred expression here` message.
+fn is_lone_starred_expression(text: &str) -> bool {
+    let trimmed = text.trim_matches(field_whitespace);
+    if !trimmed.starts_with('*') || trimmed.starts_with("**") {
+        return false;
+    }
+    let mut depth = 0i32;
+    for ch in trimmed.chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether some proper prefix of `expression` parses as a complete
+/// expression, which means the parser stopped at an unexpected token rather
+/// than failing to find an expression at all.
+fn has_parsable_prefix(expression: &str, location: TextSize) -> bool {
+    let mut end = expression.len();
+    while end > 0 {
+        end -= 1;
+        if !expression.is_char_boundary(end) {
+            continue;
+        }
+        let prefix = &expression[..end];
+        if blank_expression(prefix) {
+            continue;
+        }
+        if parse_fstring_expr(prefix, location).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Translate a failed re-parse of a replacement field expression into
+/// CPython's diagnostic.
+///
+/// A field whose expression contains a parsable prefix gets
+/// `expecting '=', or '!', or ':', or '}'`; a field with no expression at all
+/// gets `expecting a valid expression after '{'`. Lexical errors with their
+/// own CPython wording (line continuations) are preserved.
+fn fstring_expression_error(
+    expression: &str,
+    location: TextSize,
+    error: ParseError,
+) -> LexicalError {
+    use FStringErrorType::*;
+    if matches!(
+        &error.error,
+        ParseErrorType::Lexical(LexicalErrorType::LineContinuationError)
+    ) {
+        return LexicalError {
+            error: LexicalErrorType::LineContinuationError,
+            location,
+        };
+    }
+    if let ParseErrorType::Lexical(LexicalErrorType::UnrecognizedToken { tok }) = &error.error {
+        // CPython lets its tokenizer report an unprintable character that
+        // appears in a replacement field (e.g. U+00A0) instead of the generic
+        // "valid expression" diagnostic.
+        if !tok.is_ascii_graphic() {
+            return LexicalError {
+                error: LexicalErrorType::OtherError(format!(
+                    "invalid non-printable character U+{:04X}",
+                    *tok as u32
+                )),
+                location,
+            };
+        }
+    }
+    if is_lone_starred_expression(expression) {
+        // This message is not prefixed with `f-string:`.
+        return LexicalError {
+            error: LexicalErrorType::OtherError("can't use starred expression here".to_owned()),
+            location,
+        };
+    }
+    // `f'{+ lambda:None}'`, `f'{- lambda:None}'` and `f'{~lambda:1}'`: a
+    // leading unary operator in front of a lambda is not a parsable prefix,
+    // but CPython still reports the generic "valid expression" diagnostic
+    // rather than field-end.
+    let error = if lambda_after_leading_unary(expression) {
+        ExpectedValidExpression
+    } else if has_parsable_prefix(expression, location) {
+        ExpectedFieldEnd
+    } else {
+        ExpectedValidExpression
+    };
+    FStringError::new(error, location).into()
+}
+
+/// Whether `text` starts with a unary operator applied to a top-level
+/// `lambda` (`+ lambda:...`, `- lambda:...`, `~lambda:...`).
+fn lambda_after_leading_unary(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    for unary in ['+', '-', '~'] {
+        if let Some(rest) = trimmed.strip_prefix(unary) {
+            if has_top_level_lambda(rest.trim_start()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// CPython's message for a truncated or malformed `\N{...}` escape.
+fn malformed_unicode_name(location: TextSize) -> LexicalError {
+    LexicalError {
+        error: LexicalErrorType::OtherError(
+            "(unicode error) 'unicodeescape' codec can't decode bytes in position 0-1: \
+             malformed \\N character escape"
+                .to_owned(),
+        ),
+        location,
+    }
+}
+
+/// CPython's message for a well-formed `\N{...}` escape naming no character.
+fn unknown_unicode_name(location: TextSize) -> LexicalError {
+    LexicalError {
+        error: LexicalErrorType::OtherError(
+            "(unicode error) 'unicodeescape' codec can't decode bytes in position 0-1: \
+             unknown Unicode character name"
+                .to_owned(),
+        ),
+        location,
+    }
+}
+
 struct Field {
     expression: String,
     location: TextSize,
@@ -147,35 +346,31 @@ impl<'a> StringParser<'a> {
     }
 
     fn parse_unicode_name(&mut self) -> Result<char, LexicalError> {
-        let start_pos = self.get_pos();
         match self.next_char() {
             Some('{') => {}
-            _ => return Err(LexicalError::new(LexicalErrorType::StringError, start_pos)),
+            _ => return Err(malformed_unicode_name(self.get_pos())),
         }
-        let start_pos = self.get_pos();
         let mut name = String::new();
+        let mut closed = false;
         loop {
             match self.next_char() {
-                Some('}') => break,
-                Some(c) => name.push(c),
-                None => {
-                    return Err(LexicalError::new(
-                        LexicalErrorType::StringError,
-                        self.get_pos(),
-                    ))
+                Some('}') => {
+                    closed = true;
+                    break;
                 }
+                Some(c) => name.push(c),
+                None => break,
             }
+        }
+        if !closed {
+            return Err(malformed_unicode_name(self.get_pos()));
         }
 
         if name.len() > MAX_UNICODE_NAME {
-            return Err(LexicalError::new(
-                LexicalErrorType::UnicodeError,
-                self.get_pos(),
-            ));
+            return Err(unknown_unicode_name(self.get_pos()));
         }
 
-        unicode_names2::character(&name)
-            .ok_or_else(|| LexicalError::new(LexicalErrorType::UnicodeError, start_pos))
+        unicode_names2::character(&name).ok_or_else(|| unknown_unicode_name(self.get_pos()))
     }
 
     fn parse_escaped_char(&mut self) -> Result<String, LexicalError> {
@@ -301,10 +496,8 @@ impl<'a> StringParser<'a> {
                     self.next_char();
                 }
                 '!' if delimiters.is_empty() && self.peek() != Some(&'=') => {
-                    if expression.trim().is_empty() {
-                        return Err(
-                            FStringError::new(EmptyExpression('!'), self.get_pos()).into()
-                        );
+                    if blank_expression(&expression) {
+                        return Err(FStringError::new(EmptyExpression('!'), self.get_pos()).into());
                     }
 
                     conversion = self.parse_conversion_flag()?;
@@ -328,18 +521,23 @@ impl<'a> StringParser<'a> {
                 // match a python 3.8 self documenting expression
                 // format '{' PYTHON_EXPRESSION '=' FORMAT_SPECIFIER? '}'
                 '=' if self.peek() != Some(&'=') && delimiters.is_empty() => {
-                    if expression.trim().is_empty() {
-                        return Err(
-                            FStringError::new(EmptyExpression('='), self.get_pos()).into()
-                        );
+                    if blank_expression(&expression) {
+                        return Err(FStringError::new(EmptyExpression('='), self.get_pos()).into());
                     }
                     self_documenting = true;
                 }
 
                 ':' if delimiters.is_empty() => {
-                    if expression.trim().is_empty() {
+                    if blank_expression(&expression) {
+                        return Err(FStringError::new(EmptyExpression(':'), self.get_pos()).into());
+                    }
+                    // A top-level `:` is the format-spec separator, so a
+                    // lambda header directly before it can never be complete:
+                    // CPython reports the missing parentheses instead of
+                    // handing the colon to the format spec.
+                    if has_top_level_lambda(&expression) {
                         return Err(
-                            FStringError::new(EmptyExpression(':'), self.get_pos()).into()
+                            FStringError::new(LambdaWithoutParentheses, self.get_pos()).into()
                         );
                     }
                     let parsed_spec = self.parse_spec(nested)?;
@@ -411,10 +609,8 @@ impl<'a> StringParser<'a> {
                     }
                 }
                 '}' => {
-                    if expression.trim().is_empty() {
-                        return Err(
-                            FStringError::new(EmptyExpression('}'), self.get_pos()).into()
-                        );
+                    if blank_expression(&expression) {
+                        return Err(FStringError::new(EmptyExpression('}'), self.get_pos()).into());
                     }
 
                     return Ok(Field {
@@ -516,7 +712,22 @@ impl<'a> StringParser<'a> {
                 }
             }
         }
-        Err(FStringError::new(UnclosedLbrace, self.get_pos()).into())
+
+        // The literal ended while this replacement field was still open. When
+        // a format spec was already started the field cannot be closed; CPython
+        // asks for either the closing brace or more spec text. Otherwise a
+        // complete expression only needs its `}`, while an incomplete or
+        // malformed one gets the same diagnostics as a closed field.
+        if spec.is_some() {
+            return Err(FStringError::new(ExpectedRbraceOrFormatSpec, self.get_pos()).into());
+        }
+        if blank_expression(&expression) {
+            return Err(FStringError::new(UnclosedLbrace, self.get_pos()).into());
+        }
+        match parse_fstring_expr(&expression, location) {
+            Ok(_) => Err(FStringError::new(UnclosedLbrace, self.get_pos()).into()),
+            Err(error) => Err(fstring_expression_error(&expression, self.get_pos(), error)),
+        }
     }
 
     fn parse_formatted_value(&mut self, nested: u8) -> Result<Vec<Expr>, LexicalError> {
@@ -525,9 +736,8 @@ impl<'a> StringParser<'a> {
     }
 
     fn formatted_value_exprs(&self, field: Field) -> Result<Vec<Expr>, LexicalError> {
-        use FStringErrorType::*;
         let value = parse_fstring_expr(&field.expression, field.location)
-            .map_err(|e| FStringError::new(InvalidExpression(Box::new(e.error)), field.location))?;
+            .map_err(|e| fstring_expression_error(&field.expression, field.location, e))?;
 
         if !field.self_documenting {
             Ok(vec![self.expr(
@@ -577,7 +787,6 @@ impl<'a> StringParser<'a> {
     }
 
     fn parse_spec(&mut self, nested: u8) -> Result<Vec<Expr>, LexicalError> {
-        use FStringErrorType::*;
         let mut spec_constructor = Vec::new();
         let mut constant_piece = String::new();
         while let Some(&next) = self.peek() {
@@ -604,7 +813,7 @@ impl<'a> StringParser<'a> {
                     let field = self.parse_field(nested + 1)?;
                     let value =
                         parse_fstring_expr(&field.expression, field.location).map_err(|e| {
-                            FStringError::new(InvalidExpression(Box::new(e.error)), field.location)
+                            fstring_expression_error(&field.expression, field.location, e)
                         })?;
                     spec_constructor.push(
                         self.expr(
@@ -621,6 +830,18 @@ impl<'a> StringParser<'a> {
                 }
                 '}' => {
                     break;
+                }
+                // Format-spec text is escape-decoded for non-raw f/t-strings,
+                // exactly like the literal parts (`f'{x:\n}'`). A backslash
+                // before a brace stays literal and does not hide the field.
+                '\\' if !self.kind.is_raw() => {
+                    self.next_char();
+                    match self.peek() {
+                        Some('{') | Some('}') => constant_piece.push('\\'),
+                        Some(_) => constant_piece.push_str(&self.parse_escaped_char()?),
+                        None => constant_piece.push('\\'),
+                    }
+                    continue;
                 }
                 _ => {
                     constant_piece.push(next);
@@ -1216,6 +1437,14 @@ impl From<FStringError> for LexicalError {
 pub enum FStringErrorType {
     /// Expected a right brace after an opened left brace.
     UnclosedLbrace,
+    /// Expected a right brace, or the continuation of a format spec.
+    ExpectedRbraceOrFormatSpec,
+    /// Expected the replacement field to end after its expression.
+    ExpectedFieldEnd,
+    /// Expected an expression after the opening left brace.
+    ExpectedValidExpression,
+    /// A `lambda` was used as the field expression without parentheses.
+    LambdaWithoutParentheses,
     /// Expected a left brace after an ending right brace.
     UnopenedRbrace,
     /// Expected a right brace after a conversion flag.
@@ -1255,6 +1484,12 @@ impl std::fmt::Display for FStringErrorType {
         use FStringErrorType::*;
         match self {
             UnclosedLbrace => write!(f, "expecting '}}'"),
+            ExpectedRbraceOrFormatSpec => write!(f, "expecting '}}', or format specs"),
+            ExpectedFieldEnd => write!(f, "expecting '=', or '!', or ':', or '}}'"),
+            ExpectedValidExpression => write!(f, "expecting a valid expression after '{{'"),
+            LambdaWithoutParentheses => {
+                write!(f, "lambda expressions are not allowed without parentheses")
+            }
             UnopenedRbrace => write!(f, "Unopened '}}'"),
             ExpectedRbrace => write!(f, "Expected '}}' after conversion flag."),
             ExpectedColonOrRbrace => write!(f, "expecting ':' or '}}'"),

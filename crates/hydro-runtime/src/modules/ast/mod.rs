@@ -49,14 +49,14 @@
 //!   conversions, format specs and `=` debug text), and invalid escape
 //!   sequences raise CPython's `SyntaxWarning`. Other statements raise a
 //!   tagged `NotImplementedError` instead of returning a fabricated tree.
-//! * `type_comments=True` is rejected (the grammar has no comment map);
-//!   `feature_version` is validated and otherwise ignored because the runtime
-//!   grammar has no version gates.
+//! * `type_comments=True` collects `# type:` comments into the statement
+//!   `type_comment` fields and `# type: ignore` entries into
+//!   `Module.type_ignores`; `feature_version` is validated and otherwise
+//!   ignored because the runtime grammar has no version gates.
 //! * `unparse` reconstructs CPython's canonical text for the supported
 //!   expression and statement nodes (including docstrings, f/t-strings,
 //!   imports, assignments, control flow and PEP 695 type parameters).
-//!   Unsupported node kinds raise a tagged `NotImplementedError`, never a
-//!   fake empty string.
+//!   Invalid nodes raise `ValueError`, like CPython's unparser.
 
 use super::ModuleDef;
 
@@ -99,6 +99,18 @@ const NODE_SPECS: &[NodeSpec] = &[
         base: "mod",
         fields: &["body"],
         init: init_Expression,
+    },
+    NodeSpec {
+        name: "Interactive",
+        base: "mod",
+        fields: &["body"],
+        init: init_Interactive,
+    },
+    NodeSpec {
+        name: "FunctionType",
+        base: "mod",
+        fields: &["argtypes", "returns"],
+        init: init_FunctionType,
     },
     NodeSpec {
         name: "Expr",
@@ -617,6 +629,8 @@ const NODE_SPECS: &[NodeSpec] = &[
 /// CPython constructors. Earlier expression node specs keep their historical
 /// all-`None` defaults, so their construction is unchanged.
 const NODE_LIST_FIELDS: &[(&str, &[&str])] = &[
+    ("Interactive", &["body"]),
+    ("FunctionType", &["argtypes"]),
     ("If", &["body", "orelse"]),
     ("Else", &["body"]),
     ("For", &["body", "orelse"]),
@@ -759,6 +773,8 @@ macro_rules! node_init {
 
 node_init!(init_Module, ["body", "type_ignores"]);
 node_init!(init_Expression, ["body"]);
+node_init!(init_Interactive, ["body"]);
+node_init!(init_FunctionType, ["argtypes", "returns"]);
 node_init!(init_Expr, ["value"]);
 node_init!(init_Name, ["id", "ctx"]);
 node_init!(init_Constant, ["value", "kind"]);
@@ -1369,19 +1385,19 @@ fn parse_source(args: &[i64], keywords: &[(String, i64)]) -> i64 {
             None => return type_error("parse() argument 'mode' must be a string"),
         },
     };
-    if type_comments != NONE && type_comments != value::FALSE {
-        return exc::raise_with_message(
-            NOT_IMPLEMENTED_ERROR,
-            "ast.parse(type_comments=True) is not supported in Hydro",
-        );
+    if type_comments != NONE && type_comments != value::FALSE && type_comments != value::TRUE {
+        return type_error("parse() argument 'type_comments' must be a bool");
     }
+    let type_comments = type_comments == value::TRUE;
     if feature_version != NONE && !valid_feature_version(feature_version) {
         return type_error("parse() argument 'feature_version' must be an int or a version tuple");
     }
     let source = source.to_string();
     match mode.as_str() {
         "eval" => parse_expression_source(&source, &filename),
-        "exec" | "single" => parse_module_source(&source, &filename),
+        "exec" => parse_module_source(&source, &filename, type_comments),
+        "single" => parse_interactive_source(&source, &filename, type_comments),
+        "func_type" => parse_function_type_source(&source, &filename),
         other => exc::raise_with_message(VALUE_ERROR, &format!("unknown parse mode {other:?}")),
     }
 }
@@ -1406,10 +1422,11 @@ fn syntax_error(filename: &str, message: &str) -> i64 {
 }
 
 fn parse_expression_source(source: &str, filename: &str) -> i64 {
-    let mut parser = ExprParser::new(source);
-    let expression = match parser.parse_eval() {
+    let expression = match parse_testlist(source) {
         Ok(value) => value,
-        Err(message) => return syntax_error(filename, &message),
+        Err(StatementError::Unsupported(_)) | Err(StatementError::Syntax(_)) => {
+            return syntax_error(filename, "invalid syntax");
+        }
     };
     let node = build_node("Expression", &[expression], &[]);
     let source = value::str_alloc(source.trim().to_string());
@@ -1419,8 +1436,8 @@ fn parse_expression_source(source: &str, filename: &str) -> i64 {
     node
 }
 
-fn parse_module_source(source: &str, filename: &str) -> i64 {
-    let mut parser = ModuleParser::new(source);
+fn parse_module_source(source: &str, filename: &str, type_comments: bool) -> i64 {
+    let mut parser = ModuleParser::new(source, type_comments);
     let body = match parser.parse_module() {
         Ok(body) => body,
         Err(StatementError::Unsupported(keyword)) => {
@@ -1433,8 +1450,85 @@ fn parse_module_source(source: &str, filename: &str) -> i64 {
         }
         Err(StatementError::Syntax(message)) => return syntax_error(filename, &message),
     };
-    let type_ignores = value::list_new(Vec::new());
+    let type_ignores = value::list_new(parser.type_ignores);
     let node = build_node("Module", &[value::list_new(body), type_ignores], &[]);
+    let source_value = value::str_alloc(source.to_string());
+    let roots = heap::root_values(&[node, source_value]);
+    value::instance_setattr(node, "_source".to_string(), source_value);
+    heap::release_roots(roots);
+    node
+}
+
+fn parse_interactive_source(source: &str, filename: &str, type_comments: bool) -> i64 {
+    let mut parser = ModuleParser::new(source, type_comments);
+    let body = match parser.parse_module() {
+        Ok(body) => body,
+        Err(StatementError::Unsupported(keyword)) => {
+            return exc::raise_with_message(
+                NOT_IMPLEMENTED_ERROR,
+                &format!(
+                    "ast.parse() does not support the '{keyword}' statement in Hydro's runtime AST surface"
+                ),
+            )
+        }
+        Err(StatementError::Syntax(message)) => return syntax_error(filename, &message),
+    };
+    let node = build_node("Interactive", &[value::list_new(body)], &[]);
+    let source_value = value::str_alloc(source.to_string());
+    let roots = heap::root_values(&[node, source_value]);
+    value::instance_setattr(node, "_source".to_string(), source_value);
+    heap::release_roots(roots);
+    node
+}
+
+/// `ast.parse(source, mode='func_type')`: a PEP 484 function type comment
+/// such as `(int, str) -> None`, wrapped in an `Expression`.
+fn parse_function_type_source(source: &str, filename: &str) -> i64 {
+    let source = source.trim();
+    let Some(arrow) = top_level_positions(source)
+        .into_iter()
+        .find(|(offset, ch)| *ch == '-' && source[*offset..].starts_with("->"))
+        .map(|(offset, _)| offset)
+    else {
+        return syntax_error(filename, "expected '->' in a function type");
+    };
+    let mut arguments = source[..arrow].trim();
+    if arguments.starts_with('(') && arguments.ends_with(')') {
+        arguments = &arguments[1..arguments.len() - 1];
+    }
+    let mut argtypes = Vec::new();
+    for part in split_top_level(arguments, ',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match expression_text(part) {
+            Ok(node) => argtypes.push(node),
+            Err(StatementError::Syntax(message)) => return syntax_error(filename, &message),
+            Err(StatementError::Unsupported(keyword)) => {
+                return exc::raise_with_message(
+                    NOT_IMPLEMENTED_ERROR,
+                    &format!("ast.parse() does not support '{keyword}' in a function type"),
+                )
+            }
+        }
+    }
+    let returns = match expression_text(source[arrow + 2..].trim()) {
+        Ok(node) => node,
+        Err(StatementError::Syntax(message)) => return syntax_error(filename, &message),
+        Err(StatementError::Unsupported(keyword)) => {
+            return exc::raise_with_message(
+                NOT_IMPLEMENTED_ERROR,
+                &format!("ast.parse() does not support '{keyword}' in a function type"),
+            )
+        }
+    };
+    let function_type = build_node(
+        "FunctionType",
+        &[value::list_new(argtypes), returns],
+        &[],
+    );
+    let node = build_node("Expression", &[function_type], &[]);
     let source_value = value::str_alloc(source.to_string());
     let roots = heap::root_values(&[node, source_value]);
     value::instance_setattr(node, "_source".to_string(), source_value);
@@ -1458,6 +1552,12 @@ fn module_syntax(message: impl Into<String>) -> StatementError {
 struct SourceLine {
     indent: usize,
     text: String,
+    lineno: usize,
+    /// The `# type:` payload (after the colon, whitespace-trimmed) when type
+    /// comments are collected for this line.
+    type_comment: Option<String>,
+    /// The `# type: ignore` tag, when this line carries a type ignore.
+    type_ignore: Option<String>,
 }
 
 /// Parses module source into statements, including indented suites,
@@ -1465,29 +1565,53 @@ struct SourceLine {
 struct ModuleParser {
     lines: Vec<SourceLine>,
     index: usize,
+    type_ignores: Vec<i64>,
 }
 
 impl ModuleParser {
-    fn new(source: &str) -> ModuleParser {
+    fn new(source: &str, collect_type_comments: bool) -> ModuleParser {
         let mut lines = Vec::new();
-        for raw in logical_lines(source) {
+        for (lineno, raw) in logical_lines(source) {
             let indent = indentation_width(&raw);
             let mut text = raw.trim().to_string();
+            let mut type_comment = None;
+            let mut type_ignore = None;
             // Drop a top-level trailing comment; a `#` inside a string or
             // bracket is part of the logical line.
             if let Some((offset, _)) = top_level_positions(&text)
                 .into_iter()
                 .find(|(_, ch)| *ch == '#')
             {
+                let comment = text[offset + 1..].trim();
+                if let Some(rest) = comment.strip_prefix("type:") {
+                    let rest = rest.trim_start();
+                    if let Some(tag) = rest.strip_prefix("ignore") {
+                        if collect_type_comments {
+                            type_ignore = Some(tag.to_string());
+                        }
+                    } else if collect_type_comments {
+                        type_comment = Some(rest.to_string());
+                    }
+                }
                 text.truncate(offset);
                 text = text.trim_end().to_string();
             }
             if text.is_empty() {
                 continue;
             }
-            lines.push(SourceLine { indent, text });
+            lines.push(SourceLine {
+                indent,
+                text,
+                lineno,
+                type_comment,
+                type_ignore,
+            });
         }
-        ModuleParser { lines, index: 0 }
+        ModuleParser {
+            lines,
+            index: 0,
+            type_ignores: Vec::new(),
+        }
     }
 
     fn parse_module(&mut self) -> Result<Vec<i64>, StatementError> {
@@ -1533,6 +1657,9 @@ impl ModuleParser {
                 return Err(module_syntax("expected a def or class after the decorators"));
             }
             let text = self.lines[self.index].text.clone();
+            let lineno = self.lines[self.index].lineno;
+            let type_comment = self.lines[self.index].type_comment.clone();
+            let type_ignore = self.lines[self.index].type_ignore.clone();
             self.index += 1;
             let compound = strip_keyword(&text, "async").is_some()
                 || strip_keyword(&text, "def").is_some()
@@ -1541,9 +1668,12 @@ impl ModuleParser {
                 || strip_header_keyword(&text, "for").is_some()
                 || strip_header_keyword(&text, "while").is_some()
                 || strip_header_keyword(&text, "with").is_some()
-                || strip_header_keyword(&text, "try").is_some();
+                || strip_header_keyword(&text, "try").is_some()
+                || is_match_header(&text);
             if compound {
-                body.push(self.parse_line(&text, indent, decorators)?);
+                let node = self.parse_line(&text, indent, decorators)?;
+                self.attach_line_metadata(node, lineno, type_comment, type_ignore);
+                body.push(node);
             } else if !decorators.is_empty() {
                 return Err(module_syntax("expected a def or class after the decorators"));
             } else {
@@ -1553,11 +1683,57 @@ impl ModuleParser {
                     if part.is_empty() {
                         continue;
                     }
-                    body.push(self.parse_simple(part)?);
+                    let node = self.parse_simple(part)?;
+                    self.attach_line_metadata(node, lineno, type_comment.clone(), None);
+                    body.push(node);
+                }
+                if let Some(ignore) = type_ignore {
+                    self.push_type_ignore(lineno, ignore);
                 }
             }
         }
         Ok(body)
+    }
+
+    /// Records the source position (and any type comment/ignore) on a
+    /// statement the parser just built.
+    fn attach_line_metadata(
+        &mut self,
+        node: i64,
+        lineno: usize,
+        type_comment: Option<String>,
+        type_ignore: Option<String>,
+    ) {
+        let position = ops::int_result(i64::try_from(lineno).unwrap_or(i64::MAX));
+        value::instance_setattr(node, "lineno".to_string(), position);
+        if let Some(comment) = type_comment {
+            let name = node_name(node);
+            if matches!(
+                name,
+                Some(
+                    "Assign"
+                        | "For"
+                        | "AsyncFor"
+                        | "With"
+                        | "AsyncWith"
+                        | "FunctionDef"
+                        | "AsyncFunctionDef"
+                )
+            ) {
+                let text = value::str_alloc(comment);
+                value::instance_setattr(node, "type_comment".to_string(), text);
+            }
+        }
+        if let Some(tag) = type_ignore {
+            self.push_type_ignore(lineno, tag);
+        }
+    }
+
+    fn push_type_ignore(&mut self, lineno: usize, tag: String) {
+        let position = ops::int_result(i64::try_from(lineno).unwrap_or(i64::MAX));
+        let tag = value::str_alloc(tag);
+        let node = build_node("TypeIgnore", &[position, tag], &[]);
+        self.type_ignores.push(node);
     }
 
     fn parse_line(
@@ -1598,6 +1774,9 @@ impl ModuleParser {
         }
         if strip_header_keyword(text, "try").is_some() {
             return self.parse_try(text, indent);
+        }
+        if is_match_header(text) {
+            return self.parse_match_statement(text, indent);
         }
         self.parse_simple(text)
     }
@@ -1676,7 +1855,12 @@ impl ModuleParser {
                 return Err(StatementError::Unsupported(keyword));
             }
         }
-        Ok(build_node("Expr", &[expression_text(text)?], &[]))
+        // A `yield` expression owns its top-level commas: `yield a, b` is
+        // `yield (a, b)`, not a tuple of a yield and `b`.
+        if text == "yield" || text.starts_with("yield ") || text.starts_with("yield\t") {
+            return Ok(build_node("Expr", &[expression_text(text)?], &[]));
+        }
+        Ok(build_node("Expr", &[parse_testlist(text)?], &[]))
     }
 
     fn parse_function(
@@ -1884,7 +2068,7 @@ impl ModuleParser {
         let (header, suite) = split_header(rest)?;
         let offset = top_level_word(header, "in")
             .ok_or_else(|| module_syntax("expected 'in' in the 'for' header"))?;
-        let target = self.expression(header[..offset].trim())?;
+        let target = parse_testlist(header[..offset].trim())?;
         let context = operator_instance("Store")
             .ok_or_else(|| module_syntax("missing ast.Store class"))?;
         set_context(target, context);
@@ -2055,6 +2239,74 @@ impl ModuleParser {
             &[],
         ))
     }
+
+    /// Parses a `match` statement and its indented `case` block.
+    fn parse_match_statement(
+        &mut self,
+        text: &str,
+        indent: usize,
+    ) -> Result<i64, StatementError> {
+        let rest = strip_header_keyword(text, "match")
+            .ok_or_else(|| module_syntax("expected a 'match' header"))?;
+        let (header, suite) = split_header(rest)?;
+        if !suite.trim().is_empty() {
+            return Err(module_syntax("expected an indented case block"));
+        }
+        let subject = self.expression(header.trim())?;
+        let Some(line) = self.lines.get(self.index) else {
+            return Err(module_syntax("expected a 'case' block"));
+        };
+        if line.indent <= indent {
+            return Err(module_syntax("expected a 'case' block"));
+        }
+        let case_indent = line.indent;
+        let mut cases = Vec::new();
+        while self.index < self.lines.len() {
+            let line_indent = self.lines[self.index].indent;
+            if line_indent < case_indent {
+                break;
+            }
+            if line_indent > case_indent {
+                return Err(module_syntax("unexpected indent in a 'case' block"));
+            }
+            if strip_header_keyword(&self.lines[self.index].text, "case").is_none() {
+                return Err(module_syntax("expected a 'case' header"));
+            }
+            let next = self
+                .take_line()
+                .ok_or_else(|| module_syntax("expected a 'case' header"))?;
+            let rest = strip_header_keyword(&next, "case")
+                .ok_or_else(|| module_syntax("expected a 'case' header"))?;
+            let (header, suite) = split_header(rest)?;
+            let header = header.trim();
+            let (pattern_text, guard_text) = match top_level_word(header, "if") {
+                Some(offset) => (header[..offset].trim(), Some(header[offset + 2..].trim())),
+                None => (header, None),
+            };
+            if pattern_text.is_empty() {
+                return Err(module_syntax("expected a pattern after 'case'"));
+            }
+            let pattern = parse_pattern(pattern_text)?;
+            let guard = match guard_text {
+                Some(text) if !text.is_empty() => self.expression(text)?,
+                _ => NONE,
+            };
+            let body = self.parse_suite(suite, case_indent)?;
+            cases.push(build_node(
+                "match_case",
+                &[pattern, guard, value::list_new(body)],
+                &[],
+            ));
+        }
+        if cases.is_empty() {
+            return Err(module_syntax("expected a 'case' block"));
+        }
+        Ok(build_node(
+            "Match",
+            &[subject, value::list_new(cases)],
+            &[],
+        ))
+    }
 }
 
 /// Builds a `del` statement from the targets that follow the keyword.
@@ -2075,6 +2327,216 @@ fn parse_delete(text: &str) -> Result<i64, StatementError> {
         return Err(module_syntax("expected a target after 'del'"));
     }
     Ok(build_node("Delete", &[value::list_new(targets)], &[]))
+}
+
+/// Whether `text` is a dotted name (`a`, `a.b.c`) usable as a class pattern.
+fn is_dotted_name(text: &str) -> bool {
+    !text.is_empty() && text.split('.').all(is_pattern_identifier)
+}
+
+/// Whether `text` is a non-keyword Python identifier.
+fn is_pattern_identifier(text: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+        "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+        "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise",
+        "return", "try", "while", "with", "yield", "match", "case",
+    ];
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first == '_' || first.is_alphabetic()) {
+        return false;
+    }
+    if !chars.all(|ch| ch == '_' || ch.is_alphanumeric()) {
+        return false;
+    }
+    !KEYWORDS.contains(&text)
+}
+
+fn pattern_has_top_level(text: &str, target: char) -> bool {
+    top_level_positions(text)
+        .into_iter()
+        .any(|(_, ch)| ch == target)
+}
+
+/// Parses one CPython structural pattern (`case <pattern>:`).
+fn parse_pattern(text: &str) -> Result<i64, StatementError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(module_syntax("expected a pattern"));
+    }
+    // `pattern as name` binds tighter than `|`.
+    if let Some(offset) = top_level_word(text, "as") {
+        let inner = text[..offset].trim();
+        let name = text[offset + 2..].trim();
+        if !inner.is_empty() && is_pattern_identifier(name) {
+            let pattern = parse_pattern(inner)?;
+            let name = value::str_alloc(name.to_string());
+            return Ok(build_node("MatchAs", &[pattern, name], &[]));
+        }
+    }
+    if pattern_has_top_level(text, '|') {
+        let mut patterns = Vec::new();
+        for part in split_top_level(text, '|') {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err(module_syntax("expected a pattern between '|'"));
+            }
+            patterns.push(parse_pattern(part)?);
+        }
+        return Ok(build_node("MatchOr", &[value::list_new(patterns)], &[]));
+    }
+    if text.starts_with('{') && text.ends_with('}') {
+        return parse_mapping_pattern(&text[1..text.len() - 1]);
+    }
+    if text.starts_with('[') && text.ends_with(']') {
+        return parse_sequence_pattern(&text[1..text.len() - 1]);
+    }
+    if text.starts_with('(') && text.ends_with(')') {
+        if let Some(close) = find_matching_close(text, 0, '(', ')') {
+            if close + 1 == text.len() {
+                let inner = text[1..text.len() - 1].trim();
+                if pattern_has_top_level(inner, ',') {
+                    return parse_sequence_pattern(inner);
+                }
+                return parse_pattern(inner);
+            }
+        }
+    }
+    if let Some(rest) = text.strip_prefix('*') {
+        let name = rest.trim();
+        let name_value = if name == "_" {
+            NONE
+        } else if is_pattern_identifier(name) {
+            value::str_alloc(name.to_string())
+        } else {
+            return Err(module_syntax("expected a name after '*' in a pattern"));
+        };
+        return Ok(build_node("MatchStar", &[name_value], &[]));
+    }
+    // Class pattern: a dotted name followed by an argument list ending the
+    // pattern text.
+    if let Some(open) = text.find('(') {
+        if let Some(close) = find_matching_close(text, open, '(', ')') {
+            if close + 1 == text.len() {
+                let class_text = text[..open].trim();
+                if is_dotted_name(class_text) {
+                    let class = expression_text(class_text)?;
+                    let (patterns, attrs, kwd_patterns) =
+                        parse_class_pattern_arguments(&text[open + 1..close])?;
+                    return Ok(build_node(
+                        "MatchClass",
+                        &[
+                            class,
+                            value::list_new(patterns),
+                            value::list_new(attrs),
+                            value::list_new(kwd_patterns),
+                        ],
+                        &[],
+                    ));
+                }
+            }
+        }
+    }
+    if pattern_has_top_level(text, ',') {
+        return parse_sequence_pattern(text);
+    }
+    match text {
+        "_" => Ok(build_node("MatchAs", &[NONE, NONE], &[])),
+        "True" => Ok(build_node("MatchSingleton", &[TRUE], &[])),
+        "False" => Ok(build_node("MatchSingleton", &[FALSE], &[])),
+        "None" => Ok(build_node("MatchSingleton", &[NONE], &[])),
+        _ if is_pattern_identifier(text) => {
+            let name = value::str_alloc(text.to_string());
+            Ok(build_node("MatchAs", &[NONE, name], &[]))
+        }
+        _ => {
+            let value_node = expression_text(text)?;
+            Ok(build_node("MatchValue", &[value_node], &[]))
+        }
+    }
+}
+
+fn parse_sequence_pattern(inner: &str) -> Result<i64, StatementError> {
+    let mut patterns = Vec::new();
+    for part in split_top_level(inner, ',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        patterns.push(parse_pattern(part)?);
+    }
+    Ok(build_node(
+        "MatchSequence",
+        &[value::list_new(patterns)],
+        &[],
+    ))
+}
+
+fn parse_mapping_pattern(inner: &str) -> Result<i64, StatementError> {
+    let mut keys = Vec::new();
+    let mut patterns = Vec::new();
+    let mut rest = NONE;
+    for part in split_top_level(inner, ',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(rest_text) = part.strip_prefix("**") {
+            let name = rest_text.trim();
+            if name != "_" {
+                if !is_pattern_identifier(name) {
+                    return Err(module_syntax("expected a name after '**' in a pattern"));
+                }
+                rest = value::str_alloc(name.to_string());
+            }
+            continue;
+        }
+        let Some(offset) = top_level_positions(part)
+            .into_iter()
+            .find(|(_, ch)| *ch == ':')
+            .map(|(offset, _)| offset)
+        else {
+            return Err(module_syntax("expected ':' in a mapping pattern"));
+        };
+        keys.push(expression_text(part[..offset].trim())?);
+        patterns.push(parse_pattern(part[offset + 1..].trim())?);
+    }
+    Ok(build_node(
+        "MatchMapping",
+        &[
+            value::list_new(keys),
+            value::list_new(patterns),
+            rest,
+        ],
+        &[],
+    ))
+}
+
+type ClassPatternArguments = (Vec<i64>, Vec<i64>, Vec<i64>);
+
+fn parse_class_pattern_arguments(inner: &str) -> Result<ClassPatternArguments, StatementError> {
+    let mut patterns = Vec::new();
+    let mut attrs = Vec::new();
+    let mut kwd_patterns = Vec::new();
+    for part in split_top_level(inner, ',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(offset) = top_level_assign(part) {
+            let name = part[..offset].trim();
+            if is_pattern_identifier(name) {
+                attrs.push(value::str_alloc(name.to_string()));
+                kwd_patterns.push(parse_pattern(part[offset + 1..].trim())?);
+                continue;
+            }
+        }
+        patterns.push(parse_pattern(part)?);
+    }
+    Ok((patterns, attrs, kwd_patterns))
 }
 
 /// Assigns a context (`Del`, `Store`) to a deletion/assignment target and the
@@ -2107,7 +2569,7 @@ fn expression_text(text: &str) -> Result<i64, StatementError> {
 
 /// Splits module source into logical lines, folding bracket continuations and
 /// multi-line string literals into the line where they started.
-fn logical_lines(source: &str) -> Vec<String> {
+fn logical_lines(source: &str) -> Vec<(usize, String)> {
     let chars: Vec<char> = source.chars().collect();
     let mut lines = Vec::new();
     let mut current = String::new();
@@ -2116,6 +2578,8 @@ fn logical_lines(source: &str) -> Vec<String> {
     let mut triple = false;
     let mut escaped = false;
     let mut index = 0usize;
+    let mut line_no = 1usize;
+    let mut start_line = 1usize;
     while index < chars.len() {
         let ch = chars[index];
         if let Some(active) = quote {
@@ -2137,11 +2601,17 @@ fn logical_lines(source: &str) -> Vec<String> {
                     triple = false;
                     index += 3;
                 } else {
+                    if ch == '\n' {
+                        line_no += 1;
+                    }
                     index += 1;
                 }
             } else {
                 if ch == active {
                     quote = None;
+                }
+                if ch == '\n' {
+                    line_no += 1;
                 }
                 index += 1;
             }
@@ -2184,10 +2654,18 @@ fn logical_lines(source: &str) -> Vec<String> {
             }
             '\\' if chars.get(index + 1) == Some(&'\n') => {
                 // An explicit line continuation joins the physical lines.
+                line_no += 1;
                 index += 2;
             }
             '\n' if depth == 0 => {
-                lines.push(std::mem::take(&mut current));
+                lines.push((start_line, std::mem::take(&mut current)));
+                line_no += 1;
+                start_line = line_no;
+                index += 1;
+            }
+            '\n' => {
+                current.push(ch);
+                line_no += 1;
                 index += 1;
             }
             _ => {
@@ -2196,7 +2674,7 @@ fn logical_lines(source: &str) -> Vec<String> {
             }
         }
     }
-    lines.push(current);
+    lines.push((start_line, current));
     lines
 }
 
@@ -2275,6 +2753,18 @@ fn strip_header_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
     } else {
         None
     }
+}
+
+/// Whether `text` starts a `match` statement (a soft keyword: `match = 1`
+/// and `match: int = 1` are assignments).
+fn is_match_header(text: &str) -> bool {
+    let Some(rest) = strip_header_keyword(text, "match") else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(':') {
+        return false;
+    }
+    top_level_positions(text).into_iter().any(|(_, ch)| ch == ':')
 }
 
 /// Splits a compound statement header at its top-level `:`.
@@ -3052,7 +3542,7 @@ impl ExprParser {
                         self.skip_ws();
                         match self.peek() {
                             None => break,
-                            Some(ch) if matches!(ch, ')' | ']' | '}' | ';' | ':') => break,
+                            Some(')' | ']' | '}' | ';' | ':') => break,
                             _ => {}
                         }
                         items.push(self.parse_test()?);
@@ -3432,6 +3922,15 @@ impl ExprParser {
                     first = build_node("NamedExpr", &[first, value], &[]);
                 }
                 self.skip_ws();
+                if self.comprehension_follows() {
+                    let generators = self.parse_comprehensions()?;
+                    self.expect(')')?;
+                    return Ok(build_node(
+                        "GeneratorExp",
+                        &[first, value::list_new(generators)],
+                        &[],
+                    ));
+                }
                 if self.eat(',') {
                     let mut items = vec![first];
                     loop {
@@ -3459,7 +3958,39 @@ impl ExprParser {
             }
             Some('[') => {
                 self.position += 1;
-                let items = self.parse_sequence(']')?;
+                self.skip_ws();
+                if self.eat(']') {
+                    let context = self.load_context()?;
+                    return Ok(build_node(
+                        "List",
+                        &[value::list_new(Vec::new()), context],
+                        &[],
+                    ));
+                }
+                let first = self.parse_test()?;
+                self.skip_ws();
+                if self.comprehension_follows() {
+                    let generators = self.parse_comprehensions()?;
+                    self.expect(']')?;
+                    return Ok(build_node(
+                        "ListComp",
+                        &[first, value::list_new(generators)],
+                        &[],
+                    ));
+                }
+                let mut items = vec![first];
+                loop {
+                    if self.eat(']') {
+                        break;
+                    }
+                    self.expect(',')?;
+                    self.skip_ws();
+                    if self.eat(']') {
+                        break;
+                    }
+                    items.push(self.parse_test()?);
+                    self.skip_ws();
+                }
                 let context = self.load_context()?;
                 Ok(build_node(
                     "List",
@@ -3498,6 +4029,27 @@ impl ExprParser {
                         }
                     }
                     self.skip_ws();
+                    if self.comprehension_follows() {
+                        let generators = self.parse_comprehensions()?;
+                        self.expect('}')?;
+                        if is_dict {
+                            if keys.len() != 1 || values.len() != 1 {
+                                return Err(
+                                    "dict comprehension needs a single key/value pair".to_string()
+                                );
+                            }
+                            return Ok(build_node(
+                                "DictComp",
+                                &[keys[0], values[0], value::list_new(generators)],
+                                &[],
+                            ));
+                        }
+                        return Ok(build_node(
+                            "SetComp",
+                            &[keys[0], value::list_new(generators)],
+                            &[],
+                        ));
+                    }
                     if self.eat('}') {
                         break;
                     }
@@ -3564,25 +4116,102 @@ impl ExprParser {
         }
     }
 
-    fn parse_sequence(&mut self, closer: char) -> Result<Vec<i64>, String> {
-        let mut items = Vec::new();
+    /// Whether the cursor is followed by a comprehension clause (`for` or
+    /// `async for`), leaving the position untouched.
+    fn comprehension_follows(&mut self) -> bool {
+        let saved = self.position;
+        let is_async = self.eat_word("async") && self.eat_word("for");
+        self.position = saved;
+        if is_async {
+            return true;
+        }
+        let plain = self.eat_word("for");
+        self.position = saved;
+        plain
+    }
+
+    /// Parses the `for`/`if` clauses of a comprehension.
+    fn parse_comprehensions(&mut self) -> Result<Vec<i64>, String> {
+        let mut generators = Vec::new();
         loop {
+            let saved = self.position;
+            let is_async = self.eat_word("async");
+            if !self.eat_word("for") {
+                self.position = saved;
+                break;
+            }
+            let target = self.parse_comprehension_target()?;
+            if !self.eat_word("in") {
+                return Err("expected 'in' in a comprehension".to_string());
+            }
+            let iter = self.parse_or()?;
+            let mut ifs = Vec::new();
+            while self.eat_word("if") {
+                ifs.push(self.parse_or()?);
+            }
+            let async_flag = if is_async { TRUE } else { FALSE };
+            generators.push(build_node(
+                "comprehension",
+                &[
+                    target,
+                    iter,
+                    value::list_new(ifs),
+                    async_flag,
+                ],
+                &[],
+            ));
+        }
+        if generators.is_empty() {
+            return Err("expected a comprehension clause".to_string());
+        }
+        Ok(generators)
+    }
+
+    /// A comprehension target, including a bare tuple target (`for a, b in`).
+    fn parse_comprehension_target(&mut self) -> Result<i64, String> {
+        let first = self.parse_test()?;
+        self.skip_ws();
+        if self.peek() != Some(',') {
+            self.set_target_context(first);
+            return Ok(first);
+        }
+        let mut items = vec![first];
+        loop {
+            if !self.eat(',') {
+                break;
+            }
             self.skip_ws();
-            if self.eat(closer) {
+            if self.check_word("in") {
                 break;
             }
             items.push(self.parse_test()?);
             self.skip_ws();
-            if self.eat(closer) {
-                break;
-            }
-            self.expect(',')?;
-            self.skip_ws();
-            if self.eat(closer) {
+            if self.peek() != Some(',') {
                 break;
             }
         }
-        Ok(items)
+        let context = self.load_context()?;
+        let tuple = build_node(
+            "Tuple",
+            &[value::list_new(items), context],
+            &[],
+        );
+        self.set_target_context(tuple);
+        Ok(tuple)
+    }
+
+    fn set_target_context(&self, target: i64) {
+        if let Some(context) = operator_instance("Store") {
+            set_context(target, context);
+        }
+    }
+
+    /// Non-consuming `NAME` check.
+    fn check_word(&mut self, word: &str) -> bool {
+        let saved = self.position;
+        let found = self.eat_word(word);
+        self.position = saved;
+        found
     }
 
     fn parse_call(&mut self, function: i64) -> Result<i64, String> {
@@ -3608,7 +4237,26 @@ impl ExprParser {
                 let name_value = value::str_alloc(name);
                 keywords.push(build_node("keyword", &[name_value, value], &[]));
             } else {
-                args.push(self.parse_test()?);
+                let argument = self.parse_test()?;
+                if args.is_empty() && keywords.is_empty() && self.comprehension_follows() {
+                    let generators = self.parse_comprehensions()?;
+                    self.expect(')')?;
+                    let generator = build_node(
+                        "GeneratorExp",
+                        &[argument, value::list_new(generators)],
+                        &[],
+                    );
+                    return Ok(build_node(
+                        "Call",
+                        &[
+                            function,
+                            value::list_new(vec![generator]),
+                            value::list_new(Vec::new()),
+                        ],
+                        &[],
+                    ));
+                }
+                args.push(argument);
             }
             self.skip_ws();
             if self.eat(')') {
@@ -3649,6 +4297,7 @@ impl ExprParser {
 
     fn parse_subscript(&mut self) -> Result<i64, String> {
         let mut items = Vec::new();
+        let mut saw_comma = false;
         loop {
             self.skip_ws();
             let item = self.parse_subscript_item()?;
@@ -3658,12 +4307,13 @@ impl ExprParser {
                 break;
             }
             self.expect(',')?;
+            saw_comma = true;
             self.skip_ws();
             if self.eat(']') {
                 break;
             }
         }
-        if items.len() == 1 {
+        if items.len() == 1 && !saw_comma {
             Ok(items[0])
         } else {
             let context = self.load_context()?;
@@ -3926,28 +4576,157 @@ impl ExprParser {
 
     /// Parses one string literal, plus any adjacent literals CPython
     /// concatenates, into a `str` or `bytes` constant value.
+    ///
+    /// Bytes literals decode escapes directly to bytes: `b'\xe2'` is the
+    /// single byte `0xe2`, not the UTF-8 encoding of `U+00E2`.
     fn parse_string_constant(&mut self) -> Result<i64, String> {
         let Some((prefix_length, raw, bytes)) = self.string_prefix() else {
             return Err("expected a string literal".to_string());
         };
         self.position += prefix_length;
+        if bytes {
+            let mut value = self.parse_bytes_string(raw)?;
+            loop {
+                self.skip_ws();
+                let Some((next_prefix, next_raw, next_bytes)) = self.string_prefix() else {
+                    break;
+                };
+                if !next_bytes {
+                    return Err("cannot mix bytes and non-bytes literals".to_string());
+                }
+                self.position += next_prefix;
+                value.extend(self.parse_bytes_string(next_raw)?);
+            }
+            return Ok(value::bytes_new(value));
+        }
         let mut text = self.parse_string(raw)?;
         loop {
             self.skip_ws();
             let Some((next_prefix, next_raw, next_bytes)) = self.string_prefix() else {
                 break;
             };
-            if next_bytes != bytes {
+            if next_bytes {
                 return Err("cannot mix bytes and non-bytes literals".to_string());
             }
             self.position += next_prefix;
             text.push_str(&self.parse_string(next_raw)?);
         }
-        if bytes {
-            Ok(value::bytes_new(text.into_bytes()))
-        } else {
-            Ok(value::str_alloc(text))
+        Ok(value::str_alloc(text))
+    }
+
+    /// Parses a `b'...'` literal into raw bytes.
+    fn parse_bytes_string(&mut self, raw: bool) -> Result<Vec<u8>, String> {
+        let Some(quote) = self.advance() else {
+            return Err("unterminated bytes literal".to_string());
+        };
+        let triple = self.peek() == Some(quote) && self.peek_at(1) == Some(quote);
+        if triple {
+            self.position += 2;
         }
+        let mut bytes = Vec::new();
+        let mut warned = false;
+        loop {
+            let Some(ch) = self.advance() else {
+                return Err("unterminated bytes literal".to_string());
+            };
+            if ch == quote {
+                if !triple {
+                    break;
+                }
+                if self.peek() == Some(quote) && self.peek_at(1) == Some(quote) {
+                    self.position += 2;
+                    break;
+                }
+                bytes.push(quote as u8);
+                continue;
+            }
+            if ch == '\\' {
+                self.decode_byte_escape(&mut bytes, raw, &mut warned)?;
+            } else {
+                let code = ch as u32;
+                if code > 0x7f {
+                    return Err("bytes can only contain ASCII literal characters".to_string());
+                }
+                bytes.push(code as u8);
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Decodes one escape sequence inside a bytes literal, pushing raw bytes.
+    fn decode_byte_escape(
+        &mut self,
+        out: &mut Vec<u8>,
+        raw: bool,
+        warned: &mut bool,
+    ) -> Result<(), String> {
+        let Some(escaped) = self.advance() else {
+            return Err("unterminated escape sequence".to_string());
+        };
+        if raw {
+            out.push(b'\\');
+            out.push(escaped as u8);
+            return Ok(());
+        }
+        match escaped {
+            '\n' => {}
+            '\r' => {
+                if self.peek() == Some('\n') {
+                    self.position += 1;
+                }
+            }
+            'n' => out.push(b'\n'),
+            'r' => out.push(b'\r'),
+            't' => out.push(b'\t'),
+            'a' => out.push(0x07),
+            'b' => out.push(0x08),
+            'f' => out.push(0x0c),
+            'v' => out.push(0x0b),
+            '\\' => out.push(b'\\'),
+            '\'' => out.push(b'\''),
+            '"' => out.push(b'"'),
+            'x' => {
+                let start = self.position;
+                for _ in 0..2 {
+                    match self.peek() {
+                        Some(ch) if ch.is_ascii_hexdigit() => self.position += 1,
+                        _ => return Err("invalid hexadecimal escape".to_string()),
+                    }
+                }
+                let text: String = self.chars[start..self.position].iter().collect();
+                let code = u32::from_str_radix(&text, 16)
+                    .map_err(|_| "invalid escape".to_string())?;
+                out.push(code as u8);
+            }
+            '0'..='7' => {
+                let mut value = escaped.to_digit(8).unwrap_or(0);
+                let mut digits = 1;
+                while digits < 3 {
+                    match self.peek() {
+                        Some(ch @ '0'..='7') => {
+                            value = value * 8 + ch.to_digit(8).unwrap_or(0);
+                            self.position += 1;
+                            digits += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if value > 0xff && !*warned {
+                    warn_invalid_octal_escape(value);
+                    *warned = true;
+                }
+                out.push((value & 0xff) as u8);
+            }
+            other => {
+                if !*warned {
+                    warn_invalid_escape(other);
+                    *warned = true;
+                }
+                out.push(b'\\');
+                out.push(other as u8);
+            }
+        }
+        Ok(())
     }
 
     fn parse_hex_escape(&mut self, digits: usize) -> Result<char, String> {
@@ -3960,7 +4739,7 @@ impl ExprParser {
         }
         let text: String = self.chars[start..self.position].iter().collect();
         let code = u32::from_str_radix(&text, 16).map_err(|_| "invalid escape".to_string())?;
-        char::from_u32(code).ok_or_else(|| "invalid escape code point".to_string())
+        value::code_to_storage_char(code).ok_or_else(|| "invalid escape code point".to_string())
     }
 
     /// The `f`/`t` string prefix at the cursor: its character length, whether
@@ -4306,6 +5085,18 @@ fn warn_invalid_escape(escaped: char) {
     let _ = crate::modules::warnings::warn_category(&message, crate::exc::SYNTAX_WARNING);
 }
 
+/// Emits CPython's `SyntaxWarning` for an octal escape above `0o377` in a
+/// bytes literal (the value wraps to one byte in current versions).
+fn warn_invalid_octal_escape(value: u32) {
+    let sequence = format!("\\{value:o}");
+    let doubled = format!("\\\\{value:o}");
+    let message = format!(
+        "\"{sequence}\" is an invalid octal escape sequence. Such sequences will not work in the future. \
+         Did you mean \"{doubled}\"? A raw string is also an option."
+    );
+    let _ = crate::modules::warnings::warn_category(&message, crate::exc::SYNTAX_WARNING);
+}
+
 // ---------------------------------------------------------------------------
 // ast.unparse
 // ---------------------------------------------------------------------------
@@ -4346,7 +5137,13 @@ fn unparse(args: &[i64]) -> i64 {
     }
     match render(node, PREC_TEST) {
         Ok(text) => value::str_alloc(text),
-        Err(message) => exc::raise_with_message(NOT_IMPLEMENTED_ERROR, &message),
+        // A bare interpolation is a template part, not an expression: like
+        // CPython's unparser it is rejected as unimplemented rather than as a
+        // value error.
+        Err(message) if node_name(node) == Some("Interpolation") => {
+            exc::raise_with_message(NOT_IMPLEMENTED_ERROR, &message)
+        }
+        Err(message) => exc::raise_with_message(VALUE_ERROR, &message),
     }
 }
 
@@ -4388,6 +5185,8 @@ fn render_inner(node: i64) -> Result<(String, u8), String> {
     let result = match name {
         "Expression" => (render(field(node, "body"), PREC_TEST)?, 0),
         "Module" => (render_module_body(node)?, 0),
+        "Interactive" => (render_interactive_body(node)?, 0),
+        "FunctionType" => (render_function_type(node)?, PREC_TEST),
         "Expr" => (render(field(node, "value"), PREC_YIELD)?, 0),
         "Name" => match value::as_str(field(node, "id")) {
             Some(id) => (id.to_string(), PREC_ATOM),
@@ -4440,8 +5239,10 @@ fn render_inner(node: i64) -> Result<(String, u8), String> {
         }
         "keyword" => return Err("ast.keyword cannot be rendered outside a call".to_string()),
         "Tuple" | "List" | "Set" => render_sequence(name, node)?,
+        "ListComp" | "SetComp" | "GeneratorExp" => render_comprehension_node(node)?,
+        "DictComp" => render_dict_comprehension(node)?,
         "Dict" => render_dict(node)?,
-        "Slice" => return Err("ast.Slice cannot be rendered outside a subscript".to_string()),
+        "Slice" => (render_slice(node)?, PREC_TEST),
         "Starred" => (
             format!("*{}", render(field(node, "value"), PREC_BOR)?),
             PREC_FACTOR,
@@ -4534,15 +5335,122 @@ fn render_constant(node: i64) -> String {
     }
 }
 
-/// Indents every line of `text` by one four-space level.
+/// Indents every structural line of `text` by one four-space level.
+///
+/// Lines inside a triple-quoted string literal are left untouched: their
+/// contents are data, not layout, and CPython's unparser never re-indents
+/// them.
 fn indent_all(text: &str) -> String {
     let mut out = String::new();
+    let mut triple: Option<char> = None;
     for (index, line) in text.split('\n').enumerate() {
         if index > 0 {
             out.push('\n');
         }
-        out.push_str("    ");
+        if triple.is_none() {
+            out.push_str("    ");
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut cursor = 0usize;
+        while cursor < chars.len() {
+            let ch = chars[cursor];
+            if let Some(active) = triple {
+                if ch == '\\' {
+                    cursor += 2;
+                    continue;
+                }
+                if ch == active
+                    && chars.get(cursor + 1) == Some(&active)
+                    && chars.get(cursor + 2) == Some(&active)
+                {
+                    triple = None;
+                    cursor += 3;
+                    continue;
+                }
+                cursor += 1;
+                continue;
+            }
+            match ch {
+                '\'' | '"' => {
+                    if chars.get(cursor + 1) == Some(&ch)
+                        && chars.get(cursor + 2) == Some(&ch)
+                    {
+                        triple = Some(ch);
+                        cursor += 3;
+                    } else {
+                        // A single-quoted string cannot contain a raw newline,
+                        // so skip to its end on this line.
+                        cursor += 1;
+                        while cursor < chars.len() {
+                            let inner = chars[cursor];
+                            if inner == '\\' {
+                                cursor += 2;
+                                continue;
+                            }
+                            cursor += 1;
+                            if inner == ch {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => cursor += 1,
+            }
+        }
         out.push_str(line);
+    }
+    out
+}
+
+/// Whether a node is one of the definitions CPython's unparser always
+/// separates from preceding output with a blank line.
+fn definition_statement(node: i64) -> bool {
+    matches!(
+        node_name(node),
+        Some("FunctionDef" | "AsyncFunctionDef" | "ClassDef")
+    )
+}
+
+/// Whether a statement owns a suite (so interactive top-level statements
+/// cannot be separated by a semicolon).
+fn compound_statement(node: i64) -> bool {
+    matches!(
+        node_name(node),
+        Some(
+            "FunctionDef"
+                | "AsyncFunctionDef"
+                | "ClassDef"
+                | "If"
+                | "For"
+                | "AsyncFor"
+                | "While"
+                | "With"
+                | "AsyncWith"
+                | "Try"
+                | "TryStar"
+                | "Match"
+        )
+    )
+}
+
+/// Joins rendered statements. `parts` carries each statement's text and
+/// whether CPython prefixes it with a blank line; `parent_prefix` is true when
+/// the caller already wrote a block/`else` header, so a leading blank line is
+/// still emitted for a definition.
+fn join_statement_parts(parts: &[(String, bool)], parent_prefix: bool) -> String {
+    let mut out = String::new();
+    for (index, (text, blank)) in parts.iter().enumerate() {
+        if index == 0 {
+            if parent_prefix && *blank {
+                out.push('\n');
+            }
+        } else {
+            out.push('\n');
+            if *blank {
+                out.push('\n');
+            }
+        }
+        out.push_str(text);
     }
     out
 }
@@ -4554,9 +5462,12 @@ fn render_statements(statements: &[i64]) -> Result<String, String> {
     }
     let mut parts = Vec::with_capacity(statements.len());
     for statement in statements {
-        parts.push(indent_all(&render_statement(*statement)?));
+        parts.push((
+            indent_all(&render_statement(*statement)?),
+            definition_statement(*statement),
+        ));
     }
-    Ok(parts.join("\n"))
+    Ok(join_statement_parts(&parts, true))
 }
 
 /// Renders one statement, used for module bodies and nested suites.
@@ -4864,14 +5775,14 @@ fn render_match(node: i64) -> Result<String, String> {
         if node_name(*case) != Some("match_case") {
             return Err("ast.Match expects match_case entries".to_string());
         }
-        let mut entry = format!("case {}", render_pattern(field(*case, "pattern"))?);
+        let mut entry = format!("    case {}", render_pattern(field(*case, "pattern"))?);
         let guard = field(*case, "guard");
         if guard != NONE {
             entry.push_str(" if ");
             entry.push_str(&render(guard, PREC_TEST)?);
         }
         entry.push_str(":\n");
-        entry.push_str(&render_body(*case)?);
+        entry.push_str(&indent_all(&render_body(*case)?));
         parts.push(entry);
     }
     text.push_str(&parts.join("\n"));
@@ -4879,40 +5790,53 @@ fn render_match(node: i64) -> Result<String, String> {
 }
 
 fn render_pattern(node: i64) -> Result<String, String> {
+    render_pattern_prec(node, 0)
+}
+
+/// Renders a pattern, parenthesizing it when the surrounding pattern context
+/// needs a tighter precedence (`MatchOr` inside `MatchOr` or `MatchAs`).
+fn render_pattern_prec(node: i64, min_precedence: u8) -> Result<String, String> {
     let Some(name) = node_name(node) else {
         return Err("pattern is not an AST node".to_string());
     };
-    match name {
-        "MatchValue" => render(field(node, "value"), PREC_TEST),
-        "MatchSingleton" => Ok(render_constant(node)),
+    let (text, precedence) = match name {
+        "MatchValue" => (render(field(node, "value"), PREC_TEST)?, PREC_TEST),
+        "MatchSingleton" => (render_constant(node), PREC_TEST),
         "MatchSequence" => {
             let mut parts = Vec::new();
             for pattern in value::as_list(field(node, "patterns")).unwrap_or(&[]) {
-                parts.push(render_pattern(*pattern)?);
+                parts.push(render_pattern_prec(*pattern, PREC_TEST)?);
             }
-            Ok(format!("[{}]", parts.join(", ")))
+            (format!("[{}]", parts.join(", ")), PREC_TEST)
         }
-        "MatchStar" => match value::as_str(field(node, "name")) {
-            Some(name) => Ok(format!("*{name}")),
-            None => Ok("*_".to_string()),
-        },
+        "MatchStar" => {
+            let text = match value::as_str(field(node, "name")) {
+                Some(name) => format!("*{name}"),
+                None => "*_".to_string(),
+            };
+            (text, PREC_TEST)
+        }
         "MatchMapping" => {
             let keys = value::as_list(field(node, "keys")).unwrap_or(&[]);
             let patterns = value::as_list(field(node, "patterns")).unwrap_or(&[]);
             let mut parts = Vec::new();
             for (key, pattern) in keys.iter().zip(patterns) {
-                parts.push(format!("{}: {}", render(*key, PREC_TEST)?, render_pattern(*pattern)?));
+                parts.push(format!(
+                    "{}: {}",
+                    render(*key, PREC_TEST)?,
+                    render_pattern_prec(*pattern, PREC_TEST)?
+                ));
             }
             if let Some(rest) = value::as_str(field(node, "rest")) {
                 parts.push(format!("**{rest}"));
             }
-            Ok(format!("{{{}}}", parts.join(", ")))
+            (format!("{{{}}}", parts.join(", ")), PREC_TEST)
         }
         "MatchClass" => {
             let mut text = render(field(node, "cls"), PREC_ATOM)?;
             let mut parts = Vec::new();
             for pattern in value::as_list(field(node, "patterns")).unwrap_or(&[]) {
-                parts.push(render_pattern(*pattern)?);
+                parts.push(render_pattern_prec(*pattern, PREC_TEST)?);
             }
             let attrs = value::as_list(field(node, "kwd_attrs")).unwrap_or(&[]);
             let patterns = value::as_list(field(node, "kwd_patterns")).unwrap_or(&[]);
@@ -4920,52 +5844,139 @@ fn render_pattern(node: i64) -> Result<String, String> {
                 let Some(attr) = value::as_str(*attr) else {
                     continue;
                 };
-                parts.push(format!("{attr}={}", render_pattern(*pattern)?));
+                parts.push(format!(
+                    "{attr}={}",
+                    render_pattern_prec(*pattern, PREC_TEST)?
+                ));
             }
             text.push('(');
             text.push_str(&parts.join(", "));
             text.push(')');
-            Ok(text)
+            (text, PREC_TEST)
         }
         "MatchAs" => {
-            let name = value::as_str(field(node, "name"));
+            let pattern_name = value::as_str(field(node, "name"));
             let pattern = field(node, "pattern");
-            if pattern == NONE {
-                Ok(name.unwrap_or("_").to_string())
+            if pattern_name.is_none() {
+                ("_".to_string(), PREC_TEST)
+            } else if pattern == NONE {
+                (pattern_name.unwrap_or("_").to_string(), PREC_TEST)
             } else {
-                let inner = render(pattern, PREC_BOR)?;
-                Ok(match name {
-                    Some(name) => format!("{inner} as {name}"),
-                    None => inner,
-                })
+                let inner = render_pattern_prec(pattern, PREC_BOR)?;
+                (
+                    format!("{inner} as {}", pattern_name.unwrap_or("_")),
+                    PREC_TEST,
+                )
             }
         }
         "MatchOr" => {
             let mut parts = Vec::new();
             for pattern in value::as_list(field(node, "patterns")).unwrap_or(&[]) {
-                parts.push(render(*pattern, PREC_BOR + 1)?);
+                parts.push(render_pattern_prec(*pattern, PREC_BOR + 1)?);
             }
-            Ok(parts.join(" | "))
+            (parts.join(" | "), PREC_BOR)
         }
-        other => Err(format!(
-            "ast.unparse() does not support the '{other}' pattern in Hydro"
-        )),
+        other => {
+            return Err(format!(
+                "ast.unparse() does not support the '{other}' pattern in Hydro"
+            ))
+        }
+    };
+    // Only `MatchOr`/`MatchAs` honor the surrounding pattern precedence in
+    // CPython's unparser; sequence/mapping/class patterns never add parens.
+    let respects_precedence = matches!(name, "MatchOr" | "MatchAs");
+    if respects_precedence && precedence < min_precedence {
+        Ok(format!("({text})"))
+    } else {
+        Ok(text)
     }
 }
 
-/// Renders a module body: statements at column zero, docstring included.
+/// Metadata for a `TypeIgnore` entry: the statement line it annotates and the
+/// `ignore` suffix to spell after `# type:`.
+fn type_ignore_entries(node: i64) -> Vec<(Option<i64>, String)> {
+    let mut entries = Vec::new();
+    for ignore in value::as_list(field(node, "type_ignores")).unwrap_or(&[]) {
+        let lineno = value::as_integer(field(*ignore, "lineno"));
+        let tag = value::as_str(field(*ignore, "tag"))
+            .map(str::to_string)
+            .unwrap_or_default();
+        entries.push((lineno, tag));
+    }
+    entries
+}
+
+/// Appends `suffix` at the end of a rendered statement's first line.
+fn append_to_first_line(text: String, suffix: &str) -> String {
+    match text.find('\n') {
+        Some(position) => format!("{}{suffix}{}", &text[..position], &text[position..]),
+        None => format!("{text}{suffix}"),
+    }
+}
+
+fn statement_lineno(node: i64) -> Option<i64> {
+    value::as_integer(value::instance_attr(node, "lineno")?)
+}
+
 fn render_module_body(node: i64) -> Result<String, String> {
     let statements = value::as_list(field(node, "body")).unwrap_or(&[]);
+    let ignores = type_ignore_entries(node);
     let mut parts = Vec::with_capacity(statements.len());
     let mut start = 0usize;
     if let Some(docstring) = docstring_node(node) {
-        parts.push(render_docstring(docstring)?);
+        parts.push((render_docstring(docstring)?, false));
         start = 1;
     }
     for statement in &statements[start..] {
-        parts.push(render_statement(*statement)?);
+        let mut text = render_statement(*statement)?;
+        if let Some(lineno) = statement_lineno(*statement) {
+            if let Some((_, tag)) = ignores.iter().find(|(line, _)| *line == Some(lineno)) {
+                text = append_to_first_line(text, &format!(" # type: ignore{tag}"));
+            }
+        }
+        parts.push((text, definition_statement(*statement)));
     }
-    Ok(parts.join("\n"))
+    Ok(join_statement_parts(&parts, false))
+}
+
+/// Renders an `Interactive` module: top-level simple statements are separated
+/// by `; `, compound statements by newlines, and (unlike `Module`) a leading
+/// string statement is *not* treated as a docstring.
+fn render_interactive_body(node: i64) -> Result<String, String> {
+    let statements = value::as_list(field(node, "body")).unwrap_or(&[]);
+    let mut parts: Vec<(String, bool, bool)> = Vec::with_capacity(statements.len());
+    for statement in statements {
+        let text = render_statement(*statement)?;
+        parts.push((
+            text,
+            definition_statement(*statement),
+            !compound_statement(*statement),
+        ));
+    }
+    let mut out = String::new();
+    for (index, (text, blank, simple)) in parts.iter().enumerate() {
+        if index > 0 {
+            if *blank {
+                out.push_str("\n\n");
+            } else if *simple && parts[index - 1].2 {
+                out.push_str("; ");
+            } else {
+                out.push('\n');
+            }
+        }
+        out.push_str(text);
+    }
+    Ok(out)
+}
+
+/// Renders an `ast.FunctionType` (`(int, str) -> None`).
+fn render_function_type(node: i64) -> Result<String, String> {
+    let mut arguments = Vec::new();
+    for argument in value::as_list(field(node, "argtypes")).unwrap_or(&[]) {
+        arguments.push(render(*argument, PREC_TEST)?);
+    }
+    let returns = render(field(node, "returns"), PREC_TEST)?;
+    Ok(format!("({}) -> {returns}", arguments.join(", ")))
 }
 
 /// Renders a suite: the docstring (if any) plus every statement on its own
@@ -4978,16 +5989,19 @@ fn render_body(node: i64) -> Result<String, String> {
     let mut parts = Vec::with_capacity(statements.len());
     let mut start = 0usize;
     if let Some(docstring) = docstring_node(node) {
-        parts.push(format!("    {}", render_docstring(docstring)?));
+        parts.push((format!("    {}", render_docstring(docstring)?), false));
         start = 1;
     }
     for statement in &statements[start..] {
-        parts.push(indent_all(&render_statement(*statement)?));
+        parts.push((
+            indent_all(&render_statement(*statement)?),
+            definition_statement(*statement),
+        ));
     }
     if parts.is_empty() {
         return Ok("    pass".to_string());
     }
-    Ok(parts.join("\n"))
+    Ok(join_statement_parts(&parts, true))
 }
 
 /// The first body statement when it is a string constant: the docstring
@@ -5210,6 +6224,9 @@ fn escape_braces(out: &mut String, text: &str) {
 /// CPython's `c.isprintable()` approximation (unicode categories `Cc`, `Cf`,
 /// `Cs`, `Co`, `Cn`, `Zl`, `Zp` and separators other than the space).
 fn python_printable(ch: char) -> bool {
+    if value::is_surrogate_code(value::storage_char_to_code(ch)) {
+        return false;
+    }
     if ch.is_control() {
         return false;
     }
@@ -5217,7 +6234,8 @@ fn python_printable(ch: char) -> bool {
         ch,
         '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}'
             | '\u{205f}' | '\u{3000}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{ad}' | '\u{61c}' | '\u{180e}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e000}'..='\u{f8ff}'
     )
 }
 
@@ -5229,7 +6247,7 @@ fn unicode_escape_char(ch: char) -> String {
         '\r' => "\\r".to_string(),
         '\t' => "\\t".to_string(),
         _ => {
-            let code = ch as u32;
+            let code = value::storage_char_to_code(ch);
             if code <= 0xff {
                 format!("\\x{code:02x}")
             } else if code <= 0xffff {
@@ -5363,7 +6381,9 @@ fn write_format_string(node: i64, prefix: &str) -> Result<(String, u8), String> 
         rendered.clear();
         for (text, is_constant) in &parts {
             if *is_constant {
-                let quoted = format!("\"{text}\"");
+                // CPython prefixes only a double quote, then relies on
+                // `repr` starting with `'"` so it can strip that prefix.
+                let quoted = format!("\"{text}");
                 let repr_text = value::quote_str(&quoted);
                 let stripped = if repr_text.len() >= 3 {
                     repr_text[2..repr_text.len() - 1].to_string()
@@ -5551,6 +6571,54 @@ fn render_sequence(name: &str, node: i64) -> Result<(String, u8), String> {
         return Ok((render_tuple_items(items)?, PREC_TUPLE));
     }
     Ok((render_sequence_body(name, items)?, PREC_ATOM))
+}
+
+/// Renders the `for`/`if` clauses shared by every comprehension node.
+fn render_comprehensions(node: i64) -> Result<String, String> {
+    let mut out = String::new();
+    for generator in value::as_list(field(node, "generators")).unwrap_or(&[]) {
+        if node_name(*generator) != Some("comprehension") {
+            return Err("ast comprehension expected a comprehension node".to_string());
+        }
+        if field(*generator, "is_async") == TRUE {
+            out.push_str(" async for ");
+        } else {
+            out.push_str(" for ");
+        }
+        out.push_str(&render(field(*generator, "target"), PREC_TUPLE)?);
+        out.push_str(" in ");
+        out.push_str(&render(field(*generator, "iter"), PREC_OR)?);
+        for condition in value::as_list(field(*generator, "ifs")).unwrap_or(&[]) {
+            out.push_str(" if ");
+            out.push_str(&render(*condition, PREC_OR)?);
+        }
+    }
+    Ok(out)
+}
+
+fn render_comprehension_node(node: i64) -> Result<(String, u8), String> {
+    let Some(name) = node_name(node) else {
+        return Err("comprehension is not an AST node".to_string());
+    };
+    let (open, close) = match name {
+        "ListComp" => ("[", "]"),
+        "SetComp" => ("{", "}"),
+        "GeneratorExp" => ("(", ")"),
+        other => return Err(format!("unknown comprehension node '{other}'")),
+    };
+    let elt = render(field(node, "elt"), PREC_TEST)?;
+    let generators = render_comprehensions(node)?;
+    Ok((format!("{open}{elt}{generators}{close}"), PREC_ATOM))
+}
+
+fn render_dict_comprehension(node: i64) -> Result<(String, u8), String> {
+    let key = render(field(node, "key"), PREC_TEST)?;
+    let value_text = render(field(node, "value"), PREC_TEST)?;
+    let generators = render_comprehensions(node)?;
+    Ok((
+        format!("{{{key}: {value_text}{generators}}}"),
+        PREC_ATOM,
+    ))
 }
 
 fn render_dict(node: i64) -> Result<(String, u8), String> {
@@ -6091,7 +7159,7 @@ impl LiteralParser {
             let digit = ch.to_digit(16).ok_or("invalid hexadecimal escape")?;
             code = code * 16 + digit;
         }
-        char::from_u32(code).ok_or_else(|| "invalid Unicode escape".to_string())
+        value::code_to_storage_char(code).ok_or_else(|| "invalid Unicode escape".to_string())
     }
 
     fn parse_list(&mut self, depth: usize) -> Result<i64, String> {

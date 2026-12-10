@@ -282,9 +282,7 @@ fn os_path_abspath(value: i64) -> i64 {
         match std::env::current_dir() {
             Ok(cwd) if path.as_os_str().is_empty() => cwd,
             Ok(cwd) => cwd.join(path),
-            Err(error) => {
-                return exc::raise_with_message(OS_ERROR, &format!("abspath: {error}"));
-            }
+            Err(error) => return os_syscall_error("abspath", error, None),
         }
     };
     value::str_alloc(normalize_path(&absolute).to_string_lossy().into_owned())
@@ -703,9 +701,7 @@ fn os_path_realpath(value: i64, strict: bool) -> i64 {
         match std::env::current_dir() {
             Ok(cwd) if path.as_os_str().is_empty() => cwd,
             Ok(cwd) => cwd.join(path),
-            Err(error) => {
-                return exc::raise_with_message(OS_ERROR, &format!("realpath: {error}"));
-            }
+            Err(error) => return os_syscall_error("realpath", error, None),
         }
     };
     let (resolved, looped) = resolve_symlinks(&absolute);
@@ -989,9 +985,63 @@ fn stat_result(metadata: &std::fs::Metadata) -> i64 {
     )
 }
 
+/// Raises the `OSError` subclass CPython's errno map selects for a failed
+/// syscall, with the interpreter's `[Errno N] strerror[: 'path']` message and
+/// the `errno`/`strerror`/`filename` members.
+///
+/// A synthetic error without an errno cannot be classified; it keeps the
+/// message (including the path) and the base `OSError` class.
+fn os_raise_io_error(error: std::io::Error, path: Option<&str>) -> i64 {
+    let text = error.to_string();
+    let detail = text.split(" (os error").next().unwrap_or(text.as_str());
+    let Some(code) = error.raw_os_error() else {
+        let suffix = match path {
+            Some(path) => format!(": '{path}'"),
+            None => String::new(),
+        };
+        return exc::raise_with_message(OS_ERROR, &format!("{detail}{suffix}"));
+    };
+    let errno = encode_int(i64::from(code));
+    let strerror = value::str_alloc(detail.to_string());
+    let mut values = vec![errno, strerror];
+    if let Some(path) = path {
+        values.push(value::str_alloc(path.to_string()));
+    }
+    let roots = heap::root_values(&values);
+    let exception = exc::os_error_from_call(OS_ERROR, &values, &[]);
+    if exception == NONE {
+        heap::release_roots(roots);
+        return NONE;
+    }
+    let exception_roots = heap::root_values(&[exception]);
+    heap::release_roots(roots);
+    let raised = exc::raise_value(exception);
+    heap::release_roots(exception_roots);
+    raised
+}
+
+/// `os` syscall failure: the errno-mapped subclass with CPython's payload.
+/// A synthetic error without an errno keeps the previous
+/// `function: message: 'path'` wording.
+fn os_syscall_error(function: &str, error: std::io::Error, path: Option<&str>) -> i64 {
+    if error.raw_os_error().is_some() {
+        return os_raise_io_error(error, path);
+    }
+    let text = error.to_string();
+    let detail = text.split(" (os error").next().unwrap_or(text.as_str());
+    let suffix = match path {
+        Some(path) => format!(": '{path}'"),
+        None => String::new(),
+    };
+    exc::raise_with_message(OS_ERROR, &format!("{function}: {detail}{suffix}"))
+}
+
 /// Raises the OSError subclass matching `error` with CPython's
 /// `[Errno N] message: 'path'` wording.
 fn os_stat_error(error: std::io::Error, path: &str) -> i64 {
+    if error.raw_os_error().is_some() {
+        return os_raise_io_error(error, Some(path));
+    }
     let tag = match error.kind() {
         std::io::ErrorKind::NotFound => exc::FILE_NOT_FOUND_ERROR,
         std::io::ErrorKind::PermissionDenied => exc::PERMISSION_ERROR,
@@ -1001,9 +1051,23 @@ fn os_stat_error(error: std::io::Error, path: &str) -> i64 {
     };
     let text = error.to_string();
     let detail = text.split(" (os error").next().unwrap_or(text.as_str());
-    match error.raw_os_error() {
-        Some(code) => exc::raise_with_message(tag, &format!("[Errno {code}] {detail}: '{path}'")),
-        None => exc::raise_with_message(tag, &format!("{detail}: '{path}'")),
+    exc::raise_with_message(tag, &format!("{detail}: '{path}'"))
+}
+
+/// Raises the errno-mapped `OSError` for a process helper that only reports
+/// `std::io::Error`'s rendered text (`concurrency::process`).
+///
+/// The helper's messages have the platform form `<strerror> (os error N)`;
+/// when no errno is recoverable the failure is still an `OSError`, never a
+/// `RuntimeError`.
+fn os_raise_process_error(function: &str, message: &str) -> i64 {
+    let errno = message
+        .rsplit_once("(os error ")
+        .and_then(|(_, tail)| tail.strip_suffix(')'))
+        .and_then(|number| number.parse::<i32>().ok());
+    match errno {
+        Some(code) => os_raise_io_error(std::io::Error::from_raw_os_error(code), None),
+        None => exc::raise_with_message(OS_ERROR, &format!("{function}: {message}")),
     }
 }
 
@@ -1306,7 +1370,7 @@ fn os_sync(args: &[i64], sync: unsafe extern "C" fn(libc::c_int) -> libc::c_int)
     };
     // SAFETY: the kernel validates the descriptor and reports EBADF.
     if unsafe { sync(fd) } != 0 {
-        return os_error_from_io("fsync", std::io::Error::last_os_error(), None);
+        return os_syscall_error("fsync", std::io::Error::last_os_error(), None);
     }
     NONE
 }
@@ -1322,7 +1386,7 @@ fn os_close(args: &[i64]) -> i64 {
     {
         // SAFETY: the kernel validates the descriptor and reports EBADF.
         if unsafe { libc::close(fd) } != 0 {
-            return os_error_from_io("close", std::io::Error::last_os_error(), None);
+            return os_syscall_error("close", std::io::Error::last_os_error(), None);
         }
         NONE
     }
@@ -1349,7 +1413,7 @@ fn os_fstat(args: &[i64]) -> i64 {
         // kernel validates `fd`.
         let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd, &mut metadata) } != 0 {
-            return os_error_from_io("fstat", std::io::Error::last_os_error(), None);
+            return os_syscall_error("fstat", std::io::Error::last_os_error(), None);
         }
         stat_result_from_libc(&metadata)
     }
@@ -1384,8 +1448,9 @@ fn os_isatty(args: &[i64]) -> i64 {
 
 /// `os.getcwdb()`: the current working directory as `bytes`.
 fn os_getcwdb() -> i64 {
-    let Ok(path) = std::env::current_dir() else {
-        return exc::raise_with_message(OS_ERROR, "getcwdb: failed to read the current directory");
+    let path = match std::env::current_dir() {
+        Ok(path) => path,
+        Err(error) => return os_syscall_error("getcwdb", error, None),
     };
     #[cfg(unix)]
     {
@@ -1415,7 +1480,11 @@ fn os_read(args: &[i64]) -> i64 {
         );
     };
     if length < 0 {
-        return exc::raise_with_message(OS_ERROR, "[Errno 22] Invalid argument");
+        return os_syscall_error(
+            "read",
+            std::io::Error::from_raw_os_error(libc::EINVAL),
+            None,
+        );
     }
     let length = usize::try_from(length).unwrap_or(usize::MAX);
     if length == 0 {
@@ -1444,7 +1513,7 @@ fn os_read(args: &[i64]) -> i64 {
                 if error.raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                return os_error_from_io("read", error, None);
+                return os_syscall_error("read", error, None);
             }
             buffer.truncate(read as usize);
             return value::bytes_new(buffer);
@@ -1496,7 +1565,7 @@ fn os_write(args: &[i64]) -> i64 {
                 if error.raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                return os_error_from_io("write", error, None);
+                return os_syscall_error("write", error, None);
             }
             return encode_int(written as i64);
         }
@@ -1565,7 +1634,7 @@ fn os_fdopen(args: &[i64]) -> i64 {
         if mode.base == 'r' && !mode.plus {
             let mut content = Vec::new();
             if let Err(error) = file.read_to_end(&mut content) {
-                return os_error_from_io("fdopen", error, None);
+                return os_syscall_error("fdopen", error, None);
             }
             if mode.binary {
                 return value::file_new_read_bytes(name, content);
@@ -1612,7 +1681,7 @@ fn os_readlink(args: &[i64]) -> i64 {
     }
     match std::fs::read_link(path) {
         Ok(target) => value::str_alloc(target.to_string_lossy().into_owned()),
-        Err(error) => os_error_from_io("readlink", error, Some(path)),
+        Err(error) => os_syscall_error("readlink", error, Some(path)),
     }
 }
 
@@ -2322,7 +2391,7 @@ fn os_mkdir(args: &[i64]) -> i64 {
         // SAFETY: `c_path` is a valid NUL-terminated path for this call.
         let result = unsafe { libc::mkdir(c_path.as_ptr(), mode as libc::mode_t) };
         if result != 0 {
-            return os_error_from_io("mkdir", std::io::Error::last_os_error(), Some(path));
+            return os_syscall_error("mkdir", std::io::Error::last_os_error(), Some(path));
         }
         NONE
     }
@@ -2331,7 +2400,7 @@ fn os_mkdir(args: &[i64]) -> i64 {
         let _ = mode;
         match std::fs::create_dir(path) {
             Ok(()) => NONE,
-            Err(error) => os_error_from_io("mkdir", error, Some(path)),
+            Err(error) => os_syscall_error("mkdir", error, Some(path)),
         }
     }
 }
@@ -2667,7 +2736,7 @@ fn os_mknod(args: &[i64]) -> i64 {
         if result != 0 {
             // CPython's `mknod` reports the bare errno (no filename), keeping
             // the OSError subtype implied by the code.
-            return os_error_from_io("mknod", std::io::Error::last_os_error(), None);
+            return os_syscall_error("mknod", std::io::Error::last_os_error(), None);
         }
         NONE
     }
@@ -2711,7 +2780,7 @@ fn os_getpgid(args: &[i64]) -> i64 {
         // SAFETY: `getpgid` accepts any pid value; the kernel reports errors.
         let result = unsafe { libc::getpgid(pid) };
         if result == -1 {
-            return os_error_from_io("getpgid", std::io::Error::last_os_error(), None);
+            return os_syscall_error("getpgid", std::io::Error::last_os_error(), None);
         }
         encode_int(i64::from(result))
     }
@@ -2778,7 +2847,7 @@ fn os_mkfifo(args: &[i64]) -> i64 {
         let result = unsafe { libc::mkfifo(c_path.as_ptr(), mode) };
         if result != 0 {
             let shown = path.to_string_lossy().into_owned();
-            return os_error_from_io("mkfifo", std::io::Error::last_os_error(), Some(&shown));
+            return os_syscall_error("mkfifo", std::io::Error::last_os_error(), Some(&shown));
         }
         NONE
     }
@@ -2842,7 +2911,7 @@ fn os_wait_rusage(pid: Option<i64>, options: i64) -> i64 {
         }
     };
     if reaped == -1 {
-        return os_error_from_io("wait", std::io::Error::last_os_error(), None);
+        return os_syscall_error("wait", std::io::Error::last_os_error(), None);
     }
     let reaped = encode_int(i64::from(reaped));
     let status = encode_int(i64::from(status));
@@ -2941,13 +3010,13 @@ fn os_getxattr(args: &[i64]) -> i64 {
     };
     let size = call(std::ptr::null_mut(), 0);
     if size < 0 {
-        return os_error_from_io("getxattr", std::io::Error::last_os_error(), None);
+        return os_syscall_error("getxattr", std::io::Error::last_os_error(), None);
     }
     let mut buffer = vec![0u8; size as usize];
     if size > 0 {
         let read = call(buffer.as_mut_ptr() as *mut libc::c_void, buffer.len());
         if read < 0 {
-            return os_error_from_io("getxattr", std::io::Error::last_os_error(), None);
+            return os_syscall_error("getxattr", std::io::Error::last_os_error(), None);
         }
         buffer.truncate(read as usize);
     }
@@ -2998,7 +3067,7 @@ fn os_setxattr(args: &[i64]) -> i64 {
         }
     };
     if result != 0 {
-        return os_error_from_io("setxattr", std::io::Error::last_os_error(), None);
+        return os_syscall_error("setxattr", std::io::Error::last_os_error(), None);
     }
     NONE
 }
@@ -3035,13 +3104,13 @@ fn os_listxattr(args: &[i64]) -> i64 {
     };
     let size = call(std::ptr::null_mut(), 0);
     if size < 0 {
-        return os_error_from_io("listxattr", std::io::Error::last_os_error(), None);
+        return os_syscall_error("listxattr", std::io::Error::last_os_error(), None);
     }
     let mut buffer = vec![0u8; size as usize];
     if size > 0 {
         let read = call(buffer.as_mut_ptr() as *mut libc::c_char, buffer.len());
         if read < 0 {
-            return os_error_from_io("listxattr", std::io::Error::last_os_error(), None);
+            return os_syscall_error("listxattr", std::io::Error::last_os_error(), None);
         }
         buffer.truncate(read as usize);
     }
@@ -3088,7 +3157,7 @@ fn os_removexattr(args: &[i64]) -> i64 {
         }
     };
     if result != 0 {
-        return os_error_from_io("removexattr", std::io::Error::last_os_error(), None);
+        return os_syscall_error("removexattr", std::io::Error::last_os_error(), None);
     }
     NONE
 }
@@ -3215,7 +3284,7 @@ fn os_popen(args: &[i64]) -> i64 {
         .iter()
         .find(|shell| std::path::Path::new(shell).exists())
     else {
-        return os_error_from_io(
+        return os_syscall_error(
             "popen",
             std::io::Error::new(std::io::ErrorKind::NotFound, "no shell found"),
             None,
@@ -3231,7 +3300,7 @@ fn os_popen(args: &[i64]) -> i64 {
     }
     let mut child = match command_builder.spawn() {
         Ok(child) => child,
-        Err(error) => return os_error_from_io("popen", error, None),
+        Err(error) => return os_syscall_error("popen", error, None),
     };
     let reader = child.stdout.take().map(std::io::BufReader::new);
     let writer = child.stdin.take();
@@ -3276,7 +3345,7 @@ fn popen_read_bytes(instance: i64, size: Option<i64>) -> Option<Vec<u8>> {
     match result {
         Ok(()) => Some(data),
         Err(error) => {
-            os_error_from_io("popen", error, None);
+            os_syscall_error("popen", error, None);
             None
         }
     }
@@ -3303,7 +3372,7 @@ fn popen_readline_bytes(instance: i64, size: Option<i64>) -> Option<Vec<u8>> {
     match result {
         Ok(()) => Some(data),
         Err(error) => {
-            os_error_from_io("popen", error, None);
+            os_syscall_error("popen", error, None);
             None
         }
     }
@@ -3452,7 +3521,7 @@ fn popen_method(method: &str, args: &[i64]) -> i64 {
             for chunk in entries {
                 match writer.write_all(&chunk) {
                     Ok(()) => written += chunk.len(),
-                    Err(error) => return os_error_from_io("popen", error, None),
+                    Err(error) => return os_syscall_error("popen", error, None),
                 }
             }
             match writer.flush() {
@@ -3463,7 +3532,7 @@ fn popen_method(method: &str, args: &[i64]) -> i64 {
                         encode_int(written as i64)
                     }
                 }
-                Err(error) => os_error_from_io("popen", error, None),
+                Err(error) => os_syscall_error("popen", error, None),
             }
         }
         "flush" => {
@@ -3478,7 +3547,7 @@ fn popen_method(method: &str, args: &[i64]) -> i64 {
             match entry.writer.as_mut() {
                 Some(writer) => match writer.flush() {
                     Ok(()) => NONE,
-                    Err(error) => os_error_from_io("popen", error, None),
+                    Err(error) => os_syscall_error("popen", error, None),
                 },
                 None => NONE,
             }
@@ -3522,13 +3591,15 @@ fn popen_close(instance: i64) -> i64 {
             let code = status.code().unwrap_or(-1);
             encode_int(i64::from(code) << 8)
         }
-        Err(error) => os_error_from_io("popen", error, None),
+        Err(error) => os_syscall_error("popen", error, None),
     }
 }
 
 /// `os.remove(path, *, dir_fd=None)` / `os.unlink(path, *, dir_fd=None)`:
 /// removes one file. `dir_fd` is accepted only as `None`; descriptor-relative
 /// lookup has no runtime representation, matching `os.stat`/`os.lstat`.
+/// A failed removal raises the errno-mapped `OSError` subclass
+/// (`FileNotFoundError`/`NotADirectoryError`/...).
 fn os_remove_path(function: &str, args: &[i64]) -> i64 {
     if let Some(&dir_fd) = args.get(1) {
         if dir_fd != NONE {
@@ -3549,9 +3620,7 @@ fn os_remove_path(function: &str, args: &[i64]) -> i64 {
     };
     match std::fs::remove_file(path) {
         Ok(()) => NONE,
-        Err(error) => {
-            exc::raise_with_message(OS_ERROR, &format!("{function}: {error}: '{}'", path))
-        }
+        Err(error) => os_syscall_error(function, error, Some(path)),
     }
 }
 
@@ -3573,7 +3642,7 @@ fn os_rmdir(args: &[i64]) -> i64 {
     };
     match std::fs::remove_dir(path) {
         Ok(()) => NONE,
-        Err(error) => exc::raise_with_message(OS_ERROR, &format!("rmdir: {error}: '{path}'")),
+        Err(error) => os_syscall_error("rmdir", error, Some(path)),
     }
 }
 
@@ -3602,9 +3671,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "umask" => os_umask(args),
         "getcwd" => match std::env::current_dir() {
             Ok(path) => value::str_alloc(path.to_string_lossy().into_owned()),
-            Err(err) => {
-                exc::raise_with_message(crate::exc::RUNTIME_ERROR, &format!("getcwd: {err}"))
-            }
+            Err(error) => os_syscall_error("getcwd", error, None),
         },
         "chdir" => {
             let path = if let Some(text) = value::as_str(args[0]) {
@@ -3621,9 +3688,10 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                     ),
                 );
             };
+            let display = path.to_string_lossy().into_owned();
             match std::env::set_current_dir(path) {
                 Ok(()) => NONE,
-                Err(err) => exc::raise_with_message(crate::exc::OS_ERROR, &format!("chdir: {err}")),
+                Err(error) => os_syscall_error("chdir", error, Some(&display)),
             }
         }
         "makedev" | "major" | "minor" => {
@@ -3667,7 +3735,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                 encode_int(0)
             }
             Ok(pid) => encode_int(pid),
-            Err(message) => exc::raise_with_message(RUNTIME_ERROR, &format!("fork: {message}")),
+            Err(message) => os_raise_process_error("fork", &message),
         },
         "waitpid" => {
             let Some(pid) = value::as_integer(args[0]) else {
@@ -3694,40 +3762,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                     }
                     value::tuple_new(vec![reaped, status])
                 }
-                Err(message) => {
-                    // CPython raises the errno-carrying `OSError` subclass
-                    // (for `ECHILD`: `ChildProcessError`). Recover the errno
-                    // from the platform message so `except OSError` and the
-                    // errno attribute behave like CPython.
-                    let errno = message
-                        .rsplit_once("(os error ")
-                        .and_then(|(_, tail)| tail.strip_suffix(')'))
-                        .and_then(|number| number.parse::<i32>().ok());
-                    match errno {
-                        Some(errno) => {
-                            let errno_value = encode_int(i64::from(errno));
-                            // SAFETY: `strerror` returns a NUL-terminated string
-                            // for every errno value.
-                            let text = unsafe {
-                                std::ffi::CStr::from_ptr(libc::strerror(errno))
-                            }
-                            .to_string_lossy()
-                            .into_owned();
-                            let text_value = value::str_alloc(text);
-                            let roots = crate::heap::root_values(&[errno_value, text_value]);
-                            let result = exc::os_error_from_call(
-                                OS_ERROR,
-                                &[errno_value, text_value],
-                                &[],
-                            );
-                            crate::heap::release_roots(roots);
-                            result
-                        }
-                        None => {
-                            exc::raise_with_message(RUNTIME_ERROR, &format!("waitpid: {message}"))
-                        }
-                    }
-                }
+                Err(message) => os_raise_process_error("waitpid", &message),
             }
         }
         // `os.kill(pid, sig)`: both parameters are positional-only integers.
@@ -3765,9 +3800,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
             };
             match std::fs::rename(from, to) {
                 Ok(()) => NONE,
-                Err(error) => {
-                    exc::raise_with_message(crate::exc::OS_ERROR, &format!("rename: {error}"))
-                }
+                Err(error) => os_syscall_error("rename", error, Some(from)),
             }
         }
         "symlink" => {
@@ -3788,9 +3821,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
             ));
             match created {
                 Ok(()) => NONE,
-                Err(error) => {
-                    exc::raise_with_message(crate::exc::OS_ERROR, &format!("symlink: {error}"))
-                }
+                Err(error) => os_syscall_error("symlink", error, Some(src)),
             }
         }
         "link" => {
@@ -3804,9 +3835,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
             };
             match std::fs::hard_link(src, dst) {
                 Ok(()) => NONE,
-                Err(error) => {
-                    exc::raise_with_message(crate::exc::OS_ERROR, &format!("link: {error}"))
-                }
+                Err(error) => os_syscall_error("link", error, Some(src)),
             }
         }
         "chown" => os_chown(args),
@@ -3986,7 +4015,7 @@ fn os_env_name(argument: i64, function: &str) -> Option<Vec<u8>> {
     if name.is_empty() {
         // `setenv("")` fails with EINVAL; report the same OSError as CPython
         // instead of letting `std::env` panic on the empty key.
-        os_error_from_io(
+        os_syscall_error(
             function,
             std::io::Error::from_raw_os_error(libc::EINVAL),
             None,
@@ -4032,7 +4061,7 @@ fn os_unsetenv(args: &[i64]) -> i64 {
     };
     if name.contains(&b'=') {
         // `unsetenv(3)` reports EINVAL rather than ValueError.
-        return os_error_from_io(
+        return os_syscall_error(
             "unsetenv",
             std::io::Error::from_raw_os_error(libc::EINVAL),
             None,
@@ -4073,7 +4102,7 @@ fn os_urandom(args: &[i64]) -> i64 {
     bytes.resize(size, 0u8);
     match value::fill_entropy(&mut bytes) {
         Ok(()) => value::bytes_new(bytes),
-        Err(error) => exc::raise_with_message(OS_ERROR, &format!("urandom: {error}")),
+        Err(error) => os_syscall_error("urandom", error, None),
     }
 }
 
@@ -4110,7 +4139,7 @@ fn os_listdir(args: &[i64]) -> i64 {
     let directory = path.to_string_lossy().into_owned();
     let entries = match std::fs::read_dir(&path) {
         Ok(entries) => entries,
-        Err(error) => return os_error_from_io("listdir", error, Some(&directory)),
+        Err(error) => return os_syscall_error("listdir", error, Some(&directory)),
     };
     // Read the whole stream first: errors must surface before any Hydro value
     // exists, and the names are plain Rust data the collector need not see.
@@ -4118,7 +4147,7 @@ fn os_listdir(args: &[i64]) -> i64 {
     for entry in entries {
         match entry {
             Ok(entry) => names.push(entry.file_name()),
-            Err(error) => return os_error_from_io("listdir", error, Some(&directory)),
+            Err(error) => return os_syscall_error("listdir", error, Some(&directory)),
         }
     }
     let list = value::list_new(Vec::with_capacity(names.len()));
@@ -4499,13 +4528,7 @@ fn os_set_inheritable(_args: &[i64]) -> i64 {
 /// Reports the pending `fcntl` failure as CPython's `OSError`.
 #[cfg(unix)]
 fn os_fcntl_error() -> i64 {
-    let error = std::io::Error::last_os_error();
-    let detail = error.to_string();
-    let detail = detail.split(" (os error").next().unwrap_or(detail.as_str());
-    match error.raw_os_error() {
-        Some(code) => exc::raise_with_message(OS_ERROR, &format!("[Errno {code}] {detail}")),
-        None => exc::raise_with_message(OS_ERROR, detail),
-    }
+    os_syscall_error("fcntl", std::io::Error::last_os_error(), None)
 }
 
 /// Configuration names accepted by `os.sysconf`. `None` means the name is
@@ -4610,7 +4633,7 @@ fn os_uname() -> i64 {
     let mut info: libc::utsname = unsafe { std::mem::zeroed() };
     // SAFETY: `uname` initialises every field of the provided `utsname`.
     if unsafe { libc::uname(&mut info) } != 0 {
-        return os_error_from_io("uname", std::io::Error::last_os_error(), None);
+        return os_syscall_error("uname", std::io::Error::last_os_error(), None);
     }
     let field = |bytes: &[libc::c_char]| -> String {
         // SAFETY: `uname` NUL-terminates each field.
@@ -4668,7 +4691,7 @@ fn os_get_terminal_size(args: &[i64]) -> i64 {
         )
     };
     if result != 0 {
-        return os_error_from_io("get_terminal_size", std::io::Error::last_os_error(), None);
+        return os_syscall_error("get_terminal_size", std::io::Error::last_os_error(), None);
     }
     value::namespace_new(vec![
         ("columns".to_string(), encode_int(i64::from(size.ws_col))),
@@ -4727,7 +4750,7 @@ fn os_open(args: &[i64]) -> i64 {
     // the variadic mode is only read when `O_CREAT` is set.
     let fd = unsafe { libc::open(c_path.as_ptr(), flags as libc::c_int, mode as libc::c_uint) };
     if fd < 0 {
-        return os_error_from_io("open", std::io::Error::last_os_error(), Some(path));
+        return os_syscall_error("open", std::io::Error::last_os_error(), Some(path));
     }
     encode_int(i64::from(fd))
 }
@@ -4743,7 +4766,7 @@ fn os_dup(args: &[i64]) -> i64 {
     // SAFETY: the descriptor is validated by the kernel.
     let result = unsafe { libc::dup(fd as libc::c_int) };
     if result < 0 {
-        return os_error_from_io("dup", std::io::Error::last_os_error(), None);
+        return os_syscall_error("dup", std::io::Error::last_os_error(), None);
     }
     encode_int(i64::from(result))
 }
@@ -4758,7 +4781,7 @@ fn os_dup2(args: &[i64]) -> i64 {
     // SAFETY: both arguments are plain descriptors; the kernel validates them.
     let result = unsafe { libc::dup2(fd as libc::c_int, target as libc::c_int) };
     if result < 0 {
-        return os_error_from_io("dup2", std::io::Error::last_os_error(), None);
+        return os_syscall_error("dup2", std::io::Error::last_os_error(), None);
     }
     encode_int(i64::from(result))
 }
@@ -4786,7 +4809,7 @@ fn os_pipe() -> i64 {
         created
     };
     if result != 0 {
-        return os_error_from_io("pipe", std::io::Error::last_os_error(), None);
+        return os_syscall_error("pipe", std::io::Error::last_os_error(), None);
     }
     let read_end = encode_int(i64::from(fds[0]));
     let write_end = encode_int(i64::from(fds[1]));
@@ -4842,16 +4865,7 @@ fn os_kill(args: &[i64]) -> i64 {
         // SAFETY: `kill(2)` only reads the two integer arguments.
         let result = unsafe { libc::kill(pid as libc::pid_t, signal as libc::c_int) };
         if result != 0 {
-            let error = std::io::Error::last_os_error();
-            let code = error.raw_os_error().unwrap_or(0);
-            let tag = match code {
-                libc::ESRCH => exc::PROCESS_LOOKUP_ERROR,
-                libc::EPERM | libc::EACCES => exc::PERMISSION_ERROR,
-                _ => OS_ERROR,
-            };
-            let text = error.to_string();
-            let detail = text.split(" (os error").next().unwrap_or(text.as_str());
-            return exc::raise_with_message(tag, &format!("[Errno {code}] {detail}"));
+            return os_raise_io_error(std::io::Error::last_os_error(), None);
         }
         NONE
     }
@@ -4884,7 +4898,7 @@ fn os_openpty() -> i64 {
             )
         };
         if result != 0 {
-            return os_error_from_io("openpty", std::io::Error::last_os_error(), None);
+            return os_syscall_error("openpty", std::io::Error::last_os_error(), None);
         }
         value::tuple_new(vec![encode_int(master as i64), encode_int(slave as i64)])
     }
@@ -4903,7 +4917,7 @@ fn os_get_blocking(args: &[i64]) -> i64 {
     // SAFETY: `fcntl` validates the descriptor and command.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
-        return os_error_from_io("get_blocking", std::io::Error::last_os_error(), None);
+        return os_syscall_error("get_blocking", std::io::Error::last_os_error(), None);
     }
     value::bool_value(flags & libc::O_NONBLOCK == 0)
 }
@@ -4917,7 +4931,7 @@ fn os_set_blocking(args: &[i64]) -> i64 {
     // SAFETY: `fcntl` validates the descriptor and command.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
-        return os_error_from_io("set_blocking", std::io::Error::last_os_error(), None);
+        return os_syscall_error("set_blocking", std::io::Error::last_os_error(), None);
     }
     let updated = if value::truthy(args[1]) {
         flags & !libc::O_NONBLOCK
@@ -4926,7 +4940,7 @@ fn os_set_blocking(args: &[i64]) -> i64 {
     };
     // SAFETY: same descriptor and a flag set derived from `F_GETFL`.
     if unsafe { libc::fcntl(fd, libc::F_SETFL, updated) } < 0 {
-        return os_error_from_io("set_blocking", std::io::Error::last_os_error(), None);
+        return os_syscall_error("set_blocking", std::io::Error::last_os_error(), None);
     }
     NONE
 }
@@ -4961,7 +4975,7 @@ fn os_execlp(args: &[i64]) -> i64 {
     unsafe {
         libc::execvp(file.as_ptr(), pointers.as_ptr());
     }
-    os_error_from_io("execlp", std::io::Error::last_os_error(), None)
+    os_syscall_error("execlp", std::io::Error::last_os_error(), None)
 }
 
 /// `os.device_encoding(fd)`: the locale encoding when the descriptor is a
@@ -4991,7 +5005,7 @@ fn os_ftruncate(args: &[i64]) -> i64 {
     };
     // SAFETY: `ftruncate` validates the descriptor and length.
     if unsafe { libc::ftruncate(fd, length) } < 0 {
-        return os_error_from_io("ftruncate", std::io::Error::last_os_error(), None);
+        return os_syscall_error("ftruncate", std::io::Error::last_os_error(), None);
     }
     NONE
 }
@@ -5022,7 +5036,7 @@ fn os_readinto(args: &[i64]) -> i64 {
     // SAFETY: the destination slice is valid for `length` bytes.
     let read = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), length) };
     if read < 0 {
-        return os_error_from_io("readinto", std::io::Error::last_os_error(), None);
+        return os_syscall_error("readinto", std::io::Error::last_os_error(), None);
     }
     encode_int(read as i64)
 }
@@ -5035,7 +5049,7 @@ fn os_login_tty(args: &[i64]) -> i64 {
     };
     // SAFETY: the descriptor is validated by the kernel.
     if unsafe { libc::login_tty(fd) } != 0 {
-        return os_error_from_io("login_tty", std::io::Error::last_os_error(), None);
+        return os_syscall_error("login_tty", std::io::Error::last_os_error(), None);
     }
     NONE
 }
@@ -5046,7 +5060,7 @@ fn os_setsid() -> i64 {
     // group leader.
     let result = unsafe { libc::setsid() };
     if result < 0 {
-        return os_error_from_io("setsid", std::io::Error::last_os_error(), None);
+        return os_syscall_error("setsid", std::io::Error::last_os_error(), None);
     }
     encode_int(result as i64)
 }
@@ -5067,7 +5081,7 @@ fn os_forkpty() -> i64 {
             )
         };
         if pid < 0 {
-            return os_error_from_io("forkpty", std::io::Error::last_os_error(), None);
+            return os_syscall_error("forkpty", std::io::Error::last_os_error(), None);
         }
         value::tuple_new(vec![encode_int(pid as i64), encode_int(master as i64)])
     }
@@ -5136,7 +5150,7 @@ fn os_lseek(args: &[i64]) -> i64 {
     // SAFETY: the kernel validates the descriptor and whence value.
     let result = unsafe { libc::lseek(fd, offset, whence as libc::c_int) };
     if result < 0 {
-        return os_error_from_io("lseek", std::io::Error::last_os_error(), None);
+        return os_syscall_error("lseek", std::io::Error::last_os_error(), None);
     }
     value::encode_int(result as i64)
         .unwrap_or_else(|| exc::raise_with_message(exc::OVERFLOW_ERROR, "lseek offset overflow"))

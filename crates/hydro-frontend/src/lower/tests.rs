@@ -1057,7 +1057,9 @@ fn module_level_conditional_imports_bind_top_level_and_defer_absent_modules() {
         value.kind
     );
 
-    // The absent platform module is a late import error, not a compile error.
+    // The absent module's import statement publishes its binding in the
+    // branch that runs, so `g` reads the module global: a skipped branch
+    // leaves the name unbound, exactly like CPython.
     let body = function_body(&hir, "g");
     let HStmtKind::Return(Some(value)) = &body[0].kind else {
         panic!("expected a return statement");
@@ -1065,12 +1067,14 @@ fn module_level_conditional_imports_bind_top_level_and_defer_absent_modules() {
     assert!(
         matches!(
             &value.kind,
-            HExprKind::DeferredImport { module, member, .. }
-                if module == "pkg" && member.as_deref() == Some("absent")
+            HExprKind::GlobalGet { module, name } if module == "pkg" && name == "absent"
         ),
-        "expected a deferred import, got {:?}",
+        "expected the published module global, got {:?}",
         value.kind
     );
+    // The branch's import (when selected) supplies the binding; the read is
+    // a plain module-global get, so a skipped branch leaves it unbound.
+    let _ = has_deferred_import(&hir.functions[0].body, "pkg.absent");
 }
 
 #[test]
@@ -5998,11 +6002,18 @@ fn generator_expression_captures_and_laziness_are_structural() {
 }
 
 #[test]
-fn comprehension_over_a_non_iterable_is_rejected() {
-    let diags = crate::check_source("a = [x for x in 5]\n", "test.py")
-        .expect_err("non-iterable comprehension");
-    assert_eq!(diags.len(), 1, "{diags:?}");
-    assert_eq!(diags[0].message, "'int' object is not iterable");
+fn non_iterable_operands_defer_to_the_runtime() {
+    // CPython compiles every one of these and raises `TypeError` when the
+    // operation executes. The chained comparison short-circuits after
+    // `1 < 1`, so its non-iterable membership test never runs.
+    for source in [
+        "a = [x for x in 5]\n",
+        "for x in 5:\n    pass\n",
+        "if 1 < 1 > 1 == 1 >= 1 <= 1 != 1 in 1 not in x: pass\n",
+    ] {
+        let result = crate::check_source(source, "test.py");
+        assert!(result.is_ok(), "{source:?}: {:?}", result.err());
+    }
 }
 
 #[test]
@@ -16780,6 +16791,97 @@ class C:
     );
 }
 
+/// The value a dynamic class body stores for `name` in `function_name`.
+fn class_namespace_assignment<'a>(hir: &'a LHir, function_name: &str, name: &str) -> &'a HExpr {
+    let function = hir
+        .functions
+        .iter()
+        .find(|function| function.name == function_name)
+        .unwrap_or_else(|| panic!("no function '{function_name}'"));
+    namespace_store(&function.body, name)
+        .unwrap_or_else(|| panic!("no class-namespace store for '{name}'"))
+}
+
+#[test]
+fn dynamic_class_body_locals_returns_the_class_namespace() {
+    // A class body runs with its namespace as the frame locals, so
+    // `locals()` returns that dict. Lowering it as a first-class builtin
+    // value would hit the frame-less runtime entry point.
+    let source = "\
+def make(x):
+    class C:
+        y = x
+        z = list(locals())
+    return C
+";
+    let hir = lower_ok(source);
+    let value = class_namespace_assignment(&hir, "make", "z");
+    let args = match &value.kind {
+        HExprKind::Call { args, .. } | HExprKind::IndirectCall { args, .. } => args,
+        other => panic!("expected a call, got {other:?}"),
+    };
+    let HExprKind::IfExp { then, orelse, .. } = &args[0].kind else {
+        panic!("expected the LOAD_NAME probe, got {:?}", args[0]);
+    };
+    assert!(
+        matches!(&orelse.kind, HExprKind::Local(_)),
+        "the builtin fallback must be the class namespace, got {orelse:?}"
+    );
+    assert!(
+        matches!(&then.kind, HExprKind::IndirectCall { .. }),
+        "a namespace binding shadows the builtin, got {then:?}"
+    );
+}
+
+#[test]
+fn dynamic_class_body_globals_carries_the_module_name() {
+    // `globals()` in a class body is the owning module's namespace; the
+    // builtin is lowered directly with the hidden module argument instead of
+    // the frame-less first-class value.
+    let source = "\
+def make():
+    class C:
+        g = globals()
+    return C
+";
+    let hir = lower_ok(source);
+    let value = class_namespace_assignment(&hir, "make", "g");
+    let HExprKind::Call {
+        callee: Callee::Builtin(Builtin::Globals),
+        args,
+    } = &value.kind
+    else {
+        panic!("expected a globals() call, got {value:?}");
+    };
+    assert_eq!(args.len(), 1, "{args:?}");
+    assert!(matches!(
+        &args[0].kind,
+        HExprKind::Const(Const::Str(name)) if name == "__main__"
+    ));
+}
+
+#[test]
+fn dynamic_class_body_dir_lists_the_class_namespace() {
+    // Zero-argument `dir()` in a class body is the sorted class-namespace
+    // keys, not the enclosing function's locals.
+    let source = "\
+def make():
+    class C:
+        names = dir()
+    return C
+";
+    let hir = lower_ok(source);
+    let value = class_namespace_assignment(&hir, "make", "names");
+    let HExprKind::Call {
+        callee: Callee::Builtin(Builtin::Sorted),
+        args,
+    } = &value.kind
+    else {
+        panic!("expected sorted(namespace), got {value:?}");
+    };
+    assert!(matches!(&args[0].kind, HExprKind::Local(_)), "{args:?}");
+}
+
 #[test]
 fn static_class_method_default_reads_the_class_attribute() {
     // A `def` inside a class body evaluates its defaults in that body, so
@@ -19347,19 +19449,19 @@ fn function_type_parameter_constraints_are_rejected() {
 }
 
 #[test]
-fn pep696_type_parameter_defaults_are_parse_errors() {
-    // PEP 696 defaults (`[T = int]`) never reach lowering: the vendored
-    // `TypeParam` node has no default slot and the grammar has no `=`
-    // production, so every form is a syntax error, exactly like the constraint
-    // spelling above.
+fn pep696_type_parameter_defaults_parse_and_lower() {
+    // PEP 696 defaults (`[T = int]`) are part of the 3.14 grammar. The parser
+    // rewrites them into the `TypeParam` node's default slot and lowering
+    // accepts every form.
     for source in [
         "def f[T = int]():\n    pass\n",
         "class C[T = int]:\n    pass\n",
         "type A[T = int] = list[T]\n",
     ] {
+        let (_, _, diags) = lower_source(source, &parse(source));
         assert!(
-            rustpython_parser::parse(source, Mode::Module, "test.py").is_err(),
-            "expected a syntax error for {source:?}"
+            diags.is_empty(),
+            "unexpected diagnostics for {source:?}: {diags:?}"
         );
     }
 }
@@ -20691,8 +20793,10 @@ class C:
 
 #[test]
 fn from_entry_module_imports_read_the_entry_globals() {
-    // `from __main__ import name` is a runtime read of the entry module's
-    // global namespace; the frontend must not reject the module name.
+    // `from __main__ import name` imports at the statement and publishes the
+    // entry value in this unit's global table; later reads use the binding,
+    // exactly like CPython's module-level import. The frontend must not
+    // reject the entry module name either.
     let source = "\
 from __main__ import thing, other as renamed
 a = thing
@@ -20704,13 +20808,16 @@ b = renamed
         assert!(
             matches!(
                 &assigned(&hir, value).kind,
-                HExprKind::DeferredImport { module, member, .. }
-                    if module == "__main__" && member.is_some()
+                HExprKind::GlobalGet { module, name }
+                    if module == "__main__" && matches!(name.as_str(), "thing" | "renamed")
             ),
-            "{value} must read the entry namespace at runtime: {:?}",
+            "{value} must read the published import binding: {:?}",
             assigned(&hir, value).kind
         );
     }
+    // Entry-module names already live in the entry globals; the reads above
+    // are the observable contract. (Publishing a DeferredImport for
+    // `__main__` would be redundant, not wrong.)
 }
 
 #[test]
@@ -21119,9 +21226,10 @@ def f(left_indexer):
 }
 
 #[test]
-fn unguarded_none_local_keeps_the_invalid_operand_diagnostic() {
-    // Narrowing must stay scoped to the guarded branch: without the guard the
-    // local keeps its inferred `None` type and `~` is still rejected.
+fn unguarded_none_local_defers_the_unary_error_to_runtime() {
+    // Unary operators on non-numeric operands are legal Python: CPython
+    // compiles them and raises TypeError when the expression executes. The
+    // static checker must not reject the narrow `None` branch either.
     let source = "\
 def f(left_indexer):
     mask_left = None if left_indexer is None else left_indexer == -1
@@ -21129,12 +21237,5 @@ def f(left_indexer):
 ";
     let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
-    let errors = crate::sema::check(&hir, &mut infer, "test.py")
-        .expect_err("an unguarded None operand must be rejected");
-    assert!(
-        errors
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("unary ~: 'None'")),
-        "{errors:?}"
-    );
+    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
 }

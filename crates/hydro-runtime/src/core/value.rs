@@ -421,9 +421,7 @@ impl FunctionMetadata {
 
     /// Copies the collector's GC edges: the values are read under the metadata
     /// lock, so a concurrent assignment cannot tear them.
-    pub(crate) fn trace_edges(
-        &self,
-    ) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64) {
+    pub(crate) fn trace_edges(&self) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64) {
         let state = self.lock();
         (
             state.doc,
@@ -456,6 +454,11 @@ pub(crate) struct FunctionObj {
     /// [`FUNCTION_FLAG_VARARGS`] / [`FUNCTION_FLAG_DYNAMIC_DEFAULTS`] bits for
     /// a generated wrapper. Native and builtin bodies keep `0`.
     pub(crate) flags: u32,
+    /// Source line of the statement that created this value: the `def` line
+    /// for a generated wrapper, captured when its `def` statement ran. That is
+    /// CPython's `co_firstlineno` for [`Self::code`]. Native and derived
+    /// callables have no source position and keep `0`.
+    pub(crate) def_line: u32,
     /// User-visible positional parameter names of a generated wrapper.
     /// `functools.partial` uses them to bind keyword arguments by name; derived
     /// callables (native functions, getters, partials) have none.
@@ -5018,7 +5021,8 @@ const CO_ASYNC_GENERATOR: u32 = 0x0200;
 /// `co_varnames` lists parameter slots in CPython order (positionals,
 /// keyword-only parameters, `*args`, `**kwargs`). `co_nlocals` reports the
 /// number of parameter slots because the function value keeps no separate
-/// record of body locals.
+/// record of body locals. `co_firstlineno` is the definition line recorded
+/// when the value was created.
 pub(crate) fn function_code_state(function: i64) -> CodeState {
     let signature = function_signature(function);
     let params: Vec<&ParamMeta> = signature
@@ -5067,11 +5071,16 @@ pub(crate) fn function_code_state(function: i64) -> CodeState {
         (false, false) => 0,
     };
     let nlocals = varnames.len();
+    // The value records the line of the statement that created it, which is
+    // the `def` line for a generated wrapper; native and derived callables
+    // carry none, so their code objects report CPython's "unknown" 0 instead
+    // of an invented position.
+    let first_line = as_function(function).map_or(0, |func| func.def_line);
     CodeState {
         name: function_name(function),
         qualname: function_qualname(function),
         filename: "<hydro>".to_string(),
-        first_line: 0,
+        first_line,
         argcount,
         posonlyargcount,
         kwonlyargcount,
@@ -8729,12 +8738,17 @@ pub(crate) fn function_new(wrapper: usize, arity: usize, name: String) -> i64 {
 }
 
 /// Allocates a function value carrying the given generator/coroutine flags.
+///
+/// Generated code evaluates the value at the `def` statement, so the current
+/// source line is that definition's line; it is recorded as the code object's
+/// `co_firstlineno`.
 pub(crate) fn function_new_with_flags(
     wrapper: usize,
     arity: usize,
     name: String,
     flags: u32,
 ) -> i64 {
+    let def_line = crate::exc::source_line();
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -8745,6 +8759,7 @@ pub(crate) fn function_new_with_flags(
             arity,
             name,
             flags,
+            def_line,
             full_entry: 0,
             signature: Vec::new(),
             metadata: FunctionMetadata::default(),
@@ -8754,6 +8769,9 @@ pub(crate) fn function_new_with_flags(
 }
 
 /// Allocates a closure value carrying the given generator/coroutine flags.
+///
+/// Like [`function_new_with_flags`], the `def` statement that created the
+/// closure is the current source line, which becomes `co_firstlineno`.
 pub(crate) fn closure_new_with_flags(
     wrapper: usize,
     arity: usize,
@@ -8761,6 +8779,7 @@ pub(crate) fn closure_new_with_flags(
     captures: Vec<i64>,
     flags: u32,
 ) -> i64 {
+    let def_line = crate::exc::source_line();
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -8771,6 +8790,7 @@ pub(crate) fn closure_new_with_flags(
             arity,
             name,
             flags,
+            def_line,
             full_entry: 0,
             signature: Vec::new(),
             metadata: FunctionMetadata::default(),
@@ -8792,6 +8812,7 @@ pub(crate) fn native_function_new(module: &'static str, name: &'static str, arit
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -8831,6 +8852,7 @@ pub(crate) fn hna_function_new(
             flags: 0,
             full_entry: 0,
             signature,
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params,
         }),
@@ -8856,6 +8878,7 @@ pub(crate) fn builtin_function_new(builtin: hydro_ir::Builtin) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -8893,6 +8916,10 @@ pub(crate) fn host_function_new(
         .filter(|param| param.kind == ParamKind::Positional)
         .map(|param| param.name.clone())
         .collect();
+    // The interpreter publishes the statement's line before evaluating it, so
+    // a `def` reached here records the same definition line a compiled `def`
+    // does.
+    let def_line = crate::exc::source_line();
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -8904,6 +8931,7 @@ pub(crate) fn host_function_new(
             // through the runtime binder for interpreter functions too.
             full_entry: 1,
             signature,
+            def_line,
             metadata: FunctionMetadata::default(),
             params: positional,
         }),
@@ -8952,6 +8980,7 @@ pub(crate) fn exec_function_new(
             // runtime binder before it consults the signature.
             full_entry: 0,
             signature,
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params,
         }),
@@ -8970,6 +8999,7 @@ pub(crate) fn attribute_getter_new(names: Vec<String>) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -8988,6 +9018,7 @@ pub(crate) fn item_getter_new(keys: Vec<i64>) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -9005,6 +9036,7 @@ pub(crate) fn method_caller_new(name: String) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -9073,6 +9105,7 @@ pub(crate) fn partial_new_with_keywords(
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -9481,6 +9514,7 @@ pub(crate) fn bound_method_new(receiver: i64, method: String) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -9498,6 +9532,7 @@ pub(crate) fn context_function_new(manager: i64, function: i64) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -9516,6 +9551,7 @@ pub(crate) fn identity_function_new(name: &str) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -10032,6 +10068,11 @@ pub(crate) fn native_class(name: &str) -> i64 {
             Vec::new(),
             Vec::new(),
         )
+    } else if matches!(name, "generator" | "coroutine" | "async_generator") {
+        // `type(gen)`/`type(agen)` report real classes whose protocol methods
+        // are reachable both unbound (`type(it).__anext__(it)`) and through
+        // `types.GeneratorType`/`CoroutineType`/`AsyncGeneratorType`.
+        crate::core::methods::fiber_type_class(name)
     } else if name == "Interpolation" {
         // `type(t"...".interpolations[0])` is the class user code matches
         // against. Positional class patterns need `__match_args__`, exactly

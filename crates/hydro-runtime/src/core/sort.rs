@@ -88,22 +88,13 @@ fn run_sort(receiver: i64, saved: &[i64], key: i64, reverse: i64) -> i64 {
 }
 
 fn sort_rooted(receiver: i64, saved: &[i64], key: i64, keys: i64, reverse: i64) -> i64 {
-    if key != NONE {
-        // The key is applied exactly once per element, in source order, while
-        // the list is empty (CPython's `keyfunc` loop).
-        for &item in saved {
-            let produced = crate::builtins::call(key, 1, &item);
-            if exc::pending() {
-                // A key failure beats any mutation report; CPython restores
-                // the saved items and propagates the key's exception.
-                write_items(receiver, saved);
-                return NONE;
-            }
-            if let Some(mut stored) = value::list_items_mut(keys) {
-                stored.push(produced);
-                heap::write_barrier_edge(keys, produced);
-            }
-        }
+    if key != NONE && !build_key_values(saved, key, keys) {
+        // A key failure beats any mutation report; CPython restores the saved
+        // items and propagates the key's exception. Its already-computed keys
+        // are released while the list is still protected.
+        discard_key_values(keys);
+        write_items(receiver, saved);
+        return NONE;
     }
 
     let order = match sort_indices(
@@ -114,12 +105,25 @@ fn sort_rooted(receiver: i64, saved: &[i64], key: i64, keys: i64, reverse: i64) 
     ) {
         Ok(order) => order,
         Err(_) => {
-            // A comparison raised. CPython leaves a permutation of the input
-            // in the list; restoring the input satisfies that contract.
+            // A comparison raised. CPython releases the keys before restoring
+            // the input; the pending error suppresses any mutation report.
+            discard_key_values(keys);
             write_items(receiver, saved);
             return NONE;
         }
     };
+
+    // CPython decrefs the key results before checking for mutations, so a
+    // `__del__` that touches the receiver is still reported. Hydro has no
+    // reference counting: drop the sort's key references and collect only
+    // when that can run an observable finalizer (a full collection for every
+    // keyed sort would be far too costly).
+    if keys != NONE && keys_need_finalization(keys) {
+        discard_key_values(keys);
+        let roots = heap::root_values(&[receiver, key]);
+        heap::collect();
+        heap::release_roots(roots);
+    }
 
     let sorted: Vec<i64> = order
         .into_iter()
@@ -134,6 +138,78 @@ fn sort_rooted(receiver: i64, saved: &[i64], key: i64, keys: i64, reverse: i64) 
         return exc::raise_with_message(VALUE_ERROR, "list modified during sort");
     }
     NONE
+}
+
+/// Applies `key` once per element in source order into `keys`.
+///
+/// Kept in its own non-inlined frame deliberately: the collector scans native
+/// stack slots conservatively, so a key value spilled by this loop would stay
+/// reachable after [`discard_key_values`] and its `__del__` would not run in
+/// time. Returning first unmaps this frame from the scan (it lies below the
+/// caller's stack pointer), which is Hydro's equivalent of CPython's local
+/// `keys` array going out of scope.
+#[inline(never)]
+fn build_key_values(saved: &[i64], key: i64, keys: i64) -> bool {
+    for &item in saved {
+        let produced = crate::builtins::call(key, 1, &item);
+        if exc::pending() {
+            return false;
+        }
+        if let Some(mut stored) = value::list_items_mut(keys) {
+            stored.push(produced);
+            heap::write_barrier_edge(keys, produced);
+        }
+    }
+    true
+}
+
+/// Drops the sort's references to the key results.
+///
+/// The list object itself is still rooted by the caller; emptying it removes
+/// the only strong edges the sort holds, mirroring CPython's `Py_DECREF` loop
+/// over the keys array.
+fn discard_key_values(keys: i64) {
+    if let Some(mut stored) = value::list_items_mut(keys) {
+        stored.clear();
+    }
+}
+
+/// Whether releasing the key results can run a `__del__`.
+///
+/// Only finalization is observable when a reference is dropped; a collection
+/// is therefore forced only when at least one key (or an element of a tuple or
+/// other builtin container used as a key) is an instance whose class defines
+/// `__del__`. Sorting with ordinary keys must stay allocation- and GC-free.
+fn keys_need_finalization(keys: i64) -> bool {
+    const MAX_DEPTH: u32 = 8;
+    fn finalizable(value: i64, depth: u32) -> bool {
+        if let Some(instance) = value::as_instance(value) {
+            return value::class_lookup(instance.class, "__del__").is_some();
+        }
+        if depth == 0 {
+            return false;
+        }
+        let depth = depth - 1;
+        if let Some(items) = value::as_tuple(value) {
+            return items.iter().any(|&item| finalizable(item, depth));
+        }
+        if let Some(items) = value::as_list(value) {
+            return items.iter().any(|&item| finalizable(item, depth));
+        }
+        if let Some(items) = value::as_set(value) {
+            return items.iter().any(|&item| finalizable(item, depth));
+        }
+        if let Some(entries) = value::as_dict(value) {
+            return entries
+                .iter()
+                .any(|&(key, item)| finalizable(key, depth) || finalizable(item, depth));
+        }
+        false
+    }
+    match value::as_list(keys) {
+        Some(items) => items.iter().any(|&item| finalizable(item, MAX_DEPTH)),
+        None => false,
+    }
 }
 
 /// Replaces the list's contents with `items`.
@@ -365,6 +441,24 @@ mod tests {
         item
     }
 
+    thread_local! {
+        /// The class whose instances the key callback returns.
+        static FINALIZER_CLASS: Cell<i64> = const { Cell::new(NONE) };
+    }
+
+    extern "C" fn finalizer_key(_argv: *const i64) -> i64 {
+        value::instance_new(FINALIZER_CLASS.with(Cell::get))
+    }
+
+    extern "C" fn finalizing_del(_argv: *const i64) -> i64 {
+        append_to_target();
+        NONE
+    }
+
+    extern "C" fn finalizer_lt(_argv: *const i64) -> i64 {
+        FALSE
+    }
+
     extern "C" fn identity_call(argv: *const i64) -> i64 {
         // SAFETY: `__call__(self, value)` passes two live arguments.
         unsafe { *argv.add(1) }
@@ -426,6 +520,55 @@ mod tests {
         assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
         assert_eq!(pending_message(), "list modified during sort");
         assert_eq!(integers(list), vec![1, 2]);
+    }
+
+    /// test_sort's `test_key_with_mutating_del`: the sort's key results are
+    /// released while the receiver is still empty, so a `__del__` that grows
+    /// the list is reported like any other mutation.
+    #[test]
+    fn sort_detects_mutation_from_a_key_finalizer() {
+        exc::init();
+        let class = value::class_new(
+            "SortKiller".to_string(),
+            NONE,
+            vec![
+                (
+                    "__del__".to_string(),
+                    value::function_new(
+                        finalizing_del as *const () as usize,
+                        1,
+                        "__del__".to_string(),
+                    ),
+                ),
+                // The key objects must be orderable so the sort reaches key
+                // release/collection instead of failing in the comparison.
+                (
+                    "__lt__".to_string(),
+                    value::function_new(
+                        finalizer_lt as *const () as usize,
+                        2,
+                        "__lt__".to_string(),
+                    ),
+                ),
+            ],
+        );
+        FINALIZER_CLASS.with(|cell| cell.set(class));
+        let class_root = crate::heap::root_values(&[class]);
+
+        let list = value::list_new(vec![int(3), int(1), int(2)]);
+        set_target(list);
+        let key = value::function_new(finalizer_key as *const () as usize, 1, "key".to_string());
+
+        assert_eq!(list_sort(list, key, NONE), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(pending_message(), "list modified during sort");
+        // The finalizer's appended value is discarded; CPython does not
+        // specify the order of an aborted sort, only that the error is raised.
+        assert_eq!(integers(list).len(), 3);
+
+        set_target(NONE);
+        FINALIZER_CLASS.with(|cell| cell.set(NONE));
+        crate::heap::release_roots(class_root);
     }
 
     /// test_sort's `test_key_with_exception`: a raising key leaves the list as
