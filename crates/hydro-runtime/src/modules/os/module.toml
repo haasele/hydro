@@ -1,0 +1,3 @@
+names = ["os", "os.path"]
+origin = "rust"
+official_tests = []

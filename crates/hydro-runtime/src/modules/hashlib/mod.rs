@@ -25,6 +25,8 @@ use hydro_ir::MethodKind;
 
 use super::ModuleDef;
 use crate::core::globals;
+
+mod specs;
 use crate::exc::{
     self, ATTRIBUTE_ERROR, BLOCKING_IO_ERROR, OS_ERROR, OVERFLOW_ERROR, TYPE_ERROR, VALUE_ERROR,
 };
@@ -3206,6 +3208,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_module: Some(call_named),
     call_kw_module: Some(call_named_kw),
     constant_module: Some(constant_named),
+    function_spec: Some(specs::function_spec),
     ..ModuleDef::EMPTY
 };
 

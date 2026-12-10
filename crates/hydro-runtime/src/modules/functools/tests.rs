@@ -2,6 +2,10 @@ use std::cell::Cell;
 
 use super::*;
 
+use crate::modules::helpers::test_support::{
+    as_int, call as test_call, call_kw, call_value, get, message, string,
+};
+
 fn int(n: i64) -> i64 {
     value::encode_int(n).expect("representable")
 }
@@ -1213,4 +1217,170 @@ fn total_ordering_keeps_defined_operations_and_validates() {
         value::to_string(exc::pending_value())
     );
     exc::clear();
+}
+
+#[test]
+fn reduce_cases_and_errors() {
+    exc::init();
+    let add = get("operator", "add");
+    let values = value::list_new(vec![int(1), int(2), int(3), int(4)]);
+    assert_eq!(as_int(call_value(reduce_fn(), &[add, values])), 10);
+
+    let empty = value::list_new(Vec::new());
+    assert_eq!(call_value(reduce_fn(), &[add, empty]), NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert_eq!(
+        message(),
+        "reduce() of empty iterable with no initial value"
+    );
+
+    exc::init();
+    assert_eq!(as_int(call_value(reduce_fn(), &[add, empty, int(10)])), 10);
+    exc::init();
+    let values = value::list_new(vec![int(1), int(2)]);
+    assert_eq!(as_int(call_value(reduce_fn(), &[add, values, int(10)])), 13);
+
+    exc::init();
+    assert_eq!(
+        call_value(reduce_fn(), &[int(1), value::list_new(Vec::new())]),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert_eq!(message(), "reduce() arg 1 must be a function");
+}
+
+fn reduce_fn() -> i64 {
+    get("functools", "reduce")
+}
+
+#[test]
+fn functools_cached_property_is_a_descriptor_class() {
+    // The registry caches one class value for the whole process, so pin
+    // the heap generation while the identity assertions run.
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let class = get("functools", "cached_property");
+    assert_eq!(
+        value::as_class(class).map(|state| state.name.as_str()),
+        Some("cached_property")
+    );
+
+    // The module-call entry and the class value build the same descriptor.
+    let getter = value::identity_function_new("computed");
+    let descriptor = test_call("functools", "cached_property", &[getter]);
+    assert_eq!(value::instance_class_value(descriptor), Some(class));
+    assert_eq!(value::instance_attr(descriptor, "func"), Some(getter));
+    assert_eq!(
+        value::instance_attr(descriptor, "attrname").and_then(value::as_str),
+        None,
+        "the attribute name is learned on first access"
+    );
+    let via_class = call_value(class, &[getter]);
+    assert_eq!(value::instance_class_value(via_class), Some(class));
+    let via_keyword = call_kw("functools", "cached_property", &[], &[("func", getter)]);
+    assert_eq!(value::instance_attr(via_keyword, "func"), Some(getter));
+    assert!(!exc::pending());
+
+    // The descriptor caches in the instance namespace: the getter returns
+    // the instance itself, so the cached value is recognisable.
+    let holder = value::class_new_full(
+        "Holder".to_string(),
+        NONE,
+        Vec::new(),
+        vec![("computed".to_string(), descriptor)],
+    );
+    let instance = value::instance_new(holder);
+    assert_eq!(attribute(holder, "computed"), descriptor);
+    assert_eq!(attribute(instance, "computed"), instance);
+    assert_eq!(value::instance_attr(instance, "computed"), Some(instance));
+    assert_eq!(
+        value::instance_attr(descriptor, "attrname").and_then(value::as_str),
+        Some("computed")
+    );
+    assert!(!exc::pending());
+}
+
+/// Stand-in for a generated wrapper taking two positional parameters.
+extern "C" fn pair_probe(argv: *const i64) -> i64 {
+    // SAFETY: the runtime only enters a wrapper after checking its arity.
+    let (left, right) = unsafe { (*argv, *argv.add(1)) };
+    value::tuple_new(vec![left, right])
+}
+
+#[test]
+fn functools_partial_accepts_keywords_through_the_kw_abi() {
+    exc::init();
+    let target = value::function_new(pair_probe as *const () as usize, 2, "pair".to_string());
+    value::function_set_params(target, vec!["left".to_string(), "right".to_string()]);
+    let name = string("right");
+    let bound = int(9);
+    let keywords = [name, bound];
+    let partial = module_call_kw(
+        b"functools".as_ptr(),
+        9,
+        b"partial".as_ptr(),
+        7,
+        1,
+        &target,
+        1,
+        keywords.as_ptr(),
+    );
+    assert!(
+        !exc::pending(),
+        "{}",
+        value::to_string(exc::pending_value())
+    );
+    let left = int(1);
+    let result = crate::builtins::call(partial, 1, &left);
+    assert!(
+        !exc::pending(),
+        "{}",
+        value::to_string(exc::pending_value())
+    );
+    assert_eq!(value::to_string(result), "(1, 9)");
+
+    // `func` may be passed by name: the keyword takes the positional slot,
+    // while `right` stays a forwarded keyword.
+    let func_name = string("func");
+    let right_name = string("right");
+    let bound = int(4);
+    let named = [func_name, target, right_name, bound];
+    let partial = module_call_kw(
+        b"functools".as_ptr(),
+        9,
+        b"partial".as_ptr(),
+        7,
+        0,
+        std::ptr::null(),
+        2,
+        named.as_ptr(),
+    );
+    assert!(
+        !exc::pending(),
+        "{}",
+        value::to_string(exc::pending_value())
+    );
+    let result = crate::builtins::call(partial, 1, &left);
+    assert_eq!(value::to_string(result), "(1, 4)");
+
+    // A spec without dynamic keywords rejects the call outright.
+    let value_name = string("x");
+    let rejected = [value_name, int(1)];
+    let result = module_call_kw(
+        b"math".as_ptr(),
+        4,
+        b"sqrt".as_ptr(),
+        4,
+        0,
+        std::ptr::null(),
+        1,
+        rejected.as_ptr(),
+    );
+    assert_eq!(result, NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert_eq!(
+        value::to_string(exc::pending_value()),
+        "math.sqrt() does not accept keyword arguments"
+    );
+    exc::init();
 }

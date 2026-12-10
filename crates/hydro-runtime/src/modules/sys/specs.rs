@@ -62,6 +62,7 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         "_jit.is_enabled",
         native_member_ret("_jit.is_enabled", 0, 0, hydro_ir::Type::Bool),
     ),
+    ("exception", native_member("exception", 0, 0)),
 ];
 
 pub(crate) fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {

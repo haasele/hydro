@@ -2284,7 +2284,7 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
     // `io.open` runs every path argument through the filesystem path
     // protocol: `str`, `bytes` and any `os.PathLike` (a native path value or
     // an object with `__fspath__`). Bytes paths keep their raw encoding.
-    let Some(path_os) = os_path_os_string(args[0]) else {
+    let Some(path_os) = crate::modules::os::os_path_os_string(args[0]) else {
         if exc::pending() {
             return NONE;
         }

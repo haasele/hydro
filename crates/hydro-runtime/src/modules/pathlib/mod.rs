@@ -136,6 +136,6 @@ fn pathlib_construct(constructor: &str, args: &[i64]) -> i64 {
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(pathlib_call),
-    constant: Some(|name| pathlib_class_value(name)),
+    constant: Some(pathlib_class_value),
     ..ModuleDef::EMPTY
 };

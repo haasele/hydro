@@ -16,6 +16,11 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         "_cmp_key_call",
         native_member("_cmp_key_call", 2, 2),
     ),
+    ("_cmp_key_lt", native_member("_cmp_key_lt", 2, 2)),
+    ("_cmp_key_gt", native_member("_cmp_key_gt", 2, 2)),
+    ("_cmp_key_le", native_member("_cmp_key_le", 2, 2)),
+    ("_cmp_key_ge", native_member("_cmp_key_ge", 2, 2)),
+    ("_cmp_key_eq", native_member("_cmp_key_eq", 2, 2)),
 ];
 
 pub(crate) fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {

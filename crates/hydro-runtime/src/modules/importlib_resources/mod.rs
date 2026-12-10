@@ -402,3 +402,6 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     constant: Some(|name| Some(constant(name))),
     ..ModuleDef::EMPTY
 };
+
+#[cfg(test)]
+mod tests;

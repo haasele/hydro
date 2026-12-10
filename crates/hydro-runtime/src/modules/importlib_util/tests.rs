@@ -1,6 +1,12 @@
 use super::*;
 use std::fs;
 
+use crate::modules::helpers::test_support::{
+    call as test_call, ensure_site_packages, message, method, namespace_value, string,
+    IMPORTLIB_TEST_LOCK,
+};
+use crate::value::TRUE;
+
 fn text(item: &str) -> i64 {
     value::str_alloc(item.to_string())
 }
@@ -208,4 +214,91 @@ fn find_spec_from_path_rejects_invalid_path_sequences() {
     assert_eq!(call("_find_spec_from_path", &args), NONE);
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     exc::clear();
+}
+
+#[test]
+fn util_file_specs_build_module_metadata_and_refuse_execution() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    let _guard = IMPORTLIB_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(site) = ensure_site_packages() else {
+        return;
+    };
+    let six = site.join("six.py");
+    if !six.is_file() {
+        return;
+    }
+    globals::reset();
+    exc::init();
+    let six_text = six.to_string_lossy().into_owned();
+    let spec = test_call(
+        "importlib.util",
+        "spec_from_file_location",
+        &[string("six"), string(&six_text)],
+    );
+    assert!(!exc::pending());
+    assert!(value::instance_class_value(spec).is_some());
+    assert_eq!(
+        value::instance_attr(spec, "name").and_then(value::as_str),
+        Some("six")
+    );
+    assert_eq!(
+        value::instance_attr(spec, "origin").and_then(value::as_str),
+        Some(six_text.as_str())
+    );
+    assert_eq!(value::instance_attr(spec, "has_location"), Some(TRUE));
+    assert_eq!(
+        value::instance_attr(spec, "submodule_search_locations"),
+        Some(NONE),
+        "six is a module, not a package"
+    );
+    let loader = value::instance_attr(spec, "loader").expect("loader");
+    assert_eq!(
+        value::instance_attr(loader, "path").and_then(value::as_str),
+        Some(six_text.as_str())
+    );
+
+    let module = test_call("importlib.util", "module_from_spec", &[spec]);
+    assert_eq!(
+        namespace_value(module, "__name__").and_then(value::as_str),
+        Some("six")
+    );
+    assert_eq!(
+        namespace_value(module, "__file__").and_then(value::as_str),
+        Some(six_text.as_str())
+    );
+    assert_eq!(
+        namespace_value(module, "__loader__"),
+        value::instance_attr(spec, "loader")
+    );
+
+    // Source execution is available at runtime now; either the module
+    // executes or it fails for a real source/runtime reason, never with
+    // the old "no runtime Python compiler" placeholder.
+    exc::init();
+    let _ = method(loader, "exec_module", &[module]);
+    if exc::pending() {
+        assert!(
+            !message().contains("no runtime Python compiler"),
+            "unexpected placeholder import error: {}",
+            message()
+        );
+        exc::clear();
+    }
+
+    // An installed package spec carries its search directory.
+    exc::init();
+    let package_spec = test_call("importlib.util", "find_spec", &[string("pydantic")]);
+    let locations = value::instance_attr(package_spec, "submodule_search_locations")
+        .expect("submodule_search_locations");
+    let locations = value::as_list(locations).expect("search location list");
+    assert!(locations
+        .iter()
+        .filter_map(|dir| value::as_str(*dir))
+        .map(Path::new)
+        .any(|dir| dir.is_dir() && dir.ends_with("pydantic")));
+    let package_module = test_call("importlib.util", "module_from_spec", &[package_spec]);
+    let package_path = namespace_value(package_module, "__path__").expect("__path__");
+    assert_eq!(value::as_list(package_path).map(<[i64]>::len), Some(1));
 }

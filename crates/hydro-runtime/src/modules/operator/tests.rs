@@ -195,3 +195,59 @@ fn operator_subscript_errors_match_the_syntax() {
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     assert_eq!(message(), "'tuple' object does not support item deletion");
 }
+
+#[test]
+fn operator_getters_and_functools_helpers() {
+    exc::init();
+    let namespace = value::namespace_new(vec![("value".to_string(), int(4))]);
+    let getter = call("operator", "attrgetter", &[string("value")]);
+    assert_eq!(call_value(getter, &[namespace]), int(4));
+
+    let list = value::list_new(vec![int(5)]);
+    let item = call("operator", "itemgetter", &[int(0)]);
+    assert_eq!(call_value(item, &[list]), int(5));
+
+    let target = value::builtin_function_new(hydro_ir::Builtin::Str);
+    let partial = call("functools", "partial", &[target, int(9)]);
+    assert_eq!(value::as_str(call_value(partial, &[])), Some("9"));
+
+    // `cache` wraps the decorated function in a real memoising
+    // `_lru_cache_wrapper`; the wrapper is not the function itself.
+    let cached_source = value::identity_function_new("cached_source");
+    let cached = call("functools", "cache", &[cached_source]);
+    assert!(!exc::pending(), "{}", message());
+    assert_ne!(cached, cached_source);
+    assert_eq!(call_value(cached, &[int(7)]), int(7));
+    assert_eq!(call_value(cached, &[int(7)]), int(7));
+    let info = method(cached, "cache_info", &[]);
+    assert_eq!(value::instance_attr(info, "misses"), Some(int(1)));
+    assert_eq!(value::instance_attr(info, "hits"), Some(int(1)));
+
+    // `wraps` copies the wrapped function's metadata and records the
+    // `__wrapped__` back-reference.
+    let wrapped = value::identity_function_new("wrapped");
+    let wrapper = value::identity_function_new("wrapper");
+    let decorator = call("functools", "wraps", &[wrapped]);
+    assert!(!exc::pending());
+    assert_eq!(call_value(decorator, &[wrapper]), wrapper);
+    assert_eq!(value::function_qualname(wrapper), "wrapped");
+    assert_eq!(
+        value::function_attribute(wrapper, "__wrapped__"),
+        Some(wrapped)
+    );
+
+    // `lru_cache(maxsize, typed)` returns the decorator that installs the
+    // same caching wrapper; a repeated call is served from the cache.
+    let limited_source = value::identity_function_new("limited_source");
+    let lru_decorator = call("functools", "lru_cache", &[int(16), FALSE]);
+    assert!(!exc::pending(), "{}", message());
+    let limited = call_value(lru_decorator, &[limited_source]);
+    assert!(!exc::pending(), "{}", message());
+    assert_ne!(limited, limited_source);
+    assert_eq!(call_value(limited, &[int(3)]), int(3));
+    assert_eq!(call_value(limited, &[int(3)]), int(3));
+    let info = method(limited, "cache_info", &[]);
+    assert_eq!(value::instance_attr(info, "hits"), Some(int(1)));
+    assert_eq!(value::instance_attr(info, "misses"), Some(int(1)));
+    assert!(!exc::pending());
+}

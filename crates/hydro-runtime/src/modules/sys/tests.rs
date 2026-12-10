@@ -380,6 +380,7 @@ fn intern_returns_one_object_per_text() {
         };
         let result = value::tuple_new(vec![name, back_name, past_end]);
         slots[0] = result;
+        assert_eq!(slots[0], result);
         // Publish one generator value before the probe frame is torn down.
         let _ = crate::abi::hydro_yield(result);
         crate::abi::hydro_frame_leave();
@@ -504,6 +505,7 @@ fn intern_returns_one_object_per_text() {
         assert_eq!(locals_entry(locals, "y").and_then(value::as_str), Some("s"));
         assert_eq!(locals_entry(locals, "z"), Some(NONE));
         slots[0] = int(42);
+        assert_eq!(slots[0], int(42));
         assert_eq!(
             locals_entry(frame_attr(frame, "f_locals"), "x"),
             Some(int(42)),
@@ -575,6 +577,7 @@ fn intern_returns_one_object_per_text() {
             12,
         );
         inner_slots[0] = int(5);
+        assert_eq!(inner_slots[0], int(5));
 
         let inner = call("sys", "_getframe", &[int(0)]);
         let outer = call("sys", "_getframe", &[int(1)]);
@@ -698,6 +701,7 @@ fn intern_returns_one_object_per_text() {
         );
         slots[0] = int(1);
         slots[1] = string("two");
+        assert_eq!(value::as_str(slots[1]), Some("two"));
 
         let frames = call("sys", "_current_frames", &[]);
         assert!(!exc::pending());
@@ -1280,6 +1284,7 @@ fn frame_trace_setter_and_clear_follow_cpython() {
     let frame = call("sys", "_getframe", &[int(0)]);
     assert!(!exc::pending());
     slots[0] = frame;
+    assert_eq!(slots[0], frame);
 
     // `f_trace` starts as `None` and is the one writable frame slot.
     assert_eq!(frame_attr(frame, "f_trace"), NONE);

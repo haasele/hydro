@@ -61,6 +61,19 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         "expectedFailure",
         native_member("expectedFailure", 1, 1),
     ),
+    ("skip", native_member("skip", 1, 1)),
+    ("skipIf", native_member("skipIf", 2, 2)),
+    ("skipUnless", native_member("skipUnless", 2, 2)),
+    ("_skip_apply", native_member("_skip_apply", 3, 3)),
+    ("_identity", native_member("_identity", 1, 1)),
+    (
+        "util.strclass",
+        native_member("strclass", 1, 1),
+    ),
+    (
+        "util.safe_repr",
+        native_member("safe_repr", 1, 2),
+    ),
     (
         "_three_way_cmp",
         native_member("_three_way_cmp", 2, 2),
