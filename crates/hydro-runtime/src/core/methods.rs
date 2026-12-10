@@ -3567,7 +3567,7 @@ pub(crate) extern "C" fn object_newobj_entry(argv: *const i64) -> i64 {
     } else {
         &[]
     };
-    let new = getattr(cls, b"__new__".as_ptr(), 8);
+    let new = getattr(cls, b"__new__".as_ptr(), 7);
     if exc::pending() {
         return NONE;
     }
@@ -3585,7 +3585,7 @@ pub(crate) extern "C" fn object_newobj_ex_entry(argv: *const i64) -> i64 {
     // SAFETY: the slot is registered with arity 3.
     let args = unsafe { std::slice::from_raw_parts(argv, 3) };
     let (cls, positionals, keywords) = (args[0], args[1], args[2]);
-    let new = getattr(cls, b"__new__".as_ptr(), 8);
+    let new = getattr(cls, b"__new__".as_ptr(), 7);
     if exc::pending() {
         return NONE;
     }
@@ -3633,7 +3633,7 @@ pub(crate) extern "C" fn object_reconstructor_entry(argv: *const i64) -> i64 {
     if base == value::object_class() || base == NONE {
         return value::instance_new(class);
     }
-    let new = getattr(base, b"__new__".as_ptr(), 8);
+    let new = getattr(base, b"__new__".as_ptr(), 7);
     if exc::pending() {
         return NONE;
     }

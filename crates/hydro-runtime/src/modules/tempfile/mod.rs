@@ -626,7 +626,7 @@ fn next_iterator_item(iterator: i64) -> Result<Option<i64>, i64> {
     if let Some(instance) = value::as_instance(iterator) {
         if value::class_lookup(instance.class, "__next__").is_some() {
             let roots = heap::root_values(&[iterator]);
-            let item = methods::call(iterator, b"__next__".as_ptr(), 9, 0, std::ptr::null());
+            let item = methods::call(iterator, b"__next__".as_ptr(), 8, 0, std::ptr::null());
             if exc::pending() {
                 let tag = exc::pending_tag();
                 heap::release_roots(roots);
