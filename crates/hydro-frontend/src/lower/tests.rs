@@ -446,12 +446,43 @@ fn unknown_from_member_is_rejected() {
 }
 
 #[test]
-fn unknown_module_attribute_value_is_rejected() {
-    let source = "import math\nx = math.nope\n";
-    let (_, _, diags) = lower_source(source, &parse(source));
-    assert_eq!(diags.len(), 1, "{diags:?}");
-    assert_eq!(diags[0].code, codes::ATTRIBUTE);
-    assert_eq!(diags[0].message, "module 'math' has no attribute 'nope'");
+fn unknown_native_module_members_resolve_at_runtime() {
+    // A native module's runtime namespace is the authority: a name the static
+    // spec does not list may have been installed at runtime (`setattr(sys,
+    // 'spam', 1)`), so the read lowers to a runtime attribute lookup and an
+    // absent name raises `AttributeError` only when it executes.
+    let source = "import math\nimport sys\nx = math.nope\ny = sys.spam\nz = sys.no_such_attr()\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    for (name, module, member) in [("x", "math", "nope"), ("y", "sys", "spam")] {
+        let HExprKind::ModuleAttr {
+            module: found,
+            name: attributed,
+        } = &assigned(&hir, name).kind
+        else {
+            panic!(
+                "{name}: expected a runtime module read, got {:?}",
+                assigned(&hir, name).kind
+            );
+        };
+        assert_eq!(found, module, "{name}");
+        assert_eq!(attributed, member, "{name}");
+    }
+    let HExprKind::IndirectCall { callee, .. } = &assigned(&hir, "z").kind else {
+        panic!(
+            "an unknown member call must go through the runtime binder, got {:?}",
+            assigned(&hir, "z").kind
+        );
+    };
+    assert!(
+        matches!(
+            &callee.kind,
+            HExprKind::ModuleAttr { module, name }
+                if module == "sys" && name == "no_such_attr"
+        ),
+        "{:?}",
+        callee.kind
+    );
 }
 
 #[test]
@@ -4699,23 +4730,25 @@ fn del_lowers_name_attr_subscript_and_slice_targets() {
         .iter()
         .find(|function| function.name == "f")
         .expect("function f");
+    // Every leaf target lands in one `Delete`, in source order.
     let HStmtKind::Delete { targets } = &f.body[1].kind else {
-        panic!("expected a delete statement, got {:?}", f.body[1].kind);
+        panic!("expected a delete statement, got {:?}", f.body[1]);
     };
-    assert_eq!(targets.len(), 5);
+    assert_eq!(targets.len(), 5, "{:?}", f.body);
+    let targets: Vec<&HDeleteTarget> = targets.iter().collect();
 
-    let HDeleteTarget::Name(local) = &targets[0] else {
+    let HDeleteTarget::Name(local) = targets[0] else {
         panic!("expected a name target, got {:?}", targets[0]);
     };
     assert_eq!(f.locals[*local as usize].name, "y");
 
-    let HDeleteTarget::Attr { object, name } = &targets[1] else {
+    let HDeleteTarget::Attr { object, name } = targets[1] else {
         panic!("expected an attribute target, got {:?}", targets[1]);
     };
     assert!(matches!(&object.kind, HExprKind::Local(_)));
     assert_eq!(name, "name");
 
-    let HDeleteTarget::Subscript { object, index } = &targets[2] else {
+    let HDeleteTarget::Subscript { object, index } = targets[2] else {
         panic!("expected a subscript target, got {:?}", targets[2]);
     };
     assert!(matches!(&object.kind, HExprKind::Local(_)));
@@ -4724,7 +4757,7 @@ fn del_lowers_name_attr_subscript_and_slice_targets() {
         HExprKind::Const(Const::Str(text)) if text == "k"
     ));
 
-    let HDeleteTarget::Subscript { index, .. } = &targets[3] else {
+    let HDeleteTarget::Subscript { index, .. } = targets[3] else {
         panic!("expected a subscript target, got {:?}", targets[3]);
     };
     assert!(matches!(&index.kind, HExprKind::Const(Const::Int(0))));
@@ -4734,7 +4767,7 @@ fn del_lowers_name_attr_subscript_and_slice_targets() {
         start,
         stop,
         step,
-    } = &targets[4]
+    } = targets[4]
     else {
         panic!("expected a slice target, got {:?}", targets[4]);
     };
@@ -4745,6 +4778,50 @@ fn del_lowers_name_attr_subscript_and_slice_targets() {
     ));
     assert!(stop.is_none());
     assert!(step.is_none());
+}
+
+#[test]
+fn del_expands_recursive_tuple_and_list_targets_left_to_right() {
+    let source = "\
+def f():
+    x = 1
+    y = 2
+    z = 3
+    xyz = 4
+    del x, y, (z, xyz)
+    del [x, (y, z)]
+    del ()
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let f = function(&hir, "f");
+    let deleted = f
+        .body
+        .iter()
+        .filter_map(|statement| match &statement.kind {
+            HStmtKind::Delete { targets } => Some(targets),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|target| match target {
+            HDeleteTarget::Name(local) => Some(f.locals[*local as usize].name.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(deleted, ["x", "y", "z", "xyz", "x", "y", "z"]);
+
+    // `del ()` deletes nothing at all.
+    let source = "def f():\n    del ()\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let f = function(&hir, "f");
+    assert!(
+        !f.body
+            .iter()
+            .any(|statement| matches!(&statement.kind, HStmtKind::Delete { .. })),
+        "{:?}",
+        f.body
+    );
 }
 
 #[test]
@@ -13579,6 +13656,140 @@ def missing_argument():
             .contains("unexpected keyword argument 'nope'"),
         "{diags:?}"
     );
+}
+
+#[test]
+fn builtin_call_time_binding_errors_defer_inside_functions() {
+    // CPython reports these `TypeError`s only when the call executes, so the
+    // static binder must hand each call to the runtime binder inside a
+    // function body. Every operand is evaluated exactly once, in source order.
+    let source = "\
+def no_arguments():
+    return max()
+def round_keywords():
+    return round(number=-8.0, ndigits=-1)
+def sum_start():
+    return sum(range(10), start=1000)
+def sorted_iterable_keyword():
+    return sorted(iterable=[])
+def sorted_positional_key():
+    return sorted([], None)
+";
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+
+    fn return_value<'a>(hir: &'a LHir, name: &str) -> &'a HExpr {
+        let body = &function(hir, name).body;
+        let Some(HStmtKind::Return(Some(value))) = body.last().map(|stmt| &stmt.kind) else {
+            panic!("expected a return in {name}: {body:?}");
+        };
+        value
+    }
+
+    // `max()` reaches the builtin value with no operands; the runtime raises
+    // CPython's "max expected at least 1 argument".
+    let HExprKind::IndirectCall { callee, args, .. } = &return_value(&hir, "no_arguments").kind
+    else {
+        panic!("max() must use the runtime binder");
+    };
+    assert!(matches!(&callee.kind, HExprKind::BuiltinRef(Builtin::Max)));
+    assert!(args.is_empty());
+
+    for (function, builtin, expected) in [
+        ("round_keywords", Builtin::Round, &["number", "ndigits"][..]),
+        ("sum_start", Builtin::Sum, &["start"][..]),
+        (
+            "sorted_iterable_keyword",
+            Builtin::Sorted,
+            &["iterable"][..],
+        ),
+    ] {
+        let HExprKind::CallKw {
+            callee,
+            keywords: found,
+            ..
+        } = &return_value(&hir, function).kind
+        else {
+            panic!("{function}: expected a keyword call through the runtime binder");
+        };
+        assert!(
+            matches!(&callee.kind, HExprKind::BuiltinRef(got) if *got == builtin),
+            "{function}: {:?}",
+            callee.kind
+        );
+        assert_eq!(
+            found
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            expected.to_vec(),
+            "{function}"
+        );
+    }
+
+    // `sorted([], None)` names a keyword-only slot positionally: the call must
+    // reach the runtime binder too.
+    let HExprKind::IndirectCall { callee, args, .. } =
+        &return_value(&hir, "sorted_positional_key").kind
+    else {
+        panic!("sorted([], None) must use the runtime binder");
+    };
+    assert!(matches!(
+        &callee.kind,
+        HExprKind::BuiltinRef(Builtin::Sorted)
+    ));
+    assert_eq!(args.len(), 2);
+
+    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
+
+    // Module-level calls keep the existing static diagnostics.
+    for source in [
+        "x = max()\n",
+        "x = round(number=1.0)\n",
+        "x = sum([1], start=2)\n",
+        "x = sorted(iterable=[])\n",
+    ] {
+        let (_, _, diags) = lower_source(source, &parse(source));
+        assert_eq!(diags.len(), 1, "{source}: {diags:?}");
+        assert_eq!(diags[0].code, codes::CALL, "{source}");
+    }
+}
+
+#[test]
+fn native_module_call_time_binding_errors_defer_inside_functions() {
+    // `os.getcwd` declares no trailing optional parameter, so a keyword is a
+    // call-time `TypeError` whenever the call runs.
+    let source = "import os\ndef f():\n    return os.getcwd(unexpected=1)\n";
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let f = function(&hir, "f");
+    let HStmtKind::Return(Some(value)) = &f.body[0].kind else {
+        panic!("expected a return, got {:?}", f.body[0]);
+    };
+    let HExprKind::CallKw {
+        callee, keywords, ..
+    } = &value.kind
+    else {
+        panic!("expected a keyword call through the runtime binder");
+    };
+    assert!(
+        matches!(
+            &callee.kind,
+            HExprKind::ModuleAttr { module, name }
+                if module == "os" && name == "getcwd"
+        ),
+        "{:?}",
+        callee.kind
+    );
+    assert_eq!(keywords.len(), 1);
+    assert_eq!(keywords[0].0, "unexpected");
+    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
+
+    // The module-level call keeps the static diagnostic.
+    let source = "import os\nx = os.getcwd(unexpected=1)\n";
+    let (_, _, diags) = lower_source(source, &parse(source));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code, codes::CALL, "{diags:?}");
 }
 
 #[test]

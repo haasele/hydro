@@ -528,9 +528,13 @@ fn async_generator_athrow_and_aclose() {
     assert_eq!(pending_tag(), 18);
     hydro_exc_clear();
 
-    // Closing a never-started generator runs no body and does not raise.
+    // Closing a never-started generator runs no body and does not raise; the
+    // returned aclose coroutine is awaitable and completes cleanly.
     let fresh = async_gen(async_two_values, &[]);
-    assert_eq!(method(fresh, "aclose", &[]), hydro_none());
+    let closer = method(fresh, "aclose", &[]);
+    assert_eq!(hydro_exc_pending(), 0);
+    let result = hydro_await(closer);
+    assert_eq!(result, hydro_none());
     assert_eq!(hydro_exc_pending(), 0);
 }
 

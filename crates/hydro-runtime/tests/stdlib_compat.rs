@@ -499,6 +499,6 @@ fn ast_parse_reports_syntax_errors_and_unsupported_statements() {
 
     // `def` is part of the runtime AST surface; statements the surface does
     // not model yet still raise NotImplementedError instead of mis-parsing.
-    module("ast", "parse", &[text("if x:\n    pass\n")]);
+    module("ast", "parse", &[text("match x:\n    pass\n")]);
     expect_error(NOT_IMPLEMENTED_ERROR);
 }

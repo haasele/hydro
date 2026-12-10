@@ -341,6 +341,27 @@ fn slice_assignment_requires_a_list_target() {
 }
 
 #[test]
+fn slice_bounds_in_function_bodies_are_runtime_checked() {
+    // `test_compile.py` builds slices with non-integer bounds inside nested
+    // functions; CPython raises TypeError only when the slice is built, so
+    // the bounds are not a static error there.
+    for source in [
+        "def mutable_slice(x, y):\n    x[[]:] = y\n",
+        "def different_but_equal(x, y):\n    x[:0] = y\n    x[:0.0] = y\n    x[:False] = y\n",
+        "def read(x):\n    return x[0.0:]\n",
+    ] {
+        crate::check_source(source, "test.py")
+            .unwrap_or_else(|diags| panic!("{source}: {diags:?}"));
+    }
+
+    // A module-level literal keeps its static diagnostic.
+    assert_eq!(
+        check_errors("x = [1, 2]\nprint(x[:0.0])\n"),
+        vec!["slice indices must be integers or None"]
+    );
+}
+
+#[test]
 fn augmented_subscript_assignment_typechecks_and_emits_stores() {
     let source = "d = {'a': 1}\nd['a'] += 2\nxs = [1, 2]\nxs[1] *= 3\n";
     let program = crate::check_source(source, "test.py").expect("valid program");
@@ -437,24 +458,25 @@ fn user_call_arity_accepts_varargs_and_positional_only_names() {
 }
 
 #[test]
-fn user_call_arity_checks_keyword_only_parameters() {
-    let params = [
-        signature_param("a", ParamKind::Positional, None),
-        signature_param("b", ParamKind::KwOnly, None),
-        signature_param("c", ParamKind::KwOnly, Some(Const::Int(1))),
-    ];
-    let arity = CallArity::from_params("f", &params, 0);
-    assert_eq!(arity.keyword_error(1, &["b"]), None);
-    assert_eq!(arity.keyword_error(1, &["b", "c"]), None);
+fn keyword_calls_defer_binding_to_the_runtime_inside_functions() {
+    // CPython binds keyword arguments when the call executes. A `CallKw` over
+    // a `FunctionRef` therefore carries no compile-time arity contract: a
+    // missing required keyword-only parameter, an unknown keyword or an
+    // omitted positional parameter must still check inside a function body.
+    for source in [
+        "def f(*, a, b):\n    return a\ndef g():\n    return f(a=1)\n",
+        "def f(*, a, b):\n    return a\ndef g():\n    return f(a=1, nope=2)\n",
+        "def f(a):\n    return a\ndef g():\n    return f()\n",
+    ] {
+        let errors = check_errors(source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+    // A module-level direct call keeps its static diagnostic.
+    let errors = check_errors("def f(*, a, b):\n    return a\nf(a=1)\n");
     assert_eq!(
-        arity.keyword_error(1, &["c"]),
-        Some("f() missing required keyword-only argument 'b'".to_string())
-    );
-    // A required positional parameter may also arrive as a keyword.
-    assert_eq!(arity.keyword_error(0, &["a", "b"]), None);
-    assert_eq!(
-        arity.keyword_error(0, &["b"]),
-        Some("f() missing required argument 'a'".to_string())
+        errors,
+        vec!["f() missing 1 required keyword-only argument: 'b'"],
+        "{errors:?}"
     );
 }
 
@@ -943,6 +965,14 @@ fn unpack_accepts_iterable_sources() {
         let errors = check_errors(source);
         assert!(errors.is_empty(), "{source}: {errors:?}");
     }
+}
+
+#[test]
+fn unpacking_a_literal_ellipsis_is_runtime_checked() {
+    // `test_dis.py` spells `*_, _ = ...`; CPython raises TypeError when the
+    // statement runs, and the literal is legal syntax.
+    assert!(check_errors("*_, _ = ...\n").is_empty());
+    assert!(check_errors("def extended():\n    *_, _ = ...\n").is_empty());
 }
 
 #[test]
@@ -1609,16 +1639,8 @@ fn map_and_filter_yield_lists() {
 }
 
 #[test]
-fn map_and_filter_reject_non_callables_and_non_iterables() {
+fn map_and_filter_reject_non_iterables() {
     for (source, expected) in [
-        (
-            "print(list(map(5, [1])))\n",
-            "map() argument 1 must be callable",
-        ),
-        (
-            "print(list(filter(5, [1])))\n",
-            "filter() argument 1 must be callable or None",
-        ),
         (
             "print(list(map(lambda x: x, 5)))\n",
             "map() argument 2 must be iterable",
@@ -1633,6 +1655,16 @@ fn map_and_filter_reject_non_callables_and_non_iterables() {
 }
 
 #[test]
+fn map_and_filter_accept_a_non_callable_first_argument() {
+    // CPython only fails when the iterator is consumed, so constructing the
+    // map/filter object is legal Python and must compile.
+    let source = "a = map(42, [1, 2])\nb = filter(42, (1, 2))\n";
+    let program = crate::check_source(source, "test.py").expect("construction is legal");
+    assert_eq!(assigned_type(&program, 0), Type::List);
+    assert_eq!(assigned_type(&program, 1), Type::List);
+}
+
+#[test]
 fn calling_a_non_callable_reports_not_callable() {
     assert_eq!(
         check_errors("x = 5\nprint(x(1))\n"),
@@ -1641,6 +1673,24 @@ fn calling_a_non_callable_reports_not_callable() {
     assert_eq!(
         check_errors("x = 'a'\nprint(x(1))\n"),
         vec!["'str' object is not callable"]
+    );
+}
+
+#[test]
+fn protocol_dunders_on_concrete_receivers_stay_dynamic() {
+    // Dunder slots are resolved by the runtime type: CPython answers
+    // `[].__dir__()` and `None.__ne__(None)` without either name being an
+    // entry of the builtin surface the static method table describes.
+    let source = "a = [].__dir__()\nb = None.__ne__(None)\nc = None.__ne__(0)\nd = ''.__len__()\n";
+    let program = crate::check_source(source, "test.py").expect("dunders dispatch at runtime");
+    for index in 0..4 {
+        assert_eq!(assigned_type(&program, index), Type::Any, "{index}");
+    }
+
+    // An ordinary misspelled method keeps its diagnostic and help.
+    assert_eq!(
+        check_errors("print([].appendx())\n"),
+        vec!["type 'list' has no method 'appendx'"]
     );
 }
 
@@ -1670,15 +1720,30 @@ fn generic_builtin_subscripts_typecheck_dynamically() {
     for index in 0..5 {
         assert_eq!(assigned_type(&program, index), Type::Any);
     }
-    // A non-generic builtin class value keeps rejecting the subscription.
-    assert_eq!(
-        check_errors("x = print[int]\n"),
-        vec!["'function' object is not subscriptable"]
-    );
+    // A builtin class or function value is a runtime object; whether the
+    // subscription succeeds is only known when it executes (`print[int]` is a
+    // runtime TypeError), so the expression compiles.
+    assert!(check_errors("x = print[int]\n").is_empty());
     // The reported failure: a PEP 695 alias whose value subscripts a generic
     // builtin class.
     crate::check_source("type Shape = tuple[int, ...]\n", "test.py")
         .expect("generic alias value typechecks");
+}
+
+#[test]
+fn class_values_are_subscriptable_at_runtime() {
+    // `test_annotationlib.py` subscribes class values obtained indirectly:
+    // `range[1]`, `collections.Counter[int]` and `x = list; x[y]`.
+    let source = "a = range[1]\n\
+                  import collections\n\
+                  b = collections.Counter[int]\n\
+                  x = list\n\
+                  y = str\n\
+                  c = x[y]\n";
+    let program = crate::check_source(source, "test.py").expect("class subscription is dynamic");
+    for index in [0, 1, 4] {
+        assert_eq!(assigned_type(&program, index), Type::Any, "{index}");
+    }
 }
 
 #[test]
@@ -2751,10 +2816,11 @@ fn sorted_returns_a_list_and_validates_its_slots() {
         check_errors("a = sorted(1)\n"),
         vec!["sorted() argument must be iterable"]
     );
-    assert_eq!(
-        check_errors("a = sorted([1], key=1)\n"),
-        vec!["sorted() key must be callable or None, not int"]
-    );
+    // The key is only called during the sort, so a non-callable key is a
+    // runtime error and the expression compiles.
+    let program = crate::check_source("a = sorted([1], key=42)\n", "test.py")
+        .expect("a non-callable key is checked when the sort runs");
+    assert_eq!(assigned_type(&program, 0), Type::List);
 }
 
 #[test]
@@ -3086,6 +3152,33 @@ fn optional_local_floordiv_is_dynamic() {
 }
 
 #[test]
+fn a_none_assigned_in_a_branch_does_not_type_the_other_arm() {
+    // The slot is open when one arm stores `None`; binding it would make the
+    // sibling arm's `-=` an unsupported `None` operation. The join of the two
+    // paths is dynamic (`test_code.py`'s `parse_location_table`).
+    let source = "def parse(flag):\n    if flag:\n        col = None\n    else:\n        col -= 1\n    return col\n";
+    crate::check_source(source, "test.py")
+        .expect("a conditionally assigned local joins to a dynamic type");
+
+    // The same shape after an unresolved call result: the slot is linked to
+    // the callee's inferred return when the branch is checked.
+    let source = "\
+def read_varint(value):
+    return value & 63
+
+def parse(it):
+    col = read_varint(it)
+    if col == 0:
+        col = None
+    else:
+        col -= 1
+    return col
+";
+    crate::check_source(source, "test.py")
+        .expect("a call result reassigned to None on one branch stays dynamic");
+}
+
+#[test]
 fn optional_dict_receiver_keeps_method_calls_dynamic() {
     // An omitted `None` default must not type `sink`'s parameter. The same
     // unresolved argument is also checked as a dict in `helper`; pinning it
@@ -3171,6 +3264,44 @@ fn literal_expression_errors_survive_dynamic_widening() {
     assert_eq!(
         check_errors("[1][\"x\"]\n"),
         vec!["list index must be int, not str"]
+    );
+}
+
+#[test]
+fn type_value_operands_are_runtime_checked() {
+    // CPython evaluates annotations lazily, so an operator over a class value
+    // is legal source: `test_annotationlib.py`'s `z: 1 + int` raises
+    // `TypeError` only when the annotation is evaluated.
+    for source in [
+        "def f(z: 1 + int):\n    pass\n",
+        "class C:\n    z: 1 + int\n",
+        "import builtins\n\
+         def f(x: builtins.undef | list[int], y: [builtins.undef, builtins.int]):\n    pass\n",
+        "def f():\n    return -int\n",
+    ] {
+        crate::check_source(source, "test.py")
+            .unwrap_or_else(|diags| panic!("{source}: {diags:?}"));
+    }
+
+    // Executing the expression still reaches the runtime error: codegen keeps
+    // the operator over the class value, and only the result type is dynamic.
+    let program = crate::check_source("x = 1 + int\n", "test.py")
+        .expect("the expression only fails when evaluated");
+    let hydro_ir::StmtKind::Assign { value, .. } = &program.functions[0].body[0].kind else {
+        panic!("expected an assignment");
+    };
+    assert!(
+        matches!(&value.kind, ExprKind::Bin { rhs, .. }
+            if matches!(&rhs.kind, ExprKind::BuiltinRef(_))),
+        "{:?}",
+        value.kind
+    );
+    assert_eq!(value.ty, Type::Any);
+
+    // Two concrete non-class operands keep the static diagnostic.
+    assert_eq!(
+        check_errors("\"a\" + 1\n"),
+        vec!["unsupported operand type(s) for +: 'str' and 'int'"]
     );
 }
 

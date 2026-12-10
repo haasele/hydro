@@ -1278,15 +1278,10 @@ pub(crate) fn run_pending_weakref_callbacks() {
         let argument = [item.reference];
         crate::builtins::call(item.callback, 1, argument.as_ptr());
         if exc::pending() {
-            let text = crate::value::to_string(exc::pending_value());
-            {
-                use std::io::Write as _;
-                let stderr = std::io::stderr();
-                let mut stderr = stderr.lock();
-                let _ = writeln!(stderr, "Exception ignored in weakref callback: {text}");
-                let _ = stderr.flush();
-            }
-            exc::clear();
+            // CPython reports a raising weakref callback through
+            // `sys.unraisablehook` (the reference is `UnraisableHookArgs.object`),
+            // not on a private stderr channel.
+            exc::report_unraisable(exc::pending_value(), item.reference, "weakref callback");
         }
         weakrefs_unpin(&[item.reference]);
     }
@@ -1534,15 +1529,10 @@ pub(crate) fn run_pending_finalizers() {
             call_finalizer(function, item.instance);
         }
         if exc::pending() {
-            let text = crate::value::to_string(exc::pending_value());
-            {
-                use std::io::Write as _;
-                let stderr = std::io::stderr();
-                let mut stderr = stderr.lock();
-                let _ = writeln!(stderr, "Exception ignored in __del__: {text}");
-                let _ = stderr.flush();
-            }
-            exc::clear();
+            // A raising finalizer is an unraisable exception: report it
+            // through `sys.unraisablehook` with the instance as `object` and
+            // clear the pending slot (CPython's `slot_tp_finalize`).
+            exc::report_unraisable(exc::pending_value(), item.instance, "");
         }
         let mut state = lock_finalizers();
         if let Some(position) = state
@@ -4370,7 +4360,8 @@ unsafe fn trace(addr: usize) {
                     // GC edges, like CPython's function slots and `__dict__`.
                     // The snapshot is taken under the metadata lock, so a
                     // concurrent assignment cannot tear a value.
-                    let (doc, module, annotations, dictionary) = function.metadata.trace_edges();
+                    let (doc, module, annotations, kwdefaults, dictionary) =
+                        function.metadata.trace_edges();
                     if let Some(doc) = doc {
                         mark_value(doc);
                     }
@@ -4379,6 +4370,9 @@ unsafe fn trace(addr: usize) {
                     }
                     if let Some(annotations) = annotations {
                         mark_value(annotations);
+                    }
+                    if let Some(kwdefaults) = kwdefaults {
+                        mark_value(kwdefaults);
                     }
                     if dictionary != crate::value::NONE {
                         mark_value(dictionary);

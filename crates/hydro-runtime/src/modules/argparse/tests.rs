@@ -31,6 +31,8 @@ fn negative_numbers_are_positional_unless_an_option_uses_them() {
         group: 0,
         deprecated: false,
         version: String::new(),
+        action_obj: NONE,
+        custom_action: NONE,
     });
     let parser = value::arg_parser_new(state);
     let view = view(parser).expect("view");
@@ -104,4 +106,44 @@ fn argument_parser_accepts_every_documented_keyword() {
         value::as_str(parser_attr(parser, "usage").expect("usage")),
         Some("%(prog)s [opts]")
     );
+}
+
+#[test]
+fn argument_error_renders_the_message_without_a_tuple() {
+    exc::init();
+    // `ArgumentError(None, 'boom')`: no argument name, so `str()` is exactly
+    // the message (CPython's `ArgumentError.__str__`).
+    let instance = make_argument_error(
+        argument_error_class(),
+        NONE,
+        text_value("boom"),
+    );
+    assert!(!exc::pending());
+    assert_eq!(value::to_string(instance), "boom");
+    assert_eq!(
+        value::exception_data(instance).expect("payload").msg,
+        "boom"
+    );
+}
+
+#[test]
+fn invalid_nargs_reports_the_documented_message() {
+    exc::init();
+    let _ = nargs_from_value(text_value("a"));
+    assert!(exc::pending());
+    assert_eq!(value::to_string(exc::pending_value()), "invalid nargs value");
+    exc::clear();
+}
+
+#[test]
+fn every_all_name_resolves() {
+    exc::init();
+    let list = argparse_all_names();
+    let items = value::as_list(list).expect("list");
+    for name in ["PARSER", "OPTIONAL", "ZERO_OR_MORE", "ONE_OR_MORE", "FileType"] {
+        assert!(items.iter().any(|item| value::as_str(*item) == Some(name)));
+        assert!(!exc::pending());
+        let _ = constant(name);
+        assert!(!exc::pending(), "{name}");
+    }
 }

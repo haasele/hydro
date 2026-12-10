@@ -139,6 +139,7 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_exc_pending,
         hydro_exc_tag,
         hydro_exc_value,
+        hydro_exc_handled,
         hydro_exc_clear,
         hydro_exc_handler_push,
         hydro_exc_handler_pop,

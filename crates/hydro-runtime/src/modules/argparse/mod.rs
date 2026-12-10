@@ -123,6 +123,14 @@ pub(crate) struct ArgSpec {
     pub(crate) deprecated: bool,
     /// Version text of a `version` action.
     pub(crate) version: String,
+    /// The `argparse.Action` instance `add_argument` returned. CPython keeps
+    /// the same object in the parser, so a caller that mutates `action.type`
+    /// (or any other field) changes the parser behaviour; conversion reads the
+    /// live attribute from this object.
+    pub(crate) action_obj: i64,
+    /// A user-defined/registered action instance, invoked during parsing with
+    /// `(parser, namespace, values, option_string)`.
+    pub(crate) custom_action: i64,
 }
 
 /// One argument group. Index 0 is the unnamed default group.
@@ -753,8 +761,6 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "_get_action_name" => args
             .first()
             .map_or(NONE, |&argument| get_action_name(argument)),
-        "ArgumentError.__init__" => argument_error_init(args),
-        "ArgumentError.__str__" => argument_error_str(args),
         "Action.__repr__" => args
             .first()
             .map_or(NONE, |&instance| action_repr_entry(&instance as *const i64)),
@@ -1085,11 +1091,130 @@ extern "C" fn namespace_contains_entry(argv: *const i64) -> i64 {
     )
 }
 
+/// `(filename, lineno)` of the innermost Python caller, used to attribute
+/// warnings emitted from native module code (CPython's `stacklevel=2`).
+fn caller_location() -> (String, i64) {
+    let frame = exc::current_frame();
+    if frame == NONE {
+        return ("<unknown>".to_string(), 0);
+    }
+    let mut filename = String::new();
+    if let Some(code) = exc::frame_attr(frame, "f_code") {
+        let name = crate::core::methods::getattr(code, b"co_filename".as_ptr(), 11);
+        if exc::pending() {
+            exc::clear();
+        } else if let Some(text) = value::as_str(name) {
+            filename = text.to_string();
+        }
+    }
+    let line = exc::frame_attr(frame, "f_lineno")
+        .and_then(value::as_integer)
+        .unwrap_or(0);
+    if filename.is_empty() {
+        filename = "<unknown>".to_string();
+    }
+    (filename, line)
+}
+
+/// Emits a warning at the Python call site with `warnings.warn_explicit`, so
+/// filters and `assertWarns` record the calling filename/line.
+fn warn_callsite(message: &str, tag: u32) -> i64 {
+    let warnings = crate::modules::module_value_by_name("warnings");
+    if warnings == NONE {
+        return NONE;
+    }
+    let function = crate::core::methods::getattr(warnings, b"warn_explicit".as_ptr(), 13);
+    if exc::pending() {
+        exc::clear();
+        return NONE;
+    }
+    let (filename, lineno) = caller_location();
+    let values = [
+        text_value(message),
+        exc::exception_class(tag),
+        text_value(&filename),
+        tagged_int(lineno),
+    ];
+    let roots = crate::heap::root_values(&values);
+    let _ = crate::builtins::call(function, values.len(), values.as_ptr());
+    crate::heap::release_roots(roots);
+    NONE
+}
+
+/// `argparse.FileType`: a real class (CPython's `repr(FileType)` is
+/// `<class 'argparse.FileType'>`) whose instances are marker namespaces.
+fn file_type_class() -> i64 {
+    const KEY: &str = "argparse.FileType.class";
+    if let Some(class) = globals::registry_get(KEY) {
+        return class;
+    }
+    let new = value::native_function_new("argparse", "FileType.__new__", usize::MAX);
+    value::function_set_signature(
+        new,
+        vec![
+            ParamMeta {
+                name: "cls".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            ParamMeta {
+                name: "mode".to_string(),
+                kind: ParamKind::Positional,
+                default: Some(NONE),
+            },
+            ParamMeta {
+                name: "bufsize".to_string(),
+                kind: ParamKind::Positional,
+                default: Some(NONE),
+            },
+            ParamMeta {
+                name: "encoding".to_string(),
+                kind: ParamKind::Positional,
+                default: Some(NONE),
+            },
+            ParamMeta {
+                name: "errors".to_string(),
+                kind: ParamKind::Positional,
+                default: Some(NONE),
+            },
+        ],
+    );
+    value::function_set_full_entry(new, file_type_new_entry as *const () as usize);
+    let class = value::class_new_full(
+        "FileType".to_string(),
+        NONE,
+        vec![(
+            "__new__".to_string(),
+            new,
+            hydro_ir::MethodKind::Staticmethod,
+        )],
+        vec![(
+            "__module__".to_string(),
+            value::str_alloc("argparse".to_string()),
+        )],
+    );
+    let roots = crate::heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    crate::heap::release_roots(roots);
+    class
+}
+
+extern "C" fn file_type_new_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature is `(cls, mode, bufsize, encoding,
+    // errors)`.
+    let slots = unsafe { std::slice::from_raw_parts(argv, 5) };
+    file_type(&slots[1..])
+}
+
 /// `FileType(mode='r', bufsize=-1, encoding=None, errors=None)`.
 ///
 /// The result is a small marker namespace; `parse_args` opens the file with
 /// the recorded mode when the argument is converted.
 fn file_type(args: &[i64]) -> i64 {
+    warn_callsite(
+        "FileType is deprecated. Simply open files after parsing arguments.",
+        exc::PENDING_DEPRECATION_WARNING,
+    );
     let mode = match args.first().copied().unwrap_or(NONE) {
         NONE => "r".to_string(),
         value => match value::as_str(value) {
@@ -1147,9 +1272,24 @@ pub(crate) fn call_file_type_marker(value: i64, argc: usize, argv: *const i64) -
     let bufsize = get("__argparse_file_bufsize__", tagged_int(-1));
     let encoding = get("__argparse_file_encoding__", NONE);
     let errors = get("__argparse_file_errors__", NONE);
-    Some(crate::modules::io_open(&[
-        path, *mode, bufsize, encoding, errors, NONE, NONE, NONE,
-    ]))
+    Some(file_type_open(path, *mode, bufsize, encoding, errors))
+}
+
+/// Opens a parsed `FileType` argument through `builtins.open`, so
+/// `mock.patch('builtins.open')` (and a Python-level override) observes it.
+fn file_type_open(path: i64, mode: i64, bufsize: i64, encoding: i64, errors: i64) -> i64 {
+    let values = [path, mode, bufsize, encoding, errors];
+    let roots = crate::heap::root_values(&values);
+    let result = crate::modules::module_call(
+        b"builtins".as_ptr(),
+        8,
+        b"open".as_ptr(),
+        4,
+        values.len(),
+        values.as_ptr(),
+    );
+    crate::heap::release_roots(roots);
+    result
 }
 
 /// Resolves an `argparse` constant.
@@ -1157,8 +1297,14 @@ pub(crate) fn constant(name: &str) -> i64 {
     match name {
         "SUPPRESS" => text_value(SUPPRESS),
         // `argparse.REMAINDER` is the literal string `"..."`, not a sentinel
-        // object.
+        // object; the other nargs sentinels are the documented character
+        // spellings.
         "REMAINDER" => text_value("..."),
+        "PARSER" => text_value("A..."),
+        "ONE_OR_MORE" => text_value("+"),
+        "OPTIONAL" => text_value("?"),
+        "ZERO_OR_MORE" => text_value("*"),
+        "FileType" => file_type_class(),
         "ArgumentParser" => argument_parser_class(),
         "Namespace" => namespace_class(),
         "RawTextHelpFormatter"
@@ -1168,8 +1314,6 @@ pub(crate) fn constant(name: &str) -> i64 {
         | "HelpFormatter"
         | "BooleanOptionalAction" => cached_module_class(name),
         "Action" => action_class(),
-        // CPython's `PARSER` nargs sentinel.
-        "PARSER" => text_value("A..."),
         // `argparse._sys` is the `sys` module value (`mock.patch` rewrites
         // `argparse._sys.exit`).
         "_sys" => crate::modules::module_value_by_name("sys"),
@@ -1343,6 +1487,95 @@ extern "C" fn help_formatter_init_entry(argv: *const i64) -> i64 {
 // Module classes and private helpers
 // -------------------------------------------------------------------------
 
+/// Metaclass of `argparse.ArgumentError`.
+///
+/// CPython's `ArgumentError.__str__` renders `argument NAME: message`, but the
+/// runtime renders an exception payload's message directly (it cannot route
+/// `str()` through a Python `__str__` override). The metaclass `__call__`
+/// therefore builds the payload with CPython's rendered text and the original
+/// `args`, so `str(ArgumentError(None, 'x'))` is `'x'` and
+/// `str(ArgumentError(action, 'x'))` is `'argument FLAG: x'`.
+fn argument_error_metaclass() -> i64 {
+    const KEY: &str = "argparse.ArgumentErrorType";
+    if let Some(class) = globals::registry_get(KEY) {
+        return class;
+    }
+    let call = value::native_function_new("argparse", "ArgumentErrorType.__call__", usize::MAX);
+    value::function_set_signature(call, method_signature());
+    value::function_set_full_entry(call, argument_error_call_entry as *const () as usize);
+    // `ABCMeta` is built the same way: a class whose own base is the native
+    // `type` builtin spelling.
+    let type_builtin = value::builtin_function_new(hydro_ir::Builtin::Type);
+    let class = value::class_new_multi(
+        "ArgumentErrorType".to_string(),
+        vec![type_builtin],
+        NONE,
+        vec![("__call__".to_string(), call, hydro_ir::MethodKind::Normal)],
+        Vec::new(),
+    );
+    let roots = crate::heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    crate::heap::release_roots(roots);
+    class
+}
+
+extern "C" fn argument_error_call_entry(argv: *const i64) -> i64 {
+    // SAFETY: the metaclass `__call__` signature is `(cls, *args, **kwargs)`.
+    let class = unsafe { *argv };
+    let mut argument = NONE;
+    let mut message = NONE;
+    if let Some(items) = unsafe { value::as_list(*argv.add(1)) } {
+        argument = items.first().copied().unwrap_or(NONE);
+        message = items.get(1).copied().unwrap_or(NONE);
+    }
+    if let Some(pairs) = unsafe { value::as_dict(*argv.add(2)) } {
+        for (key, item) in pairs {
+            match value::as_str(*key) {
+                Some("argument") => argument = *item,
+                Some("message") => message = *item,
+                Some(other) => {
+                    return type_error(&format!(
+                        "ArgumentError() got an unexpected keyword argument '{other}'"
+                    ))
+                }
+                None => {}
+            }
+        }
+    }
+    make_argument_error(class, argument, message)
+}
+
+/// Builds the `ArgumentError` payload for `(argument, message)`.
+fn make_argument_error(class: i64, argument: i64, message: i64) -> i64 {
+    let message_text = match value::as_str(message) {
+        Some(text) => text.to_string(),
+        None => value::to_string(message),
+    };
+    let name = get_action_name(argument);
+    let name_text = value::as_str(name)
+        .filter(|name| !name.is_empty() && *name != SUPPRESS)
+        .map(str::to_string);
+    let rendered = match &name_text {
+        Some(name) => format!("argument {name}: {message_text}"),
+        None => message_text.clone(),
+    };
+    let argument_text = value::to_string(argument);
+    let plain = exc::exception_value(
+        exc::EXCEPTION,
+        &rendered,
+        vec![argument_text, message_text],
+    );
+    let Some(data) = value::exception_data(plain) else {
+        return plain;
+    };
+    let instance = value::exc_instance_new(class, data.clone());
+    let roots = crate::heap::root_values(&[instance, name, message]);
+    value::instance_setattr(instance, "argument_name".to_string(), name);
+    value::instance_setattr(instance, "message".to_string(), message);
+    crate::heap::release_roots(roots);
+    instance
+}
+
 /// `argparse.ArgumentError`: an `Exception` subclass carrying
 /// `argument_name` and `message`.
 pub(crate) fn argument_error_class() -> i64 {
@@ -1350,21 +1583,19 @@ pub(crate) fn argument_error_class() -> i64 {
     if let Some(class) = globals::registry_get(KEY) {
         return class;
     }
-    let init = value::native_function_new("argparse", "ArgumentError.__init__", 3);
-    value::function_set_full_entry(init, argument_error_init_entry as *const () as usize);
-    let str_fn = value::native_function_new("argparse", "ArgumentError.__str__", 1);
-    value::function_set_full_entry(str_fn, argument_error_str_entry as *const () as usize);
-    let class = value::class_new_full(
+    let metaclass = argument_error_metaclass();
+    if exc::pending() {
+        return NONE;
+    }
+    let class = value::class_new_multi(
         "ArgumentError".to_string(),
-        exc::exception_class(exc::EXCEPTION),
-        vec![
-            ("__init__".to_string(), init, hydro_ir::MethodKind::Normal),
-            ("__str__".to_string(), str_fn, hydro_ir::MethodKind::Normal),
-        ],
-        vec![
-            ("argument_name".to_string(), NONE),
-            ("message".to_string(), text_value("")),
-        ],
+        vec![exc::exception_class(exc::EXCEPTION)],
+        metaclass,
+        Vec::new(),
+        vec![(
+            "__module__".to_string(),
+            value::str_alloc("argparse".to_string()),
+        )],
     );
     let roots = crate::heap::root_values(std::slice::from_ref(&class));
     globals::registry_set(KEY, class);
@@ -1383,6 +1614,36 @@ fn action_class() -> i64 {
     let init = value::native_function_new("argparse", "Action.__init__", 12);
     let repr_fn = value::native_function_new("argparse", "Action.__repr__", 1);
     value::function_set_full_entry(repr_fn, action_repr_entry as *const () as usize);
+    // CPython's `Action.__call__` raises `NotImplementedError`; a subclass
+    // without an override reports exactly that when the action runs.
+    let call_fn = value::native_function_new("argparse", "Action.__call__", usize::MAX);
+    value::function_set_signature(
+        call_fn,
+        vec![
+            self_param(),
+            ParamMeta {
+                name: "parser".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            ParamMeta {
+                name: "namespace".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            ParamMeta {
+                name: "values".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            ParamMeta {
+                name: "option_string".to_string(),
+                kind: ParamKind::Positional,
+                default: Some(NONE),
+            },
+        ],
+    );
+    value::function_set_full_entry(call_fn, action_call_entry as *const () as usize);
     let mut params = Vec::with_capacity(12);
     let fields = [
         "self",
@@ -1415,6 +1676,7 @@ fn action_class() -> i64 {
     let methods = vec![
         ("__init__".to_string(), init, MethodKind::Normal),
         ("__repr__".to_string(), repr_fn, MethodKind::Normal),
+        ("__call__".to_string(), call_fn, MethodKind::Normal),
     ];
     let class = value::class_new_full(
         "Action".to_string(),
@@ -1453,6 +1715,13 @@ extern "C" fn action_init_entry(argv: *const i64) -> i64 {
         }
     }
     NONE
+}
+
+extern "C" fn action_call_entry(_argv: *const i64) -> i64 {
+    exc::raise_with_message(
+        exc::NOT_IMPLEMENTED_ERROR,
+        ".__call__() not implemented",
+    )
 }
 
 extern "C" fn action_repr_entry(argv: *const i64) -> i64 {
@@ -1507,6 +1776,7 @@ fn argparse_all_names() -> i64 {
         "ArgumentParser",
         "ArgumentError",
         "ArgumentTypeError",
+        "BooleanOptionalAction",
         "FileType",
         "HelpFormatter",
         "ArgumentDefaultsHelpFormatter",
@@ -1515,8 +1785,12 @@ fn argparse_all_names() -> i64 {
         "MetavarTypeHelpFormatter",
         "Namespace",
         "Action",
-        "BooleanOptionalAction",
+        "ONE_OR_MORE",
+        "OPTIONAL",
+        "PARSER",
+        "REMAINDER",
         "SUPPRESS",
+        "ZERO_OR_MORE",
     ];
     let values = names.iter().map(|name| text_value(name)).collect();
     let list = value::list_new(values);
@@ -1569,52 +1843,6 @@ pub(crate) fn get_action_name(argument: i64) -> i64 {
         }
     }
     NONE
-}
-
-extern "C" fn argument_error_init_entry(argv: *const i64) -> i64 {
-    // SAFETY: the constructor signature is `(self, argument, message)`.
-    argument_error_init(unsafe { std::slice::from_raw_parts(argv, 3) })
-}
-
-extern "C" fn argument_error_str_entry(argv: *const i64) -> i64 {
-    // SAFETY: `__str__` takes only `self`.
-    argument_error_str(unsafe { std::slice::from_raw_parts(argv, 1) })
-}
-
-/// `ArgumentError(argument, message)`.
-fn argument_error_init(args: &[i64]) -> i64 {
-    let Some(&instance) = args.first() else {
-        return type_error("ArgumentError.__init__() missing self");
-    };
-    let argument = args.get(1).copied().unwrap_or(NONE);
-    let message = args.get(2).copied().unwrap_or_else(|| text_value(""));
-    let name = get_action_name(argument);
-    let roots = crate::heap::root_values(&[instance, name, message]);
-    value::instance_setattr(instance, "argument_name".to_string(), name);
-    value::instance_setattr(instance, "message".to_string(), message);
-    crate::heap::release_roots(roots);
-    NONE
-}
-
-/// `ArgumentError.__str__`: `argument NAME: message`, or just the message
-/// when the argument has no display name.
-fn argument_error_str(args: &[i64]) -> i64 {
-    let Some(&instance) = args.first() else {
-        return text_value("");
-    };
-    let message = match try_action_attr(instance, "message") {
-        Some(message) => value::as_str(message)
-            .map(str::to_string)
-            .unwrap_or_else(|| value::to_string(message)),
-        None => String::new(),
-    };
-    let name = try_action_attr(instance, "argument_name")
-        .and_then(value::as_str)
-        .filter(|name| *name != SUPPRESS && !name.is_empty());
-    match name {
-        Some(name) => text_value(&format!("argument {name}: {message}")),
-        None => text_value(&message),
-    }
 }
 
 // -------------------------------------------------------------------------
@@ -1860,7 +2088,14 @@ fn default_prog() -> String {
 }
 
 fn add_help_action(state: &mut ArgParserState, default: i64) {
-    let prefix = state.prefix_chars.chars().next().unwrap_or('-');
+    // CPython prefers `-` for the help option even when it is not the first
+    // prefix character, and only falls back to the first one when `-` is not
+    // usable at all.
+    let prefix = if state.prefix_chars.contains('-') {
+        '-'
+    } else {
+        state.prefix_chars.chars().next().unwrap_or('-')
+    };
     let short = format!("{prefix}h");
     let long = format!("{prefix}{prefix}help");
     state.options.push(ArgSpec {
@@ -1881,6 +2116,8 @@ fn add_help_action(state: &mut ArgParserState, default: i64) {
         group: 0,
         deprecated: false,
         version: String::new(),
+        action_obj: NONE,
+        custom_action: NONE,
     });
 }
 
@@ -2137,20 +2374,36 @@ fn starts_with_prefix(text: &str, prefixes: &str) -> bool {
         .is_some_and(|first| prefixes.contains(first))
 }
 
-fn action_from_value(value: i64) -> Result<Option<ActionKind>, i64> {
+/// Whether a value can be called (`callable()`): the check CPython performs on
+/// `action` before instantiating it.
+fn is_callable(value: i64) -> bool {
+    value::as_function(value).is_some()
+        || value::as_class(value).is_some()
+        || value::as_ext_function(value).is_some()
+        || crate::modules::extension::ext_object_is_callable(value)
+        || value::as_instance(value)
+            .is_some_and(|state| value::class_lookup(state.class, "__call__").is_some())
+}
+
+/// Resolves `action=` to a built-in [`ActionKind`] or, for a user-defined or
+/// registered class, the class value that must be instantiated.
+fn action_from_value(
+    parser: i64,
+    value: i64,
+) -> Result<(Option<ActionKind>, i64), i64> {
     if value == NONE {
-        return Ok(None);
+        return Ok((None, NONE));
     }
-    let name = if let Some(text) = value::as_str(value) {
-        text.to_string()
-    } else if let Some(class) = value::class_display_name(value) {
-        class.to_string()
-    } else {
-        return Err(type_error(
-            "add_argument() action must be str or an Action class",
-        ));
+    let Some(name) = value::as_str(value) else {
+        if is_callable(value) {
+            return Ok((Some(ActionKind::Store), value));
+        }
+        return Err(value_error(&format!(
+            "unknown action {}",
+            value::repr(value)
+        )));
     };
-    let action = match name.as_str() {
+    let action = match name {
         "store" => ActionKind::Store,
         "store_true" => ActionKind::StoreTrue,
         "store_false" => ActionKind::StoreFalse,
@@ -2169,9 +2422,23 @@ fn action_from_value(value: i64) -> Result<Option<ActionKind>, i64> {
                 "add_argument() action='parsers' requires parser parameters",
             ))
         }
-        _ => return Err(value_error(&format!("unknown action '{name}'"))),
+        _ => {
+            // `parser.register('action', name, cls)` supplies custom actions.
+            let resolved = parser_ref(parser).and_then(|state| {
+                state
+                    .registered
+                    .iter()
+                    .rev()
+                    .find(|(kind, registered, _)| kind == "action" && registered == name)
+                    .map(|(_, _, item)| *item)
+            });
+            return match resolved {
+                Some(class) => Ok((Some(ActionKind::Store), class)),
+                None => Err(value_error(&format!("unknown action {name:?}"))),
+            };
+        }
     };
-    Ok(Some(action))
+    Ok((Some(action), NONE))
 }
 
 fn nargs_from_value(value: i64) -> Result<Nargs, i64> {
@@ -2195,7 +2462,7 @@ fn nargs_from_value(value: i64) -> Result<Nargs, i64> {
         "A..." => Ok(Nargs::Parser),
         other => match other.parse::<usize>() {
             Ok(count) => Ok(Nargs::Exact(count)),
-            Err(_) => Err(value_error(&format!("invalid nargs value '{other}'"))),
+            Err(_) => Err(value_error("invalid nargs value")),
         },
     }
 }
@@ -2319,6 +2586,7 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
     let mut default: Option<i64> = None;
     let mut required: Option<bool> = None;
     let mut action_value: Option<ActionKind> = None;
+    let mut custom_action_value = NONE;
     let mut help_text: Option<String> = None;
     let mut dest: Option<String> = None;
     let mut nargs: Option<Nargs> = None;
@@ -2352,20 +2620,24 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
                         value::repr(*argument)
                     ));
                 }
-                if let Some(function) = value::as_function(*argument) {
-                    if function.name == "FileType" {
-                        return type_error(
-                            "<class 'argparse.FileType'> is a FileType class object, \
-                             instance of it must be passed",
-                        );
-                    }
+                let file_type_value = (*argument == file_type_class())
+                    || value::as_function(*argument)
+                        .is_some_and(|function| function.name == "FileType");
+                if file_type_value {
+                    return type_error(
+                        "<class 'argparse.FileType'> is a FileType class object, \
+                         instance of it must be passed",
+                    );
                 }
                 type_fn = *argument;
             }
             "default" => default = Some(*argument),
             "required" => required = Some(value::truthy(*argument)),
-            "action" => match action_from_value(*argument) {
-                Ok(action) => action_value = action,
+            "action" => match action_from_value(parser, *argument) {
+                Ok((action, custom)) => {
+                    action_value = action;
+                    custom_action_value = custom;
+                }
                 Err(err) => return err,
             },
             "help" => match value::as_str(*argument) {
@@ -2620,7 +2892,7 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
         return value_error("mutually exclusive arguments must be optional");
     }
 
-    let spec = ArgSpec {
+    let mut spec = ArgSpec {
         flags,
         negative_flags,
         dest: derived_dest,
@@ -2638,7 +2910,29 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
         group,
         deprecated,
         version: version.unwrap_or_default(),
+        action_obj: NONE,
+        custom_action: NONE,
     };
+    // The action object is created before the conflict check, like CPython: a
+    // user constructor that raises (or a registered action class) runs here.
+    let action_obj = if custom_action_value != NONE {
+        match instantiate_custom_action(custom_action_value, &spec, keywords) {
+            Ok(instance) => instance,
+            Err(error) => return error,
+        }
+    } else {
+        action_instance(&spec)
+    };
+    if exc::pending() {
+        return NONE;
+    }
+    spec.action_obj = action_obj;
+    spec.custom_action = if custom_action_value != NONE {
+        action_obj
+    } else {
+        NONE
+    };
+    crate::heap::add_thread_root(action_obj);
 
     // Duplicate handling and insertion. Errors are raised after the guard is
     // dropped: raising allocates, and the guard holds the collector lock.
@@ -2717,7 +3011,53 @@ fn add_argument(parser: i64, args: &[i64], keywords: &[(String, i64)], group: us
             crate::heap::write_barrier_edge(parser_state_value(parser).unwrap_or(parser), item);
         }
     }
-    action_instance(&spec)
+    action_obj
+}
+
+/// Instantiates a user-defined/registered action class with CPython's
+/// `add_argument` keyword set (`option_strings`, `dest`, the caller's own
+/// keywords and `required=True` for positionals).
+fn instantiate_custom_action(
+    class: i64,
+    spec: &ArgSpec,
+    keywords: &[(String, i64)],
+) -> Result<i64, i64> {
+    let mut values = Vec::new();
+    for (name, item) in keywords {
+        if name == "action" || name == "dest" || name == "option_strings" {
+            continue;
+        }
+        values.push((name.clone(), *item));
+    }
+    let dest = text_value(&spec.dest);
+    let mut flags = Vec::with_capacity(spec.flags.len());
+    let roots_source: Vec<i64> = values.iter().map(|(_, item)| *item).collect();
+    let roots = crate::heap::root_values(&roots_source);
+    for flag in &spec.flags {
+        flags.push(text_value(flag));
+    }
+    let option_strings = value::list_new(flags);
+    let keep = crate::heap::root_values(&[dest, option_strings]);
+    values.push(("dest".to_string(), dest));
+    values.push(("option_strings".to_string(), option_strings));
+    if spec.positional && spec.required {
+        values.push(("required".to_string(), value::TRUE));
+    }
+    let mut pairs = Vec::with_capacity(values.len() * 2);
+    for (name, item) in &values {
+        pairs.push(text_value(name));
+        pairs.push(*item);
+    }
+    let pair_roots = crate::heap::root_values(&pairs);
+    let instance =
+        crate::builtins::call_kw(class, 0, std::ptr::null(), values.len(), pairs.as_ptr());
+    crate::heap::release_roots(pair_roots);
+    crate::heap::release_roots(keep);
+    crate::heap::release_roots(roots);
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Ok(instance)
 }
 
 /// Builds the `argparse.Action` instance `add_argument` returns.
@@ -3459,16 +3799,33 @@ fn python_stream(name: &str) -> i64 {
 /// Writes text through `sys.<name>` so `contextlib.redirect_*` and the
 /// unittest `StdIOBuffer` see argparse output instead of the process stream.
 fn write_stream(name: &str, text: &str) {
-    let stream = python_stream(name);
-    if stream != NONE {
-        let value = text_value(text);
-        let roots = crate::heap::root_values(std::slice::from_ref(&value));
-        crate::methods::call(stream, b"write".as_ptr(), 5, 1, &value as *const i64);
-        crate::heap::release_roots(roots);
-        if !exc::pending() {
+    let sys = crate::modules::module_value_by_name("sys");
+    if sys != NONE {
+        let write = |stream: i64| -> bool {
+            if stream == NONE {
+                return false;
+            }
+            let value = text_value(text);
+            let roots = crate::heap::root_values(std::slice::from_ref(&value));
+            crate::methods::call(stream, b"write".as_ptr(), 5, 1, &value as *const i64);
+            crate::heap::release_roots(roots);
+            if exc::pending() {
+                exc::clear();
+                return false;
+            }
+            true
+        };
+        let stream = python_stream(name);
+        if write(stream) {
             return;
         }
-        exc::clear();
+        // CPython's `_print_message` falls back to `sys.stderr` when the
+        // selected file is `None` (or not writable); a redirected `None`
+        // stdout must not leak to the process stream.
+        if name == "stdout" && write(python_stream("stderr")) {
+            return;
+        }
+        return;
     }
     if name == "stderr" {
         let mut stderr = std::io::stderr();
@@ -3481,18 +3838,22 @@ fn write_stream(name: &str, text: &str) {
     }
 }
 
-/// Reports a parse error: prints the usage block and raises
-/// `SystemExit(2)` (or the legacy exception in test mode).
-fn fail(_parser: i64, view: &View, tag: u32, message: &str) -> i64 {
+/// Reports a parse error through the parser's own `error` method, exactly like
+/// CPython's `parse_known_args` (`raise ArgumentError` → `self.error(str)`).
+/// A subclass override therefore observes the failure (the test suite's
+/// `ErrorRaisingArgumentParser` relies on it).
+fn fail(parser: i64, view: &View, tag: u32, message: &str) -> i64 {
     if view.test_mode {
         return exc::raise_with_message(tag, message);
     }
     if !view.exit_on_error {
         return raise_argument_error(NONE, message);
     }
-    print_usage_to_stderr(view);
-    write_stream("stderr", &format!("{}: error: {}\n", view.prog, message));
-    exc::raise_exit(tagged_int(2))
+    let text = text_value(message);
+    let roots = crate::heap::root_values(std::slice::from_ref(&text));
+    crate::methods::call(parser, b"error".as_ptr(), 5, 1, &text as *const i64);
+    crate::heap::release_roots(roots);
+    NONE
 }
 
 /// Raises `argparse.ArgumentError(argument, message)`; used for
@@ -3841,6 +4202,8 @@ struct Scan<'a> {
     terminator: Option<usize>,
     /// Option spellings/dests already warned about as deprecated.
     warned: Vec<String>,
+    /// Attributes written by a custom action's namespace during parsing.
+    custom_pairs: Vec<(String, i64)>,
 }
 
 impl<'a> Scan<'a> {
@@ -3876,7 +4239,20 @@ impl<'a> Scan<'a> {
         if let Some(pairs) = value::as_namespace(spec.type_fn) {
             if let Some((_, mode)) = pairs.iter().find(|(name, _)| name.as_str() == FILE_TYPE) {
                 let mode = *mode;
-                let opened = crate::modules::io_open(&[raw, mode]);
+                let get = |key: &str, fallback: i64| {
+                    pairs
+                        .iter()
+                        .find(|(name, _)| name.as_str() == key)
+                        .map(|(_, item)| *item)
+                        .unwrap_or(fallback)
+                };
+                let opened = file_type_open(
+                    raw,
+                    mode,
+                    get("__argparse_file_bufsize__", tagged_int(-1)),
+                    get("__argparse_file_encoding__", NONE),
+                    get("__argparse_file_errors__", NONE),
+                );
                 if exc::pending() {
                     let detail = pending_message();
                     exc::clear();
@@ -3992,6 +4368,42 @@ impl<'a> Scan<'a> {
         }
         self.seen[index] = true;
 
+        // A user-defined/registered action runs `__call__(parser, namespace,
+        // values, option_string)` and writes into the namespace it receives;
+        // those attributes are merged into the parse result afterwards.
+        if spec.custom_action != NONE {
+            let values = match self.converted_value(&spec, raw)? {
+                Some(value) => value,
+                None => spec.const_value,
+            };
+            self.root(values);
+            let namespace = namespace_instance(&[]);
+            let option = matched_flag.map_or(NONE, text_value);
+            let argv = [
+                self.parser,
+                namespace,
+                values,
+                option,
+            ];
+            let roots = crate::heap::root_values(&argv);
+            crate::methods::call(
+                spec.custom_action,
+                b"__call__".as_ptr(),
+                8,
+                argv.len(),
+                argv.as_ptr(),
+            );
+            crate::heap::release_roots(roots);
+            if exc::pending() {
+                return Err(NONE);
+            }
+            for (name, item) in namespace_attributes(namespace) {
+                self.root(item);
+                upsert(&mut self.custom_pairs, &name, item);
+            }
+            return Ok(());
+        }
+
         match spec.action {
             ActionKind::StoreTrue => {
                 self.values[index] = Some(value::TRUE);
@@ -4025,14 +4437,24 @@ impl<'a> Scan<'a> {
                     self.help_requested = true;
                     return Ok(());
                 }
-                exc::raise_exit(tagged_int(0));
-                return Err(NONE);
+                // CPython's `_HelpAction` calls `parser.exit()`, which routes
+                // through `_sys.exit` (patchable by `unittest.mock`).
+                exit_method(self.parser, &[], &[]);
+                if exc::pending() {
+                    return Err(NONE);
+                }
+                self.help_requested = true;
+                return Ok(());
             }
             ActionKind::Version => {
                 let text = spec.version.replace("%(prog)s", &self.view.prog);
                 write_stream("stdout", &format!("{text}\n"));
-                exc::raise_exit(tagged_int(0));
-                return Err(NONE);
+                exit_method(self.parser, &[], &[]);
+                if exc::pending() {
+                    return Err(NONE);
+                }
+                self.help_requested = true;
+                return Ok(());
             }
             ActionKind::Append | ActionKind::AppendConst => {
                 let item = if spec.action == ActionKind::AppendConst {
@@ -4298,7 +4720,12 @@ fn negative_number_allowed(view: &View) -> bool {
 }
 
 /// Expands `@file`-style tokens when `fromfile_prefix_chars` was configured.
-fn expand_fromfile(view: &View, tokens: &[i64], roots: i64) -> Result<Vec<i64>, i64> {
+fn expand_fromfile(
+    parser: i64,
+    view: &View,
+    tokens: &[i64],
+    roots: i64,
+) -> Result<Vec<i64>, i64> {
     let Some(chars) = &view.fromfile_prefix_chars else {
         return Ok(tokens.to_vec());
     };
@@ -4341,7 +4768,7 @@ fn expand_fromfile(view: &View, tokens: &[i64], roots: i64) -> Result<Vec<i64>, 
                     }
                     _ => format!("{path}: {error}"),
                 };
-                return Err(fail(NONE, view, RUNTIME_ERROR, &message));
+                return Err(fail(parser, view, RUNTIME_ERROR, &message));
             }
         }
     }
@@ -4359,7 +4786,7 @@ fn parse_tokens(
 ) -> Result<(Vec<(String, i64)>, Vec<i64>), i64> {
     // Re-root the caller's tokens so a collection during conversion keeps
     // them alive even when the caller's list is temporary.
-    let expanded = expand_fromfile(view, tokens, roots)?;
+    let expanded = expand_fromfile(parser, view, tokens, roots)?;
     for &token in expanded.iter() {
         root_value(roots, token);
     }
@@ -4389,6 +4816,7 @@ fn parse_tokens(
         child_pairs: Vec::new(),
         terminator: None,
         warned: Vec::new(),
+        custom_pairs: Vec::new(),
     };
 
     let positionals: Vec<usize> = view
@@ -4679,6 +5107,11 @@ fn parse_tokens(
             upsert(&mut pairs, &spec.dest, parsed);
             continue;
         }
+        if spec.custom_action != NONE && scan.seen[index] {
+            // The custom action wrote its own attribute(s); its default must
+            // not overwrite them (defaults are installed before actions run).
+            continue;
+        }
         // CPython only fills a default when the namespace does not already
         // carry an attribute of that name.
         if existing.contains(&spec.dest) {
@@ -4726,11 +5159,16 @@ fn parse_tokens(
         }
         pairs.push((name.clone(), *value));
     }
+    for (name, value) in &scan.custom_pairs {
+        upsert(&mut pairs, name, *value);
+    }
     for (name, value) in &scan.child_pairs {
         upsert(&mut pairs, name, *value);
     }
-    let mut extras = scan.extras;
-    extras.extend(intermixed_extras);
+    // CPython's intermixed pass keeps unknown options ahead of the leftover
+    // positionals, in their original relative order.
+    let mut extras = intermixed_extras;
+    extras.extend(scan.extras);
     Ok((pairs, extras))
 }
 
@@ -4756,6 +5194,7 @@ fn intermixed_tokens(
         child_pairs: Vec::new(),
         terminator: None,
         warned: Vec::new(),
+        custom_pairs: Vec::new(),
     };
     let mut option_tokens = Vec::new();
     let mut positional_tokens = Vec::new();
@@ -6251,7 +6690,12 @@ fn constant_marker(name: &str) -> Option<i64> {
         | "__all__"
         | "_sys"
         | "SUPPRESS"
-        | "REMAINDER" => Some(constant(name)),
+        | "REMAINDER"
+        | "PARSER"
+        | "ONE_OR_MORE"
+        | "OPTIONAL"
+        | "ZERO_OR_MORE"
+        | "FileType" => Some(constant(name)),
         _ => None,
     }
 }
@@ -6261,7 +6705,7 @@ fn constant_marker(name: &str) -> Option<i64> {
 /// and the class-method function values (`ArgumentParser.add_argument`,
 /// `Action.__call__`, ...).
 fn attribute(name: &str) -> Option<i64> {
-    if matches!(name, "ArgumentParser" | "Namespace") {
+    if matches!(name, "ArgumentParser" | "Namespace" | "FileType") {
         return Some(constant(name));
     }
     if name == "__file__" {

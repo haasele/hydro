@@ -145,6 +145,7 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
         || value::as_range(obj).is_some()
         || value::as_file(obj).is_some()
         || value::as_csv_reader(obj).is_some()
+        || value::as_template(obj).is_some()
         || generator
     {
         value::iter_new(obj)
@@ -491,6 +492,10 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     } else if value::as_csv_reader(target).is_some() {
         // The snapshot is native; a fresh list/dict is built per yielded row.
         crate::csv::reader_item(target)
+    } else if let Some(template) = value::as_template(target) {
+        // A template iterates its literal parts and interpolations in source
+        // order, skipping empty literal parts (CPython's template iterator).
+        crate::core::template::template_item(template, state.index)
     } else if value::as_instance(target).is_some() {
         // A wrapper around a user iterator delegates to its `__next__`, with
         // the same exhaustion/exception rules as the direct instance path.

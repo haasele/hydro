@@ -69,6 +69,44 @@ pub static _TESTINTERNALCAPI: ModuleSpec = ModuleSpec {
         f("DecodeLocaleEx", 1, 3, Type::Str),
         f("get_co_framesize", 1, 1, Type::Int),
         f("get_co_localskinds", 1, 1, Type::Dict),
+        f("new_instruction_sequence", 0, 0, Type::Any),
+        // The CPython compiler stages exist as names so callers that only
+        // exercise the instruction-sequence surface compile; invoking them
+        // raises `NotImplementedError` because Hydro has no CPython bytecode.
+        f("compiler_codegen", 3, 4, Type::Any),
+        f("optimize_cfg", 3, 3, Type::Any),
+        f("assemble_code_object", 3, 3, Type::Any),
+        f("get_getpath_codeobject", 0, 0, Type::Any),
+        f("code_returns_only_none", 1, 1, Type::Bool),
+        kw(
+            "get_code_var_counts",
+            1,
+            5,
+            Type::Dict,
+            &[
+                "code",
+                "globalnames",
+                "attrnames",
+                "globalsns",
+                "builtinsns",
+            ],
+        ),
+        kw(
+            "verify_stateless_code",
+            1,
+            4,
+            Type::None,
+            &["code", "globalnames", "globalsns", "builtinsns"],
+        ),
+        // `InstructionSequence` methods. The receiver is the first argument,
+        // exactly like CPython's C methods; the values are only reachable
+        // through `new_instruction_sequence()`.
+        f("InstructionSequence.addop", 7, 7, Type::None),
+        f("InstructionSequence.new_label", 1, 1, Type::Int),
+        f("InstructionSequence.use_label", 2, 2, Type::None),
+        f("InstructionSequence.add_nested", 2, 2, Type::None),
+        f("InstructionSequence.get_nested", 1, 1, Type::List),
+        f("InstructionSequence.get_instructions", 1, 1, Type::List),
     ],
     constants: &[
         c("SIZEOF_PYGC_HEAD", Type::Int),

@@ -400,7 +400,14 @@ pub(crate) fn inplace_binop(op: u32, a: i64, b: i64) -> i64 {
             }
         }
     }
-    binop(op, a, b)
+    // `@=` falls back to the binary protocol (`__matmul__`/`__rmatmul__`),
+    // not a second `__imatmul__` attempt.
+    let fallback = if op == OP_MATMUL_INPLACE {
+        OP_MATMUL
+    } else {
+        op
+    };
+    binop(fallback, a, b)
 }
 
 /// In-place method name for a `hydro_binop` operator code.
@@ -418,7 +425,7 @@ fn inplace_dunder_name(op: u32) -> Option<&'static str> {
         OP_BIT_XOR => "__ixor__",
         OP_SHL => "__ilshift__",
         OP_SHR => "__irshift__",
-        OP_MATMUL | OP_MATMUL_INPLACE => "__imatmul__",
+        OP_MATMUL_INPLACE => "__imatmul__",
         _ => return None,
     })
 }
@@ -565,6 +572,20 @@ fn bitwise(op: u32, a: i64, b: i64) -> i64 {
         OP_BIT_OR => "|",
         _ => "^",
     };
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        let (dunder, reflected) = match op {
+            OP_BIT_AND => ("__and__", "__rand__"),
+            OP_BIT_OR => ("__or__", "__ror__"),
+            _ => ("__xor__", "__rxor__"),
+        };
+        if let Some(result) = instance_dunder_binop(a, b, dunder, reflected) {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error(symbol, a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_bitwise(op, a, b);
     }
@@ -592,6 +613,20 @@ fn bitwise(op: u32, a: i64, b: i64) -> i64 {
 /// arithmetic shift for arbitrarily large counts.
 fn shift(a: i64, b: i64, left: bool) -> i64 {
     let symbol = if left { "<<" } else { ">>" };
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        let (dunder, reflected) = if left {
+            ("__lshift__", "__rlshift__")
+        } else {
+            ("__rshift__", "__rrshift__")
+        };
+        if let Some(result) = instance_dunder_binop(a, b, dunder, reflected) {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error(symbol, a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_shift(a, b, left);
     }
@@ -948,6 +983,15 @@ pub(crate) fn add(a: i64, b: i64) -> i64 {
             _ => return overflow(),
         }
     }
+    // PEP 750: `Template + Template` merges the touching literal parts and
+    // concatenates the interpolations; one template and one non-template is
+    // a `TypeError` with CPython's wording.
+    if let (Some(left), Some(right)) = (value::as_template(a), value::as_template(b)) {
+        return crate::core::template::concat(left, right);
+    }
+    if let Some(raised) = crate::core::template::concat_mismatch(a, b) {
+        return raised;
+    }
     arithmetic_type_error("+", a, b)
 }
 
@@ -1014,6 +1058,15 @@ fn repeat_count(v: i64) -> Option<i64> {
 }
 
 fn mul(a: i64, b: i64) -> i64 {
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__mul__", "__rmul__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("*", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if let Some(((ar, ai), (br, bi))) = complex_operands(a, b) {
         return builtins::build_complex(ar * br - ai * bi, ar * bi + ai * br);
     }
@@ -1189,6 +1242,15 @@ fn repeat_tuple(items: &[i64], n: i64) -> i64 {
 }
 
 fn div(a: i64, b: i64) -> i64 {
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__truediv__", "__rtruediv__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("/", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if let Some(result) = complex_divide(a, b) {
         return result;
     }
@@ -1206,6 +1268,15 @@ fn div(a: i64, b: i64) -> i64 {
 }
 
 fn floor_div(a: i64, b: i64) -> i64 {
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__floordiv__", "__rfloordiv__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("//", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_floor_div(a, b);
     }
@@ -1242,6 +1313,15 @@ fn floor_div(a: i64, b: i64) -> i64 {
 }
 
 fn modulo(a: i64, b: i64) -> i64 {
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__mod__", "__rmod__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("%", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_modulo(a, b);
     }
@@ -1280,6 +1360,15 @@ fn modulo(a: i64, b: i64) -> i64 {
 }
 
 fn pow(a: i64, b: i64) -> i64 {
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__pow__", "__rpow__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("**", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if let Some(result) = complex_pow(a, b) {
         return result;
     }
@@ -2516,6 +2605,104 @@ mod tests {
         assert_eq!(binop(OP_EQ, derived_value, base_value), TRUE);
         // `Base() < Derived()` asks `Derived.__gt__` first.
         assert_eq!(binop(OP_LT, base_value, derived_value), TRUE);
+    }
+
+    /// The dynamic operators dispatch user dunders (`__mul__`, `__truediv__`,
+    /// `__floordiv__`, `__mod__`, `__pow__`, bitwise and shifts), not only
+    /// `+`/`-`/`@`.
+    #[test]
+    fn arithmetic_and_bitwise_dunders_dispatch() {
+        extern "C" fn return_first(argv: *const i64) -> i64 {
+            // SAFETY: the runtime passes a two-value argument vector.
+            unsafe { *argv }
+        }
+        exc::init();
+        let names = [
+            "__imul__",
+            "__mul__",
+            "__rmul__",
+            "__itruediv__",
+            "__truediv__",
+            "__rtruediv__",
+            "__ifloordiv__",
+            "__floordiv__",
+            "__rfloordiv__",
+            "__imod__",
+            "__mod__",
+            "__rmod__",
+            "__ipow__",
+            "__pow__",
+            "__rpow__",
+            "__iand__",
+            "__and__",
+            "__rand__",
+            "__ior__",
+            "__or__",
+            "__ror__",
+            "__ixor__",
+            "__xor__",
+            "__rxor__",
+            "__ilshift__",
+            "__lshift__",
+            "__rlshift__",
+            "__irshift__",
+            "__rshift__",
+            "__rrshift__",
+        ];
+        let methods: Vec<(String, i64)> = names
+            .iter()
+            .map(|name| (name.to_string(), method(return_first, name)))
+            .collect();
+        let class = value::class_new("Ops".to_string(), NONE, methods);
+        let instance = value::instance_new(class);
+        let one = int(1);
+
+        for op in [
+            OP_MUL,
+            OP_DIV,
+            OP_FLOOR_DIV,
+            OP_MOD,
+            OP_POW,
+            OP_BIT_AND,
+            OP_BIT_OR,
+            OP_BIT_XOR,
+            OP_SHL,
+            OP_SHR,
+        ] {
+            assert_eq!(binop(op, instance, one), instance, "binary op {op}");
+            assert_eq!(binop(op, one, instance), instance, "reflected op {op}");
+            assert_eq!(
+                inplace_binop(op, instance, one),
+                instance,
+                "in-place op {op}"
+            );
+            assert!(!exc::pending(), "{}", pending_message());
+        }
+    }
+
+    /// `__imul__` returning `NotImplemented` falls back to the binary
+    /// operator, exactly like CPython's in-place protocol.
+    #[test]
+    fn inplace_not_implemented_falls_back_to_binary() {
+        extern "C" fn not_implemented(_argv: *const i64) -> i64 {
+            value::NOT_IMPLEMENTED
+        }
+        extern "C" fn return_first(argv: *const i64) -> i64 {
+            // SAFETY: the runtime passes a two-value argument vector.
+            unsafe { *argv }
+        }
+        exc::init();
+        let class = value::class_new(
+            "Fallback".to_string(),
+            NONE,
+            vec![
+                ("__imul__".to_string(), method(not_implemented, "__imul__")),
+                ("__mul__".to_string(), method(return_first, "__mul__")),
+            ],
+        );
+        let instance = value::instance_new(class);
+        assert_eq!(inplace_binop(OP_MUL, instance, int(2)), instance);
+        assert!(!exc::pending(), "{}", pending_message());
     }
 
     /// `__eq__ = None` is still invoked by the slot wrapper, so the operator

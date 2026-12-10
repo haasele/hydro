@@ -26,6 +26,7 @@ use crate::ast;
 use crate::lexer::{LexicalError, LexicalErrorType};
 use crate::string::FStringErrorType;
 use crate::text_size::{TextRange, TextSize};
+use crate::token::Tok;
 
 use ast::fold::Fold;
 
@@ -47,17 +48,20 @@ pub enum TemplateErrorType {
     MixedConcatenation,
     /// Only string literals may appear in a literal concatenation group.
     UnexpectedToken,
+    /// A replacement-field syntax error with CPython's exact wording.
+    Message(String),
 }
 
 impl std::fmt::Display for TemplateErrorType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MixedConcatenation => f.write_str(
-                "cannot concatenate a template string with a non-template string literal",
-            ),
+            Self::MixedConcatenation => {
+                f.write_str("cannot mix t-string literals with string or bytes literals")
+            }
             Self::UnexpectedToken => {
                 f.write_str("unexpected token in template string literal group")
             }
+            Self::Message(message) => f.write_str(message),
         }
     }
 }
@@ -189,7 +193,11 @@ pub fn is_template_placeholder(id: &str) -> bool {
 
 /// Recursively collect and parse every template literal referenced by the
 /// placeholders in `module`.
-pub(crate) fn resolve_module(source: &str, module: ast::Mod) -> Result<ParsedModule, LexicalError> {
+///
+/// Public so the runtime `exec`/`eval` compiler, which interprets the AST
+/// directly instead of lowering it, can resolve placeholders with the same
+/// parser the ahead-of-time frontend uses.
+pub fn resolve_module(source: &str, module: ast::Mod) -> Result<ParsedModule, LexicalError> {
     let mut collector = PlaceholderCollector::default();
     let module = match <PlaceholderCollector as Fold<TextRange>>::fold_mod(&mut collector, module) {
         Ok(module) => module,
@@ -257,9 +265,19 @@ fn resolve_template(
         });
     }
 
+    // CPython gives template replacement fields their own diagnostics, which
+    // differ from the f-string wording in several places (`{x;y}` is not a
+    // generic expression error). Validate the raw literal bodies first so a
+    // template error is reported with the exact `t-string:` message.
+    validate_template_group(source, range)?;
+
     let mut template = crate::string::parse_template_group(source, range)?;
     let mut nested = Vec::new();
     for interpolation in &mut template.interpolations {
+        // The interpolation expression is the *source text* of the expression.
+        // CPython reconstructs it without comments (keeping the newline that
+        // ended each one); the parser keeps the raw text for f-strings.
+        interpolation.expression = strip_expression_comments(&interpolation.expression);
         let value = std::mem::replace(&mut *interpolation.value, dummy_expr());
         *interpolation.value = resolve_expr(source, value, depth + 1, &mut nested)?;
         if let Some(spec) = interpolation.format_spec.take() {
@@ -276,6 +294,343 @@ fn resolve_template(
     resolved.push(template);
     resolved.extend(nested);
     Ok(resolved)
+}
+
+/// Validate the replacement fields of every template literal in the group at
+/// `range` with CPython's `t-string:` diagnostics.
+///
+/// The f-string parser reports a different vocabulary for several constructs
+/// (`t'{x;y}'` is not a generic expression error), so templates are checked
+/// first and report CPython's exact wording.
+fn validate_template_group(source: &str, range: TextRange) -> Result<(), LexicalError> {
+    let slice = source
+        .get(range.start().to_usize()..range.end().to_usize())
+        .ok_or(LexicalError {
+            error: LexicalErrorType::TemplateError(TemplateErrorType::UnexpectedToken),
+            location: range.start(),
+        })?;
+    for result in crate::lexer::lex_starts_at(slice, crate::Mode::Expression, range.start()) {
+        let (token, token_range) = result?;
+        let Tok::String { value, kind, .. } = token else {
+            continue;
+        };
+        if !kind.is_any_tstring() {
+            continue;
+        }
+        if let Some(message) = validate_template_body(&value, kind.is_raw()) {
+            return Err(LexicalError {
+                error: LexicalErrorType::TemplateError(TemplateErrorType::Message(message)),
+                location: token_range.start(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn template_whitespace(character: char) -> bool {
+    matches!(character, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+}
+
+fn template_identifier_start(character: char) -> bool {
+    character == '_' || character.is_alphabetic()
+}
+
+fn template_identifier_continue(character: char) -> bool {
+    character == '_' || character.is_alphanumeric()
+}
+
+/// Scan one template literal body, validating its replacement fields.
+fn validate_template_body(body: &str, raw: bool) -> Option<String> {
+    let chars: Vec<char> = body.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '{' => {
+                if chars.get(index + 1) == Some(&'{') {
+                    index += 2;
+                    continue;
+                }
+                match validate_template_field(&chars, index + 1) {
+                    Ok(next) => index = next,
+                    Err(message) => return Some(message),
+                }
+            }
+            '}' => {
+                if chars.get(index + 1) == Some(&'}') {
+                    index += 2;
+                    continue;
+                }
+                return Some("single '}' is not allowed".to_string());
+            }
+            '\\' if !raw => index = (index + 2).min(chars.len()),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Validate one replacement field; `index` points just past its `{`.
+///
+/// Returns the index just past the closing `}`. This mirrors CPython's
+/// `tstring_replacement_field` grammar: an expression, then an optional `=`
+/// debug marker, then an optional `!` conversion and `:` format spec, then
+/// `}`.
+fn validate_template_field(chars: &[char], mut index: usize) -> Result<usize, String> {
+    while index < chars.len() && template_whitespace(chars[index]) {
+        index += 1;
+    }
+    match chars.get(index) {
+        None => return Ok(index),
+        Some('}') => return Err("valid expression required before '}'".to_string()),
+        Some('=') => return Err("valid expression required before '='".to_string()),
+        Some('!') => return Err("valid expression required before '!'".to_string()),
+        Some(':') => return Err("valid expression required before ':'".to_string()),
+        Some(_) => {}
+    }
+
+    let mut expression = String::new();
+    let mut has_content = false;
+    let mut depth = 0usize;
+    while index < chars.len() {
+        let character = chars[index];
+        match character {
+            '\'' | '"' => {
+                index = skip_expression_string(chars, index);
+                // A string literal is expression content; a placeholder keeps
+                // the trailing-operator check from looking inside it.
+                expression.push('0');
+                has_content = true;
+            }
+            '#' => {
+                index += 1;
+                while index < chars.len() {
+                    let next = chars[index];
+                    index += 1;
+                    if next == '\n' {
+                        break;
+                    }
+                }
+                expression.push(' ');
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                expression.push(character);
+                has_content = true;
+                index += 1;
+            }
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                expression.push(character);
+                has_content = true;
+                index += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                expression.push(character);
+                has_content = true;
+                index += 1;
+            }
+            '}' => {
+                if !has_content {
+                    return Err("valid expression required before '}'".to_string());
+                }
+                if ends_with_operator(&expression) {
+                    return Err("expecting '=', or '!', or ':', or '}'".to_string());
+                }
+                return Ok(index + 1);
+            }
+            ';' if depth == 0 => {
+                if !has_content {
+                    return Err("expecting a valid expression after '{'".to_string());
+                }
+                return Err("expecting '=', or '!', or ':', or '}'".to_string());
+            }
+            ':' if depth == 0 => {
+                if is_lambda_expression(&expression) {
+                    return Err(
+                        "lambda expressions are not allowed without parentheses".to_string()
+                    );
+                }
+                return validate_template_spec(chars, index + 1);
+            }
+            '!' if depth == 0 && chars.get(index + 1) != Some(&'=') => {
+                return validate_template_conversion(chars, index + 1);
+            }
+            '=' if depth == 0
+                && chars.get(index + 1) != Some(&'=')
+                && !ends_with_operator(&expression)
+                && !is_lambda_expression(&expression) =>
+            {
+                return validate_template_debug(chars, index + 1);
+            }
+            _ => {
+                expression.push(character);
+                has_content = true;
+                index += 1;
+            }
+        }
+    }
+    // Unterminated field: the scanner reports the dedicated message.
+    Ok(index)
+}
+
+/// Validate the debug text after `=` (whitespace, line continuations and
+/// comments), then the optional conversion or format spec.
+fn validate_template_debug(chars: &[char], mut index: usize) -> Result<usize, String> {
+    loop {
+        if index >= chars.len() {
+            return Ok(index);
+        }
+        let character = chars[index];
+        if template_whitespace(character) {
+            index += 1;
+        } else if character == '\\' {
+            index = (index + 2).min(chars.len());
+        } else if character == '#' {
+            index += 1;
+            while index < chars.len() {
+                let next = chars[index];
+                index += 1;
+                if next == '\n' {
+                    break;
+                }
+            }
+        } else if character == '!' {
+            return validate_template_conversion(chars, index + 1);
+        } else if character == ':' {
+            return validate_template_spec(chars, index + 1);
+        } else if character == '}' {
+            return Ok(index + 1);
+        } else {
+            return Err("expecting '!', or ':', or '}'".to_string());
+        }
+    }
+}
+
+/// Validate a conversion (`!` already consumed) and what follows it.
+fn validate_template_conversion(chars: &[char], index: usize) -> Result<usize, String> {
+    let mut cursor = index;
+    if cursor < chars.len() && template_identifier_start(chars[cursor]) {
+        let start = cursor;
+        while cursor < chars.len() && template_identifier_continue(chars[cursor]) {
+            cursor += 1;
+        }
+        let name: String = chars[start..cursor].iter().collect();
+        if !matches!(name.as_str(), "s" | "r" | "a") {
+            return Err(format!(
+                "invalid conversion character '{name}': expected 's', 'r', or 'a'"
+            ));
+        }
+    } else {
+        let mut lookahead = cursor;
+        while lookahead < chars.len() && template_whitespace(chars[lookahead]) {
+            lookahead += 1;
+        }
+        if lookahead > cursor
+            && lookahead < chars.len()
+            && template_identifier_start(chars[lookahead])
+        {
+            return Err("conversion type must come right after the exclamation mark".to_string());
+        }
+        return Err(match chars.get(cursor) {
+            Some(':' | '}') | None => "missing conversion character".to_string(),
+            _ => "invalid conversion character".to_string(),
+        });
+    }
+    while cursor < chars.len() && template_whitespace(chars[cursor]) {
+        cursor += 1;
+    }
+    match chars.get(cursor) {
+        Some('}') => Ok(cursor + 1),
+        Some(':') => validate_template_spec(chars, cursor + 1),
+        _ => Err("expecting ':' or '}'".to_string()),
+    }
+}
+
+/// Validate a format spec, recursing into its nested replacement fields.
+fn validate_template_spec(chars: &[char], mut index: usize) -> Result<usize, String> {
+    loop {
+        match chars.get(index) {
+            None => return Err("expecting '}', or format specs".to_string()),
+            Some('}') => return Ok(index + 1),
+            Some('{') => index = validate_template_field(chars, index + 1)?,
+            Some(_) => index += 1,
+        }
+    }
+}
+
+fn ends_with_operator(expression: &str) -> bool {
+    matches!(
+        expression.trim_end().chars().next_back(),
+        Some('+' | '-' | '*' | '/' | '%' | '@' | '&' | '|' | '^' | '~' | '<' | '>' | '=' | '!')
+    )
+}
+
+fn is_lambda_expression(expression: &str) -> bool {
+    let trimmed = expression.trim();
+    match trimmed.strip_prefix("lambda") {
+        Some(rest) => rest.is_empty() || rest.chars().next().is_some_and(template_whitespace),
+        None => false,
+    }
+}
+
+/// Index just past the string literal that starts at `index`.
+fn skip_expression_string(chars: &[char], mut index: usize) -> usize {
+    let quote = chars[index];
+    let triple = chars.get(index + 1) == Some(&quote) && chars.get(index + 2) == Some(&quote);
+    index += if triple { 3 } else { 1 };
+    while index < chars.len() {
+        let character = chars[index];
+        if character == '\\' {
+            index = (index + 2).min(chars.len());
+            continue;
+        }
+        if character == quote {
+            if triple {
+                if chars.get(index + 1) == Some(&quote) && chars.get(index + 2) == Some(&quote) {
+                    return index + 3;
+                }
+            } else {
+                return index + 1;
+            }
+        }
+        index += 1;
+    }
+    index
+}
+
+/// CPython's `Interpolation.expression` drops comments, keeping the newline
+/// that terminated each one; all other source text is preserved verbatim.
+fn strip_expression_comments(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let character = chars[index];
+        match character {
+            '\'' | '"' => {
+                let end = skip_expression_string(&chars, index);
+                out.extend(chars[index..end].iter());
+                index = end;
+            }
+            '#' => {
+                index += 1;
+                while index < chars.len() {
+                    let next = chars[index];
+                    index += 1;
+                    if next == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            _ => {
+                out.push(character);
+                index += 1;
+            }
+        }
+    }
+    out
 }
 
 fn resolve_expr(
@@ -295,4 +650,68 @@ fn resolve_expr(
         resolved.extend(resolve_template(source, range, depth)?);
     }
     Ok(expr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body_error(body: &str) -> Option<String> {
+        validate_template_body(body, false)
+    }
+
+    #[test]
+    fn field_syntax_uses_cpython_tstring_messages() {
+        for (body, expected) in [
+            ("}", "single '}' is not allowed"),
+            ("{}", "valid expression required before '}'"),
+            ("{=x}", "valid expression required before '='"),
+            ("{!x}", "valid expression required before '!'"),
+            ("{:x}", "valid expression required before ':'"),
+            ("{x;y}", "expecting '=', or '!', or ':', or '}'"),
+            ("{x==}", "expecting '=', or '!', or ':', or '}'"),
+            ("{x=y}", "expecting '!', or ':', or '}'"),
+            ("{x!s!}", "expecting ':' or '}'"),
+            ("{x!}", "missing conversion character"),
+            ("{x=!}", "missing conversion character"),
+            (
+                "{x!z}",
+                "invalid conversion character 'z': expected 's', 'r', or 'a'",
+            ),
+            (
+                "{lambda:1}",
+                "lambda expressions are not allowed without parentheses",
+            ),
+            ("{x:{;}}", "expecting a valid expression after '{'"),
+            ("{x:{a;b}}", "expecting '=', or '!', or ':', or '}'"),
+        ] {
+            assert_eq!(body_error(body).as_deref(), Some(expected), "{body}");
+        }
+    }
+
+    #[test]
+    fn valid_template_fields_are_not_rejected() {
+        for body in [
+            "a{b}{c}d",
+            "{x!r:>{w}}",
+            "{a!=b:>10}",
+            "{x:}",
+            "{x!s:3}",
+            "{value = }",
+            "{value =\\\n}",
+            "{data['name']}",
+            "{f\"{x}\"}",
+            "{(\n  1,  # comment\n  \"\\\"#\"\n)}",
+        ] {
+            assert_eq!(body_error(body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn interpolation_expression_drops_comments() {
+        let source = "t = t'''{(\n            1,  # Force lexer metadata reconstruction.\n            \"\\\"#\")}'''";
+        let parsed = crate::parse_module_with_templates(source, "<test>").expect("parse");
+        let expression = &parsed.templates[0].interpolations[0].expression;
+        assert_eq!(expression, "(\n            1,  \n            \"\\\"#\")");
+    }
 }

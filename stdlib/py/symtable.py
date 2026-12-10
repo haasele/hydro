@@ -2,8 +2,8 @@
 #
 # The public wrapper is the CPython 3.14 API.  It consumes the raw table
 # hierarchy produced by Hydro's pure-Python ``_symtable`` scanner instead of
-# CPython's parser-backed builtin.  The only adaptation is the memo cache in
-# ``SymbolTableFactory`` (a plain identity-keyed dict rather than a
+# CPython's parser-backed builtin.  The adaptations are the memo cache in
+# ``SymbolTableFactory`` (a plain dict instead of a
 # ``weakref.WeakValueDictionary``, which Hydro does not provide) and an
 # explicit flag-name table instead of inspecting ``globals()``.
 # Copyright (c) 2001 Python Software Foundation; All Rights Reserved.
@@ -39,6 +39,15 @@ def symtable(code, filename, compile_type):
 
 
 class SymbolTableFactory:
+    """Create (and memoise) the public wrapper for a raw symbol-table block.
+
+    CPython memoises wrappers in a ``WeakValueDictionary`` keyed by
+    ``(table, filename)`` so every lookup of one block returns the same
+    ``SymbolTable`` object.  Hydro uses a plain dict with the same key: the
+    observable identity is identical; the only difference is that the entry
+    keeps the block and its wrapper alive for the process lifetime.
+    """
+
     def __init__(self):
         self._memo = {}
 
@@ -50,8 +59,8 @@ class SymbolTableFactory:
         return SymbolTable(table, filename)
 
     def __call__(self, table, filename):
-        key = (table.id, filename)
-        obj = self._memo.get(key, None)
+        key = (table, filename)
+        obj = self._memo.get(key)
         if obj is None:
             obj = self.new(table, filename)
             self._memo[key] = obj
@@ -461,11 +470,14 @@ def main(args):
     def print_symbols(table, level=0):
         indent = '    ' * level
         nested = "nested " if table.is_nested() else ""
-        if table.get_type() == 'module':
+        # `.value` is the plain string member: formatting a ``str`` subclass
+        # instance is not reliable across every runtime.
+        kind = table.get_type().value
+        if kind == 'module':
             what = f'from file {table._filename!r}'
         else:
             what = f'{table.get_name()!r}'
-        print(f'{indent}symbol table for {nested}{table.get_type()} {what}:')
+        print(f'{indent}symbol table for {nested}{kind} {what}:')
         for ident in table.get_identifiers():
             symbol = table.lookup(ident)
             flags = ', '.join(symbol._flags_str()).lower()

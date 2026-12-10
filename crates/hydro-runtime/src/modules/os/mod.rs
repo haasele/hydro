@@ -3695,7 +3695,38 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                     value::tuple_new(vec![reaped, status])
                 }
                 Err(message) => {
-                    exc::raise_with_message(RUNTIME_ERROR, &format!("waitpid: {message}"))
+                    // CPython raises the errno-carrying `OSError` subclass
+                    // (for `ECHILD`: `ChildProcessError`). Recover the errno
+                    // from the platform message so `except OSError` and the
+                    // errno attribute behave like CPython.
+                    let errno = message
+                        .rsplit_once("(os error ")
+                        .and_then(|(_, tail)| tail.strip_suffix(')'))
+                        .and_then(|number| number.parse::<i32>().ok());
+                    match errno {
+                        Some(errno) => {
+                            let errno_value = encode_int(i64::from(errno));
+                            // SAFETY: `strerror` returns a NUL-terminated string
+                            // for every errno value.
+                            let text = unsafe {
+                                std::ffi::CStr::from_ptr(libc::strerror(errno))
+                            }
+                            .to_string_lossy()
+                            .into_owned();
+                            let text_value = value::str_alloc(text);
+                            let roots = crate::heap::root_values(&[errno_value, text_value]);
+                            let result = exc::os_error_from_call(
+                                OS_ERROR,
+                                &[errno_value, text_value],
+                                &[],
+                            );
+                            crate::heap::release_roots(roots);
+                            result
+                        }
+                        None => {
+                            exc::raise_with_message(RUNTIME_ERROR, &format!("waitpid: {message}"))
+                        }
+                    }
                 }
             }
         }

@@ -19,9 +19,27 @@ use rustpython_parser_core::{
     text_size::{TextLen, TextSize},
     ConversionFlag,
 };
+use unic_ucd_ident::{is_xid_continue, is_xid_start};
 
 // unicode_name2 does not expose `MAX_NAME_LENGTH`, so we replicate that constant here, fix #3798
 const MAX_UNICODE_NAME: usize = 88;
+
+/// Whitespace the f-string tokenizer skips between the tokens of a
+/// replacement field. Mirrors the characters CPython's source tokenizer
+/// treats as whitespace.
+fn field_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
+}
+
+/// Whether `c` can start a Python identifier (a conversion `NAME` token).
+fn identifier_start(c: char) -> bool {
+    matches!(c, 'a'..='z' | 'A'..='Z' | '_') || is_xid_start(c)
+}
+
+/// Whether `c` can continue a Python identifier.
+fn identifier_continue(c: char) -> bool {
+    matches!(c, 'a'..='z' | 'A'..='Z' | '_' | '0'..='9') || is_xid_continue(c)
+}
 
 struct Field {
     expression: String,
@@ -202,6 +220,59 @@ impl<'a> StringParser<'a> {
         }
     }
 
+    /// Parse the conversion flag of a replacement field, after its `!`.
+    ///
+    /// CPython tokenizes the flag as a `NAME` token (Grammar/python.gram's
+    /// `fstring_conversion: "!" conv=NAME`) and then validates it in
+    /// `_PyPegen_check_fstring_conversion`, so this scans an identifier rather
+    /// than a single character: `f'{3!ss}'` reports `'ss'`, not a stray `s`.
+    fn parse_conversion_flag(&mut self) -> Result<ConversionFlag, LexicalError> {
+        use FStringErrorType::*;
+        let location = self.get_pos();
+
+        if let Some(c) = self.peek().copied() {
+            if identifier_start(c) {
+                let mut name = String::new();
+                while let Some(c) = self.peek().copied().filter(|c| identifier_continue(*c)) {
+                    name.push(c);
+                    self.next_char();
+                }
+                return match name.as_str() {
+                    "s" => Ok(ConversionFlag::Str),
+                    "r" => Ok(ConversionFlag::Repr),
+                    "a" => Ok(ConversionFlag::Ascii),
+                    _ => Err(FStringError::new(InvalidConversionCharacter(name), location).into()),
+                };
+            }
+
+            // No NAME token follows the `!`. CPython distinguishes a missing
+            // conversion (`!}` / `!:`) from one that is merely separated from
+            // its `!` by whitespace (`! s`).
+            while self.peek().copied().is_some_and(field_whitespace) {
+                self.next_char();
+            }
+            let error = match self.peek() {
+                Some(c) if identifier_start(*c) => ConversionNotAdjacent,
+                Some(':' | '}') | None => MissingConversionCharacter,
+                Some(_) => InvalidConversionFlag,
+            };
+            return Err(FStringError::new(error, location).into());
+        }
+
+        Err(FStringError::new(UnclosedLbrace, location).into())
+    }
+
+    /// Skip whitespace following a conversion flag.
+    ///
+    /// The tokenizer runs before the parser, so whitespace between the
+    /// conversion `NAME` and the format spec / closing brace is insignificant
+    /// (`f"{3!s  }"`).
+    fn skip_field_whitespace(&mut self) {
+        while self.peek().copied().is_some_and(field_whitespace) {
+            self.next_char();
+        }
+    }
+
     fn parse_field(&mut self, nested: u8) -> Result<Field, LexicalError> {
         use FStringErrorType::*;
 
@@ -231,26 +302,24 @@ impl<'a> StringParser<'a> {
                 }
                 '!' if delimiters.is_empty() && self.peek() != Some(&'=') => {
                     if expression.trim().is_empty() {
-                        return Err(FStringError::new(EmptyExpression, self.get_pos()).into());
+                        return Err(
+                            FStringError::new(EmptyExpression('!'), self.get_pos()).into()
+                        );
                     }
 
-                    conversion = match self.next_char() {
-                        Some('s') => ConversionFlag::Str,
-                        Some('a') => ConversionFlag::Ascii,
-                        Some('r') => ConversionFlag::Repr,
+                    conversion = self.parse_conversion_flag()?;
+
+                    // Whitespace between the conversion and the format spec
+                    // or closing brace is insignificant (`f"{3!s  }"`).
+                    self.skip_field_whitespace();
+                    match self.peek() {
+                        Some('}' | ':') => {}
                         Some(_) => {
                             return Err(
-                                FStringError::new(InvalidConversionFlag, self.get_pos()).into()
+                                FStringError::new(ExpectedColonOrRbrace, self.get_pos()).into()
                             );
                         }
                         None => {
-                            return Err(FStringError::new(UnclosedLbrace, self.get_pos()).into());
-                        }
-                    };
-
-                    match self.peek() {
-                        Some('}' | ':') => {}
-                        Some(_) | None => {
                             return Err(FStringError::new(UnclosedLbrace, self.get_pos()).into());
                         }
                     }
@@ -259,10 +328,20 @@ impl<'a> StringParser<'a> {
                 // match a python 3.8 self documenting expression
                 // format '{' PYTHON_EXPRESSION '=' FORMAT_SPECIFIER? '}'
                 '=' if self.peek() != Some(&'=') && delimiters.is_empty() => {
+                    if expression.trim().is_empty() {
+                        return Err(
+                            FStringError::new(EmptyExpression('='), self.get_pos()).into()
+                        );
+                    }
                     self_documenting = true;
                 }
 
                 ':' if delimiters.is_empty() => {
+                    if expression.trim().is_empty() {
+                        return Err(
+                            FStringError::new(EmptyExpression(':'), self.get_pos()).into()
+                        );
+                    }
                     let parsed_spec = self.parse_spec(nested)?;
 
                     spec = Some(Box::new(
@@ -333,7 +412,9 @@ impl<'a> StringParser<'a> {
                 }
                 '}' => {
                     if expression.trim().is_empty() {
-                        return Err(FStringError::new(EmptyExpression, self.get_pos()).into());
+                        return Err(
+                            FStringError::new(EmptyExpression('}'), self.get_pos()).into()
+                        );
                     }
 
                     return Ok(Field {
@@ -356,8 +437,41 @@ impl<'a> StringParser<'a> {
                         0,
                     )?;
                 }
-                ' ' if self_documenting => {
+                ch if self_documenting && field_whitespace(ch) => {
+                    // Whitespace after the debug `=` is preserved in the
+                    // reconstructed source text (`f'{1 =\t}'`).
                     trailing_seq.push(ch);
+                }
+                '\\' if self_documenting => {
+                    // An explicit line continuation after the debug `=` is
+                    // part of the debug text, not the interpolation expression.
+                    trailing_seq.push(ch);
+                    match self.next_char() {
+                        Some(next) => trailing_seq.push(next),
+                        None => {
+                            return Err(
+                                FStringError::new(UnterminatedString, self.get_pos()).into()
+                            );
+                        }
+                    }
+                }
+                '#' if self_documenting => {
+                    // A comment after the debug `=` is dropped from the debug
+                    // text; the newline that ends it stays.
+                    loop {
+                        match self.next_char() {
+                            Some('\n') => {
+                                trailing_seq.push('\n');
+                                break;
+                            }
+                            Some(_) => {}
+                            None => {
+                                return Err(
+                                    FStringError::new(UnterminatedString, self.get_pos()).into()
+                                );
+                            }
+                        }
+                    }
                 }
                 '\\' => {
                     // PEP 701 permits backslashes in replacement fields, e.g.
@@ -1106,12 +1220,21 @@ pub enum FStringErrorType {
     UnopenedRbrace,
     /// Expected a right brace after a conversion flag.
     ExpectedRbrace,
+    /// Expected `:` or `}` after a conversion flag.
+    ExpectedColonOrRbrace,
+    /// The conversion flag's identifier is not one of `s`, `r`, or `a`.
+    InvalidConversionCharacter(String),
+    /// No identifier followed the `!` of a conversion flag.
+    MissingConversionCharacter,
+    /// The conversion identifier was separated from its `!` by whitespace.
+    ConversionNotAdjacent,
     /// An error occurred while parsing an f-string expression.
     InvalidExpression(Box<ParseErrorType>),
     /// An invalid conversion flag was encountered.
     InvalidConversionFlag,
-    /// An empty expression was encountered.
-    EmptyExpression,
+    /// An empty expression was encountered; the payload is the character
+    /// that ended/terminated the field (`}`, `!`, `:`, or `=`).
+    EmptyExpression(char),
     /// An opening delimiter was not closed properly.
     MismatchedDelimiter(char, char),
     /// Too many nested expressions in an f-string.
@@ -1134,11 +1257,25 @@ impl std::fmt::Display for FStringErrorType {
             UnclosedLbrace => write!(f, "expecting '}}'"),
             UnopenedRbrace => write!(f, "Unopened '}}'"),
             ExpectedRbrace => write!(f, "Expected '}}' after conversion flag."),
+            ExpectedColonOrRbrace => write!(f, "expecting ':' or '}}'"),
+            InvalidConversionCharacter(name) => write!(
+                f,
+                "invalid conversion character '{name}': expected 's', 'r', or 'a'"
+            ),
+            MissingConversionCharacter => write!(f, "missing conversion character"),
+            ConversionNotAdjacent => {
+                write!(
+                    f,
+                    "conversion type must come right after the exclamation mark"
+                )
+            }
             InvalidExpression(error) => {
                 write!(f, "{error}")
             }
             InvalidConversionFlag => write!(f, "invalid conversion character"),
-            EmptyExpression => write!(f, "empty expression not allowed"),
+            EmptyExpression(terminator) => {
+                write!(f, "valid expression required before '{terminator}'")
+            }
             MismatchedDelimiter(first, second) => write!(
                 f,
                 "closing parenthesis '{second}' does not match opening parenthesis '{first}'"
@@ -1255,14 +1392,28 @@ mod tests {
     fn test_parse_invalid_fstring() {
         use FStringErrorType::*;
         assert_eq!(parse_fstring_error("{5!a"), UnclosedLbrace);
-        assert_eq!(parse_fstring_error("{5!a1}"), UnclosedLbrace);
+        assert_eq!(
+            parse_fstring_error("{5!a1}"),
+            InvalidConversionCharacter("a1".to_owned())
+        );
         assert_eq!(parse_fstring_error("{5!"), UnclosedLbrace);
-        assert_eq!(parse_fstring_error("abc{!a 'cat'}"), EmptyExpression);
-        assert_eq!(parse_fstring_error("{!a"), EmptyExpression);
-        assert_eq!(parse_fstring_error("{ !a}"), EmptyExpression);
+        assert_eq!(parse_fstring_error("abc{!a 'cat'}"), EmptyExpression('!'));
+        assert_eq!(parse_fstring_error("{!a"), EmptyExpression('!'));
+        assert_eq!(parse_fstring_error("{ !a}"), EmptyExpression('!'));
 
-        assert_eq!(parse_fstring_error("{5!}"), InvalidConversionFlag);
-        assert_eq!(parse_fstring_error("{5!x}"), InvalidConversionFlag);
+        assert_eq!(parse_fstring_error("{5!}"), MissingConversionCharacter);
+        assert_eq!(parse_fstring_error("{5!:}"), MissingConversionCharacter);
+        assert_eq!(parse_fstring_error("{5! s}"), ConversionNotAdjacent);
+        assert_eq!(
+            parse_fstring_error("{5!x}"),
+            InvalidConversionCharacter("x".to_owned())
+        );
+        assert_eq!(
+            parse_fstring_error("{5!ss}"),
+            InvalidConversionCharacter("ss".to_owned())
+        );
+        assert_eq!(parse_fstring_error("{5!3}"), InvalidConversionFlag);
+        assert_eq!(parse_fstring_error("{5!s x}"), ExpectedColonOrRbrace);
 
         assert_eq!(
             parse_fstring_error("{a:{a:{a:{b}}}}"),
@@ -1274,7 +1425,7 @@ mod tests {
         assert_eq!(parse_fstring_error("{a:{b}"), UnclosedLbrace);
         assert_eq!(parse_fstring_error("{"), UnclosedLbrace);
 
-        assert_eq!(parse_fstring_error("{}"), EmptyExpression);
+        assert_eq!(parse_fstring_error("{}"), EmptyExpression('}'));
 
         // TODO: check for InvalidExpression enum?
         assert!(parse_fstring("{class}").is_err());

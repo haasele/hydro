@@ -548,13 +548,42 @@ pub extern "C" fn hydro_bind_class_kwargs(
     } else {
         None
     };
-    for (key, value) in entries {
-        let Some(name) = value::as_str(key) else {
+    // Empty parameter names mark the leading positional-only run (PEP 570),
+    // matching the C-API argument parser's convention. The names themselves
+    // are not transmitted, so an unmatched keyword on such a signature is
+    // reported as the positional-only conflict CPython raises.
+    let mut posonly_count = 0usize;
+    for index in 0..name_count {
+        // SAFETY: `2 * name_count` readable words; NULL checked above.
+        let len = unsafe { *names_ptr.add(index * 2 + 1) } as usize;
+        if len != 0 {
+            break;
+        }
+        posonly_count += 1;
+    }
+    // Whether `name` matches a non-empty (bindable) parameter name.
+    let matches_parameter = |name: &str| {
+        for index in 0..name_count {
+            // SAFETY: ABI contract: `2 * name_count` readable words; empty names skipped.
+            let ptr = unsafe { *names_ptr.add(index * 2) } as *const c_uchar;
+            let len = unsafe { *names_ptr.add(index * 2 + 1) } as usize;
+            if len == 0 || ptr.is_null() || len > isize::MAX as usize {
+                continue;
+            }
+            let candidate = unsafe { std::slice::from_raw_parts(ptr, len) };
+            if candidate == name.as_bytes() {
+                return true;
+            }
+        }
+        false
+    };
+    for (key, value) in &entries {
+        let Some(name) = value::as_str(*key) else {
             return exc::raise_with_message(
                 exc::TYPE_ERROR,
                 &format!(
                     "class constructor keywords must be strings, not '{}'",
-                    value::type_name(key)
+                    value::type_name(*key)
                 ),
             );
         };
@@ -580,19 +609,37 @@ pub extern "C" fn hydro_bind_class_kwargs(
         }
         if let Some(index) = matched {
             // SAFETY: `name_count` slots were checked above.
-            unsafe { *slots.add(index) = value };
+            unsafe { *slots.add(index) = *value };
             if let Some(kwargs_ptr) = kwargs {
                 let kwargs_dict = unsafe { *kwargs_ptr };
                 if value::as_dict_data(kwargs_dict)
-                    .and_then(|data| data.find(key))
+                    .and_then(|data| data.find(*key))
                     .is_some()
                 {
-                    let _ = crate::core::container::delete_subscript(kwargs_dict, key);
+                    let _ = crate::core::container::delete_subscript(kwargs_dict, *key);
                 }
             }
         } else if let Some(kwargs_ptr) = kwargs {
             let kwargs_dict = unsafe { *kwargs_ptr };
-            crate::core::container::dict_set(kwargs_dict, key, value);
+            crate::core::container::dict_set(kwargs_dict, *key, *value);
+        } else if posonly_count > 0 {
+            // Report every mapping key that binds no parameter as the
+            // positional-only conflict CPython raises for `name=`.
+            let mut conflicts: Vec<String> = Vec::new();
+            for (other, _) in &entries {
+                if let Some(other) = value::as_str(*other) {
+                    if !matches_parameter(other) {
+                        conflicts.push(format!("'{other}'"));
+                    }
+                }
+            }
+            return exc::raise_with_message(
+                exc::TYPE_ERROR,
+                &format!(
+                    "{class}() got some positional-only arguments passed as keyword arguments: {}",
+                    conflicts.join(", ")
+                ),
+            );
         } else {
             return exc::raise_with_message(
                 exc::TYPE_ERROR,
@@ -1772,6 +1819,16 @@ pub extern "C" fn hydro_exc_value() -> i64 {
     exc::pending_value()
 }
 
+/// The exception whose handler is currently active, or `None`.
+///
+/// A bare `raise` with no lexical handler/finally context re-raises this
+/// value, matching CPython's thread exception state (which is also visible
+/// from a function called inside an `except` arm).
+#[no_mangle]
+pub extern "C" fn hydro_exc_handled() -> i64 {
+    exc::handled_value()
+}
+
 #[no_mangle]
 pub extern "C" fn hydro_exc_clear() -> i64 {
     exc::clear()
@@ -2256,6 +2313,17 @@ pub extern "C" fn hydro_runtime_init() {
     // call it: it frees the whole heap (including objects other threads
     // may still reach) and resets the shared-heap switch.
     crate::process::reset_start_method();
+    // CPython ignores `SIGPIPE` for the whole process, so writing to a closed
+    // pipe reports `BrokenPipeError` instead of killing the interpreter
+    // (subprocess-pipeline tests rely on it).
+    #[cfg(unix)]
+    {
+        // SAFETY: `signal` with a valid signal number and disposition cannot
+        // fail in a way that affects this process' memory.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+    }
     exc::init();
     heap::reset();
     // AOT binaries have no CLI front end; fill `sys.argv` from the process
@@ -2486,6 +2554,50 @@ mod tests {
     unsafe extern "C" fn counted_module_body() -> i64 {
         MODULE_INIT_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         value::NONE
+    }
+
+    #[test]
+    fn class_kwargs_binder_reports_positional_only_conflicts() {
+        test_init();
+        exc::clear();
+        let class = b"C";
+        let bindable = b"b";
+        // Leading empty names mark the positional-only run (PEP 570).
+        let names = [0i64, 0, bindable.as_ptr() as i64, bindable.len() as i64];
+        let mut slots = [value::NONE; 2];
+        let mapping = value::dict_new(vec![(value::str_from_bytes(b"a"), value::TRUE)]);
+        let result = hydro_bind_class_kwargs(
+            mapping,
+            names.as_ptr(),
+            names.len() / 2,
+            slots.as_mut_ptr(),
+            -1,
+            class.as_ptr(),
+            class.len(),
+        );
+        assert_eq!(result, value::NONE);
+        assert_eq!(exc::pending_tag(), exc::TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "C() got some positional-only arguments passed as keyword arguments: 'a'"
+        );
+
+        // A bindable name still routes into its slot normally.
+        exc::clear();
+        let mut slots = [value::FALSE; 2];
+        let mapping = value::dict_new(vec![(value::str_from_bytes(b"b"), value::TRUE)]);
+        let result = hydro_bind_class_kwargs(
+            mapping,
+            names.as_ptr(),
+            names.len() / 2,
+            slots.as_mut_ptr(),
+            -1,
+            class.as_ptr(),
+            class.len(),
+        );
+        assert_eq!(result, value::NONE);
+        assert!(!exc::pending());
+        assert_eq!(slots[1], value::TRUE);
     }
 
     #[test]

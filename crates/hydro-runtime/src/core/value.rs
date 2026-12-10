@@ -385,6 +385,11 @@ pub(crate) struct FunctionMetadataState {
     /// Assigned `__annotations__`; absent because Hydro keeps no annotation
     /// payload on function values.
     pub(crate) annotations: Option<i64>,
+    /// Assigned `__kwdefaults__`; `None` means the slot was never written and
+    /// the signature's literal keyword-only defaults apply. `Some(NONE)` is a
+    /// written `None` (every keyword-only parameter is required), otherwise
+    /// the dictionary supplies defaults by parameter name.
+    pub(crate) kwdefaults: Option<i64>,
     /// The function's `__dict__`, [`NONE`] until the first attribute is
     /// stored. The dictionary is a live object, so `f.__dict__[...] = value`
     /// and `f.__dict__.update(...)` behave like CPython's function dictionary.
@@ -400,6 +405,7 @@ impl FunctionMetadata {
                 doc: None,
                 module: None,
                 annotations: None,
+                kwdefaults: None,
                 dict: NONE,
             }),
         }
@@ -415,9 +421,17 @@ impl FunctionMetadata {
 
     /// Copies the collector's GC edges: the values are read under the metadata
     /// lock, so a concurrent assignment cannot tear them.
-    pub(crate) fn trace_edges(&self) -> (Option<i64>, Option<i64>, Option<i64>, i64) {
+    pub(crate) fn trace_edges(
+        &self,
+    ) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64) {
         let state = self.lock();
-        (state.doc, state.module, state.annotations, state.dict)
+        (
+            state.doc,
+            state.module,
+            state.annotations,
+            state.kwdefaults,
+            state.dict,
+        )
     }
 }
 
@@ -9247,6 +9261,51 @@ pub(crate) fn function_annotations(function: i64) -> Option<i64> {
     as_function(function).and_then(|func| func.metadata.lock().annotations)
 }
 
+/// The explicitly written `__kwdefaults__` slot, or `None` when the program
+/// never assigned it (the signature's literal defaults still apply).
+///
+/// A written `None` reports `Some(NONE)` and makes every keyword-only
+/// parameter required, exactly like CPython's function object.
+pub(crate) fn function_kwdefaults_slot(function: i64) -> Option<i64> {
+    as_function(function).and_then(|func| func.metadata.lock().kwdefaults)
+}
+
+/// Stores the `__kwdefaults__` slot; the caller validates that `new_value` is
+/// a dictionary or `None`.
+pub(crate) fn function_set_kwdefaults(function: i64, new_value: i64) {
+    let Some(func) = as_function(function) else {
+        return;
+    };
+    func.metadata.lock().kwdefaults = Some(new_value);
+    crate::heap::write_barrier_edge(function, new_value);
+}
+
+/// The default a call must use for `param`, honoring an assigned
+/// `__kwdefaults__` snapshot from [`function_kwdefaults_slot`].
+///
+/// A keyword-only parameter takes its value from the dictionary when the name
+/// is present, becomes required when the name is absent (or the slot is
+/// `None`), and keeps the signature's literal default otherwise. Hidden
+/// parameters (whose names start with NUL) always keep their literal default,
+/// because no Python code can name them.
+pub(crate) fn default_for_param(
+    assigned_kwdefaults: Option<i64>,
+    param: &ParamMeta,
+) -> Option<i64> {
+    if param.kind != ParamKind::KwOnly || param.name.starts_with('\0') {
+        return param.default;
+    }
+    match assigned_kwdefaults {
+        None => param.default,
+        Some(NONE) => None,
+        Some(dictionary) => as_dict(dictionary).and_then(|pairs| {
+            pairs.iter().find_map(|(key, item)| {
+                (as_str(*key) == Some(param.name.as_str())).then_some(*item)
+            })
+        }),
+    }
+}
+
 /// Reads `name` from a function's attribute dictionary.
 ///
 /// Builtin type spellings (`int`, `tuple`, `dict`, `object`, ...) additionally
@@ -9499,7 +9558,12 @@ fn fiber_alloc(
     name: String,
     args: Vec<i64>,
 ) -> Option<i64> {
-    let state = crate::fiber::FiberState::new(kind, entry, name, args)?;
+    let mut state = crate::fiber::FiberState::new(kind, entry, name, args)?;
+    // Coroutine origin metadata is captured at creation time, before the body
+    // runs, exactly when CPython snapshots the creating frame chain.
+    if kind == crate::fiber::FiberKind::Coroutine {
+        state.origin = crate::core::trace::capture_coroutine_origin();
+    }
     Some(alloc(KIND_FIBER, ObjData::Fiber(state)))
 }
 
@@ -9968,6 +10032,19 @@ pub(crate) fn native_class(name: &str) -> i64 {
             Vec::new(),
             Vec::new(),
         )
+    } else if name == "Interpolation" {
+        // `type(t"...".interpolations[0])` is the class user code matches
+        // against. Positional class patterns need `__match_args__`, exactly
+        // like CPython's `_PyInterpolation_InitTypes`.
+        let class = class_new("Interpolation".to_string(), NONE, Vec::new());
+        let roots = crate::heap::root_values(&[class]);
+        let fields = ["value", "expression", "conversion", "format_spec"]
+            .into_iter()
+            .map(|field| str_alloc(field.to_string()))
+            .collect();
+        class_set_attr(class, "__match_args__".to_string(), tuple_new(fields));
+        crate::heap::release_roots(roots);
+        class
     } else {
         class_new(name.to_string(), NONE, Vec::new())
     };
@@ -10853,6 +10930,19 @@ pub(crate) fn truthy(v: i64) -> bool {
         return v == TRUE || v == NOT_IMPLEMENTED;
     }
     if is_heap(v) {
+        // A class instance answers truthiness through user code (`__bool__`,
+        // then `__len__`), so resolve it before the immutable borrow of the
+        // heap object below is taken.
+        if let Some(class) = as_instance(v).map(|state| state.class) {
+            return instance_truthy(v, class);
+        }
+        // A user exception subclass carries an instance-like payload but is
+        // not a `KIND_INSTANCE`; its class may define `__bool__`/`__len__`
+        // (`class FalsyEG(ExceptionGroup)`), so resolve it before the borrow
+        // below for the same re-entrancy reason.
+        if let Some(state) = as_exc_instance(v) {
+            return instance_truthy(v, state.class);
+        }
         // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
         return match unsafe { as_obj(v) }.map(|o| o.data_ref()) {
             Some(ObjDataRef::Str(s)) => !s.is_empty(),
@@ -10881,11 +10971,11 @@ pub(crate) fn truthy(v: i64) -> bool {
             Some(ObjDataRef::DictView(state)) => as_dict(state.dict)
                 .map(|pairs| !pairs.is_empty())
                 .unwrap_or(false),
-            // `super` proxies, exception instances and descriptor values are
-            // always truthy.
-            Some(ObjDataRef::Super(_))
-            | Some(ObjDataRef::ExcInstance(_))
-            | Some(ObjDataRef::Descriptor(_)) => true,
+            // `super` proxies and descriptor values are always truthy.
+            Some(ObjDataRef::Super(_)) | Some(ObjDataRef::Descriptor(_)) => true,
+            // User exception subclass instances were resolved before the
+            // borrow (their class slots may run arbitrary Python code).
+            Some(ObjDataRef::ExcInstance(_)) => true,
             // Like CPython, a lock object is always truthy.
             Some(ObjDataRef::Lock(_)) => true,
             // Synchronisation objects are always truthy.
@@ -10913,19 +11003,9 @@ pub(crate) fn truthy(v: i64) -> bool {
             // `dict` subclass instance is truthy exactly when its mapping has
             // entries, like CPython.
             Some(ObjDataRef::Class(_)) => true,
-            Some(ObjDataRef::Instance(state)) => {
-                if let Some(payload) = scalar_payload(v) {
-                    truthy(payload)
-                } else if let Some(items) = container_payload(v).and_then(as_set) {
-                    // A set/frozenset (subclass) instance is truthy exactly
-                    // when it holds an element, like CPython.
-                    !items.is_empty()
-                } else if is_native_dict_subclass(state.class) {
-                    dict_instance_truthy(v, state.class)
-                } else {
-                    true
-                }
-            }
+            // Class instances were resolved before the borrow (their slots
+            // may run arbitrary Python code); this arm is unreachable.
+            Some(ObjDataRef::Instance(_)) => true,
             // Generator and coroutine objects are always truthy.
             Some(ObjDataRef::Fiber(_)) => true,
             // Function objects are always truthy.
@@ -10952,6 +11032,110 @@ pub(crate) fn truthy(v: i64) -> bool {
     }
     // Reserved tags are treated defensively as falsy.
     false
+}
+
+/// Truthiness of a class instance.
+///
+/// Native payloads keep their established rules first: a scalar subclass
+/// compares as the wrapped value, a set subclass by its element count, and a
+/// native `dict` subclass by its mapping length. Every other instance follows
+/// CPython's slot lookup: `type(obj).__bool__` decides when present, otherwise
+/// `type(obj).__len__ > 0`, otherwise the instance is truthy.
+fn instance_truthy(v: i64, class: i64) -> bool {
+    if let Some(payload) = scalar_payload(v) {
+        return truthy(payload);
+    }
+    if let Some(items) = container_payload(v).and_then(as_set) {
+        return !items.is_empty();
+    }
+    if is_native_dict_subclass(class) && !dict_subclass_overrides_truthiness(class) {
+        return dict_instance_truthy(v, class);
+    }
+    if let Some(entry) = class_lookup(class, "__bool__") {
+        if let Some(result) = call_instance_slot(v, entry) {
+            if crate::exc::pending() {
+                return false;
+            }
+            if result == TRUE {
+                return true;
+            }
+            if result == FALSE {
+                return false;
+            }
+            // `__bool__` is one of the slots CPython insists on a real bool from.
+            crate::exc::raise_with_message(
+                crate::exc::TYPE_ERROR,
+                &format!(
+                    "__bool__ should return bool, returned {}",
+                    type_name(result)
+                ),
+            );
+            return false;
+        }
+    }
+    if let Some(entry) = class_lookup(class, "__len__") {
+        if let Some(result) = call_instance_slot(v, entry) {
+            if crate::exc::pending() {
+                return false;
+            }
+            let Some(length) = as_integer(result) else {
+                crate::exc::raise_with_message(
+                    crate::exc::TYPE_ERROR,
+                    &format!(
+                        "'__len__' should return an integer, not {}",
+                        type_name(result)
+                    ),
+                );
+                return false;
+            };
+            if length < 0 {
+                crate::exc::raise_with_message(
+                    crate::exc::VALUE_ERROR,
+                    "__len__() should return >= 0",
+                );
+                return false;
+            }
+            return length > 0;
+        }
+    }
+    true
+}
+
+/// Whether a native `dict` subclass replaces the mapping truthiness with its
+/// own `__bool__`/`__len__` slot.
+///
+/// The native `dict` methods keep the mapping rule; anything else is a user
+/// override and runs through the generic instance slot path.
+fn dict_subclass_overrides_truthiness(class: i64) -> bool {
+    if class_lookup(class, "__bool__").is_some() {
+        return true;
+    }
+    match class_lookup(class, "__len__") {
+        Some(ClassEntry::Method(_, function)) => !is_native_dict_method(function),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Runs a class-level `__bool__`/`__len__` entry with `instance` bound to the
+/// receiver, rooting the instance across the user call.
+///
+/// Only ordinary methods and plain function attributes are callable slots
+/// here; anything else keeps the "no slot" default rather than misbinding.
+fn call_instance_slot(instance: i64, entry: ClassEntry) -> Option<i64> {
+    let function = match entry {
+        ClassEntry::Method(MethodKind::Normal, function) => function,
+        // A non-callable attribute is still the slot's value in CPython, so
+        // report it and let the caller's return-type check raise.
+        ClassEntry::Attr(item) => item,
+        // staticmethod/classmethod/property slots bind differently; keep the
+        // slot "absent" instead of misbinding the receiver.
+        _ => return None,
+    };
+    let roots = crate::heap::root_values(std::slice::from_ref(&instance));
+    let result = call_instance_dunder(instance, function);
+    crate::heap::release_roots(roots);
+    Some(result)
 }
 
 /// Calls a class-level dunder found by [`class_lookup`] with `instance` bound
@@ -11181,7 +11365,7 @@ pub(crate) fn to_string(v: i64) -> String {
                     Some(object) => crate::capi::object_str(
                         ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
                     ),
-                    None => state.data.msg.clone(),
+                    None => crate::exc::exception_message(&state.data),
                 },
                 ObjDataRef::Descriptor(state) => descriptor_repr(state),
                 ObjDataRef::Float(f) => format_float(f),
@@ -11191,7 +11375,7 @@ pub(crate) fn to_string(v: i64) -> String {
                     Some(object) => crate::capi::object_str(
                         ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
                     ),
-                    None => e.msg.clone(),
+                    None => crate::exc::exception_message(e),
                 },
                 ObjDataRef::List(_)
                 | ObjDataRef::Dict(_)

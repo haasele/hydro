@@ -225,6 +225,57 @@ pub(crate) fn call(
             argc
         ));
     };
+    // Universal object protocol slots. Instances and classes were dispatched
+    // above, so their own overrides keep precedence; every other receiver kind
+    // answers `object.__dir__` and, for `None`, NoneType's rich comparison
+    // slots (types whose own dispatchers implement rich comparison never
+    // reach here with those names).
+    // A `super` proxy resolves `__dir__` through the next class in the MRO
+    // (`super().__dir__()` runs `object.__dir__` with the original receiver),
+    // so it keeps its dedicated dispatcher below.
+    if method == "__dir__" && value::as_super(obj).is_none() {
+        // `object.__dir__(x)`/`str.__dir__(x)` are unbound slot wrappers: the
+        // first operand is the receiver the directory is computed for.
+        if let Some(type_name) = value::builtin_type_name(obj) {
+            let Some((&receiver, rest)) = args.split_first() else {
+                return type_error(format!(
+                    "unbound method {type_name}.__dir__() needs an argument"
+                ));
+            };
+            if !rest.is_empty() {
+                return type_error(format!(
+                    "object.__dir__() takes no arguments ({} given)",
+                    rest.len()
+                ));
+            }
+            return builtins::call_builtin(
+                hydro_ir::Builtin::Dir,
+                1,
+                &receiver as *const i64,
+            );
+        }
+        if !args.is_empty() {
+            return type_error(format!(
+                "object.__dir__() takes no arguments ({} given)",
+                args.len()
+            ));
+        }
+        return builtins::call_builtin(hydro_ir::Builtin::Dir, 1, &obj as *const i64);
+    }
+    if obj == NONE && matches!(method.as_str(), "__eq__" | "__ne__") {
+        if args.len() != 1 {
+            return type_error(format!(
+                "expected 1 argument, got {}",
+                args.len()
+            ));
+        }
+        // CPython's NoneType slots: only another `None` compares, and every
+        // other operand is left to the reflected operation.
+        if args[0] == NONE {
+            return if method == "__eq__" { value::TRUE } else { value::FALSE };
+        }
+        return value::NOT_IMPLEMENTED;
+    }
     // argparse group/subparsers handles are namespaces with native methods.
     if crate::modules::argparse::is_handle(obj) {
         return crate::modules::argparse::handle_method(obj, &method, &args);
@@ -1754,6 +1805,7 @@ fn call_user_method_kw(
     keywords: &KeywordArgs,
 ) -> i64 {
     let signature = value::function_signature(function);
+    let assigned_kwdefaults = value::function_kwdefaults_slot(function);
     let entry = value::function_full_entry(function);
     let receiver_name = value::class_display_name(class)
         .unwrap_or("object")
@@ -1894,7 +1946,7 @@ fn call_user_method_kw(
         if slots[index].is_some() {
             continue;
         }
-        match param.default {
+        match value::default_for_param(assigned_kwdefaults, param) {
             Some(default) => slots[index] = Some(default),
             None => {
                 return type_error(format!(
@@ -2568,8 +2620,9 @@ pub(crate) fn method_star_kw(
 }
 
 /// Keyword dispatch for string methods: `split`, `rsplit`, `splitlines`,
-/// `replace`, `startswith`, `endswith`, `removeprefix`, `removesuffix` and
-/// `count` bind their named parameters; every other method rejects them.
+/// `expandtabs`, `replace`, `startswith`, `endswith`, `removeprefix`,
+/// `removesuffix` and `count` bind their named parameters; every other method
+/// rejects them.
 fn str_method_kw(
     obj: i64,
     s: String,
@@ -2586,6 +2639,7 @@ fn str_method_kw(
     let (params, min_args): (&[&str], usize) = match method {
         "split" | "rsplit" => (&["sep", "maxsplit"], 0),
         "splitlines" => (&["keepends"], 0),
+        "expandtabs" => (&["tabsize"], 0),
         "replace" => (&["old", "new", "count"], 2),
         "startswith" => (&["prefix", "start", "end"], 1),
         "endswith" => (&["suffix", "start", "end"], 1),
@@ -2698,14 +2752,22 @@ fn builtin_type_repr(name: &'static str) -> i64 {
 /// it as a stable callable that applies the method to its first argument. Only
 /// the documented names are listed, so `str.nonsense` still reports
 /// `AttributeError`; the value-level dispatchers accept a wider internal
-/// vocabulary. `int.__index__` is the sole protocol dunder included, because
-/// it is part of `int`'s public surface (`operator.index` uses it and
-/// `test_index` calls it directly).
-fn builtin_type_method_names(name: &str) -> Option<&'static [&'static str]> {
+/// vocabulary. `int.__index__` is part of `int`'s public surface
+/// (`operator.index` uses it and `test_index` calls it directly), and the six
+/// rich-comparison slot wrappers are real `int`/`bool` attributes
+/// (`int.__lt__(a, b)`); user code such as test_sort's `WackyComparator` calls
+/// them to bypass its own override.
+pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static str]> {
     /// `bool` inherits `int`'s method surface.
     const INT_METHODS: &[&str] = &[
         "__index__",
         "__round__",
+        "__lt__",
+        "__le__",
+        "__gt__",
+        "__ge__",
+        "__eq__",
+        "__ne__",
         "bit_length",
         "from_bytes",
         "to_bytes",
@@ -3254,6 +3316,96 @@ fn function_doc_attribute(obj: i64) -> i64 {
     }
 }
 
+/// Whether `function` is a Python-level function with the CPython
+/// `__defaults__`/`__kwdefaults__` slots (not a native callable, builtin or
+/// `functools.partial`).
+fn python_function_with_defaults(function: i64) -> bool {
+    let Some(func) = value::as_function(function) else {
+        return false;
+    };
+    matches!(
+        &func.body,
+        value::FunctionBody::Host { .. }
+            | value::FunctionBody::Wrapper { .. }
+            | value::FunctionBody::Exec { .. }
+    )
+}
+
+/// `function.__defaults__`: the trailing positional literal defaults.
+///
+/// An assignment made through the function's writable attribute surface wins;
+/// otherwise the tuple is derived from the attached signature (positional-only
+/// and positional-or-keyword slots), like CPython's function object.
+fn function_defaults(function: i64) -> i64 {
+    if let Some(assigned) = value::function_attribute(function, "__defaults__") {
+        return assigned;
+    }
+    if !python_function_with_defaults(function) {
+        return attribute_error(function, "__defaults__");
+    }
+    let positional: Vec<&value::ParamMeta> = value::function_signature(function)
+        .iter()
+        .filter(|param| {
+            !param.name.starts_with('\0')
+                && matches!(param.kind, ParamKind::PosOnly | ParamKind::Positional)
+        })
+        .collect();
+    // CPython stores only the trailing run of defaults.
+    let start = positional
+        .iter()
+        .rposition(|param| param.default.is_none())
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    if start >= positional.len() {
+        return NONE;
+    }
+    let defaults: Vec<i64> = positional[start..]
+        .iter()
+        .filter_map(|param| param.default)
+        .collect();
+    if defaults.is_empty() {
+        NONE
+    } else {
+        value::tuple_new(defaults)
+    }
+}
+
+/// `function.__kwdefaults__`: the assigned dictionary (or `None`) when the
+/// program wrote the slot, otherwise the signature's keyword-only literal
+/// defaults.
+fn function_kwdefaults(function: i64) -> i64 {
+    if let Some(assigned) = value::function_kwdefaults_slot(function) {
+        return assigned;
+    }
+    if !python_function_with_defaults(function) {
+        // Non-Python callables keep whatever the generic attribute surface
+        // stored in their `__dict__`; native functions have none, so they
+        // report the attribute error.
+        if let Some(assigned) = value::function_attribute(function, "__kwdefaults__") {
+            return assigned;
+        }
+        return attribute_error(function, "__kwdefaults__");
+    }
+    let defaults: Vec<(String, i64)> = value::function_signature(function)
+        .iter()
+        .filter(|param| !param.name.starts_with('\0') && param.kind == ParamKind::KwOnly)
+        .filter_map(|param| param.default.map(|default| (param.name.clone(), default)))
+        .collect();
+    if defaults.is_empty() {
+        return NONE;
+    }
+    let dict = value::dict_new(Vec::new());
+    let root = crate::heap::root_values(std::slice::from_ref(&dict));
+    for (name, default) in defaults {
+        let key = value::str_alloc(name);
+        let entry_root = crate::heap::root_values(&[key, default]);
+        container::dict_set(dict, key, default);
+        crate::heap::release_roots(entry_root);
+    }
+    crate::heap::release_roots(root);
+    dict
+}
+
 /// The default attribute lookup: data descriptors, the instance dictionary,
 /// class attributes and every native receiver kind.
 fn getattr_named(obj: i64, attr: &str) -> i64 {
@@ -3320,6 +3472,19 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 "gi_yieldfrom" => return crate::fiber::yieldfrom_value(obj),
                 "gi_code" => return crate::fiber::code_value(obj),
                 "gi_frame" => return crate::fiber::frame_value(obj),
+                _ => {}
+            }
+        }
+        if fiber.kind == crate::fiber::FiberKind::Coroutine && attr == "cr_origin" {
+            return crate::fiber::origin_value(obj);
+        }
+        if fiber.kind == crate::fiber::FiberKind::AsyncGenerator {
+            match attr {
+                // CPython 3.11+: async generators carry the defining
+                // function's name/qualname; the runtime keeps the function
+                // name only.
+                "__name__" | "__qualname__" => return value::str_alloc(fiber.name.clone()),
+                "ag_running" => return value::bool_value(crate::fiber::is_running(obj)),
                 _ => {}
             }
         }
@@ -3556,6 +3721,8 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             // `str.__doc__`/`str.__module__` describe the type, not a plain
             // function; `inspect_namespace` reads them off `value.__class__`.
             "__doc__" => function_doc_attribute(obj),
+            "__defaults__" => function_defaults(obj),
+            "__kwdefaults__" => function_kwdefaults(obj),
             "__module__" => match value::function_module(obj) {
                 Some(module) => module,
                 None if value::builtin_type_name(obj).is_some() => {
@@ -3691,16 +3858,14 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         let Some(pairs) = value::as_namespace(obj) else {
             return attribute_error(obj, attr);
         };
-        // A compiled module's namespace carries the export pairs, while the
-        // module's live globals store holds every binding its body made
-        // (including names the export list omits). When the namespace names a
-        // module, answer from that store first so `dir()`, `globals()`,
-        // ordinary reads and `__dict__` observe the same bindings.
-        let module = pairs
-            .iter()
-            .find(|(name, _)| name.as_str() == "__name__")
-            .and_then(|(_, value)| value::as_str(*value))
-            .map(str::to_string);
+        // A source module's value is a namespace carrying its loader metadata
+        // as pairs, while the module's live globals store and `globals()` view
+        // hold every binding its body made (including names assigned later
+        // through `setattr`, e.g. `mock.patch(..., create=True)`). Answer from
+        // those first so ordinary reads, `globals()` and `__dict__` observe
+        // the same bindings; the pairs stay the fallback for names no body
+        // bound in the store.
+        let module = crate::modules::namespace_module_name(obj);
         if attr == "__dict__" {
             if let Some(module) = module.as_deref() {
                 return crate::core::globals::view(module);
@@ -3719,6 +3884,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
         if let Some((_, value)) = pairs.iter().find(|(name, _)| name.as_str() == attr) {
             return *value;
+        }
+        if let Some(module) = module.as_deref() {
+            return crate::modules::namespace_module_missing_attr(module, attr);
         }
         return attribute_error(obj, attr);
     }
@@ -4251,6 +4419,16 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
         }
         return attribute_error(obj, attr);
     }
+    // A source module discovered at runtime is a namespace value whose body
+    // runs against the live `globals()` view; the assignment has to reach that
+    // view, the runtime global store and the namespace pairs, like writing a
+    // module's `__dict__`. Every namespace that does not name a module keeps
+    // its own attribute protocol.
+    if value::as_namespace(obj).is_some()
+        && modules::namespace_module_set_attr(obj, attr, new_value)
+    {
+        return NONE;
+    }
     // Module attributes are writable: a native module keeps its spec as the
     // default resolution and stores the assignment as an override, while a
     // user module also mirrors it into the globals store behind its namespace.
@@ -4280,6 +4458,17 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
                     value::type_name(new_value)
                 ));
             }
+            // `__kwdefaults__` is a getset slot, not a `__dict__` entry: it
+            // accepts a dict or `None` and changes how later calls bind the
+            // function's keyword-only parameters.
+            "__kwdefaults__" if python_function_with_defaults(obj) => {
+                if new_value != NONE && value::as_dict(new_value).is_none() {
+                    return type_error("__kwdefaults__ must be set to a dict object".to_string());
+                }
+                value::function_set_kwdefaults(obj, new_value);
+                crate::modules::testinternalcapi::note_rare_func_modification();
+                return NONE;
+            }
             _ => {}
         }
         // The `type` builtin carries the class annotations slot that every
@@ -4295,6 +4484,9 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             return NONE;
         }
         if value::function_setattr(obj, attr, new_value) {
+            if matches!(attr, "__code__" | "__defaults__" | "__kwdefaults__") {
+                crate::modules::testinternalcapi::note_rare_func_modification();
+            }
             return NONE;
         }
         return attribute_error(obj, attr);
@@ -4404,6 +4596,9 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             return type_error(format!("{attr} must be set to a string object"));
         }
         if value::class_set_attr(obj, attr.to_string(), new_value) {
+            if attr == "__bases__" {
+                crate::modules::testinternalcapi::note_rare_set_bases();
+            }
             return NONE;
         }
         return type_error(format!("cannot set attributes of class '{}'", class.name));
@@ -4526,6 +4721,7 @@ fn assign_instance_class(obj: i64, old: i64, new_value: i64) -> i64 {
         ));
     }
     if rebind_instance_class(obj, new) {
+        crate::modules::testinternalcapi::note_rare_set_class();
         NONE
     } else {
         immutable_class_error()
@@ -4596,10 +4792,32 @@ pub(crate) fn delete_attr(obj: i64, name: *const u8, name_len: usize) -> i64 {
 
 /// The default `del obj.name` deletion (see [`delete_attr`]).
 fn delete_attr_named(obj: i64, attr: &str) -> i64 {
+    // Deleting an attribute of a namespace-backed source module drops the
+    // binding from the runtime global store, the live `globals()` view and the
+    // namespace pairs, exactly like deleting from a module's `__dict__`.
+    if value::as_namespace(obj).is_some() {
+        if let Some(result) = modules::namespace_module_del_attr(obj, attr) {
+            return result;
+        }
+    }
     // Deleting a module attribute drops the override (restoring the spec
     // default) or the user module's global binding.
     if let Some(module) = value::as_module(obj) {
         return modules::module_del_attr(module, attr);
+    }
+    // Exception members with a delete slot (`OSError.characters_written`)
+    // reset the member; every other name falls through to the generic error.
+    if let Some(result) = exc::exception_delattr(obj, attr) {
+        return result;
+    }
+    // `del f.__kwdefaults__` clears the getset slot, making every keyword-only
+    // parameter required again; the slot itself always reads back as `None`.
+    if attr == "__kwdefaults__"
+        && value::as_function(obj).is_some()
+        && python_function_with_defaults(obj)
+    {
+        value::function_set_kwdefaults(obj, NONE);
+        return NONE;
     }
     if let Some(class) = value::instance_class_value(obj) {
         // `del obj.__class__` names a data descriptor's getset; CPython
@@ -5589,6 +5807,11 @@ fn int_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i
             };
             int_method(*receiver, method, rest, keywords)
         }
+        // `int.__lt__(a, b)` is a slot wrapper: it compares the operands with
+        // *int's* semantics, ignoring a subclass's own `__lt__`.
+        "__lt__" | "__le__" | "__gt__" | "__ge__" | "__eq__" | "__ne__" => {
+            crate::core::sort::int_comparison_descriptor(method, args, keywords)
+        }
         _ => attribute_error(obj, method),
     }
 }
@@ -5600,6 +5823,11 @@ fn int_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) 
         "bit_length" => int_bit_length(obj, args, keywords),
         "__index__" => int_index(obj, args, keywords),
         "__round__" => int_round(obj, args, keywords),
+        // `(1).__lt__(2)` binds the receiver and delegates to the same slot
+        // wrapper as the type-level spelling.
+        "__lt__" | "__le__" | "__gt__" | "__ge__" | "__eq__" | "__ne__" => {
+            crate::core::sort::int_comparison_instance(method, obj, args, keywords)
+        }
         _ => attribute_error(obj, method),
     }
 }
@@ -6442,6 +6670,43 @@ fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
                 out.push('0');
             }
             out.push_str(rest);
+            value::str_alloc(out)
+        }
+        "expandtabs" => {
+            if let Some(err) = check_arity("str", method, args.len(), 0, 1) {
+                return err;
+            }
+            let tabsize = match args.first() {
+                Some(arg) => match int_arg(*arg) {
+                    Ok(n) => n.max(0) as usize,
+                    Err(err) => return err,
+                },
+                None => 8,
+            };
+            // CPython treats a non-positive tabsize as "delete tabs" and
+            // resets the column on every LF or CR. Every Unicode scalar
+            // advances the column by one, so `chars` already matches.
+            let mut out = String::with_capacity(s.len());
+            let mut column = 0usize;
+            for ch in s.chars() {
+                match ch {
+                    '\t' => {
+                        if tabsize != 0 {
+                            let padding = tabsize - column % tabsize;
+                            out.extend(std::iter::repeat_n(' ', padding));
+                            column = column.saturating_add(padding);
+                        }
+                    }
+                    '\n' | '\r' => {
+                        out.push(ch);
+                        column = 0;
+                    }
+                    _ => {
+                        out.push(ch);
+                        column = column.saturating_add(1);
+                    }
+                }
+            }
             value::str_alloc(out)
         }
         "split" => {
@@ -8469,22 +8734,9 @@ fn list_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             let key = args.first().copied().unwrap_or(NONE);
             let reverse = args.get(1).copied().unwrap_or(value::FALSE);
-            let sorted = crate::builtins::sorted(3, [obj, key, reverse].as_ptr());
-            if exc::pending() {
-                return sorted;
-            }
-            let Some(source) = value::as_list(sorted).map(|items| items.to_vec()) else {
-                return type_error("sort() internal result is not a list".to_string());
-            };
-            let Some(mut items) = value::list_items_mut(obj) else {
-                return type_error("sort() receiver is not a list".to_string());
-            };
-            items.clear();
-            for item in source {
-                items.push(item);
-                crate::heap::write_barrier_edge(obj, item);
-            }
-            NONE
+            // In-place, stable, with CPython's mutation detection around the
+            // callbacks (the receiver is empty while they run).
+            crate::core::sort::list_sort(obj, key, reverse)
         }
         "append" => {
             if let Some(err) = check_arity("list", method, args.len(), 1, 1) {
@@ -11336,10 +11588,274 @@ fn async_generator_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("async_generator", method, args.len(), 0, 0) {
                 return err;
             }
+            if !crate::fiber::is_started(obj) {
+                // Closing a never-started generator produces a coroutine that
+                // only marks it closed. Model it as a real awaitable: an
+                // unawaited one warns when collected, exactly like CPython's
+                // `async_generator_athrow` in `aclose()` mode.
+                let result = crate::fiber::aclose_value(obj);
+                if exc::pending() {
+                    return result;
+                }
+                return asyncgen_method_awaitable(obj, "aclose");
+            }
             crate::fiber::aclose_value(obj)
+        }
+        "__name__" | "__qualname__" => {
+            if let Some(err) = check_arity("async_generator", method, args.len(), 0, 0) {
+                return err;
+            }
+            let name = value::fiber_state_mut(obj)
+                .map(|state| state.name.clone())
+                .unwrap_or_default();
+            value::str_alloc(name)
         }
         _ => attribute_error(obj, method),
     }
+}
+
+// -------------------------------------------------------------------------
+// Async-generator method coroutines (`agen.aclose()`)
+// -------------------------------------------------------------------------
+
+/// Class-namespace marker identifying an async-generator method awaitable.
+const AGEN_METHOD_MARKER: &str = "__asyncgen_method__";
+/// `0` while the coroutine has not run, `1` once awaited/closed/thrown into.
+const AGEN_METHOD_STATE: &str = "_state";
+/// The async generator the coroutine drives.
+const AGEN_METHOD_GENERATOR: &str = "_generator";
+/// The method name used by the unawaited warning (`aclose`).
+const AGEN_METHOD_NAME: &str = "_method";
+
+/// Awaited/closed state value for the method coroutine.
+const AGEN_METHOD_PENDING: i64 = 0;
+
+fn agen_method_self_parameter() -> value::ParamMeta {
+    value::ParamMeta {
+        name: "self".to_string(),
+        kind: ParamKind::Positional,
+        default: None,
+    }
+}
+
+fn agen_method_parameter(name: &str) -> value::ParamMeta {
+    value::ParamMeta {
+        name: name.to_string(),
+        kind: ParamKind::Positional,
+        default: None,
+    }
+}
+
+fn agen_method_default_parameter(name: &str) -> value::ParamMeta {
+    value::ParamMeta {
+        name: name.to_string(),
+        kind: ParamKind::Positional,
+        default: Some(NONE),
+    }
+}
+
+fn agen_method_native(
+    name: &str,
+    function: &'static str,
+    entry: extern "C" fn(*const i64) -> i64,
+    signature: Vec<value::ParamMeta>,
+) -> (String, i64, MethodKind) {
+    let function_value = value::native_function_new("asyncio", function, usize::MAX);
+    value::function_set_signature(function_value, signature);
+    value::function_set_full_entry(function_value, entry as *const () as usize);
+    (name.to_string(), function_value, MethodKind::Normal)
+}
+
+/// The cached native `async_generator_athrow` class: the awaitable returned by
+/// an async generator's `aclose()` before the generator has started.
+fn asyncgen_method_class() -> i64 {
+    let key = "asyncio.AsyncGenMethod";
+    if let Some(cached) = crate::core::globals::registry_get(key) {
+        return cached;
+    }
+    let methods = vec![
+        agen_method_native(
+            "send",
+            "_asyncgen_method_send",
+            agen_method_send_entry,
+            vec![agen_method_self_parameter(), agen_method_parameter("value")],
+        ),
+        agen_method_native(
+            "throw",
+            "_asyncgen_method_throw",
+            agen_method_throw_entry,
+            vec![
+                agen_method_self_parameter(),
+                agen_method_parameter("typ"),
+                agen_method_default_parameter("val"),
+                agen_method_default_parameter("tb"),
+            ],
+        ),
+        agen_method_native(
+            "close",
+            "_asyncgen_method_close",
+            agen_method_close_entry,
+            vec![agen_method_self_parameter()],
+        ),
+        agen_method_native(
+            "__await__",
+            "_asyncgen_method_await",
+            agen_method_await_entry,
+            vec![agen_method_self_parameter()],
+        ),
+        agen_method_native(
+            "__del__",
+            "_asyncgen_method_del",
+            agen_method_del_entry,
+            vec![agen_method_self_parameter()],
+        ),
+    ];
+    let values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
+    let roots = crate::heap::root_values(&values);
+    let class = value::class_new_full(
+        "async_generator_athrow".to_string(),
+        NONE,
+        methods,
+        vec![(AGEN_METHOD_MARKER.to_string(), value::TRUE)],
+    );
+    let class_roots = crate::heap::root_values(std::slice::from_ref(&class));
+    crate::core::globals::registry_set(key, class);
+    crate::heap::release_roots(class_roots);
+    crate::heap::release_roots(roots);
+    class
+}
+
+/// Builds the `aclose()` coroutine object for `generator`.
+fn asyncgen_method_awaitable(generator: i64, method: &'static str) -> i64 {
+    let class = asyncgen_method_class();
+    let roots = crate::heap::root_values(&[class, generator]);
+    let instance = value::instance_new(class);
+    let instance_roots = crate::heap::root_values(&[instance]);
+    value::instance_setattr(
+        instance,
+        AGEN_METHOD_STATE.to_string(),
+        ops::int_result(AGEN_METHOD_PENDING),
+    );
+    value::instance_setattr(instance, AGEN_METHOD_GENERATOR.to_string(), generator);
+    value::instance_setattr(
+        instance,
+        AGEN_METHOD_NAME.to_string(),
+        value::str_alloc(method.to_string()),
+    );
+    crate::heap::release_roots(instance_roots);
+    crate::heap::release_roots(roots);
+    instance
+}
+
+/// Whether `value` is one of the async-generator method coroutines.
+fn is_asyncgen_method(value: i64) -> bool {
+    let Some(instance) = value::as_instance(value) else {
+        return false;
+    };
+    matches!(
+        value::class_lookup(instance.class, AGEN_METHOD_MARKER),
+        Some(value::ClassEntry::Attr(marker)) if marker == value::TRUE
+    )
+}
+
+/// Consumes an async-generator method coroutine awaited through `await`.
+///
+/// Hydro's `await` returns non-fiber values unchanged; this awaitable is the
+/// one exception, because its eager `aclose()` already ran and the object only
+/// exists to report an unawaited call at collection time. Returns `Some(None)`
+/// (the coroutine's result) when `value` is such an object.
+pub(crate) fn consume_awaited_asyncgen_method(value: i64) -> Option<i64> {
+    if !is_asyncgen_method(value) {
+        return None;
+    }
+    mark_asyncgen_method_closed(value);
+    Some(NONE)
+}
+
+fn asyncgen_method_state(instance: i64) -> i64 {
+    value::instance_attr(instance, AGEN_METHOD_STATE)
+        .and_then(value::as_integer)
+        .unwrap_or(AGEN_METHOD_PENDING)
+}
+
+fn mark_asyncgen_method_closed(instance: i64) {
+    value::instance_setattr(
+        instance,
+        AGEN_METHOD_STATE.to_string(),
+        ops::int_result(AGEN_METHOD_PENDING + 1),
+    );
+}
+
+extern "C" fn agen_method_send_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self, value]`.
+    let instance = unsafe { *argv };
+    if asyncgen_method_state(instance) != AGEN_METHOD_PENDING {
+        return exc::raise_with_message(
+            RUNTIME_ERROR,
+            "cannot reuse already awaited aclose()/athrow()",
+        );
+    }
+    mark_asyncgen_method_closed(instance);
+    // `aclose()` mode reports completion as a bare `StopIteration`.
+    exc::raise_stop_iteration(NONE)
+}
+
+extern "C" fn agen_method_throw_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self, typ, val, tb]`.
+    let (instance, typ) = unsafe { (*argv, *argv.add(1)) };
+    if asyncgen_method_state(instance) != AGEN_METHOD_PENDING {
+        return exc::raise_with_message(
+            RUNTIME_ERROR,
+            "cannot reuse already awaited aclose()/athrow()",
+        );
+    }
+    mark_asyncgen_method_closed(instance);
+    let exception = if value::exception_data(typ).is_some() {
+        typ
+    } else if exc::is_exception_class(typ) {
+        let raised = builtins::call(typ, 0, std::ptr::null());
+        if exc::pending() {
+            return NONE;
+        }
+        raised
+    } else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "exceptions must be classes or instances deriving from BaseException",
+        );
+    };
+    exc::raise_value_unchained(exception)
+}
+
+extern "C" fn agen_method_close_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    mark_asyncgen_method_closed(unsafe { *argv });
+    NONE
+}
+
+extern "C" fn agen_method_await_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    unsafe { *argv }
+}
+
+extern "C" fn agen_method_del_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    let instance = unsafe { *argv };
+    if asyncgen_method_state(instance) != AGEN_METHOD_PENDING {
+        return NONE;
+    }
+    mark_asyncgen_method_closed(instance);
+    let generator = value::instance_attr(instance, AGEN_METHOD_GENERATOR).unwrap_or(NONE);
+    let method = value::instance_attr(instance, AGEN_METHOD_NAME)
+        .and_then(value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| "aclose".to_string());
+    let qualname = value::fiber_state_mut(generator)
+        .map(|state| state.name.clone())
+        .unwrap_or_default();
+    let message = format!("coroutine method '{method}' of '{qualname}' was never awaited");
+    crate::modules::warnings::warn_category(&message, exc::RUNTIME_WARNING);
+    NONE
 }
 
 /// Methods of a task (a coroutine fiber scheduled by asyncio).
@@ -11858,6 +12374,67 @@ mod tests {
             value::as_bytes(invoke(data, "expandtabs", &[int(-1)])),
             Some(&b"abcd\ne\rf"[..])
         );
+    }
+
+    #[test]
+    fn str_expandtabs_matches_cpython() {
+        reset();
+        // The default tab size is 8.
+        assert_eq!(text(invoke(string("a\tb"), "expandtabs", &[])), "a       b");
+        // A tab at the start of a line fills the whole tab stop.
+        assert_eq!(text(invoke(string("\t"), "expandtabs", &[int(4)])), "    ");
+        // Non-positive sizes delete tabs entirely.
+        assert_eq!(text(invoke(string("\t"), "expandtabs", &[int(0)])), "");
+        assert_eq!(text(invoke(string("a\tb"), "expandtabs", &[int(-1)])), "ab");
+        assert_eq!(text(invoke(string("a\tb"), "expandtabs", &[int(1)])), "a b");
+        assert_eq!(
+            text(invoke(string("a\tb\tc"), "expandtabs", &[int(8)])),
+            "a       b       c"
+        );
+        // LF and CR both reset the column.
+        assert_eq!(
+            text(invoke(string("a\n\tb"), "expandtabs", &[int(4)])),
+            "a\n    b"
+        );
+        assert_eq!(
+            text(invoke(string("a\r\tb"), "expandtabs", &[int(4)])),
+            "a\r    b"
+        );
+        // Every Unicode scalar occupies one column.
+        assert_eq!(
+            text(invoke(string("ä\tb"), "expandtabs", &[int(4)])),
+            "ä   b"
+        );
+        // No tabs: the string is unchanged.
+        assert_eq!(text(invoke(string(""), "expandtabs", &[])), "");
+        assert_eq!(text(invoke(string("abc"), "expandtabs", &[])), "abc");
+
+        // `tabsize` is positional-or-keyword, like Argument Clinic's signature.
+        let pairs = [string("tabsize"), int(4)];
+        assert_eq!(
+            text(call_kw(
+                string("a\tb"),
+                b"expandtabs".as_ptr(),
+                10,
+                0,
+                std::ptr::null(),
+                1,
+                pairs.as_ptr(),
+            )),
+            "a   b"
+        );
+
+        // Wrong types and arity report the usual errors.
+        invoke(string("a"), "expandtabs", &[string("4")]);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "'str' object cannot be interpreted as an integer"
+        );
+        crate::exc::clear();
+        invoke(string("a"), "expandtabs", &[int(4), int(4)]);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        crate::exc::clear();
     }
 
     /// `bytes.hex`/`bytearray.hex` follow CPython's separator rules: positive
@@ -13217,6 +13794,14 @@ mod tests {
         // SAFETY: signature-declared trampolines receive one slot per parameter.
         let (left, right) = unsafe { (*args, *args.add(1)) };
         value::tuple_new(vec![left, right])
+    }
+
+    /// Returns all four slots of a four-parameter trampoline probe.
+    extern "C" fn keyword_quad(args: *const i64) -> i64 {
+        // SAFETY: signature-declared trampolines receive one slot per parameter.
+        let (first, second, third, fourth) =
+            unsafe { (*args, *args.add(1), *args.add(2), *args.add(3)) };
+        value::tuple_new(vec![first, second, third, fourth])
     }
 
     /// Returns `(slot0, slot1, slot2)`: a three-parameter trampoline probe.
@@ -16124,5 +16709,210 @@ mod tests {
             "__class__ assignment only supported for mutable types or ModuleType subclasses"
         );
         crate::exc::clear();
+    }
+
+    #[test]
+    fn universal_object_slots_dispatch_for_builtin_receivers() {
+        reset();
+        // `[].__dir__()` is `object.__dir__`: it must return exactly what the
+        // `dir()` builtin returns for the same receiver.
+        let receiver = list(&[int(1)]);
+        let via_method = invoke(receiver, "__dir__", &[]);
+        assert!(!crate::exc::pending(), "{}", message());
+        let via_builtin =
+            crate::builtins::call_builtin(hydro_ir::Builtin::Dir, 1, [receiver].as_ptr());
+        assert!(!crate::exc::pending(), "{}", message());
+        let mut left: Vec<String> = items(via_method).iter().map(|name| text(*name)).collect();
+        let mut right: Vec<String> = items(via_builtin).iter().map(|name| text(*name)).collect();
+        left.sort();
+        right.sort();
+        assert_eq!(left, right);
+        assert!(left.iter().any(|name| name == "append"));
+        assert!(left.iter().any(|name| name == "__dir__"));
+
+        // `object.__dir__(obj)` is the unbound slot wrapper stdlib code uses
+        // (`enum.py`, `unittest.mock`); the operand is the receiver.
+        let object_spelling = value::native_function_new("builtins", "object", 1);
+        let unbound = invoke(object_spelling, "__dir__", &[receiver]);
+        assert!(!crate::exc::pending(), "{}", message());
+        let mut unbound_names: Vec<String> =
+            items(unbound).iter().map(|name| text(*name)).collect();
+        unbound_names.sort();
+        assert_eq!(unbound_names, left);
+
+        // Arity is enforced like CPython's slot wrapper.
+        crate::exc::clear();
+        invoke(receiver, "__dir__", &[int(1)]);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(message(), "object.__dir__() takes no arguments (1 given)");
+        crate::exc::clear();
+
+        // NoneType's rich comparison slots compare only against `None` and
+        // leave every other operand to the reflected operation.
+        assert_eq!(invoke(NONE, "__eq__", &[NONE]), TRUE);
+        assert_eq!(invoke(NONE, "__ne__", &[NONE]), FALSE);
+        assert_eq!(invoke(NONE, "__eq__", &[int(0)]), value::NOT_IMPLEMENTED);
+        assert_eq!(
+            invoke(NONE, "__ne__", &[string("abc")]),
+            value::NOT_IMPLEMENTED
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+
+        // A truly unhandled receiver still reports the attribute error.
+        invoke(NONE, "__hash__", &[]);
+        assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
+        crate::exc::clear();
+    }
+
+    #[test]
+    fn function_kwdefaults_slot_changes_call_binding() {
+        reset();
+        let function =
+            value::function_new(keyword_quad as *const () as usize, 4, "foo".to_string());
+        value::function_set_signature(
+            function,
+            vec![
+                value::ParamMeta {
+                    name: "p1".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "p2".to_string(),
+                    kind: ParamKind::Positional,
+                    default: Some(int(0)),
+                },
+                value::ParamMeta {
+                    name: "k1".to_string(),
+                    kind: ParamKind::KwOnly,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "k2".to_string(),
+                    kind: ParamKind::KwOnly,
+                    default: Some(int(0)),
+                },
+            ],
+        );
+        value::function_set_full_entry(function, keyword_quad as *const () as usize);
+
+        // The unassigned getter derives the literal keyword-only defaults.
+        let derived = getattr(function, b"__kwdefaults__".as_ptr(), 14);
+        let derived = value::as_dict(derived).expect("dict of kwdefaults");
+        assert_eq!(derived.len(), 1);
+        assert_eq!(value::as_str(derived[0].0), Some("k2"));
+        assert!(!crate::exc::pending(), "{}", message());
+
+        // Assignment replaces them and keeps the dictionary's identity.
+        let assigned = dict(&[(string("k1"), int(0))]);
+        assert_eq!(
+            setattr(function, b"__kwdefaults__".as_ptr(), 14, assigned),
+            NONE
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(getattr(function, b"__kwdefaults__".as_ptr(), 14), assigned);
+
+        // `foo(1, k1=10)` keeps `p2`'s literal default and now requires `k2`,
+        // exactly like CPython after replacing the keyword-only defaults.
+        let args = [int(1)];
+        let pairs = [string("k1"), int(10)];
+        crate::builtins::call_kw(function, 1, args.as_ptr(), 1, pairs.as_ptr());
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert!(message().contains("'k2'"), "{}", message());
+        crate::exc::clear();
+
+        // Both names supplied: the call uses the assigned values.
+        let both = dict(&[(string("k1"), int(1)), (string("k2"), int(2))]);
+        assert_eq!(
+            setattr(function, b"__kwdefaults__".as_ptr(), 14, both),
+            NONE
+        );
+        let expected_slots = [int(1), int(0), int(1), int(2)];
+        let result = crate::builtins::call_kw(function, 1, args.as_ptr(), 0, std::ptr::null());
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(value::as_tuple(result), Some(&expected_slots[..]));
+
+        // A plain positional call binds the assigned defaults too.
+        let positional = crate::builtins::call(function, 1, args.as_ptr());
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(value::as_tuple(positional), Some(&expected_slots[..]));
+
+        // `None` makes every keyword-only parameter required again.
+        assert_eq!(setattr(function, b"__kwdefaults__".as_ptr(), 14, NONE), NONE);
+        assert_eq!(getattr(function, b"__kwdefaults__".as_ptr(), 14), NONE);
+        crate::builtins::call_kw(function, 1, args.as_ptr(), 0, std::ptr::null());
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert!(message().contains("'k1'"), "{}", message());
+        crate::exc::clear();
+
+        // Only a dict or `None` is accepted.
+        setattr(function, b"__kwdefaults__".as_ptr(), 14, list(&[]));
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(message(), "__kwdefaults__ must be set to a dict object");
+        crate::exc::clear();
+
+        // Deletion clears the slot; subsequent calls require every
+        // keyword-only parameter.
+        assert_eq!(delete_attr(function, b"__kwdefaults__".as_ptr(), 14), NONE);
+        assert_eq!(getattr(function, b"__kwdefaults__".as_ptr(), 14), NONE);
+        crate::builtins::call_kw(function, 1, args.as_ptr(), 0, std::ptr::null());
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert!(message().contains("'k1'"), "{}", message());
+        crate::exc::clear();
+    }
+
+    #[test]
+    fn instance_truthiness_uses_bool_then_len() {
+        reset();
+        // A `__bool__` result decides directly; `__len__` is only consulted
+        // when the class has no `__bool__`, exactly like CPython's slots.
+        extern "C" fn false_slot(_args: *const i64) -> i64 {
+            FALSE
+        }
+        extern "C" fn zero_slot(_args: *const i64) -> i64 {
+            encode_int(0).expect("representable")
+        }
+        extern "C" fn two_slot(_args: *const i64) -> i64 {
+            encode_int(2).expect("representable")
+        }
+        let bool_false = value::function_new(false_slot as *const () as usize, 1, "__bool__".into());
+        let len_zero = value::function_new(zero_slot as *const () as usize, 1, "__len__".into());
+        let len_two = value::function_new(two_slot as *const () as usize, 1, "__len__".into());
+
+        let bool_class = value::class_new(
+            "B".to_string(),
+            NONE,
+            vec![("__bool__".to_string(), bool_false)],
+        );
+        assert!(!value::truthy(value::instance_new(bool_class)));
+
+        let both_class = value::class_new(
+            "BL".to_string(),
+            NONE,
+            vec![
+                ("__bool__".to_string(), bool_false),
+                ("__len__".to_string(), len_zero),
+            ],
+        );
+        assert!(!value::truthy(value::instance_new(both_class)));
+
+        let empty_class = value::class_new(
+            "L0".to_string(),
+            NONE,
+            vec![("__len__".to_string(), len_zero)],
+        );
+        assert!(!value::truthy(value::instance_new(empty_class)));
+
+        let full_class = value::class_new(
+            "L2".to_string(),
+            NONE,
+            vec![("__len__".to_string(), len_two)],
+        );
+        assert!(value::truthy(value::instance_new(full_class)));
+
+        // A class with neither slot stays truthy.
+        let plain = value::class_new("P".to_string(), NONE, Vec::new());
+        assert!(value::truthy(value::instance_new(plain)));
+        assert!(!crate::exc::pending(), "{}", message());
     }
 }

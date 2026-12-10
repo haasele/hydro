@@ -98,10 +98,27 @@ def _new_table(kind, name, lineno, parent):
 _context = {"filename": "?", "lines": []}
 
 
+def _make_syntax_error(message, lineno, offset, text):
+    """Build a ``SyntaxError`` carrying the source position.
+
+    CPython only accepts the position through the legacy
+    ``(filename, lineno, offset, text)`` tuple; Hydro's exception surface
+    stores it from the keyword arguments instead.  Try the keyword form
+    first and fall back to the tuple, so the error exposes ``filename``,
+    ``lineno``, ``offset`` and ``text`` on either runtime.
+    """
+    filename = _context["filename"]
+    try:
+        return SyntaxError(message, filename=filename, lineno=lineno,
+                           offset=offset, text=text)
+    except TypeError:
+        return SyntaxError(message, (filename, lineno, offset, text))
+
+
 def _raise_syntax(message, lineno, offset):
     lines = _context["lines"]
     text = lines[lineno - 1] if 0 < lineno <= len(lines) else None
-    raise SyntaxError(message, (_context["filename"], lineno, offset, text))
+    raise _make_syntax_error(message, lineno, offset, text)
 
 
 def _keyword_offset(lineno, word):
@@ -119,7 +136,9 @@ _COOKIE_CHARS = frozenset(
 
 def _source_encoding(source):
     """Return the PEP 263 coding cookie of *source*, or ``None``."""
-    for line in source.split(b"\n", 2)[:2]:
+    # One-argument split: `bytes.split` does not accept `maxsplit`
+    # positionally on every runtime, and only the first two lines matter.
+    for line in source.split(b"\n")[:2]:
         index = line.find(b"coding")
         if index < 0:
             continue
@@ -143,8 +162,7 @@ def _decode_source(source):
     try:
         return source.decode(encoding)
     except LookupError:
-        raise SyntaxError("unknown encoding: %s" % encoding,
-                          (_context["filename"], 1, 0, None))
+        raise _make_syntax_error("unknown encoding: %s" % encoding, 1, 0, None)
 
 
 def _check_brackets(masked):
@@ -164,8 +182,8 @@ def _check_brackets(masked):
             if depth < 0:
                 lines = _context["lines"]
                 text = lines[line - 1] if line - 1 < len(lines) else None
-                raise SyntaxError("unmatched %r" % ch,
-                                  (_context["filename"], line, column, text))
+                raise _make_syntax_error("unmatched %r" % ch, line, column,
+                                         text)
         column += 1
 
 

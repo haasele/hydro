@@ -114,6 +114,12 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             }
             None => NONE,
         },
+        // `BaseException.__new__(cls[, *args])`: the allocator a user
+        // exception subclass reaches through `super().__new__(...)`.
+        "__exception_new__" => match args.split_first() {
+            Some((class, rest)) => crate::exc::exception_new_from_class(*class, rest, &[]),
+            None => type_error("BaseException.__new__() takes at least 1 argument"),
+        },
         "__object_str__" => core_builtins::call_builtin(Builtin::Str, args.len(), args.as_ptr()),
         "__object_repr__" => core_builtins::call_builtin(Builtin::Repr, args.len(), args.as_ptr()),
         "__object_format__" => {
@@ -294,7 +300,13 @@ pub(crate) fn constant(name: &str) -> i64 {
         "frozendict" => frozendict_class(),
         _ => match exception_tag(name) {
             Some(tag) => exc::exception_class(tag),
-            None => missing_attribute(name),
+            // CPython 3.14 additions without an `ExcKind` tag
+            // (`PythonFinalizationError`, `_IncompleteInputError`) are real
+            // subclasses of their tagged base, cached in the registry.
+            None => match exc::dynamic_exception_class(name) {
+                Some(class) => class,
+                None => missing_attribute(name),
+            },
         },
     }
 }
@@ -1181,13 +1193,21 @@ fn attribute(name: &str) -> Option<i64> {
         "object" => Some(value::object_class()),
         "eval" => Some(value::builtin_function_new(Builtin::Eval)),
         "exec" => Some(value::builtin_function_new(Builtin::Exec)),
-        _ => None,
+        // The CPython 3.14 exception additions are not in the central spec
+        // (no `ExcKind` tag); serve them as derived class values so
+        // `getattr(builtins, name)` and `dir(builtins)` observe them.
+        _ => exc::dynamic_exception_class(name),
     }
 }
 
 /// Extra names `vars(builtins)` lists beyond the central spec.
 fn names() -> &'static [&'static str] {
-    &["eval", "exec"]
+    &[
+        "eval",
+        "exec",
+        "PythonFinalizationError",
+        "_IncompleteInputError",
+    ]
 }
 
 #[cfg(test)]

@@ -935,17 +935,22 @@ fn sys_call(function: &str, args: &[i64]) -> i64 {
             None => NONE,
         },
         "excepthook" => sys_excepthook(args),
-        // `sys.settrace`/`sys.setprofile` install per-thread callbacks in
-        // CPython. Hydro's compiled frames have no interpreted callback hooks,
-        // so installing one would silently never fire; the names are declared
-        // for imports (the `threading`/`unittest` bootstraps call them) and
-        // report `None` like CPython's installers.
-        "settrace" | "setprofile" => NONE,
-        // `gettrace`/`getprofile` report the callback those installers put in
-        // place. Hydro has no trace callbacks (see above), so the truthful
-        // answer is `None` rather than a fabricated function; `doctest` saves
-        // and restores this value around each example.
-        "gettrace" | "getprofile" => NONE,
+        // `sys.settrace`/`sys.setprofile` install per-thread callbacks. The
+        // runtime dispatches the call/line/return events its activation and
+        // line boundaries can observe, and the getters below report exactly
+        // the installed callback (`None` after a clear).
+        "settrace" => crate::core::trace::settrace(args.first().copied().unwrap_or(NONE)),
+        "setprofile" => crate::core::trace::setprofile(args.first().copied().unwrap_or(NONE)),
+        // `gettrace`/`getprofile` return the callback the installers put in
+        // place for this thread; `doctest` saves and restores this value
+        // around each example.
+        "gettrace" => crate::core::trace::gettrace(),
+        "getprofile" => crate::core::trace::getprofile(),
+        // Per-thread coroutine origin tracking (`cr_origin`).
+        "get_coroutine_origin_tracking_depth" => crate::core::trace::coroutine_origin_depth(),
+        "set_coroutine_origin_tracking_depth" => {
+            crate::core::trace::set_coroutine_origin_depth(args.first().copied().unwrap_or(NONE))
+        }
         "getrecursionlimit" => sys_getrecursionlimit(),
         "getsizeof" => sys_getsizeof(args),
         "getrefcount" => sys_getrefcount(args),
@@ -1049,10 +1054,11 @@ fn sys_displayhook(args: &[i64]) -> i64 {
 
 /// `sys.call_tracing(func, args)`: calls `func(*args)`.
 ///
-/// CPython temporarily re-enables tracing around the call. Hydro's runtime has
-/// no trace callbacks (see `sys.settrace`), so there is no tracing state to
-/// toggle and the call is dispatched directly; that is also exactly what the
-/// callee observes in CPython. `func` must be callable and `args` a tuple.
+/// CPython temporarily re-enables tracing around the call. Hydro's tracing
+/// callbacks stay installed while the call runs, so the callee's activation
+/// reports the same call/line/return events a directly nested call does; no
+/// extra toggle is observable from the callee. `func` must be callable and
+/// `args` a tuple.
 fn sys_call_tracing(args: &[i64]) -> i64 {
     let function = args.first().copied().unwrap_or(NONE);
     let function_args = args.get(1).copied().unwrap_or(NONE);

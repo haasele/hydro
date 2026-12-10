@@ -77,9 +77,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 use hydro_ir::{BinOp, Builtin, ExcKind, ParamKind, UnOp};
 use num_bigint::BigInt;
 use rustpython_parser::ast::Ranged;
-use rustpython_parser::lexer::LexicalErrorType;
-use rustpython_parser::text_size::TextRange;
-use rustpython_parser::{ast, parse, Mode, ParseError, ParseErrorType};
+use rustpython_parser::lexer::{lex_starts_at, LexicalErrorType};
+use rustpython_parser::template::TemplateString;
+use rustpython_parser::text_size::{TextRange, TextSize};
+use rustpython_parser::type_params::TypeParamDefaults;
+use rustpython_parser::{ast, parse, parse_tokens, Mode, ParseError, ParseErrorType, Tok};
 
 use crate::core::builtins as runtime_builtins;
 use crate::core::globals;
@@ -92,11 +94,26 @@ const HIDDEN_GLOBALS: &str = "\u{0}hydro-globals";
 const HIDDEN_ENV: &str = "\u{0}hydro-env";
 
 /// Source mode of one compiled unit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum UnitMode {
     Exec,
     Eval,
     Single,
+}
+
+/// Identity of one `compile()` result, used so repeated compilations of the
+/// same source observe the same code object. CPython code objects compare by
+/// value; the runtime code object has no structural comparison, so identical
+/// compilations share the value instead.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CompileKey {
+    source: String,
+    filename: String,
+    mode: UnitMode,
+    /// Flags that can affect the resulting code object (`PyCF_DONT_IMPLY_DEDENT`
+    /// and `PyCF_ALLOW_INCOMPLETE_INPUT` only change how input is accepted, not
+    /// the compiled unit, so they are excluded).
+    flags: i64,
 }
 
 /// One compiled source unit. The AST is owned here for the process lifetime
@@ -110,12 +127,17 @@ struct Unit {
     flags: i64,
     module: ast::Mod,
     source: String,
+    /// PEP 750 template literals referenced by placeholder `Name` nodes in
+    /// `module`.
+    templates: Arc<Vec<TemplateString>>,
 }
 
 /// Process-wide code-object table.
 struct CodeUnits {
     units: Vec<Arc<Unit>>,
     by_code: HashMap<i64, usize>,
+    /// Code object for every distinct compilation identity.
+    by_key: HashMap<CompileKey, i64>,
     /// Root tokens keeping every registered code object alive.
     roots: Vec<usize>,
 }
@@ -124,6 +146,7 @@ static UNITS: LazyLock<Mutex<CodeUnits>> = LazyLock::new(|| {
     Mutex::new(CodeUnits {
         units: Vec::new(),
         by_code: HashMap::new(),
+        by_key: HashMap::new(),
         roots: Vec::new(),
     })
 });
@@ -150,6 +173,8 @@ enum DynDef {
 /// A registered dynamic function body plus its call-frame layout.
 struct RegisteredDef {
     def: DynDef,
+    /// PEP 750 template literals of the defining unit.
+    templates: Arc<Vec<TemplateString>>,
     /// User-visible parameter slots in binder order (positional, `*args`,
     /// keyword-only, `**kwargs`). The binder produces exactly one value per
     /// entry, after the hidden prefix slots.
@@ -290,6 +315,76 @@ fn expr_has_yield(expr: &ast::Expr) -> bool {
         | ast::Expr::Constant(_)
         | ast::Expr::Name(_) => false,
     }
+}
+
+/// True when `expr` contains an `await` in the current scope. Lambdas and
+/// nested comprehensions form their own scopes and are not inspected.
+fn expr_has_await(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Await(_) => true,
+        ast::Expr::BoolOp(b) => b.values.iter().any(expr_has_await),
+        ast::Expr::NamedExpr(n) => expr_has_await(&n.value),
+        ast::Expr::BinOp(b) => expr_has_await(&b.left) || expr_has_await(&b.right),
+        ast::Expr::UnaryOp(u) => expr_has_await(&u.operand),
+        ast::Expr::IfExp(i) => {
+            expr_has_await(&i.test) || expr_has_await(&i.body) || expr_has_await(&i.orelse)
+        }
+        ast::Expr::Dict(d) => {
+            d.keys.iter().flatten().any(expr_has_await) || d.values.iter().any(expr_has_await)
+        }
+        ast::Expr::Set(s) => s.elts.iter().any(expr_has_await),
+        ast::Expr::Compare(c) => {
+            expr_has_await(&c.left) || c.comparators.iter().any(expr_has_await)
+        }
+        ast::Expr::Call(c) => {
+            expr_has_await(&c.func)
+                || c.args.iter().any(expr_has_await)
+                || c.keywords
+                    .iter()
+                    .any(|keyword| expr_has_await(&keyword.value))
+        }
+        ast::Expr::FormattedValue(f) => {
+            expr_has_await(&f.value) || f.format_spec.as_deref().is_some_and(expr_has_await)
+        }
+        ast::Expr::JoinedStr(s) => s.values.iter().any(expr_has_await),
+        ast::Expr::Attribute(a) => expr_has_await(&a.value),
+        ast::Expr::Subscript(s) => expr_has_await(&s.value) || expr_has_await(&s.slice),
+        ast::Expr::Starred(s) => expr_has_await(&s.value),
+        ast::Expr::List(l) => l.elts.iter().any(expr_has_await),
+        ast::Expr::Tuple(t) => t.elts.iter().any(expr_has_await),
+        ast::Expr::Slice(s) => [s.lower.as_deref(), s.upper.as_deref(), s.step.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(expr_has_await),
+        // Nested scopes and leaf nodes.
+        ast::Expr::Lambda(_)
+        | ast::Expr::ListComp(_)
+        | ast::Expr::SetComp(_)
+        | ast::Expr::DictComp(_)
+        | ast::Expr::GeneratorExp(_)
+        | ast::Expr::Yield(_)
+        | ast::Expr::YieldFrom(_)
+        | ast::Expr::Constant(_)
+        | ast::Expr::Name(_) => false,
+    }
+}
+
+/// Whether a comprehension's own scope makes it asynchronous: it contains an
+/// `await`, or an `async for` in any of its clauses. The outermost iterable is
+/// evaluated in the enclosing scope and therefore does not count.
+fn comprehension_is_async(generators: &[ast::Comprehension], bodies: &[&ast::Expr]) -> bool {
+    for (index, generator) in generators.iter().enumerate() {
+        if generator.is_async {
+            return true;
+        }
+        if index > 0 && expr_has_await(&generator.iter) {
+            return true;
+        }
+        if generator.ifs.iter().any(expr_has_await) {
+            return true;
+        }
+    }
+    bodies.iter().any(|body| expr_has_await(body))
 }
 
 static DEFS: LazyLock<Mutex<Vec<Arc<RegisteredDef>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -459,6 +554,31 @@ fn byte_offset(range_start: rustpython_parser::text_size::TextSize) -> usize {
     u32::from(range_start) as usize
 }
 
+/// Position of a bare `*` in a parameter list: a stand-alone star token
+/// immediately followed by a comma. `**kwargs` is a single `DoubleStar` token,
+/// and a starred annotation is followed by its operand, so this only matches
+/// CPython's bare-keyword-only marker.
+fn bare_star_position(source: &str, start: usize, end: usize) -> Option<usize> {
+    let slice = source.get(start..end)?;
+    let mut star: Option<usize> = None;
+    for token in lex_starts_at(slice, Mode::Module, TextSize::default()) {
+        let Ok((token, range)) = token else {
+            break;
+        };
+        let offset = u32::from(range.start()) as usize;
+        match token {
+            Tok::Star => star = Some(offset),
+            Tok::Comma => {
+                if let Some(star) = star.take() {
+                    return Some(start + star);
+                }
+            }
+            _ => star = None,
+        }
+    }
+    None
+}
+
 /// Line (1-based) and column (1-based) of a byte offset in `source`.
 fn line_column_of(source: &str, offset: usize) -> (usize, usize) {
     let offset = offset.min(source.len());
@@ -498,6 +618,10 @@ struct Issue {
     end_offset: Option<usize>,
     /// Source line CPython exposes as `SyntaxError.text`.
     text: Option<String>,
+    /// The parser stopped at the end of the source, so
+    /// `PyCF_ALLOW_INCOMPLETE_INPUT` classifies the failure as incomplete
+    /// input rather than a syntax error.
+    incomplete: bool,
 }
 
 impl Issue {
@@ -510,6 +634,7 @@ impl Issue {
             end_line: None,
             end_offset: None,
             text: None,
+            incomplete: false,
         }
     }
 
@@ -567,6 +692,13 @@ struct Scope {
     assigned: HashSet<String>,
     /// Class name prefix for private-name mangling (`__x` -> `_A__x`).
     mangle: Option<String>,
+    /// Iteration-variable names of enclosing comprehension scopes, outermost
+    /// first. Assignment expressions inside a comprehension may not rebind any
+    /// of them.
+    comprehension_iterations: Vec<HashSet<String>>,
+    /// This scope is a comprehension evaluated directly in a class body (or
+    /// nested in one): assignment expressions inside it are illegal.
+    class_comprehension: bool,
 }
 
 impl Scope {
@@ -594,6 +726,10 @@ impl Scope {
             used: HashSet::new(),
             assigned: HashSet::new(),
             mangle: parent.and_then(|parent| parent.mangle.clone()),
+            comprehension_iterations: parent
+                .map(|parent| parent.comprehension_iterations.clone())
+                .unwrap_or_default(),
+            class_comprehension: parent.is_some_and(|parent| parent.class_comprehension),
         }
     }
 }
@@ -618,29 +754,128 @@ fn mangle_private<'a>(name: &'a str, prefix: Option<&str>) -> std::borrow::Cow<'
     std::borrow::Cow::Borrowed(name)
 }
 
-/// Control-flow context of the statement being validated.
+/// Kind of comprehension scope, used for the `'yield' inside ...` message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComprehensionKind {
+    List,
+    Set,
+    Dict,
+    Generator,
+}
+
+impl ComprehensionKind {
+    fn yield_message(self) -> &'static str {
+        match self {
+            ComprehensionKind::List => "'yield' inside list comprehension",
+            ComprehensionKind::Set => "'yield' inside set comprehension",
+            ComprehensionKind::Dict => "'yield' inside dict comprehension",
+            ComprehensionKind::Generator => "'yield' inside generator expression",
+        }
+    }
+}
+
+/// A construct in whose scope `await` is rejected with a specific message.
+#[derive(Clone, Copy)]
+enum AwaitRestriction {
+    TypeAlias,
+    TypeVarBound,
+    TypeVarDefault,
+    TypeVarTupleDefault,
+    ParamSpecDefault,
+}
+
+impl AwaitRestriction {
+    fn message(self) -> &'static str {
+        match self {
+            AwaitRestriction::TypeAlias => {
+                "await expression cannot be used within a type alias"
+            }
+            AwaitRestriction::TypeVarBound => {
+                "await expression cannot be used within a TypeVar bound"
+            }
+            AwaitRestriction::TypeVarDefault => {
+                "await expression cannot be used within a TypeVar default"
+            }
+            AwaitRestriction::TypeVarTupleDefault => {
+                "await expression cannot be used within a TypeVarTuple default"
+            }
+            AwaitRestriction::ParamSpecDefault => {
+                "await expression cannot be used within a ParamSpec default"
+            }
+        }
+    }
+}
+
+/// Control-flow and coroutine context of the statement being validated.
 #[derive(Clone, Copy)]
 struct WalkContext {
     in_loop: bool,
     in_function: bool,
+    /// The current function definition is an `async def` (lambdas never are).
+    in_async_function: bool,
     in_except_star: bool,
+    /// The current function is an async generator, so `return` may not carry a
+    /// value.
+    in_async_generator: bool,
+    /// `await`, `async for`, `async with` and asynchronous comprehensions are
+    /// legal in this scope (an async function body, or module-level code with
+    /// `PyCF_ALLOW_TOP_LEVEL_AWAIT`).
+    async_context: bool,
+    comprehension: Option<ComprehensionKind>,
+    /// The nearest type alias / type parameter scope, whose `await` error
+    /// message names the construct.
+    await_restriction: Option<AwaitRestriction>,
 }
 
 impl WalkContext {
     const MODULE: WalkContext = WalkContext {
         in_loop: false,
         in_function: false,
+        in_async_function: false,
         in_except_star: false,
+        in_async_generator: false,
+        async_context: false,
+        comprehension: None,
+        await_restriction: None,
     };
 
-    const FUNCTION: WalkContext = WalkContext {
-        in_loop: false,
-        in_function: true,
-        in_except_star: false,
-    };
+    fn module(allow_top_level_await: bool) -> WalkContext {
+        WalkContext {
+            async_context: allow_top_level_await,
+            ..WalkContext::MODULE
+        }
+    }
 
-    /// A class body is a new, non-function, non-loop context.
+    fn function(is_async: bool, is_async_generator: bool) -> WalkContext {
+        WalkContext {
+            in_function: true,
+            in_async_function: is_async,
+            in_async_generator: is_async_generator,
+            async_context: is_async,
+            ..WalkContext::MODULE
+        }
+    }
+
+    /// A class body is a new, non-function, non-loop context. It never permits
+    /// `await` or `async for`, even inside an async function.
     const CLASS: WalkContext = WalkContext::MODULE;
+
+    fn restricted(restriction: AwaitRestriction) -> WalkContext {
+        WalkContext {
+            await_restriction: Some(restriction),
+            ..WalkContext::MODULE
+        }
+    }
+
+    fn comprehension_scope(self, kind: ComprehensionKind) -> WalkContext {
+        WalkContext {
+            comprehension: Some(kind),
+            // A generator expression is an asynchronous generator wherever it
+            // appears; other comprehensions stay in the enclosing async-ness.
+            async_context: self.async_context || kind == ComprehensionKind::Generator,
+            ..self
+        }
+    }
 }
 
 /// How an expression is being bound.
@@ -723,6 +958,207 @@ fn collect_target_names(target: &ast::Expr, out: &mut HashSet<String>) {
         }
         ast::Expr::Starred(starred) => collect_target_names(&starred.value, out),
         _ => {}
+    }
+}
+
+/// Collects every assignment-expression target name in `expr`.
+///
+/// With `stop_at_scopes`, lambdas and nested comprehensions are not descended
+/// into (they form their own scopes); the iterable-expression check descends
+/// everywhere because CPython applies the flag to the whole subtree.
+fn collect_named_expressions(
+    expr: &ast::Expr,
+    stop_at_scopes: bool,
+    out: &mut Vec<(String, TextRange)>,
+) {
+    match expr {
+        ast::Expr::NamedExpr(named) => {
+            if let ast::Expr::Name(name) = named.target.as_ref() {
+                out.push((name.id.to_string(), named.range));
+            }
+            collect_named_expressions(&named.value, stop_at_scopes, out);
+            collect_named_expressions(&named.target, stop_at_scopes, out);
+        }
+        ast::Expr::BoolOp(expr) => {
+            for value in &expr.values {
+                collect_named_expressions(value, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::BinOp(expr) => {
+            collect_named_expressions(&expr.left, stop_at_scopes, out);
+            collect_named_expressions(&expr.right, stop_at_scopes, out);
+        }
+        ast::Expr::UnaryOp(expr) => collect_named_expressions(&expr.operand, stop_at_scopes, out),
+        ast::Expr::Lambda(expr) => {
+            if !stop_at_scopes {
+                collect_named_expressions(&expr.body, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::IfExp(expr) => {
+            collect_named_expressions(&expr.test, stop_at_scopes, out);
+            collect_named_expressions(&expr.body, stop_at_scopes, out);
+            collect_named_expressions(&expr.orelse, stop_at_scopes, out);
+        }
+        ast::Expr::Dict(expr) => {
+            for key in expr.keys.iter().flatten() {
+                collect_named_expressions(key, stop_at_scopes, out);
+            }
+            for value in &expr.values {
+                collect_named_expressions(value, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::Set(expr) => {
+            for element in &expr.elts {
+                collect_named_expressions(element, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::ListComp(expr) => {
+            if !stop_at_scopes {
+                collect_comprehension_expressions(
+                    &expr.generators,
+                    &[&expr.elt],
+                    stop_at_scopes,
+                    out,
+                );
+            }
+        }
+        ast::Expr::SetComp(expr) => {
+            if !stop_at_scopes {
+                collect_comprehension_expressions(
+                    &expr.generators,
+                    &[&expr.elt],
+                    stop_at_scopes,
+                    out,
+                );
+            }
+        }
+        ast::Expr::DictComp(expr) => {
+            if !stop_at_scopes {
+                collect_comprehension_expressions(
+                    &expr.generators,
+                    &[&expr.key, &expr.value],
+                    stop_at_scopes,
+                    out,
+                );
+            }
+        }
+        ast::Expr::GeneratorExp(expr) => {
+            if !stop_at_scopes {
+                collect_comprehension_expressions(
+                    &expr.generators,
+                    &[&expr.elt],
+                    stop_at_scopes,
+                    out,
+                );
+            }
+        }
+        ast::Expr::Await(expr) => collect_named_expressions(&expr.value, stop_at_scopes, out),
+        ast::Expr::Yield(expr) => {
+            if let Some(value) = &expr.value {
+                collect_named_expressions(value, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::YieldFrom(expr) => collect_named_expressions(&expr.value, stop_at_scopes, out),
+        ast::Expr::Compare(expr) => {
+            collect_named_expressions(&expr.left, stop_at_scopes, out);
+            for comparator in &expr.comparators {
+                collect_named_expressions(comparator, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::Call(expr) => {
+            collect_named_expressions(&expr.func, stop_at_scopes, out);
+            for arg in &expr.args {
+                collect_named_expressions(arg, stop_at_scopes, out);
+            }
+            for keyword in &expr.keywords {
+                collect_named_expressions(&keyword.value, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::FormattedValue(expr) => {
+            collect_named_expressions(&expr.value, stop_at_scopes, out);
+            if let Some(spec) = &expr.format_spec {
+                collect_named_expressions(spec, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::JoinedStr(expr) => {
+            for value in &expr.values {
+                collect_named_expressions(value, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::Attribute(expr) => collect_named_expressions(&expr.value, stop_at_scopes, out),
+        ast::Expr::Subscript(expr) => {
+            collect_named_expressions(&expr.value, stop_at_scopes, out);
+            collect_named_expressions(&expr.slice, stop_at_scopes, out);
+        }
+        ast::Expr::Starred(expr) => collect_named_expressions(&expr.value, stop_at_scopes, out),
+        ast::Expr::List(expr) => {
+            for element in &expr.elts {
+                collect_named_expressions(element, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::Tuple(expr) => {
+            for element in &expr.elts {
+                collect_named_expressions(element, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::Slice(expr) => {
+            for bound in [&expr.lower, &expr.upper, &expr.step].into_iter().flatten() {
+                collect_named_expressions(bound, stop_at_scopes, out);
+            }
+        }
+        ast::Expr::Constant(_) | ast::Expr::Name(_) => {}
+    }
+}
+
+fn collect_comprehension_expressions(
+    generators: &[ast::Comprehension],
+    bodies: &[&ast::Expr],
+    stop_at_scopes: bool,
+    out: &mut Vec<(String, TextRange)>,
+) {
+    for generator in generators {
+        collect_named_expressions(&generator.iter, stop_at_scopes, out);
+        for condition in &generator.ifs {
+            collect_named_expressions(condition, stop_at_scopes, out);
+        }
+    }
+    for body in bodies {
+        collect_named_expressions(body, stop_at_scopes, out);
+    }
+}
+
+/// CPython's `check_is_arg`: true unless `expr` is a constant other than the
+/// named singletons (`None`, `True`, `False`, `...`) or a tuple of constants.
+fn identity_check_argument(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Tuple(tuple) => !tuple
+            .elts
+            .iter()
+            .all(|element| matches!(element, ast::Expr::Constant(_))),
+        ast::Expr::Constant(constant) => matches!(
+            &constant.value,
+            ast::Constant::None | ast::Constant::Bool(_) | ast::Constant::Ellipsis
+        ),
+        _ => true,
+    }
+}
+
+/// CPython's `infer_type(...)->tp_name` for the constant operand of `is`.
+fn identity_literal_type(expr: &ast::Expr) -> &'static str {
+    match expr {
+        ast::Expr::Tuple(_) => "tuple",
+        ast::Expr::Constant(constant) => match &constant.value {
+            ast::Constant::Str(_) => "str",
+            ast::Constant::Bytes(_) => "bytes",
+            ast::Constant::Int(_) => "int",
+            ast::Constant::Float(_) => "float",
+            ast::Constant::Complex { .. } => "complex",
+            ast::Constant::Bool(_) => "bool",
+            ast::Constant::None => "NoneType",
+            ast::Constant::Ellipsis => "ellipsis",
+            ast::Constant::Tuple(_) => "tuple",
+        },
+        _ => "object",
     }
 }
 
@@ -877,6 +1313,8 @@ fn collect_handler_bindings(handlers: &[ast::ExceptHandler], names: &mut HashSet
 struct FunctionHead<'a> {
     name: &'a ast::Identifier,
     range: TextRange,
+    is_async: bool,
+    type_params: &'a [ast::TypeParam],
     args: &'a ast::Arguments,
     body: &'a [ast::Stmt],
     decorators: &'a [ast::Expr],
@@ -895,24 +1333,31 @@ struct TryParts<'a> {
 /// AST validation over one parsed module.
 struct Validator<'a> {
     source: &'a str,
+    /// `compile()` filename, used as the origin of emitted warnings.
+    filename: &'a str,
+    /// `PyCF_ALLOW_TOP_LEVEL_AWAIT` makes module-level code an async scope.
+    allow_top_level_await: bool,
+    /// PEP 696 defaults stripped from the AST before parsing.
+    type_param_defaults: &'a TypeParamDefaults,
 }
 
 impl<'a> Validator<'a> {
     fn validate(&self, module: &ast::Mod) -> Result<(), Issue> {
+        let context = WalkContext::module(self.allow_top_level_await);
         match module {
             ast::Mod::Module(module) => {
                 let bindings = collect_bindings(&module.body);
                 let mut scope = Scope::new(ScopeKind::Module, HashSet::new(), bindings, None);
-                self.visit_body(&module.body, WalkContext::MODULE, &mut scope)
+                self.visit_body(&module.body, context, &mut scope)
             }
             ast::Mod::Interactive(module) => {
                 let bindings = collect_bindings(&module.body);
                 let mut scope = Scope::new(ScopeKind::Module, HashSet::new(), bindings, None);
-                self.visit_body(&module.body, WalkContext::MODULE, &mut scope)
+                self.visit_body(&module.body, context, &mut scope)
             }
             ast::Mod::Expression(expression) => {
                 let mut scope = Scope::new(ScopeKind::Module, HashSet::new(), HashSet::new(), None);
-                self.visit_expr(&expression.body, WalkContext::MODULE, &mut scope)
+                self.visit_expr(&expression.body, context, &mut scope)
             }
             _ => Ok(()),
         }
@@ -920,6 +1365,17 @@ impl<'a> Validator<'a> {
 
     fn issue_at(&self, message: impl Into<String>, range: TextRange) -> Issue {
         Issue::syntax(message).at(self.source, range)
+    }
+
+    /// Emits a `SyntaxWarning` at `range` through the warnings machinery, so
+    /// filters and `catch_warnings` observe it. A filter that turns the warning
+    /// into an error produces the `SyntaxError` CPython raises instead.
+    fn warn_at(&self, message: &str, range: TextRange) -> Result<(), Issue> {
+        let line = line_column_of(self.source, byte_offset(range.start())).0;
+        match emit_syntax_warning(self.filename, message, line) {
+            Some(escalated) => Err(self.issue_at(escalated, range)),
+            None => Ok(()),
+        }
     }
 
     fn check_target(
@@ -1099,6 +1555,8 @@ impl<'a> Validator<'a> {
                 FunctionHead {
                     name: &def.name,
                     range: def.range,
+                    is_async: false,
+                    type_params: &def.type_params,
                     args: &def.args,
                     body: &def.body,
                     decorators: &def.decorator_list,
@@ -1111,6 +1569,8 @@ impl<'a> Validator<'a> {
                 FunctionHead {
                     name: &def.name,
                     range: def.range,
+                    is_async: true,
+                    type_params: &def.type_params,
                     args: &def.args,
                     body: &def.body,
                     decorators: &def.decorator_list,
@@ -1123,6 +1583,7 @@ impl<'a> Validator<'a> {
                 if def.name.as_str() == "__debug__" {
                     return Err(self.issue_at("cannot assign to __debug__", def.range));
                 }
+                self.visit_type_params(&def.type_params)?;
                 for decorator in &def.decorator_list {
                     self.visit_expr(decorator, context, scope)?;
                 }
@@ -1140,14 +1601,19 @@ impl<'a> Validator<'a> {
                 self.visit_body(&def.body, WalkContext::CLASS, &mut class_scope)
             }
             ast::Stmt::Return(ret) => {
-                if !context.in_function {
-                    return Err(self.issue_at("'return' outside function", ret.range));
-                }
                 if context.in_except_star {
                     return Err(self.issue_at(
                         "'break', 'continue' and 'return' cannot appear in an except* block",
                         ret.range,
                     ));
+                }
+                if !context.in_function {
+                    return Err(self.issue_at("'return' outside function", ret.range));
+                }
+                if context.in_async_generator && ret.value.is_some() {
+                    return Err(
+                        self.issue_at("'return' with value in async generator", ret.range)
+                    );
                 }
                 if let Some(value) = &ret.value {
                     self.visit_expr(value, context, scope)?;
@@ -1204,14 +1670,21 @@ impl<'a> Validator<'a> {
                 context,
                 scope,
             ),
-            ast::Stmt::AsyncFor(loop_stmt) => self.visit_for(
-                &loop_stmt.target,
-                &loop_stmt.iter,
-                &loop_stmt.body,
-                &loop_stmt.orelse,
-                context,
-                scope,
-            ),
+            ast::Stmt::AsyncFor(loop_stmt) => {
+                if !context.async_context {
+                    return Err(
+                        self.issue_at("'async for' outside async function", loop_stmt.range)
+                    );
+                }
+                self.visit_for(
+                    &loop_stmt.target,
+                    &loop_stmt.iter,
+                    &loop_stmt.body,
+                    &loop_stmt.orelse,
+                    context,
+                    scope,
+                )
+            }
             ast::Stmt::While(while_stmt) => {
                 self.visit_expr(&while_stmt.test, context, scope)?;
                 let body_context = WalkContext {
@@ -1230,6 +1703,11 @@ impl<'a> Validator<'a> {
                 self.visit_with(&with_stmt.items, &with_stmt.body, context, scope)
             }
             ast::Stmt::AsyncWith(with_stmt) => {
+                if !context.async_context {
+                    return Err(
+                        self.issue_at("'async with' outside async function", with_stmt.range)
+                    );
+                }
                 self.visit_with(&with_stmt.items, &with_stmt.body, context, scope)
             }
             ast::Stmt::Match(match_stmt) => {
@@ -1304,32 +1782,39 @@ impl<'a> Validator<'a> {
             ast::Stmt::Expr(expr_stmt) => self.visit_expr(&expr_stmt.value, context, scope),
             ast::Stmt::Pass(_) => Ok(()),
             ast::Stmt::Break(break_stmt) => {
+                if context.in_except_star {
+                    return Err(self.issue_at(
+                        "'break', 'continue' and 'return' cannot appear in an except* block",
+                        break_stmt.range,
+                    ));
+                }
                 if !context.in_loop {
-                    if context.in_except_star {
-                        return Err(self.issue_at(
-                            "'break', 'continue' and 'return' cannot appear in an except* block",
-                            break_stmt.range,
-                        ));
-                    }
                     return Err(self.issue_at("'break' outside loop", break_stmt.range));
                 }
                 Ok(())
             }
             ast::Stmt::Continue(continue_stmt) => {
+                if context.in_except_star {
+                    return Err(self.issue_at(
+                        "'break', 'continue' and 'return' cannot appear in an except* block",
+                        continue_stmt.range,
+                    ));
+                }
                 if !context.in_loop {
-                    if context.in_except_star {
-                        return Err(self.issue_at(
-                            "'break', 'continue' and 'return' cannot appear in an except* block",
-                            continue_stmt.range,
-                        ));
-                    }
                     return Err(
                         self.issue_at("'continue' not properly in loop", continue_stmt.range)
                     );
                 }
                 Ok(())
             }
-            ast::Stmt::TypeAlias(alias) => self.visit_expr(&alias.value, context, scope),
+            ast::Stmt::TypeAlias(alias) => {
+                self.visit_type_params(&alias.type_params)?;
+                self.visit_expr(
+                    &alias.value,
+                    WalkContext::restricted(AwaitRestriction::TypeAlias),
+                    scope,
+                )
+            }
         }
     }
 
@@ -1342,6 +1827,8 @@ impl<'a> Validator<'a> {
         let FunctionHead {
             name,
             range,
+            is_async,
+            type_params,
             args,
             body,
             decorators,
@@ -1350,6 +1837,9 @@ impl<'a> Validator<'a> {
         if name.as_str() == "__debug__" {
             return Err(self.issue_at("cannot assign to __debug__", range));
         }
+        self.visit_type_params(type_params)?;
+        self.check_duplicate_arguments(args)?;
+        self.check_bare_star(args, byte_offset(range.start()))?;
         for decorator in decorators {
             self.visit_expr(decorator, context, scope)?;
         }
@@ -1362,7 +1852,105 @@ impl<'a> Validator<'a> {
         let mut bindings = collect_bindings(body);
         bindings.extend(params.iter().cloned());
         let mut function_scope = Scope::new(ScopeKind::Function, params, bindings, Some(scope));
-        self.visit_body(body, WalkContext::FUNCTION, &mut function_scope)
+        function_scope.comprehension_iterations.clear();
+        function_scope.class_comprehension = false;
+        let is_async_generator = is_async && body_has_yield(body);
+        self.visit_body(
+            body,
+            WalkContext::function(is_async, is_async_generator),
+            &mut function_scope,
+        )
+    }
+
+    /// Validates PEP 695 type parameters. Their scope is never async, so
+    /// `await` there gets a construct-specific error message.
+    fn visit_type_params(&self, params: &[ast::TypeParam]) -> Result<(), Issue> {
+        for param in params {
+            let default_restriction = match param {
+                ast::TypeParam::TypeVar(_) => AwaitRestriction::TypeVarDefault,
+                ast::TypeParam::TypeVarTuple(_) => AwaitRestriction::TypeVarTupleDefault,
+                ast::TypeParam::ParamSpec(_) => AwaitRestriction::ParamSpecDefault,
+            };
+            if let ast::TypeParam::TypeVar(type_var) = param {
+                if let Some(bound) = &type_var.bound {
+                    let mut scope = Scope::new(
+                        ScopeKind::Function,
+                        HashSet::new(),
+                        HashSet::new(),
+                        None,
+                    );
+                    self.visit_expr(
+                        bound,
+                        WalkContext::restricted(AwaitRestriction::TypeVarBound),
+                        &mut scope,
+                    )?;
+                }
+            }
+            if let Some(default) = self.type_param_defaults.for_param(param) {
+                let mut scope =
+                    Scope::new(ScopeKind::Function, HashSet::new(), HashSet::new(), None);
+                self.visit_expr(
+                    default,
+                    WalkContext::restricted(default_restriction),
+                    &mut scope,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// CPython rejects a repeated parameter name in a `def` or `lambda`.
+    fn check_duplicate_arguments(&self, args: &ast::Arguments) -> Result<(), Issue> {
+        let mut names = HashSet::new();
+        for arg in args
+            .posonlyargs
+            .iter()
+            .chain(args.args.iter())
+            .chain(args.kwonlyargs.iter())
+        {
+            if !names.insert(arg.def.arg.to_string()) {
+                return Err(self.issue_at(
+                    format!(
+                        "duplicate argument '{}' in function definition",
+                        arg.def.arg
+                    ),
+                    arg.def.range,
+                ));
+            }
+        }
+        for arg in [args.vararg.as_deref(), args.kwarg.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if !names.insert(arg.arg.to_string()) {
+                return Err(self.issue_at(
+                    format!("duplicate argument '{}' in function definition", arg.arg),
+                    arg.range,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A bare `*` must be followed by keyword-only parameters; `def f(*, **kw)`
+    /// is rejected even though the parser accepts the shape.
+    fn check_bare_star(
+        &self,
+        args: &ast::Arguments,
+        search_start: usize,
+    ) -> Result<(), Issue> {
+        if args.vararg.is_some() || !args.kwonlyargs.is_empty() {
+            return Ok(());
+        }
+        let Some(kwarg) = &args.kwarg else {
+            return Ok(());
+        };
+        let end = byte_offset(kwarg.range.start());
+        let Some(position) = bare_star_position(self.source, search_start, end) else {
+            return Ok(());
+        };
+        let range = TextRange::empty(TextSize::from(position as u32));
+        Err(self.issue_at("named arguments must follow bare *", range))
     }
 
     fn visit_args(
@@ -1577,11 +2165,15 @@ impl<'a> Validator<'a> {
             }
             ast::Expr::UnaryOp(expr) => self.visit_expr(&expr.operand, context, scope),
             ast::Expr::Lambda(expr) => {
+                self.check_duplicate_arguments(&expr.args)?;
+                self.check_bare_star(&expr.args, byte_offset(expr.range.start()))?;
                 self.visit_args(&expr.args, context, scope)?;
                 let params = argument_names(&expr.args);
                 let mut lambda_scope =
                     Scope::new(ScopeKind::Function, params.clone(), params, Some(scope));
-                self.visit_expr(&expr.body, WalkContext::FUNCTION, &mut lambda_scope)
+                lambda_scope.comprehension_iterations.clear();
+                lambda_scope.class_comprehension = false;
+                self.visit_expr(&expr.body, WalkContext::function(false, false), &mut lambda_scope)
             }
             ast::Expr::IfExp(expr) => {
                 self.visit_expr(&expr.test, context, scope)?;
@@ -1603,23 +2195,56 @@ impl<'a> Validator<'a> {
                 }
                 Ok(())
             }
-            ast::Expr::ListComp(expr) => {
-                self.visit_comprehension(&expr.generators, &[&expr.elt], context, scope)
-            }
-            ast::Expr::SetComp(expr) => {
-                self.visit_comprehension(&expr.generators, &[&expr.elt], context, scope)
-            }
-            ast::Expr::DictComp(expr) => self.visit_comprehension(
+            ast::Expr::ListComp(expr) => self.visit_comprehension(
                 &expr.generators,
-                &[&expr.key, &expr.value],
+                &[&expr.elt],
+                ComprehensionKind::List,
+                expr.range,
                 context,
                 scope,
             ),
-            ast::Expr::GeneratorExp(expr) => {
-                self.visit_comprehension(&expr.generators, &[&expr.elt], context, scope)
+            ast::Expr::SetComp(expr) => self.visit_comprehension(
+                &expr.generators,
+                &[&expr.elt],
+                ComprehensionKind::Set,
+                expr.range,
+                context,
+                scope,
+            ),
+            ast::Expr::DictComp(expr) => self.visit_comprehension(
+                &expr.generators,
+                &[&expr.key, &expr.value],
+                ComprehensionKind::Dict,
+                expr.range,
+                context,
+                scope,
+            ),
+            ast::Expr::GeneratorExp(expr) => self.visit_comprehension(
+                &expr.generators,
+                &[&expr.elt],
+                ComprehensionKind::Generator,
+                expr.range,
+                context,
+                scope,
+            ),
+            ast::Expr::Await(expr) => {
+                if !context.async_context {
+                    if let Some(restriction) = context.await_restriction {
+                        return Err(self.issue_at(restriction.message(), expr.range));
+                    }
+                    let message = if context.in_function {
+                        "'await' outside async function"
+                    } else {
+                        "'await' outside function"
+                    };
+                    return Err(self.issue_at(message, expr.range));
+                }
+                self.visit_expr(&expr.value, context, scope)
             }
-            ast::Expr::Await(expr) => self.visit_expr(&expr.value, context, scope),
             ast::Expr::Yield(expr) => {
+                if let Some(kind) = context.comprehension {
+                    return Err(self.issue_at(kind.yield_message(), expr.range));
+                }
                 if !context.in_function {
                     return Err(self.issue_at("'yield' outside function", expr.range));
                 }
@@ -1629,12 +2254,21 @@ impl<'a> Validator<'a> {
                 Ok(())
             }
             ast::Expr::YieldFrom(expr) => {
+                if let Some(kind) = context.comprehension {
+                    return Err(self.issue_at(kind.yield_message(), expr.range));
+                }
                 if !context.in_function {
                     return Err(self.issue_at("'yield' outside function", expr.range));
+                }
+                if context.in_async_function {
+                    return Err(
+                        self.issue_at("'yield from' inside async function", expr.range)
+                    );
                 }
                 self.visit_expr(&expr.value, context, scope)
             }
             ast::Expr::Compare(expr) => {
+                self.check_identity_comparison(expr)?;
                 self.visit_expr(&expr.left, context, scope)?;
                 for comparator in &expr.comparators {
                     self.visit_expr(comparator, context, scope)?;
@@ -1699,6 +2333,33 @@ impl<'a> Validator<'a> {
         }
     }
 
+    /// Checks the operands of `is`/`is not` and emits CPython's
+    /// `SyntaxWarning` when a non-singleton constant is compared by identity.
+    fn check_identity_comparison(&self, compare: &ast::ExprCompare) -> Result<(), Issue> {
+        let mut left: &ast::Expr = &compare.left;
+        let mut left_argument = identity_check_argument(left);
+        for (operator, right) in compare.ops.iter().zip(compare.comparators.iter()) {
+            let right_argument = identity_check_argument(right);
+            if matches!(operator, ast::CmpOp::Is | ast::CmpOp::IsNot)
+                && (!left_argument || !right_argument)
+            {
+                let literal = if !left_argument { left } else { right };
+                let kind = identity_literal_type(literal);
+                let (name, suggestion) = if *operator == ast::CmpOp::Is {
+                    ("is", "==")
+                } else {
+                    ("is not", "!=")
+                };
+                let message =
+                    format!("\"{name}\" with '{kind}' literal. Did you mean \"{suggestion}\"?");
+                self.warn_at(&message, compare.range)?;
+            }
+            left = right;
+            left_argument = right_argument;
+        }
+        Ok(())
+    }
+
     /// Visits a comprehension. The outermost iterable is evaluated in the
     /// enclosing scope (its uses count there); everything else lives in the
     /// comprehension's own scope, so its names do not leak into declaration
@@ -1707,28 +2368,141 @@ impl<'a> Validator<'a> {
         &self,
         generators: &[ast::Comprehension],
         bodies: &[&ast::Expr],
+        kind: ComprehensionKind,
+        range: TextRange,
         context: WalkContext,
         scope: &mut Scope,
     ) -> Result<(), Issue> {
+        // A list/set/dict comprehension whose own clauses await or iterate
+        // asynchronously is an asynchronous comprehension, which is only legal
+        // in an async scope. Generator expressions are async generators and may
+        // appear anywhere.
+        if kind != ComprehensionKind::Generator
+            && !context.async_context
+            && comprehension_is_async(generators, bodies)
+        {
+            return Err(self.issue_at(
+                "asynchronous comprehension outside of an asynchronous function",
+                range,
+            ));
+        }
+        let class_context = scope.kind == ScopeKind::Class || scope.class_comprehension;
+        let mut iterations: Vec<HashSet<String>> = Vec::with_capacity(generators.len());
+        for generator in generators {
+            let mut names = HashSet::new();
+            collect_target_names(&generator.target, &mut names);
+            iterations.push(names);
+        }
+        // Assignment expressions anywhere in an iterable expression (including
+        // nested comprehensions and lambdas inside it) are illegal.
+        for generator in generators {
+            let mut found = Vec::new();
+            collect_named_expressions(&generator.iter, false, &mut found);
+            if let Some((_, range)) = found.first() {
+                return Err(self.issue_at(
+                    "assignment expression cannot be used in a comprehension iterable expression",
+                    *range,
+                ));
+            }
+        }
+        // Inside the comprehension body, an assignment expression may not
+        // rebind an iteration variable (of this or an enclosing comprehension).
+        for (index, generator) in generators.iter().enumerate() {
+            for condition in &generator.ifs {
+                self.check_comprehension_named_expressions(
+                    condition,
+                    Some(index),
+                    &iterations,
+                    scope,
+                    class_context,
+                )?;
+            }
+        }
+        for body in bodies {
+            self.check_comprehension_named_expressions(
+                body,
+                None,
+                &iterations,
+                scope,
+                class_context,
+            )?;
+        }
+
         let mut comprehension_scope = Scope::new(
             ScopeKind::Function,
             HashSet::new(),
             HashSet::new(),
             Some(scope),
         );
+        comprehension_scope
+            .comprehension_iterations
+            .extend(iterations);
+        comprehension_scope.class_comprehension = class_context;
+        let comprehension_context = context.comprehension_scope(kind);
         for (index, generator) in generators.iter().enumerate() {
             self.check_target(&generator.target, TargetUse::For, false)?;
             if index == 0 {
                 self.visit_expr(&generator.iter, context, scope)?;
             } else {
-                self.visit_expr(&generator.iter, context, &mut comprehension_scope)?;
+                self.visit_expr(
+                    &generator.iter,
+                    comprehension_context,
+                    &mut comprehension_scope,
+                )?;
             }
             for condition in &generator.ifs {
-                self.visit_expr(condition, context, &mut comprehension_scope)?;
+                self.visit_expr(condition, comprehension_context, &mut comprehension_scope)?;
             }
         }
         for body in bodies {
-            self.visit_expr(body, context, &mut comprehension_scope)?;
+            self.visit_expr(body, comprehension_context, &mut comprehension_scope)?;
+        }
+        Ok(())
+    }
+
+    /// Applies CPython's assignment-expression rules to the named expressions
+    /// in one comprehension body or condition.
+    fn check_comprehension_named_expressions(
+        &self,
+        expr: &ast::Expr,
+        condition_of: Option<usize>,
+        iterations: &[HashSet<String>],
+        scope: &Scope,
+        class_context: bool,
+    ) -> Result<(), Issue> {
+        let mut found = Vec::new();
+        collect_named_expressions(expr, true, &mut found);
+        for (name, range) in found {
+            if class_context {
+                return Err(self.issue_at(
+                    "assignment expression within a comprehension cannot be used in a class body",
+                    range,
+                ));
+            }
+            let declaration = iterations.iter().position(|names| names.contains(&name));
+            if let (Some(index), Some(declaration)) = (condition_of, declaration) {
+                if declaration > index {
+                    return Err(self.issue_at(
+                        format!(
+                            "comprehension inner loop cannot rebind assignment expression target '{name}'"
+                        ),
+                        range,
+                    ));
+                }
+            }
+            if declaration.is_some()
+                || scope
+                    .comprehension_iterations
+                    .iter()
+                    .any(|names| names.contains(&name))
+            {
+                return Err(self.issue_at(
+                    format!(
+                        "assignment expression cannot rebind comprehension iteration variable '{name}'"
+                    ),
+                    range,
+                ));
+            }
         }
         Ok(())
     }
@@ -1755,6 +2529,233 @@ impl<'a> Validator<'a> {
         }
         Ok(())
     }
+}
+
+/// Emits one compiler `SyntaxWarning` with `filename` and `line`.
+///
+/// Returns `Some(message)` when the active filters escalate the warning to an
+/// error; the caller then raises a `SyntaxError` carrying that message, which
+/// is what CPython's compiler does.
+fn emit_syntax_warning(filename: &str, message: &str, line: usize) -> Option<String> {
+    let message_value = value::str_alloc(message.to_string());
+    let category = exc::exception_class(exc::SYNTAX_WARNING);
+    let filename_value = value::str_alloc(filename.to_string());
+    let line_value = int_value(line as i64);
+    let roots = heap::root_values(&[message_value, category, filename_value, line_value]);
+    let args = [
+        message_value,
+        category,
+        filename_value,
+        line_value,
+        value::NONE,
+        value::NONE,
+        value::NONE,
+    ];
+    crate::modules::warnings::call("warn_explicit", &args);
+    heap::release_roots(roots);
+    if !exc::pending() {
+        return None;
+    }
+    let escalated = exc::pending_tag() == i64::from(exc::SYNTAX_WARNING);
+    exc::clear();
+    escalated.then(|| syntax_message_from_warning(message))
+}
+
+/// CPython's compiler drops the "Such sequences will not work in the future"
+/// clause when an invalid-escape warning becomes an error.
+fn syntax_message_from_warning(message: &str) -> String {
+    message.replace(". Such sequences will not work in the future.", "")
+}
+
+/// Emits the `SyntaxWarning`s CPython's compiler produces for invalid escape
+/// sequences. Returns the `SyntaxError` to raise when a warning filter
+/// escalates one of them.
+fn emit_lexical_warnings(source: &str, filename: &str) -> Option<Issue> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut byte_offsets = Vec::with_capacity(chars.len() + 1);
+    let mut offset = 0usize;
+    for ch in &chars {
+        byte_offsets.push(offset);
+        offset += ch.len_utf8();
+    }
+    byte_offsets.push(offset);
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch != '\'' && ch != '"' {
+            index += 1;
+            continue;
+        }
+        // A string's prefix is the run of ASCII letters directly before it, as
+        // long as that run is not part of a larger identifier.
+        let mut prefix_start = index;
+        while prefix_start > 0 && chars[prefix_start - 1].is_ascii_alphabetic() {
+            prefix_start -= 1;
+        }
+        let prefix: String = chars[prefix_start..index].iter().collect();
+        let real_prefix = prefix_start == 0
+            || !(chars[prefix_start - 1].is_alphanumeric() || chars[prefix_start - 1] == '_');
+        let prefix = if real_prefix {
+            prefix.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let meaningful_prefix = prefix
+            .chars()
+            .all(|prefix| matches!(prefix, 'r' | 'b' | 'u' | 'f' | 't'));
+        let raw = prefix.contains('r');
+        let quote_length =
+            if chars[index..].len() >= 3 && chars[index + 1] == ch && chars[index + 2] == ch {
+                3
+            } else {
+                1
+            };
+        let content_start = index + quote_length;
+        let mut cursor = content_start;
+        let mut content_end = chars.len();
+        if quote_length == 3 {
+            while cursor < chars.len() {
+                if chars[cursor] == '\\' {
+                    cursor += 2;
+                } else if cursor + 2 < chars.len()
+                    && chars[cursor] == ch
+                    && chars[cursor + 1] == ch
+                    && chars[cursor + 2] == ch
+                {
+                    content_end = cursor;
+                    cursor += 3;
+                    break;
+                } else {
+                    cursor += 1;
+                }
+            }
+            if content_end == chars.len() {
+                cursor = chars.len();
+            }
+        } else {
+            while cursor < chars.len() {
+                if chars[cursor] == '\\' {
+                    cursor += 2;
+                } else if chars[cursor] == ch {
+                    content_end = cursor;
+                    cursor += 1;
+                    break;
+                } else if chars[cursor] == '\n' {
+                    content_end = cursor;
+                    cursor += 1;
+                    break;
+                } else {
+                    cursor += 1;
+                }
+            }
+        }
+        if meaningful_prefix && !raw {
+            if let Some((escape_index, escape_char)) =
+                first_invalid_escape(&chars, content_start, content_end)
+            {
+                let message = invalid_escape_message(escape_char);
+                let line = 1 + chars[..escape_index].iter().filter(|&&c| c == '\n').count();
+                if let Some(escalated) = emit_syntax_warning(filename, &message, line) {
+                    let start = byte_offsets[escape_index];
+                    let end = byte_offsets[(escape_index + 2).min(chars.len())];
+                    let (line_number, column) = line_column_of(source, start);
+                    let mut issue = Issue::syntax(escalated);
+                    issue.line = line_number;
+                    issue.offset = Some(column);
+                    let (end_line, end_column) = line_column_of(source, end);
+                    issue.end_line = Some(end_line);
+                    issue.end_offset = Some(end_column);
+                    issue.text = source_line_text(source, line_number);
+                    return Some(issue);
+                }
+            }
+        }
+        index = cursor.max(index + 1);
+    }
+    None
+}
+
+/// Byte/character position of the first invalid escape in a non-raw string.
+fn first_invalid_escape(chars: &[char], start: usize, end: usize) -> Option<(usize, char)> {
+    let mut index = start;
+    while index < end {
+        if chars[index] != '\\' {
+            index += 1;
+            continue;
+        }
+        let Some(&next) = chars.get(index + 1) else {
+            return None;
+        };
+        match next {
+            '\\' | '\'' | '"' | 'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' | '\n' => {
+                index += 2;
+            }
+            '0'..='7' => {
+                index += 2;
+                let mut digits = 1;
+                while digits < 3
+                    && index < end
+                    && matches!(chars.get(index), Some(next) if ('0'..='7').contains(next))
+                {
+                    index += 1;
+                    digits += 1;
+                }
+            }
+            'x' => {
+                if index + 3 < end
+                    && chars[index + 2].is_ascii_hexdigit()
+                    && chars[index + 3].is_ascii_hexdigit()
+                {
+                    index += 4;
+                } else {
+                    return None;
+                }
+            }
+            'N' => {
+                if chars.get(index + 2) == Some(&'{') {
+                    index += 3;
+                } else {
+                    return None;
+                }
+            }
+            'u' => {
+                if index + 5 < end
+                    && chars[index + 2..index + 6]
+                        .iter()
+                        .all(char::is_ascii_hexdigit)
+                {
+                    index += 6;
+                } else {
+                    return None;
+                }
+            }
+            'U' => {
+                if index + 9 < end
+                    && chars[index + 2..index + 10]
+                        .iter()
+                        .all(char::is_ascii_hexdigit)
+                {
+                    index += 10;
+                } else {
+                    return None;
+                }
+            }
+            other => return Some((index, other)),
+        }
+    }
+    None
+}
+
+fn invalid_escape_message(escape: char) -> String {
+    format!(
+        "\"\\{escape}\" is an invalid escape sequence. Such sequences will not work in the future. Did you mean \"\\\\{escape}\"? A raw string is also an option."
+    )
+}
+
+/// Emits the `SyntaxWarning`s produced by the compiler's lexical checks and
+/// returns the `SyntaxError` a warning filter may have escalated.
+fn compiler_lexical_issue(source: &str, filename: &str) -> Option<Issue> {
+    emit_lexical_warnings(source, filename)
 }
 
 /// Raises an `Issue` with the source-position keywords CPython's
@@ -1796,6 +2797,15 @@ fn raise_issue(issue: &Issue, filename: &str) -> i64 {
 /// `__future__.CO_FUTURE_BARRY_AS_BDFL`.
 const CO_FUTURE_BARRY_AS_BDFL: i64 = 0x0040_0000;
 
+/// CPython's `PyCF_DONT_IMPLY_DEDENT`.
+const PYCF_DONT_IMPLY_DEDENT: i64 = 0x0000_0200;
+/// CPython's `PyCF_ONLY_AST`.
+const PYCF_ONLY_AST: i64 = 0x0000_0400;
+/// CPython's `PyCF_ALLOW_TOP_LEVEL_AWAIT`.
+const PYCF_ALLOW_TOP_LEVEL_AWAIT: i64 = 0x0000_2000;
+/// CPython's `PyCF_ALLOW_INCOMPLETE_INPUT`.
+const PYCF_ALLOW_INCOMPLETE_INPUT: i64 = 0x0000_4000;
+
 /// Parses `text` and applies the CPython-compatible source checks.
 fn parse_checked(
     text: &str,
@@ -1803,6 +2813,18 @@ fn parse_checked(
     filename: &str,
     barry_flag: bool,
 ) -> Result<ast::Mod, Issue> {
+    parse_checked_full(text, mode, filename, barry_flag, false).map(|(module, _)| module)
+}
+
+/// [`parse_checked`] plus the PEP 750 template literals referenced by the
+/// parsed AST.
+fn parse_checked_full(
+    text: &str,
+    mode: UnitMode,
+    filename: &str,
+    barry_flag: bool,
+    allow_top_level_await: bool,
+) -> Result<(ast::Mod, Arc<Vec<TemplateString>>), Issue> {
     let barry = barry_flag || source_enables_barry(text);
     if barry {
         // With Barry as BDFL the spellings swap: `!=` is rejected and `<>` is
@@ -1816,16 +2838,59 @@ fn parse_checked(
             ));
         }
         if let Some(rewritten) = rewrite_diamond_operators(text) {
-            let module = parse_with_repair(&rewritten, mode, filename)
+            let (module, defaults) = parse_with_repair(&rewritten, mode, filename)
                 .map_err(|error| parse_issue(text, &error))?;
-            Validator { source: text }.validate(&module)?;
-            return Ok(module);
+            return finish_parsed(
+                rewritten.as_str(),
+                module,
+                &defaults,
+                text,
+                filename,
+                allow_top_level_await,
+            );
         }
     }
-    let module =
+    let (module, defaults) =
         parse_with_repair(text, mode, filename).map_err(|error| parse_issue(text, &error))?;
-    Validator { source: text }.validate(&module)?;
-    Ok(module)
+    finish_parsed(
+        text,
+        module,
+        &defaults,
+        text,
+        filename,
+        allow_top_level_await,
+    )
+}
+
+/// Resolves template-string placeholders, validates the AST and returns the
+/// unit payload. `error_text` is the source the positions refer to (the Barry
+/// rewrite preserves offsets, so it is the original text for diagnostics).
+fn finish_parsed(
+    source: &str,
+    module: ast::Mod,
+    type_param_defaults: &TypeParamDefaults,
+    error_text: &str,
+    filename: &str,
+    allow_top_level_await: bool,
+) -> Result<(ast::Mod, Arc<Vec<TemplateString>>), Issue> {
+    let parsed = rustpython_parser::template::resolve_module(source, module).map_err(|error| {
+        let mut issue = Issue::syntax(error.error.to_string());
+        let (line, column) = line_column_of(error_text, byte_offset(error.location));
+        issue.line = line;
+        issue.offset = Some(column);
+        issue.end_line = Some(line);
+        issue.end_offset = Some(column);
+        issue.text = source_line_text(error_text, line);
+        issue
+    })?;
+    Validator {
+        source: error_text,
+        filename,
+        allow_top_level_await,
+        type_param_defaults,
+    }
+    .validate(&parsed.module)?;
+    Ok((parsed.module, Arc::new(parsed.templates)))
 }
 
 /// Parses `text`, retrying once with blank-line continuations repaired.
@@ -1834,14 +2899,33 @@ fn parse_checked(
 /// backslash; this lexer emits a spurious logical newline for it. Replacing
 /// that backslash with a space is equivalent (the continued line contains
 /// only whitespace) and keeps every byte offset stable.
-fn parse_with_repair(text: &str, mode: UnitMode, filename: &str) -> Result<ast::Mod, ParseError> {
-    match parse(text, parse_mode(mode), filename) {
-        Ok(module) => Ok(module),
+fn parse_with_repair(
+    text: &str,
+    mode: UnitMode,
+    filename: &str,
+) -> Result<(ast::Mod, TypeParamDefaults), ParseError> {
+    match parse_tokens_and_type_params(text, mode, filename) {
+        Ok(parsed) => Ok(parsed),
         Err(error) => match repair_blank_continuations(text) {
-            Some(repaired) => parse(&repaired, parse_mode(mode), filename),
+            Some(repaired) => parse_tokens_and_type_params(&repaired, mode, filename),
             None => Err(error),
         },
     }
+}
+
+/// Lexes and parses one source text, retaining the PEP 696 type-parameter
+/// defaults the parser strips before building the AST.
+fn parse_tokens_and_type_params(
+    text: &str,
+    mode: UnitMode,
+    filename: &str,
+) -> Result<(ast::Mod, TypeParamDefaults), ParseError> {
+    let mode = parse_mode(mode);
+    let tokens: Vec<_> = lex_starts_at(text, mode, TextSize::default()).collect();
+    let (tokens, defaults) =
+        rustpython_parser::type_params::rewrite_tokens(text, filename, TextSize::default(), tokens);
+    let module = parse_tokens(tokens, mode, filename)?;
+    Ok((module, defaults))
 }
 
 /// Rewrites a code-level trailing `\` whose following physical line is blank.
@@ -2083,6 +3167,12 @@ fn parse_issue(text: &str, error: &ParseError) -> Issue {
     if let Some(target) = bad_except_target(text, line) {
         return target;
     }
+    if let Some(target) = named_expression_target_issue(text, byte_offset(error.offset)) {
+        return target;
+    }
+    if let Some(target) = comprehension_target_issue(text, byte_offset(error.offset)) {
+        return target;
+    }
     let mut issue = match &error.error {
         ParseErrorType::Lexical(lexical) => lexical_issue(text, lexical),
         ParseErrorType::UnrecognizedToken(token, expected) => {
@@ -2112,7 +3202,138 @@ fn parse_issue(text: &str, error: &ParseError) -> Issue {
     } else if error.error.is_indentation_error() {
         issue.tag = ExcKind::IndentationError.tag();
     }
+    if parse_error_is_incomplete(text, error) {
+        issue.incomplete = true;
+    }
     issue
+}
+
+/// Whether CPython's tokenizer would have stopped at the end of the source
+/// (`_is_end_of_source`), which `PyCF_ALLOW_INCOMPLETE_INPUT` reports as
+/// `_IncompleteInputError` instead of a syntax error.
+fn parse_error_is_incomplete(text: &str, error: &ParseError) -> bool {
+    match &error.error {
+        ParseErrorType::Eof => true,
+        ParseErrorType::Lexical(LexicalErrorType::Eof) => true,
+        ParseErrorType::Lexical(LexicalErrorType::StringError) => {
+            let scan = scan_delimiters(text);
+            let Some(start) = scan.unclosed_start else {
+                return false;
+            };
+            if scan.unclosed_triple_quote {
+                return true;
+            }
+            // A single-quoted literal that reaches a physical newline ends the
+            // token there (CPython's E_EOLS) unless the newline itself is
+            // escaped, in which case the literal runs to the end of input.
+            let chars: Vec<char> = text.chars().collect();
+            let mut index = start + 1;
+            while index < chars.len() {
+                if chars[index] == '\\' {
+                    index += 2;
+                    continue;
+                }
+                if chars[index] == '\n' {
+                    return false;
+                }
+                index += 1;
+            }
+            // CPython only reports a single-quoted literal that runs off the
+            // end of input as incomplete when it contains an escape (a plain
+            // unterminated literal is an immediate tokenizer error).
+            chars[start..].iter().any(|ch| *ch == '\\')
+        }
+        ParseErrorType::Lexical(LexicalErrorType::FStringError(_))
+        | ParseErrorType::Lexical(LexicalErrorType::TemplateError(_)) => {
+            let scan = scan_delimiters(text);
+            scan.unclosed_start.is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Translates a parser rejection at `:=` into CPython's
+/// "cannot use assignment expressions with <kind>" message.
+fn named_expression_target_issue(text: &str, offset: usize) -> Option<Issue> {
+    if !text.get(offset..)?.starts_with(":=") {
+        return None;
+    }
+    // CPython first parses the whole expression to the left of `:=`, then
+    // reports its kind. A parenthesized operand is missing its closing paren
+    // at this point, so try both the raw prefix and a repaired one.
+    let prefix = &text[..offset];
+    let repaired = if prefix.trim_start().starts_with('(') {
+        Some(format!("{prefix})"))
+    } else {
+        None
+    };
+    for candidate in [prefix.to_string()].into_iter().chain(repaired) {
+        let Ok(ast::Mod::Expression(expression)) = parse(&candidate, Mode::Expression, "<test>")
+        else {
+            continue;
+        };
+        let (kind, _) = target_kind(&expression.body);
+        if kind == "name" || kind == "named expression" {
+            // `x := 0` at statement level is reported as plain invalid syntax.
+            return None;
+        }
+        let start = byte_offset(expression.body.range().start());
+        let mut issue = Issue::syntax(format!("cannot use assignment expressions with {kind}"));
+        let (line, column) = line_column_of(text, start);
+        issue.line = line;
+        issue.offset = Some(column);
+        let (end_line, end_column) = line_column_of(text, offset);
+        issue.end_line = Some(end_line);
+        issue.end_offset = Some(end_column);
+        issue.text = source_line_text(text, line);
+        return Some(issue);
+    }
+    None
+}
+
+/// Detects `[a := 0, b := 1 for ...]`: CPython's parser parses the comma list
+/// before `for` as if it were a comprehension target and asks for parentheses.
+fn comprehension_target_issue(text: &str, offset: usize) -> Option<Issue> {
+    let rest = text.get(offset..)?;
+    if !rest.starts_with("for") {
+        return None;
+    }
+    let after = rest[3..].chars().next();
+    if after.is_some_and(|next| next == '_' || next.is_alphanumeric()) {
+        return None;
+    }
+    let before = &text[..offset];
+    let mut depth = 0usize;
+    let mut opener = None;
+    for (index, ch) in before.char_indices().rev() {
+        match ch {
+            ')' | ']' | '}' => depth += 1,
+            '(' | '[' | '{' => {
+                if depth == 0 {
+                    opener = Some(index);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let opener = opener?;
+    let content = &before[opener + 1..];
+    if !content.contains(":=") || !content.contains(',') {
+        return None;
+    }
+    let start = opener + 1 + (content.len() - content.trim_start().len());
+    let end = opener + 1 + content.trim_end().len();
+    let (line, column) = line_column_of(text, start);
+    let mut issue = Issue::syntax("did you forget parentheses around the comprehension target?");
+    issue.line = line;
+    issue.offset = Some(column);
+    let (end_line, end_column) = line_column_of(text, end);
+    issue.end_line = Some(end_line);
+    issue.end_offset = Some(end_column);
+    issue.text = source_line_text(text, line);
+    Some(issue)
 }
 
 fn token_is_control(token: &rustpython_parser::Tok) -> bool {
@@ -2201,6 +3422,10 @@ struct DelimiterScan {
     unmatched_close: Option<char>,
     unclosed_triple: Option<(char, usize)>,
     unclosed_single: Option<(char, usize)>,
+    /// Character index of the opening quote of the first unterminated string.
+    unclosed_start: Option<usize>,
+    /// Whether the unterminated string was triple-quoted.
+    unclosed_triple_quote: bool,
 }
 
 /// Lightweight delimiter scan used to describe lexical bracket/string errors.
@@ -2242,6 +3467,8 @@ fn scan_delimiters(text: &str) -> DelimiterScan {
                 }
                 if !closed {
                     scan.unclosed_triple = Some((ch, line_of(start)));
+                    scan.unclosed_start = Some(start);
+                    scan.unclosed_triple_quote = true;
                     break;
                 }
             } else {
@@ -2262,6 +3489,7 @@ fn scan_delimiters(text: &str) -> DelimiterScan {
                 }
                 if !closed {
                     scan.unclosed_single = Some((ch, line_of(start)));
+                    scan.unclosed_start = Some(start);
                     break;
                 }
             }
@@ -2502,7 +3730,57 @@ fn normalize_encoding(name: &str) -> Option<&'static str> {
 // Compiled unit registry and code objects
 // ---------------------------------------------------------------------------
 
+/// Compiler flags of the `__future__` features (`CO_FUTURE_*`).
+const FUTURE_FLAGS_MASK: i64 = 0x01FE_0000;
+
+/// Compiler flag of one `__future__` feature name.
+fn future_feature_flag(name: &str) -> Option<i64> {
+    Some(match name {
+        "division" => 0x0002_0000,
+        "absolute_import" => 0x0004_0000,
+        "with_statement" => 0x0008_0000,
+        "print_function" => 0x0010_0000,
+        "unicode_literals" => 0x0020_0000,
+        "barry_as_FLUFL" => 0x0040_0000,
+        "generator_stop" => 0x0080_0000,
+        "annotations" => 0x0100_0000,
+        _ => return None,
+    })
+}
+
+/// `CO_FUTURE_*` bits enabled by module-level `from __future__ import ...`.
+fn module_future_flags(module: &ast::Mod) -> i64 {
+    fn visit(body: &[ast::Stmt], flags: &mut i64) {
+        for statement in body {
+            let ast::Stmt::ImportFrom(import) = statement else {
+                continue;
+            };
+            if import.level.as_ref().map_or(0, |level| level.to_u32()) != 0
+                || import
+                    .module
+                    .as_ref()
+                    .map_or(true, |name| name.as_str() != "__future__")
+            {
+                continue;
+            }
+            for alias in &import.names {
+                if let Some(flag) = future_feature_flag(alias.name.as_str()) {
+                    *flags |= flag;
+                }
+            }
+        }
+    }
+    let mut flags = 0;
+    match module {
+        ast::Mod::Module(module) => visit(&module.body, &mut flags),
+        ast::Mod::Interactive(module) => visit(&module.body, &mut flags),
+        _ => {}
+    }
+    flags
+}
+
 fn store_unit(unit: Unit) -> i64 {
+    let flags = (unit.flags & FUTURE_FLAGS_MASK) | module_future_flags(&unit.module);
     let code = value::code_new(value::CodeState {
         name: "<module>".to_string(),
         qualname: "<module>".to_string(),
@@ -2511,8 +3789,9 @@ fn store_unit(unit: Unit) -> i64 {
         argcount: 0,
         posonlyargcount: 0,
         kwonlyargcount: 0,
-        // CO_NEWLOCALS: a module body receives its own namespace.
-        flags: 0x0002,
+        // CPython module code carries no CO_NEWLOCALS; the runtime adds no
+        // bits of its own so `co_flags` reflects `__future__` imports exactly.
+        flags: flags as u32,
         nlocals: 0,
         varnames: Vec::new(),
         source: Some(unit.source.clone()),
@@ -2526,6 +3805,21 @@ fn store_unit(unit: Unit) -> i64 {
     code
 }
 
+/// Stores `unit` unless an identical compilation already produced a code
+/// object, in which case that object is reused (see [`CompileKey`]).
+fn store_unit_cached(unit: Unit, key: Option<CompileKey>) -> i64 {
+    if let Some(key) = &key {
+        if let Some(code) = units_lock().by_key.get(key) {
+            return *code;
+        }
+    }
+    let code = store_unit(unit);
+    if let Some(key) = key {
+        units_lock().by_key.insert(key, code);
+    }
+    code
+}
+
 fn unit_for_code(code: i64) -> Option<Arc<Unit>> {
     let units = units_lock();
     let id = *units.by_code.get(&code)?;
@@ -2536,10 +3830,16 @@ fn unit_for_code(code: i64) -> Option<Arc<Unit>> {
 // Function body registry
 // ---------------------------------------------------------------------------
 
-fn register_def(def: DynDef, slot_names: Vec<String>, hidden: usize) -> usize {
+fn register_def(
+    def: DynDef,
+    templates: Arc<Vec<TemplateString>>,
+    slot_names: Vec<String>,
+    hidden: usize,
+) -> usize {
     let mut defs = defs_lock();
     defs.push(Arc::new(RegisteredDef {
         def,
+        templates,
         slot_names,
         hidden,
     }));
@@ -2587,7 +3887,15 @@ fn run_registered(entry: &RegisteredDef, all: &[i64]) -> i64 {
     let envs = all[2..2 + env_count].to_vec();
     let params = &all[entry.hidden..];
     let locals = value::dict_new(Vec::new());
-    let mut interp = Interp::new(globals_ns, locals, None, envs, String::new(), false);
+    let mut interp = Interp::new(
+        globals_ns,
+        locals,
+        None,
+        envs,
+        String::new(),
+        false,
+        entry.templates.clone(),
+    );
     for (name, item) in entry.slot_names.iter().zip(params) {
         interp.set_local(name, *item);
     }
@@ -2636,6 +3944,9 @@ struct Interp {
     /// First bound parameter of the running runtime-compiled method. Zero-arg
     /// `super()` uses it as `__self__`; `NONE` outside a method body.
     receiver: i64,
+    /// PEP 750 template literals of the running unit; placeholder `Name`
+    /// expressions resolve through this table.
+    templates: Arc<Vec<TemplateString>>,
     roots: Roots,
 }
 
@@ -2647,6 +3958,7 @@ impl Interp {
         captures: Vec<i64>,
         filename: String,
         single: bool,
+        templates: Arc<Vec<TemplateString>>,
     ) -> Interp {
         let mut roots = Roots::new();
         roots.push(globals_ns);
@@ -2666,6 +3978,7 @@ impl Interp {
             global_names: Vec::new(),
             nonlocal_names: Vec::new(),
             receiver: value::NONE,
+            templates,
             roots,
         }
     }
@@ -3427,6 +4740,7 @@ impl Interp {
                 envs,
                 self.filename.clone(),
                 false,
+                self.templates.clone(),
             );
             body.exec_stmts(&node.body)?;
         }
@@ -3567,7 +4881,7 @@ impl Interp {
         }
 
         let slot_names: Vec<String> = plans.iter().map(|(name, _, _)| name.clone()).collect();
-        let id = register_def(def, slot_names, hidden);
+        let id = register_def(def, self.templates.clone(), slot_names, hidden);
 
         let mut signature: Vec<value::ParamMeta> = Vec::with_capacity(hidden + plans.len());
         signature.push(value::ParamMeta {
@@ -3681,13 +4995,27 @@ impl Interp {
     fn eval(&mut self, expression: &ast::Expr) -> EvalResult {
         match expression {
             ast::Expr::Constant(constant) => Ok(self.constant(&constant.value)),
-            ast::Expr::Name(name) => match self.lookup(&name.id) {
-                Some(item) => Ok(item),
-                None => Err(raise_tag(
-                    ExcKind::NameError,
-                    &format!("name '{}' is not defined", name.id),
-                )),
-            },
+            ast::Expr::Name(name) => {
+                if let Some(range) =
+                    rustpython_parser::template::template_placeholder_range(name.id.as_str())
+                {
+                    if let Some(template) = self
+                        .templates
+                        .iter()
+                        .find(|template| template.range == range)
+                        .cloned()
+                    {
+                        return self.eval_template(&template);
+                    }
+                }
+                match self.lookup(&name.id) {
+                    Some(item) => Ok(item),
+                    None => Err(raise_tag(
+                        ExcKind::NameError,
+                        &format!("name '{}' is not defined", name.id),
+                    )),
+                }
+            }
             ast::Expr::Attribute(attribute) => {
                 let object = self.eval(&attribute.value)?;
                 self.roots.push(object);
@@ -3847,6 +5175,64 @@ impl Interp {
             }
             ast::Expr::Slice(_) => Err(raise_syntax("a slice is only valid inside a subscript")),
         }
+    }
+
+    /// Builds a PEP 750 `string.templatelib.Template` for one literal group.
+    fn eval_template(&mut self, template: &TemplateString) -> EvalResult {
+        let mut strings: Vec<i64> = Vec::with_capacity(template.strings.len());
+        for part in &template.strings {
+            let text = value::str_alloc(part.value.clone());
+            self.roots.push(text);
+            strings.push(text);
+        }
+        let mut interpolations: Vec<i64> = Vec::with_capacity(template.interpolations.len());
+        for interpolation in &template.interpolations {
+            let value = self.eval(&interpolation.value)?;
+            self.roots.push(value);
+            let format_spec = match &interpolation.format_spec {
+                Some(spec) => {
+                    let spec = self.eval(spec)?;
+                    self.roots.push(spec);
+                    spec
+                }
+                None => value::NONE,
+            };
+            let conversion = match interpolation.conversion {
+                ast::ConversionFlag::None => 0,
+                ast::ConversionFlag::Str => 1,
+                ast::ConversionFlag::Repr => 2,
+                ast::ConversionFlag::Ascii => 3,
+            };
+            let expression = interpolation.expression.as_bytes();
+            let item = abi::hydro_interpolation_new(
+                value,
+                expression.as_ptr(),
+                expression.len(),
+                conversion,
+                format_spec,
+                u8::from(interpolation.self_documenting),
+            );
+            if exc::pending() {
+                return Err(Flow::Raise);
+            }
+            self.roots.push(item);
+            interpolations.push(item);
+        }
+        let strings_token = abi::hydro_gc_scope_push(strings.as_ptr(), strings.len());
+        let interpolations_token =
+            abi::hydro_gc_scope_push(interpolations.as_ptr(), interpolations.len());
+        let result = abi::hydro_template_new(
+            strings.len(),
+            strings.as_ptr(),
+            interpolations.len(),
+            interpolations.as_ptr(),
+        );
+        abi::hydro_gc_scope_pop(interpolations_token);
+        abi::hydro_gc_scope_pop(strings_token);
+        if exc::pending() {
+            return Err(Flow::Raise);
+        }
+        Ok(result)
     }
 
     fn constant(&mut self, constant: &ast::Constant) -> i64 {
@@ -4152,6 +5538,7 @@ impl Interp {
             envs,
             self.filename.clone(),
             false,
+            self.templates.clone(),
         );
         inner.roots.push(output);
         inner.run_comprehension(generators, 0, &kind, output)?;
@@ -4463,6 +5850,7 @@ fn run_unit(unit: &Unit, globals_ns: i64, locals_ns: i64, mirror: Option<String>
         Vec::new(),
         unit.filename.clone(),
         unit.mode == UnitMode::Single,
+        unit.templates.clone(),
     );
     match &unit.module {
         ast::Mod::Module(module) => {
@@ -4486,8 +5874,12 @@ fn run_source(
     locals_ns: i64,
     mirror: Option<String>,
 ) -> EvalResult {
-    let module = match parse_checked(text, mode, filename, false) {
-        Ok(module) => module,
+    if let Some(issue) = compiler_lexical_issue(text, filename) {
+        raise_issue(&issue, filename);
+        return Err(Flow::Raise);
+    }
+    let (module, templates) = match parse_checked_full(text, mode, filename, false, false) {
+        Ok(parsed) => parsed,
         Err(issue) => {
             raise_issue(&issue, filename);
             return Err(Flow::Raise);
@@ -4500,6 +5892,7 @@ fn run_source(
         flags: 0,
         module,
         source: text.to_string(),
+        templates,
     };
     run_unit(&unit, globals_ns, locals_ns, mirror)
 }
@@ -4544,6 +5937,103 @@ fn resolve_namespaces(
 // ---------------------------------------------------------------------------
 // Builtins entry points
 // ---------------------------------------------------------------------------
+
+/// `compile(..., PyCF_ONLY_AST)`: returns the runtime `ast` tree for the
+/// source instead of a code object.
+fn compile_only_ast(text: &str, filename: &str, mode: UnitMode) -> i64 {
+    let source = value::str_alloc(text.to_string());
+    let filename_value = value::str_alloc(filename.to_string());
+    let mode_value = value::str_alloc(
+        if mode == UnitMode::Eval {
+            "eval"
+        } else {
+            "exec"
+        }
+        .to_string(),
+    );
+    let roots = heap::root_values(&[source, filename_value, mode_value]);
+    let parsed = crate::modules::ast::call("parse", &[source, filename_value, mode_value]);
+    if exc::pending() || mode != UnitMode::Single {
+        heap::release_roots(roots);
+        return parsed;
+    }
+    // `single` compiles to an `ast.Interactive` module node.
+    let body = value::instance_attr(parsed, "body");
+    let Some(body) = body else {
+        heap::release_roots(roots);
+        return parsed;
+    };
+    let Some(class) = interactive_ast_class() else {
+        heap::release_roots(roots);
+        return parsed;
+    };
+    let values = heap::root_values(&[parsed, body, class]);
+    let node = value::instance_new(class);
+    let node_root = heap::root_values(std::slice::from_ref(&node));
+    value::instance_setattr(node, "body".to_string(), body);
+    heap::release_roots(node_root);
+    heap::release_roots(values);
+    heap::release_roots(roots);
+    node
+}
+
+/// The `ast.Interactive` class, created on first use (the runtime AST surface
+/// does not predefine it because `ast.parse` never returns one).
+fn interactive_ast_class() -> Option<i64> {
+    if let Some(class) = globals::registry_get("compile.ast_interactive") {
+        if value::as_class(class).is_some() {
+            return Some(class);
+        }
+    }
+    let base = crate::modules::ast::class_value("ast", "AST")?;
+    let roots = heap::root_values(&[base]);
+    let class = value::class_new("Interactive".to_string(), base, Vec::new());
+    heap::release_roots(roots);
+    heap::add_thread_root(class);
+    globals::registry_set("compile.ast_interactive", class);
+    globals::set_attribute_override("ast", "Interactive", class);
+    Some(class)
+}
+
+/// Resolves the `_IncompleteInputError` builtin class the standard library's
+/// `codeop` catches, if the exception registry provides it.
+fn incomplete_input_class() -> Option<i64> {
+    if let Some(class) = globals::lookup("builtins", "_IncompleteInputError") {
+        if value::as_class(class).is_some() {
+            return Some(class);
+        }
+    }
+    let class = crate::modules::builtins::constant("_IncompleteInputError");
+    if exc::pending() {
+        exc::clear();
+        return None;
+    }
+    value::as_class(class).is_some().then_some(class)
+}
+
+/// Raises `_IncompleteInputError("incomplete input")`; falls back to a plain
+/// `SyntaxError` when the class has not been registered.
+fn raise_incomplete_input(issue: &Issue, filename: &str) -> i64 {
+    let message = "incomplete input";
+    if let Some(class) = incomplete_input_class() {
+        let message_value = value::str_alloc(message.to_string());
+        let roots = heap::root_values(&[class, message_value]);
+        let args = [message_value];
+        let instance = runtime_builtins::call(class, 1, args.as_ptr());
+        heap::release_roots(roots);
+        if !exc::pending() {
+            return exc::raise_value(instance);
+        }
+        exc::clear();
+    }
+    let mut fallback = Issue::syntax(message);
+    fallback.line = issue.line;
+    fallback.offset = issue.offset;
+    fallback.end_line = issue.end_line;
+    fallback.end_offset = issue.end_offset;
+    fallback.text = issue.text.clone();
+    raise_issue(&fallback, filename)
+}
 
 /// `compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1)`.
 ///
@@ -4608,37 +6098,77 @@ pub(crate) fn builtin_compile(args: &[i64]) -> i64 {
     } else {
         0
     };
-    // `dont_inherit` and `optimize` are validated but do not change the
-    // executed semantics: the evaluator keeps asserts and annotations as
-    // written, exactly like `optimize=-1`.
+    if flags < 0 {
+        return exc::raise_with_message(ExcKind::ValueError.tag(), "compile(): unrecognised flags");
+    }
+    // `dont_inherit` affects only inherited `__future__` flags; the runtime
+    // never inherits them implicitly. It still binds and coerces like CPython.
     let _dont_inherit = args
         .get(4)
         .map(|item| value::truthy(*item))
         .unwrap_or(false);
     if let Some(optimize) = args.get(5) {
-        if *optimize != value::NONE && value::as_integer(*optimize).is_none() {
-            return exc::raise_with_message(
-                ExcKind::TypeError.tag(),
-                &format!(
-                    "compile() arg 6 must be an integer, not '{}'",
-                    value::type_name(*optimize)
-                ),
-            );
+        if *optimize != value::NONE {
+            let Some(level) = value::as_integer(*optimize) else {
+                return exc::raise_with_message(
+                    ExcKind::TypeError.tag(),
+                    &format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        value::type_name(*optimize)
+                    ),
+                );
+            };
+            if !(-1..=2).contains(&level) {
+                return exc::raise_with_message(
+                    ExcKind::ValueError.tag(),
+                    "compile(): invalid optimize value",
+                );
+            }
         }
     }
+    // Invalid escape sequences warn during tokenization, even when the source
+    // is otherwise invalid.
+    if let Some(issue) = compiler_lexical_issue(&text, filename) {
+        return raise_issue(&issue, filename);
+    }
+    if flags & PYCF_ONLY_AST != 0 {
+        return compile_only_ast(&text, filename, mode);
+    }
     let barry_flag = flags & CO_FUTURE_BARRY_AS_BDFL != 0;
-    let module = match parse_checked(&text, mode, filename, barry_flag) {
-        Ok(module) => module,
-        Err(issue) => return raise_issue(&issue, filename),
-    };
-    store_unit(Unit {
-        source: text.clone(),
+    let allow_top_level_await = flags & PYCF_ALLOW_TOP_LEVEL_AWAIT != 0;
+    let (module, templates) = match parse_checked_full(
+        &text,
         mode,
+        filename,
+        barry_flag,
+        allow_top_level_await,
+    ) {
+        Ok(parsed) => parsed,
+        Err(issue) => {
+            if issue.incomplete && flags & PYCF_ALLOW_INCOMPLETE_INPUT != 0 {
+                return raise_incomplete_input(&issue, filename);
+            }
+            return raise_issue(&issue, filename);
+        }
+    };
+    let key = CompileKey {
+        source: text.clone(),
         filename: filename.to_string(),
-        first_line: 1,
-        flags,
-        module,
-    })
+        mode,
+        flags: flags & !(PYCF_DONT_IMPLY_DEDENT | PYCF_ALLOW_INCOMPLETE_INPUT),
+    };
+    store_unit_cached(
+        Unit {
+            source: text.clone(),
+            mode,
+            filename: filename.to_string(),
+            first_line: 1,
+            flags,
+            module,
+            templates,
+        },
+        Some(key),
+    )
 }
 
 /// `exec(source, globals=None, locals=None, /, *, closure=None)`.
@@ -4933,5 +6463,232 @@ mod validation_tests {
     #[test]
     fn blank_line_after_line_continuation() {
         accepts("\\\npass\n        \\\n\npass\n");
+    }
+
+    #[test]
+    fn named_expression_target_messages() {
+        let issue = rejection("((a, b) := (1, 2))");
+        assert_eq!(
+            issue.message,
+            "cannot use assignment expressions with tuple"
+        );
+        let issue = rejection("(lambda: x := 1)");
+        assert_eq!(
+            issue.message,
+            "cannot use assignment expressions with lambda"
+        );
+        let issue = rejection("[i := 0, j := 1 for i, j in [(1, 2)]]");
+        assert_eq!(
+            issue.message,
+            "did you forget parentheses around the comprehension target?"
+        );
+    }
+
+    #[test]
+    fn named_expression_comprehension_rules() {
+        // Rebind of an iteration variable.
+        for source in [
+            "[(i := 0) for i in range(5)]",
+            "{i: (j := 0) for i in range(5) for j in range(5)}",
+            "[[(j := 0) for i in range(5)] for j in range(5)]",
+        ] {
+            assert!(
+                rejection(source).message.starts_with(
+                    "assignment expression cannot rebind comprehension iteration variable"
+                ),
+                "{source}"
+            );
+        }
+        // Inner loop declared after the assignment expression.
+        assert_eq!(
+            rejection("[i for i in range(5) if (j := 0) for j in range(5)]").message,
+            "comprehension inner loop cannot rebind assignment expression target 'j'"
+        );
+        // Assignment expression in any iterable expression.
+        assert_eq!(
+            rejection("[i for i in [j for j in range(5) if (j := True)]]").message,
+            "assignment expression cannot be used in a comprehension iterable expression"
+        );
+        // Class bodies cannot host it inside the comprehension.
+        assert_eq!(
+            rejection("class Foo:\n [(42, (((j := i)))) for i in range(5)]\n").message,
+            "assignment expression within a comprehension cannot be used in a class body"
+        );
+        accepts("[(y := i) for i in range(5)]");
+    }
+
+    #[test]
+    fn except_star_rejects_loop_control_even_in_loops() {
+        let message = "'break', 'continue' and 'return' cannot appear in an except* block";
+        for source in [
+            "for i in range(5):\n try:\n  pass\n except* Exception:\n  if i: break\n",
+            "for i in range(5):\n try:\n  pass\n except* Exception:\n  continue\n",
+            "def f():\n for i in range(5):\n  try:\n   pass\n  except* Exception:\n   return 1\n",
+        ] {
+            assert_eq!(rejection(source).message, message);
+        }
+    }
+
+    #[test]
+    fn duplicate_function_arguments_are_rejected() {
+        assert_eq!(
+            rejection("def f(x, x):\n pass\n").message,
+            "duplicate argument 'x' in function definition"
+        );
+        assert_eq!(
+            rejection("g = lambda x, x: 1").message,
+            "duplicate argument 'x' in function definition"
+        );
+    }
+
+    #[test]
+    fn future_imports_set_compiler_flags() {
+        let module = parse_checked(
+            "from __future__ import annotations\nx = 1\n",
+            UnitMode::Exec,
+            "<test>",
+            false,
+        )
+        .expect("future import compiles");
+        assert_eq!(module_future_flags(&module) & 0x0100_0000, 0x0100_0000);
+        let module = parse_checked("x = 1\n", UnitMode::Exec, "<test>", false)
+            .expect("plain source compiles");
+        assert_eq!(module_future_flags(&module), 0);
+    }
+
+    #[test]
+    fn invalid_escape_sequences_are_detected() {
+        let chars: Vec<char> = r"'\e'".chars().collect();
+        assert_eq!(first_invalid_escape(&chars, 1, 3), Some((1, 'e')));
+        let chars: Vec<char> = r"'\n\\\x41'".chars().collect();
+        assert_eq!(first_invalid_escape(&chars, 1, 9), None);
+    }
+
+    #[test]
+    fn await_requires_an_async_scope() {
+        assert_eq!(rejection("await x").message, "'await' outside function");
+        assert_eq!(
+            rejection("class C:\n await x").message,
+            "'await' outside function"
+        );
+        assert_eq!(
+            rejection("def f():\n await x").message,
+            "'await' outside async function"
+        );
+        assert_eq!(
+            rejection("lambda: await x").message,
+            "'await' outside async function"
+        );
+        accepts("async def f():\n await x\n");
+        assert_eq!(
+            rejection("[await x for x in y]").message,
+            "asynchronous comprehension outside of an asynchronous function"
+        );
+        assert_eq!(
+            rejection("def f():\n [await x for x in y]").message,
+            "asynchronous comprehension outside of an asynchronous function"
+        );
+        accepts("async def f():\n [await x for x in y]\n");
+        accepts("(await x for x in y)");
+        accepts("def f():\n (await x for x in y)\n");
+        assert_eq!(
+            rejection("(x for x in [await y for y in z])").message,
+            "asynchronous comprehension outside of an asynchronous function"
+        );
+    }
+
+    #[test]
+    fn async_statements_require_an_async_scope() {
+        assert_eq!(
+            rejection("async for x in y:\n pass\n").message,
+            "'async for' outside async function"
+        );
+        assert_eq!(
+            rejection("async with x:\n pass\n").message,
+            "'async with' outside async function"
+        );
+        assert_eq!(
+            rejection("def f():\n async for x in y:\n  pass\n").message,
+            "'async for' outside async function"
+        );
+        accepts("async def f():\n async for x in y:\n  pass\n");
+        accepts("async def f():\n async with x:\n  pass\n");
+    }
+
+    #[test]
+    fn generator_rules_inside_async_functions() {
+        assert_eq!(
+            rejection("async def f():\n yield from x\n").message,
+            "'yield from' inside async function"
+        );
+        assert_eq!(
+            rejection("async def f():\n yield 1\n return 2\n").message,
+            "'return' with value in async generator"
+        );
+        accepts("async def f():\n yield 1\n return\n");
+        accepts("async def f():\n return 2\n");
+        assert_eq!(
+            rejection("def f():\n [x for x in y if (yield x)]").message,
+            "'yield' inside list comprehension"
+        );
+        accepts("def f():\n [x for x in (yield)]\n");
+    }
+
+    #[test]
+    fn type_scopes_restrict_await() {
+        assert_eq!(
+            rejection("type T = await x").message,
+            "await expression cannot be used within a type alias"
+        );
+        assert_eq!(
+            rejection("type T = [await x for x in y]").message,
+            "asynchronous comprehension outside of an asynchronous function"
+        );
+        assert_eq!(
+            rejection("def f[T=await x](): pass\n").message,
+            "await expression cannot be used within a TypeVar default"
+        );
+        assert_eq!(
+            rejection("def f[T: await x](): pass\n").message,
+            "await expression cannot be used within a TypeVar bound"
+        );
+        assert_eq!(
+            rejection("def f[*Ts=await x](): pass\n").message,
+            "await expression cannot be used within a TypeVarTuple default"
+        );
+        assert_eq!(
+            rejection("def f[**P=await x](): pass\n").message,
+            "await expression cannot be used within a ParamSpec default"
+        );
+        accepts("type T = (await x for x in y)");
+        accepts("def f[T=(await x for x in y)](): pass\n");
+    }
+
+    #[test]
+    fn top_level_await_flag_is_honored() {
+        parse_checked_full("await x", UnitMode::Exec, "<test>", false, true)
+            .expect("top-level await compiles with PyCF_ALLOW_TOP_LEVEL_AWAIT");
+        parse_checked_full("[await x for x in y]", UnitMode::Exec, "<test>", false, true)
+            .expect("top-level async comprehension compiles with the flag");
+        let issue = parse_checked_full("class C:\n await x", UnitMode::Exec, "<test>", false, true)
+            .expect_err("a class body is not an async scope");
+        assert_eq!(issue.message, "'await' outside function");
+    }
+
+    #[test]
+    fn bare_star_requires_keyword_only_parameters() {
+        assert_eq!(
+            rejection("def f(p1, *, **k1):\n pass\n").message,
+            "named arguments must follow bare *"
+        );
+        assert_eq!(
+            rejection("g = lambda *, **k: 1").message,
+            "named arguments must follow bare *"
+        );
+        accepts("def f(**kwargs):\n pass\n");
+        accepts("def f(p, *args, **kwargs):\n pass\n");
+        accepts("def f(p, *, k=1, **kwargs):\n pass\n");
+        accepts("def f(a: '*,', **kwargs):\n pass\n");
+        accepts("def f(a: int * 2 = 1, **kwargs):\n pass\n");
     }
 }

@@ -266,6 +266,8 @@ struct Runtime {
     gc_scope_pop: FuncId,
     exc_pending: FuncId,
     exc_value: FuncId,
+    /// Exception whose handler is active (bare `raise` across calls).
+    exc_handled: FuncId,
     exc_clear: FuncId,
     exc_handler_push: FuncId,
     exc_handler_pop: FuncId,
@@ -753,6 +755,7 @@ impl Runtime {
             gc_scope_pop: declare_runtime(module, "hydro_gc_scope_pop", &[ptr], None)?,
             exc_pending: declare_runtime(module, "hydro_exc_pending", &[], Some(i64t))?,
             exc_value: declare_runtime(module, "hydro_exc_value", &[], Some(i64t))?,
+            exc_handled: declare_runtime(module, "hydro_exc_handled", &[], Some(i64t))?,
             exc_clear: declare_runtime(module, "hydro_exc_clear", &[], Some(i64t))?,
             exc_handler_push: declare_runtime(
                 module,
@@ -4837,21 +4840,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         "invalid IR: bare raise cannot have an explicit cause",
                     ));
                 }
-                // Bare raise inside an `except` arm re-raises the handled
-                // exception object, preserving type, message and location.
-                if let Some(exc_var) = self.current_exc {
-                    let value = self.builder.use_var(exc_var);
-                    let id = self.runtime.raise_value;
-                    self.call_rt(id, &[value])?;
-                    let target = self.exc_target;
-                    self.emit_jump_exc_target(target)?;
-                } else if let Some(slot) = self.finally_slots.last().copied() {
-                    // A bare `raise` in a `finally` body re-raises the
-                    // exception that forced the `finally` to run. The root
-                    // holds it only for an exception entry; every other entry
-                    // (normal completion, return, break, continue) reset it
-                    // to tagged `None`, in which case CPython reports that no
-                    // exception is active.
+                // A `finally` body entered by an exception sees that
+                // in-flight exception as its innermost exception state, so a
+                // bare `raise` there re-raises it — even when an enclosing
+                // `except` arm is still handling an earlier exception
+                // (`test_finally_reraise`). Every other entry (normal
+                // completion, return, break, continue) parks `None`, and the
+                // enclosing handler is the next candidate.
+                if let Some(slot) = self.finally_slots.last().copied() {
                     let value = self.builder.use_var(slot);
                     let none = self.none();
                     let has_value = self.builder.ins().icmp(IntCC::NotEqual, value, none);
@@ -4868,7 +4864,25 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     self.emit_jump_exc_target(target)?;
 
                     self.switch_to(fallback);
-                    self.lower_bare_raise_fallback()?;
+                    if let Some(exc_var) = self.current_exc {
+                        // The `finally` completed normally inside an
+                        // `except` arm: that arm's exception is handled.
+                        let value = self.builder.use_var(exc_var);
+                        let id = self.runtime.raise_value;
+                        self.call_rt(id, &[value])?;
+                        let target = self.exc_target;
+                        self.emit_jump_exc_target(target)?;
+                    } else {
+                        self.lower_bare_raise_fallback()?;
+                    }
+                } else if let Some(exc_var) = self.current_exc {
+                    // Bare raise inside an `except` arm re-raises the handled
+                    // exception object, preserving type, message and location.
+                    let value = self.builder.use_var(exc_var);
+                    let id = self.runtime.raise_value;
+                    self.call_rt(id, &[value])?;
+                    let target = self.exc_target;
+                    self.emit_jump_exc_target(target)?;
                 } else {
                     self.lower_bare_raise_fallback()?;
                 }
@@ -4877,19 +4891,38 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         Ok(())
     }
 
-    /// Bare `raise` without a handled or parked exception: propagate a
-    /// pending exception if there is one, otherwise raise `RuntimeError`.
+    /// Bare `raise` without a lexical handler context: propagate a pending
+    /// exception, then re-raise the thread's handled exception (CPython's
+    /// `tstate->exc_info->exc_value`, which a function called from an `except`
+    /// arm also observes), and otherwise raise `RuntimeError`.
     fn lower_bare_raise_fallback(&mut self) -> Result<(), CodegenError> {
         let pending_id = self.runtime.exc_pending;
         let pending = self.call_rt(pending_id, &[])?;
         let has_exception = self.builder.ins().icmp_imm(IntCC::NotEqual, pending, 0);
         let propagate = self.builder.create_block();
+        let check_handled = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(has_exception, propagate, &[], check_handled, &[]);
+
+        self.switch_to(propagate);
+        let target = self.exc_target;
+        self.emit_jump_exc_target(target)?;
+
+        self.switch_to(check_handled);
+        let handled_id = self.runtime.exc_handled;
+        let handled = self.call_rt(handled_id, &[])?;
+        let none = self.none();
+        let has_handled = self.builder.ins().icmp(IntCC::NotEqual, handled, none);
+        let reraise = self.builder.create_block();
         let missing = self.builder.create_block();
         self.builder
             .ins()
-            .brif(has_exception, propagate, &[], missing, &[]);
+            .brif(has_handled, reraise, &[], missing, &[]);
 
-        self.switch_to(propagate);
+        self.switch_to(reraise);
+        let id = self.runtime.raise_value;
+        self.call_rt(id, &[handled])?;
         let target = self.exc_target;
         self.emit_jump_exc_target(target)?;
 

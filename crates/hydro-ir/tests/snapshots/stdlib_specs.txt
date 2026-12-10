@@ -656,6 +656,8 @@ module sys
   fn setprofile min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn gettrace min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn getprofile min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn get_coroutine_origin_tracking_depth min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn set_coroutine_origin_tracking_depth min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn displayhook min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn call_tracing min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn remote_exec min=2 max=2 ret=None params=[] dynamic_keywords=false
@@ -2290,6 +2292,10 @@ module asyncio
   fn gather min=0 max=18446744073709551615 ret=List params=[] dynamic_keywords=false
   fn create_task min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn current_task min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn new_event_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn set_event_loop min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn get_event_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn get_running_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn TaskGroup min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn Runner min=0 max=2 ret=Any params=["debug", "loop_factory"] dynamic_keywords=false
   fn wait_for min=2 max=2 ret=Any params=["aw", "timeout"] dynamic_keywords=false
@@ -2301,6 +2307,7 @@ module asyncio
 module asyncio.coroutines
   const _is_coroutine ty=Any
 module asyncio.events
+  fn _set_event_loop_policy min=1 max=1 ret=None params=[] dynamic_keywords=false
   const _event_loop_policy ty=Any
 module asyncio.staggered
   fn staggered_race min=2 max=3 ret=Any params=["coro_fns", "delay", "loop"] dynamic_keywords=false
@@ -5650,6 +5657,10 @@ module _asyncio
   fn gather min=0 max=18446744073709551615 ret=List params=[] dynamic_keywords=false
   fn create_task min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn current_task min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn new_event_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn set_event_loop min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn get_event_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn get_running_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn TaskGroup min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn Runner min=0 max=2 ret=Any params=["debug", "loop_factory"] dynamic_keywords=false
   fn wait_for min=2 max=2 ret=Any params=["aw", "timeout"] dynamic_keywords=false
@@ -5918,6 +5929,20 @@ module _testinternalcapi
   fn DecodeLocaleEx min=1 max=3 ret=Str params=[] dynamic_keywords=false
   fn get_co_framesize min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn get_co_localskinds min=1 max=1 ret=Dict params=[] dynamic_keywords=false
+  fn new_instruction_sequence min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn compiler_codegen min=3 max=4 ret=Any params=[] dynamic_keywords=false
+  fn optimize_cfg min=3 max=3 ret=Any params=[] dynamic_keywords=false
+  fn assemble_code_object min=3 max=3 ret=Any params=[] dynamic_keywords=false
+  fn get_getpath_codeobject min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn code_returns_only_none min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn get_code_var_counts min=1 max=5 ret=Dict params=["code", "globalnames", "attrnames", "globalsns", "builtinsns"] dynamic_keywords=false
+  fn verify_stateless_code min=1 max=4 ret=None params=["code", "globalnames", "globalsns", "builtinsns"] dynamic_keywords=false
+  fn InstructionSequence.addop min=7 max=7 ret=None params=[] dynamic_keywords=false
+  fn InstructionSequence.new_label min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn InstructionSequence.use_label min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn InstructionSequence.add_nested min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn InstructionSequence.get_nested min=1 max=1 ret=List params=[] dynamic_keywords=false
+  fn InstructionSequence.get_instructions min=1 max=1 ret=List params=[] dynamic_keywords=false
   const SIZEOF_PYGC_HEAD ty=Int
   const SIZEOF_MANAGED_PRE_HEADER ty=Int
   const SIZEOF_PYOBJECT ty=Int

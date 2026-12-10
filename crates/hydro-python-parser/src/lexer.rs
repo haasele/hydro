@@ -1378,7 +1378,10 @@ impl std::fmt::Display for LexicalErrorType {
                 write!(f, "Tabs not allowed as part of indentation after spaces")
             }
             LexicalErrorType::DefaultArgumentError => {
-                write!(f, "non-default argument follows default argument")
+                write!(
+                    f,
+                    "parameter without a default follows parameter with a default"
+                )
             }
             LexicalErrorType::DuplicateArgumentError(arg_name) => {
                 write!(f, "duplicate argument '{arg_name}' in function definition")

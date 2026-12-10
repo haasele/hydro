@@ -87,7 +87,10 @@ fn scan_eof_error(
     let (unclosed_field, in_format_spec, innermost_bracket) = frame_eof_state(frames);
     let error = match kind {
         ScanErrorKind::Lexer => {
-            if unclosed_field && !in_format_spec {
+            if interpolating && in_format_spec && prefix == 't' {
+                // CPython: a t-string whose format spec runs out of input.
+                LexicalErrorType::OtherError("t-string: expecting '}', or format specs".to_owned())
+            } else if unclosed_field && !in_format_spec {
                 // CPython reports the innermost bracket that was still open
                 // when the input ended, e.g. `'{' was never closed`.
                 LexicalErrorType::OtherError(match innermost_bracket {

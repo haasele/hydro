@@ -214,3 +214,72 @@ fn non_ascii_literals_in_raw_and_triple_quoted_strings() {
         let _ = parse_expr(source);
     }
 }
+
+#[test]
+fn conversion_flag_allows_trailing_whitespace() {
+    // `test_fstring.test_conversions` accepts whitespace after a conversion:
+    // CPython tokenizes the conversion as a NAME token, so the spaces are
+    // skipped before the format spec or the closing brace.
+    let expr = parse_expr("f\"{3!s  }\"");
+    let value = single_formatted_value(&expr);
+    assert_eq!(value.conversion, ast::ConversionFlag::Str);
+    assert!(value.format_spec.is_none());
+    assert!(matches!(value.value.as_ref(), Expr::Constant(_)));
+
+    let expr = parse_expr("f'{1.25!s  :10.10}'");
+    let value = single_formatted_value(&expr);
+    assert_eq!(value.conversion, ast::ConversionFlag::Str);
+    assert!(value.format_spec.is_some());
+}
+
+#[test]
+fn conversion_flag_is_an_identifier_token() {
+    // `f'{3!ss}'` reports the whole identifier, exactly like CPython's
+    // `_PyPegen_check_fstring_conversion`.
+    let err = Expr::parse("f'{3!ss}'", "<test>").expect_err("`!ss` is not a conversion");
+    let message = err.to_string();
+    assert!(
+        message.contains("invalid conversion character 'ss': expected 's', 'r', or 'a'"),
+        "unexpected error: {message}"
+    );
+
+    // A conversion that is not adjacent to its `!` is a distinct error.
+    let err = Expr::parse("f'{3! s}'", "<test>").expect_err("`! s` is not a conversion");
+    let message = err.to_string();
+    assert!(
+        message.contains("conversion type must come right after the exclamation mark"),
+        "unexpected error: {message}"
+    );
+
+    // `!}` has no conversion character at all.
+    let err = Expr::parse("f'{3!}'", "<test>").expect_err("`!}` is missing a conversion");
+    let message = err.to_string();
+    assert!(
+        message.contains("missing conversion character"),
+        "unexpected error: {message}"
+    );
+}
+
+#[test]
+fn debug_expression_preserves_tab_whitespace() {
+    // `f'{1 =\t}'` is valid: whitespace after the debug `=` is preserved in
+    // the reconstructed source text, so the parser must not reject a tab or
+    // newline there (test_fstring's commented-out tab cases rely on this).
+    let expr = parse_expr("f'''{1 =\t}'''");
+    let Expr::JoinedStr(joined) = &expr else {
+        panic!("expected JoinedStr, got {expr:?}");
+    };
+    assert_eq!(
+        joined.values.len(),
+        2,
+        "expected debug source text: {joined:?}"
+    );
+    assert!(
+        joined.values.iter().any(|value| matches!(
+            value,
+            Expr::Constant(constant)
+                if matches!(&constant.value, ast::Constant::Str(text) if text.as_str() == "1 =\t")
+        )),
+        "expected the tab to be part of the debug text: {joined:?}"
+    );
+}

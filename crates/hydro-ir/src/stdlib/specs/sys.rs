@@ -68,22 +68,26 @@ pub static SYS: ModuleSpec = ModuleSpec {
         f("getswitchinterval", 0, 0, Type::Float),
         f("setswitchinterval", 1, 1, Type::None),
         // `settrace(function)` / `setprofile(function)`: install (or clear,
-        // with `None`) the global trace/profile callbacks. Hydro's runtime
-        // has no callback hooks yet, so the names exist for imports.
+        // with `None`) the thread's trace/profile callback. The runtime
+        // dispatches the events it can observe at its activation and line
+        // boundaries; the getters below return exactly what was installed.
         f("settrace", 1, 1, Type::None),
         f("setprofile", 1, 1, Type::None),
-        // `gettrace()` / `getprofile()`: the installed callback. No callback
-        // can be installed (see above), so both return `None`; `doctest`
-        // saves and restores this value around every example.
+        // `gettrace()` / `getprofile()`: the installed callback, or `None`.
         f("gettrace", 0, 0, Type::Any),
         f("getprofile", 0, 0, Type::Any),
+        // Per-thread coroutine origin tracking: the depth applied when a
+        // coroutine object is created; `cr_origin` reports the captured
+        // creation frames while the depth is non-zero.
+        f("get_coroutine_origin_tracking_depth", 0, 0, Type::Int),
+        f("set_coroutine_origin_tracking_depth", 1, 1, Type::None),
         // `displayhook(value)`: the interactive display hook. `None` prints
         // nothing; any other value binds `builtins._` and writes `repr(value)`
         // plus a newline to the current `sys.stdout`.
         f("displayhook", 1, 1, Type::None),
         // `call_tracing(func, args)`: calls `func(*args)` while tracing is
-        // enabled. Hydro's runtime has no trace callbacks, so the call is
-        // dispatched directly (the observable behaviour of a traced call).
+        // enabled. The installed callbacks stay installed across the call, so
+        // the callee is traced like any other activation.
         f("call_tracing", 2, 2, Type::Any),
         // `remote_exec(pid, script)`: PEP 768 remote debugging. Hydro has no
         // attach/debugger-injection protocol, so the attribute exists and the
@@ -196,5 +200,17 @@ mod tests {
     fn sys_implementation_specs_are_registered() {
         assert_eq!(constant("sys", "implementation").unwrap().ty, Type::Any);
         assert_eq!(constant("sys", "hexversion").unwrap().ty, Type::Int);
+        let depth = function("sys", "get_coroutine_origin_tracking_depth").expect("get depth spec");
+        assert_eq!((depth.min_args, depth.max_args), (0, 0));
+        assert_eq!(depth.ret, Type::Int);
+        let set_depth =
+            function("sys", "set_coroutine_origin_tracking_depth").expect("set depth spec");
+        assert_eq!((set_depth.min_args, set_depth.max_args), (1, 1));
+        assert_eq!(set_depth.ret, Type::None);
+        assert_eq!(function("sys", "settrace").expect("settrace spec").ret, Type::None);
+        assert_eq!(
+            function("sys", "getprofile").expect("getprofile spec").ret,
+            Type::Any
+        );
     }
 }

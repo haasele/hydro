@@ -451,6 +451,16 @@ fn module_body(module: i64) -> &'static [i64] {
 }
 
 #[test]
+fn parse_reports_syntax_errors() {
+    exc::init();
+    // An unclosed bracket is a syntax error, not a successful empty parse.
+    let _ = call("parse", &[text("("), text("<test>"), text("eval")]);
+    assert!(exc::pending());
+    assert_eq!(exc::pending_tag(), i64::from(SYNTAX_ERROR));
+    exc::clear();
+}
+
+#[test]
 fn parse_builds_function_definitions_arguments_and_decorators() {
     exc::init();
     let source = "def f(a, b = 2): pass";
@@ -484,8 +494,11 @@ fn parse_builds_function_definitions_arguments_and_decorators() {
     assert!(value::as_list(value::instance_attr(function, "decorator_list").unwrap())
         .unwrap()
         .is_empty());
-    // A parsed module round-trips through unparse verbatim.
-    assert_eq!(value::as_str(call("unparse", &[module])), Some(source));
+    // A parsed module unparses to CPython's canonical spelling.
+    assert_eq!(
+        value::as_str(call("unparse", &[module])),
+        Some("def f(a, b=2):\n    pass")
+    );
 
     let decorated = parse_module("@f1(arg)\n@f2\nclass Foo(metaclass=type, *[], **{}): pass");
     let body = module_body(decorated);
@@ -628,5 +641,200 @@ fn parse_accepts_an_ast_module_and_string_literals_with_prefixes() {
     assert_eq!(value::as_str(second), Some("bar\\n"));
     let third = constant(body[2]);
     assert_eq!(value::type_name(third), "bytes");
+    assert!(!exc::pending());
+}
+
+fn unparsed(source: &str) -> String {
+    let module = parse_module(source);
+    value::as_str(call("unparse", &[module]))
+        .unwrap_or_else(|| panic!("unparse failed for {source:?}"))
+        .to_string()
+}
+
+#[test]
+fn unparse_matches_cpython_parentheses_and_spacing() {
+    exc::init();
+    let cases = [
+        ("1 * 2 + 3", "1 * 2 + 3"),
+        ("(1 + 2) * 3", "(1 + 2) * 3"),
+        ("1 - (2 - 3)", "1 - (2 - 3)"),
+        ("x and (y and z)", "x and (y and z)"),
+        ("(x and y) and z", "(x and y) and z"),
+        ("x or (y or z)", "x or (y or z)"),
+        ("(x ** y) ** z ** q", "(x ** y) ** z ** q"),
+        ("x == (not y)", "x == (not y)"),
+        ("x != (not y and z)", "x != (not y and z)"),
+        ("x == (y or not z)", "x == (y or not z)"),
+        ("x and (not y)", "x and (not y)"),
+        ("not x == y", "not x == y"),
+        ("a if b else c if d else e", "a if b else c if d else e"),
+        ("(a if b else c) if d else e", "(a if b else c) if d else e"),
+        ("(lambda: int)()", "(lambda: int)()"),
+        ("a[i,]", "a[i,]"),
+        ("a[i, j]", "a[i, j]"),
+        ("3 .__abs__()", "3 .__abs__()"),
+        ("a, b", "(a, b)"),
+        ("a, b = c, d", "a, b = (c, d)"),
+        ("f(a, b)", "f(a, b)"),
+        ("f((a, b))", "f((a, b))"),
+        ("x = a, b, c", "x = (a, b, c)"),
+        ("yield a, b", "yield (a, b)"),
+        ("yield from x", "yield from x"),
+        ("await x ** 2", "await x ** 2"),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(unparsed(source), expected, "source {source:?}");
+    }
+    assert!(!exc::pending());
+}
+
+#[test]
+fn parse_builds_parenthesized_unary_not_as_a_comparator() {
+    exc::init();
+    let module = parse_module("x == (not y)");
+    let statement = module_body(module)[0];
+    let compare = value::instance_attr(statement, "value").expect("Expr.value");
+    assert_eq!(node_name(compare), Some("Compare"));
+    let comparators =
+        value::as_list(value::instance_attr(compare, "comparators").unwrap()).unwrap();
+    assert_eq!(comparators.len(), 1);
+    let unary = comparators[0];
+    assert_eq!(node_name(unary), Some("UnaryOp"));
+    assert_eq!(
+        value::instance_attr(unary, "operand").and_then(|operand| {
+            value::instance_attr(operand, "id").and_then(value::as_str)
+        }),
+        Some("y")
+    );
+    assert!(!exc::pending());
+}
+
+#[test]
+fn unparse_renders_docstrings_with_triple_quotes() {
+    exc::init();
+    assert_eq!(
+        unparsed("'''module doc'''\nx = 1"),
+        "\"\"\"module doc\"\"\"\nx = 1"
+    );
+    assert_eq!(
+        unparsed("def f():\n    '''doc'''\n    pass"),
+        "def f():\n    \"\"\"doc\"\"\"\n    pass"
+    );
+    // A leading string in a non-docstring suite stays a normal literal.
+    assert_eq!(
+        unparsed("if x:\n    'not a docstring'"),
+        "if x:\n    'not a docstring'"
+    );
+    assert!(!exc::pending());
+}
+
+#[test]
+fn unparse_renders_imports_assignments_and_control_flow() {
+    exc::init();
+    let cases = [
+        ("import os, sys as system", "import os, sys as system"),
+        (
+            "from ..australia import shrimp as prawns",
+            "from ..australia import shrimp as prawns",
+        ),
+        ("from . import fred", "from . import fred"),
+        ("a = b = c", "a = b = c"),
+        ("a, *b, c = seq", "a, *b, c = seq"),
+        ("i += 1", "i += 1"),
+        ("i: int = 1", "i: int = 1"),
+        ("global x, y", "global x, y"),
+        ("assert x, 'message'", "assert x, 'message'"),
+        ("raise Error from cause", "raise Error from cause"),
+        (
+            "if a:\n    x = 1\nelif b:\n    x = 2\nelse:\n    x = 3",
+            "if a:\n    x = 1\nelif b:\n    x = 2\nelse:\n    x = 3",
+        ),
+        (
+            "for x in y:\n    pass\nelse:\n    z = 1",
+            "for x in y:\n    pass\nelse:\n    z = 1",
+        ),
+        (
+            "while x:\n    break\nelse:\n    pass",
+            "while x:\n    break\nelse:\n    pass",
+        ),
+        (
+            "with f() as x, g() as y:\n    pass",
+            "with f() as x, g() as y:\n    pass",
+        ),
+        (
+            "try:\n    x = 1\nexcept Error as e:\n    raise\nelse:\n    pass\nfinally:\n    pass",
+            "try:\n    x = 1\nexcept Error as e:\n    raise\nelse:\n    pass\nfinally:\n    pass",
+        ),
+        (
+            "try:\n    x = 1\nexcept* Error:\n    pass",
+            "try:\n    x = 1\nexcept* Error:\n    pass",
+        ),
+        ("type A[T: int = int, **P = int] = list[T]", "type A[T: int = int, **P = int] = list[T]"),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(unparsed(source), expected, "source {source:?}");
+    }
+    assert!(!exc::pending());
+}
+
+#[test]
+fn unparse_preserves_type_parameters_and_lambda_parameters() {
+    exc::init();
+    assert_eq!(
+        unparsed("def f[T: int = int, **P = int, *Ts = *int]():\n    pass"),
+        "def f[T: int = int, **P = int, *Ts = *int]():\n    pass"
+    );
+    assert_eq!(
+        unparsed("class C[T]():\n    pass"),
+        "class C[T]:\n    pass"
+    );
+    assert_eq!(
+        unparsed("lambda x, y, /, z, q, *, u: None"),
+        "lambda x, y, /, z, q, *, u: None"
+    );
+    assert!(!exc::pending());
+}
+
+#[test]
+fn unparse_renders_fstrings_and_tstrings() {
+    exc::init();
+    let cases = [
+        ("f'a{a}a'", "f'a{a}a'"),
+        ("f'{a!r}x{a!s}12{{}}{a!a}'", "f'{a!r}x{a!s}12{{}}{a!a}'"),
+        ("f'{a:100_000{10}}'", "f'{a:100_000{10}}'"),
+        ("f'{a:a{b}10}'", "f'{a:a{b}10}'"),
+        ("f'{ {1:2}}'", "f'{ {1: 2}}'"),
+        ("f'{x+y=}'", "f'x+y={x + y!r}'"),
+        ("f\"{f'{x}\\n'}\\n\"", "f\"{f'{x}\\n'}\\n\""),
+        ("t'foo {bar!s:.2f}'", "t'foo {bar!s:.2f}'"),
+        ("t'{{a}}'", "t'{{a}}'"),
+        ("t'{ {a}=}'", "t' {{a}}={ {a}!r}'"),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(unparsed(source), expected, "source {source:?}");
+        assert!(!exc::pending(), "source {source:?}");
+    }
+}
+
+#[test]
+fn invalid_escape_sequences_warn_like_cpython() {
+    exc::init();
+    // Route warnings through CPython's `error` action so the test observes the
+    // emission without depending on stderr formatting.
+    crate::modules::warnings::call("resetwarnings", &[]);
+    crate::modules::warnings::call("simplefilter", &[text("error")]);
+    let module = call("parse", &[text("f\"{x:\\ }\"")]);
+    assert!(exc::pending(), "invalid escape should raise with error filter");
+    assert_eq!(crate::exc::pending_tag(), i64::from(crate::exc::SYNTAX_WARNING));
+    exc::clear();
+    let _ = module;
+    crate::modules::warnings::call("resetwarnings", &[]);
+    // A valid escaped backslash does not warn.
+    let module = call("parse", &[text("f\"{x:\\\\ }\"")]);
+    assert!(!exc::pending(), "valid escape must not warn");
+    assert_eq!(
+        value::as_str(call("unparse", &[module])),
+        Some("f'{x:\\\\ }'")
+    );
     assert!(!exc::pending());
 }

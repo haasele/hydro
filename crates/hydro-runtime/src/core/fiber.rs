@@ -354,6 +354,11 @@ pub(crate) struct FiberState {
     /// the bare name), so the code object is derived from the kind and name on
     /// first access and then cached to keep `gi_code` identity stable.
     pub(crate) code: i64,
+    /// Creation-site frames captured while `sys` coroutine origin tracking was
+    /// enabled, innermost first. `None` when tracking was off at creation.
+    pub(crate) origin: Option<Vec<crate::core::trace::OriginFrame>>,
+    /// Lazily materialised `cr_origin` tuple for [`Self::origin`], or `NONE`.
+    pub(crate) origin_object: i64,
     /// Return value recorded when the body finished.
     pub(crate) result: i64,
     /// Pending exception captured from the body (`NONE` if none).
@@ -477,6 +482,8 @@ impl FiberState {
             yielded: NONE,
             yieldfrom: NONE,
             code: NONE,
+            origin: None,
+            origin_object: NONE,
             result: NONE,
             error: NONE,
             started: false,
@@ -566,6 +573,7 @@ impl FiberState {
         mark(self.yielded);
         mark(self.yieldfrom);
         mark(self.code);
+        mark(self.origin_object);
         mark(self.result);
         mark(self.error);
         mark(self.sent);
@@ -1033,6 +1041,15 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         let Some(_call) = enter_python_call() else {
             return refuse_resume(ptr);
         };
+        // A resumed generator/coroutine is a Python `call`: CPython raises a
+        // trace/profile `call` event on every resume, not just the first (the
+        // first is reported by the frame's own entry). The fiber's suspended
+        // activations are its own records at this point; the resumer's frames
+        // are spliced below them only afterwards.
+        if (*ptr).started {
+            let data = exc::top_frame_in(&mut (*ptr).saved_frames);
+            crate::core::trace::call_event_for(data);
+        }
         // The fiber's stack and register contexts are lifetime roots
         // registered at creation; the resumer's native frames are published
         // around each outermost switch (below).
@@ -1225,6 +1242,31 @@ pub(crate) fn code_value(value: i64) -> i64 {
         // visible to the collector (`trace`) before any later allocation.
         (*ptr).code = code;
         code
+    }
+}
+
+/// `coroutine.cr_origin`: where the coroutine was created, innermost frame
+/// first, or `None` when `sys.set_coroutine_origin_tracking_depth` was zero at
+/// creation time.
+///
+/// The tuple is allocated on first access and cached so repeated reads share
+/// identity; the cached value is a traced edge of the fiber.
+pub(crate) fn origin_value(value: i64) -> i64 {
+    let Some(ptr) = value::fiber_raw(value) else {
+        return NONE;
+    };
+    // SAFETY: `fiber_raw` returned a live fiber payload that stays reachable
+    // through `value` for this call.
+    unsafe {
+        if (*ptr).origin_object != NONE {
+            return (*ptr).origin_object;
+        }
+        let Some(origin) = (*ptr).origin.clone() else {
+            return NONE;
+        };
+        let tuple = crate::core::trace::origin_tuple(&origin);
+        (*ptr).origin_object = tuple;
+        tuple
     }
 }
 
@@ -1484,6 +1526,19 @@ fn yield_value_impl(value: i64) -> (i64, bool) {
         );
     }
     unsafe {
+        // Suspending a generator is a Python `return` from the frame's point
+        // of view: profile/trace hooks see the yielded value.
+        crate::core::trace::suspend_event(value);
+        if exc::pending() {
+            // `aclose()` injected GeneratorExit at the suspension point and
+            // the body ignored it, reaching another `yield` instead of
+            // unwinding. CPython reports that from the close, not by letting
+            // the pending exception finish the body.
+            if kind == FiberKind::AsyncGenerator && (*ptr).closing {
+                exc::raise_with_message(RUNTIME_ERROR, "async generator ignored GeneratorExit");
+            }
+            return (NONE, true);
+        }
         (*ptr).yielded = value;
         (*ptr).request = None;
         suspend_switch(ptr);
@@ -1842,6 +1897,7 @@ pub(crate) fn aclose_value(agen: i64) -> i64 {
                 unsafe { (*ptr).closing = false };
                 return NONE;
             }
+            unsafe { (*ptr).closing = false };
             // `error` was detached from the fiber, so root it while the
             // pending slot takes it.
             let token = crate::heap::root_values(&[error]);
@@ -2293,6 +2349,12 @@ fn await_scheduled_task(value: i64, ptr: *mut FiberState) -> i64 {
 /// (nested `await`) or is serviced synchronously at the top level.
 pub(crate) fn await_value(value: i64) -> i64 {
     let Some(ptr) = value::fiber_raw(value) else {
+        // An unawaited async-generator method object (`agen.aclose()`) is
+        // consumed by `await` and completes with `None`; every other value is
+        // already complete under the eager await model.
+        if let Some(result) = crate::core::methods::consume_awaited_asyncgen_method(value) {
+            return result;
+        }
         return value;
     };
     if current_ptr() == Some(ptr) {
