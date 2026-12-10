@@ -164,6 +164,7 @@ pub static BUILTINS: ModuleSpec = ModuleSpec {
         f("__object_eq__", 2, 2, Type::Bool),
         f("__object_ne__", 2, 2, Type::Bool),
         f("__object_hash__", 1, 1, Type::Int),
+        f("__frozenset_hash__", 1, 1, Type::Int),
         f("__object_dir__", 1, 1, Type::List),
         f("__object_sizeof__", 1, 1, Type::Int),
         f("__object_reduce_ex__", 1, 2, Type::Any),

@@ -2479,7 +2479,7 @@ impl<'a> StatementParser<'a> {
                 if self.version < 8 || seen_star || seen_kwarg {
                     return Err(ParseFailure::Syntax("invalid syntax".to_string()));
                 }
-                posonlyargs.extend(args.drain(..));
+                posonlyargs.append(&mut args);
                 continue;
             }
             if trimmed == "*" {

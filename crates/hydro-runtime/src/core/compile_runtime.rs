@@ -491,8 +491,7 @@ fn namespace_insert(namespace: i64, key: i64, item: i64) -> bool {
     let Some(class) = value::as_instance(namespace).map(|state| state.class) else {
         return false;
     };
-    if let Some(value::ClassEntry::Method(_, function)) =
-        value::class_lookup(class, "__setitem__")
+    if let Some(value::ClassEntry::Method(_, function)) = value::class_lookup(class, "__setitem__")
     {
         if !value::is_native_dict_method(function) {
             let args = [key, item];
@@ -1790,6 +1789,13 @@ impl Interp {
         }
         let function = value::function_new_with_flags(0, arity, name, flags);
         self.roots.push(function);
+        // CPython stamps a freshly defined function with
+        // `globals()['__name__']`; mirror the rule the evaluator already uses
+        // for dynamic class bodies so `f.__module__` names the defining module
+        // instead of being synthesized later by the attribute fallback.
+        let module = value::str_alloc(module_label(self.globals));
+        self.roots.push(module);
+        value::function_set_module(function, module);
         value::function_set_full_entry(function, dyn_full_entry as *const () as usize);
         value::function_set_signature(function, signature);
         value::function_set_params(function, visible_names);
@@ -2137,24 +2143,18 @@ impl Interp {
                 if args.is_empty() {
                     return Ok(self.globals);
                 }
-            } else if Self::is_named_builtin(function, Builtin::Locals, "locals") {
+            } else if Self::is_named_builtin(function, Builtin::Locals, "locals")
+                || Self::is_named_builtin(function, Builtin::Vars, "vars")
+            {
                 if args.is_empty() {
                     return Ok(self.locals);
                 }
-            } else if Self::is_named_builtin(function, Builtin::Vars, "vars") {
-                if args.is_empty() {
-                    return Ok(self.locals);
-                }
-            } else if Self::is_named_builtin(function, Builtin::Eval, "eval") {
-                if args.len() == 1 {
-                    args.push(self.globals);
-                    args.push(self.locals);
-                }
-            } else if Self::is_named_builtin(function, Builtin::Exec, "exec") {
-                if args.len() == 1 {
-                    args.push(self.globals);
-                    args.push(self.locals);
-                }
+            } else if (Self::is_named_builtin(function, Builtin::Eval, "eval")
+                || Self::is_named_builtin(function, Builtin::Exec, "exec"))
+                && args.len() == 1
+            {
+                args.push(self.globals);
+                args.push(self.locals);
             }
         }
         if args.is_empty()
@@ -2769,7 +2769,9 @@ fn resolve_namespaces(
     };
     let (globals_ns, mirror, frame_locals) = if globals_arg == value::NONE {
         match caller {
-            Some((frame_globals, frame_locals, module)) => (frame_globals, module, Some(frame_locals)),
+            Some((frame_globals, frame_locals, module)) => {
+                (frame_globals, module, Some(frame_locals))
+            }
             None => (value::dict_new(Vec::new()), None, None),
         }
     } else {

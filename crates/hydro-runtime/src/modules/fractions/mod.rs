@@ -12,7 +12,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::container;
 use crate::core::globals;
-use crate::exc::{self, TYPE_ERROR, VALUE_ERROR, ZERO_DIVISION_ERROR};
+use crate::exc::{self, OVERFLOW_ERROR, TYPE_ERROR, VALUE_ERROR, ZERO_DIVISION_ERROR};
 use crate::ops;
 use crate::value::{self, NONE};
 
@@ -148,12 +148,12 @@ fn fraction_class() -> i64 {
         ("__pos__".to_string(), native(POS, 1), hydro_ir::MethodKind::Normal),
         ("__abs__".to_string(), native(ABS, 1), hydro_ir::MethodKind::Normal),
         (
-            FROM_FLOAT.to_string(),
+            "from_float".to_string(),
             native(FROM_FLOAT, 2),
             hydro_ir::MethodKind::Classmethod,
         ),
         (
-            FROM_COPRIME.to_string(),
+            "_from_coprime_ints".to_string(),
             native(FROM_COPRIME, 3),
             hydro_ir::MethodKind::Classmethod,
         ),
@@ -177,18 +177,8 @@ fn native(name: &'static str, arity: usize) -> i64 {
     value::native_function_new(MODULE, name, arity)
 }
 
-fn new_fraction(num: i64, den: i64) -> i64 {
-    let class = fraction_class();
-    let instance = value::instance_new(class);
-    let roots = crate::heap::root_values(&[instance, num, den]);
-    value::instance_setattr(instance, "_f_num".to_string(), num);
-    value::instance_setattr(instance, "_f_den".to_string(), den);
-    crate::heap::release_roots(roots);
-    instance
-}
-
 fn build(ratio: Ratio) -> i64 {
-    new_fraction(encode(ratio.num), encode(ratio.den))
+    fraction_from_ratio(fraction_class(), ratio)
 }
 
 fn type_error(message: String) -> i64 {
@@ -250,11 +240,11 @@ fn ratio_from_value(v: i64) -> Result<Ratio, i64> {
         return Ok(Ratio::from_integer(n));
     }
     if let Some(f) = value::as_float(v) {
+        // `float.as_integer_ratio()`, which CPython's constructors call,
+        // rejects the non-finite values with these exceptions.
         return match f64_ratio(f) {
             FloatValue::Finite(ratio) => Ok(ratio),
-            _ => Err(type_error(
-                "cannot convert non-finite float to Fraction".to_string(),
-            )),
+            _ => Err(non_finite_error(f)),
         };
     }
     if let Some(text) = value::as_str(v) {
@@ -289,6 +279,28 @@ enum FloatValue {
     Finite(Ratio),
 }
 
+/// `float.as_integer_ratio()`'s rejection of a non-finite float, which the
+/// CPython constructors surface unchanged.
+fn non_finite_error(f: f64) -> i64 {
+    if f.is_nan() {
+        exc::raise_with_message(VALUE_ERROR, "cannot convert NaN to integer ratio")
+    } else {
+        exc::raise_with_message(OVERFLOW_ERROR, "cannot convert Infinity to integer ratio")
+    }
+}
+
+/// Builds an instance of `class` holding a normalized ratio.
+fn fraction_from_ratio(class: i64, ratio: Ratio) -> i64 {
+    let instance = value::instance_new(class);
+    let num = encode(ratio.num);
+    let den = encode(ratio.den);
+    let roots = crate::heap::root_values(&[instance, num, den]);
+    value::instance_setattr(instance, "_f_num".to_string(), num);
+    value::instance_setattr(instance, "_f_den".to_string(), den);
+    crate::heap::release_roots(roots);
+    instance
+}
+
 /// Exact rational value of a finite `f64`.
 fn f64_ratio(f: f64) -> FloatValue {
     if f.is_nan() {
@@ -305,7 +317,7 @@ fn f64_ratio(f: f64) -> FloatValue {
     let exponent = ((bits >> 52) & 0x7ff) as i32;
     let fraction = bits & ((1u64 << 52) - 1);
     let (mantissa, shift) = if exponent == 0 {
-        let leading = 63 - fraction.leading_zeros() as i32;
+        // Subnormal: the value is `fraction * 2**-1074`.
         (fraction, -1074)
     } else {
         ((1u64 << 52) | fraction, exponent - 1075)
@@ -374,26 +386,27 @@ fn fraction_init(args: &[i64]) -> i64 {
 
 fn from_float(args: &[i64]) -> i64 {
     let class = args[0];
-    let Some(f) = value::as_float(args[1]) else {
+    let raw = args[1];
+    // CPython's `from_float` accepts any `numbers.Integral` and normalizes it
+    // through `cls(f)`; only the remaining non-floats are rejected.
+    if let Some(integer) = to_bigint(raw) {
+        return fraction_from_ratio(class, Ratio::from_integer(integer));
+    }
+    let Some(f) = value::as_float(raw) else {
         return type_error(format!(
             "from_float() argument must be a float, not {}",
-            value::type_name_of(args[1])
+            value::type_name_of(raw)
         ));
     };
-    let ratio = match f64_ratio(f) {
-        FloatValue::Finite(ratio) => ratio,
-        _ => return value_error("cannot convert non-finite float"),
-    };
-    let instance = value::instance_new(class);
-    let num = encode(ratio.num);
-    let den = encode(ratio.den);
-    let roots = crate::heap::root_values(&[instance, num, den]);
-    value::instance_setattr(instance, "_f_num".to_string(), num);
-    value::instance_setattr(instance, "_f_den".to_string(), den);
-    crate::heap::release_roots(roots);
-    instance
+    match f64_ratio(f) {
+        FloatValue::Finite(ratio) => fraction_from_ratio(class, ratio),
+        FloatValue::NaN | FloatValue::Infinite(_) => non_finite_error(f),
+    }
 }
 
+/// `_from_coprime_ints(numerator, denominator)`: stores the terms as given
+/// (CPython trusts its callers to pass a lowest-terms ratio, and the test
+/// suite relies on the original objects being kept unnormalized).
 fn from_coprime(args: &[i64]) -> i64 {
     let class = args[0];
     let instance = value::instance_new(class);

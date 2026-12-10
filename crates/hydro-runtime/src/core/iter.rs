@@ -552,7 +552,10 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     if tracked_mutated(state.mutation_kind, target, state.expected_len) {
         let kind = state.mutation_kind;
         state.exhausted = true;
-        return mutation_error(kind);
+        // The ABI reports exhaustion as 0; the mutation is communicated
+        // through the pending `RuntimeError`, not through the return value.
+        mutation_error(kind);
+        return 0;
     }
     // Read from the target before updating the index so a failed step never
     // advances the iterator. Files and CSV readers keep their own cursor in

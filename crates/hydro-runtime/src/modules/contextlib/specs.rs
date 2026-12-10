@@ -8,7 +8,6 @@
 //! calls through `contextlib.<name>` and through a value that escaped into a
 //! variable both work.
 
-use super::*;
 
 const fn spec(
     name: &'static str,

@@ -2551,7 +2551,11 @@ mod tests {
                 .name,
             "ABCMeta"
         );
-        assert_eq!(call("abc", "abstractmethod", &[payload]), payload);
+        // `abstractmethod` sets `__isabstractmethod__` on its argument; a
+        // string has no attribute namespace, so CPython reports AttributeError.
+        assert_eq!(call("abc", "abstractmethod", &[payload]), NONE);
+        assert_eq!(exc::pending_tag(), i64::from(crate::exc::ATTRIBUTE_ERROR));
+        exc::clear();
         assert!(value::as_integer(call("abc", "get_cache_token", &[])).is_some());
 
         // `enum` is the vendored `stdlib/enum.py`, so no native surface exists.

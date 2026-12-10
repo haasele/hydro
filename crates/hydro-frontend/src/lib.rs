@@ -1907,12 +1907,8 @@ impl ModuleLoader {
                         // block (`from copy import copy`) is compiled like a
                         // module-level import; third-party and project targets
                         // keep the deferred pass below.
-                        let _ = self.link_bundled_stdlib_import(
-                            &module_name,
-                            importer_dir,
-                            root,
-                            scan,
-                        );
+                        let _ =
+                            self.link_bundled_stdlib_import(&module_name, importer_dir, root, scan);
                         if self.import_free_module(&module_name, importer_dir, root) {
                             if let Some(index) = self.probe_named(&module_name, importer_dir, root)
                             {
@@ -1928,9 +1924,8 @@ impl ModuleLoader {
                                 // before it names a package attribute; a
                                 // bundled stdlib submodule is linked the same
                                 // way as the base module.
-                                if self.link_bundled_stdlib_import(
-                                    &full, importer_dir, root, scan,
-                                ) {
+                                if self.link_bundled_stdlib_import(&full, importer_dir, root, scan)
+                                {
                                     continue;
                                 }
                                 if self.import_free_module(&full, importer_dir, root) {

@@ -457,7 +457,7 @@ use crate::Type;
         }
         let fraction = function("fractions", "Fraction").unwrap();
         assert_eq!((fraction.min_args, fraction.max_args), (1, 2));
-        assert_eq!(fraction.ret, Type::Float);
+        assert_eq!(fraction.ret, Type::Any);
         let import_module = function("importlib", "import_module").unwrap();
         assert_eq!(import_module.params, &["name", "package"][..]);
     }

@@ -2615,10 +2615,7 @@ impl<'a> Checker<'a> {
                 // `None if x is None else f() + x` would hand the whole
                 // expression `None`. Leave such branches alone and keep the
                 // result dynamic instead.
-                match (
-                    self.inf.resolve(then.ty),
-                    self.inf.resolve(orelse.ty),
-                ) {
+                match (self.inf.resolve(then.ty), self.inf.resolve(orelse.ty)) {
                     (Ty::Concrete(a), Ty::Concrete(b)) => match join(a, b) {
                         Some(ty) => {
                             let _ = self.inf.unify(expr.ty, Ty::Concrete(ty));

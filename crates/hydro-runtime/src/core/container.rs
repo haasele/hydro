@@ -771,8 +771,16 @@ pub(crate) fn py_hash_bigint(n: &BigInt) -> i64 {
         magnitude += &modulus;
     }
     let value = i64::try_from(magnitude).unwrap_or(0);
-    let result = if n.sign() == Sign::Minus { -value } else { value };
-    if result == -1 { -2 } else { result }
+    let result = if n.sign() == Sign::Minus {
+        -value
+    } else {
+        value
+    };
+    if result == -1 {
+        -2
+    } else {
+        result
+    }
 }
 
 /// CPython's hash of an exact integer.
@@ -783,7 +791,11 @@ pub(crate) fn py_hash_int(n: i64) -> i64 {
     } else {
         magnitude as i64
     };
-    if result == -1 { -2 } else { result }
+    if result == -1 {
+        -2
+    } else {
+        result
+    }
 }
 
 /// The numeric hash of a tagged value when it is an int/bool/bigint/float.
@@ -839,8 +851,16 @@ pub(crate) fn py_hash_ratio(numerator: &BigInt, denominator: &BigInt) -> i64 {
         (abs * inverse) % &modulus
     };
     let value = i64::try_from(magnitude).unwrap_or(0);
-    let result = if numerator.sign() == Sign::Minus { -value } else { value };
-    if result == -1 { -2 } else { result }
+    let result = if numerator.sign() == Sign::Minus {
+        -value
+    } else {
+        value
+    };
+    if result == -1 {
+        -2
+    } else {
+        result
+    }
 }
 
 /// Type name of an unhashable object (`list`, `dict`, `iterator`, a bytes-like

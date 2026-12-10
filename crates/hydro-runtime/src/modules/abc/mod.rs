@@ -18,6 +18,11 @@
 //!   effect. Every native `collections.abc` class is an `ABCMeta` instance, so
 //!   `Mapping.register` resolves here through the ordinary metaclass lookup and
 //!   records into the same registry.
+//! * an ABC's `__subclasshook__(subclass)` is consulted by the builtin
+//!   `isinstance`/`issubclass` paths before the real and registered edges, so
+//!   a structural hook decides exactly as in CPython (including for the class
+//!   itself, and a definite `False` overrides a registration). A hook that
+//!   returns `NotImplemented` falls through to the default inheritance checks.
 //! * `__instancecheck__`/`__subclasscheck__` delegate to the same checks, and
 //!   `__abstractmethods__` reports the abstract names computed from the class
 //!   namespace and the MRO.
@@ -30,8 +35,8 @@
 //! What is deliberately not emulated, because the runtime cannot enforce it:
 //!
 //! * metaclass `__instancecheck__` overrides written in Python are not called
-//!   by the `isinstance` builtin (only real and registered edges are
-//!   consulted).
+//!   by the `isinstance` builtin (the ABC structural hook, real inheritance
+//!   and registered edges are consulted).
 //!
 //! The registry lives in the process-wide globals side store under
 //! `\0hydro.registry`, which roots every registered class for the rest of the
@@ -102,7 +107,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         // to be dropped.
         "update_abstractmethods" => update_abstract_methods(args),
         "ABCMeta.__subclasshook__" => value::NOT_IMPLEMENTED,
-        "ABCMeta.__subclasses__" => value::list_new(Vec::new()),
+        "ABCMeta.__subclasses__" => subclasses(args),
         "abstractclassmethod" => abstract_descriptor(DescriptorKind::Classmethod, args),
         "abstractstaticmethod" => abstract_descriptor(DescriptorKind::Staticmethod, args),
         "abstractproperty" => abstract_property(args),
@@ -130,20 +135,36 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
 // Virtual-subclass registry (read by the builtin isinstance/issubclass)
 // -------------------------------------------------------------------------
 
-/// Whether `subclass` is a registered virtual subclass of `ancestor`.
+thread_local! {
+    /// Nesting depth of `__subclasshook__`/`__subclasses__` evaluation. A hook
+    /// that re-enters `issubclass` for the same ancestors must fall through to
+    /// the default answer instead of recursing without bound. Thread-local so
+    /// a hook running on one thread cannot suppress another thread's checks.
+    static SUBCLASS_HOOK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `subclass` is a virtual subclass of `ancestor`.
 ///
-/// Mirrors `ABCMeta.__subclasscheck__` for the parts the runtime models: a
-/// class is a virtual subclass when it (or a real ancestor) was registered
-/// with `ancestor` or with a real subclass of `ancestor` (CPython checks the
-/// registries of every subclass as well). After the registry misses, an ABC's
-/// `__subclasshook__` decides structurally, exactly like CPython's
-/// `_abc_subclasscheck`. Both arguments must be classes — Hydro class values
-/// or extension class handles; native type spellings are handled by
+/// Mirrors `ABCMeta.__subclasscheck__`: the ABC's `__subclasshook__` decides
+/// first (so the hook is consulted even for the class itself, and a definite
+/// answer wins over registration), then registered edges, then the
+/// `__subclasses__` fallback. Both arguments must be classes — Hydro class
+/// values or extension class handles; native type spellings are handled by
 /// [`is_virtual_instance`].
 pub(crate) fn is_virtual_subclass(subclass: i64, ancestor: i64) -> bool {
-    let subclass_is_class =
-        value::as_class(subclass).is_some() || extension_class_target(subclass).is_some();
-    if !subclass_is_class || value::as_class(ancestor).is_none() {
+    if !class_subclass_operand(subclass) || value::as_class(ancestor).is_none() {
+        return false;
+    }
+    if let Some(answer) = subclasshook_answer(subclass, ancestor) {
+        return answer;
+    }
+    is_virtual_subclass_after_hook(subclass, ancestor)
+}
+
+/// [`is_virtual_subclass`] after the ABC hook has already been consulted (or
+/// returned `NotImplemented`): registered edges, then `__subclasses__`.
+pub(crate) fn is_virtual_subclass_after_hook(subclass: i64, ancestor: i64) -> bool {
+    if !class_subclass_operand(subclass) || value::as_class(ancestor).is_none() {
         return false;
     }
     if VIRTUAL_EDGES.load(Ordering::Relaxed) != 0 {
@@ -155,60 +176,75 @@ pub(crate) fn is_virtual_subclass(subclass: i64, ancestor: i64) -> bool {
             }
         }
     }
-    structural_subclass(subclass, ancestor)
+    subclasses_subclass(subclass, ancestor)
 }
 
-/// `ABCMeta.__subclasscheck__`'s final step: an ABC's classmethod
-/// `__subclasshook__(subclass)` decides when the registry has no edge.
+/// Whether `v` can name a subclass operand (a Hydro or extension class).
+fn class_subclass_operand(v: i64) -> bool {
+    value::as_class(v).is_some() || extension_class_target(v).is_some()
+}
+
+/// `ABCMeta.__subclasscheck__`'s first step: an ABC's
+/// `__subclasshook__(subclass)` decides when it returns something other than
+/// `NotImplemented`.
 ///
-/// CPython invokes the hook only for classes created through `ABCMeta`.
-/// `True` means structurally compatible and `NotImplemented`/falsey means no
-/// answer; a hook that raises leaves its exception pending for the caller.
-/// A guard prevents a hook that re-enters `issubclass` for the same ancestors
-/// from recursing without bound.
-fn structural_subclass(subclass: i64, ancestor: i64) -> bool {
+/// Returns `None` when `ancestor` is not an `ABCMeta` class, when it inherits
+/// the default hook (which answers `NotImplemented`), or when the hook returns
+/// `NotImplemented`. CPython reads the hook through the descriptor protocol
+/// (`cls.__subclasshook__(subclass)`), which binds a classmethod to the ABC,
+/// passes the subclass to a plain function, and leaves a staticmethod unbound;
+/// [`crate::core::methods::getattr`] performs that same binding. A hook that
+/// raises leaves its exception pending so the caller propagates it.
+pub(crate) fn subclasshook_answer(subclass: i64, ancestor: i64) -> Option<bool> {
+    if !is_abc_class(ancestor) || exc::pending() {
+        return None;
+    }
+    // The default hook inherited from `object`/`ABCMeta` answers
+    // `NotImplemented`, so only a definition reachable from the class or its
+    // metaclass can change the answer. Avoiding the attribute read in the
+    // common case keeps `isinstance`/`issubclass` fast for plain ABCs.
+    if value::class_lookup(ancestor, "__subclasshook__").is_none()
+        && value::class_lookup(value::class_metaclass(ancestor), "__subclasshook__").is_none()
+    {
+        return None;
+    }
+    if SUBCLASS_HOOK_DEPTH.with(|depth| depth.get()) != 0 {
+        return None;
+    }
+    let hook = crate::core::methods::getattr(
+        ancestor,
+        b"__subclasshook__".as_ptr(),
+        "__subclasshook__".len(),
+    );
+    if exc::pending() {
+        return None;
+    }
+    let args = [subclass];
+    SUBCLASS_HOOK_DEPTH.with(|depth| depth.set(1));
+    let result = builtins::call(hook, 1, args.as_ptr());
+    SUBCLASS_HOOK_DEPTH.with(|depth| depth.set(0));
+    if exc::pending() {
+        return None;
+    }
+    if result == value::NOT_IMPLEMENTED {
+        None
+    } else {
+        Some(value::truthy(result))
+    }
+}
+
+/// `_abc_subclasscheck`'s last step: a subclass of any direct subclass counts,
+/// reached only after the hook answered `NotImplemented` and the registry
+/// missed. The class's `__subclasses__` is called (so an override that raises
+/// propagates) and must return a list.
+fn subclasses_subclass(subclass: i64, ancestor: i64) -> bool {
     if !is_abc_class(ancestor) || exc::pending() {
         return false;
     }
-    static DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    if DEPTH.load(Ordering::Relaxed) != 0 {
-        return false;
-    }
-    if let Some(entry) = value::class_lookup(ancestor, "__subclasshook__") {
-        let (kind, function) = match entry {
-            value::ClassEntry::Method(kind, function) => (kind, function),
-            // A function stored as a class attribute is a descriptor too; it
-            // binds the class exactly like a normal method.
-            value::ClassEntry::Attr(item) if value::as_function(item).is_some() => {
-                (MethodKind::Normal, item)
-            }
-            value::ClassEntry::Attr(_) => (MethodKind::Normal, NONE),
-        };
-        if function != NONE {
-            // CPython reads the hook through the descriptor protocol: a
-            // classmethod or plain function binds the ABC as its first
-            // argument, a staticmethod does not.
-            let args: [i64; 2] = [ancestor, subclass];
-            let argc = if kind == MethodKind::Staticmethod { 1 } else { 2 };
-            let argv = if argc == 1 { &args[1] } else { &args[0] };
-            DEPTH.store(1, Ordering::Relaxed);
-            let result = builtins::call(function, argc, argv as *const i64);
-            DEPTH.store(0, Ordering::Relaxed);
-            if exc::pending() {
-                return false;
-            }
-            if result != value::NOT_IMPLEMENTED {
-                return value::truthy(result);
-            }
-        }
-    }
-    // `_abc_subclasscheck`'s last step: a subclass of any direct subclass
-    // counts. The class's `__subclasses__` is called (so an override that
-    // raises propagates) and must return a list.
-    if exc::pending() {
-        return false;
-    }
     if value::class_lookup(ancestor, "__subclasses__").is_none() {
+        return false;
+    }
+    if SUBCLASS_HOOK_DEPTH.with(|depth| depth.get()) != 0 {
         return false;
     }
     let hook = crate::core::methods::getattr(
@@ -219,9 +255,9 @@ fn structural_subclass(subclass: i64, ancestor: i64) -> bool {
     if exc::pending() {
         return false;
     }
-    DEPTH.store(1, Ordering::Relaxed);
+    SUBCLASS_HOOK_DEPTH.with(|depth| depth.set(1));
     let list = builtins::call(hook, 0, std::ptr::null());
-    DEPTH.store(0, Ordering::Relaxed);
+    SUBCLASS_HOOK_DEPTH.with(|depth| depth.set(0));
     if exc::pending() {
         return false;
     }
@@ -240,6 +276,48 @@ fn structural_subclass(subclass: i64, ancestor: i64) -> bool {
     false
 }
 
+/// `type.__subclasses__()` (and `object.__subclasses__`'s default): the live
+/// classes whose direct bases include `class`.
+///
+/// The runtime keeps no reverse subclass index; every live class object is a
+/// registered heap cell, so the collector's registry answers the query. This
+/// is the primitive the pure-Python `_py_abc.ABCMeta.__subclasscheck__`
+/// depends on when it walks `cls.__subclasses__()` to find registered
+/// subclasses transitively. Classes are weakly reachable here (a subclass is
+/// not kept alive merely by naming its base), matching the rest of the
+/// runtime's class model.
+fn subclasses(args: &[i64]) -> i64 {
+    let Some(&class) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "descriptor '__subclasses__' of 'type' object needs an argument",
+        );
+    };
+    if value::as_class(class).is_none() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "descriptor '__subclasses__' for 'type' objects doesn't apply to a \
+             non-type object",
+        );
+    }
+    let mut found: Vec<i64> = Vec::new();
+    for candidate in heap::live_object_values() {
+        if candidate == class {
+            continue;
+        }
+        let Some(state) = value::as_class(candidate) else {
+            continue;
+        };
+        if state.bases.contains(&class) {
+            found.push(candidate);
+        }
+    }
+    let roots = heap::root_values(&found);
+    let list = value::list_new(found);
+    heap::release_roots(roots);
+    list
+}
+
 /// Whether `value` is an instance of `ancestor` through a registered edge.
 ///
 /// Class values are never instances here (their `isinstance` relation is the
@@ -253,8 +331,15 @@ pub(crate) fn is_virtual_instance(value: i64, ancestor: i64) -> bool {
         return false;
     }
     let class = value::type_class(value);
-    if value::as_class(class).is_some() && is_virtual_subclass(class, ancestor) {
-        return true;
+    // The ABC hook decides before any real or registered edge; a definite
+    // `False` from it vetoes a registration, matching `__subclasscheck__`.
+    if value::as_class(class).is_some() {
+        if let Some(answer) = subclasshook_answer(class, ancestor) {
+            return answer;
+        }
+        if is_virtual_subclass_after_hook(class, ancestor) {
+            return true;
+        }
     }
     if VIRTUAL_EDGES.load(Ordering::Relaxed) == 0 {
         return false;
@@ -274,10 +359,42 @@ pub(crate) fn is_virtual_instance(value: i64, ancestor: i64) -> bool {
     })
 }
 
-/// Whether an edge recorded for `abc` counts for `ancestor`: the edge's ABC is
-/// `ancestor` or one of its real subclasses.
+/// Whether an edge recorded for `abc` counts for `ancestor`: the edge's ABC
+/// is `ancestor`, one of its real subclasses, or one of its *virtual*
+/// subclasses.
+///
+/// The last case makes registration transitive: after `A.register(B)` and
+/// `B1.register(C1)` with `B1` a real subclass of `B`, `C1` is a virtual
+/// subclass of `A` (CPython reaches it through `A.__subclasses__()`).
+///
+/// The walk is iterative with a visited list: the same ABC can be reached
+/// through several registration paths, and recomputing it recursively made
+/// the cost exponential in the number of edges (it hung
+/// `collections_abc_classes_and_inheritance_checks`).
 fn registered_under(abc: i64, ancestor: i64) -> bool {
-    abc == ancestor || value::is_subclass_of(abc, ancestor)
+    let mut pending = vec![abc];
+    let mut seen: Vec<i64> = Vec::new();
+    while let Some(current) = pending.pop() {
+        if seen.contains(&current) {
+            continue;
+        }
+        seen.push(current);
+        if current == ancestor || value::is_subclass_of(current, ancestor) {
+            return true;
+        }
+        if VIRTUAL_EDGES.load(Ordering::Relaxed) == 0 {
+            continue;
+        }
+        let Some(edges) = virtual_edges() else {
+            continue;
+        };
+        for &[owner, target] in edges.as_chunks::<2>().0 {
+            if !seen.contains(&owner) && edge_matches_subclass(current, target) {
+                pending.push(owner);
+            }
+        }
+    }
+    false
 }
 
 /// The live edge list, if any registration happened.
@@ -325,14 +442,20 @@ fn register(args: &[i64]) -> i64 {
     // in `numbers.py`) names the cached native class; the edge must store that
     // class so `issubclass(int, Integral)` sees the registration.
     let stored = value::normalize_class_base(subclass);
-    // Registering an existing real subclass changes nothing.
-    if value::as_class(stored).is_some() && value::is_subclass_of(stored, abc) {
+    // Registering an existing subclass (real, or already registered virtual)
+    // changes nothing. CPython uses `issubclass(subclass, cls)`, so a class
+    // reached through an earlier registration also short-circuits here.
+    if value::as_class(stored).is_some()
+        && (value::is_subclass_of(stored, abc) || is_virtual_subclass(stored, abc))
+    {
         return subclass;
     }
     // A registration that would close an inheritance cycle is refused, like
-    // CPython's `ABCMeta.register` (tested after the real-subclass case, so
+    // CPython's `ABCMeta.register` (tested after the subclass case, so
     // `A.register(A)` stays a silent no-op).
-    if value::as_class(stored).is_some() && value::is_subclass_of(abc, stored) {
+    if value::as_class(stored).is_some()
+        && (value::is_subclass_of(abc, stored) || is_virtual_subclass(abc, stored))
+    {
         return exc::raise_with_message(
             crate::exc::RUNTIME_ERROR,
             "Refusing to create an inheritance cycle",
@@ -631,16 +754,49 @@ fn add_abstract(function: i64) {
     heap::release_roots(roots);
 }
 
-/// `update_abstractmethods(cls)`: drops the bookkeeping for abstract methods
-/// deleted from the namespace and returns the class unchanged (the read path
-/// derives the new set from the live namespace).
+/// `update_abstractmethods(cls)`: recomputes `__abstractmethods__` from the
+/// live class namespaces and stores the result on the class, like CPython.
+///
+/// A class that has no `__abstractmethods__` of its own and was not created by
+/// `ABCMeta` is left untouched (`test_update_non_abc`): the recomputation only
+/// exists to refresh the set the ABC machinery owns. The recomputed set is
+/// authoritative until the next call, so deleting or replacing methods without
+/// calling this function keeps the previously reported names, exactly like
+/// CPython's stored frozenset.
 fn update_abstract_methods(args: &[i64]) -> i64 {
     let Some(&class) = args.first() else {
         return exc::raise_with_message(TYPE_ERROR, "update_abstractmethods() requires a class");
     };
-    if value::as_class(class).is_some() {
-        clear_deleted_abstracts(class);
+    if value::as_class(class).is_none() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "update_abstractmethods() argument must be a class, not '{}'",
+                value::type_name_of(class)
+            ),
+        );
     }
+    let has_stored = matches!(
+        value::class_own_lookup(class, "__abstractmethods__"),
+        Some(value::ClassEntry::Attr(_))
+    );
+    if !has_stored && !is_abc_class(class) {
+        return class;
+    }
+    // The live walk must not see the previous stored set as an abstract name,
+    // and CPython recomputes from the class dictionaries (which no longer
+    // contain a deleted name), so drop the deletion bookkeeping first.
+    clear_deleted_abstracts(class);
+    let Some(names) = effective_abstract_names(class) else {
+        return class;
+    };
+    let names: Vec<i64> = names.into_iter().map(value::str_alloc).collect();
+    let names_roots = heap::root_values(&names);
+    let set = value::set_new(names);
+    let set_roots = heap::root_values(&[set]);
+    let _ = value::class_set_attr(class, "__abstractmethods__".to_string(), set);
+    heap::release_roots(set_roots);
+    heap::release_roots(names_roots);
     class
 }
 
@@ -666,7 +822,12 @@ fn abstract_methods_getter(args: &[i64]) -> i64 {
             ),
         );
     }
-    if let Some(value::ClassEntry::Attr(stored)) = value::class_lookup(class, "__abstractmethods__")
+    // Only the class's *own* stored set is authoritative. A base class's set
+    // reaches the subclass through the metaclass computation, not through the
+    // class linearization, which is why this is `class_own_lookup` and not
+    // `class_lookup`.
+    if let Some(value::ClassEntry::Attr(stored)) =
+        value::class_own_lookup(class, "__abstractmethods__")
     {
         return stored;
     }
@@ -680,6 +841,22 @@ fn abstract_methods_getter(args: &[i64]) -> i64 {
     set
 }
 
+thread_local! {
+    /// Nesting depth of [`effective_abstract_names`]. A descriptor whose
+    /// `__isabstractmethod__` (or a property accessor's truth test) ends up
+    /// asking for `__abstractmethods__` again must not recurse forever.
+    static ABSTRACT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Decrements [`ABSTRACT_DEPTH`] on every exit path, including an unwind.
+struct AbstractDepthGuard;
+
+impl Drop for AbstractDepthGuard {
+    fn drop(&mut self) {
+        ABSTRACT_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 /// The effective abstract names of `class`, with the most derived definition
 /// deciding each name. `None` leaves an exception pending (a descriptor's
 /// `__isabstractmethod__` raised).
@@ -687,6 +864,12 @@ fn abstract_methods_getter(args: &[i64]) -> i64 {
 /// Shared by `__abstractmethods__` and [`check_instantiable`], so the reported
 /// set and the instantiation rule never disagree.
 fn effective_abstract_names(class: i64) -> Option<Vec<String>> {
+    const DEPTH_LIMIT: usize = 64;
+    if ABSTRACT_DEPTH.with(|depth| depth.get()) >= DEPTH_LIMIT {
+        return Some(Vec::new());
+    }
+    ABSTRACT_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let _depth_guard = AbstractDepthGuard;
     let mut decided: Vec<(String, bool)> = Vec::new();
     for ancestor in value::class_mro(class) {
         for (name, item) in value::class_namespace(ancestor) {
@@ -750,9 +933,7 @@ pub(crate) fn check_instantiable(class: i64) -> Option<i64> {
     if exc::pending() {
         return Some(NONE);
     }
-    let Some(entries) = value::as_set(stored) else {
-        return None;
-    };
+    let entries = value::as_set(stored)?;
     let mut names: Vec<String> = entries
         .iter()
         .filter_map(|&name| value::as_str(name).map(str::to_string))

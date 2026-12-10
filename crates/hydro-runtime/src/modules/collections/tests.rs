@@ -1229,3 +1229,120 @@ mod pprint_dispatch_moved_tests {
         assert_eq!(as_int(length), 1);
     }
 }
+
+#[cfg(test)]
+mod deque_tests {
+    use super::*;
+
+    fn int(n: i64) -> i64 {
+        value::encode_int(n).expect("representable")
+    }
+
+    fn deque(values: &[i64]) -> i64 {
+        deque_new(deque_class(), values.to_vec(), NONE)
+    }
+
+    /// Next item of `iterator`, failing the test if the iterator raised.
+    fn next_item(iterator: i64) -> Option<i64> {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        assert!(!exc::pending(), "unexpected exception");
+        (status != 0).then_some(item)
+    }
+
+    fn drain(iterator: i64) -> Vec<i64> {
+        let mut items = Vec::new();
+        while let Some(item) = next_item(iterator) {
+            items.push(value::as_integer(item).expect("integer"));
+        }
+        items
+    }
+
+    #[test]
+    fn forward_iterator_yields_all_and_shrinks_length_hint() {
+        exc::init();
+        let d = deque(&[int(1), int(2), int(3)]);
+        let it = deque_call(DequeOp::Iter, &[d]);
+        assert_eq!(iter::length_hint(it), Some(3));
+        assert_eq!(
+            value::as_integer(next_item(it).expect("first item")),
+            Some(1)
+        );
+        assert_eq!(iter::length_hint(it), Some(2));
+        assert_eq!(drain(it), vec![2, 3]);
+        assert_eq!(iter::length_hint(it), Some(0));
+    }
+
+    #[test]
+    fn reversed_iterator_yields_all_and_shrinks_length_hint() {
+        exc::init();
+        let d = deque(&[int(1), int(2), int(3)]);
+        let it = deque_call(DequeOp::Reversed, &[d]);
+        assert_eq!(iter::length_hint(it), Some(3));
+        assert_eq!(
+            value::as_integer(next_item(it).expect("first item")),
+            Some(3)
+        );
+        assert_eq!(iter::length_hint(it), Some(2));
+        assert_eq!(drain(it), vec![2, 1]);
+        assert_eq!(iter::length_hint(it), Some(0));
+    }
+
+    /// CPython invalidates both deque iterators on a mutation after creation:
+    /// `next` raises `RuntimeError` and the remaining hint drops to zero.
+    #[test]
+    fn mutation_after_iteration_begins_raises_runtime_error() {
+        exc::init();
+        for (op, label) in [(DequeOp::Iter, "forward"), (DequeOp::Reversed, "reversed")] {
+            let d = deque(&[int(1), int(2), int(3)]);
+            let it = deque_call(op, &[d]);
+            assert!(next_item(it).is_some(), "{label}");
+            if matches!(op, DequeOp::Iter) {
+                deque_call(DequeOp::Append, &[d, int(4)]);
+            } else {
+                deque_call(DequeOp::Pop, &[d, NONE]);
+            }
+            assert!(!exc::pending(), "{label} mutation raised");
+            let mut item = NONE;
+            assert_eq!(iter::iter_next(it, &mut item), 0, "{label}");
+            assert_eq!(
+                exc::pending_tag(),
+                crate::exc::RUNTIME_ERROR as i64,
+                "{label}"
+            );
+            exc::clear();
+            assert_eq!(iter::length_hint(it), Some(0), "{label}");
+        }
+    }
+
+    /// A mutation that restores the original length still invalidates the
+    /// iterator: the version counter, not the length, is compared.
+    #[test]
+    fn same_length_mutation_still_invalidates() {
+        exc::init();
+        let d = deque(&[int(1), int(2), int(3)]);
+        let it = deque_call(DequeOp::Iter, &[d]);
+        assert!(next_item(it).is_some());
+        deque_call(DequeOp::Pop, &[d, NONE]);
+        deque_call(DequeOp::Append, &[d, int(9)]);
+        assert!(!exc::pending(), "setup raised");
+        assert_eq!(deque_len(d), 3);
+        let mut item = NONE;
+        assert_eq!(iter::iter_next(it, &mut item), 0);
+        assert_eq!(exc::pending_tag(), crate::exc::RUNTIME_ERROR as i64);
+        exc::clear();
+        assert_eq!(iter::length_hint(it), Some(0));
+    }
+
+    /// A deque mutated before the iterator exists starts from the new state.
+    #[test]
+    fn mutation_before_iteration_is_ignored() {
+        exc::init();
+        let d = deque(&[int(1), int(2)]);
+        deque_call(DequeOp::Append, &[d, int(3)]);
+        deque_call(DequeOp::Pop, &[d, NONE]);
+        assert!(!exc::pending(), "setup raised");
+        assert_eq!(drain(deque_call(DequeOp::Iter, &[d])), vec![1, 2]);
+        assert_eq!(drain(deque_call(DequeOp::Reversed, &[d])), vec![2, 1]);
+    }
+}

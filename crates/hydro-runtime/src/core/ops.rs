@@ -2576,8 +2576,9 @@ mod tests {
         );
     }
 
-    /// `2 == 2+0j` (and a `Fraction` value, which the runtime spells as its
-    /// IEEE quotient) go through the numeric protocols, not identity.
+    /// `2 == 2+0j` and `2 == Fraction(2, 1)` go through the numeric
+    /// protocols (the native `Fraction` class implements `__eq__`), not
+    /// identity.
     #[test]
     fn numeric_cross_type_equality_includes_complex_and_fraction() {
         exc::init();

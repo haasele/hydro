@@ -6764,10 +6764,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.emit_exc_check()?;
         let result = self.builder.use_var(holder);
         let result = self.attach_function_signature(result, function, id)?;
-        let result = self.call_rt(
-            self.runtime.function_cache_put,
-            &[key_ptr, key_len, result],
-        )?;
+        let result = self.call_rt(self.runtime.function_cache_put, &[key_ptr, key_len, result])?;
         self.define_var(result_var, result)?;
         self.jump(join_block);
 

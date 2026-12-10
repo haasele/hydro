@@ -7530,7 +7530,8 @@ fn split_class_keywords(attrs: Vec<(String, i64)>) -> (Vec<(String, i64)>, Vec<(
 ///
 /// `type(name, bases, namespace, **kwds)` uses this so
 /// `EnumType.__new__(..., boundary=..., _simple=...)` receives `boundary` and
-/// `_simple`; class-statement creation has no keyword channel and passes none.
+/// `_simple`; a class statement encodes the same keywords in its namespace
+/// channel instead (see [`class_new_multi`]).
 pub(crate) fn class_new_multi_kw(
     name: String,
     bases: Vec<i64>,
@@ -7556,7 +7557,10 @@ pub(crate) fn class_new_multi_kw(
 /// `type.__new__(mcls, name, bases, namespace)` is the underlying allocator:
 /// it constructs the class for `mcls` but must not call `mcls.__new__` again
 /// (that is the call the metaclass is currently executing), which would
-/// recurse. Normal class-statement creation keeps the hooks.
+/// recurse. It *does* run `__set_name__` and the nearest `__init_subclass__`,
+/// like CPython's `type.__new__`; the class-header keywords reach it through
+/// the hidden namespace channel ([`type_new_with_keywords`]) and are split
+/// back out here so they bind the hook instead of becoming attributes.
 pub(crate) fn class_new_multi_without_hooks(
     name: String,
     bases: Vec<i64>,
@@ -7564,7 +7568,54 @@ pub(crate) fn class_new_multi_without_hooks(
     methods: Vec<(String, i64, MethodKind)>,
     attrs: Vec<(String, i64)>,
 ) -> i64 {
-    class_new_multi_impl(name, bases, metaclass, methods, attrs, false, false, &[])
+    let (attrs, keywords) = split_class_keywords(attrs);
+    let roots: Vec<i64> = keywords.iter().map(|(_, value)| *value).collect();
+    let root = crate::heap::root_values(&roots);
+    let created = class_new_multi_impl(
+        name, bases, metaclass, methods, attrs, false, false, &keywords,
+    );
+    crate::heap::release_roots(root);
+    created
+}
+
+/// `type.__new__` with class-header keywords.
+///
+/// CPython forwards the keywords of a class header to the new class's
+/// `__init_subclass__`; the statically compiled class statement carries them
+/// as NUL-prefixed namespace entries that [`split_class_keywords`] removes.
+/// A metaclass written in Python (`abc.ABCMeta.__new__`) forwards the header
+/// through `super().__new__(mcls, name, bases, ns, **kwds)`, so the keywords
+/// must survive `type.__new__` too. They are re-encoded into a copy of the
+/// namespace — the caller's mapping is never mutated — and the ordinary
+/// allocator path splits them back out.
+///
+/// A namespace that is not a mapping is passed through unchanged so
+/// `type.__new__` reports its usual "argument 3 must be dict" error.
+pub(crate) fn type_new_with_keywords(
+    metaclass: i64,
+    name: i64,
+    bases: i64,
+    namespace: i64,
+    keywords: &[(String, i64)],
+) -> i64 {
+    if keywords.is_empty() {
+        return crate::core::builtins::type_new(metaclass, name, bases, namespace);
+    }
+    let Some(entries) = as_dict(namespace) else {
+        return crate::core::builtins::type_new(metaclass, name, bases, namespace);
+    };
+    let namespace_copy = dict_new(entries.to_vec());
+    let root = crate::heap::root_values(&[namespace_copy]);
+    for (keyword, item) in keywords {
+        let key = str_alloc(format!("{CLASS_KEYWORD_PREFIX}{keyword}"));
+        // The key only lives in this stack slot until `dict_set` stores it in
+        // the rooted mapping; root it across that allocation window.
+        crate::heap::push_scoped_root(key);
+        crate::container::dict_set(namespace_copy, key, *item);
+    }
+    let result = crate::core::builtins::type_new(metaclass, name, bases, namespace_copy);
+    crate::heap::release_roots(root);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10475,6 +10526,14 @@ fn container_native_class(name: &str) -> i64 {
         roots_source.push(new);
         methods.push(("__new__".to_string(), new, MethodKind::Staticmethod));
     }
+    // A frozenset hashes by its contents, not by identity: CPython defines
+    // `frozenset.__hash__` and subclasses inherit it. The `key_hash` fold is
+    // order-independent and matches the bucket used by dict/set membership.
+    if name == "frozenset" {
+        let hash = native_function_new("builtins", "__frozenset_hash__", usize::MAX);
+        roots_source.push(hash);
+        methods.push(("__hash__".to_string(), hash, MethodKind::Normal));
+    }
     let root = crate::heap::root_values(&roots_source);
     // The marker is an own class attribute, so subclasses inherit the frozen
     // behavior while `is_exact_frozenset` still distinguishes the native type.
@@ -11240,6 +11299,10 @@ pub(crate) fn exc_instance_repr(state: &ExcInstanceState) -> String {
 }
 
 /// `repr` of a built-in descriptor value.
+///
+/// CPython renders `classmethod`/`staticmethod` through their wrapped
+/// callable's own `repr` (`<classmethod(<function f at 0x…>)>`), so reuse the
+/// shared renderer instead of synthesizing a bare-name form.
 pub(crate) fn descriptor_repr(state: &DescriptorState) -> String {
     if state.kind == DescriptorKind::Property {
         return "<property object>".to_string();
@@ -11247,14 +11310,7 @@ pub(crate) fn descriptor_repr(state: &DescriptorState) -> String {
     if state.kind == DescriptorKind::TypeAnnotations {
         return "<attribute '__annotations__' of 'type' objects>".to_string();
     }
-    let inner = if let Some(function) = as_function(state.target) {
-        format!("<function {}>", function.name)
-    } else if let Some(name) = class_display_name(state.target) {
-        format!("<class '{name}'>")
-    } else {
-        repr_depth(state.target)
-    };
-    format!("<{}({})>", state.kind.type_name(), inner)
+    format!("<{}({})>", state.kind.type_name(), repr_depth(state.target))
 }
 
 /// CPython-style identity rendering of a generator/coroutine object.

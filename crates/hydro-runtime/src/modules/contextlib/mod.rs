@@ -1046,7 +1046,7 @@ fn exitstack_callback_wrapper(
     let keyword_roots = heap::root_values(&[kwargs]);
     let captures = heap::root_values(&[function, args, kwargs]);
     let wrapper = value::closure_new_with_flags(
-        exitstack_callback_entry as usize,
+        exitstack_callback_entry as *const () as usize,
         3,
         "_exit_wrapper".to_string(),
         vec![function, args, kwargs],

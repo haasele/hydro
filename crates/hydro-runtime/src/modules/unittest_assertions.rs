@@ -214,12 +214,7 @@ pub(crate) fn install(class: i64) {
 
 /// Stores `params` as the signature of `class`'s `method` attribute and points
 /// its full-argv entry at `entry`.
-fn sign_method(
-    class: i64,
-    method: &str,
-    params: &[(&str, ParamKind, Option<i64>)],
-    entry: usize,
-) {
+fn sign_method(class: i64, method: &str, params: &[(&str, ParamKind, Option<i64>)], entry: usize) {
     let Some(attribute) = value::class_lookup(class, method) else {
         return;
     };
@@ -279,11 +274,7 @@ fn warns_entry(arguments: *const i64, with_regex: bool, not_warns: bool) -> i64 
     let slots = unsafe { std::slice::from_raw_parts(arguments, count) };
     let test_case = slots[0];
     let expected = slots[1];
-    let (regex, args_index) = if with_regex {
-        (slots[2], 3)
-    } else {
-        (NONE, 2)
-    };
+    let (regex, args_index) = if with_regex { (slots[2], 3) } else { (NONE, 2) };
     let extra = value::as_list(slots[args_index]).map_or(0, |items| items.len());
     let mut args = Vec::with_capacity(2 + extra);
     args.push(test_case);

@@ -68,6 +68,7 @@ module io
   fn FileIO min=1 max=4 ret=Any params=["file", "mode", "closefd", "opener"] dynamic_keywords=false
   fn BufferedReader min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn BufferedWriter min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
+  fn BufferedRandom min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn TextIOWrapper min=1 max=6 ret=Any params=["buffer", "encoding", "errors", "newline", "line_buffering", "write_through"] dynamic_keywords=false
   fn IncrementalNewlineDecoder min=2 max=3 ret=Any params=["decoder", "translate", "errors"] dynamic_keywords=false
   fn _IOBase min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -100,6 +101,7 @@ module _io
   fn FileIO min=1 max=4 ret=Any params=["file", "mode", "closefd", "opener"] dynamic_keywords=false
   fn BufferedReader min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn BufferedWriter min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
+  fn BufferedRandom min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn TextIOWrapper min=1 max=6 ret=Any params=["buffer", "encoding", "errors", "newline", "line_buffering", "write_through"] dynamic_keywords=false
   fn IncrementalNewlineDecoder min=2 max=3 ret=Any params=["decoder", "translate", "errors"] dynamic_keywords=false
   fn _IOBase min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -783,6 +785,7 @@ module builtins
   fn __object_eq__ min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn __object_ne__ min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn __object_hash__ min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn __frozenset_hash__ min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn __object_dir__ min=1 max=1 ret=List params=[] dynamic_keywords=false
   fn __object_sizeof__ min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn __object_reduce_ex__ min=1 max=2 ret=Any params=[] dynamic_keywords=false
@@ -1604,7 +1607,7 @@ module _thread
   const _local ty=Any
   const TIMEOUT_MAX ty=Float
 module threading
-  fn Thread min=0 max=5 ret=Any params=["target", "args", "name", "daemon", "kwargs"] dynamic_keywords=false
+  fn Thread min=0 max=6 ret=Any params=["target", "args", "name", "daemon", "kwargs", "context"] dynamic_keywords=false
   fn Lock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn RLock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn Event min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -1684,6 +1687,14 @@ module multiprocessing
   fn get_start_method min=0 max=0 ret=Str params=[] dynamic_keywords=false
   fn get_context min=0 max=1 ret=Any params=["method"] dynamic_keywords=false
   fn set_start_method min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn send min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn recv min=2 max=2 ret=Bytes params=[] dynamic_keywords=false
+  fn sem_unlink min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn closesocket min=1 max=1 ret=None params=[] dynamic_keywords=false
+  const ProcessError ty=Any
+  const BufferTooShort ty=Any
+  const TimeoutError ty=Any
+  const AuthenticationError ty=Any
 module pickle
   fn dumps min=1 max=2 ret=Str params=["obj", "protocol"] dynamic_keywords=false
   fn dump min=2 max=5 ret=None params=["obj", "file", "protocol", "fix_imports", "buffer_callback"] dynamic_keywords=false
@@ -2784,6 +2795,9 @@ module contextlib
   fn suppress min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
   fn nullcontext min=0 max=1 ret=Any params=["enter_result"] dynamic_keywords=false
   fn contextmanager min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn asynccontextmanager min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn aclosing min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn chdir min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn redirect_stdout min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn redirect_stderr min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn ContextDecorator min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -2822,6 +2836,8 @@ module contextlib
   const AbstractContextManager ty=Any
   const AbstractAsyncContextManager ty=Any
   const _GeneratorContextManager ty=Any
+  const AsyncExitStack ty=Any
+  const _AsyncGeneratorContextManager ty=Any
 module typing
   fn cast min=2 max=2 ret=Any params=["typ", "val"] dynamic_keywords=false
   fn assert_never min=1 max=1 ret=Never params=[] dynamic_keywords=false
@@ -3347,7 +3363,7 @@ module ast
   const Store ty=Any
   const Del ty=Any
 module fractions
-  fn Fraction min=1 max=2 ret=Float params=[] dynamic_keywords=false
+  fn Fraction min=1 max=2 ret=Any params=[] dynamic_keywords=false
 module importlib
   fn import_module min=1 max=2 ret=Any params=["name", "package"] dynamic_keywords=false
   fn reload min=1 max=1 ret=Any params=["module"] dynamic_keywords=false
@@ -3823,7 +3839,7 @@ module site
   const USER_BASE ty=Any
   const PREFIXES ty=List
 module _contextvars
-  fn ContextVar min=1 max=2 ret=Any params=["name", "default"] dynamic_keywords=false
+  fn ContextVar min=0 max=2 ret=Any params=["name", "default"] dynamic_keywords=false
   fn copy_context min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn _contextvars_var_get min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _contextvars_var_set min=2 max=2 ret=Any params=[] dynamic_keywords=false
@@ -3848,7 +3864,7 @@ module _contextvars
   const Context ty=Any
   const Token ty=Any
 module contextvars
-  fn ContextVar min=1 max=2 ret=Any params=["name", "default"] dynamic_keywords=false
+  fn ContextVar min=0 max=2 ret=Any params=["name", "default"] dynamic_keywords=false
   fn copy_context min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn _contextvars_var_get min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _contextvars_var_set min=2 max=2 ret=Any params=[] dynamic_keywords=false
@@ -5666,6 +5682,14 @@ module _multiprocessing
   fn get_start_method min=0 max=0 ret=Str params=[] dynamic_keywords=false
   fn get_context min=0 max=1 ret=Any params=["method"] dynamic_keywords=false
   fn set_start_method min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn send min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn recv min=2 max=2 ret=Bytes params=[] dynamic_keywords=false
+  fn sem_unlink min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn closesocket min=1 max=1 ret=None params=[] dynamic_keywords=false
+  const ProcessError ty=Any
+  const BufferTooShort ty=Any
+  const TimeoutError ty=Any
+  const AuthenticationError ty=Any
 module _zoneinfo
   fn available_timezones min=0 max=0 ret=Set params=[] dynamic_keywords=false
   fn reset_tzpath min=0 max=1 ret=None params=[] dynamic_keywords=false

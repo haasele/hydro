@@ -67,12 +67,20 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
     ("_skip_apply", native_member("_skip_apply", 3, 3)),
     ("_identity", native_member("_identity", 1, 1)),
     (
-        "util.strclass",
+        "strclass",
         native_member("strclass", 1, 1),
     ),
     (
-        "util.safe_repr",
+        "safe_repr",
         native_member("safe_repr", 1, 2),
+    ),
+    (
+        "_count_diff_all_purpose",
+        native_member("_count_diff_all_purpose", 2, 2),
+    ),
+    (
+        "_count_diff_hashable",
+        native_member("_count_diff_hashable", 2, 2),
     ),
     (
         "_three_way_cmp",
@@ -984,20 +992,20 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("_AssertRaisesContext.__exit__", 4, 4),
     ),
     (
-        "util.sorted_list_difference",
+        "sorted_list_difference",
         native_member("sorted_list_difference", 2, 2),
     ),
     (
-        "util.unorderable_list_difference",
+        "unorderable_list_difference",
         native_member("unorderable_list_difference", 2, 2),
     ),
     (
-        "util.three_way_cmp",
+        "three_way_cmp",
         native_member("three_way_cmp", 2, 2),
     ),
     (
-        "util._common_shorten_repr",
-        native_member("_common_shorten_repr", 0, usize::MAX),
+        "_common_shorten_repr",
+        native_member("_common_shorten_repr", 2, usize::MAX),
     ),
 ];
 

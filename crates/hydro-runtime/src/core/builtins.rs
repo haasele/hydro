@@ -2044,6 +2044,14 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
     if let Some(result) = crate::modules::argparse::call_file_type_marker(function, argc, argv) {
         return result;
     }
+    // `staticmethod` objects are callable since Python 3.10 and forward the
+    // call to the wrapped function unchanged. `classmethod` and `property`
+    // objects are not callable and keep the TypeError below.
+    if let Some(state) = value::as_descriptor(function) {
+        if state.kind == value::DescriptorKind::Staticmethod {
+            return call(state.target, argc, argv);
+        }
+    }
     let Some(func) = value::as_function(function) else {
         return exc::raise_with_message(
             TYPE_ERROR,
@@ -2745,6 +2753,12 @@ pub(crate) fn call_kw(
     }
     if value::as_ext_object(function).is_some() {
         return modules::extension::ext_object_call_kw(function, argc, argv, kwargc, kw_argv);
+    }
+    // Static methods are callable and forward keywords to the target.
+    if let Some(state) = value::as_descriptor(function) {
+        if state.kind == value::DescriptorKind::Staticmethod {
+            return call_kw(state.target, argc, argv, kwargc, kw_argv);
+        }
     }
     if value::as_class(function).is_some() {
         let class = function;
@@ -5391,11 +5405,8 @@ fn type_new_impl(
             // `type(name, bases, ns)` does not implement PEP 560: a base that
             // would resolve through `__mro_entries__` reports CPython's
             // dedicated error instead of the generic metaclass conflict.
-            let has_mro_entries = methods::hasattr(
-                base,
-                b"__mro_entries__".as_ptr(),
-                b"__mro_entries__".len(),
-            );
+            let has_mro_entries =
+                methods::hasattr(base, b"__mro_entries__".as_ptr(), b"__mro_entries__".len());
             if exc::pending() {
                 return NONE;
             }
@@ -7850,7 +7861,7 @@ fn reversed(value: i64) -> i64 {
         return crate::iter::iter_new_reversed_list(value);
     }
     if value::as_instance(value).is_some() || value::as_class(value).is_some() {
-        let method = methods::getattr(value, b"__reversed__".as_ptr(), 13);
+        let method = methods::getattr(value, b"__reversed__".as_ptr(), "__reversed__".len());
         if !exc::pending() {
             let result = call(method, 0, std::ptr::null());
             if !exc::pending() {
@@ -8479,6 +8490,16 @@ fn subclass_check(subclass: i64, class: i64) -> Result<bool, SubclassError> {
     if value::as_class(class).is_none() {
         return Err(SubclassError::Class);
     }
+    // An `ABCMeta` class's `__subclasshook__` decides before the real and
+    // registered edges (CPython's `__subclasscheck__` calls it first), even
+    // when `subclass` is the class itself. `NotImplemented` falls through; a
+    // raising hook keeps its exception pending (the caller propagates it).
+    if let Some(result) = crate::modules::abc::subclasshook_answer(subclass, class) {
+        return Ok(result);
+    }
+    if exc::pending() {
+        return Ok(false);
+    }
     if subclass == class {
         return Ok(true);
     }
@@ -8507,8 +8528,10 @@ fn subclass_check(subclass: i64, class: i64) -> Result<bool, SubclassError> {
         return Ok(true);
     }
     // Concrete classes registered through `ABCMeta.register` are virtual
-    // subclasses here (the registry is empty unless an ABC was used).
-    if crate::modules::abc::is_virtual_subclass(subclass, class) {
+    // subclasses here (the registry is empty unless an ABC was used). The
+    // structural hook already answered above, so only the edge registry and
+    // the `__subclasses__` fallback remain.
+    if crate::modules::abc::is_virtual_subclass_after_hook(subclass, class) {
         return Ok(true);
     }
     if let Some(class_tag) = exc::exception_tag_of_class(class) {

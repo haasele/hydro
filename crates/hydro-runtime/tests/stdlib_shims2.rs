@@ -489,13 +489,12 @@ fn buffer_is_a_real_abc_with_a_structural_hook() {
         args.as_ptr(),
     ));
     let args = [plain];
-    assert_false(hydro_method(
-        buffer,
-        b"__subclasshook__".as_ptr(),
-        16,
-        1,
-        args.as_ptr(),
-    ));
+    let hook_answer = hydro_method(buffer, b"__subclasshook__".as_ptr(), 16, 1, args.as_ptr());
+    assert_no_error();
+    // CPython's `_check_methods` answers NotImplemented when the candidate
+    // lacks every required method; the builtin isinstance/issubclass paths
+    // then fall through to False.
+    assert_str(hydro_to_repr(hook_answer), "NotImplemented");
 
     // `Buffer` is an `ABCMeta` class: `register` records a real edge, and
     // `__abstractmethods__` reports the abstract `__buffer__` hook.

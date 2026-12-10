@@ -35,8 +35,8 @@ fn seed_u64(v: i64) -> Result<u64, i64> {
     ))
 }
 
-/// Integer argument of `randrange`/`randint`; non-integers report a pending
-/// `TypeError`.
+/// Integer argument of the fixed-width operations (`getrandbits`, `sample`,
+/// `randbytes`); non-integers report a pending `TypeError`.
 fn random_int_arg(v: i64) -> Result<i64, i64> {
     value::as_integer(v).ok_or_else(|| {
         random_type_error(&format!(
@@ -46,7 +46,50 @@ fn random_int_arg(v: i64) -> Result<i64, i64> {
     })
 }
 
+/// An integer argument of `randrange`/`randint`: tagged values stay on the
+/// `i64` fast path, wider values keep their arbitrary precision.
+enum RandomIndex {
+    Small(i64),
+    Big(BigInt),
+}
+
+impl RandomIndex {
+    fn small(&self) -> Option<i64> {
+        match self {
+            RandomIndex::Small(value) => Some(*value),
+            RandomIndex::Big(_) => None,
+        }
+    }
+
+    fn to_bigint(&self) -> BigInt {
+        match self {
+            RandomIndex::Small(value) => BigInt::from(*value),
+            RandomIndex::Big(value) => value.clone(),
+        }
+    }
+}
+
+fn random_index_arg(v: i64) -> Result<RandomIndex, i64> {
+    if let Some(integer) = value::as_integer(v) {
+        return Ok(RandomIndex::Small(integer));
+    }
+    if let Some(integer) = value::as_bigint(v) {
+        return Ok(RandomIndex::Big(integer.clone()));
+    }
+    Err(random_type_error(&format!(
+        "'{}' object cannot be interpreted as an integer",
+        value::type_name(v)
+    )))
+}
+
 fn random_empty_range(start: i64, stop: i64, step: i64) -> i64 {
+    exc::raise_with_message(
+        VALUE_ERROR,
+        &format!("empty range for randrange() ({start}, {stop}, {step})"),
+    )
+}
+
+fn random_empty_range_big(start: &BigInt, stop: &BigInt, step: &BigInt) -> i64 {
     exc::raise_with_message(
         VALUE_ERROR,
         &format!("empty range for randrange() ({start}, {stop}, {step})"),
@@ -64,37 +107,149 @@ fn random_offset(rng: &value::RandomState, width: i128) -> u64 {
     }
 }
 
-fn random_randint(rng: &value::RandomState, args: &[i64]) -> i64 {
-    let low = match random_int_arg(args[0]) {
-        Ok(v) => v,
-        Err(err) => return err,
-    };
-    let high = match random_int_arg(args[1]) {
-        Ok(v) => v,
-        Err(err) => return err,
-    };
-    if low > high {
-        return random_empty_range(low, high, 1);
+/// Uniform integer in `0..width` for a positive arbitrary-precision width.
+///
+/// Rejection-samples `width.bits()` random bits from the generator, masking
+/// the excess high bits, so each attempt is uniform below the next power of
+/// two and accepted values stay unbiased.
+fn random_big_below(rng: &value::RandomState, width: &BigInt) -> BigInt {
+    debug_assert!(width.sign() == Sign::Plus);
+    // A positive value has one bit exactly when it is 1.
+    if width.bits() <= 1 {
+        return BigInt::from(0);
     }
-    let width = high as i128 - low as i128 + 1;
-    let offset = random_offset(rng, width) as i128;
-    encode_int((low as i128 + offset) as i64)
+    let bits = width.bits();
+    let mut limbs = Vec::with_capacity((bits as usize).div_ceil(32));
+    loop {
+        limbs.clear();
+        let mut remaining = bits as usize;
+        while remaining > 0 {
+            let draw = rng.next_u64();
+            let take = remaining.min(64);
+            let chunk = if take == 64 {
+                draw
+            } else {
+                draw & ((1u64 << take) - 1)
+            };
+            limbs.push(chunk as u32);
+            if take > 32 {
+                limbs.push((chunk >> 32) as u32);
+            }
+            remaining -= take;
+        }
+        let candidate = BigInt::from_slice(Sign::Plus, &limbs);
+        if candidate.cmp(width).is_lt() {
+            return candidate;
+        }
+    }
+}
+
+/// Floored integer division (`//`); `BigInt`'s operator truncates toward zero.
+fn floor_div(numerator: &BigInt, denominator: &BigInt) -> BigInt {
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    if remainder.sign() != Sign::NoSign && remainder.sign() != denominator.sign() {
+        quotient - 1
+    } else {
+        quotient
+    }
+}
+
+/// Encodes an arbitrary-precision integer result, tagging it when it fits.
+fn encode_bigint(number: BigInt) -> i64 {
+    match i64::try_from(&number) {
+        Ok(small) => encode_int(small),
+        Err(_) => value::bigint_new(number),
+    }
+}
+
+fn random_randint(rng: &value::RandomState, args: &[i64]) -> i64 {
+    let low = match random_index_arg(args[0]) {
+        Ok(value) => value,
+        Err(err) => return err,
+    };
+    let high = match random_index_arg(args[1]) {
+        Ok(value) => value,
+        Err(err) => return err,
+    };
+    if let (Some(low), Some(high)) = (low.small(), high.small()) {
+        if low > high {
+            return random_empty_range(low, high, 1);
+        }
+        let width = high as i128 - low as i128 + 1;
+        let offset = random_offset(rng, width) as i128;
+        return encode_int((low as i128 + offset) as i64);
+    }
+    let low = low.to_bigint();
+    let high = high.to_bigint();
+    if low > high {
+        return random_empty_range_big(&low, &high, &BigInt::from(1));
+    }
+    // `randint(a, b)` is `randrange(a, b + 1)`; `b + 1` may leave `i64`.
+    match random_randrange_big(rng, &low, &(high + BigInt::from(1)), &BigInt::from(1)) {
+        Ok(drawn) => encode_bigint(drawn),
+        Err(err) => err,
+    }
+}
+
+/// `randrange(start, stop, step)` for arbitrary-precision bounds.
+fn random_randrange_big(
+    rng: &value::RandomState,
+    start: &BigInt,
+    stop: &BigInt,
+    step: &BigInt,
+) -> Result<BigInt, i64> {
+    if step.sign() == Sign::NoSign {
+        return Err(exc::raise_with_message(
+            VALUE_ERROR,
+            "randrange() arg 3 must not be zero",
+        ));
+    }
+    let width = stop - start;
+    let adjusted = if step.sign() == Sign::Plus {
+        width + step - BigInt::from(1)
+    } else {
+        width + step + BigInt::from(1)
+    };
+    let count = floor_div(&adjusted, step);
+    if count.sign() != Sign::Plus {
+        return Err(random_empty_range_big(start, stop, step));
+    }
+    let offset = random_big_below(rng, &count);
+    Ok(start + step * offset)
 }
 
 fn random_randrange(rng: &value::RandomState, args: &[i64]) -> i64 {
     let mut values = Vec::with_capacity(args.len());
     for &arg in args {
-        match random_int_arg(arg) {
-            Ok(v) => values.push(v),
+        match random_index_arg(arg) {
+            Ok(value) => values.push(value),
             Err(err) => return err,
         }
     }
-    let (start, stop, step) = match values[..] {
-        [stop] => (0, stop, 1),
-        [start, stop] => (start, stop, 1),
+    let zero = RandomIndex::Small(0);
+    let one = RandomIndex::Small(1);
+    let (start, stop, step) = match values.as_slice() {
+        [stop] => (&zero, stop, &one),
+        [start, stop] => (start, stop, &one),
         [start, stop, step] => (start, stop, step),
         _ => return random_type_error("randrange() received an invalid argument count"),
     };
+    if let (Some(start), Some(stop), Some(step)) = (start.small(), stop.small(), step.small()) {
+        return random_randrange_small(rng, start, stop, step);
+    }
+    let start = start.to_bigint();
+    let stop = stop.to_bigint();
+    let step = step.to_bigint();
+    match random_randrange_big(rng, &start, &stop, &step) {
+        Ok(drawn) => encode_bigint(drawn),
+        Err(err) => err,
+    }
+}
+
+/// `randrange` for bounds that fit `i64`; the width is computed in `i128` so
+/// the full `i64` span stays representable.
+fn random_randrange_small(rng: &value::RandomState, start: i64, stop: i64, step: i64) -> i64 {
     if step == 0 {
         return exc::raise_with_message(VALUE_ERROR, "randrange() arg 3 must not be zero");
     }

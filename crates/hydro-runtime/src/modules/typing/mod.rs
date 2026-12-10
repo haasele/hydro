@@ -3236,6 +3236,19 @@ fn generic_alias_of(origin: i64, parameters: i64) -> i64 {
     generic_alias_build(origin, items, None)
 }
 
+/// Builds the alias a class's `__class_getitem__` returns for `origin[index]`.
+///
+/// CPython's `Field[int]`/`InitVar[int]` install `types.GenericAlias` as the
+/// classmethod hook, so the result carries `__origin__`/`__args__` exactly
+/// like the native alias built here. The inputs live in the caller's frame
+/// while the builder allocates, so root them for the duration of the call.
+pub(crate) fn generic_alias_of_class(origin: i64, index: i64) -> i64 {
+    let roots = heap::root_values(&[origin, index]);
+    let alias = generic_alias_of(origin, index);
+    heap::release_roots(roots);
+    alias
+}
+
 /// Builds a `_GenericAlias` with an explicit argument list and, for a `typing`
 /// spelling, the recorded display name (`typing.List[int]`). The name also
 /// distinguishes a typing alias from a `types.GenericAlias`-shaped one during

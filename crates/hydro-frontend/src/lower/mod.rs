@@ -945,6 +945,14 @@ struct ClassPlan {
     /// body runs at runtime against a namespace `dict`, preserving CPython's
     /// class-namespace semantics.
     dynamic: bool,
+    /// True when a method (or a nested function it defines) reads or rebinds
+    /// the implicit `__class__` cell, so class creation must publish
+    /// `__classcell__` and fill that cell with the class object.
+    class_cell: bool,
+    /// The class body declares `global __class__` or `nonlocal __class__`.
+    /// Both redirect body assignments away from the class namespace.
+    global_class: bool,
+    nonlocal_class: bool,
     /// Names bound anywhere in a dynamic class body, including nested control
     /// flow. Reads of these names resolve against the runtime namespace.
     bindings: HashSet<String>,
@@ -1033,6 +1041,15 @@ struct ClassNs {
     /// Qualname of the class whose body is executing. A nested class prepends
     /// it to its own name (`Outer.Inner`), matching CPython.
     qualname: String,
+    /// The class body declares `global __class__`: assignments store in the
+    /// module global table and reads resolve there, never in the namespace.
+    global_class: bool,
+    /// The class body declares `nonlocal __class__`: assignments write through
+    /// the enclosing function's `__class__` cell, not the class namespace.
+    nonlocal_class: bool,
+    /// Enclosing function's `__class__` cell, used by a `nonlocal __class__`
+    /// assignment or deletion in the class body.
+    outer_class_cell: Option<LocalId>,
 }
 
 struct FuncState {
@@ -1073,6 +1090,14 @@ struct FuncState {
     /// Class-namespace context of a dynamic class body being lowered; `None`
     /// in ordinary module/function scopes.
     class_ns: Option<ClassNs>,
+    /// First positional parameter of this function, the operand CPython's
+    /// zero-argument `super()` reads as `arg[0]`.
+    first_arg: Option<LocalId>,
+    /// Hidden boolean local tracking `del <first_arg>`. CPython distinguishes
+    /// a deleted argument slot from a `None` value; Hydro's deletion clears
+    /// the slot to `None`, so the flag preserves the distinction for
+    /// `super()`.
+    first_arg_deleted: Option<LocalId>,
 }
 
 impl FuncState {
@@ -2755,6 +2780,10 @@ pub struct Lowerer<'a> {
     /// Capture names of methods created with a capture scope, in closure
     /// order. The nested-class lowering turns these into closure values.
     method_captures: HashMap<FunctionId, Vec<String>>,
+    /// Synthesized zero-argument functions whose body raises a fixed
+    /// `RuntimeError`/`TypeError`. Zero-argument `super()` uses them in
+    /// expression position, where the IR has no `raise` expression.
+    error_helpers: HashMap<String, FunctionId>,
     /// Resolve otherwise-unknown module-level names to `GlobalGet` while
     /// lowering a parameter default expression.
     in_default_expr: bool,
@@ -3263,6 +3292,7 @@ impl<'a> Lowerer<'a> {
             class_method_starts: Vec::new(),
             method_capture_scope: None,
             method_captures: HashMap::new(),
+            error_helpers: HashMap::new(),
             in_default_expr: false,
             name_fallback_depth: 0,
             pattern_global_names: HashMap::new(),
@@ -3784,6 +3814,8 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: false,
             class_ns: None,
+            first_arg: None,
+            first_arg_deleted: None,
         };
         let mut body = Vec::new();
         // `(body index, store start, store end, module)` for every module-level
@@ -8183,6 +8215,15 @@ impl<'a> Lowerer<'a> {
         name: String,
         captures: &[(String, bool)],
     ) -> Option<FunctionId> {
+        // A method that reads or rebinds `__class__` receives its defining
+        // class's implicit cell as the first closure capture. CPython creates
+        // that cell for the class statement, not for the enclosing scope, so
+        // it comes before (and replaces) any same-named enclosing capture.
+        let mut captures = captures.to_vec();
+        if method_needs_class_cell(decl) {
+            captures.retain(|(capture, _)| capture != "__class__");
+            captures.insert(0, ("__class__".to_string(), true));
+        }
         let capture_names: Vec<String> = captures.iter().map(|(name, _)| name.clone()).collect();
         let capture_cells: Vec<bool> = captures.iter().map(|(_, cell)| *cell).collect();
         let id = self.create_function_with_captures(
@@ -8637,6 +8678,13 @@ impl<'a> Lowerer<'a> {
         let mut fields: Vec<DataclassField<'s>> = Vec::new();
         let mut attributes: Vec<(String, usize)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+        // A method that reads or rebinds the implicit `__class__` cell needs
+        // the cell created in this scope, published as `__classcell__`, and
+        // passed to the method as a closure capture. The static `ClassDef`
+        // statement carries no method captures, so such a class takes the
+        // runtime namespace path.
+        let class_cell = class_body_needs_class_cell(&s.body);
+        let (global_class, nonlocal_class) = class_body_class_declarations(&s.body);
         // A class registered from inside a function or a class method carries
         // captures, and a method with a generic decorator needs its decorated
         // value built at runtime: both shapes execute the class body through
@@ -8648,7 +8696,14 @@ impl<'a> Lowerer<'a> {
             // keys into keywords at class-creation time.
             || !keyword_mappings.is_empty()
             // A `*iterable` base expands into a runtime-sized base tuple.
-            || has_starred_base;
+            || has_starred_base
+            // Methods capturing the implicit `__class__` cell need the
+            // closure-aware namespace path, and `global`/`nonlocal
+            // __class__` declarations redirect body stores away from the
+            // namespace.
+            || class_cell
+            || global_class
+            || nonlocal_class;
         for (idx, stmt) in s.body.iter().enumerate() {
             if dynamic {
                 // A dynamic body only needs its annotated fields here; every
@@ -8986,6 +9041,9 @@ impl<'a> Lowerer<'a> {
             attributes,
             dataclass: is_dataclass,
             dynamic,
+            class_cell,
+            global_class,
+            nonlocal_class,
             bindings,
         }
     }
@@ -9511,6 +9569,8 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: false,
             class_ns: None,
+            first_arg: None,
+            first_arg_deleted: None,
         };
 
         let self_expr = HExpr {
@@ -9678,6 +9738,8 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: false,
             class_ns: None,
+            first_arg: None,
+            first_arg_deleted: None,
         };
         let fs = match scope {
             Some(scope) => scope,
@@ -9975,6 +10037,8 @@ impl<'a> Lowerer<'a> {
             is_generator: function.is_generator,
             genexp_frame: false,
             class_ns: None,
+            first_arg: None,
+            first_arg_deleted: None,
         };
 
         // `nonlocal` must name a binding captured from an enclosing function.
@@ -10013,6 +10077,18 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        // CPython's zero-argument `super()` reads the frame's first argument
+        // and reports a deleted slot separately from a `None` value. Hydro's
+        // `del name` clears the slot, so a hidden flag preserves the
+        // distinction when this body actually uses the zero-argument form.
+        fs.first_arg = self.first_positional_local(fs.fid);
+        let deleted_flag = if fs.first_arg.is_some() && body_has_zero_arg_super(body) {
+            Some(self.hidden_temp(&mut fs, "$arg0deleted", Type::Bool).0)
+        } else {
+            None
+        };
+        fs.first_arg_deleted = deleted_flag;
+
         let saved_method = self.current_class_method.clone();
         self.current_class_method = self.class_methods.get(&fid).cloned();
         let mut result = self.lower_block(body, &mut fs);
@@ -10024,25 +10100,40 @@ impl<'a> Lowerer<'a> {
             let function = &self.functions[fid as usize];
             (function.line, function.col)
         };
+        let mut entry = Vec::new();
         let mut owned: Vec<LocalId> = fs.cells.difference(&fs.cell_aliases).copied().collect();
         owned.sort_unstable();
-        if !owned.is_empty() {
-            let mut init = Vec::with_capacity(owned.len());
-            for target in owned {
-                let value = param_ids.contains(&target).then_some(HExpr {
-                    kind: HExprKind::Local(target),
-                    ty: Ty::Concrete(Type::Any),
-                    line,
-                    col,
-                });
-                init.push(HStmt {
-                    kind: HStmtKind::CellInit { target, value },
-                    line,
-                    col,
-                });
-            }
-            init.append(&mut result);
-            result = init;
+        for target in owned {
+            let value = param_ids.contains(&target).then_some(HExpr {
+                kind: HExprKind::Local(target),
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            });
+            entry.push(HStmt {
+                kind: HStmtKind::CellInit { target, value },
+                line,
+                col,
+            });
+        }
+        if let Some(flag) = deleted_flag {
+            entry.push(HStmt {
+                kind: HStmtKind::Assign {
+                    target: flag,
+                    value: HExpr {
+                        kind: HExprKind::Const(Const::Bool(false)),
+                        ty: Ty::Concrete(Type::Bool),
+                        line,
+                        col,
+                    },
+                },
+                line,
+                col,
+            });
+        }
+        if !entry.is_empty() {
+            entry.append(&mut result);
+            result = entry;
         }
         result
     }
@@ -10167,6 +10258,23 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(kwarg) = &decl.args.kwarg {
             nested_locals.insert(kwarg.arg.to_string());
+        }
+
+        // Zero-argument `super()` and `nonlocal __class__` need the defining
+        // class's implicit cell even though the body never spells the name:
+        // CPython's compiler makes `__class__` a free variable of such a
+        // function. Add it to the capture set so an enclosing method's cell
+        // passes through.
+        if !nested_locals.contains("__class__")
+            && (body_has_zero_arg_super(decl.body)
+                || body_has_nested_zero_arg_super(decl.body)
+                || body_declares_nonlocal_class(decl.body))
+            && fs
+                .lookup("__class__")
+                .is_some_and(|local| fs.is_cell(local))
+            && !loaded.iter().any(|name| name == "__class__")
+        {
+            loaded.push("__class__".to_string());
         }
 
         // A nested function that reads its own name recurses through the
@@ -12785,12 +12893,107 @@ impl<'a> Lowerer<'a> {
             && !self.user_module_aliases.contains_key("globals")
     }
 
-    /// Materialise zero-argument `super()` for the enclosing method.
+    /// First positional parameter of `fid` after its closure captures.
     ///
-    /// The runtime's `$super_new` helper needs the receiver and, to start at
-    /// the right MRO position, the class whose body contains the call. We pass
-    /// the defining class explicitly so inherited methods resolve correctly
-    /// for subclass instances and across multiple inheritance.
+    /// CPython's zero-argument `super()` reads the defining frame's first
+    /// argument (`arg[0]`), whatever its name; captures are not arguments.
+    fn first_positional_local(&self, fid: FunctionId) -> Option<LocalId> {
+        let function = self.functions.get(fid as usize)?;
+        function
+            .params
+            .iter()
+            .skip(function.capture_count)
+            .find(|param| param.kind.is_positional())
+            .map(|param| param.local)
+    }
+
+    /// A synthesized zero-argument function whose body raises `message`.
+    ///
+    /// Zero-argument `super()` needs expression-level errors (the IR has no
+    /// `raise` expression), and the compiler cannot reject these programs:
+    /// CPython compiles them and raises at call time. Calling a helper keeps
+    /// the raising code inline in the expression, including inside `and`/`if`
+    /// conditions.
+    fn super_error_helper(&mut self, message: &str, line: u32, col: u32) -> HExpr {
+        let id = if let Some(id) = self.error_helpers.get(message) {
+            *id
+        } else {
+            let id = self.functions.len() as FunctionId;
+            self.functions.push(HFunction {
+                name: format!("$hydro_super_error:{message}"),
+                params: Vec::new(),
+                capture_count: 0,
+                ret_ty: Ty::Concrete(Type::Any),
+                locals: Vec::new(),
+                body: vec![HStmt {
+                    kind: HStmtKind::Raise {
+                        exc: Some(ExcKind::RuntimeError),
+                        msg: Some(HExpr {
+                            kind: HExprKind::Const(Const::Str(message.to_string())),
+                            ty: Ty::Concrete(Type::Str),
+                            line,
+                            col,
+                        }),
+                        cause: None,
+                    },
+                    line,
+                    col,
+                }],
+                is_async: false,
+                is_generator: false,
+                is_module: false,
+                line,
+                col,
+            });
+            self.error_helpers.insert(message.to_string(), id);
+            id
+        };
+        HExpr {
+            kind: HExprKind::Call {
+                callee: Callee::Function(self.fid_base + id),
+                args: Vec::new(),
+            },
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        }
+    }
+
+    /// `raise RuntimeError(message) if test else fallback`.
+    fn guard_raise(
+        &mut self,
+        test: HExpr,
+        message: &str,
+        fallback: HExpr,
+        line: u32,
+        col: u32,
+    ) -> HExpr {
+        let raised = self.super_error_helper(message, line, col);
+        HExpr {
+            kind: HExprKind::IfExp {
+                test: Box::new(test),
+                then: Box::new(raised),
+                orelse: Box::new(fallback),
+            },
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        }
+    }
+
+    /// Materialise zero-argument `super()`.
+    ///
+    /// CPython compiles `super()` in any scope and validates it at call time.
+    /// The runtime `$super_new` helper materialises the proxy: it takes the
+    /// receiver and, to start at the right MRO position, the class whose body
+    /// contains the call. That class comes from the implicit `__class__` cell
+    /// when the defining scope has one; module-level methods without an
+    /// explicit `__class__` reference keep passing their class global.
+    ///
+    /// The CPython error order is preserved: a frame without a first argument
+    /// reports `no arguments`, a deleted first argument `arg[0] deleted`, an
+    /// empty `__class__` cell `empty __class__ cell`, and a function that is
+    /// not a method reports `__class__ cell not found`.
     fn lower_super_proxy(
         &mut self,
         fs: &mut FuncState,
@@ -12798,32 +13001,21 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) -> HExpr {
-        // `super()` binds the method's first parameter as the receiver, even
-        // when it is not named `self`/`cls` (CPython uses the code object's
-        // first argument). `__new__(type, ...)` is the common such method.
-        let method_first = self
-            .current_class_method
-            .as_ref()
-            .map(|(_, _, first)| first.clone());
-        // The declared first parameter is authoritative: `__new__(metacls, …)`
-        // and other non-`self` receivers must bind that local, not an
-        // unrelated `cls` name that happens to be in the parameter list.
-        let receiver_name = method_first
-            .as_deref()
-            .filter(|first| !first.is_empty() && fs.lookup(first).is_some())
-            .or_else(|| fs.lookup("self").is_some().then_some("self"))
-            .or_else(|| fs.lookup("cls").is_some().then_some("cls"))
-            .unwrap_or("self");
-        let Some(receiver_local) = fs.lookup(receiver_name) else {
-            self.error_at_code(
-                range,
-                codes::NAME,
-                "zero-argument super() is only supported inside a method with a receiver parameter",
-            );
-            return self.error_expr(range);
+        let class_cell = fs.lookup("__class__").filter(|local| fs.is_cell(*local));
+        let Some(receiver_local) = self.first_positional_local(fs.fid) else {
+            return self.super_error_helper("super(): no arguments", line, col);
         };
+        let receiver = self.local_read(fs, receiver_local, Ty::Concrete(Type::Any), line, col);
         let mut args = Vec::new();
-        if let Some((class, _, _)) = self.current_class_method.clone() {
+        if let Some(cell) = class_cell {
+            // The cell holds the defining class once class creation filled it.
+            args.push(HExpr {
+                kind: HExprKind::CellGet(cell),
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            });
+        } else if let Some((class, _, _)) = self.current_class_method.clone() {
             if self.global_names.contains(&class) {
                 self.used_globals.insert(class.clone());
                 args.push(HExpr {
@@ -12837,24 +13029,56 @@ impl<'a> Lowerer<'a> {
                 });
             }
         }
-        HExpr {
-            kind: HExprKind::MethodCall {
-                object: Box::new(HExpr {
-                    kind: HExprKind::Local(receiver_local),
-                    ty: Ty::Concrete(Type::Any),
-                    line,
-                    col,
-                }),
-                method: "$super_new".to_string(),
-                args,
-                star: None,
-                keywords: Vec::new(),
-                double_star: None,
-            },
-            ty: Ty::Concrete(Type::Any),
-            line,
-            col,
+        let mut result = if class_cell.is_none() && self.current_class_method.is_none() {
+            // A plain function has no class to start the MRO from.
+            self.super_error_helper("super(): __class__ cell not found", line, col)
+        } else {
+            HExpr {
+                kind: HExprKind::MethodCall {
+                    object: Box::new(receiver),
+                    method: "$super_new".to_string(),
+                    args,
+                    star: None,
+                    keywords: Vec::new(),
+                    double_star: None,
+                },
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            }
+        };
+        // CPython validates the empty `__class__` cell before the deleted
+        // argument slot (a method called without its receiver and with a
+        // deleted cell reports the empty cell).
+        if let Some(flag) = fs.first_arg_deleted {
+            let deleted = HExpr {
+                kind: HExprKind::Local(flag),
+                ty: Ty::Concrete(Type::Bool),
+                line,
+                col,
+            };
+            result = self.guard_raise(deleted, "super(): arg[0] deleted", result, line, col);
         }
+        if let Some(cell) = class_cell {
+            let empty = HExpr {
+                kind: HExprKind::Bin {
+                    op: hydro_ir::BinOp::Is,
+                    lhs: Box::new(HExpr {
+                        kind: HExprKind::CellGet(cell),
+                        ty: Ty::Concrete(Type::Any),
+                        line,
+                        col,
+                    }),
+                    rhs: Box::new(self.none_expr(line, col)),
+                },
+                ty: Ty::Concrete(Type::Bool),
+                line,
+                col,
+            };
+            result = self.guard_raise(empty, "super(): empty __class__ cell", result, line, col);
+        }
+        let _ = range;
+        result
     }
 
     /// Expand one `class C(**mapping)` entry into the runtime's reserved
@@ -13331,12 +13555,60 @@ impl<'a> Lowerer<'a> {
                 })
             })
             .collect();
+        // CPython's class body owns an implicit `__class__` cell when a method
+        // needs it. The cell starts with the enclosing scope's class (a class
+        // body's `LOAD_FROM_DICT_OR_DEREF` reads that before the new class
+        // exists) and `type.__new__` fills it once the class object is
+        // allocated. Methods capture this cell instead of the enclosing one.
+        let outer_class_local = fs.lookup("__class__");
+        let outer_class_cell = outer_class_local.filter(|local| fs.is_cell(*local));
+        let mut class_cell_local = None;
+        if plan.class_cell {
+            let outer_value = match outer_class_local {
+                Some(local) if fs.is_cell(local) => HExpr {
+                    kind: HExprKind::CellGet(local),
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                },
+                Some(local) => HExpr {
+                    kind: HExprKind::Local(local),
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                },
+                None => self.none_expr(line, col),
+            };
+            let (cell, _) = self.hidden_temp(fs, "$classcell", Type::Any);
+            // The cell is allocated by the class statement, not by the
+            // function prologue; marking it as an alias keeps the prologue
+            // from allocating a second one.
+            fs.cells.insert(cell);
+            fs.cell_aliases.insert(cell);
+            statements.push(HStmt {
+                kind: HStmtKind::CellInit {
+                    target: cell,
+                    value: Some(outer_value),
+                },
+                line,
+                col,
+            });
+            class_cell_local = Some(cell);
+        }
+        let saved_class_local = class_cell_local.map(|cell| {
+            let previous = fs.locals.get("__class__").copied();
+            fs.locals.insert("__class__".to_string(), cell);
+            previous
+        });
         let previous = fs.class_ns.take();
         fs.class_ns = Some(ClassNs {
             ns,
             bindings: plan.bindings.clone(),
             methods,
             qualname,
+            global_class: plan.global_class,
+            nonlocal_class: plan.nonlocal_class,
+            outer_class_cell,
         });
         let body = self.lower_block(&s.body, fs);
         // `@dataclass` installs its field metadata after the class body ran.
@@ -13346,6 +13618,15 @@ impl<'a> Lowerer<'a> {
             .dataclass
             .then(|| self.dataclass_fields_metadata(s, fs, line, col));
         fs.class_ns = previous;
+        match saved_class_local {
+            Some(Some(local)) => {
+                fs.locals.insert("__class__".to_string(), local);
+            }
+            Some(None) => {
+                fs.locals.remove("__class__");
+            }
+            None => {}
+        }
         statements.extend(body);
         if let Some(metadata) = dataclass_metadata {
             statements.push(HStmt {
@@ -13382,6 +13663,30 @@ impl<'a> Lowerer<'a> {
                 col,
             });
         }
+        if let Some(cell) = class_cell_local {
+            // CPython's compiler stores the implicit cell in the namespace
+            // under `__classcell__`; `type.__new__` consumes it, fills it and
+            // drops it from the class `__dict__`.
+            statements.push(HStmt {
+                kind: HStmtKind::SetSubscript {
+                    object: ns_ref.clone(),
+                    index: HExpr {
+                        kind: HExprKind::Const(Const::Str("__classcell__".to_string())),
+                        ty: Ty::Concrete(Type::Str),
+                        line,
+                        col,
+                    },
+                    value: HExpr {
+                        kind: HExprKind::Local(cell),
+                        ty: Ty::Concrete(Type::Any),
+                        line,
+                        col,
+                    },
+                },
+                line,
+                col,
+            });
+        }
         let class_value = HExpr {
             kind: HExprKind::Call {
                 callee: Callee::Builtin(Builtin::ClassFromNamespace),
@@ -13409,6 +13714,106 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         });
+        if let Some(cell) = class_cell_local {
+            // A metaclass `__new__` that does not propagate `__classcell__`
+            // to `type.__new__` leaves the cell empty; CPython's
+            // `__build_class__` reports that after class creation. A cell
+            // filled with another class is the wrong-cell error.
+            let class_value_expr = HExpr {
+                kind: HExprKind::Local(target),
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            };
+            let created = HExpr {
+                kind: HExprKind::Bin {
+                    op: hydro_ir::BinOp::IsNot,
+                    lhs: Box::new(class_value_expr.clone()),
+                    rhs: Box::new(self.none_expr(line, col)),
+                },
+                ty: Ty::Concrete(Type::Bool),
+                line,
+                col,
+            };
+            let cell_value = || HExpr {
+                kind: HExprKind::CellGet(cell),
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            };
+            let cell_empty = HExpr {
+                kind: HExprKind::Bin {
+                    op: hydro_ir::BinOp::Is,
+                    lhs: Box::new(cell_value()),
+                    rhs: Box::new(self.none_expr(line, col)),
+                },
+                ty: Ty::Concrete(Type::Bool),
+                line,
+                col,
+            };
+            let cell_wrong = HExpr {
+                kind: HExprKind::Bin {
+                    op: hydro_ir::BinOp::IsNot,
+                    lhs: Box::new(cell_value()),
+                    rhs: Box::new(class_value_expr.clone()),
+                },
+                ty: Ty::Concrete(Type::Bool),
+                line,
+                col,
+            };
+            let raise_message = |message: String, exc: ExcKind| HStmt {
+                kind: HStmtKind::Raise {
+                    exc: Some(exc),
+                    msg: Some(HExpr {
+                        kind: HExprKind::Const(Const::Str(message)),
+                        ty: Ty::Concrete(Type::Str),
+                        line,
+                        col,
+                    }),
+                    cause: None,
+                },
+                line,
+                col,
+            };
+            statements.push(HStmt {
+                kind: HStmtKind::If {
+                    cond: created,
+                    then_body: vec![
+                        HStmt {
+                            kind: HStmtKind::If {
+                                cond: cell_empty,
+                                then_body: vec![raise_message(
+                                    format!(
+                                        "__class__ not set defining '{name}'. Was __classcell__ propagated to type.__new__?"
+                                    ),
+                                    ExcKind::RuntimeError,
+                                )],
+                                else_body: Vec::new(),
+                            },
+                            line,
+                            col,
+                        },
+                        HStmt {
+                            kind: HStmtKind::If {
+                                cond: cell_wrong,
+                                then_body: vec![raise_message(
+                                    format!(
+                                        "__class__ set to another class defining '{name}'"
+                                    ),
+                                    ExcKind::TypeError,
+                                )],
+                                else_body: Vec::new(),
+                            },
+                            line,
+                            col,
+                        },
+                    ],
+                    else_body: Vec::new(),
+                },
+                line,
+                col,
+            });
+        }
         if mirror && (self.mirror_all_globals || self.used_globals.contains(name)) {
             statements.push(HStmt {
                 kind: HStmtKind::GlobalSet {
@@ -14731,6 +15136,31 @@ impl<'a> Lowerer<'a> {
                         value,
                     })
                 } else if let Some(class_ns) = &fs.class_ns {
+                    // `global __class__` and `nonlocal __class__` declared by
+                    // the class body redirect its assignment away from the
+                    // namespace: CPython's class scope has no local binding
+                    // for them.
+                    if name_text == "__class__" {
+                        let global_class = class_ns.global_class;
+                        let nonlocal_class = class_ns.nonlocal_class;
+                        let outer_class_cell = class_ns.outer_class_cell;
+                        if global_class {
+                            self.used_globals.insert(name_text.to_string());
+                            return Some(HStmtKind::GlobalSet {
+                                module: self.dunder_name.clone(),
+                                name: name_text.to_string(),
+                                value,
+                            });
+                        }
+                        if nonlocal_class {
+                            if let Some(cell) = outer_class_cell {
+                                return Some(HStmtKind::CellAssign {
+                                    target: cell,
+                                    value,
+                                });
+                            }
+                        }
+                    }
                     // A dynamic class body binds through `STORE_NAME`: the
                     // name always lands in the class namespace, shadowing any
                     // module binding of the same name.
@@ -14880,6 +15310,7 @@ impl<'a> Lowerer<'a> {
             return self.lower_class_namespace_delete(s, fs, line, col);
         }
         let mut targets = Vec::with_capacity(s.targets.len());
+        let mut deleted_first_arg = false;
         for target in &s.targets {
             match target {
                 ast::Expr::Name(name) => {
@@ -14898,6 +15329,9 @@ impl<'a> Lowerer<'a> {
                         } else {
                             HDeleteTarget::Name(local)
                         });
+                        if fs.first_arg == Some(local) {
+                            deleted_first_arg = true;
+                        }
                         // A module-body name is mirrored into the runtime
                         // global table (see `push_lowered_stmt`), so a later
                         // read from a function must miss it too.
@@ -14947,11 +15381,33 @@ impl<'a> Lowerer<'a> {
         if targets.is_empty() {
             return None;
         }
-        Some(HStmt {
+        let delete = HStmt {
             kind: HStmtKind::Delete { targets },
             line,
             col,
-        })
+        };
+        if !deleted_first_arg {
+            return Some(delete);
+        }
+        let Some(flag) = fs.first_arg_deleted else {
+            return Some(delete);
+        };
+        // CPython unbinds the argument slot; Hydro clears it to `None`. The
+        // flag keeps `super()` able to report `arg[0] deleted`.
+        let mark = HStmt {
+            kind: HStmtKind::Assign {
+                target: flag,
+                value: HExpr {
+                    kind: HExprKind::Const(Const::Bool(true)),
+                    ty: Ty::Concrete(Type::Bool),
+                    line,
+                    col,
+                },
+            },
+            line,
+            col,
+        };
+        Some(if_true_block(vec![delete, mark], line, col))
     }
 
     /// Lower an attribute, subscript or slice deletion target.
@@ -15012,6 +15468,38 @@ impl<'a> Lowerer<'a> {
         for target in &s.targets {
             if let ast::Expr::Name(name) = target {
                 let (name_line, name_col) = self.span(name.range);
+                if name.id.as_str() == "__class__" {
+                    let class_ns = fs.class_ns.as_ref()?;
+                    let global_class = class_ns.global_class;
+                    let nonlocal_class = class_ns.nonlocal_class;
+                    let outer_class_cell = class_ns.outer_class_cell;
+                    if global_class {
+                        self.used_globals.insert("__class__".to_string());
+                        statements.push(HStmt {
+                            kind: HStmtKind::Delete {
+                                targets: vec![HDeleteTarget::Global {
+                                    module: self.dunder_name.clone(),
+                                    name: "__class__".to_string(),
+                                }],
+                            },
+                            line: name_line,
+                            col: name_col,
+                        });
+                        continue;
+                    }
+                    if nonlocal_class {
+                        if let Some(cell) = outer_class_cell {
+                            statements.push(HStmt {
+                                kind: HStmtKind::Delete {
+                                    targets: vec![HDeleteTarget::Cell(cell)],
+                                },
+                                line: name_line,
+                                col: name_col,
+                            });
+                            continue;
+                        }
+                    }
+                }
                 let namespace = HExpr {
                     kind: HExprKind::Local(ns),
                     ty: Ty::Concrete(Type::Dict),
@@ -16622,6 +17110,8 @@ impl<'a> Lowerer<'a> {
             is_generator: true,
             genexp_frame: true,
             class_ns: None,
+            first_arg: None,
+            first_arg_deleted: None,
         };
 
         let mut saved = Vec::new();
@@ -16808,6 +17298,8 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: true,
             class_ns: None,
+            first_arg: None,
+            first_arg_deleted: None,
         };
         let accum_ref = HExpr {
             kind: HExprKind::Local(accum),
@@ -18418,13 +18910,7 @@ impl<'a> Lowerer<'a> {
     /// pre-checking it, and only converts when the owning object really lacks
     /// the protocol method; an `AttributeError` raised *inside* a user method
     /// is re-raised unchanged.
-    fn with_protocol_guard(
-        &mut self,
-        stmt: HStmt,
-        object: &HExpr,
-        line: u32,
-        col: u32,
-    ) -> HStmt {
+    fn with_protocol_guard(&mut self, stmt: HStmt, object: &HExpr, line: u32, col: u32) -> HStmt {
         let exit_missing = self.with_protocol_missing(object, "__exit__", line, col);
         let enter_missing = self.with_protocol_missing(object, "__enter__", line, col);
         // CPython resolves `__exit__` first, so when both are missing the
@@ -19172,6 +19658,36 @@ impl<'a> Lowerer<'a> {
                 // (CPython's `LOAD_NAME` order), before module bindings and
                 // builtins.
                 if let Some(class_ns) = &fs.class_ns {
+                    // `global __class__` / `nonlocal __class__` in a class
+                    // body bypass the class namespace, exactly like CPython's
+                    // `LOAD_GLOBAL` / free-variable load.
+                    if name == "__class__" {
+                        let global_class = class_ns.global_class;
+                        let nonlocal_class = class_ns.nonlocal_class;
+                        let outer_class_cell = class_ns.outer_class_cell;
+                        if global_class {
+                            self.used_globals.insert(name.to_string());
+                            return HExpr {
+                                kind: HExprKind::GlobalGet {
+                                    module: self.dunder_name.clone(),
+                                    name: name.to_string(),
+                                },
+                                ty: Ty::Concrete(Type::Any),
+                                line,
+                                col,
+                            };
+                        }
+                        if nonlocal_class {
+                            if let Some(cell) = outer_class_cell {
+                                return HExpr {
+                                    kind: HExprKind::CellGet(cell),
+                                    ty: Ty::Concrete(Type::Any),
+                                    line,
+                                    col,
+                                };
+                            }
+                        }
+                    }
                     if class_ns.bindings.contains(name) {
                         let namespace = HExpr {
                             kind: HExprKind::Local(class_ns.ns),
@@ -20498,6 +21014,8 @@ impl<'a> Lowerer<'a> {
                     is_generator: false,
                     genexp_frame: false,
                     class_ns: None,
+                    first_arg: None,
+                    first_arg_deleted: None,
                 };
                 self.lambda_default_exprs(l, &mut binder_scope).into_iter()
             }
@@ -20643,6 +21161,8 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: false,
             class_ns: None,
+            first_arg: None,
+            first_arg_deleted: None,
         };
         let value = self.expr(&l.body, &mut fs);
         let (body_line, body_col) = self.span(l.body.range());
@@ -21780,43 +22300,50 @@ impl<'a> Lowerer<'a> {
                             // forms remain unsupported.
                             // CPython binds the first parameter regardless of
                             // its name (`def __init__(this): super().__init__()`).
-                            let receiver = fs.lookup("self").or_else(|| {
-                                self.functions[fs.fid as usize]
-                                    .params
-                                    .first()
-                                    .map(|param| param.local)
-                            });
-                            let Some(local) = receiver else {
-                                self.error_at_code(
-                                    call.range(),
-                                    codes::NAME,
-                                    "super().__init__() requires a method receiver parameter",
-                                );
-                                return HExpr {
-                                    kind: HExprKind::Const(Const::None),
-                                    ty: Ty::Concrete(Type::None),
-                                    line,
-                                    col,
-                                };
-                            };
-                            let receiver = HExpr {
-                                kind: HExprKind::Local(local),
-                                ty: self.infer.fresh(),
-                                line,
-                                col,
-                            };
-                            // The operand groups stay intact: the runtime
-                            // method ABI flattens a trailing `*star` and a
-                            // `**mapping` before `$super_init` binds the base
-                            // signature, exactly like `obj.method(...)`.
+                            // A scope without one still compiles; the runtime
+                            // raises the same `super()` error as the bare form.
+                            let receiver = self.first_positional_local(fs.fid);
+                            let in_method = self.current_class_method.is_some()
+                                || fs
+                                    .lookup("__class__")
+                                    .is_some_and(|local| fs.is_cell(local));
                             let Some((args, star, keywords, double_star)) =
                                 self.call_operands(call, fs)
                             else {
                                 return self.error_expr(call.range);
                             };
+                            let object = match receiver.filter(|_| in_method) {
+                                Some(local) => HExpr {
+                                    kind: HExprKind::Local(local),
+                                    ty: self.infer.fresh(),
+                                    line,
+                                    col,
+                                },
+                                None => {
+                                    let proxy =
+                                        self.lower_super_proxy(fs, super_call.range, line, col);
+                                    return HExpr {
+                                        kind: HExprKind::MethodCall {
+                                            object: Box::new(proxy),
+                                            method: "__init__".to_string(),
+                                            args,
+                                            star: star.map(Box::new),
+                                            keywords,
+                                            double_star: double_star.map(Box::new),
+                                        },
+                                        ty: self.infer.fresh(),
+                                        line,
+                                        col,
+                                    };
+                                }
+                            };
+                            // The operand groups stay intact: the runtime
+                            // method ABI flattens a trailing `*star` and a
+                            // `**mapping` before `$super_init` binds the base
+                            // signature, exactly like `obj.method(...)`.
                             return HExpr {
                                 kind: HExprKind::MethodCall {
-                                    object: Box::new(receiver),
+                                    object: Box::new(object),
                                     method: "$super_init".to_string(),
                                     args,
                                     star: star.map(Box::new),
@@ -26174,6 +26701,289 @@ fn try_parts_have_yield(
         })
         || body_has_yield(orelse)
         || body_has_yield(finalbody)
+}
+
+/// True when `expr` contains a zero-argument `super()` call outside a nested
+/// scope. Nested functions, classes and lambdas are separate frames.
+fn expr_has_zero_arg_super(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Call(c) => {
+            (matches!(
+                &*c.func,
+                ast::Expr::Name(name)
+                    if name.id.as_str() == "super"
+            ) && c.args.is_empty()
+                && c.keywords.is_empty())
+                || expr_has_zero_arg_super(&c.func)
+                || c.args.iter().any(expr_has_zero_arg_super)
+                || c.keywords
+                    .iter()
+                    .any(|keyword| expr_has_zero_arg_super(&keyword.value))
+        }
+        ast::Expr::BoolOp(b) => b.values.iter().any(expr_has_zero_arg_super),
+        ast::Expr::NamedExpr(n) => expr_has_zero_arg_super(&n.value),
+        ast::Expr::BinOp(b) => {
+            expr_has_zero_arg_super(&b.left) || expr_has_zero_arg_super(&b.right)
+        }
+        ast::Expr::UnaryOp(u) => expr_has_zero_arg_super(&u.operand),
+        ast::Expr::IfExp(i) => {
+            expr_has_zero_arg_super(&i.test)
+                || expr_has_zero_arg_super(&i.body)
+                || expr_has_zero_arg_super(&i.orelse)
+        }
+        ast::Expr::Dict(d) => {
+            d.keys.iter().flatten().any(expr_has_zero_arg_super)
+                || d.values.iter().any(expr_has_zero_arg_super)
+        }
+        ast::Expr::Set(s) => s.elts.iter().any(expr_has_zero_arg_super),
+        ast::Expr::Compare(c) => {
+            expr_has_zero_arg_super(&c.left) || c.comparators.iter().any(expr_has_zero_arg_super)
+        }
+        ast::Expr::FormattedValue(f) => {
+            expr_has_zero_arg_super(&f.value)
+                || f.format_spec
+                    .as_deref()
+                    .is_some_and(expr_has_zero_arg_super)
+        }
+        ast::Expr::JoinedStr(s) => s.values.iter().any(expr_has_zero_arg_super),
+        ast::Expr::Await(a) => expr_has_zero_arg_super(&a.value),
+        ast::Expr::Attribute(a) => expr_has_zero_arg_super(&a.value),
+        ast::Expr::Subscript(s) => {
+            expr_has_zero_arg_super(&s.value) || expr_has_zero_arg_super(&s.slice)
+        }
+        ast::Expr::Starred(s) => expr_has_zero_arg_super(&s.value),
+        ast::Expr::List(l) => l.elts.iter().any(expr_has_zero_arg_super),
+        ast::Expr::Tuple(t) => t.elts.iter().any(expr_has_zero_arg_super),
+        ast::Expr::Slice(s) => [s.lower.as_deref(), s.upper.as_deref(), s.step.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(expr_has_zero_arg_super),
+        ast::Expr::Yield(y) => y.value.as_deref().is_some_and(expr_has_zero_arg_super),
+        ast::Expr::YieldFrom(y) => expr_has_zero_arg_super(&y.value),
+        // Nested scopes and constant/name leaves.
+        ast::Expr::Lambda(_)
+        | ast::Expr::ListComp(_)
+        | ast::Expr::SetComp(_)
+        | ast::Expr::DictComp(_)
+        | ast::Expr::GeneratorExp(_)
+        | ast::Expr::Constant(_)
+        | ast::Expr::Name(_) => false,
+    }
+}
+
+/// True when `stmts` contains a zero-argument `super()` call in the current
+/// frame. Nested definitions are separate frames and are not visited.
+fn body_has_zero_arg_super(stmts: &[ast::Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        ast::Stmt::Expr(s) => expr_has_zero_arg_super(&s.value),
+        ast::Stmt::Assign(s) => {
+            expr_has_zero_arg_super(&s.value) || s.targets.iter().any(expr_has_zero_arg_super)
+        }
+        ast::Stmt::AugAssign(s) => {
+            expr_has_zero_arg_super(&s.target) || expr_has_zero_arg_super(&s.value)
+        }
+        ast::Stmt::AnnAssign(s) => s.value.as_deref().is_some_and(expr_has_zero_arg_super),
+        ast::Stmt::TypeAlias(s) => expr_has_zero_arg_super(&s.value),
+        ast::Stmt::Return(s) => s.value.as_deref().is_some_and(expr_has_zero_arg_super),
+        ast::Stmt::Delete(s) => s.targets.iter().any(expr_has_zero_arg_super),
+        ast::Stmt::Raise(s) => {
+            s.exc.as_deref().is_some_and(expr_has_zero_arg_super)
+                || s.cause.as_deref().is_some_and(expr_has_zero_arg_super)
+        }
+        ast::Stmt::Assert(s) => {
+            expr_has_zero_arg_super(&s.test)
+                || s.msg.as_deref().is_some_and(expr_has_zero_arg_super)
+        }
+        ast::Stmt::If(s) => {
+            expr_has_zero_arg_super(&s.test)
+                || body_has_zero_arg_super(&s.body)
+                || body_has_zero_arg_super(&s.orelse)
+        }
+        ast::Stmt::While(s) => {
+            expr_has_zero_arg_super(&s.test)
+                || body_has_zero_arg_super(&s.body)
+                || body_has_zero_arg_super(&s.orelse)
+        }
+        ast::Stmt::For(s) => {
+            expr_has_zero_arg_super(&s.iter)
+                || expr_has_zero_arg_super(&s.target)
+                || body_has_zero_arg_super(&s.body)
+                || body_has_zero_arg_super(&s.orelse)
+        }
+        ast::Stmt::AsyncFor(s) => {
+            expr_has_zero_arg_super(&s.iter)
+                || expr_has_zero_arg_super(&s.target)
+                || body_has_zero_arg_super(&s.body)
+                || body_has_zero_arg_super(&s.orelse)
+        }
+        ast::Stmt::With(s) => {
+            s.items
+                .iter()
+                .any(|item| expr_has_zero_arg_super(&item.context_expr))
+                || body_has_zero_arg_super(&s.body)
+        }
+        ast::Stmt::AsyncWith(s) => {
+            s.items
+                .iter()
+                .any(|item| expr_has_zero_arg_super(&item.context_expr))
+                || body_has_zero_arg_super(&s.body)
+        }
+        ast::Stmt::Try(s) => {
+            body_has_zero_arg_super(&s.body)
+                || s.handlers.iter().any(|handler| {
+                    let ast::ExceptHandler::ExceptHandler(h) = handler;
+                    body_has_zero_arg_super(&h.body)
+                })
+                || body_has_zero_arg_super(&s.orelse)
+                || body_has_zero_arg_super(&s.finalbody)
+        }
+        ast::Stmt::TryStar(s) => {
+            body_has_zero_arg_super(&s.body)
+                || s.handlers.iter().any(|handler| {
+                    let ast::ExceptHandler::ExceptHandler(h) = handler;
+                    body_has_zero_arg_super(&h.body)
+                })
+                || body_has_zero_arg_super(&s.orelse)
+                || body_has_zero_arg_super(&s.finalbody)
+        }
+        ast::Stmt::Match(s) => {
+            expr_has_zero_arg_super(&s.subject)
+                || s.cases.iter().any(|case| {
+                    case.guard.as_deref().is_some_and(expr_has_zero_arg_super)
+                        || body_has_zero_arg_super(&case.body)
+                })
+        }
+        _ => false,
+    })
+}
+
+/// Zero-argument `super()` in a function nested inside `stmts`.
+///
+/// CPython hands the enclosing class's `__class__` cell to any nested function
+/// that uses zero-argument `super()`, so a method containing such a function
+/// needs the implicit cell even when its own body never names `__class__`.
+fn body_has_nested_zero_arg_super(stmts: &[ast::Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        ast::Stmt::FunctionDef(f) => {
+            body_has_zero_arg_super(&f.body) || body_has_nested_zero_arg_super(&f.body)
+        }
+        ast::Stmt::AsyncFunctionDef(f) => {
+            body_has_zero_arg_super(&f.body) || body_has_nested_zero_arg_super(&f.body)
+        }
+        // A nested class has its own `__class__` cell; its methods do not see
+        // the enclosing method's cell.
+        ast::Stmt::ClassDef(_) => false,
+        other => class_body_blocks(other)
+            .iter()
+            .any(|block| body_has_nested_zero_arg_super(block)),
+    })
+}
+
+/// Whether a function defined in a class body needs the implicit `__class__`
+/// cell (CPython's `__classcell__`).
+///
+/// A method reads the cell when its body (or a nested function it defines)
+/// loads or rebinds `__class__`, or when a nested function uses zero-argument
+/// `super()`. A direct zero-argument `super()` in the method body does not
+/// need the cell: the frontend passes the class explicitly and keeps the
+/// existing lowering.
+fn method_needs_class_cell(decl: &FnDecl<'_>) -> bool {
+    let mut nonlocals = Vec::new();
+    collect_scope_nonlocals(decl.body, &mut nonlocals);
+    if nonlocals
+        .iter()
+        .any(|(name, _)| name.as_str() == "__class__")
+    {
+        return true;
+    }
+    if function_free_names(decl.body, decl.args)
+        .iter()
+        .any(|name| name == "__class__")
+    {
+        return true;
+    }
+    // A nested class body's `nonlocal __class__` writes this method's cell,
+    // and a nested function's zero-argument `super()` reads it.
+    body_declares_nonlocal_class(decl.body) || body_has_nested_zero_arg_super(decl.body)
+}
+
+/// Whether any scope nested inside `stmts` declares `nonlocal __class__`.
+///
+/// The declaration needs a `__class__` cell in the enclosing function scope,
+/// exactly like a direct `nonlocal __class__` in that scope.
+fn body_declares_nonlocal_class(stmts: &[ast::Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        ast::Stmt::Nonlocal(s) => s.names.iter().any(|name| name.as_str() == "__class__"),
+        ast::Stmt::FunctionDef(f) => body_declares_nonlocal_class(&f.body),
+        ast::Stmt::AsyncFunctionDef(f) => body_declares_nonlocal_class(&f.body),
+        ast::Stmt::ClassDef(c) => body_declares_nonlocal_class(&c.body),
+        other => class_body_blocks(other)
+            .iter()
+            .any(|block| body_declares_nonlocal_class(block)),
+    })
+}
+
+/// Whether any method of a class body needs the implicit `__class__` cell.
+fn class_body_needs_class_cell(body: &[ast::Stmt]) -> bool {
+    for stmt in body {
+        match stmt {
+            ast::Stmt::FunctionDef(f) => {
+                if method_needs_class_cell(&FnDecl::from_def(f)) {
+                    return true;
+                }
+            }
+            ast::Stmt::AsyncFunctionDef(f) => {
+                if method_needs_class_cell(&FnDecl::from_async_def(f)) {
+                    return true;
+                }
+            }
+            // A nested class owns its own cell.
+            ast::Stmt::ClassDef(_) => {}
+            other => {
+                if class_body_blocks(other)
+                    .iter()
+                    .any(|block| class_body_needs_class_cell(block))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `global __class__` / `nonlocal __class__` declared directly by a class
+/// body (not by a method). Both redirect body assignments around the class
+/// namespace.
+fn class_body_class_declarations(body: &[ast::Stmt]) -> (bool, bool) {
+    let mut global_class = false;
+    let mut nonlocal_class = false;
+    for stmt in body {
+        match stmt {
+            ast::Stmt::Global(s) => {
+                if s.names.iter().any(|name| name.as_str() == "__class__") {
+                    global_class = true;
+                }
+            }
+            ast::Stmt::Nonlocal(s) => {
+                if s.names.iter().any(|name| name.as_str() == "__class__") {
+                    nonlocal_class = true;
+                }
+            }
+            // Declarations inside nested functions/classes belong to those
+            // scopes.
+            ast::Stmt::FunctionDef(_) | ast::Stmt::AsyncFunctionDef(_) | ast::Stmt::ClassDef(_) => {
+            }
+            other => {
+                for block in class_body_blocks(other) {
+                    let (inner_global, inner_nonlocal) = class_body_class_declarations(block);
+                    global_class |= inner_global;
+                    nonlocal_class |= inner_nonlocal;
+                }
+            }
+        }
+    }
+    (global_class, nonlocal_class)
 }
 
 /// True when `expr` contains a `yield` (or `yield from`) outside a nested

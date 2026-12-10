@@ -2690,10 +2690,7 @@ fn locals_assigned_in_all_try_parts_get_slots() {
 /// Inner statement of a with-protocol guard:
 /// `try: <stmt> except AttributeError: raise TypeError(...)`.
 fn with_guard_inner(stmt: &HStmt) -> &HStmt {
-    let HStmtKind::Try {
-        body, handlers, ..
-    } = &stmt.kind
-    else {
+    let HStmtKind::Try { body, handlers, .. } = &stmt.kind else {
         panic!("expected a protocol guard, got {:?}", stmt.kind);
     };
     assert_eq!(body.len(), 1, "a protocol guard wraps one statement");
@@ -2915,11 +2912,12 @@ fn with_exit_runs_from_finally_after_a_raising_body() {
     let f = function(&hir, "f");
     let (prelude, try_stmt) = with_parts(&f.body[0]);
     // Without an `as` target the enter call still runs, as an expression
-    // statement; only the assignment to the target is missing.
+    // statement; only the assignment to the target is missing. The protocol
+    // checks are part of the guard that wraps the enter statement.
     assert_eq!(
         prelude.len(),
-        5,
-        "context expression, exception seed, protocol checks, enter"
+        3,
+        "context expression, exception seed, protocol-guarded enter"
     );
     let HStmtKind::Expr(enter) = &with_guard_inner(&prelude[2]).kind else {
         panic!(
@@ -12449,7 +12447,7 @@ class B(*range(1, 8)):
     drop(lowerer);
 
     /// The `if True:` block holding the dynamically built class statement.
-    fn class_block<'a>(stmts: &'a [HStmt]) -> Option<&'a [HStmt]> {
+    fn class_block(stmts: &[HStmt]) -> Option<&[HStmt]> {
         let constructs_class = stmts.iter().any(|stmt| {
             matches!(
                 &stmt.kind,
@@ -12482,7 +12480,7 @@ class B(*range(1, 8)):
     }
 
     /// The argument of `list.append(item)` when `expr` appends to `list`.
-    fn append_arg<'a>(expr: &'a HExpr, list: LocalId) -> Option<&'a HExpr> {
+    fn append_arg(expr: &HExpr, list: LocalId) -> Option<&HExpr> {
         let HExprKind::MethodCall {
             object,
             method,
@@ -19023,19 +19021,23 @@ fn function_type_parameter_constraints_are_rejected() {
 }
 
 #[test]
-fn pep696_type_parameter_defaults_are_parse_errors() {
-    // PEP 696 defaults (`[T = int]`) never reach lowering: the vendored
-    // `TypeParam` node has no default slot and the grammar has no `=`
-    // production, so every form is a syntax error, exactly like the constraint
-    // spelling above.
+fn pep696_type_parameter_defaults_parse() {
+    // PEP 696 defaults (`[T = int]`) are accepted by the token-rewriting
+    // parser entry point the frontend uses; the vendored grammar has no `=`
+    // production, so the rewrite records the defaults in a side table
+    // (`hydro_python_parser::TypeParamDefaults`). Lowering does not consume
+    // that side table yet, so this test pins the accepted syntax and the
+    // absence of a syntax diagnostic.
     for source in [
         "def f[T = int]():\n    pass\n",
-        "class C[T = int]:\n    pass\n",
+        "class C[T = int]:\n        pass\n",
         "type A[T = int] = list[T]\n",
     ] {
+        let module = parse(source);
+        let (_, _, diags) = lower_source(source, &module);
         assert!(
-            rustpython_parser::parse(source, Mode::Module, "test.py").is_err(),
-            "expected a syntax error for {source:?}"
+            diags.iter().all(|diag| diag.code != codes::SYNTAX),
+            "unexpected syntax diagnostic for {source:?}: {diags:?}"
         );
     }
 }
@@ -21034,4 +21036,120 @@ fn with_missing_protocol_methods_raise_type_error() {
             ..
         }
     ));
+}
+
+#[test]
+fn method_nonlocal_class_binds_the_implicit_class_cell() {
+    // CPython creates an implicit `__class__` cell for every method of a
+    // class body; `nonlocal __class__` resolves to it and assignment writes
+    // through it.
+    let source = "\
+class A:
+    def f(self):
+        nonlocal __class__
+        __class__ = A
+        return __class__
+";
+    let hir = lower_ok(source);
+    let method = function(&hir, "A.f");
+    assert!(method.capture_count >= 1, "{method:#?}");
+    assert_eq!(method.params[0].name, "__class__", "{method:#?}");
+    // Class creation publishes the cell for `type.__new__` to fill.
+    assert!(
+        nested_stmt_any(&hir.functions[0].body, &|kind| matches!(
+            kind,
+            HStmtKind::SetSubscript { index, .. }
+                if matches!(&index.kind, HExprKind::Const(Const::Str(name)) if name == "__classcell__")
+        )),
+        "the class must publish __classcell__: {:#?}",
+        hir.functions[0].body
+    );
+}
+
+#[test]
+fn class_body_global_class_writes_the_module_global() {
+    let source = "\
+class A:
+    global __class__
+    __class__ = 42
+    def f(self):
+        return __class__
+";
+    let hir = lower_ok(source);
+    assert!(
+        nested_stmt_any(&hir.functions[0].body, &|kind| matches!(
+            kind,
+            HStmtKind::GlobalSet { name, .. } if name == "__class__"
+        )),
+        "global __class__ must store in the module table: {:#?}",
+        hir.functions[0].body
+    );
+}
+
+#[test]
+fn zero_argument_super_compiles_in_a_plain_function() {
+    // CPython compiles this and raises RuntimeError at call time.
+    let source = "def f():\n    return super()\n";
+    let hir = lower_ok(source);
+    assert!(
+        hir.functions
+            .iter()
+            .any(|function| function.name.contains("super(): no arguments")),
+        "expected a raising helper for super(): {:#?}",
+        hir.functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn zero_argument_super_reports_a_deleted_first_argument() {
+    let source = "def f(x):\n    del x\n    super()\n";
+    let hir = lower_ok(source);
+    let body = &function(&hir, "f").body;
+    assert!(
+        nested_stmt_any(body, &|kind| matches!(
+            kind,
+            HStmtKind::Assign { target, value }
+                if function(&hir, "f")
+                    .locals
+                    .get(*target as usize)
+                    .is_some_and(|local| local.name.starts_with("$arg0deleted"))
+                    && matches!(&value.kind, HExprKind::Const(Const::Bool(true)))
+        )),
+        "the deleted argument must be recorded: {body:#?}"
+    );
+    assert!(
+        hir.functions
+            .iter()
+            .any(|function| function.name.contains("super(): arg[0] deleted")),
+        "expected the deleted-argument diagnostic helper: {:#?}",
+        hir.functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn zero_argument_super_inside_a_nested_function_captures_the_class_cell() {
+    let source = "\
+class A:
+    def f(self):
+        def g():
+            return super()
+        return g
+";
+    let hir = lower_ok(source);
+    let nested = function(&hir, "A.f.g");
+    assert!(
+        nested
+            .params
+            .iter()
+            .take(nested.capture_count)
+            .any(|param| param.name == "__class__")
+            || nested.params.iter().any(|param| param.name == "__class__"),
+        "nested super must see the class cell: {nested:#?}"
+    );
 }

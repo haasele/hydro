@@ -780,8 +780,9 @@ fn call_bound_entry(
     // A bound method carries its own keyword handling: forward the named
     // arguments to the receiver's method table instead of rejecting them.
     // This is how `super().__new__(mcls, name, bases, ns, **kwds)` reaches
-    // `type.__new__`, which accepts (and does not forward) class-header
-    // keywords; `__call__` forwards them and `__prepare__` ignores them.
+    // `type.__new__`, which forwards class-header keywords to the new class's
+    // `__init_subclass__`; `__call__` forwards them to the constructor and
+    // `__prepare__` ignores them.
     let forwards_keywords = matches!(method, "__new__" | "__call__" | "__prepare__")
         && value::as_function(function).is_some_and(|function| {
             matches!(&function.body, value::FunctionBody::BoundMethod { .. })
@@ -901,6 +902,20 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
         }
     }
     let Some(entry) = entry else {
+        // CPython compiles `obj.name(args)` as an attribute read followed by
+        // a call, so a name that only the class's `__getattr__` answers still
+        // dispatches (`NameLookupTracer.make_decorator(...)`). Resolve the
+        // name through the attribute protocol, which runs the hook exactly
+        // once and propagates its exceptions, then call the result. The hook
+        // is consulted only in this arm: an existing class or instance
+        // attribute never reaches it.
+        if instance_attribute_hook(class, "__getattr__").is_some() {
+            let callable = getattr(obj, method.as_ptr(), method.len());
+            if exc::pending() {
+                return NONE;
+            }
+            return builtins::call(callable, argc, argv);
+        }
         // A scalar subclass instance inherits the wrapped builtin's method
         // surface (`class S(str): pass; S('a').upper()`).
         if let Some(payload) = value::scalar_payload(obj) {
@@ -2391,6 +2406,21 @@ pub(crate) fn call_kw(
                 }
             }
         }
+        // A keyword call to a name neither the class nor the instance defines
+        // resolves through the class's `__getattr__`, exactly like the
+        // positional path; the value it returns receives the keywords.
+        if let Some(class) = value::instance_class_value(obj) {
+            if value::class_lookup(class, &method).is_none()
+                && value::instance_attr(obj, &method).is_none()
+                && instance_attribute_hook(class, "__getattr__").is_some()
+            {
+                let callable = getattr(obj, method.as_ptr(), method.len());
+                if exc::pending() {
+                    return NONE;
+                }
+                return builtins::call_kw(callable, argc, argv, kwargc, kw_argv);
+            }
+        }
         // Native class methods with declared parameter names bind keywords;
         // generated user methods have no names in this ABI.
         if let Some((params, min_args)) = native_instance_params(obj, &method) {
@@ -2882,9 +2912,28 @@ fn builtin_type_method_names(name: &str) -> Option<&'static [&'static str]> {
             "__setitem__",
         ],
         "list" => &[
-            "append", "clear", "copy", "count", "extend", "index", "insert", "pop", "remove",
-            "reverse", "sort", "__add__", "__contains__", "__delitem__", "__getitem__",
-            "__iadd__", "__imul__", "__iter__", "__len__", "__mul__", "__rmul__", "__setitem__",
+            "append",
+            "clear",
+            "copy",
+            "count",
+            "extend",
+            "index",
+            "insert",
+            "pop",
+            "remove",
+            "reverse",
+            "sort",
+            "__add__",
+            "__contains__",
+            "__delitem__",
+            "__getitem__",
+            "__iadd__",
+            "__imul__",
+            "__iter__",
+            "__len__",
+            "__mul__",
+            "__rmul__",
+            "__setitem__",
         ],
         "tuple" => &[
             "count",
@@ -3420,12 +3469,15 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     }
     // Builtin scalar instances inherit their type's docstring: `'x'.__doc__`,
     // `True.__doc__`, `1.__doc__` and `None.__doc__`. User instances, classes,
-    // functions and modules keep their own attribute lookup below, and any
-    // other missing name still reports `AttributeError`.
+    // functions, modules and built-in descriptors keep their own attribute
+    // lookup below — a `classmethod`/`staticmethod`/`property` reports the
+    // wrapped callable's (or accessors') `__doc__`, not the descriptor type's
+    // — and any other missing name still reports `AttributeError`.
     if attr == "__doc__"
         && value::as_class(obj).is_none()
         && value::as_function(obj).is_none()
         && value::as_instance(obj).is_none()
+        && value::as_descriptor(obj).is_none()
     {
         let class = value::type_class(obj);
         if value::as_class(class).is_some() {
@@ -3443,9 +3495,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         // only when the decorator ran — a plain function must not report the
         // attribute, and an explicit assignment wins, exactly like CPython's
         // function `__dict__`.
-        if attr == "__isabstractmethod__"
-            && value::function_attribute(obj, attr).is_none()
-        {
+        if attr == "__isabstractmethod__" && value::function_attribute(obj, attr).is_none() {
             let marked = crate::core::globals::registry_get("abc.abstract")
                 .and_then(value::as_list)
                 .is_some_and(|items| items.contains(&obj));
@@ -3793,8 +3843,10 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     // for `with lock:` and for bound-method values such as
     // `lock.locked`/`rlock._is_owned` (contextlib's LockContext protocol).
     if let Some(lock) = value::as_lock(obj) {
-        if matches!(attr, "acquire" | "release" | "locked" | "__enter__" | "__exit__")
-            || (attr == "_is_owned" && lock.is_reentrant())
+        if matches!(
+            attr,
+            "acquire" | "release" | "locked" | "__enter__" | "__exit__"
+        ) || (attr == "_is_owned" && lock.is_reentrant())
         {
             return value::bound_method_new(obj, attr.to_string());
         }
@@ -5368,11 +5420,13 @@ fn type_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, 
                     args.len().saturating_sub(1)
                 ));
             }
-            // Class-header keywords are accepted for signature parity; Hydro's
-            // class protocol has no `__init_subclass__` keyword channel, so
-            // they are not forwarded.
-            let _ = keywords;
-            builtins::type_new(args[0], args[1], args[2], args[3])
+            // Class-header keywords belong to the new class's
+            // `__init_subclass__`: CPython's `type.__new__` calls that hook
+            // with `**kwds` after `__set_name__`. A metaclass written in
+            // Python (`abc.ABCMeta.__new__`) forwards the header through
+            // `super().__new__(mcls, name, bases, ns, **kwds)`, so dropping
+            // them here would lose the class statement's keywords.
+            value::type_new_with_keywords(args[0], args[1], args[2], args[3], keywords)
         }
         "__call__" => {
             let Some(&callable) = args.first() else {
@@ -8381,7 +8435,8 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 ));
             };
             let source = value::as_bytearray(obj).cloned().unwrap_or_default();
-            let mut expanded = Vec::with_capacity(source.len().saturating_mul(count.max(0) as usize));
+            let mut expanded =
+                Vec::with_capacity(source.len().saturating_mul(count.max(0) as usize));
             for _ in 0..count.max(0) {
                 expanded.extend_from_slice(&source);
             }
@@ -14324,8 +14379,9 @@ mod tests {
         assert_eq!(text(invoke(slot_proxy, "__repr__", &[])), "<class 'Meta'>");
 
         // Class-header keywords reach `type.__new__` through `super()` and
-        // are accepted without being forwarded (Hydro's class protocol has no
-        // `__init_subclass__` keyword channel).
+        // are forwarded to the new class's `__init_subclass__`. With no base
+        // supplying a hook, the inherited `object` hook rejects them, exactly
+        // like CPython.
         let keyword_pairs = [string("extra"), int(1)];
         let created = call_kw(
             slot_proxy,
@@ -14336,8 +14392,13 @@ mod tests {
             1,
             keyword_pairs.as_ptr(),
         );
-        assert!(!crate::exc::pending(), "{}", message());
-        assert_eq!(value::class_display_name(created), Some("Keywords"));
+        assert_eq!(created, NONE);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "Keywords.__init_subclass__() takes no keyword arguments"
+        );
+        crate::exc::clear();
 
         // `super().__new__` inside a metaclass resolves past the metaclass to
         // the same default allocator.
@@ -15446,6 +15507,153 @@ mod tests {
     extern "C" fn second_argument(args: *const i64) -> i64 {
         // SAFETY: wrappers created with arity 2 are called with two arguments.
         unsafe { *args.add(1) }
+    }
+
+    #[test]
+    fn classmethod_and_staticmethod_proxy_the_wrapped_function() {
+        reset();
+        let func = value::function_new(first_argument as *const () as usize, 1, "func".to_string());
+        // Give the function concrete provenance; the proxies must report this
+        // very object, not a second string with the same contents.
+        let root = crate::heap::root_values(&[func]);
+        let module = value::str_alloc("hydro_test".to_string());
+        crate::heap::push_scoped_root(module);
+        value::function_set_module(func, module);
+        let class_method = value::classmethod_new(func);
+        let static_method = value::staticmethod_new(func);
+        let wrappers = crate::heap::root_values(&[class_method, static_method]);
+
+        for wrapper in [class_method, static_method] {
+            // CPython's descriptor exposes the wrapped callable directly.
+            assert_eq!(getattr(wrapper, b"__func__".as_ptr(), 8), func);
+            assert_eq!(getattr(wrapper, b"__wrapped__".as_ptr(), 11), func);
+            // `__module__`/`__qualname__`/`__name__`/`__doc__` and
+            // `__annotations__` are proxied, so the wrapper and the function
+            // report the very same objects.
+            for attr in [
+                "__module__",
+                "__qualname__",
+                "__name__",
+                "__doc__",
+                "__annotations__",
+            ] {
+                assert_eq!(
+                    getattr(wrapper, attr.as_ptr(), attr.len()),
+                    getattr(func, attr.as_ptr(), attr.len()),
+                    "descriptor must proxy {attr}"
+                );
+                assert!(!crate::exc::pending(), "{}", message());
+            }
+        }
+        // `repr` renders the wrapped callable's own repr.
+        assert_eq!(
+            value::repr(class_method),
+            format!("<classmethod({})>", value::repr(func))
+        );
+        assert_eq!(
+            value::repr(static_method),
+            format!("<staticmethod({})>", value::repr(func))
+        );
+        crate::heap::release_roots(wrappers);
+        crate::heap::release_roots(root);
+    }
+
+    #[test]
+    fn compiled_method_calls_fall_back_to_class_getattr() {
+        reset();
+        /// Returns 42 whatever it receives: the callable `__getattr__` hands
+        /// back for a missing name.
+        extern "C" fn answer(_args: *const i64) -> i64 {
+            value::encode_int(42).expect("representable")
+        }
+        // `__getattr__` returns its receiver; the receiver's `__call__` then
+        // answers 42, proving the compiled method call resolved through the
+        // hook and called its result.
+        let fallback = value::function_new(
+            first_argument as *const () as usize,
+            2,
+            "__getattr__".to_string(),
+        );
+        let call_hook =
+            value::function_new(answer as *const () as usize, 1, "__call__".to_string());
+        let real =
+            value::function_new(second_argument as *const () as usize, 2, "real".to_string());
+        let roots = crate::heap::root_values(&[fallback, call_hook, real]);
+        let class = value::class_new_full(
+            "CompiledFallback".to_string(),
+            NONE,
+            vec![
+                ("__getattr__".to_string(), fallback, MethodKind::Normal),
+                ("__call__".to_string(), call_hook, MethodKind::Normal),
+                ("real".to_string(), real, MethodKind::Normal),
+            ],
+            Vec::new(),
+        );
+        let class_root = crate::heap::root_values(&[class]);
+        let instance = value::instance_new(class);
+
+        // A missing name reaches `__getattr__`, whose result is called.
+        assert_eq!(invoke(instance, "missing", &[]), int(42));
+        assert!(!crate::exc::pending(), "{}", message());
+        // A name the class really defines never runs the hook.
+        assert_eq!(invoke(instance, "real", &[int(9)]), int(9));
+        assert!(!crate::exc::pending(), "{}", message());
+
+        crate::heap::release_roots(class_root);
+        crate::heap::release_roots(roots);
+    }
+
+    #[test]
+    fn type_new_forwards_class_header_keywords_to_init_subclass() {
+        reset();
+        // `type.__new__(mcls, name, bases, ns, extra=1)` forwards `extra` to
+        // the nearest `__init_subclass__`; the inherited `object` hook rejects
+        // it with CPython's message instead of silently dropping the keyword.
+        let namespace = value::dict_new(Vec::new());
+        let bases = value::tuple_new(vec![value::object_class()]);
+        let name = string("Derived");
+        let roots = crate::heap::root_values(&[namespace, bases, name]);
+        let created = value::type_new_with_keywords(
+            NONE,
+            name,
+            bases,
+            namespace,
+            &[("extra".to_string(), int(1))],
+        );
+        assert_eq!(created, NONE);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "Derived.__init_subclass__() takes no keyword arguments"
+        );
+        // The caller's namespace is copied, never mutated by the channel.
+        assert!(value::as_dict(namespace).is_some_and(<[(i64, i64)]>::is_empty));
+        crate::exc::clear();
+
+        // The reserved `typing` keyword is accepted, and the hidden channel
+        // entry never becomes a class attribute of that name.
+        let namespace = value::dict_new(vec![(string("x"), int(5))]);
+        let bases = value::tuple_new(vec![value::object_class()]);
+        let name = string("Rooted");
+        crate::heap::release_roots(roots);
+        let roots = crate::heap::root_values(&[namespace, bases, name]);
+        let created = value::type_new_with_keywords(
+            NONE,
+            name,
+            bases,
+            namespace,
+            &[("_root".to_string(), TRUE)],
+        );
+        assert!(value::as_class(created).is_some());
+        let created_root = crate::heap::root_values(&[created]);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert!(value::class_own_lookup(created, "\0class_kw:_root").is_none());
+        assert!(matches!(
+            value::class_own_lookup(created, "x"),
+            Some(value::ClassEntry::Attr(five)) if five == int(5)
+        ));
+        crate::heap::release_roots(created_root);
+        crate::heap::release_roots(roots);
     }
 
     #[test]

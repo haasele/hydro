@@ -5559,7 +5559,7 @@ pub(crate) fn util_call(function: &str, args: &[i64]) -> i64 {
         "sorted_list_difference" => sorted_list_difference(args),
         "unorderable_list_difference" => unorderable_list_difference(args),
         "_count_diff_all_purpose" => count_diff_all_purpose(args),
-        "_count_diff_hashable" => count_diff_all_purpose(args),
+        "_count_diff_hashable" => count_diff_hashable(args),
         "three_way_cmp" => three_way_cmp(args),
         "_common_shorten_repr" => common_shorten_repr(args),
         _ => {
@@ -5587,8 +5587,41 @@ fn count_diff_all_purpose(args: &[i64]) -> i64 {
     let Some(expected) = collect_items(expected) else {
         return NONE;
     };
-    let mut actual: Vec<Option<i64>> = actual.into_iter().map(Some).collect();
-    let mut expected: Vec<Option<i64>> = expected.into_iter().map(Some).collect();
+    count_diff_lists(&actual, &expected)
+}
+
+/// `unittest.util._count_diff_hashable`: the hashable-counter variant of
+/// [`count_diff_all_purpose`].
+///
+/// CPython counts the elements with a `Counter`; for hashable values that
+/// produces the same `(count_actual, count_expected, element)` triples in the
+/// same first-occurrence order as the all-purpose scan, so the shared counter
+/// is reused. The one difference is that unhashable elements are rejected
+/// with the `TypeError` the dictionary lookup would raise.
+fn count_diff_hashable(args: &[i64]) -> i64 {
+    let (Some(&actual), Some(&expected)) = (args.first(), args.get(1)) else {
+        return missing_arguments("_count_diff_hashable");
+    };
+    let Some(actual) = collect_items(actual) else {
+        return NONE;
+    };
+    let Some(expected) = collect_items(expected) else {
+        return NONE;
+    };
+    for &item in actual.iter().chain(expected.iter()) {
+        if let Some(name) = container::unhashable_name(item) {
+            return exc::raise_with_message(TYPE_ERROR, &container::unhashable_message(name));
+        }
+    }
+    count_diff_lists(&actual, &expected)
+}
+
+/// The shared occurrence counter: CPython's `_count_diff_all_purpose`
+/// algorithm, which works by equality and therefore also serves the hashable
+/// variant (and unorderable elements).
+fn count_diff_lists(actual: &[i64], expected: &[i64]) -> i64 {
+    let mut actual: Vec<Option<i64>> = actual.iter().copied().map(Some).collect();
+    let mut expected: Vec<Option<i64>> = expected.iter().copied().map(Some).collect();
     let mut differences: Vec<i64> = Vec::new();
     let mut index = 0usize;
     while index < actual.len() {
@@ -5619,11 +5652,25 @@ fn count_diff_all_purpose(args: &[i64]) -> i64 {
         }
         index += 1;
     }
-    for slot in expected {
-        let Some(item) = slot else {
+    let mut index = 0usize;
+    while index < expected.len() {
+        let Some(item) = expected[index] else {
+            index += 1;
             continue;
         };
-        differences.push(value::tuple_new(vec![encode_int(0), encode_int(1), item]));
+        let mut expected_count = 0i64;
+        for slot in expected.iter_mut().skip(index) {
+            if slot.is_some_and(|candidate| container::equals(candidate, item)) {
+                expected_count += 1;
+                *slot = None;
+            }
+        }
+        differences.push(value::tuple_new(vec![
+            encode_int(0),
+            encode_int(expected_count),
+            item,
+        ]));
+        index += 1;
     }
     value::list_new(differences)
 }
@@ -7139,6 +7186,27 @@ fn getattr_module(module: &str, name: &str) -> Option<i64> {
         "unittest.util" => match name {
             "_ErrorHolder" => error_holder_class(),
             "TestList" => test_list_class(),
+            // CPython's `unittest.case` imports the helper functions by name;
+            // each binds a native function value whose call dispatches back
+            // to `util_call` through the supplemental spec table.
+            "strclass" => value::native_function_new("unittest.util", "strclass", 1),
+            "safe_repr" => value::native_function_new("unittest.util", "safe_repr", 2),
+            "sorted_list_difference" => {
+                value::native_function_new("unittest.util", "sorted_list_difference", 2)
+            }
+            "unorderable_list_difference" => {
+                value::native_function_new("unittest.util", "unorderable_list_difference", 2)
+            }
+            "_count_diff_all_purpose" => {
+                value::native_function_new("unittest.util", "_count_diff_all_purpose", 2)
+            }
+            "_count_diff_hashable" => {
+                value::native_function_new("unittest.util", "_count_diff_hashable", 2)
+            }
+            "three_way_cmp" => value::native_function_new("unittest.util", "three_way_cmp", 2),
+            "_common_shorten_repr" => {
+                value::native_function_new("unittest.util", "_common_shorten_repr", usize::MAX)
+            }
             _ => return None,
         },
         _ => return None,

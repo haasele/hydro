@@ -201,15 +201,18 @@ fn union_aliases_flatten_and_report_cpython_metadata() {
     );
 
     // An empty subscription is rejected, and a user class named like the
-    // placeholder is not treated as the special form.
+    // placeholder is not treated as the special form: it is an ordinary
+    // class, so subscripting it reports CPython's TypeError.
     crate::core::container::subscript(union, value::tuple_new(Vec::new()));
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     exc::clear();
     let user_union = value::class_new("Union".to_string(), NONE, Vec::new());
     assert_eq!(
         crate::core::container::subscript(user_union, int_class),
-        user_union
+        NONE
     );
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    exc::clear();
     assert!(!exc::pending());
 }
 

@@ -249,7 +249,13 @@ extern "C" fn bytestring_len_entry(_argv: *const i64) -> i64 {
 extern "C" fn bytestring_subclasshook_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `cls` and `candidate`.
     let candidate = unsafe { *argv.add(1) };
-    value::bool_value(bytestring_subclass_supported(candidate))
+    // `_check_methods` answers NotImplemented when the candidate lacks the
+    // required methods, letting a registration decide instead.
+    if bytestring_subclass_supported(candidate) {
+        value::TRUE
+    } else {
+        value::NOT_IMPLEMENTED
+    }
 }
 
 /// `ByteString.__subclasshook__(C)` natively: `C` matches when it declares
@@ -325,11 +331,19 @@ fn buffer_method(_args: &[i64]) -> i64 {
 }
 
 /// `Buffer.__subclasshook__(cls, candidate)`: the native structural check.
+///
+/// CPython's `_check_methods` returns `NotImplemented` when no required method
+/// is present, so a registration can still make the class a virtual subclass
+/// (`Buffer.register(Plain)`); a definite `True` is the structural match.
 fn buffer_subclasshook(args: &[i64]) -> i64 {
     let Some(&candidate) = args.get(1) else {
         return exc::raise_with_message(TYPE_ERROR, "Buffer.__subclasshook__() takes 2 arguments");
     };
-    value::bool_value(buffer_subclass_supported(candidate))
+    if buffer_subclass_supported(candidate) {
+        value::TRUE
+    } else {
+        value::NOT_IMPLEMENTED
+    }
 }
 
 /// Materialises a `collections.abc` / `_collections_abc` constant.
