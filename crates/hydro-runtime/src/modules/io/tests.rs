@@ -719,7 +719,7 @@ fn io_open_missing_path_raises_a_structured_os_error() {
         call("io", "open", &[string(&path_text), string("rb")]),
         NONE
     );
-    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+    assert_eq!(exc::pending_tag(), crate::exc::FILE_NOT_FOUND_ERROR as i64);
     let error = exc::pending_value();
     assert_eq!(
         value::as_integer(exc::exception_attr(error, "errno").expect("errno")),
@@ -819,4 +819,282 @@ fn in_memory_class_constructor_honours_initial_value() {
         value::as_str(method(text_instance, "getvalue", &[])),
         Some("text")
     );
+}
+
+/// CPython's `bufsize=0` subprocess pipes are raw `io.FileIO` streams so
+/// `select()` sees them; `io.open(fd, 'wb', 0)`/`'rb', 0` must report that
+/// class while the default buffering keeps the buffered wrappers.
+#[test]
+#[cfg(unix)]
+fn io_open_unbuffered_binary_descriptor_is_raw_file_io() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let fileio_class = get("io", "FileIO");
+    let buffered_reader = get("io", "BufferedReader");
+    let buffered_writer = get("io", "BufferedWriter");
+    let raw_base = get("io", "RawIOBase");
+    let buffered_base = get("io", "BufferedIOBase");
+    assert_eq!(io_file_class(value::FileClass::FileIO), fileio_class);
+
+    let (read_end, write_end) = pipe_pair();
+    write_fd(write_end, b"apple");
+    close_fd(write_end);
+    let reader = call(
+        "io",
+        "open",
+        &[int(i64::from(read_end)), string("rb"), int(0)],
+    );
+    assert!(!exc::pending(), "{}", message());
+    let file = value::as_file(reader).expect("file value");
+    assert!(file.binary());
+    assert_eq!(file.class(), value::FileClass::FileIO);
+    assert_eq!(value::type_class(reader), fileio_class);
+    assert_eq!(value::type_name_of(reader), "FileIO");
+    assert_eq!(crate::builtins::isinstance(reader, raw_base), TRUE);
+    assert_eq!(crate::builtins::isinstance(reader, buffered_base), FALSE);
+    assert_eq!(crate::builtins::isinstance(reader, buffered_reader), FALSE);
+    // A raw read is not a buffered read, but still returns the exact bytes.
+    assert_eq!(
+        value::as_bytes(method(reader, "read", &[int(4)])),
+        Some(&b"appl"[..])
+    );
+    method(reader, "close", &[]);
+
+    let (read_end, write_end) = pipe_pair();
+    let writer = call(
+        "io",
+        "open",
+        &[int(i64::from(write_end)), string("wb"), int(0)],
+    );
+    assert!(!exc::pending(), "{}", message());
+    let file = value::as_file(writer).expect("file value");
+    assert_eq!(file.class(), value::FileClass::FileIO);
+    assert_eq!(value::type_class(writer), fileio_class);
+    assert_eq!(crate::builtins::isinstance(writer, raw_base), TRUE);
+    assert_eq!(crate::builtins::isinstance(writer, buffered_base), FALSE);
+    assert_eq!(crate::builtins::isinstance(writer, buffered_writer), FALSE);
+    assert_eq!(
+        as_int(method(writer, "write", &[value::bytes_new(b"xyz".to_vec())])),
+        3
+    );
+    method(writer, "close", &[]);
+    assert_eq!(read_fd_bytes(read_end), b"xyz");
+    close_fd(read_end);
+
+    // Default buffering (`buffering` absent) keeps the buffered classes.
+    let (read_end, write_end) = pipe_pair();
+    close_fd(write_end);
+    let default_reader = call("io", "open", &[int(i64::from(read_end)), string("rb")]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_file(default_reader).expect("file value").class(),
+        value::FileClass::BufferedReader
+    );
+    method(default_reader, "close", &[]);
+
+    let (read_end, write_end) = pipe_pair();
+    let default_writer = call("io", "open", &[int(i64::from(write_end)), string("wb")]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_file(default_writer).expect("file value").class(),
+        value::FileClass::BufferedWriter
+    );
+    method(default_writer, "close", &[]);
+    close_fd(read_end);
+
+    // Text mode cannot be unbuffered.
+    let (read_end, write_end) = pipe_pair();
+    exc::init();
+    assert_eq!(
+        call("io", "open", &[int(i64::from(read_end)), string("r"), int(0)]),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    assert_eq!(message(), "can't have unbuffered text I/O");
+    close_fd(read_end);
+    close_fd(write_end);
+    exc::init();
+}
+
+/// The path forms share the descriptor rule: `open(path, 'wb', 0)` is a raw
+/// `io.FileIO`, while `open(path, 'wb')` stays a `BufferedWriter` and text
+/// mode rejects `buffering=0` before touching the file.
+#[test]
+fn io_open_unbuffered_binary_path_is_raw_file_io() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let dir = temp_root("io-unbuffered-path");
+    let input_path = dir.join("input.bin");
+    std::fs::write(&input_path, b"abc").unwrap();
+    let input_name = input_path.to_string_lossy().into_owned();
+    let fileio_class = get("io", "FileIO");
+    let raw_base = get("io", "RawIOBase");
+
+    let raw = call(
+        "io",
+        "open",
+        &[string(&input_name), string("rb"), int(0)],
+    );
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_file(raw).expect("file value").class(),
+        value::FileClass::FileIO
+    );
+    assert_eq!(value::type_class(raw), fileio_class);
+    assert_eq!(crate::builtins::isinstance(raw, raw_base), TRUE);
+    assert_eq!(value::as_bytes(method(raw, "read", &[])), Some(&b"abc"[..]));
+    method(raw, "close", &[]);
+
+    let output_path = dir.join("output.bin");
+    let output_name = output_path.to_string_lossy().into_owned();
+    let raw = call(
+        "io",
+        "open",
+        &[string(&output_name), string("wb"), int(0)],
+    );
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_file(raw).expect("file value").class(),
+        value::FileClass::FileIO
+    );
+    assert_eq!(crate::builtins::isinstance(raw, raw_base), TRUE);
+    method(raw, "write", &[value::bytes_new(b"hi".to_vec())]);
+    method(raw, "close", &[]);
+    assert_eq!(std::fs::read(&output_path).expect("written file"), b"hi");
+
+    // Omitting `buffering` keeps today's buffered binary class.
+    let buffered = call("io", "open", &[string(&input_name), string("rb")]);
+    assert_eq!(
+        value::as_file(buffered).expect("file value").class(),
+        value::FileClass::BufferedReader
+    );
+    method(buffered, "close", &[]);
+
+    // Text + 0 raises CPython's wording and opens nothing.
+    exc::init();
+    assert_eq!(
+        call("io", "open", &[string(&input_name), string("r"), int(0)]),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    assert_eq!(message(), "can't have unbuffered text I/O");
+
+    // Non-integer bufferings keep the existing TypeError wording.
+    exc::init();
+    assert_eq!(
+        call("io", "open", &[string(&input_name), string("rb"), string("x")]),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert_eq!(
+        message(),
+        "open() argument 'buffering' must be an integer, not str"
+    );
+    exc::init();
+}
+
+/// A raw `io.FileIO` over a descriptor must not read ahead: bytes past the
+/// requested count stay in the kernel, so `select.select()` still reports the
+/// descriptor readable (official `test_subprocess.test_select_unbuffered`).
+#[test]
+#[cfg(unix)]
+fn raw_file_io_read_keeps_unread_bytes_in_the_kernel() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let (read_end, write_end) = pipe_pair();
+    write_fd(write_end, b"apple");
+    close_fd(write_end);
+
+    let file = call("io", "FileIO", &[int(i64::from(read_end)), string("rb")]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_file(file).expect("file value").class(),
+        value::FileClass::FileIO
+    );
+    // A sized raw read performs one direct read(2) and leaves `e` unread;
+    // buffering the whole pipe would hide it from the descriptor.
+    assert_eq!(
+        value::as_bytes(method(file, "read", &[int(4)])),
+        Some(&b"appl"[..])
+    );
+    assert_eq!(
+        value::as_bytes(method(file, "read", &[int(1)])),
+        Some(&b"e"[..])
+    );
+    // The writer is closed, so reading past the end returns empty.
+    assert_eq!(
+        value::as_bytes(method(file, "read", &[int(1)])),
+        Some(&b""[..])
+    );
+    assert_eq!(value::as_bytes(method(file, "read", &[])), Some(&b""[..]));
+    method(file, "close", &[]);
+    assert!(!fd_is_open(read_end));
+}
+
+/// A raw `readline` fetches one byte at a time, so the rest of the stream is
+/// still readable from the descriptor rather than parked in a BufReader.
+#[test]
+#[cfg(unix)]
+fn raw_file_io_readline_leaves_the_next_line_in_the_kernel() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let (read_end, write_end) = pipe_pair();
+    write_fd(write_end, b"one\ntwo\n");
+    close_fd(write_end);
+    // `closefd=False` keeps the descriptor observable from the test.
+    let file = call(
+        "io",
+        "FileIO",
+        &[int(i64::from(read_end)), string("rb"), FALSE],
+    );
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        value::as_bytes(method(file, "readline", &[])),
+        Some(&b"one\n"[..])
+    );
+    // Anything the stream buffered would be lost to the kernel; a direct read
+    // on the same descriptor must see the second line.
+    assert_eq!(read_fd_bytes(read_end), b"two\n");
+    method(file, "close", &[]);
+    assert!(fd_is_open(read_end));
+    close_fd(read_end);
+}
+
+/// `io.open(fd, 'rb', buffering=0)` and `os.fdopen(fd, 'rb', 0)` use the same
+/// raw stream as `io.FileIO`, so neither constructor reads ahead.
+#[test]
+#[cfg(unix)]
+fn raw_open_and_fdopen_do_not_read_ahead() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    for (module, function) in [("io", "open"), ("os", "fdopen")] {
+        exc::init();
+        let (read_end, write_end) = pipe_pair();
+        write_fd(write_end, b"apple");
+        close_fd(write_end);
+        let file = call(
+            module,
+            function,
+            &[int(i64::from(read_end)), string("rb"), int(0)],
+        );
+        assert!(!exc::pending(), "{module}.{function}: {}", message());
+        assert_eq!(
+            value::as_file(file).expect("file value").class(),
+            value::FileClass::FileIO,
+            "{module}.{function}"
+        );
+        assert_eq!(
+            value::as_bytes(method(file, "read", &[int(4)])),
+            Some(&b"appl"[..]),
+            "{module}.{function}"
+        );
+        // The leftover byte is still in the kernel.
+        assert_eq!(
+            value::as_bytes(method(file, "read", &[int(1)])),
+            Some(&b"e"[..]),
+            "{module}.{function}"
+        );
+        method(file, "close", &[]);
+        assert!(!fd_is_open(read_end), "{module}.{function}");
+    }
 }

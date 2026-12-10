@@ -803,6 +803,27 @@ fn os_error_keywords_from_message(message: &str) -> Vec<(String, i64)> {
     keywords
 }
 
+/// Substitutes CPython's `OSError` subclass for an errno recovered from a
+/// runtime-raised message. Only the base class is remapped: an explicit
+/// subclass tag (`FileNotFoundError`, `ChildProcessError`, ...) already names
+/// CPython's class and keeps it.
+fn os_error_raise_tag(tag: u32, keywords: &[(String, i64)]) -> u32 {
+    if tag != OS_ERROR {
+        return tag;
+    }
+    keywords
+        .iter()
+        .find_map(|(key, value)| {
+            if key == OS_ERRNO_KEY {
+                value::as_integer(*value)
+            } else {
+                None
+            }
+        })
+        .and_then(os_error_tag_for_errno)
+        .unwrap_or(tag)
+}
+
 /// Whether the payload carries the reserved `OSError` members.
 fn has_reserved_os_keywords(data: &ExcData) -> bool {
     data.keywords
@@ -2124,6 +2145,58 @@ pub(crate) fn raise_with_message(tag: u32, message: &str) -> i64 {
     raise_with_message_cause(tag, message, args, Vec::new(), Vec::new(), None, false)
 }
 
+/// Raises an OSError-family exception with a preformatted message and
+/// structured errno/strerror/filename members, selecting CPython's
+/// subclass for `errno`.
+pub(crate) fn raise_os_error_with_members(
+    message: &str,
+    errno: i64,
+    strerror: &str,
+    filename: Option<&str>,
+) -> i64 {
+    let tag = os_error_tag_for_errno(errno).unwrap_or(OS_ERROR);
+    let errno_value = value::encode_int(errno).unwrap_or(NONE);
+    let strerror_value = value::str_from_bytes(strerror.as_bytes());
+    // The allocated `strerror` is only reachable through this Rust local while
+    // the filename string allocates.
+    let start = crate::heap::root_values(&[strerror_value]);
+    let filename_value = filename.map(|filename| value::str_from_bytes(filename.as_bytes()));
+    let mut keywords = Vec::with_capacity(3);
+    keywords.push((OS_ERRNO_KEY.to_string(), errno_value));
+    keywords.push((OS_STRERROR_KEY.to_string(), strerror_value));
+    if let Some(filename_value) = filename_value {
+        keywords.push((OS_FILENAME_KEY.to_string(), filename_value));
+    }
+    // As with `raise_with_message_cause`, the tagged members are only visible
+    // through `keywords` until the payload owns them.
+    let keyword_values: Vec<i64> = keywords.iter().map(|(_, value)| *value).collect();
+    crate::heap::root_values(&keyword_values);
+    let (file, line, frame) = current_location();
+    let mut args = vec![strerror.to_string()];
+    if let Some(filename) = filename {
+        args.push(filename.to_string());
+    }
+    let exception = value::exception_new(ExcData {
+        tag,
+        name: tag_name(tag),
+        msg: message.to_string(),
+        file,
+        line,
+        frame,
+        cause: None,
+        context: handled(),
+        suppress_context: false,
+        exit_code: None,
+        args,
+        arg_values: Vec::new(),
+        arg_reprs: Vec::new(),
+        keywords,
+        object: None,
+    });
+    crate::heap::release_roots(start);
+    publish(exception)
+}
+
 /// Source location `(file, line, frame name)` of the innermost activation, as
 /// recorded on a newly raised exception.
 fn current_location() -> (String, u32, String) {
@@ -2192,6 +2265,9 @@ fn raise_with_message_cause(
         let parsed: Vec<i64> = os_keywords.iter().map(|(_, value)| *value).collect();
         crate::heap::root_values(&parsed);
     }
+    // The parsed errno selects CPython's OSError subclass; an explicit
+    // subclass tag keeps its class.
+    let tag = os_error_raise_tag(tag, &os_keywords);
     let data = ExcData {
         tag,
         name: tag_name(tag),
@@ -4774,6 +4850,14 @@ mod tests {
             "read: [Errno 11] Resource temporarily unavailable",
         );
         let exc = pending_value();
+        // EAGAIN selects CPython's BlockingIOError; other targets keep the
+        // base class.
+        #[cfg(unix)]
+        assert_eq!(
+            value::exception_data(exc).expect("payload").tag,
+            BLOCKING_IO_ERROR
+        );
+        #[cfg(not(unix))]
         assert_eq!(value::exception_data(exc).expect("payload").tag, OS_ERROR);
         assert_eq!(
             value::as_integer(exception_attr(exc, "errno").expect("errno")),
@@ -4792,6 +4876,11 @@ mod tests {
 
         raise_with_message(OS_ERROR, "[Errno 2] No such file or directory: '/x'");
         let with_path = pending_value();
+        #[cfg(unix)]
+        assert_eq!(
+            value::exception_data(with_path).expect("payload").tag,
+            FILE_NOT_FOUND_ERROR
+        );
         assert_eq!(
             value::as_integer(exception_attr(with_path, "errno").expect("errno")),
             Some(2)
@@ -4829,6 +4918,8 @@ mod tests {
         init();
         raise_with_message(OS_ERROR, "read: Bad file descriptor (os error 9)");
         let exc = pending_value();
+        // EBADF has no CPython subclass, so the base class stays.
+        assert_eq!(value::exception_data(exc).expect("payload").tag, OS_ERROR);
         assert_eq!(
             value::as_integer(exception_attr(exc, "errno").expect("errno")),
             Some(9)
@@ -4862,6 +4953,121 @@ mod tests {
             value::as_str(exception_attr(with_path, "filename").expect("filename")),
             Some("/x")
         );
+        init();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_os_error_raise_selects_cpython_subclass() {
+        init();
+        raise_with_message(OS_ERROR, "write: [Errno 32] Broken pipe");
+        let broken_pipe = pending_value();
+        assert_eq!(
+            value::exception_data(broken_pipe).expect("payload").tag,
+            BROKEN_PIPE_ERROR
+        );
+        assert_eq!(value::type_name(broken_pipe), "BrokenPipeError");
+        assert_eq!(
+            value::to_string(broken_pipe),
+            "write: [Errno 32] Broken pipe"
+        );
+        assert_eq!(
+            value::as_integer(exception_attr(broken_pipe, "errno").expect("errno")),
+            Some(32)
+        );
+
+        // EBADF has no subclass, so the base class stays.
+        raise_with_message(OS_ERROR, "close: Bad file descriptor (os error 9)");
+        assert_eq!(
+            value::exception_data(pending_value()).expect("payload").tag,
+            OS_ERROR
+        );
+
+        raise_with_message(OS_ERROR, "[Errno 2] No such file or directory: '/x'");
+        assert_eq!(
+            value::exception_data(pending_value()).expect("payload").tag,
+            FILE_NOT_FOUND_ERROR
+        );
+
+        // The Rust-std suffix shape selects the same subclass as `[Errno N]`.
+        raise_with_message(
+            OS_ERROR,
+            "open: No such file or directory (os error 2): '/x'",
+        );
+        let suffix = pending_value();
+        assert_eq!(
+            value::exception_data(suffix).expect("payload").tag,
+            FILE_NOT_FOUND_ERROR
+        );
+        assert_eq!(value::type_name(suffix), "FileNotFoundError");
+        assert_eq!(
+            value::to_string(suffix),
+            "open: No such file or directory (os error 2): '/x'"
+        );
+
+        // An explicit subclass tag is never remapped.
+        raise_with_message(
+            IS_A_DIRECTORY_ERROR,
+            "[Errno 2] No such file or directory: '/x'",
+        );
+        let explicit = pending_value();
+        assert_eq!(
+            value::exception_data(explicit).expect("payload").tag,
+            IS_A_DIRECTORY_ERROR
+        );
+        assert_eq!(value::type_name(explicit), "IsADirectoryError");
+        init();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raise_os_error_with_members_keeps_message_and_sets_members() {
+        init();
+        raise_os_error_with_members(
+            "open: [Errno 2] No such file or directory: '/x'",
+            2,
+            "No such file or directory",
+            Some("/x"),
+        );
+        let exc = pending_value();
+        assert_eq!(
+            value::exception_data(exc).expect("payload").tag,
+            FILE_NOT_FOUND_ERROR
+        );
+        assert_eq!(value::type_name(exc), "FileNotFoundError");
+        assert_eq!(
+            value::to_string(exc),
+            "open: [Errno 2] No such file or directory: '/x'"
+        );
+        assert_eq!(
+            value::as_integer(exception_attr(exc, "errno").expect("errno")),
+            Some(2)
+        );
+        assert_eq!(
+            value::as_str(exception_attr(exc, "strerror").expect("strerror")),
+            Some("No such file or directory")
+        );
+        assert_eq!(
+            value::as_str(exception_attr(exc, "filename").expect("filename")),
+            Some("/x")
+        );
+
+        // An errno without a subclass keeps the base class, and a missing
+        // filename leaves the member as `None`.
+        raise_os_error_with_members("boom", 9999, "odd", None);
+        let plain = pending_value();
+        assert_eq!(value::exception_data(plain).expect("payload").tag, OS_ERROR);
+        assert_eq!(value::type_name(plain), "OSError");
+        assert_eq!(value::to_string(plain), "boom");
+        assert_eq!(
+            value::as_integer(exception_attr(plain, "errno").expect("errno")),
+            Some(9999)
+        );
+        assert_eq!(
+            value::as_str(exception_attr(plain, "strerror").expect("strerror")),
+            Some("odd")
+        );
+        assert_eq!(exception_attr(plain, "filename"), Some(NONE));
         init();
     }
 

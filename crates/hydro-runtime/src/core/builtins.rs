@@ -8717,6 +8717,12 @@ fn instance_of(value: i64, class: i64) -> bool {
         let actual = crate::modules::io_file_class(file.class());
         return value::class_mro(actual).contains(&class);
     }
+    // The standard streams are `io.TextIOWrapper` objects over descriptor
+    // 0/1/2 (see `value::type_class`), so `isinstance(sys.stdin, io.TextIOBase)`
+    // walks the same `io` hierarchy.
+    if value::as_std_stream(value).is_some() {
+        return value::class_mro(value::type_class(value)).contains(&class);
+    }
     // An opaque extension handle is an instance of every Hydro class whose
     // base chain contains the extension type it was constructed from.
     if value::is_ext_object(value) && modules::extension::ext_object_is_hydro_subclass(value, class)

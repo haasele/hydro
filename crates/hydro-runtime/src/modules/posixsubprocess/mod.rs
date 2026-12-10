@@ -16,6 +16,14 @@
 //! `close_fds` is set. The child therefore never takes a Rust allocator or
 //! runtime lock, never formats, and never touches the tracing collector.
 //!
+//! Like CPython 3.14, [`fork_exec`] uses `vfork` when the child needs no
+//! `preexec_fn`, uid, gid or extra groups: every signal is blocked in the
+//! calling thread around the call, caught dispositions are reset in the child
+//! before it unblocks (no handler may run while the child shares the parent's
+//! memory), and the parent restores its mask afterwards. Requests that need
+//! Python or libc's thread-list-aware credential wrappers take the plain
+//! `fork` path.
+//!
 //! The child sequence follows `child_exec` in `Modules/_posixsubprocess.c`
 //! exactly: make `fds_to_keep` inheritable, close the parent's pipe ends,
 //! move descriptors that would be clobbered by the 0/1/2 `dup2` dance, `chdir`,
@@ -249,22 +257,40 @@ fn filesystem_cstrings(items: &[i64]) -> Result<Vec<CString>, i64> {
 /// `tea infuse <file>` / `tea -c <code>`. Code that re-executes
 /// `sys.executable` the way CPython's own tests do (`[exe, "-E", script]`,
 /// `[exe, "-W", "ignore", "-c", code]`, `[exe, script]`) must still run the
-/// requested program. Only a re-execution of the current JIT launcher is
-/// translated, only CPython interpreter options are consumed, and only an
-/// existing script file turns a bare argument into `infuse`; native `tea`
-/// subcommands and every other executable keep their exact argv.
+/// requested program. Only a re-execution of the running Tea launcher (a JIT
+/// `run`/`infuse` invocation or a `tea -c` process) is translated, only
+/// CPython interpreter options are consumed, and only an existing script file
+/// turns a bare argument into `infuse`; native `tea` subcommands and every
+/// other executable keep their exact argv.
 #[cfg(unix)]
 pub(crate) fn hydro_launcher_argv(exec: &[CString], argv: &[CString]) -> Option<Vec<CString>> {
     if exec.len() != 1 || argv.is_empty() {
         return None;
     }
-    // An AOT binary has no JIT source and no compiler to re-enter.
-    crate::concurrency::process::jit_source()?;
+    // An AOT binary has no JIT source and no compiler to re-enter; a
+    // `tea -c` process has no JIT source but is still recognisably Tea.
+    if !is_jit_launcher_process(
+        crate::concurrency::process::jit_source().is_some(),
+        crate::argv().first().map(String::as_str),
+    ) {
+        return None;
+    }
     let current = std::env::current_exe().ok()?;
     if exec[0].as_bytes() != current.as_os_str().as_bytes() {
         return None;
     }
     translate_python_launcher_argv(argv)
+}
+
+/// Whether this process is a Tea launcher that can be re-entered through its
+/// own CLI syntax (`infuse <script>` / `-c <code>`).
+///
+/// A `run`/`infuse` invocation registers its JIT source, but Tea's `-c` path
+/// never does; it is recognisable by its program name instead, which Tea sets
+/// to `-c`. AOT binaries and unrelated executables have neither marker.
+#[cfg(unix)]
+fn is_jit_launcher_process(jit_source: bool, program: Option<&str>) -> bool {
+    jit_source || program == Some("-c")
 }
 
 /// The argv half of [`hydro_launcher_argv`], independent of the running
@@ -386,6 +412,24 @@ fn raise_missing_bare_command(command: &CString) -> i64 {
     let result = exc::raise_value(error);
     crate::heap::release_roots(roots);
     result
+}
+
+/// Builds the parent-side `OSError` for a failed `fork()`.
+///
+/// CPython constructs `OSError(errno, strerror)`, so the errno selects the
+/// built-in subclass (`EAGAIN` → `BlockingIOError`) through the base class's
+/// constructor and `.errno` reports the failing code. Returning the value
+/// lets the caller raise it with [`exc::raise_value`].
+#[cfg(unix)]
+fn fork_failure_value(code: libc::c_int, detail: &str) -> i64 {
+    let errno = value::encode_int(i64::from(code)).unwrap_or(NONE);
+    let text = value::str_alloc(detail.to_string());
+    // The original objects stay reachable through the payload; root them
+    // across the construction.
+    let roots = crate::heap::root_values(&[errno, text]);
+    let error = exc::exception_value_from_os_call(OS_ERROR, &[errno, text], &[]);
+    crate::heap::release_roots(roots);
+    error
 }
 
 /// Converts the `env` list (already `b"NAME=VALUE"` lines) into C strings.
@@ -746,9 +790,10 @@ fn fork_exec(args: &[i64]) -> i64 {
         preexec_fn: args[21],
     };
 
-    // SAFETY: `fork` has no memory-safety preconditions. Only libc calls run
-    // in the child until `execve` (or the documented `preexec_fn` reset).
-    let pid = unsafe { libc::fork() };
+    // SAFETY: `do_fork_exec` only runs libc calls in the child until `execve`
+    // (or the documented `preexec_fn` reset). It saves the failure errno
+    // before restoring the parent's signal mask.
+    let pid = unsafe { do_fork_exec(&spec) };
     if pid < 0 {
         let error = std::io::Error::last_os_error();
         let code = error.raw_os_error().unwrap_or(0);
@@ -758,14 +803,120 @@ fn fork_exec(args: &[i64]) -> i64 {
             .next()
             .unwrap_or("")
             .to_string();
-        return exc::raise_with_message(OS_ERROR, &format!("[Errno {code}] {detail}"));
+        return exc::raise_value(fork_failure_value(code, &detail));
     }
     if pid > 0 {
         return value::encode_int(i64::from(pid)).unwrap_or(NONE);
     }
 
-    // SAFETY: post-fork child; the function never returns.
-    unsafe { child_exec(&spec) }
+    // `do_fork_exec` only returns 0 after `child_exec`, which never returns.
+    unreachable!("child_exec returned to the parent")
+}
+
+/// Largest signal number examined while resetting dispositions in a `vfork`
+/// child. Linux's `_NSIG` is 65 and `libc` does not export it; 64 is its
+/// `SIGRTMAX`. Other Unix targets never take the `vfork` path, so the value
+/// only has to compile there.
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+const HIGHEST_SIGNAL: libc::c_int = 64;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const HIGHEST_SIGNAL: libc::c_int = 31;
+
+/// Overwrites this thread's `errno`, publishing a `(v)fork` failure after the
+/// parent's signal mask was restored. Linux exposes the thread-local slot
+/// directly; only the `vfork` path needs this, and it is Linux-only.
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+fn set_thread_errno(code: libc::c_int) {
+    // SAFETY: `__errno_location` returns this thread's errno slot.
+    unsafe { *libc::__errno_location() = code };
+}
+
+/// Runs the `(v)fork` and, in the child, [`child_exec`] until `execve`.
+///
+/// This wrapper isolates the `vfork` call from both [`fork_exec`] and
+/// [`child_exec`]: a `vfork` child runs on the parent's stack, so this frame
+/// and the child's must not be folded into the caller's. Neither function is
+/// inlined, matching CPython's `Py_NO_INLINE` on `do_fork_exec`.
+///
+/// `vfork` is only safe when the child does nothing but raw descriptor and
+/// signal setup before `execve`: no `preexec_fn` (Python runs in the child)
+/// and no uid/gid/groups changes (their libc wrappers signal other threads
+/// and touch shared thread state, which a `vfork` child must not do). When
+/// any of those is requested a plain `fork` is used.
+#[cfg(unix)]
+#[inline(never)]
+unsafe fn do_fork_exec(spec: &ChildSpec) -> libc::pid_t {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let vfork_safe = spec.preexec_fn == NONE
+            && spec.gid.is_none()
+            && spec.uid.is_none()
+            && spec.extra_groups.is_none();
+        if vfork_safe {
+            // CPython blocks every signal in the calling thread so no
+            // handler can run in the child while it shares our address
+            // space. `sigfillset` also names SIGKILL/SIGSTOP, which the
+            // kernel silently ignores.
+            let mut all_signals: libc::sigset_t = std::mem::zeroed();
+            let mut old_mask: libc::sigset_t = std::mem::zeroed();
+            libc::sigfillset(&mut all_signals);
+            let blocked =
+                libc::pthread_sigmask(libc::SIG_BLOCK, &all_signals, &mut old_mask) == 0;
+            let mut pid;
+            if blocked {
+                // The calling thread stays blocked inside `vfork` until the
+                // child execs or exits; mark it parked so a collection never
+                // waits for it.
+                crate::heap::blocking_enter();
+                // `vfork` is deprecated in `libc` because it corrupts memory
+                // when the child touches the shared address space. This child
+                // only uses async-signal-safe libc calls and never returns
+                // (it execs or `_exit`s), which is exactly the contract
+                // CPython's `_posixsubprocess` relies on.
+                #[allow(deprecated)]
+                {
+                    pid = libc::vfork();
+                }
+                if pid < 0 {
+                    // `vfork` can be refused (seccomp, EINVAL, ...); fall
+                    // back and keep the errno of the failed fork.
+                    pid = libc::fork();
+                }
+            } else {
+                // `pthread_sigmask` left the mask unchanged, so a plain
+                // fork is still safe here.
+                pid = libc::fork();
+            }
+            if pid != 0 {
+                let saved_errno = if pid < 0 { child_errno() } else { 0 };
+                if blocked {
+                    // `vfork` guarantees the child has already exec'd or
+                    // exited, so the stack is ours again. Reacquire the
+                    // runtime (leave the parked state) while signals are
+                    // still blocked, like CPython's `PyEval_RestoreThread`,
+                    // and only then restore the mask `vfork` blocked.
+                    crate::heap::blocking_leave();
+                    // A failure to restore the mask has no good remedy and
+                    // cannot happen with valid arguments (CPython ignores it
+                    // too).
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+                }
+                if pid < 0 {
+                    set_thread_errno(saved_errno);
+                }
+                return pid;
+            }
+            // Child: reset caught dispositions while still sharing memory,
+            // then restore the mask the parent blocked.
+            child_exec(spec, if blocked { Some(&old_mask) } else { None })
+        }
+    }
+    let pid = libc::fork();
+    if pid == 0 {
+        child_exec(spec, None)
+    } else {
+        pid
+    }
 }
 
 /// Reads `errno` without allocating. Linux exposes the thread-local errno
@@ -1020,10 +1171,50 @@ unsafe fn restore_default_signal(signal: libc::c_int) {
     libc::sigaction(signal, &action, std::ptr::null_mut());
 }
 
+/// CPython's `reset_signal_handlers`: reset every caught disposition to
+/// `SIG_DFL` in a `vfork` child, before it unblocks signals.
+///
+/// Skips SIGKILL/SIGSTOP (unchangeable), signals that are ignored (the shell
+/// convention, preserved across `execve`) and signals still blocked in the
+/// parent's saved mask (the kernel resets dispositions at `execve` anyway).
+/// Only async-signal-safe calls (`sigaction`, `sigismember`) are used.
+#[cfg(unix)]
+unsafe fn reset_signal_handlers(child_sigmask: &libc::sigset_t) {
+    let mut default_action: libc::sigaction = std::mem::zeroed();
+    default_action.sa_sigaction = libc::SIG_DFL;
+    for signal in 1..=HIGHEST_SIGNAL {
+        if signal == libc::SIGKILL || signal == libc::SIGSTOP {
+            continue;
+        }
+        if libc::sigismember(child_sigmask, signal) == 1 {
+            continue;
+        }
+        let mut current: libc::sigaction = std::mem::zeroed();
+        // C libraries return EINVAL for signals they use internally, so a
+        // failed query just skips the signal.
+        if libc::sigaction(signal, std::ptr::null(), &mut current) == -1 {
+            continue;
+        }
+        // `libc` models the `sa_handler`/`sa_sigaction` union as one
+        // pointer-sized field on every Unix target, so comparing that field
+        // covers both cases.
+        if current.sa_sigaction == libc::SIG_IGN || current.sa_sigaction == libc::SIG_DFL {
+            continue;
+        }
+        libc::sigaction(signal, &default_action, std::ptr::null_mut());
+    }
+}
+
 /// The child half of `fork_exec`: async-signal-safe descriptor setup, then
 /// `execve`. Never returns.
+///
+/// `vfork_child_sigmask` is `Some` only when the parent created this process
+/// with `vfork` and blocked every signal around the call; it is the parent's
+/// original mask, which the child restores after resetting dispositions. The
+/// function must never be inlined: the child shares the parent's stack.
 #[cfg(unix)]
-unsafe fn child_exec(spec: &ChildSpec) -> ! {
+#[inline(never)]
+unsafe fn child_exec(spec: &ChildSpec, vfork_child_sigmask: Option<&libc::sigset_t>) -> ! {
     let mut error: libc::c_int = 0;
     let mut message: &'static [u8] = b"noexec";
 
@@ -1130,6 +1321,15 @@ unsafe fn child_exec(spec: &ChildSpec) -> ! {
     if spec.restore_signals {
         restore_default_signal(libc::SIGPIPE);
         restore_default_signal(libc::SIGXFSZ);
+    }
+
+    if let Some(child_sigmask) = vfork_child_sigmask {
+        // A vfork child shares the parent's memory, so no Python-level (or
+        // C-level) handler may run in it: reset caught dispositions, then
+        // unblock the mask the parent set. This is CPython's order, between
+        // `_Py_RestoreSignals` and `setsid`.
+        reset_signal_handlers(child_sigmask);
+        libc::pthread_sigmask(libc::SIG_SETMASK, child_sigmask, std::ptr::null_mut());
     }
 
     if spec.call_setsid && libc::setsid() < 0 {

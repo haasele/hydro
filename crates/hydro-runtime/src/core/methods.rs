@@ -907,16 +907,42 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
 /// (`builtin_function_or_method`, extension functions, HNA functions) do not,
 /// so `class C: f = os.unlink` keeps `C().f(name)` unbound. Partial objects,
 /// bound methods and the `operator` callables are likewise not descriptors.
+///
+/// Two native shapes are descriptors too, because CPython implements them as
+/// method wrappers rather than plain C functions:
+///
+/// * a native function installed as a class attribute whose declared
+///   signature starts with a parameter named `self` — the shared binder
+///   already dispatches that shape for class-body methods, so a decorated or
+///   otherwise attached assertion binds its receiver the same way;
+/// * the native scalar slots (`__scalar_str__`, `__scalar_repr__`,
+///   `__scalar_format__`), which are `int`/`str`/... slot wrappers. `enum.py`
+///   copies `int.__str__` onto an `IntEnum` class, and CPython's wrapper
+///   descriptor binds there; a plain `builtin_function_or_method` still does
+///   not.
 fn is_descriptor_function(item: i64) -> bool {
-    match value::as_function(item) {
-        Some(function) => matches!(
-            function.body,
-            value::FunctionBody::Wrapper { .. }
-                | value::FunctionBody::Host { .. }
-                | value::FunctionBody::ContextFunction { .. }
-                | value::FunctionBody::Exec { .. }
-        ),
-        None => false,
+    let Some(function) = value::as_function(item) else {
+        return false;
+    };
+    match &function.body {
+        value::FunctionBody::Wrapper { .. }
+        | value::FunctionBody::Host { .. }
+        | value::FunctionBody::ContextFunction { .. }
+        | value::FunctionBody::Exec { .. } => true,
+        value::FunctionBody::Native { module, name } => {
+            if *module == "builtins"
+                && matches!(
+                    *name,
+                    "__scalar_str__" | "__scalar_repr__" | "__scalar_format__"
+                )
+            {
+                return true;
+            }
+            value::function_signature(item)
+                .first()
+                .is_some_and(|param| param.name == "self")
+        }
+        _ => false,
     }
 }
 
@@ -1788,9 +1814,19 @@ fn call_user_method_kw(
     }
     let receiver_count = hidden + usize::from(kind != MethodKind::Staticmethod);
 
+    // Positional binding starts after the receiver slot.  When the receiver
+    // seeded a `*args` slot, that slot lies just before `receiver_count`, so
+    // the scan must start at it: otherwise the call's positional arguments are
+    // never consumed and every variadic wrapper call is rejected as too long.
+    let positional_start = if receiver_vararg.is_some() {
+        hidden
+    } else {
+        receiver_count
+    };
+
     let mut next_positional = 0usize;
     let mut vararg_items: Vec<i64> = receiver_vararg.into_iter().collect();
-    for (index, param) in signature.iter().enumerate().skip(receiver_count) {
+    for (index, param) in signature.iter().enumerate().skip(positional_start) {
         match param.kind {
             // Positional-only parameters bind exactly like positional ones;
             // only keyword matching treats them differently.
@@ -2348,15 +2384,14 @@ pub(crate) fn call_kw(
                 // path binds the receiver through `call_bound_entry`, and the
                 // keyword path must do the same and forward the names to the
                 // wrapper instead of rejecting them.
-                let forwards = value::as_function(item).is_some_and(|function| {
+                let callable_wrapper = value::as_function(item).is_some_and(|function| {
                     matches!(
                         &function.body,
                         value::FunctionBody::Partial { .. }
                             | value::FunctionBody::BoundMethod { .. }
                     )
-                }) || (!value::function_signature(item).is_empty()
-                    && value::function_full_entry(item) != 0);
-                if forwards {
+                });
+                if callable_wrapper {
                     let mut call_args = Vec::with_capacity(args.len() + 1);
                     call_args.push(obj);
                     call_args.extend_from_slice(&args);
@@ -2368,6 +2403,54 @@ pub(crate) fn call_kw(
                         kw_argv,
                     );
                 }
+                if is_descriptor_function(item) {
+                    if !value::function_signature(item).is_empty()
+                        && value::function_full_entry(item) != 0
+                    {
+                        // A signed native/host attribute binds exactly like a
+                        // class-body method: the shared keyword binder fills
+                        // the receiver slot and the named parameters.
+                        return call_user_method_kw(
+                            obj,
+                            state.class,
+                            MethodKind::Normal,
+                            item,
+                            &method,
+                            &args,
+                            &keywords,
+                        );
+                    }
+                    let mut call_args = Vec::with_capacity(args.len() + 1);
+                    call_args.push(obj);
+                    call_args.extend_from_slice(&args);
+                    return builtins::call_kw(
+                        item,
+                        call_args.len(),
+                        call_args.as_ptr(),
+                        kwargc,
+                        kw_argv,
+                    );
+                }
+                if !value::function_signature(item).is_empty()
+                    && value::function_full_entry(item) != 0
+                {
+                    let mut call_args = Vec::with_capacity(args.len() + 1);
+                    call_args.push(obj);
+                    call_args.extend_from_slice(&args);
+                    return builtins::call_kw(
+                        item,
+                        call_args.len(),
+                        call_args.as_ptr(),
+                        kwargc,
+                        kw_argv,
+                    );
+                }
+                // Every other class attribute is a plain value the read
+                // returns unchanged (a nested class, a callable object, a
+                // C-level function such as `os.unlink`), so the call belongs
+                // to that value without a receiver, exactly like the
+                // positional path in `call_bound_entry`.
+                return builtins::call_kw(item, argc, argv, kwargc, kw_argv);
             }
         }
         // Native class methods with declared parameter names bind keywords;
@@ -4730,6 +4813,7 @@ fn std_stream_buffer(fd: i32) -> i64 {
                 'r',
                 true,
                 value::FileEncoding::Utf8,
+                true,
             )
         } else {
             value::file_new_fd_write(
@@ -11202,8 +11286,8 @@ fn path_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             // explicit `exist_ok=False` has to check first.
             if parents && !exist_ok && target.exists() {
                 return exc::raise_with_message(
-                    crate::exc::OS_ERROR,
-                    &format!("File exists: '{path}'"),
+                    crate::exc::FILE_EXISTS_ERROR,
+                    &format!("[Errno 17] File exists: '{path}'"),
                 );
             }
             let result = if parents {
@@ -15908,13 +15992,13 @@ mod tests {
             items: vec![("buffering".to_string(), int(-1))],
         };
         let _ = super::path_method_kw(path, "open", &mut args, &keywords);
-        assert_eq!(error_tag(), crate::exc::OS_ERROR as i64);
+        assert_eq!(error_tag(), crate::exc::FILE_NOT_FOUND_ERROR as i64);
         crate::exc::clear();
 
         // Five positional slots map onto mode, buffering, encoding, errors
         // and newline, matching `io.open`'s signature.
         invoke(path, "open", &[string("r"), int(-1), NONE, NONE, NONE]);
-        assert_eq!(error_tag(), crate::exc::OS_ERROR as i64);
+        assert_eq!(error_tag(), crate::exc::FILE_NOT_FOUND_ERROR as i64);
         crate::exc::clear();
         invoke(
             path,
@@ -16559,5 +16643,211 @@ mod tests {
         let left = value::function_dict(first).expect("first function dictionary");
         let right = value::function_dict(second).expect("second function dictionary");
         assert_eq!(left, right);
+    }
+
+    /// A native function installed as a class attribute binds its receiver
+    /// only when its declared signature names one.
+    ///
+    /// The `unittest.TestCase` assertion helpers are attached this way: they
+    /// are real methods in CPython, so `case.assertStartsWith(s, prefix)` must
+    /// bind the case and `msg=` must bind by name. A plain C-level callable
+    /// (`class C: f = os.unlink`) declares no receiver and stays unbound.
+    #[test]
+    fn native_class_attributes_bind_only_with_a_self_signature() {
+        reset();
+        let class = value::class_new("Case".to_string(), NONE, Vec::new());
+        let method = value::native_function_new("unittest", "TestCase.assertStartsWith", 3);
+        value::function_set_signature(
+            method,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "value".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+            ],
+        );
+        value::function_set_full_entry(method, keyword_pair as *const () as usize);
+        value::class_set_attr(class, "check".to_string(), method);
+        let instance = value::instance_new(class);
+
+        let positional = invoke(instance, "check", &[int(7)]);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(
+            value::as_tuple(positional).map(|slots| slots.to_vec()),
+            Some(vec![instance, int(7)]),
+            "the class attribute binds the receiver before the argument"
+        );
+
+        let keyword_pairs = [string("value"), int(9)];
+        let keyword = call_kw(
+            instance,
+            b"check".as_ptr(),
+            5,
+            0,
+            std::ptr::null(),
+            1,
+            keyword_pairs.as_ptr(),
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(
+            value::as_tuple(keyword).map(|slots| slots.to_vec()),
+            Some(vec![instance, int(9)]),
+            "the receiver binds before a named argument"
+        );
+
+        // `class C: cwd = os.getcwd` keeps the C-level callable unbound: the
+        // read returns the function itself and no receiver is prepended.
+        let unbound = value::native_function_new("os", "getcwd", 0);
+        value::class_set_attr(class, "cwd".to_string(), unbound);
+        assert_eq!(getattr(instance, b"cwd".as_ptr(), 3), unbound);
+        let path = invoke(instance, "cwd", &[]);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert!(value::as_str(path).is_some_and(|path| !path.is_empty()));
+
+        // `int.__str__` is a slot wrapper, not a plain built-in function.
+        // `enum.py` copies it onto an `IntEnum` class, where CPython binds it
+        // like any other method descriptor.
+        let scalar_str = value::native_function_new("builtins", "__scalar_str__", usize::MAX);
+        value::class_set_attr(class, "__str__".to_string(), scalar_str);
+        let read = getattr(instance, b"__str__".as_ptr(), 7);
+        assert!(matches!(
+            value::as_function(read).map(|function| &function.body),
+            Some(value::FunctionBody::BoundMethod { .. })
+        ));
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    /// A decorator wrapper stored as a class attribute has the decorated
+    /// function in its hidden capture prefix and no dedicated slot for the
+    /// receiver, so the receiver belongs in `*args`.
+    ///
+    /// The binder must seed the collected varargs with the receiver while
+    /// still consuming the call's positional arguments and filling
+    /// `**kwargs`; dropping the vararg slot from the positional scan rejected
+    /// every such call as having too many positional arguments.
+    #[test]
+    fn decorated_wrapper_method_binds_receiver_into_varargs() {
+        reset();
+        let class = value::class_new("Wrapped".to_string(), NONE, Vec::new());
+        let wrapper = value::closure_new_with_flags(
+            keyword_triple as *const () as usize,
+            usize::MAX,
+            "wrapper".to_string(),
+            vec![int(99)],
+            0,
+        );
+        value::function_set_signature(
+            wrapper,
+            vec![
+                value::ParamMeta {
+                    name: "\u{0}capture0".to_string(),
+                    kind: ParamKind::KwOnly,
+                    default: Some(int(99)),
+                },
+                value::ParamMeta {
+                    name: "args".to_string(),
+                    kind: ParamKind::VarArg,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "kwargs".to_string(),
+                    kind: ParamKind::KwArg,
+                    default: None,
+                },
+            ],
+        );
+        value::function_set_full_entry(wrapper, keyword_triple as *const () as usize);
+        value::class_set_attr(class, "method".to_string(), wrapper);
+        let instance = value::instance_new(class);
+
+        let positional = invoke(instance, "method", &[int(1), int(2)]);
+        assert!(!crate::exc::pending(), "{}", message());
+        let slots = value::as_tuple(positional).expect("probe returns (capture, args, kwargs)");
+        assert_eq!(slots[0], int(99), "the capture keeps its value");
+        assert_eq!(
+            value::as_tuple(slots[1]).map(|items| items.to_vec()),
+            Some(vec![instance, int(1), int(2)]),
+            "the receiver is the first collected vararg"
+        );
+        assert!(value::as_dict(slots[2]).is_some_and(<[(i64, i64)]>::is_empty));
+
+        // The keyword path prepends the receiver the same way, so the wrapper
+        // sees it in `*args` while named arguments reach `**kwargs`.
+        let keyword_pairs = [string("msg"), int(5)];
+        let keyword = call_kw(
+            instance,
+            b"method".as_ptr(),
+            6,
+            1,
+            [int(3)].as_ptr(),
+            1,
+            keyword_pairs.as_ptr(),
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        let slots = value::as_tuple(keyword).expect("probe returns (capture, args, kwargs)");
+        assert_eq!(
+            value::as_tuple(slots[1]).map(|items| items.to_vec()),
+            Some(vec![instance, int(3)])
+        );
+        let kwargs = value::as_dict(slots[2]).expect("wrapper **kwargs");
+        assert_eq!(kwargs.len(), 1);
+        assert_eq!(kwargs[0].1, int(5));
+    }
+
+    /// A class attribute holding another class (a nested class) is returned
+    /// unchanged by the attribute read, so a keyword call reaches the class
+    /// constructor itself instead of being rejected as an unknown method.
+    #[test]
+    fn class_attribute_holding_a_nested_class_forwards_keywords() {
+        reset();
+        let init = value::function_new(
+            keyword_pair as *const () as usize,
+            2,
+            "__init__".to_string(),
+        );
+        value::function_set_signature(
+            init,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "kwargs".to_string(),
+                    kind: ParamKind::KwArg,
+                    default: Some(NONE),
+                },
+            ],
+        );
+        value::function_set_full_entry(init, keyword_pair as *const () as usize);
+        let inner = value::class_new_full(
+            "Inner".to_string(),
+            NONE,
+            vec![("__init__".to_string(), init, MethodKind::Normal)],
+            Vec::new(),
+        );
+        let outer = value::class_new("Outer".to_string(), NONE, Vec::new());
+        value::class_set_attr(outer, "Inner".to_string(), inner);
+        let instance = value::instance_new(outer);
+
+        let keyword_pairs = [string("value"), int(3)];
+        let created = call_kw(
+            instance,
+            b"Inner".as_ptr(),
+            5,
+            0,
+            std::ptr::null(),
+            1,
+            keyword_pairs.as_ptr(),
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(value::instance_class_value(created), Some(inner));
     }
 }

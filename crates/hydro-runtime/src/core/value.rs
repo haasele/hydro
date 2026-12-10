@@ -1829,6 +1829,12 @@ enum FileBody {
     ReadWrite(std::fs::File),
     /// Live child-process pipe (`Popen.stdout`/`stderr`).
     Pipe(std::io::BufReader<std::process::ChildStdout>),
+    /// Unbuffered read stream over an owned descriptor (`io.FileIO`, an
+    /// `io.open(fd, 'rb', buffering=0)` stream and `os.fdopen` with
+    /// `buffering=0`). Reads go straight to the descriptor, so bytes past the
+    /// requested count stay in the kernel and `select()` keeps reporting the
+    /// descriptor readable, like CPython's raw `FileIO`.
+    Raw(std::process::ChildStdout),
 }
 
 /// Native `io` class a file object currently reports.
@@ -1968,6 +1974,11 @@ impl FileState {
     /// The descriptor must be open and unique to the returned state (callers
     /// duplicate a caller-owned fd first). Reads block in the OS like the
     /// native subprocess pipes; nothing is snapshotted at construction.
+    ///
+    /// `buffered` selects the representation CPython uses for the same
+    /// constructor: a `BufReader` for the buffered wrappers, which may read
+    /// ahead, and the bare descriptor for a raw (`buffering=0`) stream, which
+    /// must not consume past the requested byte count.
     #[cfg(unix)]
     fn new_fd_read(
         path: String,
@@ -1975,14 +1986,27 @@ impl FileState {
         fd: std::os::unix::io::RawFd,
         binary: bool,
         encoding: FileEncoding,
+        buffered: bool,
     ) -> FileState {
         use std::os::fd::{FromRawFd as _, OwnedFd};
         // SAFETY: the caller transfers ownership of a valid open descriptor.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         let reader = std::process::ChildStdout::from(owned);
+        let body = if buffered {
+            FileBody::Pipe(std::io::BufReader::new(reader))
+        } else {
+            FileBody::Raw(reader)
+        };
+        let class = if !buffered {
+            FileClass::FileIO
+        } else if binary {
+            FileClass::BufferedReader
+        } else {
+            FileClass::TextIOWrapper
+        };
         FileState {
             inner: Arc::new(Mutex::new(FileInner {
-                body: Some(FileBody::Pipe(std::io::BufReader::new(reader))),
+                body: Some(body),
                 cursor: 0,
                 resolved: encoding.native(),
                 bom: 0,
@@ -1991,11 +2015,7 @@ impl FileState {
             mode,
             binary,
             encoding,
-            class: AtomicU8::new(if binary {
-                FileClass::BufferedReader.tag()
-            } else {
-                FileClass::TextIOWrapper.tag()
-            }),
+            class: AtomicU8::new(class.tag()),
         }
     }
 
@@ -2118,13 +2138,17 @@ impl FileState {
 
     /// Whether this object reads a live, non-seekable stream.
     ///
-    /// `FileBody::Pipe` covers pipes and every descriptor wrapped by
-    /// `io.open(fd, ...)`. Those cannot be repositioned, so text wrappers
-    /// consume them incrementally instead of reading to end: reading a single
-    /// line must stop at the newline, not wait for the writer to close.
+    /// `FileBody::Pipe` covers pipes and every buffered descriptor wrapped by
+    /// `io.open(fd, ...)`; `FileBody::Raw` covers the unbuffered form. Those
+    /// cannot be repositioned, so text wrappers consume them incrementally
+    /// instead of reading to end: reading a single line must stop at the
+    /// newline, not wait for the writer to close.
     pub(crate) fn is_pipe(&self) -> bool {
         let inner = self.lock();
-        matches!(inner.body.as_ref(), Some(FileBody::Pipe(_)))
+        matches!(
+            inner.body.as_ref(),
+            Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_))
+        )
     }
 
     /// Native `io` class this object currently reports.
@@ -2165,6 +2189,17 @@ impl FileState {
                     Err(FileError::Os("fileno is unsupported".to_string()))
                 }
             }
+            Some(FileBody::Raw(reader)) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd as _;
+                    Ok(reader.as_raw_fd())
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(FileError::Os("fileno is unsupported".to_string()))
+                }
+            }
             Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => {
                 #[cfg(unix)]
                 {
@@ -2196,6 +2231,12 @@ impl FileState {
                 use std::os::unix::io::AsRawFd as _;
                 // SAFETY: `isatty` only inspects the descriptor.
                 Ok(unsafe { libc::isatty(reader.get_ref().as_raw_fd()) } == 1)
+            }
+            #[cfg(unix)]
+            Some(FileBody::Raw(reader)) => {
+                use std::os::unix::io::AsRawFd as _;
+                // SAFETY: `isatty` only inspects the descriptor.
+                Ok(unsafe { libc::isatty(reader.as_raw_fd()) } == 1)
             }
             #[cfg(unix)]
             Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => {
@@ -2230,6 +2271,10 @@ impl FileState {
         } = &mut *inner;
         if let Some(FileBody::Pipe(reader)) = body {
             let bytes = pipe_read(reader, limit, false)?;
+            return pipe_text(&bytes, *resolved);
+        }
+        if let Some(FileBody::Raw(reader)) = body {
+            let bytes = raw_read(reader, limit)?;
             return pipe_text(&bytes, *resolved);
         }
         if let Some(FileBody::ReadWrite(file)) = body {
@@ -2305,6 +2350,9 @@ impl FileState {
         if let Some(FileBody::Pipe(reader)) = body {
             return pipe_read(reader, limit, false);
         }
+        if let Some(FileBody::Raw(reader)) = body {
+            return raw_read(reader, limit);
+        }
         if let Some(FileBody::ReadWrite(file)) = body {
             if !self.binary {
                 return Err(FileError::Value(
@@ -2359,6 +2407,13 @@ impl FileState {
         } = &mut *inner;
         if let Some(FileBody::Pipe(reader)) = body {
             let bytes = pipe_read(reader, limit, true)?;
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(pipe_text(&bytes, *resolved)?));
+        }
+        if let Some(FileBody::Raw(reader)) = body {
+            let bytes = raw_read_line(reader, limit)?;
             if bytes.is_empty() {
                 return Ok(None);
             }
@@ -2454,6 +2509,10 @@ impl FileState {
         let FileInner { body, cursor, .. } = &mut *inner;
         if let Some(FileBody::Pipe(reader)) = body {
             let bytes = pipe_read(reader, limit, true)?;
+            return Ok(if bytes.is_empty() { None } else { Some(bytes) });
+        }
+        if let Some(FileBody::Raw(reader)) = body {
+            let bytes = raw_read_line(reader, limit)?;
             return Ok(if bytes.is_empty() { None } else { Some(bytes) });
         }
         if let Some(FileBody::ReadWrite(file)) = body {
@@ -2666,9 +2725,10 @@ impl FileState {
         let mut inner = self.lock();
         let FileInner { body, .. } = &mut *inner;
         match body {
-            Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) | Some(FileBody::Pipe(_)) => {
-                Ok(())
-            }
+            Some(FileBody::Read(_))
+            | Some(FileBody::ReadBytes(_))
+            | Some(FileBody::Pipe(_))
+            | Some(FileBody::Raw(_)) => Ok(()),
             Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => {
                 use std::io::Write as _;
                 file.flush()
@@ -2804,7 +2864,104 @@ fn pipe_read_line(
     Ok(data)
 }
 
-/// Decodes text read from a [`FileBody::Pipe`].
+/// Largest buffer a single raw `read(2)` fills before returning; also the
+/// chunk size used when a raw read runs to end of file.
+const RAW_READ_CHUNK: usize = 8192;
+
+/// Reads from a raw (unbuffered) descriptor.
+///
+/// A sized read issues exactly one `read(2)` for at most `limit` bytes and
+/// never consumes more, so bytes past the requested count stay in the kernel
+/// (`select()` keeps reporting the descriptor readable). A negative or absent
+/// limit reads to end of file.
+fn raw_read(
+    reader: &mut std::process::ChildStdout,
+    limit: Option<i64>,
+) -> Result<Vec<u8>, FileError> {
+    use std::io::Read as _;
+    let max = match limit {
+        Some(n) if n >= 0 => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+        _ => None,
+    };
+    match max {
+        Some(0) => Ok(Vec::new()),
+        Some(max) => {
+            // A short read is legal for a raw stream, so allocate exactly the
+            // requested size and report whatever the single syscall filled.
+            let mut data: Vec<u8> = Vec::new();
+            if data.try_reserve_exact(max).is_err() {
+                return Err(FileError::Os("out of memory".to_string()));
+            }
+            data.resize(max, 0);
+            loop {
+                match reader.read(&mut data) {
+                    Ok(0) => {
+                        data.clear();
+                        return Ok(data);
+                    }
+                    Ok(read) => {
+                        data.truncate(read);
+                        return Ok(data);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(FileError::Os(error.to_string())),
+                }
+            }
+        }
+        None => {
+            let mut data = Vec::new();
+            let mut buffer = [0u8; RAW_READ_CHUNK];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => return Ok(data),
+                    Ok(read) => data.extend_from_slice(&buffer[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(FileError::Os(error.to_string())),
+                }
+            }
+        }
+    }
+}
+
+/// Reads one line from a raw descriptor without consuming past the newline.
+///
+/// The bytes are fetched one at a time, like CPython's raw `FileIO.readline`,
+/// so a later read of the same descriptor sees everything after the line.
+fn raw_read_line(
+    reader: &mut std::process::ChildStdout,
+    limit: Option<i64>,
+) -> Result<Vec<u8>, FileError> {
+    use std::io::Read as _;
+    let max = limit.and_then(|limit| {
+        if limit < 0 {
+            None
+        } else {
+            Some(usize::try_from(limit).unwrap_or(usize::MAX))
+        }
+    });
+    let mut data = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if max.is_some_and(|max| data.len() >= max) {
+            break;
+        }
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                data.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(FileError::Os(error.to_string())),
+        }
+    }
+    Ok(data)
+}
+
+/// Decodes text read from a live descriptor stream ([`FileBody::Pipe`] or
+/// [`FileBody::Raw`]).
 ///
 /// Native subprocess pipes keep their historical lossy UTF-8 decoding; an
 /// fd-backed stream created with another `encoding` uses the strict file
@@ -2828,7 +2985,7 @@ fn read_chars(body: &mut Option<FileBody>) -> Result<&mut Vec<char>, FileError> 
         Some(FileBody::ReadWrite(_)) => Err(FileError::Os(
             "file not open for reading as text".to_string(),
         )),
-        Some(FileBody::Pipe(_)) => Err(FileError::Value(
+        Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) => Err(FileError::Value(
             "cannot read binary pipe as text".to_string(),
         )),
         None => Err(FileError::Closed),
@@ -2845,7 +3002,7 @@ fn read_bytes_body(body: &mut Option<FileBody>) -> Result<&mut Vec<u8>, FileErro
         Some(FileBody::ReadWrite(_)) => Err(FileError::Os(
             "file not open for reading as bytes".to_string(),
         )),
-        Some(FileBody::Pipe(_)) => Err(FileError::Value(
+        Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) => Err(FileError::Value(
             "cannot read text file as bytes".to_string(),
         )),
         None => Err(FileError::Closed),
@@ -2885,7 +3042,9 @@ fn body_len(
                 .map_err(|error| FileError::Os(error.to_string()))?;
             Ok(content.chars().count())
         }
-        Some(FileBody::Pipe(_)) => Err(FileError::Os("file is not seekable".to_string())),
+        Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) => {
+            Err(FileError::Os("file is not seekable".to_string()))
+        }
         None => Err(FileError::Closed),
     }
 }
@@ -2893,9 +3052,10 @@ fn body_len(
 fn write_file(body: &mut Option<FileBody>) -> Result<&mut std::fs::File, FileError> {
     match body {
         Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => Ok(file),
-        Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) | Some(FileBody::Pipe(_)) => {
-            Err(FileError::Os("file not open for writing".to_string()))
-        }
+        Some(FileBody::Read(_))
+        | Some(FileBody::ReadBytes(_))
+        | Some(FileBody::Pipe(_))
+        | Some(FileBody::Raw(_)) => Err(FileError::Os("file not open for writing".to_string())),
         None => Err(FileError::Closed),
     }
 }
@@ -9880,9 +10040,11 @@ pub(crate) fn file_new_pipe(reader: std::process::ChildStdout, binary: bool) -> 
 /// Allocates a read-only file object around an owned OS descriptor.
 ///
 /// The state takes ownership of `fd`: closing the file closes it. Callers that
-/// must leave a caller-owned descriptor open duplicate it first. Only the
-/// read-only stream wraps the descriptor in a `BufReader`; nothing is read at
-/// construction, so `readline` blocks on a live pipe or terminal.
+/// must leave a caller-owned descriptor open duplicate it first. A `buffered`
+/// stream wraps the descriptor in a `BufReader`; the raw form reads the
+/// descriptor directly and never consumes past a requested byte count.
+/// Nothing is read at construction, so `readline` blocks on a live pipe or
+/// terminal.
 #[cfg(unix)]
 pub(crate) fn file_new_fd_read(
     path: String,
@@ -9890,10 +10052,13 @@ pub(crate) fn file_new_fd_read(
     mode: char,
     binary: bool,
     encoding: FileEncoding,
+    buffered: bool,
 ) -> i64 {
     alloc(
         KIND_FILE,
-        ObjData::File(FileState::new_fd_read(path, mode, fd, binary, encoding)),
+        ObjData::File(FileState::new_fd_read(
+            path, mode, fd, binary, encoding, buffered,
+        )),
     )
 }
 
@@ -11106,6 +11271,12 @@ pub(crate) fn type_class(v: i64) -> i64 {
     // `type(f) is io.BufferedReader` and `isinstance(f, ...)` agree.
     if let Some(file) = as_file(v) {
         return crate::modules::io_file_class(file.class());
+    }
+    // The standard streams are text streams over descriptor 0/1/2: report the
+    // same cached class object as `io.TextIOWrapper` so `type(sys.stdin)` is
+    // that class and `isinstance(sys.stdin, io.TextIOBase)` holds.
+    if as_std_stream(v).is_some() {
+        return crate::modules::io_file_class(FileClass::TextIOWrapper);
     }
     // A `functools.partial` value is stored as a function value, but it is an
     // instance of `functools.partial`, not of `function`.

@@ -5,6 +5,8 @@
 //! implementation through the alias table; `ntpath` shares every member
 //! except `splitroot`, which keeps the Windows grammar in [`ntpath_splitroot`].
 
+use std::borrow::Cow;
+
 use super::ModuleDef;
 use super::*;
 
@@ -136,16 +138,48 @@ fn environb_dict() -> i64 {
 
 // random
 
-/// Global generator behind the module-level `random` functions. Seeded from
-/// the environment on first use.
-/// Numeric view for the classification predicates (`isfinite`, `isnan`,
-/// `isinf`, `isclose`). CPython converts every argument through `float`, so
-/// integers are accepted (including `BigInt`s that fit a `float`) and a
-/// `BigInt` outside the `float` range raises `OverflowError` instead of
-/// silently becoming an infinity.
-fn os_path_arg(function: &str, arg: i64) -> Option<&'static str> {
-    if let Some(path) = value::as_path_like(arg) {
-        return Some(path);
+/// Payload of an instance's `__fspath__()` result.
+enum FspathPayload {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+/// Resolves a path-like instance through `os.fspath`.
+///
+/// Only objects that actually define a `__fspath__` method are asked, so an
+/// arbitrary instance keeps the caller's own `TypeError` wording. `None` means
+/// the argument is not such an object, or `__fspath__` raised (the exception is
+/// then pending).
+fn os_instance_fspath(argument: i64) -> Option<FspathPayload> {
+    let instance = value::as_instance(argument)?;
+    if !matches!(
+        value::class_lookup(instance.class, "__fspath__"),
+        Some(value::ClassEntry::Method(..))
+    ) {
+        return None;
+    }
+    let resolved = os_fspath(argument);
+    if exc::pending() {
+        return None;
+    }
+    if let Some(text) = value::as_str(resolved) {
+        return Some(FspathPayload::Text(text.to_string()));
+    }
+    value::as_bytes(resolved).map(|bytes| FspathPayload::Bytes(bytes.to_vec()))
+}
+
+fn os_path_arg(function: &str, arg: i64) -> Option<Cow<'static, str>> {
+    if let Some(text) = value::as_str(arg) {
+        return Some(Cow::Borrowed(text));
+    }
+    if let Some(path) = value::as_path(arg) {
+        return Some(Cow::Borrowed(path.path()));
+    }
+    if let Some(FspathPayload::Text(text)) = os_instance_fspath(arg) {
+        return Some(Cow::Owned(text));
+    }
+    if exc::pending() {
+        return None;
     }
     exc::raise_with_message(
         TYPE_ERROR,
@@ -299,7 +333,7 @@ fn os_path_join(args: &[i64]) -> i64 {
                 }
                 (
                     path.as_bytes().to_vec(),
-                    std::path::Path::new(path).is_absolute(),
+                    std::path::Path::new(path.as_ref()).is_absolute(),
                 )
             }
             OsPathOperand::Bytes(path) => {
@@ -335,7 +369,7 @@ fn os_path_basename(arg: i64) -> i64 {
         return NONE;
     };
     match operand {
-        OsPathOperand::Text(path) => value::str_alloc(path_basename(path)),
+        OsPathOperand::Text(path) => value::str_alloc(path_basename(&path)),
         OsPathOperand::Bytes(path) => value::bytes_new(path_basename_bytes(&path)),
     }
 }
@@ -347,7 +381,7 @@ fn os_path_dirname(arg: i64) -> i64 {
         return NONE;
     };
     match operand {
-        OsPathOperand::Text(path) => value::str_alloc(path_dirname(path)),
+        OsPathOperand::Text(path) => value::str_alloc(path_dirname(&path)),
         OsPathOperand::Bytes(path) => value::bytes_new(path_dirname_bytes(&path)),
     }
 }
@@ -356,7 +390,7 @@ fn os_path_predicate(function: &str, value: i64, accept: fn(&std::fs::Metadata) 
     let Some(path) = os_path_arg(function, value) else {
         return NONE;
     };
-    match std::fs::metadata(path) {
+    match std::fs::metadata(path.as_ref()) {
         Ok(metadata) if accept(&metadata) => TRUE,
         Ok(_) => FALSE,
         Err(_) => FALSE,
@@ -368,9 +402,9 @@ fn os_path_getsize(value: i64) -> i64 {
     let Some(path) = os_path_arg("getsize", value) else {
         return NONE;
     };
-    match std::fs::metadata(path) {
+    match std::fs::metadata(path.as_ref()) {
         Ok(metadata) => stat_int(i128::from(metadata.len())),
-        Err(error) => os_stat_error(error, path),
+        Err(error) => os_stat_error(error, path.as_ref()),
     }
 }
 
@@ -385,13 +419,13 @@ fn os_path_gettime(
     let Some(path) = os_path_arg(function, value) else {
         return NONE;
     };
-    let metadata = match std::fs::metadata(path) {
+    let metadata = match std::fs::metadata(path.as_ref()) {
         Ok(metadata) => metadata,
-        Err(error) => return os_stat_error(error, path),
+        Err(error) => return os_stat_error(error, path.as_ref()),
     };
     let time = match field(&metadata) {
         Ok(time) => time,
-        Err(error) => return os_stat_error(error, path),
+        Err(error) => return os_stat_error(error, path.as_ref()),
     };
     let seconds = match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_secs_f64(),
@@ -409,7 +443,7 @@ fn os_path_isabs(value: i64) -> i64 {
         return NONE;
     };
     let absolute = match operand {
-        OsPathOperand::Text(path) => std::path::Path::new(path).is_absolute(),
+        OsPathOperand::Text(path) => std::path::Path::new(path.as_ref()).is_absolute(),
         OsPathOperand::Bytes(path) => path.first() == Some(&(std::path::MAIN_SEPARATOR as u8)),
     };
     if absolute {
@@ -423,7 +457,7 @@ fn os_path_abspath(value: i64) -> i64 {
     let Some(path) = os_path_arg("abspath", value) else {
         return NONE;
     };
-    let path = std::path::Path::new(path);
+    let path = std::path::Path::new(path.as_ref());
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -444,8 +478,8 @@ fn os_path_split_pair(value: i64) -> i64 {
     };
     match operand {
         OsPathOperand::Text(path) => value::tuple_new(vec![
-            value::str_alloc(path_dirname(path)),
-            value::str_alloc(path_basename(path)),
+            value::str_alloc(path_dirname(&path)),
+            value::str_alloc(path_basename(&path)),
         ]),
         OsPathOperand::Bytes(path) => value::tuple_new(vec![
             value::bytes_new(path_dirname_bytes(&path)),
@@ -460,7 +494,7 @@ fn os_path_splitext_pair(value: i64) -> i64 {
     };
     match operand {
         OsPathOperand::Text(path) => {
-            let (root, extension) = path_splitext(path);
+            let (root, extension) = path_splitext(&path);
             value::tuple_new(vec![value::str_alloc(root), value::str_alloc(extension)])
         }
         OsPathOperand::Bytes(path) => {
@@ -485,16 +519,17 @@ fn os_path_normcase(value: i64) -> i64 {
 /// Borrows a path operand for the `os.path` functions that follow CPython's
 /// `str`/`bytes` split: `bytes` stays raw, everything path-like is text.
 enum OsPathOperand {
-    Text(&'static str),
+    Text(Cow<'static, str>),
     Bytes(Vec<u8>),
 }
 
-/// Converts an `os.path` argument into the operand flavour CPython preserves.
-///
-/// On failure a `TypeError` is pending and `None` is returned.
-fn os_path_operand(function: &str, arg: i64) -> Option<OsPathOperand> {
+/// Shared implementation of the two operand helpers. `full_message` selects
+/// CPython's `os.PathLike` wording; the compatibility spelling is used by the
+/// functions that historically reported `"<name>() argument must be a path
+/// string, not <type>"`.
+fn os_path_operand_impl(function: &str, arg: i64, full_message: bool) -> Option<OsPathOperand> {
     if let Some(text) = value::as_str(arg) {
-        return Some(OsPathOperand::Text(text));
+        return Some(OsPathOperand::Text(Cow::Borrowed(text)));
     }
     // `os.fspath` rejects `bytearray`, so a path operand is either a pure
     // `bytes` object or a path-like value.
@@ -502,41 +537,43 @@ fn os_path_operand(function: &str, arg: i64) -> Option<OsPathOperand> {
         return Some(OsPathOperand::Bytes(bytes));
     }
     if let Some(path) = value::as_path(arg) {
-        return Some(OsPathOperand::Text(path.path()));
+        return Some(OsPathOperand::Text(Cow::Borrowed(path.path())));
     }
-    exc::raise_with_message(
-        TYPE_ERROR,
-        &format!(
+    match os_instance_fspath(arg) {
+        Some(FspathPayload::Text(text)) => return Some(OsPathOperand::Text(Cow::Owned(text))),
+        Some(FspathPayload::Bytes(bytes)) => return Some(OsPathOperand::Bytes(bytes)),
+        None if exc::pending() => return None,
+        None => {}
+    }
+    let message = if full_message {
+        format!(
             "{}() argument must be str, bytes or os.PathLike object, not {}",
             function,
             value::type_name(arg)
-        ),
-    );
+        )
+    } else {
+        format!(
+            "{}() argument must be a path string, not {}",
+            function,
+            value::type_name(arg)
+        )
+    };
+    exc::raise_with_message(TYPE_ERROR, &message);
     None
+}
+
+/// Converts an `os.path` argument into the operand flavour CPython preserves.
+///
+/// On failure a `TypeError` is pending and `None` is returned.
+fn os_path_operand(function: &str, arg: i64) -> Option<OsPathOperand> {
+    os_path_operand_impl(function, arg, true)
 }
 
 /// [`os_path_operand`] for the functions that historically reported
 /// `"<name>() argument must be a path string, not <type>"`; the wording is
-/// preserved while `bytes` operands are now accepted.
+/// preserved while `bytes` and path-like operands are now accepted.
 fn os_path_operand_compat(function: &str, arg: i64) -> Option<OsPathOperand> {
-    if let Some(text) = value::as_str(arg) {
-        return Some(OsPathOperand::Text(text));
-    }
-    if let Some(bytes) = os_bytes_operand(arg) {
-        return Some(OsPathOperand::Bytes(bytes));
-    }
-    if let Some(path) = value::as_path(arg) {
-        return Some(OsPathOperand::Text(path.path()));
-    }
-    exc::raise_with_message(
-        TYPE_ERROR,
-        &format!(
-            "{}() argument must be a path string, not {}",
-            function,
-            value::type_name(arg)
-        ),
-    );
-    None
+    os_path_operand_impl(function, arg, false)
 }
 
 /// `posixpath.normpath` for raw path bytes: purely lexical, so it never
@@ -756,11 +793,14 @@ fn nt_splitroot(path: &[u8]) -> SplitRoot {
 /// (str in, str out; bytes in, bytes out).
 fn splitroot_result(operand: OsPathOperand, split: SplitRoot) -> i64 {
     match operand {
-        OsPathOperand::Text(path) => value::tuple_new(vec![
-            value::str_alloc(path[..split.drive_end].to_string()),
-            value::str_alloc(path[split.drive_end..split.root_end].to_string()),
-            value::str_alloc(path[split.tail_start..].to_string()),
-        ]),
+        OsPathOperand::Text(path) => {
+            let path = path.as_ref();
+            value::tuple_new(vec![
+                value::str_alloc(path[..split.drive_end].to_string()),
+                value::str_alloc(path[split.drive_end..split.root_end].to_string()),
+                value::str_alloc(path[split.tail_start..].to_string()),
+            ])
+        }
         OsPathOperand::Bytes(path) => value::tuple_new(vec![
             value::bytes_new(path[..split.drive_end].to_vec()),
             value::bytes_new(path[split.drive_end..split.root_end].to_vec()),
@@ -884,7 +924,7 @@ fn os_path_realpath(value: i64, strict: bool) -> i64 {
     let Some(path) = os_path_arg("realpath", value) else {
         return NONE;
     };
-    let path = Path::new(path);
+    let path = Path::new(path.as_ref());
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -1869,6 +1909,14 @@ fn os_posix_spawn(args: &[i64]) -> i64 {
                     "posix_spawn: environment values must be str or bytes",
                 );
             };
+            // `parse_envlist` rejects a name that itself contains `=`, which
+            // would otherwise be appended verbatim and corrupt the entry.
+            if key_bytes.contains(&b'=') {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    "illegal environment variable name",
+                );
+            }
             let mut entry = key_bytes;
             entry.push(b'=');
             entry.extend(value_bytes);
@@ -2533,15 +2581,24 @@ fn os_fdopen(args: &[i64]) -> i64 {
         Ok(mode) => mode,
         Err(message) => return exc::raise_with_message(VALUE_ERROR, &message),
     };
-    if let Some(buffering) = args.get(2).copied() {
-        if buffering != NONE && value::as_integer(buffering).is_none() {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &format!(
-                    "fdopen() argument 'buffering' must be an integer, not {}",
-                    value::type_name(buffering)
-                ),
-            );
+    // Slot 2 is `buffering`; an integer (or `None`, the runtime's default
+    // buffering) is accepted. `0` selects a raw binary stream, matching
+    // `io.open` and `io.FileIO`.
+    let mut buffering = -1i64;
+    if let Some(argument) = args.get(2).copied() {
+        if argument != NONE {
+            match value::as_integer(argument) {
+                Some(size) => buffering = size,
+                None => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "fdopen() argument 'buffering' must be an integer, not {}",
+                            value::type_name(argument)
+                        ),
+                    )
+                }
+            }
         }
     }
     // Slot 3 is `encoding`. The type and binary-mode checks run before the
@@ -2591,8 +2648,11 @@ fn os_fdopen(args: &[i64]) -> i64 {
             }
         }
         let name = format!("<fd {fd}>");
+        let buffered = !(mode.binary && buffering == 0);
         match (mode.base, mode.plus) {
-            ('r', false) => value::file_new_fd_read(name, fd, mode.base, mode.binary, encoding),
+            ('r', false) => {
+                value::file_new_fd_read(name, fd, mode.base, mode.binary, encoding, buffered)
+            }
             (_, true) => {
                 value::file_new_fd_read_write(name, fd, mode.base, mode.binary, encoding)
             }
@@ -2601,7 +2661,7 @@ fn os_fdopen(args: &[i64]) -> i64 {
     }
     #[cfg(not(unix))]
     {
-        let _ = (fd, mode, encoding, encoding_name);
+        let _ = (fd, mode, encoding, encoding_name, buffering);
         exc::raise_with_message(
             exc::NOT_IMPLEMENTED_ERROR,
             "os.fdopen is not supported on this platform",
@@ -2850,6 +2910,7 @@ fn os_path_expanduser(arg: i64) -> i64 {
     if !path.starts_with('~') {
         return value::str_alloc(path.to_string());
     }
+    let path = path.as_ref();
     let separator = std::path::MAIN_SEPARATOR;
     let (prefix, rest) = match path.find(separator) {
         Some(index) => (&path[..index], &path[index..]),
@@ -2940,7 +3001,7 @@ fn os_path_islink(arg: i64) -> i64 {
     let Some(path) = os_path_arg("islink", arg) else {
         return NONE;
     };
-    match std::fs::symlink_metadata(path) {
+    match std::fs::symlink_metadata(path.as_ref()) {
         Ok(metadata) => value::bool_value(metadata.file_type().is_symlink()),
         Err(_) => FALSE,
     }
@@ -2953,7 +3014,7 @@ fn os_path_lexists(arg: i64) -> i64 {
         return NONE;
     };
     let path = match operand {
-        OsPathOperand::Text(path) => PathBuf::from(path),
+        OsPathOperand::Text(path) => PathBuf::from(path.as_ref()),
         OsPathOperand::Bytes(path) => PathBuf::from(os_string_from_bytes(&path)),
     };
     value::bool_value(std::fs::symlink_metadata(path).is_ok())

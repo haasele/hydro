@@ -225,6 +225,23 @@ fn launch(args: &[i64]) -> libc::pid_t {
     pid as libc::pid_t
 }
 
+/// Reads the calling thread's signal mask.
+fn current_sigmask() -> libc::sigset_t {
+    let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: a null `set` only queries the mask into `mask`.
+    let error = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask) };
+    assert_eq!(error, 0, "pthread_sigmask query failed");
+    mask
+}
+
+/// Whether two signal masks block exactly the same signals.
+fn same_sigmask(left: &libc::sigset_t, right: &libc::sigset_t) -> bool {
+    (1..=HIGHEST_SIGNAL).all(|signal| {
+        // SAFETY: `sigismember` only reads the set.
+        unsafe { libc::sigismember(left, signal) == libc::sigismember(right, signal) }
+    })
+}
+
 #[test]
 fn captures_stdout_through_c2pwrite_and_reaps_the_child() {
     let output = Pipe::new();
@@ -351,6 +368,101 @@ fn exec_failure_is_reported_through_the_error_pipe() {
         format!("OSError:{:x}:", libc::ENOENT).into_bytes()
     );
     assert_eq!(status, 255);
+}
+
+/// With no `preexec_fn`, uid, gid or extra groups the spawn takes the `vfork`
+/// path. A missing bare executable (no slash, so the child's `execv` also
+/// searches `PATH`) must still be reported through the errpipe protocol
+/// unchanged; `subprocess.py` turns `errno` + empty message into a
+/// `FileNotFoundError` naming the bare executable.
+#[test]
+fn vfork_path_reports_a_missing_bare_executable_as_enoent() {
+    let errpipe = Pipe::new();
+    let missing = "hydro-posixsubprocess-vfork-missing";
+    let args = spawn_args(
+        &[missing],
+        &[missing],
+        NONE,
+        NONE,
+        -1,
+        (errpipe.read, errpipe.write),
+        &[],
+    );
+    let pid = launch(&args);
+    errpipe.close_write();
+
+    let child_error = read_all(errpipe.read);
+    errpipe.close_read();
+    let status = wait_child(pid);
+
+    assert_eq!(
+        child_error,
+        format!("OSError:{:x}:", libc::ENOENT).into_bytes()
+    );
+    assert_eq!(status, 255);
+}
+
+/// A simple successful spawn through the `vfork` path runs to completion and
+/// leaves the calling thread's signal mask exactly as it found it (the parent
+/// blocks every signal around `vfork` and must restore the old mask).
+#[test]
+fn vfork_path_spawns_a_command_and_restores_the_parent_signal_mask() {
+    let errpipe = Pipe::new();
+    let args = spawn_args(
+        &["/bin/true"],
+        &["/bin/true"],
+        NONE,
+        NONE,
+        -1,
+        (errpipe.read, errpipe.write),
+        &[],
+    );
+    let before = current_sigmask();
+    let pid = launch(&args);
+    let after = current_sigmask();
+    errpipe.close_write();
+
+    let child_error = read_all(errpipe.read);
+    errpipe.close_read();
+
+    assert_eq!(wait_child(pid), 0);
+    assert!(child_error.is_empty(), "{child_error:?}");
+    assert!(
+        same_sigmask(&before, &after),
+        "fork_exec must restore the calling thread's signal mask after vfork"
+    );
+}
+
+/// The `vfork` child resets caught dispositions but leaves ignored ones
+/// ignored, which `execve` preserves. If the ignored SIGUSR2 were reset the
+/// exec'd shell would die from the self-signal instead of exiting 0.
+#[test]
+fn vfork_child_preserves_ignored_signals_across_exec() {
+    let ignored = IgnoredSignal::ignore(libc::SIGUSR2);
+    let errpipe = Pipe::new();
+    let args = spawn_args(
+        &["/bin/sh", "-c", "kill -s USR2 $$"],
+        &["/bin/sh"],
+        NONE,
+        NONE,
+        -1,
+        (errpipe.read, errpipe.write),
+        &[],
+    );
+    let pid = launch(&args);
+    errpipe.close_write();
+
+    let child_error = read_all(errpipe.read);
+    errpipe.close_read();
+    let status = wait_child_status(pid);
+    drop(ignored);
+
+    assert!(child_error.is_empty(), "{child_error:?}");
+    assert!(
+        libc::WIFEXITED(status),
+        "the ignored signal must stay ignored; status {status:#x}"
+    );
+    assert_eq!(libc::WEXITSTATUS(status), 0);
 }
 
 #[test]
@@ -1223,6 +1335,18 @@ fn launcher_translation_accepts_cpython_interpreter_invocations() {
         ]
     );
 
+    // A bare `-c` invocation keeps the same launcher and code.
+    let argv = cstrings(&["/exe", "-c", "x"]);
+    let translated = translate_python_launcher_argv(&argv).expect("bare -c form");
+    let words: Vec<Vec<u8>> = translated
+        .iter()
+        .map(|item| item.as_bytes().to_vec())
+        .collect();
+    assert_eq!(
+        words,
+        vec![b"/exe".to_vec(), b"-c".to_vec(), b"x".to_vec()]
+    );
+
     // Native `tea` subcommands, unsupported CPython modes and a bare launcher
     // stay untouched so the CLI reports its own usage error.
     let native = cstrings(&["/exe", "infuse", "missing.py"]);
@@ -1234,4 +1358,37 @@ fn launcher_translation_accepts_cpython_interpreter_invocations() {
     assert!(translate_python_launcher_argv(&unknown).is_none());
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn jit_launcher_detection_accepts_a_c_process_without_a_jit_source() {
+    // `run`/`infuse` registers a JIT source; `tea -c` is recognised by its
+    // program name instead, so nested `Popen` calls from `-c` code translate.
+    assert!(is_jit_launcher_process(true, None));
+    assert!(is_jit_launcher_process(true, Some("infuse")));
+    assert!(is_jit_launcher_process(false, Some("-c")));
+    assert!(!is_jit_launcher_process(false, None));
+    assert!(!is_jit_launcher_process(false, Some("infuse")));
+    assert!(!is_jit_launcher_process(false, Some("/usr/bin/python3")));
+}
+
+#[test]
+fn fork_failure_maps_errno_to_the_os_error_subclass() {
+    exc::init();
+    let error = fork_failure_value(libc::EAGAIN, "Resource temporarily unavailable");
+    let keep = crate::heap::root_values(&[error]);
+    assert_eq!(
+        value::exception_data(error).expect("OSError payload").tag,
+        exc::BLOCKING_IO_ERROR
+    );
+    assert_eq!(value::type_name(error), "BlockingIOError");
+    assert_eq!(
+        value::as_integer(exc::exception_attr(error, "errno").expect("errno")),
+        Some(i64::from(libc::EAGAIN))
+    );
+    assert_eq!(
+        value::to_string(error),
+        format!("[Errno {}] Resource temporarily unavailable", libc::EAGAIN)
+    );
+    crate::heap::release_roots(keep);
 }

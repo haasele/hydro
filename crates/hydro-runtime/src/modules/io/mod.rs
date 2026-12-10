@@ -1720,11 +1720,8 @@ fn file_io_new_fd(args: &[i64]) -> i64 {
         binary: true,
         plus: parsed.plus,
     };
-    let opened = open_fd_file(fd, owned, &mode, value::FileEncoding::Utf8);
-    if let Some(file) = value::as_file(opened) {
-        file.set_class(value::FileClass::FileIO);
-    }
-    opened
+    // FileIO is raw, so ask `open_fd_file` for the unbuffered binary form.
+    open_fd_file(fd, owned, &mode, value::FileEncoding::Utf8, 0)
 }
 
 #[cfg(not(unix))]
@@ -2543,12 +2540,14 @@ fn text_io_wrapper_method(method: &str, args: &[i64]) -> i64 {
 ///
 /// Both the path and the descriptor forms share CPython's mode grammar:
 /// binary mode rejects every text-only argument, and text mode validates
-/// `buffering`, `encoding`, `errors` and `newline`. The resolved encoding is
-/// returned so the opening step starts no stream for an unknown codec, along
-/// with the original mode text used to build `invalid mode` errors.
+/// `encoding`, `errors` and `newline`. `buffering` accepts `None` or an
+/// integer in both modes; an unbuffered text stream is rejected like CPython.
+/// The resolved encoding is returned so the opening step starts no stream for
+/// an unknown codec, along with the original mode text used to build
+/// `invalid mode` errors and the resolved buffering size (`-1` when unset).
 fn parse_open_mode_and_encoding(
     args: &[i64],
-) -> Result<(OpenMode, value::FileEncoding, String), i64> {
+) -> Result<(OpenMode, value::FileEncoding, String, i64), i64> {
     let mode_text = match args.get(1).copied() {
         None | Some(NONE) => "r".to_string(),
         Some(mode) => match value::as_str(mode) {
@@ -2568,6 +2567,30 @@ fn parse_open_mode_and_encoding(
         Ok(mode) => mode,
         Err(message) => return Err(exc::raise_with_message(VALUE_ERROR, &message)),
     };
+
+    // Slot 2 is `buffering`; an integer (or `None`, the runtime's default
+    // buffering) is accepted in both modes.
+    let buffering = match args.get(2).copied() {
+        None | Some(NONE) => -1,
+        Some(arg) => match value::as_integer(arg) {
+            Some(buffering) => buffering,
+            None => {
+                return Err(exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "open() argument 'buffering' must be an integer, not {}",
+                        value::type_name(arg)
+                    ),
+                ))
+            }
+        },
+    };
+    if !mode.binary && buffering == 0 {
+        return Err(exc::raise_with_message(
+            VALUE_ERROR,
+            "can't have unbuffered text I/O",
+        ));
+    }
 
     // Text mode defaults to UTF-8; an explicit name is resolved before the
     // stream is opened so an unknown codec leaves no descriptor behind.
@@ -2593,19 +2616,6 @@ fn parse_open_mode_and_encoding(
             }
         }
     } else {
-        // Slot 2 is `buffering`; an integer (or `None`) is accepted and the
-        // runtime's own buffering is used.
-        if let Some(arg) = args.get(2).copied() {
-            if arg != NONE && value::as_integer(arg).is_none() {
-                return Err(exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!(
-                        "open() argument 'buffering' must be an integer, not {}",
-                        value::type_name(arg)
-                    ),
-                ));
-            }
-        }
         // Slot 3 is `encoding`; the name is resolved before the stream is
         // opened, so an unknown codec raises `LookupError` without creating
         // or truncating anything.
@@ -2647,7 +2657,7 @@ fn parse_open_mode_and_encoding(
             }
         }
     }
-    Ok((mode, file_encoding, mode_text))
+    Ok((mode, file_encoding, mode_text, buffering))
 }
 
 /// Converts an integer file-descriptor argument the way CPython does.
@@ -2689,7 +2699,7 @@ fn io_open_fd(args: &[i64]) -> i64 {
         Ok(fd) => fd,
         Err(raised) => return raised,
     };
-    let (mode, file_encoding, _) = match parse_open_mode_and_encoding(args) {
+    let (mode, file_encoding, _, buffering) = match parse_open_mode_and_encoding(args) {
         Ok(parsed) => parsed,
         Err(raised) => return raised,
     };
@@ -2712,7 +2722,7 @@ fn io_open_fd(args: &[i64]) -> i64 {
         }
         duplicated
     };
-    open_fd_file(fd, owned, &mode, file_encoding)
+    open_fd_file(fd, owned, &mode, file_encoding, buffering)
 }
 
 #[cfg(not(unix))]
@@ -2726,22 +2736,44 @@ fn io_open_fd(_args: &[i64]) -> i64 {
 /// Calls the fd-backed file constructor matching `mode`.
 ///
 /// `name` is the caller's original descriptor, used only for the object's
-/// `name` attribute; `owned` is the descriptor the stream may close.
+/// `name` attribute; `owned` is the descriptor the stream may close. A binary
+/// stream with `buffering == 0` is raw (`io.FileIO`): a read stream gets a
+/// `FileBody::Raw` that reads the descriptor directly so no bytes are read
+/// ahead, and a write stream keeps its direct-syscall body with the raw class.
+/// Every other mode keeps the constructor's buffered (or text) class and
+/// `BufReader` form.
 #[cfg(unix)]
 fn open_fd_file(
     name: i32,
     owned: libc::c_int,
     mode: &OpenMode,
     encoding: value::FileEncoding,
+    buffering: i64,
 ) -> i64 {
     let path = name.to_string();
-    match (mode.base, mode.plus) {
-        ('r', false) => value::file_new_fd_read(path, owned, mode.base, mode.binary, encoding),
+    let buffered = !(mode.binary && buffering == 0);
+    let opened = match (mode.base, mode.plus) {
+        ('r', false) => {
+            return value::file_new_fd_read(
+                path,
+                owned,
+                mode.base,
+                mode.binary,
+                encoding,
+                buffered,
+            )
+        }
         (_, true) => {
             value::file_new_fd_read_write(path, owned, mode.base, mode.binary, encoding)
         }
         _ => value::file_new_fd_write(path, owned, mode.base, mode.binary, encoding),
+    };
+    if !buffered {
+        if let Some(file) = value::as_file(opened) {
+            file.set_class(value::FileClass::FileIO);
+        }
     }
+    opened
 }
 
 pub(crate) fn io_open(args: &[i64]) -> i64 {
@@ -2767,10 +2799,11 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
     };
     let path = path_os.to_string_lossy().into_owned();
 
-    let (mode, file_encoding, mode_text) = match parse_open_mode_and_encoding(args) {
-        Ok(parsed) => parsed,
-        Err(raised) => return raised,
-    };
+    let (mode, file_encoding, mode_text, buffering) =
+        match parse_open_mode_and_encoding(args) {
+            Ok(parsed) => parsed,
+            Err(raised) => return raised,
+        };
     // For a path, `closefd=False` is meaningless: the runtime owns the handle
     // it opened. CPython rejects it rather than silently ignoring it.
     if let Some(&closefd) = args.get(6) {
@@ -2779,7 +2812,7 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
         }
     }
 
-    match (mode.base, mode.binary, mode.plus) {
+    let opened = match (mode.base, mode.binary, mode.plus) {
         ('r', binary, false) => match std::fs::read(&path) {
             Ok(content) if binary => value::file_new_read_bytes(path, content),
             Ok(content) => value::file_new_read_encoded(path, content, file_encoding),
@@ -2834,7 +2867,15 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
                 Err(error) => os_failure(&path, &error),
             }
         }
+    };
+    // An unbuffered binary stream is the raw `io.FileIO`, exactly like
+    // `io.open(fd, 'wb', 0)` for a descriptor.
+    if mode.binary && buffering == 0 {
+        if let Some(file) = value::as_file(opened) {
+            file.set_class(value::FileClass::FileIO);
+        }
     }
+    opened
 }
 
 /// Raises `OSError` for a failed `open`, naming the path.

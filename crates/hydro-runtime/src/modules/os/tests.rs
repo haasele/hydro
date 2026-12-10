@@ -187,15 +187,18 @@ use crate::modules::helpers::test_support::*;
             .iter()
             .any(|entry| value::as_bytes(*entry) == Some(&b"alpha.txt"[..])));
 
-        // A missing directory reports OSError with the directory in the
-        // message.
+        // A missing directory reports FileNotFoundError with the directory in
+        // the message.
         let missing = root.join("does-not-exist");
         exc::init();
         assert_eq!(
             call("os", "listdir", &[string(&missing.to_string_lossy())]),
             NONE
         );
-        assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::FILE_NOT_FOUND_ERROR as i64
+        );
         let missing_text = missing.to_string_lossy().into_owned();
         assert!(message().contains(missing_text.as_str()), "{}", message());
 
@@ -744,7 +747,10 @@ use crate::modules::helpers::test_support::*;
             ),
             NONE
         );
-        assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::FILE_EXISTS_ERROR as i64
+        );
         assert!(message().contains("[Errno 17]"), "{}", message());
         exc::clear();
 
@@ -872,7 +878,10 @@ use crate::modules::helpers::test_support::*;
             ),
             NONE
         );
-        assert_eq!(exc::pending_tag(), crate::exc::OS_ERROR as i64);
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::FILE_NOT_FOUND_ERROR as i64
+        );
         let text = message();
         assert!(text.starts_with("open: [Errno 2]"), "{text}");
 
@@ -1267,6 +1276,103 @@ use crate::modules::helpers::test_support::*;
         );
     }
 
+    /// Builds an instance whose `__fspath__` returns the value bound to its
+    /// `_path` attribute, the way a user path-like class would.
+    #[cfg(unix)]
+    fn path_like_instance(path: i64) -> i64 {
+        let class = value::class_new(
+            "HydroPathLike".to_string(),
+            NONE,
+            vec![(
+                "__fspath__".to_string(),
+                value::attribute_getter_new(vec!["_path".to_string()]),
+            )],
+        );
+        let instance = value::instance_new(class);
+        value::instance_setattr(instance, "_path".to_string(), path);
+        instance
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_fspath_resolves_path_like_instances_for_os_path_functions() {
+        exc::init();
+        let path = path_like_instance(string("/a/b"));
+        assert_eq!(value::as_str(call("os", "fspath", &[path])), Some("/a/b"));
+        assert_eq!(
+            value::as_str(call("os.path", "dirname", &[path])),
+            Some("/a")
+        );
+        assert_eq!(
+            value::as_str(call("os.path", "basename", &[path])),
+            Some("b")
+        );
+        let split = call("os.path", "split", &[path]);
+        let items = value::as_tuple(split).expect("split tuple");
+        assert_eq!(value::as_str(items[0]), Some("/a"));
+        assert_eq!(value::as_str(items[1]), Some("b"));
+        assert_eq!(call("os.path", "isabs", &[path]), TRUE);
+        assert_eq!(
+            value::as_str(call("os.path", "join", &[path, string("c")])),
+            Some("/a/b/c")
+        );
+        assert_eq!(
+            value::as_str(call("os.path", "abspath", &[path])),
+            Some("/a/b")
+        );
+        assert_eq!(
+            value::as_str(call("os.path", "normpath", &[path])),
+            Some("/a/b")
+        );
+        assert_eq!(
+            value::as_bytes(call("os", "fsencode", &[path])),
+            Some(&b"/a/b"[..])
+        );
+        assert!(!exc::pending(), "{}", message());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_path_functions_keep_bytes_returned_by_fspath() {
+        exc::init();
+        let path = path_like_instance(value::bytes_new(b"/a/b".to_vec()));
+        assert_eq!(
+            value::as_bytes(call("os.path", "dirname", &[path])),
+            Some(&b"/a"[..])
+        );
+        assert_eq!(
+            value::as_bytes(call("os.path", "basename", &[path])),
+            Some(&b"b"[..])
+        );
+        let split = call("os.path", "split", &[path]);
+        let items = value::as_tuple(split).expect("split tuple");
+        assert_eq!(value::as_bytes(items[0]), Some(&b"/a"[..]));
+        assert_eq!(value::as_bytes(items[1]), Some(&b"b"[..]));
+        assert_eq!(call("os.path", "isabs", &[path]), TRUE);
+        assert_eq!(
+            value::as_bytes(call(
+                "os.path",
+                "join",
+                &[path, value::bytes_new(b"c".to_vec())]
+            )),
+            Some(&b"/a/b/c"[..])
+        );
+        assert!(!exc::pending(), "{}", message());
+    }
+
+    #[test]
+    fn os_path_functions_reject_instances_without_fspath() {
+        exc::init();
+        let class = value::class_new("NotPathLike".to_string(), NONE, Vec::new());
+        let instance = value::instance_new(class);
+        assert_eq!(call("os.path", "dirname", &[instance]), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "dirname() argument must be a path string, not instance"
+        );
+    }
+
     #[test]
     fn os_process_filesystem_and_descriptor_primitives() {
         exc::init();
@@ -1618,7 +1724,10 @@ use crate::modules::helpers::test_support::*;
         exc::init();
         let path = "/_this/pa.th/does/not/exist";
         assert_eq!(call("os", "chdir", &[string(path)]), NONE);
-        assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::FILE_NOT_FOUND_ERROR as i64
+        );
         let failure = exc::pending_value();
         assert_eq!(
             value::as_integer(exc::exception_attr(failure, "errno").expect("errno")),
@@ -1650,7 +1759,10 @@ use crate::modules::helpers::test_support::*;
         assert_eq!(call("os", "unlink", &[argument]), NONE);
         assert!(!path.exists());
         assert_eq!(call("os", "remove", &[argument]), NONE);
-        assert_eq!(exc::pending_tag(), exc::OS_ERROR as i64);
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::FILE_NOT_FOUND_ERROR as i64
+        );
         exc::clear();
         // A non-None dir_fd has no descriptor-relative form here.
         assert_eq!(call("os", "unlink", &[argument, int(1)]), NONE);
@@ -1805,6 +1917,46 @@ use crate::modules::helpers::test_support::*;
             crate::exc::CHILD_PROCESS_ERROR as i64
         );
         assert_eq!(message(), "[Errno 10] No child processes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_posix_spawn_validates_the_environment() {
+        let spawn = |env: i64| {
+            exc::init();
+            let argv = value::list_new(vec![string("true")]);
+            call("os", "posix_spawn", &[string("/bin/true"), argv, env])
+        };
+
+        // A name containing `=` would smuggle a second separator into the
+        // entry; `parse_envlist` rejects it before any process is created.
+        let env = value::dict_new(vec![(string("A=B"), string("x"))]);
+        assert_eq!(spawn(env), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "illegal environment variable name");
+
+        let env = value::dict_new(vec![(value::bytes_new(b"A\0B".to_vec()), string("x"))]);
+        assert_eq!(spawn(env), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "embedded null byte");
+
+        let env = value::dict_new(vec![(string("A"), value::bytes_new(b"x\0y".to_vec()))]);
+        assert_eq!(spawn(env), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "embedded null byte");
+
+        // `=` in the value is data, not a separator, and the pair is passed
+        // through to the child.
+        exc::init();
+        let env = value::dict_new(vec![(string("A"), string("x=y"))]);
+        let pid = as_int(spawn(env));
+        assert!(!exc::pending(), "{}", message());
+        let mut status: libc::c_int = 0;
+        // SAFETY: `pid` names the child and `status` is writable.
+        let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        assert_eq!(waited, pid as libc::pid_t);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
     }
 
     #[cfg(unix)]
