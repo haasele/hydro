@@ -191,14 +191,23 @@ def run_guards(repo_root: Path, base: str, task: Task) -> list[dict]:
                 )
                 break
     changes = collect_changes(repo_root, base)
-    violations.extend(check_skip_markers(changes))
+    # Vendored upstream code is copied verbatim: its skip markers are not
+    # ours, and its files do not count towards max_files.
+    vendored = task.vendored_paths
+    own_changes = {
+        path: lines
+        for path, lines in changes.items()
+        if not any(is_under(path, prefix) for prefix in vendored)
+    }
+    violations.extend(check_skip_markers(own_changes))
     violations.extend(check_deleted_tests(changes))
-    if len(files) > task.max_files:
+    counted = [path for path in files if not any(is_under(path, prefix) for prefix in vendored)]
+    if len(counted) > task.max_files:
         violations.append(
             {
                 "rule": RULE_MAX_FILES,
                 "path": "",
-                "detail": f"{len(files)} changed files exceed max_files={task.max_files}",
+                "detail": f"{len(counted)} changed files exceed max_files={task.max_files}",
             }
         )
     return violations
