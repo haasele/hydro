@@ -46,6 +46,7 @@ use specs::function_spec;
 
 use hydro_ir::{MethodKind, ParamKind};
 
+use crate::container;
 use crate::core::globals;
 use crate::exc::{self, ATTRIBUTE_ERROR, NOT_IMPLEMENTED_ERROR, TYPE_ERROR};
 use crate::heap;
@@ -81,7 +82,6 @@ const CLASSES: &[&str] = &[
     "CoroutineType",
     "EllipsisType",
     "GeneratorType",
-    "GenericAlias",
     "GetSetDescriptorType",
     "LambdaType",
     "MappingProxyType",
@@ -116,6 +116,9 @@ pub(crate) fn constant(name: &str) -> i64 {
         // `super().__init__(name)`.
         "ModuleType" => module_type_class(),
         "NoneType" => value::type_class(NONE),
+        // `types.GenericAlias` is the class every parameterized alias is an
+        // instance of; CPython serves it from the `typing` machinery.
+        "GenericAlias" => crate::modules::typing::generic_alias_class_value(),
         "EllipsisType" => value::type_class(crate::modules::builtins::constant("Ellipsis")),
         "NotImplementedType" => value::type_class(value::NOT_IMPLEMENTED),
         _ if CLASSES.contains(&name) => value::class_new(name.to_string(), NONE, Vec::new()),
@@ -599,28 +602,483 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) 
     new_dynamic_class_attribute(fget, fset, fdel, doc)
 }
 
-/// `types.coroutine(func)`: marks a generator function as an *iterable
-/// coroutine* and returns it.
+/// `types.coroutine(func)`: convert a generator-like function into a coroutine
+/// function.
 ///
-/// CPython rewrites the function's code flags (`CO_ITERABLE_COROUTINE`).
-/// Hydro has no code objects, so the equivalent state is the runtime's
-/// coroutine-function marker — the same one `inspect.markcoroutinefunction`
-/// installs, which makes `inspect.iscoroutinefunction(func)` report `True`.
-/// The decorated value is the original function, as in CPython.
-///
-/// A callable that cannot carry function metadata (a native/builtin function)
-/// is returned unchanged instead of failing the decoration: CPython wraps such
-/// a callable in a generator adapter, and a pass-through is the behaviour the
-/// runtime can honour without a code object.
+/// A native coroutine function and a generator function keep their identity,
+/// like CPython (which only rewrites the generator's code flags). Any other
+/// callable is wrapped by a [`coroutine_decorator_class`] instance so a
+/// generator-like *result* becomes a `types._GeneratorWrapper`, exactly the
+/// vendored `Lib/types.py` adapter CPython uses for Cython-style generators.
 fn coroutine_decorator(func: i64) -> i64 {
     if !value::truthy(crate::builtins::callable(func)) {
         return exc::raise_with_message(TYPE_ERROR, "types.coroutine() expects a callable");
     }
-    crate::modules::inspect::mark_coroutine_function(func);
+    for predicate in ["iscoroutinefunction", "isgeneratorfunction"] {
+        let result = crate::modules::inspect::call(predicate, &[func]);
+        if exc::pending() {
+            exc::clear();
+            continue;
+        }
+        if value::truthy(result) {
+            crate::modules::inspect::mark_coroutine_function(func);
+            if exc::pending() {
+                exc::clear();
+            }
+            return func;
+        }
+    }
+    let instance = value::instance_new(coroutine_decorator_class());
+    let roots = heap::root_values(&[instance, func]);
+    value::instance_setattr(instance, "__wrapped__".to_string(), func);
+    heap::release_roots(roots);
+    instance
+}
+
+/// The cached `types._CoroutineDecorator` class: a callable that forwards to
+/// the decorated function and adapts a generator-like result.
+fn coroutine_decorator_class() -> i64 {
+    if let Some(cached) = globals::registry_get("types._CoroutineDecorator") {
+        return cached;
+    }
+    let init = value::native_function_new("types", "_coroutine_decorator_init", usize::MAX);
+    value::function_set_signature(
+        init,
+        vec![
+            self_parameter(),
+            value::ParamMeta {
+                name: "func".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+        ],
+    );
+    value::function_set_full_entry(init, coroutine_decorator_init as *const () as usize);
+    let call = value::native_function_new("types", "_coroutine_decorator_call", usize::MAX);
+    value::function_set_signature(
+        call,
+        vec![
+            self_parameter(),
+            value::ParamMeta {
+                name: "args".to_string(),
+                kind: ParamKind::VarArg,
+                default: None,
+            },
+            value::ParamMeta {
+                name: "kwargs".to_string(),
+                kind: ParamKind::KwArg,
+                default: Some(NONE),
+            },
+        ],
+    );
+    value::function_set_full_entry(call, coroutine_decorator_call as *const () as usize);
+    let class = value::class_new(
+        "_CoroutineDecorator".to_string(),
+        NONE,
+        vec![
+            ("__init__".to_string(), init),
+            ("__call__".to_string(), call),
+        ],
+    );
+    globals::registry_set("types._CoroutineDecorator", class);
+    class
+}
+
+fn self_parameter() -> value::ParamMeta {
+    value::ParamMeta {
+        name: "self".to_string(),
+        kind: ParamKind::Positional,
+        default: None,
+    }
+}
+
+extern "C" fn coroutine_decorator_init(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self` then `func`.
+    let instance = unsafe { *argv };
+    let func = unsafe { *argv.add(1) };
+    let roots = heap::root_values(&[instance, func]);
+    value::instance_setattr(instance, "__wrapped__".to_string(), func);
+    heap::release_roots(roots);
+    NONE
+}
+
+extern "C" fn coroutine_decorator_call(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`, the `*args` list and the `**kwargs`
+    // dict.
+    let instance = unsafe { *argv };
+    let args = unsafe { *argv.add(1) };
+    let kwargs = unsafe { *argv.add(2) };
+    let Some(func) = value::instance_attr(instance, "__wrapped__") else {
+        return exc::raise_with_message(TYPE_ERROR, "coroutine decorator has no target");
+    };
+    let roots = heap::root_values(&[instance, func, args, kwargs]);
+    let positional = value::as_list(args).map(|items| items.to_vec()).unwrap_or_default();
+    let mut pairs: Vec<i64> = Vec::new();
+    if let Some(mapping) = value::as_dict(kwargs) {
+        for (key, item) in mapping.iter() {
+            pairs.push(*key);
+            pairs.push(*item);
+        }
+    }
+    let pair_roots = heap::root_values(&pairs);
+    let result = if pairs.is_empty() {
+        crate::builtins::call(func, positional.len(), positional.as_ptr())
+    } else {
+        crate::builtins::call_kw(
+            func,
+            positional.len(),
+            positional.as_ptr(),
+            pairs.len() / 2,
+            pairs.as_ptr(),
+        )
+    };
+    heap::release_roots(pair_roots);
     if exc::pending() {
+        heap::release_roots(roots);
+        return result;
+    }
+    let wrapped = coroutine_wrap_result(result);
+    heap::release_roots(roots);
+    wrapped
+}
+
+/// Adapts a generator-like call result to a `types._GeneratorWrapper`.
+///
+/// A native coroutine, a `_GeneratorWrapper` (already decorated), an object
+/// implementing `__await__` (a duck coroutine), and a generator already marked
+/// `CO_ITERABLE_COROUTINE` pass through unchanged; a duck generator is wrapped.
+fn coroutine_wrap_result(result: i64) -> i64 {
+    let roots = heap::root_values(&[result]);
+    let name = value::instance_class_name(result);
+    if matches!(name, Some("_GeneratorWrapper" | "coroutine" | "Coroutine")) {
+        heap::release_roots(roots);
+        return result;
+    }
+    if try_getattr(result, "__await__").is_some() {
+        heap::release_roots(roots);
+        return result;
+    }
+    let is_generator_like = ["send", "throw", "close", "iter", "next"]
+        .iter()
+        .all(|name| try_getattr(result, &delegation_name(name)).is_some());
+    // A plain generator object is wrapped unless it already carries the
+    // iterable-coroutine flag.
+    let already_iterable_coroutine = name == Some("generator")
+        && generator_is_iterable_coroutine(result);
+    let wrapped = if is_generator_like && !already_iterable_coroutine {
+        generator_wrapper_new(result)
+    } else {
+        result
+    };
+    heap::release_roots(roots);
+    wrapped
+}
+
+fn delegation_name(name: &str) -> String {
+    match name {
+        "iter" => "__iter__".to_string(),
+        "next" => "__next__".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// `co_flags & CO_ITERABLE_COROUTINE (0x100)` for a generator's `gi_code`.
+fn generator_is_iterable_coroutine(generator: i64) -> bool {
+    let Some(code) = try_getattr(generator, "gi_code") else {
+        return false;
+    };
+    let Some(flags) = try_getattr(code, "co_flags") else {
+        return false;
+    };
+    value::as_integer(flags).is_some_and(|flags| flags & 0x100 != 0)
+}
+
+/// Reads `obj.name` without leaking a pending `AttributeError`.
+fn try_getattr(obj: i64, name: &str) -> Option<i64> {
+    let roots = heap::root_values(&[obj]);
+    let result = methods::getattr(obj, name.as_ptr(), name.len());
+    let found = !exc::pending();
+    if !found {
         exc::clear();
     }
-    func
+    heap::release_roots(roots);
+    found.then_some(result)
+}
+
+/// `types._GeneratorWrapper(gen)`: the vendored `Lib/types.py` adapter around a
+/// generator-like object.
+fn generator_wrapper_new(gen: i64) -> i64 {
+    let instance = value::instance_new(generator_wrapper_class());
+    let roots = heap::root_values(&[instance, gen]);
+    value::instance_setattr(instance, "__wrapped".to_string(), gen);
+    let is_generator = value::instance_class_name(gen) == Some("generator");
+    value::instance_setattr(
+        instance,
+        "__isgen".to_string(),
+        value::bool_value(is_generator),
+    );
+    for attribute in ["__name__", "__qualname__"] {
+        let found = try_getattr(gen, attribute).unwrap_or(NONE);
+        let found_roots = heap::root_values(&[found]);
+        value::instance_setattr(instance, attribute.to_string(), found);
+        heap::release_roots(found_roots);
+    }
+    heap::release_roots(roots);
+    instance
+}
+
+/// The cached `types._GeneratorWrapper` class.
+fn generator_wrapper_class() -> i64 {
+    if let Some(cached) = globals::registry_get("types._GeneratorWrapper") {
+        return cached;
+    }
+    let init = value::native_function_new("types", "_generator_wrapper_init", usize::MAX);
+    value::function_set_signature(
+        init,
+        vec![
+            self_parameter(),
+            value::ParamMeta {
+                name: "gen".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+        ],
+    );
+    value::function_set_full_entry(init, generator_wrapper_init as *const () as usize);
+    let mut methods: Vec<(String, i64)> = vec![
+        ("__init__".to_string(), init),
+        (
+            "__repr__".to_string(),
+            wrapper_method(
+                "_generator_wrapper_repr",
+                &["self"],
+                generator_wrapper_repr as *const () as usize,
+            ),
+        ),
+        (
+            "__str__".to_string(),
+            wrapper_method(
+                "_generator_wrapper_str",
+                &["self"],
+                generator_wrapper_repr as *const () as usize,
+            ),
+        ),
+        (
+            "send".to_string(),
+            wrapper_method(
+                "_generator_wrapper_send",
+                &["self", "val"],
+                generator_wrapper_send as *const () as usize,
+            ),
+        ),
+        (
+            "close".to_string(),
+            wrapper_method(
+                "_generator_wrapper_close",
+                &["self"],
+                generator_wrapper_close as *const () as usize,
+            ),
+        ),
+        (
+            "__next__".to_string(),
+            wrapper_method(
+                "_generator_wrapper_next",
+                &["self"],
+                generator_wrapper_next as *const () as usize,
+            ),
+        ),
+        (
+            "__iter__".to_string(),
+            wrapper_method(
+                "_generator_wrapper_iter",
+                &["self"],
+                generator_wrapper_iter as *const () as usize,
+            ),
+        ),
+        (
+            "__await__".to_string(),
+            wrapper_method(
+                "_generator_wrapper_await",
+                &["self"],
+                generator_wrapper_iter as *const () as usize,
+            ),
+        ),
+        (
+            "__getattr__".to_string(),
+            wrapper_method(
+                "_generator_wrapper_getattr",
+                &["self", "name"],
+                generator_wrapper_getattr as *const () as usize,
+            ),
+        ),
+    ];
+    // `throw` accepts optional exception details, so it carries a `*rest`
+    // parameter the fixed helper above cannot express.
+    let throw = value::native_function_new("types", "_generator_wrapper_throw", usize::MAX);
+    value::function_set_signature(
+        throw,
+        vec![
+            self_parameter(),
+            value::ParamMeta {
+                name: "tp".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            value::ParamMeta {
+                name: "rest".to_string(),
+                kind: ParamKind::VarArg,
+                default: None,
+            },
+        ],
+    );
+    value::function_set_full_entry(throw, generator_wrapper_throw as *const () as usize);
+    methods.push(("throw".to_string(), throw));
+    let class = value::class_new("_GeneratorWrapper".to_string(), NONE, methods);
+    globals::registry_set("types._GeneratorWrapper", class);
+    class
+}
+
+fn wrapper_method(name: &'static str, params: &[&str], entry: usize) -> i64 {
+    let signature = params
+        .iter()
+        .map(|parameter| value::ParamMeta {
+            name: (*parameter).to_string(),
+            kind: ParamKind::Positional,
+            default: None,
+        })
+        .collect();
+    let function = value::native_function_new("types", name, usize::MAX);
+    value::function_set_signature(function, signature);
+    value::function_set_full_entry(function, entry);
+    function
+}
+
+fn wrapper_target(instance: i64) -> Option<i64> {
+    value::instance_attr(instance, "__wrapped")
+}
+
+fn wrapper_forward(instance: i64, method: &str, args: &[i64]) -> i64 {
+    let Some(target) = wrapper_target(instance) else {
+        return exc::raise_with_message(TYPE_ERROR, "_GeneratorWrapper has no target");
+    };
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push(target);
+    full.extend_from_slice(args);
+    let roots = heap::root_values(&full);
+    let result = methods::call(
+        target,
+        method.as_ptr(),
+        method.len(),
+        args.len(),
+        args.as_ptr(),
+    );
+    heap::release_roots(roots);
+    result
+}
+
+extern "C" fn generator_wrapper_init(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self` then `gen`.
+    let instance = unsafe { *argv };
+    let gen = unsafe { *argv.add(1) };
+    let roots = heap::root_values(&[instance, gen]);
+    value::instance_setattr(instance, "__wrapped".to_string(), gen);
+    let is_generator = value::instance_class_name(gen) == Some("generator");
+    value::instance_setattr(
+        instance,
+        "__isgen".to_string(),
+        value::bool_value(is_generator),
+    );
+    let name = try_getattr(gen, "__name__").unwrap_or(NONE);
+    let name_roots = heap::root_values(&[name]);
+    value::instance_setattr(instance, "__name__".to_string(), name);
+    heap::release_roots(name_roots);
+    let qualname = try_getattr(gen, "__qualname__").unwrap_or(NONE);
+    let qualname_roots = heap::root_values(&[qualname]);
+    value::instance_setattr(instance, "__qualname__".to_string(), qualname);
+    heap::release_roots(qualname_roots);
+    heap::release_roots(roots);
+    NONE
+}
+
+extern "C" fn generator_wrapper_repr(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`.
+    let _ = unsafe { *argv };
+    value::str_alloc("<types._GeneratorWrapper object>".to_string())
+}
+
+extern "C" fn generator_wrapper_send(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self` then `val`.
+    let instance = unsafe { *argv };
+    let val = unsafe { *argv.add(1) };
+    let roots = heap::root_values(&[instance, val]);
+    let result = wrapper_forward(instance, "send", &[val]);
+    heap::release_roots(roots);
+    result
+}
+
+extern "C" fn generator_wrapper_throw(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`, `tp` and the `*rest` list.
+    let instance = unsafe { *argv };
+    let tp = unsafe { *argv.add(1) };
+    let rest = unsafe { *argv.add(2) };
+    let Some(rest) = value::as_list(rest)
+        .or_else(|| value::as_tuple(rest))
+    else {
+        return exc::raise_with_message(TYPE_ERROR, "throw() rest must be a sequence");
+    };
+    let mut args = Vec::with_capacity(rest.len() + 1);
+    args.push(tp);
+    args.extend_from_slice(rest);
+    let roots = heap::root_values(&args);
+    let result = wrapper_forward(instance, "throw", &args);
+    heap::release_roots(roots);
+    result
+}
+
+extern "C" fn generator_wrapper_close(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`.
+    let instance = unsafe { *argv };
+    let roots = heap::root_values(&[instance]);
+    let result = wrapper_forward(instance, "close", &[]);
+    heap::release_roots(roots);
+    result
+}
+
+extern "C" fn generator_wrapper_next(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`.
+    let instance = unsafe { *argv };
+    let roots = heap::root_values(&[instance]);
+    let result = wrapper_forward(instance, "__next__", &[]);
+    heap::release_roots(roots);
+    result
+}
+
+extern "C" fn generator_wrapper_iter(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`.
+    let instance = unsafe { *argv };
+    let is_generator = value::instance_attr(instance, "__isgen").is_some_and(value::truthy);
+    let target = wrapper_target(instance).unwrap_or(instance);
+    if is_generator {
+        target
+    } else {
+        instance
+    }
+}
+
+extern "C" fn generator_wrapper_getattr(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self` then the attribute name.
+    let instance = unsafe { *argv };
+    let name = unsafe { *argv.add(1) };
+    let Some(name) = value::as_str(name) else {
+        return exc::raise_with_message(TYPE_ERROR, "attribute name must be str");
+    };
+    let Some(target) = wrapper_target(instance) else {
+        return exc::raise_with_message(ATTRIBUTE_ERROR, "wrapper has no target");
+    };
+    let roots = heap::root_values(&[target]);
+    let result = methods::getattr(target, name.as_ptr(), name.len());
+    heap::release_roots(roots);
+    result
 }
 
 /// `types.get_original_bases(cls, /)`: the class's own `__orig_bases__` when
@@ -1003,6 +1461,11 @@ pub(crate) fn type_check_target(value_arg: i64, name: &str) -> Option<bool> {
     match name {
         "FunctionType" => Some(value::as_function(value_arg).is_some()),
         "UnionType" => Some(is_union(value_arg)),
+        // `types.CapsuleType` is the C-level `PyCapsule` type; capsules only
+        // reach Python as opaque extension handles.
+        "CapsuleType" => Some(
+            value::ext_object_type_name(value_arg) == Some("PyCapsule"),
+        ),
         _ => None,
     }
 }
@@ -1108,28 +1571,77 @@ fn function_type_from(
 }
 
 /// The cached `types.UnionType` class of native union values.
+///
+/// CPython 3.14 unified `typing.Union` and `types.UnionType`: the class is
+/// really `typing.Union`, so the reported `__module__`/`__name__` (and the
+/// `cannot create 'typing.Union' instances` diagnostic) match. The internal
+/// class name stays `UnionType` so the runtime's cheap union gates keep
+/// working.
 pub(crate) fn union_type_class() -> i64 {
     if let Some(class) = globals::registry_get("types.UnionType") {
         return class;
     }
-    let class = value::class_new(
+    let class = value::class_new_full(
         "UnionType".to_string(),
         NONE,
         vec![
             (
                 "__repr__".to_string(),
                 union_native_method(union_repr_method, 1, "__repr__"),
+                MethodKind::Normal,
+            ),
+            (
+                "__str__".to_string(),
+                union_native_method(union_repr_method, 1, "__str__"),
+                MethodKind::Normal,
+            ),
+            (
+                "__eq__".to_string(),
+                union_native_method(union_eq_method, 2, "__eq__"),
+                MethodKind::Normal,
+            ),
+            (
+                "__ne__".to_string(),
+                union_native_method(union_ne_method, 2, "__ne__"),
+                MethodKind::Normal,
+            ),
+            (
+                "__getitem__".to_string(),
+                union_native_method(union_getitem_method, 2, "__getitem__"),
+                MethodKind::Normal,
             ),
             (
                 "__or__".to_string(),
                 union_native_method(union_or_method, 2, "__or__"),
+                MethodKind::Normal,
             ),
             (
                 "__ror__".to_string(),
                 union_native_method(union_ror_method, 2, "__ror__"),
+                MethodKind::Normal,
             ),
         ],
+        vec![(
+            "__module__".to_string(),
+            value::str_alloc("typing".to_string()),
+        )],
     );
+    // Rename the class to CPython's `typing.Union`: `__name__` and
+    // `__qualname__` are runtime-renamable (the class-body attributes are
+    // shadowed by the metatype), and the name is observable through `repr`,
+    // `isinstance` diagnostics and `check_disallow_instantiation`.
+    for (attribute, length, text) in [
+        ("__name__", 8, "Union"),
+        ("__qualname__", 12, "Union"),
+    ] {
+        let text = value::str_alloc(text.to_string());
+        let roots = heap::root_values(&[class, text]);
+        let _ = methods::setattr(class, attribute.as_ptr(), length, text);
+        heap::release_roots(roots);
+        if exc::pending() {
+            exc::clear();
+        }
+    }
     globals::registry_set("types.UnionType", class);
     class
 }
@@ -1145,7 +1657,14 @@ pub(crate) fn is_union(v: i64) -> bool {
     let Some(class) = value::instance_class_value(v) else {
         return false;
     };
-    value::class_display_name(class) == Some("UnionType")
+    union_class(class)
+}
+
+/// True when `class` is the runtime's union class. The class keeps the
+/// internal name `UnionType` while reporting `typing.Union` to user code, so
+/// the gate reads the raw class name instead of `__name__`.
+fn union_class(class: i64) -> bool {
+    value::as_class(class).is_some_and(|state| state.name == "UnionType")
         && globals::registry_get("types.UnionType") == Some(class)
 }
 
@@ -1162,6 +1681,7 @@ fn is_union_member(v: i64) -> bool {
         || value::as_function(v).is_some()
         || is_union(v)
         || crate::modules::typing::is_type_alias_value(v)
+        || crate::modules::typing::is_union_member_value(v)
 }
 
 /// Appends `value_arg` to `out`, flattening tuple input and the `__args__` of
@@ -1209,15 +1729,21 @@ pub(crate) fn union_new(values: &[i64]) -> i64 {
             let class = union_type_class();
             let instance = value::instance_new(class);
             let args_tuple = value::tuple_new(unique.clone());
+            let core = heap::root_values(&[instance, args_tuple]);
             let name = value::str_alloc("Union".to_string());
             let qualname = value::str_alloc("Union".to_string());
-            let module = value::str_alloc("types".to_string());
-            let tail = heap::root_values(&[instance, args_tuple, name, qualname, module]);
+            let module = value::str_alloc("typing".to_string());
+            let origin = crate::modules::typing::union_origin();
+            let parameters = crate::modules::typing::collect_parameters(args_tuple);
+            let tail = heap::root_values(&[name, qualname, module, origin, parameters]);
             value::instance_setattr(instance, "__args__".to_string(), args_tuple);
+            value::instance_setattr(instance, "__origin__".to_string(), origin);
+            value::instance_setattr(instance, "__parameters__".to_string(), parameters);
             value::instance_setattr(instance, "__name__".to_string(), name);
             value::instance_setattr(instance, "__qualname__".to_string(), qualname);
             value::instance_setattr(instance, "__module__".to_string(), module);
             heap::release_roots(tail);
+            heap::release_roots(core);
             heap::release_roots(roots);
             instance
         }
@@ -1227,12 +1753,7 @@ pub(crate) fn union_new(values: &[i64]) -> i64 {
 /// `types.UnionType[index]` for the class-subscript path. Returns `None` when
 /// `class` is not the union class so the caller keeps generic-alias behaviour.
 pub(crate) fn union_subscript(class: i64, index: i64) -> Option<i64> {
-    // Cheap name gate: class subscripts are common (`list[int]`,
-    // `typing.Tuple[...]`), and the registry lookup allocates a key.
-    if value::class_display_name(class) != Some("UnionType") {
-        return None;
-    }
-    if globals::registry_get("types.UnionType") != Some(class) {
+    if !union_class(class) {
         return None;
     }
     let values: Vec<i64> = match value::as_tuple(index) {
@@ -1255,9 +1776,6 @@ pub(crate) fn union_binary_or(left: i64, right: i64) -> Option<i64> {
 }
 
 fn union_member_text(value_arg: i64) -> String {
-    if let Some(name) = value::class_display_name(value_arg) {
-        return name.to_string();
-    }
     if is_union(value_arg) {
         return union_repr_text(value_arg);
     }
@@ -1267,7 +1785,71 @@ fn union_member_text(value_arg: i64) -> String {
     if let Some(function) = value::as_function(value_arg) {
         return function.name.clone();
     }
+    // Type variables (`~T`), NewTypes (`__main__.NT`) and parameterized
+    // aliases (`list[int]`) render through their own `repr`, not the class
+    // name.
+    if let Some(name) = value::instance_class_name(value_arg) {
+        if matches!(
+            name,
+            "TypeVar"
+                | "ParamSpec"
+                | "ParamSpecArgs"
+                | "ParamSpecKwargs"
+                | "TypeVarTuple"
+                | "NewType"
+                | "_GenericAlias"
+                | "_ConcatenateGenericAlias"
+        ) {
+            return value::repr(value_arg);
+        }
+    }
+    if let Some(name) = value::class_display_name(value_arg) {
+        return name.to_string();
+    }
     value::repr(value_arg)
+}
+
+/// `union == other`: two union values compare equal when their member lists
+/// are equal, like CPython's `types.UnionType.__eq__`.
+pub(crate) fn union_equals(left: i64, right: i64) -> bool {
+    if !is_union(left) || !is_union(right) {
+        return false;
+    }
+    let Some(left_args) = value::instance_attr(left, "__args__").and_then(value::as_tuple) else {
+        return false;
+    };
+    let Some(right_args) = value::instance_attr(right, "__args__").and_then(value::as_tuple) else {
+        return false;
+    };
+    left_args.len() == right_args.len()
+        && left_args
+            .iter()
+            .zip(right_args)
+            .all(|(a, b)| container::equals(*a, *b))
+}
+
+extern "C" fn union_getitem_method(argv: *const i64) -> i64 {
+    // SAFETY: `__getitem__` receives `self` and the index operand.
+    let this = unsafe { *argv };
+    let index = unsafe { *argv.add(1) };
+    let roots = heap::root_values(&[this, index]);
+    let result = crate::modules::typing::union_getitem(this, index);
+    heap::release_roots(roots);
+    result
+}
+
+extern "C" fn union_eq_method(argv: *const i64) -> i64 {
+    // SAFETY: `__eq__` receives `self` and the other operand.
+    let this = unsafe { *argv };
+    let other = unsafe { *argv.add(1) };
+    value::bool_value(union_equals(this, other))
+}
+
+extern "C" fn union_ne_method(argv: *const i64) -> i64 {
+    // SAFETY: `__ne__` receives `self` and the other operand.
+    let this = unsafe { *argv };
+    let other = unsafe { *argv.add(1) };
+    value::bool_value(!union_equals(this, other))
 }
 
 fn union_repr_text(union_value: i64) -> String {
@@ -1418,13 +2000,88 @@ fn attribute(name: &str) -> Option<i64> {
         "new_class" => Some(new_class_function()),
         "FunctionType" => Some(constant(name)),
         "CellType" => Some(cell_type_class()),
+        // The parameterized-alias class (what `isinstance(alias,
+        // types.GenericAlias)` and `class Sub(types.GenericAlias)` need).
+        "GenericAlias" => Some(crate::modules::typing::generic_alias_class_value()),
+        // The vendored `Lib/types.py` adapter class and the C-only capsule
+        // type. `CapsuleType` is exposed as the native predicate function so
+        // `isinstance(capsule, types.CapsuleType)` reaches
+        // [`type_check_target`].
+        "_GeneratorWrapper" => Some(generator_wrapper_class()),
+        "CapsuleType" => Some(capsule_type_value()),
+        "__all__" => Some(all_names_list()),
         _ => None,
     }
 }
 
+/// `types.CapsuleType` as a native function value: `isinstance` resolves it
+/// through [`type_check_target`], matching CPython's C-only capsule type.
+fn capsule_type_value() -> i64 {
+    value::native_function_new("types", "CapsuleType", 1)
+}
+
+/// `types.__all__`: the exported type names, in CPython's order.
+fn all_names_list() -> i64 {
+    if let Some(cached) = globals::registry_get("types.__all__.list") {
+        return cached;
+    }
+    const NAMES: &[&str] = &[
+        "AsyncGeneratorType",
+        "BuiltinFunctionType",
+        "BuiltinMethodType",
+        "CapsuleType",
+        "CellType",
+        "ClassMethodDescriptorType",
+        "CodeType",
+        "CoroutineType",
+        "EllipsisType",
+        "FrameType",
+        "FunctionType",
+        "GeneratorType",
+        "GenericAlias",
+        "GetSetDescriptorType",
+        "LambdaType",
+        "MappingProxyType",
+        "MemberDescriptorType",
+        "MethodDescriptorType",
+        "MethodType",
+        "MethodWrapperType",
+        "ModuleType",
+        "NoneType",
+        "NotImplementedType",
+        "SimpleNamespace",
+        "TracebackType",
+        "UnionType",
+        "WrapperDescriptorType",
+        "new_class",
+        "resolve_bases",
+        "prepare_class",
+        "get_original_bases",
+        "DynamicClassAttribute",
+        "coroutine",
+    ];
+    let items: Vec<i64> = NAMES
+        .iter()
+        .map(|name| value::str_alloc((*name).to_string()))
+        .collect();
+    let roots = heap::root_values(&items);
+    let list = value::list_new(items);
+    let list_roots = heap::root_values(std::slice::from_ref(&list));
+    globals::registry_set("types.__all__.list", list);
+    heap::release_roots(list_roots);
+    heap::release_roots(roots);
+    list
+}
+
 /// Extra names `vars(types)` lists beyond the central spec.
 fn names() -> &'static [&'static str] {
-    &["CellType"]
+    &[
+        "CellType",
+        "GenericAlias",
+        "_GeneratorWrapper",
+        "CapsuleType",
+        "__all__",
+    ]
 }
 
 #[cfg(test)]

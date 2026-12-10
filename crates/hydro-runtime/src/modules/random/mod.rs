@@ -158,9 +158,15 @@ fn floor_div(numerator: &BigInt, denominator: &BigInt) -> BigInt {
 /// Encodes an arbitrary-precision integer result, tagging it when it fits.
 fn encode_bigint(number: BigInt) -> i64 {
     match i64::try_from(&number) {
-        Ok(small) => encode_int(small),
+        Ok(small) => encode_i64(small),
         Err(_) => value::bigint_new(number),
     }
+}
+
+/// Encodes an `i64` result, promoting values that do not fit the 61-bit
+/// tagged immediate (2^60..i64::MAX) to a BigInt instead of overflowing.
+fn encode_i64(number: i64) -> i64 {
+    value::encode_int(number).unwrap_or_else(|| value::bigint_new(BigInt::from(number)))
 }
 
 fn random_randint(rng: &value::RandomState, args: &[i64]) -> i64 {
@@ -178,7 +184,7 @@ fn random_randint(rng: &value::RandomState, args: &[i64]) -> i64 {
         }
         let width = high as i128 - low as i128 + 1;
         let offset = random_offset(rng, width) as i128;
-        return encode_int((low as i128 + offset) as i64);
+        return encode_i64((low as i128 + offset) as i64);
     }
     let low = low.to_bigint();
     let high = high.to_bigint();
@@ -265,7 +271,7 @@ fn random_randrange_small(rng: &value::RandomState, start: i64, stop: i64, step:
         return random_empty_range(start as i64, stop as i64, step as i64);
     }
     let offset = random_offset(rng, width) as i128;
-    encode_int((start + step * offset) as i64)
+    encode_i64((start + step * offset) as i64)
 }
 
 fn random_choice(rng: &value::RandomState, sequence: i64) -> i64 {
@@ -521,7 +527,7 @@ impl ChoicesSource {
             ChoicesSource::Range { start, step, .. } => {
                 let offset = i128::from(*start) + i128::from(*step) * index as i128;
                 match i64::try_from(offset) {
-                    Ok(number) => encode_int(number),
+                    Ok(number) => encode_i64(number),
                     Err(_) => value::bigint_new(BigInt::from(offset)),
                 }
             }

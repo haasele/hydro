@@ -1185,6 +1185,28 @@ pub(crate) fn frame_module_at(depth: usize) -> Option<String> {
     (!module.is_empty()).then_some(module)
 }
 
+/// Qualified name of the innermost running Hydro activation (CPython's
+/// `co_qualname` form), or `None` at module scope / outside an activation.
+///
+/// Function and class values capture this when they are created so their
+/// `__qualname__` reports the lexical chain (`outer.<locals>.inner`) even
+/// though the runtime keeps no compiler-produced qualname on the value.
+pub(crate) fn current_definition_scope() -> Option<String> {
+    with_frames(|frames| {
+        let activation = frames.last()?;
+        let module = decode_bytes(activation.module, activation.module_len);
+        let name = decode_bytes(activation.name, activation.name_len);
+        let stripped = if module.is_empty() {
+            name.as_str()
+        } else {
+            name.strip_prefix(module.as_str())
+                .and_then(|rest| rest.strip_prefix('.'))
+                .unwrap_or(name.as_str())
+        };
+        (!stripped.is_empty() && stripped != "<module>").then(|| stripped.to_string())
+    })
+}
+
 /// Attribute lookup on a frame object. `None` means the name is not a frame
 /// attribute; the caller raises `AttributeError`.
 pub(crate) fn frame_attr(frame: i64, name: &str) -> Option<i64> {
@@ -3357,6 +3379,37 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             let data = exception_data_mut(object)?;
             data.suppress_context = value::truthy(new_value);
             Some(NONE)
+        }
+        // PEP 678: `e.__notes__ = value` installs the member, exactly like
+        // CPython's writable getset (any object is accepted).
+        "__notes__" => {
+            set_notes(object, new_value);
+            Some(NONE)
+        }
+        _ => None,
+    }
+}
+
+/// Deletion of a key-backed `BaseException` member (`del e.__notes__`).
+///
+/// `None` means the name is not part of the deletion surface; a missing
+/// `__notes__` reports CPython's `AttributeError`.
+pub(crate) fn exception_delattr(object: i64, name: &str) -> Option<i64> {
+    value::exception_data(object)?;
+    match name {
+        "__notes__" => {
+            let removed = NOTES.with(|notes| notes.borrow_mut().remove(&object).is_some());
+            if removed {
+                Some(NONE)
+            } else {
+                Some(raise_with_message(
+                    ATTRIBUTE_ERROR,
+                    &format!(
+                        "'{}' object has no attribute '__notes__'",
+                        value::type_name_of(object)
+                    ),
+                ))
+            }
         }
         _ => None,
     }

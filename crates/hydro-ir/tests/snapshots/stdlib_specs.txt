@@ -694,6 +694,7 @@ module sys
   const builtin_module_names ty=Tuple
   const stdlib_module_names ty=Set
   const path_hooks ty=List
+  const warnoptions ty=List
   const flags ty=Any
   const _jit ty=Any
   const monitoring ty=Any
@@ -1024,6 +1025,7 @@ module os
   fn getgid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn getegid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn close min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn closerange min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn fstat min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn isatty min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn read min=2 max=2 ret=Bytes params=[] dynamic_keywords=false
@@ -1623,6 +1625,17 @@ module threading
   fn _semaphore_initial min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn _semaphore_repr min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _thread_noop min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn _thread_init min=1 max=7 ret=None params=["self", "target", "args", "name", "daemon", "kwargs", "context"] dynamic_keywords=false
+  fn _thread_run min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn _thread_start min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn _thread_join min=1 max=2 ret=None params=["self", "timeout"] dynamic_keywords=false
+  fn _thread_is_alive min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn _thread_get_name min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn _thread_set_name min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn _thread_get_daemon min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn _thread_set_daemon min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn _thread_get_ident min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _thread_get_native_id min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn excepthook min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn __excepthook__ min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn Barrier min=1 max=3 ret=Any params=["parties", "action", "timeout"] dynamic_keywords=false
@@ -1684,9 +1697,9 @@ module multiprocessing
   fn Queue min=0 max=1 ret=Any params=["maxsize"] dynamic_keywords=false
   fn Pool min=0 max=1 ret=Any params=["processes"] dynamic_keywords=false
   fn cpu_count min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn get_start_method min=0 max=0 ret=Str params=[] dynamic_keywords=false
+  fn get_start_method min=0 max=1 ret=Str params=["allow_none"] dynamic_keywords=false
   fn get_context min=0 max=1 ret=Any params=["method"] dynamic_keywords=false
-  fn set_start_method min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn set_start_method min=1 max=2 ret=None params=["method", "force"] dynamic_keywords=false
   fn send min=2 max=2 ret=Int params=[] dynamic_keywords=false
   fn recv min=2 max=2 ret=Bytes params=[] dynamic_keywords=false
   fn sem_unlink min=1 max=1 ret=None params=[] dynamic_keywords=false
@@ -2498,6 +2511,8 @@ module unittest.util
   fn sorted_list_difference min=2 max=2 ret=Tuple params=[] dynamic_keywords=false
   fn unorderable_list_difference min=2 max=2 ret=Tuple params=[] dynamic_keywords=false
   fn three_way_cmp min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn _count_diff_all_purpose min=2 max=2 ret=List params=[] dynamic_keywords=false
+  fn _count_diff_hashable min=2 max=2 ret=List params=[] dynamic_keywords=false
   fn _common_shorten_repr min=0 max=18446744073709551615 ret=Tuple params=[] dynamic_keywords=false
   const _ErrorHolder ty=Any
   const TestList ty=Any
@@ -5091,6 +5106,7 @@ module posix
   fn getgid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn getegid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn close min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn closerange min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn fstat min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn isatty min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn read min=2 max=2 ret=Bytes params=[] dynamic_keywords=false
@@ -5508,6 +5524,7 @@ module _suggestions
   fn _generate_suggestions min=2 max=2 ret=Any params=[] dynamic_keywords=false
 module runpy
   fn run_module min=1 max=4 ret=Any params=["mod_name", "init_globals", "run_name", "alter_sys"] dynamic_keywords=false
+  fn run_path min=1 max=3 ret=Dict params=["path_name", "init_globals", "run_name"] dynamic_keywords=false
   fn _get_module_details min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _get_main_module_details min=0 max=1 ret=Tuple params=["error"] dynamic_keywords=false
 module _json
@@ -5679,9 +5696,9 @@ module _multiprocessing
   fn Queue min=0 max=1 ret=Any params=["maxsize"] dynamic_keywords=false
   fn Pool min=0 max=1 ret=Any params=["processes"] dynamic_keywords=false
   fn cpu_count min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn get_start_method min=0 max=0 ret=Str params=[] dynamic_keywords=false
+  fn get_start_method min=0 max=1 ret=Str params=["allow_none"] dynamic_keywords=false
   fn get_context min=0 max=1 ret=Any params=["method"] dynamic_keywords=false
-  fn set_start_method min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn set_start_method min=1 max=2 ret=None params=["method", "force"] dynamic_keywords=false
   fn send min=2 max=2 ret=Int params=[] dynamic_keywords=false
   fn recv min=2 max=2 ret=Bytes params=[] dynamic_keywords=false
   fn sem_unlink min=1 max=1 ret=None params=[] dynamic_keywords=false

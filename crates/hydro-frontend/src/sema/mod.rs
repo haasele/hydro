@@ -2934,6 +2934,14 @@ impl<'a> Checker<'a> {
                 self.force_any(expr.ty);
             }
             HExprKind::IndirectCall { callee, args, star } => {
+                // A dynamically-lowered `obj.method(...)` keeps the method
+                // table's declared result type and argument checks when the
+                // receiver's type becomes known (e.g. `xs = [1]; xs.extend(...)`):
+                // the lowering form is dynamic, the semantics are not.
+                if let HExprKind::GetAttr { object, name } = &callee.kind {
+                    self.check_method(expr, object, name, args, star.as_deref(), &[], None, f);
+                    return;
+                }
                 self.check_expr(callee, f);
                 for arg in args {
                     self.check_expr(arg, f);

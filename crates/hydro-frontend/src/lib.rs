@@ -7585,16 +7585,13 @@ def __getattr__(name):
 
         let get = function_id(&program, "pkg.get");
         let returned = returned_expression(&program, get);
-        let ExprKind::MethodCall {
-            object,
-            method,
-            args,
-            ..
-        } = &returned.kind
-        else {
+        let ExprKind::IndirectCall { callee, args, .. } = &returned.kind else {
             panic!("expected an extension method call, got {:?}", returned.kind);
         };
-        assert_eq!(method, "value");
+        let ExprKind::GetAttr { object, name } = &callee.kind else {
+            panic!("expected an attribute read, got {:?}", callee.kind);
+        };
+        assert_eq!(name, "value");
         assert!(args.is_empty(), "{args:?}");
         assert!(
             matches!(

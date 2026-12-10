@@ -362,7 +362,7 @@ pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 19] = [
     f("gethostbyaddr", 1, 1, Type::Tuple),
 ];
 
-pub(crate) static SOCKET_CONSTANTS: [ConstantSpec; 51] = [
+pub(crate) static SOCKET_CONSTANTS: [ConstantSpec; 53] = [
     c("AF_UNSPEC", Type::Int),
     c("AF_UNIX", Type::Int),
     c("AF_INET", Type::Int),
@@ -375,6 +375,11 @@ pub(crate) static SOCKET_CONSTANTS: [ConstantSpec; 51] = [
     c("SO_REUSEADDR", Type::Int),
     c("SO_REUSEPORT", Type::Int),
     c("SO_ERROR", Type::Int),
+    // Ancillary-data message types for `sendmsg`/`recvmsg`. The stdlib's
+    // `multiprocessing.reduction` passes file descriptors with `SCM_RIGHTS`
+    // and probes it with `hasattr` at import time.
+    c("SCM_RIGHTS", Type::Int),
+    c("SCM_CREDENTIALS", Type::Int),
     c("IPPROTO_IP", Type::Int),
     c("IPPROTO_TCP", Type::Int),
     c("IPPROTO_UDP", Type::Int),

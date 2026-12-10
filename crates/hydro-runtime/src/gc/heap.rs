@@ -83,10 +83,26 @@
 //! the receiver. The method is invoked through the ordinary attribute
 //! protocol (`C.__del__(self)`) with no lock held, from `gc.collect()`, a
 //! generated-code safepoint or thread exit; a raising finalizer is reported
-//! to stderr and its pending exception cleared. The object is reclaimed by
-//! the next collection that finds it unreachable again (a finalizer that
-//! stores `self` somewhere keeps it alive), and the cell's record is dropped
-//! when the pool reclaims it, so a reused address can be finalized again.
+//! to stderr and its pending exception cleared.
+//!
+//! A receiver is classified against the white subgraph before it is queued:
+//!
+//! * **cyclic** garbage (the receiver is reachable from itself through white
+//!   objects) is handled like CPython's collector: weak references to it are
+//!   cleared in this cycle, *before* `__del__` runs, so a resurrecting
+//!   finalizer cannot make such a reference resolve again;
+//! * an **acyclic** receiver is handled like a reference-counted deallocation
+//!   in CPython: its weak references stay armed while `__del__` runs and
+//!   survive a resurrection.
+//!
+//! `gc.collect()` runs one settling collection after a drain that finalized
+//! anything: an acyclic receiver that was not resurrected is still
+//! unreachable then, so its weak references are cleared and the object is
+//! reclaimed inside the same `gc.collect()` call. A receiver that stored
+//! `self` somewhere is reachable and stays alive. The cell's record is
+//! dropped when the pool reclaims it, so a reused address can be finalized
+//! again.
+//!
 //! # Precise shadow-stack roots
 //!
 //! Generated code registers its live locals with [`crate::gc::roots`]. At
@@ -1319,6 +1335,18 @@ struct FinalizerRecord {
     shared: bool,
     /// Whether the method has been called (or is being called right now).
     ran: bool,
+    /// Whether weak references to the instance are cleared *before* its
+    /// finalizer runs.
+    ///
+    /// CPython clears weak references to cyclic garbage during the collection
+    /// that finalizes it, so a resurrecting finalizer cannot make such a
+    /// reference resolve again. An acyclic unreachable object, in contrast,
+    /// is freed by reference counting in CPython: its weak references stay
+    /// armed while `__del__` runs and survive a resurrection. This flag marks
+    /// the former (cyclic) case; an acyclic queued finalizer keeps its weak
+    /// references until the finalizer has run and the settling collection
+    /// decides whether the receiver was resurrected.
+    clear_weak: bool,
 }
 
 /// Process-wide finalizer queue and the exactly-once bookkeeping.
@@ -1447,8 +1475,10 @@ fn call_finalizer(function: i64, instance: i64) -> i64 {
 /// Queues `instance` for `__del__` unless its cell was already claimed.
 ///
 /// Returns `true` when the instance was newly queued. `addr` is the instance's
-/// cell address and `shared` whether it belongs to the process-wide heap.
-fn queue_finalizer(addr: usize, instance: i64, shared: bool) -> bool {
+/// cell address, `shared` whether it belongs to the process-wide heap, and
+/// `clear_weak` whether weak references must be cleared before the finalizer
+/// runs (cyclic garbage; see [`FinalizerRecord::clear_weak`]).
+fn queue_finalizer(addr: usize, instance: i64, shared: bool, clear_weak: bool) -> bool {
     let mut state = lock_finalizers();
     if state.tracked.contains_key(&addr) {
         return false;
@@ -1460,6 +1490,7 @@ fn queue_finalizer(addr: usize, instance: i64, shared: bool) -> bool {
             owner,
             shared,
             ran: false,
+            clear_weak,
         },
     );
     TRACKED_FINALIZERS.fetch_add(1, Ordering::Relaxed);
@@ -1472,7 +1503,8 @@ fn queue_finalizer(addr: usize, instance: i64, shared: bool) -> bool {
     true
 }
 
-/// Runs queued `__del__` calls.
+/// Runs queued `__del__` calls. Returns whether at least one finalizer was
+/// taken from the queue.
 ///
 /// Called after a collection and from safepoints/thread exit: every such point
 /// holds no GC lock and the caller's live values are described by the roots
@@ -1481,20 +1513,26 @@ fn queue_finalizer(addr: usize, instance: i64, shared: bool) -> bool {
 /// drain keeps it (and, through it, its `__del__` method and attributes)
 /// alive. The method runs with no lock held. A raising finalizer is reported
 /// like CPython's unraisable output and cleared.
-pub(crate) fn run_pending_finalizers() {
+///
+/// `gc.collect()` uses the return value to run one settling collection when
+/// finalizers ran: the receivers of acyclic finalizers were kept alive for the
+/// call and their weak references deliberately left armed, so a second pass is
+/// needed to clear those references and reclaim the receivers that were *not*
+/// resurrected, inside the same `gc.collect()` call.
+pub(crate) fn run_pending_finalizers() -> bool {
     if !finalizers_pending() {
-        return;
+        return false;
     }
     // A propagating exception owns the thread's exception state; invoking user
     // code now would clobber it (and the report below would clear it). Defer
     // the drain to a clean safepoint.
     if exc::pending() {
-        return;
+        return false;
     }
     if RUNNING_FINALIZERS.with(Cell::get) {
         // A finalizer allocated and reached a safepoint: the outer drain keeps
         // going once it returns.
-        return;
+        return false;
     }
     RUNNING_FINALIZERS.with(|running| running.set(true));
     struct ResetGuard;
@@ -1505,6 +1543,7 @@ pub(crate) fn run_pending_finalizers() {
     }
     let _guard = ResetGuard;
 
+    let mut ran_any = false;
     let owner = current_gc_token();
     loop {
         let item = {
@@ -1521,6 +1560,7 @@ pub(crate) fn run_pending_finalizers() {
             };
             let item = state.pending.remove(position);
             PENDING_FINALIZERS.fetch_sub(1, Ordering::AcqRel);
+            ran_any = true;
             // The queue no longer holds the instance: pin it before dropping
             // the lock, so no collection can observe it unrooted.
             state.active.push(item.instance);
@@ -1553,6 +1593,217 @@ pub(crate) fn run_pending_finalizers() {
             state.active.swap_remove(position);
         }
     }
+    ran_any
+}
+
+/// Addresses of every finalizer record of any thread or heap.
+///
+/// Snapshotting the already-claimed cells before the candidate scan lets the
+/// resurrection pass skip an object whose finalizer ran (or is queued) in an
+/// earlier cycle without re-classifying it. Those cells are left white and are
+/// swept normally.
+fn tracked_finalizer_addresses() -> HashSet<usize> {
+    if TRACKED_FINALIZERS.load(Ordering::Relaxed) == 0 {
+        return HashSet::new();
+    }
+    lock_finalizers()
+        .tracked
+        .keys()
+        .copied()
+        .collect::<HashSet<usize>>()
+}
+
+/// Targets whose weak references must be cleared *before* the finalizer runs.
+///
+/// Only cyclic finalizer candidates appear here: CPython clears weak
+/// references to cyclic garbage during collection. An acyclic candidate keeps
+/// its references armed until the settling collection (see
+/// [`FinalizerRecord::clear_weak`]).
+fn forced_weak_clear_targets() -> HashSet<usize> {
+    if TRACKED_FINALIZERS.load(Ordering::Relaxed) == 0 {
+        return HashSet::new();
+    }
+    let state = lock_finalizers();
+    state
+        .tracked
+        .iter()
+        .filter(|(_, record)| !record.ran && record.clear_weak)
+        .map(|(&addr, _)| addr)
+        .collect::<HashSet<usize>>()
+}
+
+/// Pushes the raw addresses of `addr`'s direct children that are registered
+/// and still white in the current cycle.
+///
+/// Mirrors the edge set of [`trace`] for the shapes a finalizable object's
+/// cycle is built from: lists, tuples, sets, dicts, namespaces, instances
+/// (class plus attributes), classes (MRO namespaces), default dicts, dict
+/// views, memory views, supers, templates and iterators. Native payload kinds
+/// that own no common Python-level cycle (queues, fibers, files, exceptions,
+/// closures, ...) are not followed.
+///
+/// Under-detecting a cycle is safe: the receiver is then treated as acyclic
+/// and its weak references stay armed until the settling collection, instead
+/// of being cleared eagerly. The classification only decides *when* a weak
+/// reference is cleared, never whether an object is reclaimed.
+///
+/// # Safety
+///
+/// The caller must run on a stopped world (the local collector, or the shared
+/// final rescan), so payload readers cannot race a mutator.
+unsafe fn push_white_children(addr: usize, addresses: &AddressSet, out: &mut Vec<usize>) {
+    let mut push = |value: i64| {
+        if value & TAG_MASK != TAG_HEAP {
+            return;
+        }
+        let child = (value & !TAG_MASK) as usize;
+        if child == 0 || !addresses.contains(&child) {
+            return;
+        }
+        // SAFETY: a registered cell stays live until the sweep releases it.
+        if unsafe { object_at(child) }.marked.load(Ordering::Acquire) != WHITE {
+            return;
+        }
+        out.push(child);
+    };
+    let tagged = (addr as i64) | TAG_HEAP;
+    if let Some(items) = crate::value::as_list(tagged) {
+        for &item in items {
+            push(item);
+        }
+        return;
+    }
+    if let Some(items) = crate::value::as_tuple(tagged) {
+        for &item in items {
+            push(item);
+        }
+        return;
+    }
+    if let Some(items) = crate::value::as_set(tagged) {
+        for &item in items {
+            push(item);
+        }
+        return;
+    }
+    if let Some(pairs) = crate::value::as_dict(tagged) {
+        for &(key, value) in pairs {
+            push(key);
+            push(value);
+        }
+        return;
+    }
+    if let Some(pairs) = crate::value::as_namespace(tagged) {
+        for (_, value) in pairs {
+            push(*value);
+        }
+        return;
+    }
+    if let Some(class) = crate::value::instance_class_value(tagged) {
+        push(class);
+        if let Some(attrs) = crate::value::instance_attributes(tagged) {
+            for (_, value) in attrs.snapshot() {
+                push(value);
+            }
+        }
+        return;
+    }
+    if crate::value::as_class(tagged).is_some() {
+        for ancestor in crate::value::class_mro(tagged) {
+            for (_, value) in crate::value::class_namespace(ancestor) {
+                push(value);
+            }
+        }
+        return;
+    }
+    // SAFETY: `addr` names a live registered cell; stop-the-world contract.
+    let obj = unsafe { object_at(addr) };
+    match obj.data_ref() {
+        ObjDataRef::Cell(value) => push(value),
+        ObjDataRef::Iter(state) => push(state.target),
+        ObjDataRef::DefaultDict(state) => {
+            push(state.factory);
+            for &(key, value) in &state.pairs {
+                push(key);
+                push(value);
+            }
+        }
+        ObjDataRef::DictView(state) => push(state.dict),
+        ObjDataRef::MemoryView(state) => push(state.buffer),
+        ObjDataRef::Super(state) => {
+            push(state.class);
+            push(state.object);
+        }
+        ObjDataRef::Template(state) => {
+            for &string in &state.strings {
+                push(string);
+            }
+            for &interpolation in &state.interpolations {
+                push(interpolation);
+            }
+        }
+        ObjDataRef::Interpolation(state) => {
+            push(state.value);
+            push(state.format_spec);
+        }
+        _ => {}
+    }
+}
+
+/// Upper bound on the white cells one candidate classification may visit.
+///
+/// A graph larger than this is reported as cyclic: eager weak-reference
+/// clearing is the previous, safe behaviour and keeps a pathological white
+/// subgraph from turning every finalizer into an unbounded walk.
+const WHITE_CYCLE_VISIT_LIMIT: usize = 1 << 17;
+
+/// Whether `start` is reachable from itself through white objects.
+///
+/// A finalizable white instance that lies on a cycle is cyclic garbage: its
+/// weak references are cleared before the finalizer runs. An instance in an
+/// acyclic unreachable tree is treated like a reference-counted deallocation:
+/// the weak references stay armed during finalization.
+///
+/// The walk covers the same white subgraph as [`push_white_children`]; a
+/// traversal that grows beyond [`WHITE_CYCLE_VISIT_LIMIT`] cells reports a
+/// cycle (the previous eager-clear behaviour) instead of scanning unbounded.
+///
+/// # Safety
+///
+/// Same stopped-world contract as [`push_white_children`].
+unsafe fn is_white_cycle(start: usize, addresses: &AddressSet) -> bool {
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut children: Vec<usize> = Vec::new();
+    // SAFETY: the caller guarantees a stopped world.
+    push_white_children(start, addresses, &mut children);
+    for &child in &children {
+        if child == start {
+            return true;
+        }
+        stack.push(child);
+    }
+    let mut visits = 0usize;
+    while let Some(node) = stack.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        visits += 1;
+        if visits > WHITE_CYCLE_VISIT_LIMIT {
+            return true;
+        }
+        children.clear();
+        // SAFETY: as above; `node` is a registered white cell.
+        push_white_children(node, addresses, &mut children);
+        for &child in &children {
+            if child == start {
+                return true;
+            }
+            if !visited.contains(&child) {
+                stack.push(child);
+            }
+        }
+    }
+    false
 }
 
 /// Resurrects unreachable instances of the thread-local heap whose class
@@ -1563,7 +1814,14 @@ pub(crate) fn run_pending_finalizers() {
 /// keeps it and the following drain traces its attributes, which `__del__`
 /// reads later. An instance already tracked (its finalizer ran in an earlier
 /// cycle) is left white and reclaimed normally.
+///
+/// The white subgraph is inspected first, while every candidate is still
+/// white, to classify cyclic garbage (whose weak references must be cleared
+/// before the finalizer) against an acyclic receiver (whose weak references
+/// stay armed until it has been finalized).
 fn resurrect_local_finalizers(heap: &HeapState) {
+    let tracked = tracked_finalizer_addresses();
+    let mut candidates: Vec<(usize, i64, bool)> = Vec::new();
     for &obj in &heap.objects {
         // SAFETY: every registered pointer is live and the sweep has not
         // released a cell yet.
@@ -1571,6 +1829,9 @@ fn resurrect_local_finalizers(heap: &HeapState) {
             continue;
         }
         let addr = obj as usize;
+        if tracked.contains(&addr) {
+            continue;
+        }
         // SAFETY: as above; the instance payload (if any) is intact.
         let Some(instance) = (unsafe { instance_at(addr) }) else {
             continue;
@@ -1578,7 +1839,12 @@ fn resurrect_local_finalizers(heap: &HeapState) {
         if finalizer_method(instance) == crate::value::NONE {
             continue;
         }
-        if queue_finalizer(addr, instance, false) {
+        // SAFETY: the only thread is stopped, so the white graph is stable.
+        let cyclic = unsafe { is_white_cycle(addr, &heap.addresses) };
+        candidates.push((addr, instance, cyclic));
+    }
+    for (addr, instance, cyclic) in candidates {
+        if queue_finalizer(addr, instance, false, cyclic) {
             mark_grey(addr);
         }
     }
@@ -1590,8 +1856,9 @@ fn resurrect_local_finalizers(heap: &HeapState) {
 /// Runs in the final stop-the-world phase, after the rescan and before the
 /// weak table freeze: no cell is released until the partition, so the
 /// candidate addresses stay valid while the class namespaces are inspected
-/// without holding the heap lock.
-fn resurrect_shared_finalizers() {
+/// without holding the heap lock. `addresses` is the rescan's registry index;
+/// it restricts the structural weak-reference classification to this heap.
+fn resurrect_shared_finalizers(addresses: &AddressSet) {
     // Snapshot the white cells under the heap lock; the class lookups below
     // take class-namespace locks and must not run under it.
     let candidates: Vec<usize> = {
@@ -1606,7 +1873,12 @@ fn resurrect_shared_finalizers() {
         }
         candidates
     };
+    let tracked = tracked_finalizer_addresses();
+    let mut queued: Vec<(usize, i64, bool)> = Vec::new();
     for addr in candidates {
+        if tracked.contains(&addr) {
+            continue;
+        }
         // SAFETY: the world is stopped and no cell has been released, so the
         // address still names a live registered object.
         let Some(instance) = (unsafe { instance_at(addr) }) else {
@@ -1615,7 +1887,13 @@ fn resurrect_shared_finalizers() {
         if finalizer_method(instance) == crate::value::NONE {
             continue;
         }
-        if queue_finalizer(addr, instance, true) {
+        // SAFETY: every other thread is parked at a safepoint, so the white
+        // graph cannot change under the walk.
+        let cyclic = unsafe { is_white_cycle(addr, addresses) };
+        queued.push((addr, instance, cyclic));
+    }
+    for (addr, instance, cyclic) in queued {
+        if queue_finalizer(addr, instance, true, cyclic) {
             mark_grey(addr);
         }
     }
@@ -1763,6 +2041,13 @@ fn finalizers_reset() {
 /// caller can resurrect them (mark them grey) before the sweep; the callback
 /// itself is pinned and queued in the weak table.
 fn clear_weakrefs_local(heap: &HeapState) -> Vec<usize> {
+    // Cyclic finalizer candidates were resurrected (grey) together with every
+    // other queued receiver, but CPython clears weak references to cyclic
+    // garbage before its finalizers run. The forced set holds exactly those
+    // candidates; an acyclic receiver's references must stay armed until its
+    // finalizer has run, so the plain white check deliberately leaves them
+    // alone (the receiver is grey here).
+    let forced = forced_weak_clear_targets();
     let mut weak = lock_weak();
     let mut actions: Vec<(usize, i64)> = Vec::new();
     weak.refs.retain(|&ref_addr, entry| {
@@ -1775,9 +2060,12 @@ fn clear_weakrefs_local(heap: &HeapState) -> Vec<usize> {
         // A target is dead when it is white in this cycle *or* no longer
         // registered at all: an entry that outlived its target's cell (for
         // example one whose clear pass was skipped) must not keep a dangling
-        // address that a later resolve would mark or hand out.
+        // address that a later resolve would mark or hand out. A cyclic
+        // finalizer candidate is forced dead even though this collection keeps
+        // its cell alive for the finalizer.
         let target_dead = entry.target != 0
-            && (!heap.addresses.contains(&entry.target)
+            && (forced.contains(&entry.target)
+                || !heap.addresses.contains(&entry.target)
                 // SAFETY: as above; a registered white target is still a live
                 // cell here.
                 || unsafe { object_at(entry.target).marked.load(Ordering::Acquire) == WHITE });
@@ -1810,6 +2098,10 @@ fn clear_weakrefs_local(heap: &HeapState) -> Vec<usize> {
 /// From here until the end of the cycle every recorded target is live, so
 /// `weakref.__call__` can return it without a registry lookup.
 fn clear_weakrefs_shared() {
+    // Cyclic finalizer candidates are already grey (resurrected above) but
+    // their weak references must be cleared in this cycle; acyclic receivers
+    // keep theirs until the settling collection after their finalizer runs.
+    let forced = forced_weak_clear_targets();
     let mut resurrect: Vec<usize> = Vec::new();
     {
         let mut weak = lock_weak();
@@ -1820,7 +2112,9 @@ fn clear_weakrefs_shared() {
                 return true;
             }
             let ref_live = shared_object_live_locked(&heap, ref_addr);
-            let target_dead = entry.target != 0 && !shared_object_live_locked(&heap, entry.target);
+            let target_dead = entry.target != 0
+                && (forced.contains(&entry.target)
+                    || !shared_object_live_locked(&heap, entry.target));
             if target_dead {
                 entry.target = 0;
                 let callback = take_callback(entry);
@@ -2162,7 +2456,7 @@ pub(crate) fn safepoint() {
             run_pending_weakref_callbacks();
         }
         if finalizers_pending() {
-            run_pending_finalizers();
+            let _ = run_pending_finalizers();
         }
     }
     if !GC_REQUESTED.load(Ordering::Relaxed) {
@@ -3002,21 +3296,50 @@ pub(crate) fn reset() {
     register_current_thread(1, Vec::new());
 }
 
-/// Forces a collection (ABI `hydro_gc_collect`). Returns the number of freed
-/// objects; returns `0` when another collector is already running.
-pub(crate) fn collect() -> i64 {
-    let freed = if shared() {
+/// One collection pass over the active heap, without draining callbacks or
+/// finalizers.
+fn collect_pass() -> i64 {
+    if shared() {
         collect_shared(None)
     } else {
         collect_with_root(None) as i64
-    };
+    }
+}
+
+/// Forces a collection (ABI `hydro_gc_collect`). Returns the number of freed
+/// objects; returns `0` when another collector is already running.
+///
+/// When the pass queued finalizers, they run here and then one *settling*
+/// pass runs inside the same `gc.collect()` call. That mirrors CPython, which
+/// finalizes and reclaims the same unreachable set in one collection:
+///
+/// * an acyclic receiver keeps its weak references armed for its finalizer, so
+///   a resurrecting `__del__` leaves them valid (CPython's reference-count
+///   deallocation semantics);
+/// * a receiver that was *not* resurrected is still unreachable in the
+///   settling pass, which clears its weak references and reclaims it now
+///   instead of deferring both to the next `gc.collect()`;
+/// * cyclic receivers already had their weak references cleared in the first
+///   pass, and are reclaimed here too unless their finalizer resurrected them.
+///
+/// Each `__del__` still runs at most once: the tracking record outlives the
+/// first pass and the settling pass never queues a finalized cell again.
+pub(crate) fn collect() -> i64 {
+    let mut freed = collect_pass();
     // `gc.collect()` is a safe point: no GC lock is held and no unrooted
     // allocation is in flight. Run callbacks queued by this (or an earlier)
     // collection here, the same way CPython runs them from the collector.
     run_pending_weakref_callbacks();
-    // Weak references are cleared before finalizers run, like CPython's
-    // collector; each `__del__` runs at most once per object.
-    run_pending_finalizers();
+    if run_pending_finalizers() {
+        // Finalizers ran: settle the deferred weak references and reclaim the
+        // receivers that were not resurrected, in this same collection call.
+        freed += collect_pass();
+        run_pending_weakref_callbacks();
+        // Finalizers queued by the settling pass (objects that died as a
+        // consequence of the first drain) run here; they are reclaimed by the
+        // next collection, like any other newly unreachable object.
+        let _ = run_pending_finalizers();
+    }
     freed
 }
 
@@ -3447,7 +3770,6 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
         &snapshots, extra_root, &addresses, self_sp, self_high, strict,
     );
     drop(snapshots);
-    drop(addresses);
     drain_worklist();
     // Defensive: no grey object should survive the final drain. If one does
     // (a barrier/allocation that raced a phase transition), re-queue it now
@@ -3473,14 +3795,18 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
     // Unreachable instances whose class defines `__del__` must not be
     // partitioned away: resurrect them and queue their methods now, while the
     // world is stopped and no cell is released, so the finalizer can run on an
-    // intact object after the cycle.
-    resurrect_shared_finalizers();
+    // intact object after the cycle. The rescan index classifies each
+    // candidate's white subgraph as cyclic or acyclic.
+    resurrect_shared_finalizers(&addresses);
     drain_worklist();
     // The world is still stopped and no white cell has been released. Freeze
     // the weak table now: references whose object lost the rescan disappear,
     // targets that lost it are cleared, and every target that remains is
-    // guaranteed to survive this cycle.
+    // guaranteed to survive this cycle. Cyclic finalizer candidates had their
+    // references cleared; an acyclic candidate keeps them until its finalizer
+    // has run (see `FinalizerRecord::clear_weak`).
     clear_weakrefs_shared();
+    drop(addresses);
     // Release the world for the sweep. `MARKING` stays set, so allocations
     // made now are born grey and queued; they are live by construction and
     // the partition below keeps them.
@@ -3673,7 +3999,7 @@ pub(crate) fn leave_thread() {
     // drain or reset.
     if !GC_REQUESTED.load(Ordering::SeqCst) && !MARKING.load(Ordering::Acquire) {
         run_pending_weakref_callbacks();
-        run_pending_finalizers();
+        let _ = run_pending_finalizers();
     }
     let token = current_gc_token();
     if let Some(gc) = GC_SELF.with(|cell| cell.borrow_mut().take()) {
@@ -3924,19 +4250,23 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
     drain_worklist();
 
     // ---- sweep -----------------------------------------------------
+    // An unreachable instance whose class defines `__del__` is resurrected and
+    // its finalizer queued: `run_pending_finalizers` calls it once this
+    // collection is over, and the settling pass in `collect()` reclaims the
+    // object if it is still dead then. Resurrecting first lets the weak pass
+    // see the receiver's colour and distinguish cyclic garbage (whose weak
+    // references are cleared now) from an acyclic receiver (whose references
+    // stay armed until the finalizer has run).
+    resurrect_local_finalizers(heap);
+    drain_worklist();
     // Clear weak targets that did not survive and drop entries whose
     // reference object did not survive, before any white cell is released.
     // References with an armed callback are resurrected so the callback can
-    // receive them after the collection.
+    // receive them after the collection. Cyclic finalizer candidates are
+    // force-cleared; acyclic ones are grey and keep their references.
     for addr in clear_weakrefs_local(heap) {
         mark_grey(addr);
     }
-    drain_worklist();
-    // An unreachable instance whose class defines `__del__` is resurrected and
-    // its finalizer queued: `run_pending_finalizers` calls it once this
-    // collection is over, and a later cycle reclaims the object if it is
-    // still dead then.
-    resurrect_local_finalizers(heap);
     drain_worklist();
     let mark_time = mark_start.elapsed();
     let sweep_start = Instant::now();
@@ -5102,6 +5432,224 @@ mod tests {
             },
         );
         true
+    }
+
+    /// Serialises finalizer tests: the queue, active pins and tracked records
+    /// are process-wide, and each test drives the drain itself.
+    static FINALIZER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Finalizer invocations observed by `counting_finalizer`.
+    static FINALIZER_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn finalizer_guard() -> MutexGuard<'static, ()> {
+        let guard = FINALIZER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        finalizers_reset();
+        FINALIZER_CALLS.store(0, Ordering::SeqCst);
+        guard
+    }
+
+    unsafe extern "C" fn counting_finalizer(_argv: *const i64) -> i64 {
+        FINALIZER_CALLS.fetch_add(1, Ordering::SeqCst);
+        crate::value::NONE
+    }
+
+    /// Registers `class` with a native `__del__` that counts invocations.
+    fn counting_finalizer_class(name: &str) -> i64 {
+        let function = crate::value::function_new_with_flags(
+            counting_finalizer as *const () as usize,
+            1,
+            "del".to_string(),
+            0,
+        );
+        crate::value::class_new_full(
+            name.to_string(),
+            crate::value::NONE,
+            vec![(
+                "__del__".to_string(),
+                function,
+                hydro_ir::MethodKind::Normal,
+            )],
+            Vec::new(),
+        )
+    }
+
+    /// Runs the local resurrection pass over this test thread's heap.
+    fn resurrect_thread_heap() {
+        HEAP.with(|cell| {
+            let heap = cell.borrow();
+            resurrect_local_finalizers(&heap);
+        });
+    }
+
+    /// Runs the local weak pass over this test thread's heap.
+    fn clear_thread_weakrefs() {
+        HEAP.with(|cell| {
+            let heap = cell.borrow();
+            let _ = clear_weakrefs_local(&heap);
+        });
+    }
+
+    /// Whether `value` has a finalizer record, and whether it is cyclic
+    /// garbage whose weak references are cleared before the method runs.
+    fn finalizer_classification(value: i64) -> Option<(bool, bool)> {
+        lock_finalizers()
+            .tracked
+            .get(&cell_address(value))
+            .map(|record| (record.ran, record.clear_weak))
+    }
+
+    #[test]
+    fn acyclic_finalizer_keeps_its_weakref_until_it_runs() {
+        let _weak = weak_guard();
+        let _finalizers = finalizer_guard();
+        exc::init();
+
+        // Acyclic receiver: queued but not force-cleared.
+        let class = counting_finalizer_class("AcyclicFinalizer");
+        mark_survivor(class);
+        let instance = crate::value::instance_new(class);
+        let reference = crate::value::list_new(Vec::new());
+        assert!(register_local_weak(reference, instance));
+        mark_cell(instance, WHITE);
+        mark_survivor(reference);
+
+        resurrect_thread_heap();
+        assert_eq!(finalizer_classification(instance), Some((false, false)));
+        assert_eq!(color(instance), GREY);
+        clear_thread_weakrefs();
+        assert_eq!(
+            weakref_target_raw(reference),
+            Some(instance),
+            "an acyclic receiver keeps its weak reference armed for __del__"
+        );
+
+        assert!(run_pending_finalizers());
+        assert_eq!(FINALIZER_CALLS.load(Ordering::SeqCst), 1);
+        assert!(is_finalized(instance));
+
+        // Resurrection: the settling pass finds the receiver reachable again,
+        // so its weak reference stays valid.
+        mark_cell(instance, BLACK);
+        mark_survivor(reference);
+        clear_thread_weakrefs();
+        assert_eq!(weakref_target_raw(reference), Some(instance));
+
+        // A receiver that did not resurrect is white when the settling pass
+        // runs: its weak reference is cleared then, inside the same
+        // `gc.collect()` call, and the sweep reclaims the cell.
+        let doomed_class = counting_finalizer_class("AcyclicFinalizerDoomed");
+        mark_survivor(doomed_class);
+        let doomed = crate::value::instance_new(doomed_class);
+        let doomed_ref = crate::value::list_new(Vec::new());
+        assert!(register_local_weak(doomed_ref, doomed));
+        mark_cell(doomed, WHITE);
+        mark_survivor(doomed_ref);
+        resurrect_thread_heap();
+        assert_eq!(finalizer_classification(doomed), Some((false, false)));
+        clear_thread_weakrefs();
+        assert_eq!(weakref_target_raw(doomed_ref), Some(doomed));
+        assert!(run_pending_finalizers());
+        assert_eq!(FINALIZER_CALLS.load(Ordering::SeqCst), 2);
+        assert!(is_finalized(doomed));
+
+        // Settling pass: the sweep reset the survivor to white, the tracked
+        // receiver is not queued again, and the weak reference is cleared
+        // because the target is white now.
+        mark_cell(doomed, WHITE);
+        resurrect_thread_heap();
+        assert_eq!(color(doomed), WHITE);
+        assert!(!finalizers_pending());
+        clear_thread_weakrefs();
+        assert_eq!(
+            weakref_target_raw(doomed_ref),
+            Some(crate::value::NONE),
+            "an unresurrected acyclic receiver loses its weak reference when settled"
+        );
+        clear_local_worklist();
+
+        // Leave the process-wide tables as the next test expects them.
+        finalizers_reset();
+        weakref_tests_clear();
+    }
+
+    #[test]
+    fn cyclic_finalizer_clears_its_weakref_before_it_runs() {
+        let _weak = weak_guard();
+        let _finalizers = finalizer_guard();
+        exc::init();
+
+        let class = counting_finalizer_class("CyclicFinalizer");
+        mark_survivor(class);
+        let instance = crate::value::instance_new(class);
+        // `self.ref = self` makes the receiver part of a white cycle.
+        crate::value::instance_setattr(instance, "ref".to_string(), instance);
+        let reference = crate::value::list_new(Vec::new());
+        assert!(register_local_weak(reference, instance));
+        mark_cell(instance, WHITE);
+        mark_survivor(reference);
+
+        resurrect_thread_heap();
+        assert_eq!(finalizer_classification(instance), Some((false, true)));
+        assert_eq!(color(instance), GREY);
+        clear_thread_weakrefs();
+        assert_eq!(
+            weakref_target_raw(reference),
+            Some(crate::value::NONE),
+            "cyclic garbage loses its weak references before __del__ runs"
+        );
+
+        assert!(run_pending_finalizers());
+        assert_eq!(FINALIZER_CALLS.load(Ordering::SeqCst), 1);
+        assert!(is_finalized(instance));
+        clear_local_worklist();
+
+        finalizers_reset();
+        weakref_tests_clear();
+    }
+
+    #[test]
+    fn slice_cycle_is_traced_and_classified_as_cyclic() {
+        let _weak = weak_guard();
+        exc::init();
+
+        let class = crate::value::class_new(
+            "SliceCycleObject".to_string(),
+            crate::value::NONE,
+            Vec::new(),
+        );
+        mark_survivor(class);
+        let object = crate::value::instance_new(class);
+        let slice = crate::core::builtins::slice_new(&[object]);
+        crate::value::instance_setattr(object, "s".to_string(), slice);
+        if let Some(slice_class) = crate::value::instance_class_value(slice) {
+            mark_survivor(slice_class);
+        }
+
+        // The slice traces its `start` operand: tracing the slice queues the
+        // instance it refers to.
+        mark_cell(slice, GREY);
+        mark_cell(object, WHITE);
+        // SAFETY: both cells live in this thread's heap.
+        unsafe { trace(cell_address(slice)) };
+        assert_eq!(color(object), GREY, "slice.start must be a traced GC edge");
+        drain_worklist();
+        assert_eq!(color(object), BLACK);
+        assert_eq!(color(slice), BLACK);
+
+        // With no roots, the object and its slice form a collectable cycle;
+        // the structural classifier must treat it as cyclic garbage.
+        mark_cell(object, WHITE);
+        mark_cell(slice, WHITE);
+        let cyclic = HEAP.with(|cell| {
+            let heap = cell.borrow();
+            // SAFETY: the thread's heap is stable, both cells are white.
+            unsafe { is_white_cycle(cell_address(object), &heap.addresses) }
+        });
+        assert!(cyclic, "object <-> slice must be a cycle");
+
+        weakref_tests_clear();
     }
 
     #[test]

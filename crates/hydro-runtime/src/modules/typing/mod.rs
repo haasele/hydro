@@ -1110,6 +1110,7 @@ fn is_valid_substitution(arg: i64) -> bool {
         || crate::modules::types::is_union(arg)
         || value::instance_class_value(arg) == Some(cached_class("_GenericAlias"))
         || is_type_alias_value(arg)
+        || is_union_member_value(arg)
         || value::instance_class_value(arg) == Some(typevar_class())
         || value::instance_class_value(arg) == Some(typevar_like_class("ParamSpec"))
         || value::instance_class_value(arg) == Some(typevar_like_class("TypeVarTuple"))
@@ -2417,6 +2418,100 @@ pub(crate) fn is_type_alias_value(v: i64) -> bool {
     crate::core::globals::registry_get("typing.TypeAliasType") == Some(class)
 }
 
+/// True when `v` participates in PEP 604 `A | B` unions as a typing object.
+///
+/// CPython's `TypeVar` and `ParamSpec` define `__or__`, and a `NewType`
+/// instance is a type-like union member. `TypeVarTuple` is deliberately
+/// excluded: CPython's has no `__or__`, so `Ts | int` raises `TypeError`.
+pub(crate) fn is_union_member_value(v: i64) -> bool {
+    let Some(class) = value::instance_class_value(v) else {
+        return false;
+    };
+    matches!(
+        value::class_display_name(class),
+        Some("TypeVar" | "ParamSpec" | "NewType")
+    )
+}
+
+/// The canonical `typing.Union` class native union values report as their
+/// `__origin__` (CPython 3.14 unified `typing.Union` and `types.UnionType`).
+pub(crate) fn union_origin() -> i64 {
+    placeholder_class("Union")
+}
+
+/// `typing._collect_parameters`: the free type variables of an alias or union
+/// argument list, used for `__parameters__`.
+pub(crate) fn collect_parameters(v: i64) -> i64 {
+    collect_type_vars(v)
+}
+
+/// `union_value[parameters]`: substitutes the free type variables of a native
+/// `A | B` union, rebuilding the union (`(int | T)[str]` is `int | str`).
+///
+/// CPython's `types.UnionType.__getitem__` accepts exactly one argument per
+/// free parameter and rejects other substitutions with the usual
+/// "Subscripted generics cannot be used with class and instance checks"
+/// message.
+pub(crate) fn union_getitem(union_value: i64, index: i64) -> i64 {
+    let Some(params) = value::instance_attr(union_value, "__parameters__")
+        .and_then(value::as_tuple)
+        .map(|items| items.to_vec())
+    else {
+        return type_error("There are no type variables left in this union");
+    };
+    if params.is_empty() {
+        return type_error(&format!(
+            "There are no type variables left in {}",
+            value::repr(union_value)
+        ));
+    }
+    let items = subscript_args(index);
+    if items.len() != params.len() {
+        return type_error(&format!(
+            "Too many arguments for {}; actual {} expected {}",
+            value::repr(union_value),
+            items.len(),
+            params.len()
+        ));
+    }
+    for item in &items {
+        if !is_valid_substitution(*item) {
+            return type_error(&format!(
+                "Subscripted generics cannot be used with class and instance checks: {}",
+                value::repr(*item)
+            ));
+        }
+    }
+    let Some(args) = value::instance_attr(union_value, "__args__")
+        .and_then(value::as_tuple)
+        .map(|items| items.to_vec())
+    else {
+        return type_error("union has no arguments");
+    };
+    let mapping: Vec<(i64, i64)> = params.into_iter().zip(items).collect();
+    let roots = heap::root_values(&[union_value]);
+    let mut substituted = Vec::with_capacity(args.len());
+    for item in &args {
+        substituted.push(substitute_type(*item, &mapping, 0));
+        if exc::pending() {
+            heap::release_roots(roots);
+            return NONE;
+        }
+    }
+    let item_roots = heap::root_values(&substituted);
+    let result = crate::modules::types::union_new(&substituted);
+    heap::release_roots(item_roots);
+    heap::release_roots(roots);
+    result
+}
+
+/// The cached `typing._GenericAlias` class, which is what
+/// `types.GenericAlias` is in CPython: every builtin/typing parameterized
+/// alias is an instance of it.
+pub(crate) fn generic_alias_class_value() -> i64 {
+    cached_class("_GenericAlias")
+}
+
 /// `TypeAliasType(name, value, *, type_params=(), module=...)`.
 ///
 /// `module` is Hydro-specific: CPython derives the defining module from the
@@ -2505,6 +2600,11 @@ fn new_type_alias(args: &[i64]) -> i64 {
     let instance = value::instance_new(type_alias_type_class());
     let roots = heap::root_values(&[instance, name, value_arg, type_params, module]);
     let result = populate_type_alias(instance, name, value_arg, type_params, module);
+    if !exc::pending() {
+        // Marks an alias produced by the `type X = ...` lowering, whose value
+        // CPython evaluates lazily (see [`type_alias_getitem`]).
+        value::instance_setattr(instance, "__hydro_lowered__".to_string(), TRUE);
+    }
     heap::release_roots(roots);
     if exc::pending() {
         return result;
@@ -2530,11 +2630,20 @@ extern "C" fn type_alias_type_getitem_entry(argv: *const i64) -> i64 {
 }
 
 /// `alias[parameters]`: only a generic alias (`type X[T] = ...`) accepts one.
+///
+/// Hydro lowers PEP 695 aliases eagerly. A recursive value such as
+/// `type R = dict[str, R]` therefore resolves its self-reference to `None`
+/// during lowering, and a later `type G[X] = dict[str, R[X]]` would raise the
+/// "Only generic type aliases are subscriptable" error that CPython only
+/// reports lazily, on `__value__` access. Aliases created by the PEP 695
+/// lowering are therefore allowed to build a parameterized alias even without
+/// declared type parameters; the `TypeAliasType(...)` constructor keeps the
+/// strict CPython behaviour.
 fn type_alias_getitem(alias: i64, parameters: i64) -> i64 {
     let generic = value::instance_attr(alias, "__type_params__")
         .and_then(value::as_tuple)
         .is_some_and(|items| !items.is_empty());
-    if !generic {
+    if !generic && value::instance_attr(alias, "__hydro_lowered__").is_none() {
         return type_error("Only generic type aliases are subscriptable");
     }
     generic_alias_of(alias, parameters)
@@ -3733,6 +3842,19 @@ fn collect_type_vars_into(value_arg: i64, collected: &mut Vec<i64>, depth: usize
             collect_type_vars_into(*item, collected, depth + 1);
         }
         return;
+    }
+    // A parameterized alias contributes the free variables of its arguments
+    // (`list[T]` reports `(T,)`); a union contributes those of every member
+    // (`list[T] | list[S]` reports `(T, S)`).
+    if let Some(class) = value::instance_class_value(value_arg) {
+        let is_alias = class == cached_class("_GenericAlias")
+            || value::class_display_name(class) == Some("_ConcatenateGenericAlias");
+        if is_alias || crate::modules::types::is_union(value_arg) {
+            if let Some(args) = value::instance_attr(value_arg, "__args__") {
+                collect_type_vars_into(args, collected, depth + 1);
+            }
+            return;
+        }
     }
     let class = value::instance_class_value(value_arg);
     if (class == Some(typevar_like_class("ParamSpec"))

@@ -687,3 +687,53 @@ fn contextlib_abstract_manager_classes_expose_the_protocol() {
     );
     assert!(!exc::pending());
 }
+
+#[test]
+fn contextlib_async_exitstack_exposes_the_base_exit_stack_surface() {
+    exc::init();
+    let class = get("contextlib", "AsyncExitStack");
+    for name in [
+        "push",
+        "callback",
+        "enter_context",
+        "pop_all",
+        "_create_exit_wrapper",
+        "_create_cb_wrapper",
+        "_create_async_exit_wrapper",
+        "_create_async_cb_wrapper",
+        "_push_cm_exit",
+        "_push_async_cm_exit",
+        "_push_exit_callback",
+        "push_async_exit",
+        "push_async_callback",
+        "enter_async_context",
+        "aclose",
+    ] {
+        assert!(
+            value::class_lookup(class, name).is_some(),
+            "AsyncExitStack must expose `{name}`"
+        );
+    }
+
+    // `_BaseExitStack` methods registered on an AsyncExitStack instance run
+    // with the sync callback protocol.
+    let log = value::list_new(Vec::new());
+    let record =
+        value::function_new(stack_record as *const () as usize, 2, "record".to_string());
+    let stack = call_value(get("contextlib", "AsyncExitStack"), &[]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(method(stack, "callback", &[record, log, int(5)]), record);
+    assert_eq!(stack_callback_count(stack), 1);
+    // `pop_all` builds `type(self)()`, so the transferred stack keeps the
+    // receiver's class rather than degrading to the base `ExitStack`.
+    let transferred = method(stack, "pop_all", &[]);
+    assert!(!exc::pending());
+    assert_eq!(stack_callback_count(stack), 0);
+    assert_eq!(stack_callback_count(transferred), 1);
+    assert_eq!(
+        value::class_display_name(
+            value::instance_class_value(transferred).expect("transferred instance")
+        ),
+        Some("AsyncExitStack")
+    );
+}

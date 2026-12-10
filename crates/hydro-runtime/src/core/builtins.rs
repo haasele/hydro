@@ -149,7 +149,15 @@ pub(crate) fn print_with_keywords(
 
 /// `str(v)` as a fresh string object.
 pub(crate) fn to_str(v: i64) -> i64 {
-    value::str_alloc(value::to_string(v))
+    // A pending exception may already be set when its own value is being
+    // rendered (tracebacks, tests); only a failure introduced by rendering
+    // this value suppresses the result.
+    let already_pending = exc::pending();
+    let rendered = value::to_string(v);
+    if !already_pending && exc::pending() {
+        return NONE;
+    }
+    value::str_alloc(rendered)
 }
 
 /// `str(bytes_like, encoding[, errors])`: decodes through `_codecs.decode`.
@@ -214,7 +222,12 @@ fn str_decode(args: &[i64]) -> i64 {
 
 /// `repr(v)` as a fresh string object.
 pub(crate) fn to_repr(v: i64) -> i64 {
-    value::str_alloc(value::repr(v))
+    let already_pending = exc::pending();
+    let rendered = value::repr(v);
+    if !already_pending && exc::pending() {
+        return NONE;
+    }
+    value::str_alloc(rendered)
 }
 
 /// `ascii(v)`: `repr(v)` with every non-ASCII character escaped.
@@ -1567,6 +1580,56 @@ pub(crate) fn dict_from(iterable: i64) -> i64 {
         }
         return result;
     }
+    // A general mapping (`collections.abc.Mapping` subclass such as
+    // `WeakKeyDictionary`) exposes `keys()` but not the native pair payload;
+    // CPython's dict constructor copies it through that protocol.
+    if crate::core::methods::hasattr(iterable, b"keys".as_ptr(), 4) == value::TRUE {
+        let keys_method = crate::core::methods::getattr(iterable, b"keys".as_ptr(), 4);
+        if exc::pending() {
+            return NONE;
+        }
+        let roots = crate::heap::root_values(&[iterable, keys_method]);
+        let keys = call(keys_method, 0, std::ptr::null());
+        if exc::pending() {
+            crate::heap::release_roots(roots);
+            return NONE;
+        }
+        let iterator = iter::iter_new(keys);
+        if exc::pending() {
+            crate::heap::release_roots(roots);
+            return NONE;
+        }
+        let iterator_roots = crate::heap::root_values(&[iterator]);
+        let result = value::dict_new(Vec::new());
+        let result_roots = crate::heap::root_values(std::slice::from_ref(&result));
+        loop {
+            let mut key = NONE;
+            let status = iter::iter_next(iterator, &mut key);
+            if exc::pending() {
+                crate::heap::release_roots(result_roots);
+                crate::heap::release_roots(iterator_roots);
+                crate::heap::release_roots(roots);
+                return NONE;
+            }
+            if status == 0 {
+                break;
+            }
+            let item = crate::core::container::subscript(iterable, key);
+            if exc::pending() {
+                crate::heap::release_roots(result_roots);
+                crate::heap::release_roots(iterator_roots);
+                crate::heap::release_roots(roots);
+                return NONE;
+            }
+            if let Some(mut pairs) = value::dict_pairs_mut(result) {
+                container::dict_insert_barrier(result, &mut pairs, key, item);
+            }
+        }
+        crate::heap::release_roots(result_roots);
+        crate::heap::release_roots(iterator_roots);
+        crate::heap::release_roots(roots);
+        return result;
+    }
     let iterator = iter::iter_new(iterable);
     if exc::pending() {
         return NONE;
@@ -1799,150 +1862,33 @@ pub(crate) fn enumerate(iterable: i64, start: i64) -> i64 {
     result
 }
 
-/// Copies `argc` tagged values from `argv` into a list, defensively.
-fn list_buffer(argc: usize, argv: *const i64) -> &'static [i64] {
-    if argc == 0 || argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
-        return &[];
-    }
-    // SAFETY: ABI contract: `argv` points at `argc` readable values; length checked above.
-    unsafe { std::slice::from_raw_parts(argv, argc) }
-}
-
-/// `zip(*iterables)`: materialises tuples up to the shortest source.
+/// `zip(*iterables)`: a lazy row iterator up to the shortest source.
 ///
-/// Sources and their iterators are kept in a registered list (`roots`), and
-/// each row is collected in a registered list before the tuple is allocated,
-/// so freshly created string elements stay reachable across collections.
+/// The row tuples are produced one step at a time by
+/// [`crate::iter::iter_new_zip`], so `zip('abc', count())` stops at the
+/// shortest source without materialising the infinite one.
 pub(crate) fn zip(argc: usize, argv: *const i64) -> i64 {
     zip_strict(argc, argv, false)
 }
 
 /// `zip(*iterables, strict=...)`: [`zip`] plus Python's length check.
 ///
-/// With `strict`, the first source that runs out must be the only one with
-/// elements left: an earlier source reports itself as shorter, and otherwise
-/// every later source is probed for an extra element, matching CPython's
-/// `zip_next` diagnostics (and its `ValueError` tags).
+/// Every source's iterator is obtained eagerly, like CPython's `zip_new`, so a
+/// non-iterable argument raises at the call. With `strict`, the first source
+/// that runs out must be the only one with elements left; the mismatch
+/// diagnostics are `crate::iter::iter_new_zip`'s (CPython's `zip_next`
+/// wording and `ValueError` tags).
 pub(crate) fn zip_strict(argc: usize, argv: *const i64, strict: bool) -> i64 {
-    if argc == 0 {
-        return value::list_new(Vec::new());
-    }
-    let sources = list_buffer(argc, argv);
-    if sources.len() != argc {
-        // Defensive: malformed buffer behaves like `zip()`.
-        return value::list_new(Vec::new());
-    }
-    let roots = value::list_new(Vec::new());
-    for &source in sources {
-        if let Some(mut items) = value::list_items_mut(roots) {
-            items.push(source);
-            crate::heap::write_barrier_edge(roots, source);
-        }
-    }
-    for index in 0..argc {
-        let Some(source) = value::as_list(roots).and_then(|items| items.get(index).copied()) else {
-            return value::list_new(Vec::new());
+    let empty: [i64; 0] = [];
+    let sources: &[i64] =
+        if argc == 0 || argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
+            &empty
+        } else {
+            // SAFETY: ABI contract: `argv` points at `argc` readable values;
+            // the length was checked above.
+            unsafe { std::slice::from_raw_parts(argv, argc) }
         };
-        let iterator = iter::iter_new(source);
-        if exc::pending() {
-            return NONE;
-        }
-        if let Some(mut items) = value::list_items_mut(roots) {
-            items.push(iterator);
-            crate::heap::write_barrier_edge(roots, iterator);
-        }
-    }
-
-    let result = value::list_new(Vec::new());
-    loop {
-        let row = value::list_new(Vec::new());
-        let mut ended = false;
-        let mut ended_at = 0;
-        for index in 0..argc {
-            let Some(iterator) =
-                value::as_list(roots).and_then(|items| items.get(argc + index).copied())
-            else {
-                ended = true;
-                ended_at = index;
-                break;
-            };
-            let mut item = NONE;
-            let status = iter::iter_next(iterator, &mut item);
-            if exc::pending() {
-                return NONE;
-            }
-            if status == 0 {
-                ended = true;
-                ended_at = index;
-                break;
-            }
-            if let Some(mut items) = value::list_items_mut(row) {
-                items.push(item);
-                crate::heap::write_barrier_edge(row, item);
-            }
-        }
-        if ended {
-            if strict && !zip_strict_end(roots, argc, ended_at) {
-                return NONE;
-            }
-            break;
-        }
-        let values = value::as_list(row)
-            .map(|items| items.to_vec())
-            .unwrap_or_default();
-        let pair = value::tuple_new(values);
-        if let Some(mut items) = value::list_items_mut(result) {
-            items.push(pair);
-            crate::heap::write_barrier_edge(result, pair);
-        }
-    }
-    result
-}
-
-/// The strict `zip` end-of-row check (CPython's `zip_next` `check:` block).
-///
-/// `ended` is the position of the first source that ran out for this row.
-/// A source that ran out after an earlier one produced an element is reported
-/// as shorter; only when the first source ended are the remaining ones probed,
-/// and an extra element there reports that source as longer. Returns `false`
-/// with a pending `ValueError` on a mismatch, `true` when all sources ended
-/// together.
-fn zip_strict_end(roots: i64, argc: usize, ended: usize) -> bool {
-    if ended > 0 {
-        let plural = if ended == 1 { " " } else { "s 1-" };
-        exc::raise_with_message(
-            VALUE_ERROR,
-            &format!(
-                "zip() argument {} is shorter than argument{plural}{ended}",
-                ended + 1
-            ),
-        );
-        return false;
-    }
-    for index in 1..argc {
-        let Some(iterator) =
-            value::as_list(roots).and_then(|items| items.get(argc + index).copied())
-        else {
-            break;
-        };
-        let mut item = NONE;
-        let status = iter::iter_next(iterator, &mut item);
-        if exc::pending() {
-            return false;
-        }
-        if status != 0 {
-            let plural = if index == 1 { " " } else { "s 1-" };
-            exc::raise_with_message(
-                VALUE_ERROR,
-                &format!(
-                    "zip() argument {} is longer than argument{plural}{index}",
-                    index + 1
-                ),
-            );
-            return false;
-        }
-    }
-    true
+    iter::iter_new_zip(sources, strict)
 }
 
 // First-class functions
@@ -2025,6 +1971,44 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
                 );
             }
         }
+        // `type(f)(code, globals[, name])` is `types.FunctionType`: the cached
+        // `function` class is callable as a constructor, not only through the
+        // `types` module dispatcher.
+        if value::is_cached_type_class(function)
+            && value::class_display_name(function) == Some("function")
+            && argc >= 2
+            && !argv.is_null()
+        {
+            // SAFETY: ABI contract; `argc` is the caller's argument count.
+            let args = unsafe { std::slice::from_raw_parts(argv, argc) };
+            if value::as_code(args[0]).is_some() {
+                if value::as_dict(args[1]).is_none() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "function() globals must be a dict",
+                    );
+                }
+                let name = match args.get(2).copied().filter(|argument| *argument != NONE) {
+                    Some(argument) => match value::as_str(argument) {
+                        Some(name) => Some(name.to_string()),
+                        None => {
+                            return exc::raise_with_message(
+                                TYPE_ERROR,
+                                "function() name must be a str",
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                return match value::function_from_code(args[0], args[1], name) {
+                    Some(created) => created,
+                    None => exc::raise_with_message(
+                        TYPE_ERROR,
+                        "function() requires a code object materialised from a Hydro function",
+                    ),
+                };
+            }
+        }
         // A Hydro class deriving from an extension type has no C-layout
         // instance of its own; construction defers to the extension base's
         // `tp_new`/vectorcall.
@@ -2064,8 +2048,20 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
             &format!("function call received {argc} argument(s) without an argument buffer"),
         );
     }
+    // Python bodies expose their effective `__qualname__` to nested
+    // `def`/`class` statements created while they run.
+    let _call_scope = value::enter_call_scope(function);
     match &func.body {
         FunctionBody::Wrapper { entry, captures } => {
+            // Every Python-body invocation charges the recursion budget. The
+            // JIT method-call helper has its own guard, but plain calls
+            // (`hydro_call`, descriptor getters, `builtins::call` from native
+            // helpers) reach the generated wrapper directly; without this
+            // guard a property or `super()` chain overflows the native stack
+            // instead of raising CPython's `RecursionError`.
+            let Some(_recursion) = crate::fiber::enter_python_call() else {
+                return crate::fiber::recursion_error();
+            };
             let arity = func.arity;
             // A dynamic signature stores the minimum positional arity and
             // lets the generated wrapper bind defaults, `*args` and
@@ -2194,6 +2190,11 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
             result
         }
         FunctionBody::Host { token, captures } => {
+            // Interpreter functions run on the caller's native stack too, so
+            // they charge the same recursion budget as generated wrappers.
+            let Some(_recursion) = crate::fiber::enter_python_call() else {
+                return crate::fiber::recursion_error();
+            };
             // Interpreter functions carry full parameter metadata. Positional
             // calls with a complete, plain signature dispatch directly; any
             // omitted default, keyword-only/vararg slot or dynamic signature
@@ -3824,6 +3825,13 @@ pub(crate) fn call_kw(
 /// visible to the collector. Small vectors are copied to a stack array;
 /// unusually large signatures root the array for the duration of the call.
 pub(crate) fn call_full_entry(entry: usize, args: &[i64]) -> i64 {
+    // Full-entry trampolines are generated Python bodies reached through the
+    // bound-method binder; charge the recursion budget here too, otherwise a
+    // constructor/method chain (`def __init__(self): self.c = C()`) overflows
+    // the native stack instead of raising RecursionError.
+    let Some(_recursion) = crate::fiber::enter_python_call() else {
+        return crate::fiber::recursion_error();
+    };
     // SAFETY: `entry` is the generated trampoline for this exact argument count.
     let trampoline: extern "C" fn(*const i64) -> i64 =
         unsafe { std::mem::transmute::<usize, extern "C" fn(*const i64) -> i64>(entry) };
@@ -4515,7 +4523,7 @@ extern "C" fn frozenset_new_entry(argv: *const i64) -> i64 {
 /// subclass instance seeded into the mapping storage it owns.
 extern "C" fn dict_new_entry(argv: *const i64) -> i64 {
     // SAFETY: the slot's signature is `(cls, *args, **kwargs)`, so the binder
-    // supplies exactly three slots (the vararg list and the keyword dict).
+    // supplies exactly three slots (the bound varargs and the keyword dict).
     let args = unsafe { std::slice::from_raw_parts(argv, 3) };
     let cls = args[0];
     let Some(class) = new_class_operand(cls) else {
@@ -4525,9 +4533,13 @@ extern "C" fn dict_new_entry(argv: *const i64) -> i64 {
     if class != native && !value::is_native_dict_subclass(class) {
         return new_class_error("dict", cls);
     }
-    let positionals: Vec<i64> = value::as_list(args[1])
-        .map(|items| items.to_vec())
-        .unwrap_or_default();
+    // The generated `__new__` slot is a wrapper, so the shared binder hands
+    // `*args` over as a tuple; a native method body receives a list. Accept
+    // either representation.
+    let positionals: Vec<i64> = match star_sequence(args[1]) {
+        Ok(items) => items,
+        Err(err) => return err,
+    };
     if positionals.len() > 1 {
         return exc::raise_with_message(
             TYPE_ERROR,
@@ -5144,7 +5156,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         // native type hierarchy falls back to) must not run: CPython's
         // `type.__init__` accepts the class-creation arguments and does
         // nothing with them.
-        if value::function_native_name(init) == Some("__object_init__") {
+        if value::is_object_init(init) {
             return created;
         }
         if !value::function_signature(init).is_empty() && value::function_full_entry(init) != 0 {
@@ -5194,7 +5206,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     // class overrides `object.__new__` (the allocator consumed them), matching
     // builtin subclasses (`class N(int): pass; N(3)`) and `__new__`-only
     // classes; a bare class reports CPython's "takes no arguments".
-    if value::function_native_name(init) == Some("__object_init__") {
+    if value::is_object_init(init) {
         if argc == 0
             || value::scalar_payload(instance).is_some()
             || value::container_payload(instance).is_some()
@@ -5641,15 +5653,24 @@ fn dir_value(object: i64) -> i64 {
                 .map(|(name, _)| name),
         );
     } else if let Some(function) = value::as_function(object) {
+        // A bound method proxies the underlying function's metadata and
+        // attribute dictionary, like CPython's method objects.
+        let source = match &function.body {
+            FunctionBody::BoundMethod { receiver, method } => {
+                names.extend(["__func__", "__self__"].map(str::to_string));
+                methods::bound_method_function(*receiver, method).unwrap_or(object)
+            }
+            _ => object,
+        };
         names.extend(["__name__", "__qualname__", "__doc__"].map(str::to_string));
-        if value::function_has_attributes(object) {
+        if value::function_has_attributes(source) {
             names.push("__dict__".to_string());
-            names.extend(value::function_attribute_names(object));
+            names.extend(value::function_attribute_names(source));
         }
-        if value::function_module(object).is_some() {
+        if value::function_module(source).is_some() {
             names.push("__module__".to_string());
         }
-        if value::function_annotations(object).is_some() {
+        if value::function_annotations(source).is_some() {
             names.push("__annotations__".to_string());
         }
         if matches!(&function.body, FunctionBody::Partial { .. }) {
@@ -7329,145 +7350,30 @@ fn get_ipython_value() -> i64 {
     value::instance_new(class)
 }
 
-/// `map(function, iterable, *iterables)`: materialises a list with one call
-/// per tuple of source elements. With several iterables the mapping stops at
-/// the shortest one, matching CPython. The result list, iterators and the
-/// per-call argument vector are live roots while callbacks run, so a
-/// collection inside the callback cannot free them.
+/// `map(function, iterable, *iterables)`: a lazy iterator with one call per
+/// tuple of source elements.
+///
+/// With several iterables the mapping stops at the shortest one, matching
+/// CPython. The callable and every source iterator are validated eagerly and
+/// each item is produced only when the caller steps the result, so an
+/// infinite source stays usable.
 pub(crate) fn map(function: i64, iterable: i64) -> i64 {
     map_many(function, &[iterable])
 }
 
-/// Multi-iterable body of [`map`].
+/// Multi-iterable body of [`map`]; see [`crate::iter::iter_new_map`].
 pub(crate) fn map_many(function: i64, iterables: &[i64]) -> i64 {
-    if !value::truthy(callable(function)) {
-        return exc::raise_with_message(TYPE_ERROR, "map() argument 1 must be callable");
-    }
-    // The callback, every iterator (and their target lists) and the result
-    // list are rooted for the whole loop. The iterators live in this function's
-    // Rust `Vec`, which the conservative collector cannot see, so a collection
-    // triggered by the callback would otherwise reclaim them between steps
-    // (precise mode cannot rely on the stack scan at all). Each iterator is
-    // rooted as it is created, before the next `iter_new` can collect it.
-    // A single `roots` marker releases the callback plus every scoped root
-    // appended below it on all return paths.
-    let roots = crate::heap::root_values(&[function]);
-    let mut iterators = Vec::with_capacity(iterables.len());
-    for &iterable in iterables {
-        let iterator = iter::iter_new(iterable);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        iterators.push(iterator);
-        crate::heap::push_scoped_root(iterator);
-    }
-    let result = value::list_new(Vec::new());
-    crate::heap::push_scoped_root(result);
-    loop {
-        let mut arguments = Vec::with_capacity(iterators.len());
-        // Marker for this row's argument roots. Each item is rooted as soon
-        // as it is produced, before the next iterator steps: multi-iterable
-        // `iter_next` can run user `__next__`/iterable code that collects,
-        // and the accumulated items only live in this Rust `Vec`.
-        let argument_roots = crate::heap::root_values(&[]);
-        for &iterator in &iterators {
-            let mut item = NONE;
-            let status = iter::iter_next(iterator, &mut item);
-            if exc::pending() {
-                crate::heap::release_roots(argument_roots);
-                crate::heap::release_roots(roots);
-                return NONE;
-            }
-            if status == 0 {
-                crate::heap::release_roots(argument_roots);
-                crate::heap::release_roots(roots);
-                return result;
-            }
-            arguments.push(item);
-            crate::heap::push_scoped_root(item);
-        }
-        let mapped = call(function, arguments.len(), arguments.as_ptr());
-        crate::heap::release_roots(argument_roots);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        // `mapped` only lives in a Rust local; keep it reachable while
-        // `push` grows the result list's buffer (which may collect).
-        let mapped_roots = crate::heap::root_values(&[mapped]);
-        if let Some(mut items) = value::list_items_mut(result) {
-            items.push(mapped);
-            crate::heap::write_barrier_edge(result, mapped);
-        }
-        crate::heap::release_roots(mapped_roots);
-    }
+    iter::iter_new_map(function, iterables)
 }
 
-/// `filter(function_or_none, iterable)`: materialises the elements for which
-/// the predicate is truthy (or the element itself when `None` is passed).
+/// `filter(function_or_none, iterable)`: a lazy iterator over the elements
+/// for which the predicate is truthy (or the element itself when `None` is
+/// passed).
+///
+/// The predicate is validated eagerly, the source is stepped only by the
+/// result's `next`, like CPython's `filter` type.
 pub(crate) fn filter(function: i64, iterable: i64) -> i64 {
-    let predicate = if function == NONE {
-        None
-    } else if value::truthy(callable(function)) {
-        Some(function)
-    } else {
-        return exc::raise_with_message(TYPE_ERROR, "filter() argument 1 must be callable or None");
-    };
-    // The predicate, iterator (with its target list) and result list are
-    // rooted for the whole loop: they only live in Rust locals, which the
-    // collector cannot see while the predicate runs, and precise mode
-    // disables the conservative stack scan entirely. The single `roots`
-    // marker releases the predicate plus every scoped root appended below it
-    // on all return paths.
-    let roots = crate::heap::root_values(&[function]);
-    let iterator = iter::iter_new(iterable);
-    if exc::pending() {
-        crate::heap::release_roots(roots);
-        return NONE;
-    }
-    crate::heap::push_scoped_root(iterator);
-    let result = value::list_new(Vec::new());
-    crate::heap::push_scoped_root(result);
-    loop {
-        let mut item = NONE;
-        let status = iter::iter_next(iterator, &mut item);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        if status == 0 {
-            crate::heap::release_roots(roots);
-            return result;
-        }
-        // `item` is the predicate argument and the value pushed on `keep`; it
-        // must stay reachable across the predicate call and its truthiness
-        // test (`__bool__` can run user code).
-        let item_roots = crate::heap::root_values(&[item]);
-        let keep = match predicate {
-            None => value::truthy(item),
-            Some(function) => {
-                let verdict = call(function, 1, &item);
-                if exc::pending() {
-                    crate::heap::release_roots(item_roots);
-                    crate::heap::release_roots(roots);
-                    return NONE;
-                }
-                // `verdict` is only a Rust local while `truthy` may collect.
-                let verdict_roots = crate::heap::root_values(&[verdict]);
-                let keep = value::truthy(verdict);
-                crate::heap::release_roots(verdict_roots);
-                keep
-            }
-        };
-        if keep {
-            if let Some(mut items) = value::list_items_mut(result) {
-                items.push(item);
-                crate::heap::write_barrier_edge(result, item);
-            }
-        }
-        crate::heap::release_roots(item_roots);
-    }
+    iter::iter_new_filter(function, iterable, false)
 }
 
 // `all` and dict unpacking
@@ -9567,6 +9473,38 @@ mod tests {
         exc::clear();
     }
 
+    /// `tuple.__new__(Sub, (1, 2))` allocates a `Sub` carrying the two
+    /// elements, `tuple.__new__(tuple)` builds the empty tuple, and an extra
+    /// positional is CPython's arity error. The same slot shape backs `list`,
+    /// `set` and `frozenset`, so the binding is exercised once.
+    #[test]
+    fn builtin_container_new_slot_binds_the_class_explicitly() {
+        exc::init();
+        let slot = builtin_new_function("tuple").expect("tuple __new__");
+        let native = value::native_class("tuple");
+        let subclass = value::class_new("T".to_string(), native, Vec::new());
+        let contents = value::tuple_new(vec![int(1), int(2)]);
+
+        let args = [subclass, contents];
+        let built = call(slot, 2, args.as_ptr());
+        assert!(!exc::pending(), "tuple.__new__ raised");
+        assert!(instance_of(built, subclass));
+        assert_eq!(value::as_tuple(built), Some(&[int(1), int(2)][..]));
+
+        let empty = call(slot, 1, [native].as_ptr());
+        assert!(!exc::pending(), "tuple.__new__(tuple) raised");
+        assert_eq!(value::as_tuple(empty), Some(&[] as &[i64]));
+
+        let extra = [native, contents, contents];
+        let _ = call(slot, 3, extra.as_ptr());
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "tuple.__new__() takes at most 2 positional argument(s) (3 given)"
+        );
+        exc::clear();
+    }
+
     #[test]
     fn varargs_closures_prefix_the_captured_values() {
         exc::init();
@@ -10363,11 +10301,17 @@ mod tests {
         let left = value::list_new(vec![int(1), int(2), int(3)]);
         let right = value::list_new(vec![string("x"), string("y")]);
         let sources = [left, right];
-        assert_eq!(rendered(zip(2, sources.as_ptr())), "[(1, 'x'), (2, 'y')]");
-        assert_eq!(integers(zip(0, std::ptr::null())), Vec::<i64>::new());
+        assert_eq!(
+            rendered(list_from(zip(2, sources.as_ptr()))),
+            "[(1, 'x'), (2, 'y')]"
+        );
+        assert_eq!(
+            integers(list_from(zip(0, std::ptr::null()))),
+            Vec::<i64>::new()
+        );
 
         let single = [value::list_new(vec![int(7), int(8)])];
-        assert_eq!(rendered(zip(1, single.as_ptr())), "[(7,), (8,)]");
+        assert_eq!(rendered(list_from(zip(1, single.as_ptr()))), "[(7,), (8,)]");
 
         let invalid = [int(3)];
         assert_eq!(zip(1, invalid.as_ptr()), NONE);
@@ -10383,11 +10327,15 @@ mod tests {
         let longer = value::list_new(vec![int(1), int(2)]);
         let shorter = value::list_new(vec![int(3)]);
         let sources = [longer, shorter];
-        assert_eq!(rendered(zip_strict(2, sources.as_ptr(), false)), "[(1, 3)]");
+        assert_eq!(
+            rendered(list_from(zip_strict(2, sources.as_ptr(), false))),
+            "[(1, 3)]"
+        );
         assert!(!exc::pending());
 
-        // A later source that ended first is reported as shorter.
-        assert_eq!(zip_strict(2, sources.as_ptr(), true), NONE);
+        // A later source that ended first is reported as shorter. `zip` is
+        // lazy, so the mismatch surfaces while the result is consumed.
+        assert_eq!(list_from(zip_strict(2, sources.as_ptr(), true)), NONE);
         assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
         assert_eq!(
             pending_message(),
@@ -10400,7 +10348,7 @@ mod tests {
         let first = value::list_new(vec![int(1)]);
         let second = value::list_new(vec![int(2), int(3)]);
         let sources = [first, second];
-        assert_eq!(zip_strict(2, sources.as_ptr(), true), NONE);
+        assert_eq!(list_from(zip_strict(2, sources.as_ptr(), true)), NONE);
         assert_eq!(
             pending_message(),
             "zip() argument 2 is longer than argument 1"
@@ -10412,7 +10360,7 @@ mod tests {
         let b = value::list_new(vec![int(4), int(5), int(6)]);
         let c = value::list_new(vec![int(7), int(8)]);
         let sources = [a, b, c];
-        assert_eq!(zip_strict(3, sources.as_ptr(), true), NONE);
+        assert_eq!(list_from(zip_strict(3, sources.as_ptr(), true)), NONE);
         assert_eq!(
             pending_message(),
             "zip() argument 3 is shorter than arguments 1-2"
@@ -10423,7 +10371,7 @@ mod tests {
         let b = value::list_new(vec![int(2)]);
         let c = value::list_new(vec![int(3), int(4)]);
         let sources = [a, b, c];
-        assert_eq!(zip_strict(3, sources.as_ptr(), true), NONE);
+        assert_eq!(list_from(zip_strict(3, sources.as_ptr(), true)), NONE);
         assert_eq!(
             pending_message(),
             "zip() argument 3 is longer than arguments 1-2"
@@ -10435,11 +10383,14 @@ mod tests {
         let right = value::list_new(vec![int(3), int(4)]);
         let sources = [left, right];
         assert_eq!(
-            rendered(zip_strict(2, sources.as_ptr(), true)),
+            rendered(list_from(zip_strict(2, sources.as_ptr(), true))),
             "[(1, 3), (2, 4)]"
         );
         assert!(!exc::pending());
-        assert_eq!(rendered(zip_strict(0, std::ptr::null(), true)), "[]");
+        assert_eq!(
+            rendered(list_from(zip_strict(0, std::ptr::null(), true))),
+            "[]"
+        );
         assert!(!exc::pending());
     }
 
@@ -10452,20 +10403,32 @@ mod tests {
         let args = [left, right];
 
         let pairs = [string("strict"), TRUE];
-        assert_eq!(call_kw(zip_fn, 2, args.as_ptr(), 1, pairs.as_ptr()), NONE);
+        assert_eq!(
+            list_from(call_kw(zip_fn, 2, args.as_ptr(), 1, pairs.as_ptr())),
+            NONE
+        );
         assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
         exc::init();
 
         let pairs = [string("strict"), FALSE];
         assert_eq!(
-            rendered(call_kw(zip_fn, 2, args.as_ptr(), 1, pairs.as_ptr())),
+            rendered(list_from(call_kw(
+                zip_fn,
+                2,
+                args.as_ptr(),
+                1,
+                pairs.as_ptr()
+            ))),
             "[(1, 3)]"
         );
         assert!(!exc::pending());
 
         // Any truthy object enables the check, like `PyObject_IsTrue`.
         let pairs = [string("strict"), int(1)];
-        assert_eq!(call_kw(zip_fn, 2, args.as_ptr(), 1, pairs.as_ptr()), NONE);
+        assert_eq!(
+            list_from(call_kw(zip_fn, 2, args.as_ptr(), 1, pairs.as_ptr())),
+            NONE
+        );
         assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
         exc::init();
 
@@ -10479,7 +10442,13 @@ mod tests {
 
         // No keyword keeps the plain positional path.
         assert_eq!(
-            rendered(call_kw(zip_fn, 2, args.as_ptr(), 0, std::ptr::null())),
+            rendered(list_from(call_kw(
+                zip_fn,
+                2,
+                args.as_ptr(),
+                0,
+                std::ptr::null()
+            ))),
             "[(1, 3)]"
         );
         assert!(!exc::pending());
@@ -10763,6 +10732,9 @@ mod tests {
         let listed = list_from(ranged(0, 4, 1));
         let summed = sum(ranged(0, 4, 1), int(0));
         let ordered = sorted(3, [source, NONE, TRUE].as_ptr());
+        // `zip` is lazy: the iterator only lives in this native frame, so pin
+        // it explicitly across the collection (precise mode does not scan it).
+        let keep = crate::heap::root_values(&[enumerated, zipped]);
 
         for _ in 0..128 {
             let _ = string("garbage");
@@ -10770,7 +10742,8 @@ mod tests {
         crate::heap::collect();
 
         assert_eq!(rendered(enumerated), "[(0, 'a'), (1, 'b')]");
-        assert_eq!(rendered(zipped), "[('a',), ('b',)]");
+        assert_eq!(rendered(list_from(zipped)), "[('a',), ('b',)]");
+        crate::heap::release_roots(keep);
         assert_eq!(integers(listed), vec![0, 1, 2, 3]);
         assert_eq!(rendered(ordered), "['b', 'a']");
         assert_eq!(value::as_integer(summed), Some(6));
@@ -10805,11 +10778,8 @@ mod tests {
     }
 
     #[test]
-    fn map_and_filter_root_their_loop_locals_across_callback_collections() {
+    fn map_and_filter_step_lazily_through_callback_collections() {
         let _guard = crate::heap::heap_reset_test_guard();
-        // Register this test thread with the heap so `root_values` actually
-        // records scoped roots; without a registration they are no-ops and
-        // the root-count assertion below would not describe the loop state.
         crate::heap::reset();
         exc::init();
         let source = value::list_new(vec![int(1), int(2), int(3), int(4)]);
@@ -10821,37 +10791,103 @@ mod tests {
         // The callback allocates, so the test's own values are rooted too:
         // precise mode does not scan this native stack.
         let test_roots = crate::heap::root_values(&[source, callback]);
-        let baseline = crate::heap::scoped_root_count();
 
-        // `map(function, iterable)`: the callback and iterator must be rooted
-        // when the collection runs, and the loop must keep stepping afterwards.
+        // `map` validates eagerly but consumes nothing until it is stepped;
+        // each step roots its argument list across the callback's collection.
+        GC_CALLBACK_ROOTS.store(0, std::sync::atomic::Ordering::SeqCst);
         let mapped = builtin_call(Builtin::Map, &[callback, source]);
         assert!(!exc::pending(), "{}", pending_message());
-        assert_eq!(crate::heap::scoped_root_count(), baseline);
-        assert!(
-            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) >= baseline + 3,
-            "map ran its callback without rooting the iterator and result"
+        assert_eq!(
+            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "map consumed its source before the first step"
         );
         let mapped_roots = crate::heap::root_values(&[mapped]);
-        assert_eq!(integers(mapped), vec![1, 2, 3, 4]);
+        assert_eq!(integers(list_from(mapped)), vec![1, 2, 3, 4]);
+        assert!(
+            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "map ran its callback without rooting the step's arguments"
+        );
 
-        // `filter(function, iterable)` roots the same loop locals.
-        exc::init();
+        // `filter` has the same lazy stepping and rooting.
+        GC_CALLBACK_ROOTS.store(0, std::sync::atomic::Ordering::SeqCst);
         let filtered = builtin_call(Builtin::Filter, &[callback, source]);
         assert!(!exc::pending(), "{}", pending_message());
-        // `mapped` is still explicitly rooted here (`mapped_roots`), so the
-        // baseline is one above the pre-map count.
-        assert_eq!(crate::heap::scoped_root_count(), baseline + 1);
-        assert!(
-            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) >= baseline + 3,
-            "filter ran its predicate without rooting the iterator and result"
+        assert_eq!(
+            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "filter consumed its source before the first step"
         );
         let filtered_roots = crate::heap::root_values(&[filtered]);
-        assert_eq!(integers(filtered), vec![1, 2, 3, 4]);
+        assert_eq!(integers(list_from(filtered)), vec![1, 2, 3, 4]);
+        assert!(
+            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "filter ran its predicate without rooting the step's argument"
+        );
 
         crate::heap::release_roots(filtered_roots);
         crate::heap::release_roots(mapped_roots);
         crate::heap::release_roots(test_roots);
+    }
+
+    /// Increasing counter used by the laziness tests: never returns the
+    /// sentinel and never exhausts.
+    static LAZY_COUNTER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    extern "C" fn lazy_counter(_argv: *const i64) -> i64 {
+        int(LAZY_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+    }
+
+    extern "C" fn is_even_predicate(argv: *const i64) -> i64 {
+        // SAFETY: `call` passes a pointer to one live tagged argument.
+        let item = unsafe { *argv };
+        value::bool_value(value::as_integer(item).is_some_and(|n| n % 2 == 0))
+    }
+
+    #[test]
+    fn filter_map_and_zip_are_lazy_over_infinite_sources() {
+        exc::init();
+        let infinite = || {
+            let callable =
+                value::function_new(lazy_counter as *const () as usize, 0, "counter".to_string());
+            iter::iter_callable(callable, NONE)
+        };
+        let even = value::function_new(
+            is_even_predicate as *const () as usize,
+            1,
+            "is_even".to_string(),
+        );
+
+        // `list(islice(filter(isEven, count()), 4))`: the old eager filter
+        // never returned here, so step four items by hand.
+        LAZY_COUNTER.store(0, std::sync::atomic::Ordering::SeqCst);
+        let filtered = filter(even, infinite());
+        let mut first_four = Vec::new();
+        let mut out = NONE;
+        while first_four.len() < 4 && iter::iter_next(filtered, &mut out) == 1 {
+            first_four.push(value::as_integer(out).unwrap_or(i64::MIN));
+        }
+        assert_eq!(first_four, vec![0, 2, 4, 6]);
+        assert!(!exc::pending());
+
+        // `zip` stops at its shortest source, so a finite source bounds it.
+        LAZY_COUNTER.store(0, std::sync::atomic::Ordering::SeqCst);
+        let finite = value::list_new(vec![string("a"), string("b")]);
+        let source = infinite();
+        let args = [finite, source];
+        let zipped = list_from(zip(2, args.as_ptr()));
+        assert_eq!(value::as_list(zipped).map(|rows| rows.len()), Some(2));
+        assert!(!exc::pending());
+
+        // `map` over an infinite source yields items one step at a time.
+        LAZY_COUNTER.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mapped = map(even, infinite());
+        let mut out = NONE;
+        for expected in [true, false, true] {
+            assert_eq!(iter::iter_next(mapped, &mut out), 1);
+            assert_eq!(out, value::bool_value(expected));
+        }
+        assert!(!exc::pending());
     }
 
     #[test]

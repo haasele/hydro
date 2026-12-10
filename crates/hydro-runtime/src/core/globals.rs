@@ -103,14 +103,37 @@ pub(crate) fn try_get(module: &str, name: &str) -> Option<i64> {
     read_globals().get(&store_key).copied()
 }
 
-/// Reads `module.name`, consulting the store and then the cached `globals()`
-/// view (see [`lookup`]). A missing entry raises CPython's `NameError`
-/// (`name '<name>' is not defined`) and returns `None`.
+/// Reads `module.name`, consulting the store, the cached `globals()` view
+/// (see [`lookup`]) and finally the `builtins` namespace.
+///
+/// That is CPython's `LOAD_GLOBAL` order: a program that installs `len`
+/// through `globals()[...]` or rebinds `builtins.len` must be observed by a
+/// later global read. The builtins fallback only runs on a miss, and only for
+/// a name the `builtins` module actually exposes; every other name raises
+/// CPython's `NameError` (`name '<name>' is not defined`) and returns `None`.
 pub(crate) fn get(module: &str, name: &str) -> i64 {
-    match lookup(module, name) {
-        Some(value) => value,
-        None => exc::raise_with_message(NAME_ERROR, &format!("name '{name}' is not defined")),
+    if let Some(value) = lookup(module, name) {
+        return value;
     }
+    if let Some(value) = builtin_fallback(name) {
+        return value;
+    }
+    exc::raise_with_message(NAME_ERROR, &format!("name '{name}' is not defined"))
+}
+
+/// The `builtins` namespace value of `name`, without raising for a miss.
+///
+/// A program assignment (`builtins.len = value`) is stored as an attribute
+/// override and resolved here first, so dynamic builtin calls see it.
+fn builtin_fallback(name: &str) -> Option<i64> {
+    let value = crate::modules::module_get_by_name("builtins", name);
+    if exc::pending() {
+        // The builtins module reports a miss as `AttributeError`; the caller
+        // needs its own `NameError`.
+        exc::clear();
+        return None;
+    }
+    (value != NONE).then_some(value)
 }
 
 /// Forgets every stored global (a fresh program run).
@@ -456,6 +479,34 @@ mod tests {
         assert_eq!(get("app", "missing"), NONE);
         assert_eq!(exc::pending_tag(), NAME_ERROR as i64);
         assert_eq!(pending_message(), "name 'missing' is not defined");
+    }
+
+    #[test]
+    fn get_falls_back_to_the_builtins_namespace() {
+        let _guard = test_guard();
+        reset();
+        exc::init();
+        // CPython's LOAD_GLOBAL continues into builtins after the module
+        // namespace, so a builtin name resolves without a module binding.
+        assert_ne!(get("mod", "len"), NONE);
+        assert!(!exc::pending());
+
+        // `builtins.len = value` is stored as an attribute override and must
+        // win over the native function for a dynamic builtin lookup.
+        set_attribute_override("builtins", "len", int(7));
+        assert_eq!(get("mod", "len"), int(7));
+        assert!(!exc::pending());
+
+        // Dropping the override restores the native value.
+        assert!(remove_attribute_override("builtins", "len"));
+        assert_ne!(get("mod", "len"), int(7));
+        assert!(!exc::pending());
+
+        // A name the builtins module does not expose still raises NameError
+        // rather than leaking the builtins lookup's AttributeError.
+        assert_eq!(get("mod", "not_a_builtin"), NONE);
+        assert_eq!(exc::pending_tag(), NAME_ERROR as i64);
+        assert_eq!(pending_message(), "name 'not_a_builtin' is not defined");
     }
 
     #[test]

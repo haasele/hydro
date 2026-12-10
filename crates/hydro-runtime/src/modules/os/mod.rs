@@ -1336,6 +1336,38 @@ fn os_close(args: &[i64]) -> i64 {
     }
 }
 
+/// `os.closerange(fd_low, fd_high)`: closes every descriptor in
+/// `[fd_low, fd_high)`, ignoring errors from already-closed or invalid
+/// descriptors (`EBADF`), exactly like CPython's C loop. Negative bounds
+/// simply select an empty or clamped range.
+fn os_closerange(args: &[i64]) -> i64 {
+    let low = match os_fd_argument(args[0]) {
+        Ok(fd) => fd,
+        Err(err) => return err,
+    };
+    let high = match os_fd_argument(args[1]) {
+        Ok(fd) => fd,
+        Err(err) => return err,
+    };
+    #[cfg(unix)]
+    {
+        for fd in low.max(0)..high {
+            // SAFETY: the kernel validates the descriptor; a closed or
+            // invalid one reports `EBADF`, which CPython ignores here.
+            unsafe { libc::close(fd) };
+        }
+        NONE
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (low, high);
+        exc::raise_with_message(
+            exc::NOT_IMPLEMENTED_ERROR,
+            "os.closerange is not supported on this platform",
+        )
+    }
+}
+
 /// `os.fstat(fd)`: metadata of an open descriptor, shaped exactly like
 /// `os.stat`'s `stat_result`.
 fn os_fstat(args: &[i64]) -> i64 {
@@ -3847,6 +3879,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "getgid" => os_credential("getgid"),
         "getegid" => os_credential("getegid"),
         "close" => os_close(args),
+        "closerange" => os_closerange(args),
         "fstat" => os_fstat(args),
         "isatty" => os_isatty(args),
         "getcwdb" => os_getcwdb(),

@@ -2062,7 +2062,7 @@ mod tests {
         // Native function as a map callback.
         let values = value::list_new(vec![int(1), int(4), int(9)]);
         let mapped = crate::builtins::map(sqrt, values);
-        let items = value::as_list(mapped).expect("list");
+        let items = value::as_list(crate::core::builtins::list_from(mapped)).expect("list");
         assert_eq!(items.len(), 3);
         assert_eq!(as_float(items[0]), 1.0);
         assert_eq!(as_float(items[2]), 3.0);
@@ -2071,7 +2071,7 @@ mod tests {
         let truth = get("operator", "truth");
         let candidates = value::list_new(vec![int(0), int(2), NONE, string("x")]);
         let filtered = crate::builtins::filter(truth, candidates);
-        let items = value::as_list(filtered).expect("list");
+        let items = value::as_list(crate::core::builtins::list_from(filtered)).expect("list");
         assert_eq!(items.len(), 2);
     }
     #[test]
@@ -2346,7 +2346,7 @@ mod tests {
 
         let values = value::list_new(vec![int(1), int(9)]);
         let mapped = crate::abi::hydro_map(sqrt, values);
-        let items = value::as_list(mapped).expect("list");
+        let items = value::as_list(crate::abi::hydro_list_from(mapped)).expect("list");
         assert_eq!(as_float(items[1]), 3.0);
         exc::init();
         assert_eq!(

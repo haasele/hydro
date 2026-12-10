@@ -322,6 +322,24 @@ fn nullcontext_new(enter_result: i64) -> i64 {
     instance
 }
 
+/// Entry of the coroutine returned by `nullcontext.__aenter__`.
+extern "C" fn nullcontext_aenter_entry(argv: *const i64) -> i64 {
+    // SAFETY: `argv` is the `[enter_result]` buffer created by
+    // `coroutine_new`.
+    unsafe { *argv }
+}
+
+/// `nullcontext.__aenter__`: CPython declares it `async def`, so the call
+/// returns a coroutine. Awaiting the `enter_result` directly instead would
+/// treat a generator or async generator result as the awaitable itself.
+fn nullcontext_aenter(manager: i64) -> i64 {
+    let result = value::instance_attr(manager, "enter_result").unwrap_or(NONE);
+    let roots = heap::root_values(&[result]);
+    let coroutine = coroutine_new(nullcontext_aenter_entry, vec![result]);
+    heap::release_roots(roots);
+    coroutine
+}
+
 /// Cached `redirect_stdout`/`redirect_stderr` class. The manager keeps a
 /// stack of previous targets in `_old_targets`, so one instance is both
 /// reusable and re-entrant, matching CPython's `_RedirectStream`.
@@ -595,9 +613,8 @@ fn contextlib_call(function: &str, args: &[i64]) -> i64 {
         "_contextdecorator_call" => contextdecorator_call(args),
         "_contextdecorator_recreate_cm" => args.first().copied().unwrap_or(NONE),
         "_contextdecorator_invoke" => contextdecorator_invoke(args, &[]),
-        "_nullcontext_enter" | "_nullcontext_aenter" => {
-            value::instance_attr(args[0], "enter_result").unwrap_or(NONE)
-        }
+        "_nullcontext_enter" => value::instance_attr(args[0], "enter_result").unwrap_or(NONE),
+        "_nullcontext_aenter" => nullcontext_aenter(args[0]),
         // Returning false keeps the exception raised by the block.
         "_nullcontext_exit" | "_nullcontext_aexit" => value::bool_value(false),
         // The decorator keeps `func` as the partial's bound argument; the
@@ -657,6 +674,38 @@ fn contextlib_call(function: &str, args: &[i64]) -> i64 {
             None => missing_attribute("contextlib", function),
         },
         "_exitstack_pop_all" => exitstack_pop_all(args[0]),
+        "_exitstack_create_exit_wrapper" => match args {
+            [cm, cm_exit] => exitstack_create_exit_wrapper(*cm, *cm_exit),
+            _ => exc::raise_with_message(
+                TYPE_ERROR,
+                "_create_exit_wrapper() takes exactly 2 arguments",
+            ),
+        },
+        "_exitstack_create_cb_wrapper" => exitstack_create_cb_wrapper(args, &[]),
+        "_exitstack_push_cm_exit" => match args {
+            [stack, cm, cm_exit] => exitstack_push_cm_exit(*stack, *cm, *cm_exit),
+            _ => exc::raise_with_message(
+                TYPE_ERROR,
+                "_push_cm_exit() takes exactly 3 arguments",
+            ),
+        },
+        "_exitstack_push_async_cm_exit" => match args {
+            [stack, cm, cm_exit] => exitstack_push_async_cm_exit(*stack, *cm, *cm_exit),
+            _ => exc::raise_with_message(
+                TYPE_ERROR,
+                "_push_async_cm_exit() takes exactly 3 arguments",
+            ),
+        },
+        "_exitstack_push_exit_callback" => match args {
+            [stack, callback, is_sync] => {
+                exitstack_push_exit_callback(*stack, *callback, value::truthy(*is_sync))
+            }
+            [stack, callback] => exitstack_push_exit_callback(*stack, *callback, true),
+            _ => exc::raise_with_message(
+                TYPE_ERROR,
+                "_push_exit_callback() takes 2 or 3 arguments",
+            ),
+        },
         // `asynccontextmanager(func)` and its manager.
         "asynccontextmanager" => {
             let Some(&function) = args.first() else {
@@ -744,6 +793,9 @@ fn contextlib_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) 
             Some((&stack, rest)) => async_exitstack_push_callback(stack, rest, keywords),
             None => missing_attribute("contextlib", function),
         },
+        // `_create_cb_wrapper(callback, *args, **kwargs)` keeps the keyword
+        // names for the generated `_exit_wrapper`.
+        "_exitstack_create_cb_wrapper" => exitstack_create_cb_wrapper(args, keywords),
         // The async decorator wrapper forwards every call-site keyword to the
         // decorated coroutine function.
         "_async_contextmanager_wrapper" => async_contextdecorator_invoke(args, keywords),
@@ -858,6 +910,14 @@ fn exitstack_class() -> i64 {
     let pop_all = value::native_function_new("contextlib", "_exitstack_pop_all", 1);
     let close = value::native_function_new("contextlib", "_exitstack_close", 1);
     let getattr = value::native_function_new("contextlib", "_exitstack_getattr", 2);
+    let create_exit_wrapper =
+        value::native_function_new("contextlib", "_exitstack_create_exit_wrapper", 2);
+    let create_cb_wrapper =
+        value::native_function_new("contextlib", "_exitstack_create_cb_wrapper", usize::MAX);
+    let push_cm_exit =
+        value::native_function_new("contextlib", "_exitstack_push_cm_exit", 3);
+    let push_exit_callback =
+        value::native_function_new("contextlib", "_exitstack_push_exit_callback", 3);
     let methods = vec![
         ("__enter__".to_string(), enter, hydro_ir::MethodKind::Normal),
         ("__exit__".to_string(), exit, hydro_ir::MethodKind::Normal),
@@ -879,6 +939,26 @@ fn exitstack_class() -> i64 {
         ),
         ("close".to_string(), close, hydro_ir::MethodKind::Normal),
         (
+            "_create_exit_wrapper".to_string(),
+            create_exit_wrapper,
+            hydro_ir::MethodKind::Staticmethod,
+        ),
+        (
+            "_create_cb_wrapper".to_string(),
+            create_cb_wrapper,
+            hydro_ir::MethodKind::Staticmethod,
+        ),
+        (
+            "_push_cm_exit".to_string(),
+            push_cm_exit,
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "_push_exit_callback".to_string(),
+            push_exit_callback,
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
             "__getattr__".to_string(),
             getattr,
             hydro_ir::MethodKind::Normal,
@@ -893,6 +973,10 @@ fn exitstack_class() -> i64 {
         pop_all,
         close,
         getattr,
+        create_exit_wrapper,
+        create_cb_wrapper,
+        push_cm_exit,
+        push_exit_callback,
     ]);
     // `__doc__` is a class slot so an instance created by the generic class
     // call (no native constructor runs) still reports the class docstring
@@ -1216,6 +1300,65 @@ fn exitstack_push(stack: i64, exit: i64) -> i64 {
     exit
 }
 
+/// `_BaseExitStack._create_exit_wrapper(cm, cm_exit)`: CPython's
+/// `MethodType(cm_exit, cm)`, which binds the receiver to the unbound
+/// `__exit__` method. The native partial performs the same call.
+fn exitstack_create_exit_wrapper(cm: i64, cm_exit: i64) -> i64 {
+    if value::as_function(cm_exit).is_some() {
+        value::partial_new(cm_exit, vec![cm])
+    } else {
+        cm_exit
+    }
+}
+
+/// `_BaseExitStack._create_cb_wrapper(callback, *args, **kwargs)`: the
+/// `_exit_wrapper` closure CPython's `callback` registers.
+fn exitstack_create_cb_wrapper(
+    args: &[i64],
+    keywords: &[(String, i64)],
+) -> i64 {
+    let Some((&function, positional)) = args.split_first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "_create_cb_wrapper() missing required argument 'callback'",
+        );
+    };
+    exitstack_callback_wrapper(function, positional, keywords)
+}
+
+/// `_BaseExitStack._push_cm_exit(cm, cm_exit)`: register the manager's exit
+/// method as a suppressing callback.
+fn exitstack_push_cm_exit(stack: i64, cm: i64, cm_exit: i64) -> i64 {
+    let roots = heap::root_values(&[cm, cm_exit]);
+    let wrapper = exitstack_create_exit_wrapper(cm, cm_exit);
+    let wrapper_roots = heap::root_values(&[wrapper]);
+    exitstack_push_entry(stack, cm_exit, wrapper, &[], &[], true, false);
+    heap::release_roots(wrapper_roots);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `AsyncExitStack._push_async_cm_exit(cm, cm_exit)`: the awaitable spelling
+/// of `_push_cm_exit`.
+fn exitstack_push_async_cm_exit(stack: i64, cm: i64, cm_exit: i64) -> i64 {
+    let roots = heap::root_values(&[cm, cm_exit]);
+    let wrapper = exitstack_create_exit_wrapper(cm, cm_exit);
+    let wrapper_roots = heap::root_values(&[wrapper]);
+    exitstack_push_entry(stack, cm_exit, wrapper, &[], &[], true, true);
+    heap::release_roots(wrapper_roots);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `_BaseExitStack._push_exit_callback(callback, is_sync=True)`: register an
+/// already-built callback. `is_sync` false marks an awaitable callback.
+fn exitstack_push_exit_callback(stack: i64, callback: i64, is_sync: bool) -> i64 {
+    let roots = heap::root_values(&[callback]);
+    exitstack_push_entry(stack, callback, callback, &[], &[], true, !is_sync);
+    heap::release_roots(roots);
+    NONE
+}
+
 /// `ExitStack.callback(function, *args, **kwargs)`: register a plain callable
 /// and return it. The callback runs with exactly the bound arguments through
 /// CPython's `_exit_wrapper`, which cannot suppress the block exception.
@@ -1265,12 +1408,21 @@ fn exitstack_pop_all(stack: i64) -> i64 {
             "'ExitStack' object has no attribute '_exit_callbacks'",
         );
     };
-    let roots = heap::root_values(&[stack, callbacks]);
+    // CPython builds `type(self)()`, so a subclass keeps its own type (and
+    // any overridden `__init__` runs) on the transferred stack. Construct it
+    // before touching the receiver's list, matching CPython when the
+    // constructor raises.
+    let class = value::instance_class_value(stack).unwrap_or_else(exitstack_class);
+    let roots = heap::root_values(&[stack, callbacks, class]);
+    let new_stack = crate::core::builtins::call(class, 0, std::ptr::null());
+    if exc::pending() {
+        heap::release_roots(roots);
+        return NONE;
+    }
+    let new_roots = heap::root_values(&[new_stack]);
     let fresh = value::list_new(Vec::new());
     let fresh_roots = heap::root_values(&[fresh]);
     value::instance_setattr(stack, "_exit_callbacks".to_string(), fresh);
-    let new_stack = exitstack_new();
-    let new_roots = heap::root_values(&[new_stack]);
     value::instance_setattr(new_stack, "_exit_callbacks".to_string(), callbacks);
     heap::release_roots(new_roots);
     heap::release_roots(fresh_roots);
@@ -1381,12 +1533,12 @@ fn exitstack_exit(stack: i64, exc_type: i64, exception: i64, traceback: i64) -> 
     }
     let result = match pending_raise {
         Some(error) => {
-            // A bare re-raise would attach the active handler as `__context__`
-            // again; CPython restores the carefully built chain afterwards.
-            let fixed = exc::exception_attr(error, "__context__").unwrap_or(NONE);
-            let raised = exc::raise_value(error);
-            let _ = crate::core::methods::setattr(error, b"__context__".as_ptr(), 11, fixed);
-            raised
+            // CPython's `raise exc` inside `except BaseException` keeps the
+            // chain built above: it re-raises the captured object rather than
+            // performing a source-level `raise`, which would add the active
+            // handler as `__context__` again. Publishing the object unchanged
+            // is the equivalent of `RERAISE`/`_PyErr_SetRaisedException`.
+            exc::raise_value_unchained(error)
         }
         None => value::bool_value(received && suppressed),
     };
@@ -1835,11 +1987,29 @@ fn aclosing_new(thing: i64) -> i64 {
     instance
 }
 
+/// Entry of the coroutine returned by `aclosing.__aenter__`.
+extern "C" fn aclosing_enter_entry(argv: *const i64) -> i64 {
+    // SAFETY: `argv` is the `[thing]` buffer created by `coroutine_new`.
+    unsafe { *argv }
+}
+
 /// `aclosing.__aenter__`: hand back the wrapped object.
+///
+/// CPython defines `__aenter__` as an `async def`, so the call returns a
+/// coroutine rather than the wrapped object itself. Returning the object
+/// directly would make the `async with` lowering await a value that may be an
+/// async generator (the `aclosing(async_gen)` case).
 fn aclosing_enter(closer: i64) -> i64 {
-    value::instance_attr(closer, "thing").unwrap_or_else(|| {
-        exc::raise_with_message(ATTRIBUTE_ERROR, "'aclosing' object has no attribute 'thing'")
-    })
+    let Some(thing) = value::instance_attr(closer, "thing") else {
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            "'aclosing' object has no attribute 'thing'",
+        );
+    };
+    let roots = heap::root_values(&[thing]);
+    let coroutine = coroutine_new(aclosing_enter_entry, vec![thing]);
+    heap::release_roots(roots);
+    coroutine
 }
 
 /// `aclosing.__aexit__`: `await thing.aclose()` on both the normal and the
@@ -2408,6 +2578,28 @@ fn async_exitstack_class() -> i64 {
     let push_callback =
         value::native_function_new("contextlib", "_async_exitstack_push_callback", usize::MAX);
     let getattr = value::native_function_new("contextlib", "_async_exitstack_getattr", 2);
+    // The sync `_BaseExitStack` surface. CPython's `AsyncExitStack` inherits
+    // it from `_BaseExitStack`, so instances expose (and run) `push`,
+    // `callback`, `enter_context` and `pop_all` alongside the async methods.
+    let push = value::native_function_new("contextlib", "_exitstack_push", 2);
+    let callback = value::native_function_new("contextlib", "_exitstack_callback", usize::MAX);
+    let sync_enter_context =
+        value::native_function_new("contextlib", "_exitstack_enter_context", 2);
+    let pop_all = value::native_function_new("contextlib", "_exitstack_pop_all", 1);
+    let create_exit_wrapper =
+        value::native_function_new("contextlib", "_exitstack_create_exit_wrapper", 2);
+    let create_cb_wrapper =
+        value::native_function_new("contextlib", "_exitstack_create_cb_wrapper", usize::MAX);
+    let create_async_exit_wrapper =
+        value::native_function_new("contextlib", "_exitstack_create_exit_wrapper", 2);
+    let create_async_cb_wrapper =
+        value::native_function_new("contextlib", "_exitstack_create_cb_wrapper", usize::MAX);
+    let push_cm_exit =
+        value::native_function_new("contextlib", "_exitstack_push_cm_exit", 3);
+    let push_async_cm_exit =
+        value::native_function_new("contextlib", "_exitstack_push_async_cm_exit", 3);
+    let push_exit_callback =
+        value::native_function_new("contextlib", "_exitstack_push_exit_callback", 3);
     let methods = vec![
         (
             "__aenter__".to_string(),
@@ -2431,6 +2623,57 @@ fn async_exitstack_class() -> i64 {
             push_callback,
             hydro_ir::MethodKind::Normal,
         ),
+        ("push".to_string(), push, hydro_ir::MethodKind::Normal),
+        (
+            "callback".to_string(),
+            callback,
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "enter_context".to_string(),
+            sync_enter_context,
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "pop_all".to_string(),
+            pop_all,
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "_create_exit_wrapper".to_string(),
+            create_exit_wrapper,
+            hydro_ir::MethodKind::Staticmethod,
+        ),
+        (
+            "_create_cb_wrapper".to_string(),
+            create_cb_wrapper,
+            hydro_ir::MethodKind::Staticmethod,
+        ),
+        (
+            "_create_async_exit_wrapper".to_string(),
+            create_async_exit_wrapper,
+            hydro_ir::MethodKind::Staticmethod,
+        ),
+        (
+            "_create_async_cb_wrapper".to_string(),
+            create_async_cb_wrapper,
+            hydro_ir::MethodKind::Staticmethod,
+        ),
+        (
+            "_push_cm_exit".to_string(),
+            push_cm_exit,
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "_push_async_cm_exit".to_string(),
+            push_async_cm_exit,
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "_push_exit_callback".to_string(),
+            push_exit_callback,
+            hydro_ir::MethodKind::Normal,
+        ),
         (
             "__getattr__".to_string(),
             getattr,
@@ -2445,6 +2688,17 @@ fn async_exitstack_class() -> i64 {
         push_exit,
         push_callback,
         getattr,
+        push,
+        callback,
+        sync_enter_context,
+        pop_all,
+        create_exit_wrapper,
+        create_cb_wrapper,
+        create_async_exit_wrapper,
+        create_async_cb_wrapper,
+        push_cm_exit,
+        push_async_cm_exit,
+        push_exit_callback,
     ]);
     let attrs = vec![("__doc__".to_string(), NONE)];
     let class = value::class_new_full("AsyncExitStack".to_string(), NONE, methods, attrs);

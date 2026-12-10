@@ -629,20 +629,48 @@ fn imports_inside_functions_bind_deferred_module_attributes() {
 }
 
 #[test]
-fn function_local_deferred_names_do_not_shadow_top_level_imports() {
+fn function_local_deferred_names_shadow_top_level_imports() {
+    // CPython binds `from helper import sqrt` in the function's own scope, so
+    // the local import wins over the module-level `from math import sqrt`.
+    // The statement resolves the freshly imported name through the deferred
+    // import machinery and stores it in the function local.
     let source =
         "from math import sqrt\ndef f():\n    from helper import sqrt\n    return sqrt(4)\n";
     let (hir, _, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
     let body = function_body(&hir, "f");
-    let HStmtKind::Return(Some(value)) = &body[0].kind else {
-        panic!("expected a return statement, got {:?}", body[0].kind);
+    let HStmtKind::If { then_body, .. } = &body[0].kind else {
+        panic!("expected the local import guard, got {:?}", body[0].kind);
     };
-    assert!(matches!(
-        &value.kind,
-        HExprKind::ModuleCall { module, function, .. }
-            if module == "math" && function == "sqrt"
-    ));
+    let HStmtKind::Assign { target, value } = &then_body[0].kind else {
+        panic!(
+            "expected the local import store, got {:?}",
+            then_body[0].kind
+        );
+    };
+    assert!(
+        matches!(
+            &value.kind,
+            HExprKind::DeferredImport { module, member, .. }
+                if module == "helper" && member.as_deref() == Some("sqrt")
+        ),
+        "the local import must resolve its own module, got {:?}",
+        value.kind
+    );
+    let HStmtKind::Return(Some(value)) = &body[1].kind else {
+        panic!("expected a return statement, got {:?}", body[1].kind);
+    };
+    // The local slot has no static type, so the call binds through its value;
+    // what matters is that the callee is the slot the statement stored.
+    let callee = match &value.kind {
+        HExprKind::CallKw { callee, .. } | HExprKind::IndirectCall { callee, .. } => callee,
+        other => panic!("expected a call through the imported name, got {other:?}"),
+    };
+    assert!(
+        matches!(&callee.kind, HExprKind::Local(local) if local == target),
+        "the call must use the locally imported name, got {:?}",
+        callee.kind
+    );
 }
 
 #[test]
@@ -4934,16 +4962,20 @@ fn path_method_keywords_are_lowered() {
     let HStmtKind::Expr(call) = &hir.functions[0].body[1].kind else {
         panic!("expected the mkdir expression statement");
     };
-    let HExprKind::MethodCall {
-        method,
+    // The receiver `p` has no static type, so the attribute is read before
+    // the keyword values are evaluated and the bound value is called.
+    let HExprKind::CallKw {
+        callee,
         args,
         keywords,
-        ..
     } = &call.kind
     else {
-        panic!("expected a method call");
+        panic!("expected a keyword call, got {:?}", call.kind);
     };
-    assert_eq!(method, "mkdir");
+    let HExprKind::GetAttr { name, .. } = &callee.kind else {
+        panic!("expected an attribute read, got {:?}", callee.kind);
+    };
+    assert_eq!(name, "mkdir");
     assert!(args.is_empty());
     assert_eq!(keywords.len(), 2);
     assert_eq!(keywords[0].0, "parents");
@@ -4966,10 +4998,15 @@ fn chained_method_calls_nest() {
     let HExprKind::Call { args, .. } = &call.kind else {
         panic!("expected print()");
     };
-    let HExprKind::MethodCall { object, method, .. } = &args[0].kind else {
-        panic!("expected a method call");
+    // The result of `strip()` has no static type, so `upper` is read from it
+    // as an attribute before the (empty) argument list is evaluated.
+    let HExprKind::IndirectCall { callee, .. } = &args[0].kind else {
+        panic!("expected an indirect call");
     };
-    assert_eq!(method, "upper");
+    let HExprKind::GetAttr { object, name } = &callee.kind else {
+        panic!("expected an attribute read");
+    };
+    assert_eq!(name, "upper");
     assert!(matches!(
         &object.kind,
         HExprKind::MethodCall { method, .. } if method == "strip"
@@ -6662,11 +6699,16 @@ x = c.m(**{\"a\": 1})
 ";
     let (hir, _, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
-    let HExprKind::MethodCall {
+    // `c` has no static type: the method is read before the `**` mapping is
+    // evaluated and the bound value is called through the general binder.
+    let HExprKind::CallFull {
         args, double_star, ..
     } = &assigned(&hir, "x").kind
     else {
-        panic!("expected a method call, got {:?}", assigned(&hir, "x").kind);
+        panic!(
+            "expected a general call, got {:?}",
+            assigned(&hir, "x").kind
+        );
     };
     assert!(args.is_empty());
     assert!(double_star.is_some());
@@ -6796,6 +6838,50 @@ fn find_stmt<'a>(stmts: &'a [HStmt], pred: &dyn Fn(&HStmt) -> bool) -> Option<&'
         }
     }
     None
+}
+
+/// Every `__annotations__` attachment in `stmts` and their nested statement
+/// blocks, in source order.
+fn annotation_attachments<'a>(stmts: &'a [HStmt], out: &mut Vec<&'a HExpr>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            HStmtKind::SetAttr { name, value, .. } if name == "__annotations__" => out.push(value),
+            HStmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                annotation_attachments(then_body, out);
+                annotation_attachments(else_body, out);
+            }
+            HStmtKind::While {
+                body, else_body, ..
+            }
+            | HStmtKind::ForRange {
+                body, else_body, ..
+            }
+            | HStmtKind::ForEach {
+                body, else_body, ..
+            } => {
+                annotation_attachments(body, out);
+                annotation_attachments(else_body, out);
+            }
+            HStmtKind::Try {
+                body,
+                handlers,
+                else_body,
+                finally_body,
+            } => {
+                annotation_attachments(body, out);
+                for handler in handlers {
+                    annotation_attachments(&handler.body, out);
+                }
+                annotation_attachments(else_body, out);
+                annotation_attachments(finally_body, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Dictionary keys of an `HExprKind::Dict` literal.
@@ -6932,6 +7018,121 @@ def f(x: int, *args: str, **kwargs: float) -> bool:
         unreachable!()
     };
     assert_eq!(dict_keys(value), ["x", "args", "kwargs", "return"]);
+}
+
+#[test]
+fn pep646_starred_annotations_lower_to_typing_unpack() {
+    // CPython evaluates `*Ts` in annotation position as `typing.Unpack[Ts]`
+    // (PEP 646), not as an unpacking expression. The shapes below mirror
+    // test_typing's `test_get_type_hints_on_unpack_args`, where the annotated
+    // functions are nested inside a test method.
+    let source = "\
+from typing import TypeVarTuple
+
+def outer():
+    Ts = TypeVarTuple('Ts')
+    CustomVariadic = tuple
+
+    def variadic_parameter(*args: *Ts):
+        pass
+
+    def variadic_tuple(*args: *tuple[int, str]):
+        pass
+
+    def variadic_custom(*args: *CustomVariadic[int, str]):
+        pass
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let outer = function(&hir, "outer");
+    let mut attachments = Vec::new();
+    annotation_attachments(&outer.body, &mut attachments);
+    assert_eq!(attachments.len(), 3, "{attachments:?}");
+    for (annotation, (name, inner_shape)) in attachments.iter().zip([
+        ("variadic_parameter", "local"),
+        ("variadic_tuple", "subscript"),
+        ("variadic_custom", "subscript"),
+    ]) {
+        let HExprKind::Dict(pairs) = &annotation.kind else {
+            panic!(
+                "expected an annotations dict for {name}, got {:?}",
+                annotation.kind
+            );
+        };
+        assert_eq!(pairs.len(), 1);
+        let HExprKind::Subscript { object, index } = &pairs[0].1.kind else {
+            panic!(
+                "expected typing.Unpack[...] for {name}, got {:?}",
+                pairs[0].1.kind
+            );
+        };
+        assert!(
+            matches!(
+                &object.kind,
+                HExprKind::ModuleAttr { module, name } if module == "typing" && name == "Unpack"
+            ),
+            "{name}: expected typing.Unpack, got {:?}",
+            object.kind
+        );
+        if inner_shape == "local" {
+            assert!(
+                matches!(&index.kind, HExprKind::Local(_)),
+                "{name}: expected the type parameter as the Unpack index, got {:?}",
+                index.kind
+            );
+        } else {
+            assert!(
+                matches!(&index.kind, HExprKind::Subscript { .. }),
+                "{name}: expected the subscripted annotation as the Unpack index, got {:?}",
+                index.kind
+            );
+        }
+    }
+}
+
+#[test]
+fn future_annotations_keep_starred_annotation_source_text() {
+    let source = "\
+from __future__ import annotations
+def f(*args: *Ts):
+    pass
+";
+    let mut infer = Infer::new();
+    let mut lowerer = Lowerer::new(source, "test.py", &mut infer);
+    lowerer.set_mirror_all_globals(true);
+    let hir = lowerer.lower_module(&parse(source));
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    assert!(diags.is_empty(), "{diags:?}");
+    let attach = find_stmt(
+        &hir.functions[0].body,
+        &|stmt| matches!(&stmt.kind, HStmtKind::SetAttr { name, .. } if name == "__annotations__"),
+    )
+    .expect("function must publish __annotations__");
+    let HStmtKind::SetAttr { value, .. } = &attach.kind else {
+        unreachable!()
+    };
+    let HExprKind::Dict(pairs) = &value.kind else {
+        panic!("expected an annotations dict, got {:?}", value.kind);
+    };
+    assert!(matches!(
+        &pairs[0].1.kind,
+        HExprKind::Const(Const::Str(text)) if text == "*Ts"
+    ));
+}
+
+#[test]
+fn expression_position_starred_remains_unsupported() {
+    let source = "x = *y\n";
+    let (_, _, diags) = lower_source(source, &parse(source));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code, codes::UNSUPPORTED);
+    assert!(
+        diags[0]
+            .message
+            .contains("starred expressions are not supported"),
+        "{diags:?}"
+    );
 }
 
 #[test]
@@ -7129,16 +7330,18 @@ fn method_keywords_lower_and_are_validated_at_runtime() {
     let HStmtKind::Expr(call) = &hir.functions[0].body[1].kind else {
         panic!("expected the q.get() expression");
     };
-    let HExprKind::MethodCall {
-        method,
+    let HExprKind::CallKw {
+        callee,
         args,
         keywords,
-        ..
     } = &call.kind
     else {
-        panic!("expected a method call");
+        panic!("expected a keyword call, got {:?}", call.kind);
     };
-    assert_eq!(method, "get");
+    let HExprKind::GetAttr { name, .. } = &callee.kind else {
+        panic!("expected an attribute read, got {:?}", callee.kind);
+    };
+    assert_eq!(name, "get");
     assert!(args.is_empty());
     assert_eq!(keywords.len(), 1);
     assert_eq!(keywords[0].0, "timeout");
@@ -10795,16 +10998,13 @@ fn relative_extension_submodule_inside_try_binds_the_loader() {
     let HStmtKind::Return(Some(value)) = &body[0].kind else {
         panic!("expected a return statement");
     };
-    let HExprKind::MethodCall {
-        object,
-        method,
-        args,
-        ..
-    } = &value.kind
-    else {
+    let HExprKind::IndirectCall { callee, args, .. } = &value.kind else {
         panic!("expected an extension method call, got {:?}", value.kind);
     };
-    assert_eq!(method, "value");
+    let HExprKind::GetAttr { object, name } = &callee.kind else {
+        panic!("expected an attribute read, got {:?}", callee.kind);
+    };
+    assert_eq!(name, "value");
     assert!(args.is_empty(), "{args:?}");
     assert!(
         matches!(
@@ -10832,19 +11032,30 @@ def f(ext):
     let (hir, _, diags) = lower_source_in(&dir.path, source);
     assert!(diags.is_empty(), "{diags:?}");
 
+    // The shadowing binding has no static type, so the call reads the
+    // attribute first and calls the resulting value.
+    let HExprKind::IndirectCall { callee, .. } = &assigned(&hir, "a").kind else {
+        panic!(
+            "expected an indirect call, got {:?}",
+            assigned(&hir, "a").kind
+        );
+    };
     assert!(
-        matches!(&assigned(&hir, "a").kind, HExprKind::MethodCall { .. }),
+        matches!(&callee.kind, HExprKind::GetAttr { name, .. } if name == "add"),
         "{:?}",
-        assigned(&hir, "a").kind
+        callee.kind
     );
     let body = function_body(&hir, "f");
     let HStmtKind::Return(Some(value)) = &body[0].kind else {
         panic!("expected a return statement");
     };
+    let HExprKind::IndirectCall { callee, .. } = &value.kind else {
+        panic!("expected an indirect call, got {:?}", value.kind);
+    };
     assert!(
-        matches!(&value.kind, HExprKind::MethodCall { .. }),
+        matches!(&callee.kind, HExprKind::GetAttr { name, .. } if name == "add"),
         "{:?}",
-        value.kind
+        callee.kind
     );
 }
 
@@ -13932,19 +14143,21 @@ def f(t, cells, style):
     let HStmtKind::Return(Some(value)) = &function.body[0].kind else {
         panic!("expected a return statement");
     };
-    let HExprKind::MethodCall {
-        object,
-        method,
+    let HExprKind::CallFull {
+        callee,
         args,
         star,
         keywords,
         ..
     } = &value.kind
     else {
-        panic!("expected a method call");
+        panic!("expected a general call");
+    };
+    let HExprKind::GetAttr { object, name } = &callee.kind else {
+        panic!("expected an attribute read");
     };
     assert!(matches!(&object.kind, HExprKind::Local(_)));
-    assert_eq!(method, "add_row");
+    assert_eq!(name, "add_row");
     assert!(args.is_empty());
     assert!(matches!(
         star.as_deref().map(|star| &star.kind),
@@ -14635,19 +14848,25 @@ sys.stdout.write('x')
         let HStmtKind::Expr(value) = &stmt.kind else {
             return None;
         };
-        let HExprKind::MethodCall {
-            object,
-            method,
-            args,
-            ..
-        } = &value.kind
+        let HExprKind::IndirectCall { callee, args, .. } = &value.kind else {
+            return None;
+        };
+        let HExprKind::GetAttr { object, name } = &callee.kind else {
+            return None;
+        };
+        let HExprKind::ModuleAttr {
+            module,
+            name: attribute,
+        } = &object.kind
         else {
             return None;
         };
-        let HExprKind::ModuleAttr { module, name } = &object.kind else {
-            return None;
-        };
-        Some((module.as_str(), name.as_str(), method.as_str(), args.len()))
+        Some((
+            module.as_str(),
+            attribute.as_str(),
+            name.as_str(),
+            args.len(),
+        ))
     });
     assert_eq!(written, Some(("sys", "stdout", "write", 1)));
     assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
@@ -15457,9 +15676,15 @@ obj.m(0, *xs, b=3, **kw)
     assert!(double_star.is_some());
     let method = exprs
         .iter()
-        .find(|expr| matches!(expr.kind, HExprKind::MethodCall { .. }))
-        .expect("method call with * and ** lowers to MethodCall");
-    let HExprKind::MethodCall {
+        .find(|expr| {
+            matches!(
+                &expr.kind,
+                HExprKind::CallFull { callee, .. }
+                    if matches!(&callee.kind, HExprKind::GetAttr { .. })
+            )
+        })
+        .expect("method call with * and ** lowers to a general call");
+    let HExprKind::CallFull {
         star,
         keywords,
         double_star,
@@ -16906,13 +17131,16 @@ class C(A, B):
         )
     });
     assert_eq!(proxies, 2, "expected a super proxy per access: {body:#?}");
+    // `super().who()` has no static receiver type, so the attribute is read
+    // before the (empty) argument list and the bound value is called.
     let method_calls = statements_count(
         &|kind| matches!(kind, HExprKind::MethodCall { method, .. } if method == "who"),
     );
-    assert_eq!(method_calls, 1, "{body:#?}");
-    let getattr =
-        statements_count(&|kind| matches!(kind, HExprKind::GetAttr { name, .. } if name == "tag"));
-    assert_eq!(getattr, 1, "{body:#?}");
+    assert_eq!(method_calls, 0, "{body:#?}");
+    let getattr = statements_count(
+        &|kind| matches!(kind, HExprKind::GetAttr { name, .. } if name == "who" || name == "tag"),
+    );
+    assert_eq!(getattr, 2, "{body:#?}");
     // `super().__init__()` keeps the keyword-capable initializer helper.
     let init = &function(&hir, "C.__init__").body;
     assert!(init.iter().any(|stmt| {
@@ -17042,7 +17270,8 @@ def f(obj, xs, kw):
     let HStmtKind::Return(Some(value)) = &f.body[0].kind else {
         panic!("expected a return, got {:?}", f.body[0].kind);
     };
-    let HExprKind::MethodCall {
+    let HExprKind::CallFull {
+        callee,
         args,
         star,
         keywords,
@@ -17050,8 +17279,12 @@ def f(obj, xs, kw):
         ..
     } = &value.kind
     else {
-        panic!("expected a method call, got {:?}", value.kind);
+        panic!("expected a general call, got {:?}", value.kind);
     };
+    assert!(matches!(
+        &callee.kind,
+        HExprKind::GetAttr { name, .. } if name == "m"
+    ));
     assert_eq!(args.len(), 1);
     assert!(star.is_some());
     assert!(keywords.is_empty());
@@ -20426,17 +20659,22 @@ y = c.replace(**d, deep=False)
         keywords.iter().any(|(name, _)| name == "b"),
         "x keeps the named keyword: {keywords:?}"
     );
-    let HExprKind::MethodCall {
+    let HExprKind::CallFull {
+        callee,
         keywords,
         double_star,
         ..
     } = &assigned(&hir, "y").kind
     else {
         panic!(
-            "y must lower to a method call: {:?}",
+            "y must lower to a general call: {:?}",
             assigned(&hir, "y").kind
         );
     };
+    assert!(matches!(
+        &callee.kind,
+        HExprKind::GetAttr { name, .. } if name == "replace"
+    ));
     assert!(double_star.is_some(), "y keeps the **mapping");
     assert!(
         keywords.iter().any(|(name, _)| name == "deep"),
@@ -21151,5 +21389,389 @@ class A:
             .any(|param| param.name == "__class__")
             || nested.params.iter().any(|param| param.name == "__class__"),
         "nested super must see the class cell: {nested:#?}"
+    );
+}
+
+#[test]
+fn module_level_zero_argument_super_keeps_the_global_class_lowering() {
+    // Module-level classes pass their global class binding to `super()`; they
+    // need no implicit cell, so the class statement must not publish
+    // `__classcell__` and the method must capture nothing.
+    let source = "\
+class A:
+    def f(self):
+        return super()
+";
+    let hir = lower_ok(source);
+    let method = function(&hir, "A.f");
+    assert_eq!(method.capture_count, 0, "{method:#?}");
+    assert!(
+        !method.params.iter().any(|param| param.name == "__class__"),
+        "module-level super must not capture a class cell: {method:#?}"
+    );
+    assert!(
+        !nested_stmt_any(&hir.functions[0].body, &|kind| matches!(
+            kind,
+            HStmtKind::SetSubscript { index, .. }
+                if matches!(&index.kind, HExprKind::Const(Const::Str(name))
+                    if name == "__classcell__")
+        )),
+        "module-level class must not publish __classcell__: {:#?}",
+        hir.functions[0].body
+    );
+}
+
+#[test]
+fn nested_class_method_class_reference_is_not_an_enclosing_capture() {
+    // A method's `__class__` resolves to its own class statement's cell. It
+    // must not make the enclosing method capture the enclosing class's cell:
+    // that cell belongs to a different class, and the nested class creation
+    // would otherwise start its `__classcell__` from the wrong class.
+    let source = "\
+class Outer:
+    def helper(self):
+        nonlocal __class__
+        __class__ = Outer
+    def make(self):
+        class Inner:
+            def f(self):
+                return __class__
+        return Inner
+";
+    let hir = lower_ok(source);
+    let make = function(&hir, "Outer.make");
+    assert_eq!(make.capture_count, 0, "{make:#?}");
+    assert!(
+        !make.params.iter().any(|param| param.name == "__class__"),
+        "Outer.make must not capture Outer's class cell: {make:#?}"
+    );
+    let f = function(&hir, "Inner.f");
+    assert_eq!(f.params[0].name, "__class__", "{f:#?}");
+    assert!(f.capture_count >= 1, "{f:#?}");
+}
+
+#[test]
+fn sibling_classes_in_a_function_own_their_class_cells() {
+    // Every `class` statement in one function scope gets its own implicit
+    // `__class__` cell. Zero-argument `super()` in a method must start from
+    // that cell: when several sibling classes are created, a shared cell would
+    // end up holding the last class created, so an earlier class's
+    // `super().__init_subclass__()` would re-enter a later sibling forever.
+    let source = "\
+def run():
+    class Base:
+        def __init_subclass__(cls, **kwargs):
+            super().__init_subclass__(**kwargs)
+    class Left(Base):
+        pass
+    class Middle:
+        def __init_subclass__(cls, middle, **kwargs):
+            super().__init_subclass__(**kwargs)
+    class Right(Base):
+        def __init_subclass__(cls, right='right', **kwargs):
+            super().__init_subclass__(**kwargs)
+";
+    let hir = lower_ok(source);
+    let run = function(&hir, "run");
+
+    // The class cell a method reads through its `__class__` capture.
+    fn super_start_cell(expr: &HExpr) -> Option<LocalId> {
+        match &expr.kind {
+            HExprKind::IfExp { test, then, orelse } => super_start_cell(test)
+                .or_else(|| super_start_cell(then))
+                .or_else(|| super_start_cell(orelse)),
+            HExprKind::MethodCall {
+                object,
+                method,
+                args,
+                star,
+                keywords,
+                double_star,
+            } => {
+                if method == "$super_new" {
+                    if let Some(HExpr {
+                        kind: HExprKind::CellGet(cell),
+                        ..
+                    }) = args.first()
+                    {
+                        return Some(*cell);
+                    }
+                }
+                super_start_cell(object)
+                    .or_else(|| args.iter().find_map(super_start_cell))
+                    .or_else(|| star.as_deref().and_then(super_start_cell))
+                    .or_else(|| {
+                        keywords
+                            .iter()
+                            .find_map(|(_, value)| super_start_cell(value))
+                    })
+                    .or_else(|| double_star.as_deref().and_then(super_start_cell))
+            }
+            HExprKind::GetAttr { object, .. } => super_start_cell(object),
+            HExprKind::Call { args, .. } => args.iter().find_map(super_start_cell),
+            HExprKind::CallKw {
+                callee,
+                args,
+                keywords,
+            } => super_start_cell(callee)
+                .or_else(|| args.iter().find_map(super_start_cell))
+                .or_else(|| {
+                    keywords
+                        .iter()
+                        .find_map(|(_, value)| super_start_cell(value))
+                }),
+            HExprKind::CallFull {
+                callee,
+                args,
+                star,
+                keywords,
+                double_star,
+            } => super_start_cell(callee)
+                .or_else(|| args.iter().find_map(super_start_cell))
+                .or_else(|| star.as_deref().and_then(super_start_cell))
+                .or_else(|| {
+                    keywords
+                        .iter()
+                        .find_map(|(_, value)| super_start_cell(value))
+                })
+                .or_else(|| double_star.as_deref().and_then(super_start_cell)),
+            HExprKind::IndirectCall { callee, args, star } => super_start_cell(callee)
+                .or_else(|| args.iter().find_map(super_start_cell))
+                .or_else(|| star.as_deref().and_then(super_start_cell)),
+            _ => None,
+        }
+    }
+
+    for name in [
+        "Base.__init_subclass__",
+        "Middle.__init_subclass__",
+        "Right.__init_subclass__",
+    ] {
+        let method = function(&hir, name);
+        assert_eq!(method.params[0].name, "__class__", "{method:#?}");
+        assert!(method.capture_count >= 1, "{method:#?}");
+        let start = method.body.iter().find_map(|stmt| match &stmt.kind {
+            HStmtKind::Expr(expr) => super_start_cell(expr),
+            _ => None,
+        });
+        assert_eq!(
+            start,
+            Some(method.params[0].local),
+            "{name} must pass its defining-class cell to super(): {:#?}",
+            method.body
+        );
+    }
+
+    // The class statements publish distinct cells in `run`.
+    let published = std::cell::RefCell::new(Vec::new());
+    nested_stmt_any(&run.body, &|kind| {
+        if let HStmtKind::SetSubscript { index, value, .. } = kind {
+            if matches!(&index.kind, HExprKind::Const(Const::Str(name)) if name == "__classcell__")
+            {
+                if let HExprKind::Local(cell) = &value.kind {
+                    published.borrow_mut().push(*cell);
+                }
+            }
+        }
+        false
+    });
+    let mut cells = published.into_inner();
+    assert_eq!(
+        cells.len(),
+        3,
+        "each class statement must publish its own cell: {:#?}",
+        run.body
+    );
+    for cell in &cells {
+        assert!(
+            run.locals
+                .get(*cell as usize)
+                .is_some_and(|local| local.name.starts_with("$classcell")),
+            "cell {cell} must be a class statement's hidden cell: {:?}",
+            run.locals
+        );
+    }
+    cells.sort_unstable();
+    cells.dedup();
+    assert_eq!(
+        cells.len(),
+        3,
+        "sibling classes must not share a cell: {cells:?}"
+    );
+
+    // Each method closure captures the cell its own class statement published.
+    let closures = std::cell::RefCell::new(Vec::new());
+    nested_stmt_any(&run.body, &|kind| {
+        if let HStmtKind::Closure {
+            function, captures, ..
+        } = kind
+        {
+            closures.borrow_mut().push((*function, captures.clone()));
+        }
+        false
+    });
+    let closures = closures.into_inner();
+    for name in [
+        "Base.__init_subclass__",
+        "Middle.__init_subclass__",
+        "Right.__init_subclass__",
+    ] {
+        let (_, captures) = closures
+            .iter()
+            .find(|(function, _)| hir.functions[*function as usize].name == name)
+            .unwrap_or_else(|| panic!("{name} must be created as a closure: {closures:?}"));
+        assert!(
+            cells.contains(&captures[0]),
+            "{name} must capture one of the published cells: {captures:?}"
+        );
+    }
+}
+
+#[test]
+fn module_globals_mirror_class_function_and_assignment_bindings() {
+    // A module that reads `globals()` must expose its own live bindings:
+    // CPython's module dict holds every class, function and assignment, so
+    // `exec(source, globals())` can resolve them.
+    let source = "\
+class X:
+    pass
+
+def f():
+    pass
+
+y = 3
+g = globals()
+";
+    let hir = lower_ok(source);
+    let body = &hir.functions[0].body;
+    for name in ["X", "f", "y", "g"] {
+        assert!(
+            global_set_value(body, name).is_some(),
+            "globals() must observe module binding '{name}': {body:#?}"
+        );
+    }
+}
+
+#[test]
+fn builtin_calls_stay_static_without_namespace_manipulation() {
+    // Only modules that can rebind names pay for the runtime lookup; an
+    // ordinary module keeps the statically linked builtin call.
+    let source = "\
+def f(xs):
+    return len(xs)
+";
+    let hir = lower_ok(source);
+    let body = &function(&hir, "f").body;
+    let returned = body
+        .iter()
+        .find_map(|stmt| match &stmt.kind {
+            HStmtKind::Return(Some(value)) => Some(value),
+            _ => None,
+        })
+        .expect("expected a return value");
+    assert!(
+        matches!(
+            &returned.kind,
+            HExprKind::Call {
+                callee: Callee::Builtin(Builtin::Len),
+                ..
+            }
+        ),
+        "expected the static builtin call, got {:#?}",
+        returned.kind
+    );
+}
+
+#[test]
+fn builtin_calls_resolve_through_the_namespace_in_a_dynamic_module() {
+    // `globals()`/`builtins.name = ...` can install a replacement `len`, so
+    // the call must read the name at runtime (module namespace first, then
+    // the builtins module) instead of linking the native function.
+    let source = "\
+def f(xs):
+    return len(xs)
+
+g = globals()
+";
+    let hir = lower_ok(source);
+    let body = &function(&hir, "f").body;
+    let returned = body
+        .iter()
+        .find_map(|stmt| match &stmt.kind {
+            HStmtKind::Return(Some(value)) => Some(value),
+            _ => None,
+        })
+        .expect("expected a return value");
+    match &returned.kind {
+        HExprKind::IndirectCall { callee, .. } => assert!(
+            matches!(
+                &callee.kind,
+                HExprKind::GlobalGet { name, .. } if name == "len"
+            ),
+            "expected a runtime global read of 'len', got {:#?}",
+            callee.kind
+        ),
+        other => panic!("expected an indirect builtin call, got {other:#?}"),
+    }
+}
+
+#[test]
+fn decorator_attribute_call_reads_the_attribute_before_the_arguments() {
+    // CPython evaluates `t.make` (running `__getattr__`) before the argument
+    // expressions. A direct method call dispatches after the arguments, so
+    // the decorator value must be built from an attribute read first.
+    let source = "\
+class T:
+    def make(self, x):
+        return lambda f: f
+
+t = T()
+
+@t.make(1)
+def foo():
+    return 1
+";
+    let hir = lower_ok(source);
+    let body = &hir.functions[0].body;
+    let found = body.iter().any(|stmt| match &stmt.kind {
+        HStmtKind::Assign { value, .. } => matches!(
+            &value.kind,
+            HExprKind::IndirectCall { callee, .. }
+                if matches!(&callee.kind, HExprKind::GetAttr { name, .. } if name == "make")
+        ),
+        _ => false,
+    });
+    assert!(
+        found,
+        "expected the decorator to be an attribute read followed by a call: {body:#?}"
+    );
+}
+
+#[test]
+fn function_import_from_binds_a_declared_global() {
+    // `concurrent.futures.__getattr__` declares the executors `global` and
+    // imports them inside the function; the import statement must publish the
+    // value into the module namespace, not a function local.
+    let source = "\
+def f():
+    global X
+    from helper import X
+    return X
+";
+    let mut infer = Infer::new();
+    let mut lowerer = Lowerer::new(source, "test.py", &mut infer);
+    lowerer.set_user_modules(HashMap::from([(
+        "helper".to_string(),
+        user_module("helper", &[("X", UserExport::Global)]),
+    )]));
+    let hir = lowerer.lower_module(&parse(source));
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    assert!(diags.is_empty(), "{diags:?}");
+    let f = function(&hir, "f");
+    assert!(
+        global_set_value(&f.body, "X").is_some(),
+        "the import must publish the declared global: {:#?}",
+        f.body
     );
 }

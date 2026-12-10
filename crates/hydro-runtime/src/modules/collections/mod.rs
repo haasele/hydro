@@ -15,7 +15,7 @@ use crate::core::ops;
 use crate::exc::{self, ATTRIBUTE_ERROR, INDEX_ERROR, KEY_ERROR, TYPE_ERROR, VALUE_ERROR};
 use crate::heap;
 use crate::value::{self, FunctionBody, ParamMeta, FALSE, NONE};
-use hydro_ir::{MethodKind, ParamKind};
+use hydro_ir::{stdlib, MethodKind, ParamKind};
 
 use super::ModuleDef;
 use super::*;
@@ -158,6 +158,9 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     }
     if let Some(method) = function.strip_prefix("UserString.") {
         return userstring_method(method, args);
+    }
+    if let Some(op) = function.strip_prefix("deque.").and_then(deque_op) {
+        return deque_call(op, args);
     }
     if let Some(method) = function.strip_prefix("Counter.") {
         return counter_method(method, args);
@@ -1347,6 +1350,29 @@ fn userstring_init(args: &[i64]) -> i64 {
     NONE
 }
 
+/// `UserString.__hash__(self)`: CPython hashes the backing `str`.
+extern "C" fn userstring_hash_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes the signature's single slot.
+    let args = unsafe { std::slice::from_raw_parts(argv, 1) };
+    userstring_hash(args)
+}
+
+fn userstring_hash(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return type_error("UserString.__hash__() missing required argument 'self'");
+    };
+    if !userstring_instance(instance) {
+        return type_error(&format!(
+            "descriptor '__hash__' for 'UserString' objects doesn't apply to a '{}' object",
+            value::type_name(instance)
+        ));
+    }
+    match value::instance_attr(instance, USERSTRING_DATA_ATTR) {
+        Some(data) => crate::core::builtins::hash(data),
+        None => type_error("UserString instance has no data"),
+    }
+}
+
 /// String methods `UserString` re-exports on its backing `str`. Methods that
 /// answer a `str` are wrapped in the same class, exactly like CPython.
 const USERSTRING_DELEGATED: &[&str] = &[
@@ -1416,6 +1442,7 @@ fn userstring_method(name: &str, args: &[i64]) -> i64 {
     let text = userstring_text(obj).unwrap_or_default();
     match name {
         "__str__" => value::str_alloc(text),
+        "__hash__" => userstring_hash(args),
         "__repr__" => {
             let data = value::instance_attr(obj, USERSTRING_DATA_ATTR).unwrap_or(NONE);
             value::str_alloc(value::repr(data))
@@ -1551,6 +1578,21 @@ pub(crate) fn userstring_class() -> i64 {
     );
     value::function_set_full_entry(init, userstring_init_entry as *const () as usize);
     methods.push(("__init__".to_string(), init, MethodKind::Normal));
+    // `__hash__` is defined explicitly: without it, defining `__eq__` would
+    // install the implicit `__hash__ = None` and make every `UserString`
+    // unhashable. The signature/trampoline pair sends `hash(x)` through the
+    // method binder instead of the module dispatcher.
+    let hash = value::native_function_new("collections", "UserString.__hash__", 1);
+    value::function_set_signature(
+        hash,
+        vec![ParamMeta {
+            name: "self".to_string(),
+            kind: ParamKind::Positional,
+            default: None,
+        }],
+    );
+    value::function_set_full_entry(hash, userstring_hash_entry as *const () as usize);
+    methods.push(("__hash__".to_string(), hash, MethodKind::Normal));
     for (name, arity) in [
         ("__str__", 1),
         ("__repr__", 1),
@@ -3519,15 +3561,31 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
             default: (index >= default_start).then(|| default_values[index - default_start]),
         });
     }
-    let init = keep(
+    // CPython's generated `__new__(_cls, fields...)` allocates the tuple
+    // payload from the field values (and their defaults) and stores the field
+    // attributes. Namedtuples define no `__init__`: a subclass that overrides
+    // `__new__` (like `doctest.TestResults`) reaches this through
+    // `super().__new__(cls, ...)` and keeps its own keyword-only parameters.
+    let new = keep(
         live,
-        value::native_function_new("collections", "_namedtuple_init", usize::MAX),
+        value::function_new_with_flags(
+            0,
+            usize::MAX,
+            "namedtuple.__new__".to_string(),
+            0,
+        ),
     );
-    value::function_set_signature(init, signature);
-    value::function_set_full_entry(init, namedtuple_init as *const () as usize);
+    let mut new_signature = signature;
+    if let Some(class_parameter) = new_signature.first_mut() {
+        // CPython names the generated `__new__` receiver `_cls` so a field
+        // named `cls` cannot collide with it.
+        class_parameter.name = "_cls".to_string();
+    }
+    value::function_set_signature(new, new_signature);
+    value::function_set_full_entry(new, namedtuple_new as *const () as usize);
 
     let mut methods: Vec<(String, i64, MethodKind)> = vec![
-        ("__init__".to_string(), init, MethodKind::Normal),
+        ("__new__".to_string(), new, MethodKind::Staticmethod),
         (
             "__iter__".to_string(),
             keep(live, native_method(namedtuple_iter, 1, "__iter__")),
@@ -3623,21 +3681,30 @@ fn string_list(items: &[i64]) -> Result<Vec<String>, i64> {
     Ok(names)
 }
 
-/// `namedtuple.__init__`: stores each bound positional slot as a field
-/// attribute. The binder has already filled defaults, so every slot exists.
-extern "C" fn namedtuple_init(argv: *const i64) -> i64 {
-    // SAFETY: the class-call binder passes one slot per declared parameter.
-    let instance = unsafe { *argv };
-    let Some(state) = value::as_instance(instance) else {
-        return NONE;
-    };
-    let class = state.class;
-    for (index, name) in field_names(class).into_iter().enumerate() {
-        // SAFETY: the signature declares `self` plus one slot per field.
-        let field = unsafe { *argv.add(index + 1) };
+/// `namedtuple.__new__(cls, fields...)`: allocates an instance of `cls` whose
+/// tuple payload holds the bound field values (defaults already filled by the
+/// binder). This is CPython's generated `_tuple_new` wrapper; subclass calls
+/// such as `super().__new__(cls, a, b)` reach it through the class MRO.
+extern "C" fn namedtuple_new(argv: *const i64) -> i64 {
+    // SAFETY: the signature declares `cls` plus one slot per field, so the
+    // class-call binder supplies exactly that many values.
+    let class = unsafe { *argv };
+    if value::as_class(class).is_none() {
+        return type_error("namedtuple.__new__() requires a type as its first argument");
+    }
+    let names = field_names(class);
+    let values = unsafe { std::slice::from_raw_parts(argv.add(1), names.len()) };
+    let payload = value::tuple_new(values.to_vec());
+    let roots = heap::root_values(std::slice::from_ref(&payload));
+    let instance = value::instance_new(class);
+    value::instance_set_container_payload(instance, payload);
+    let instance_roots = heap::root_values(std::slice::from_ref(&instance));
+    for (name, &field) in names.into_iter().zip(values.iter()) {
         value::instance_setattr(instance, name, field);
     }
-    NONE
+    heap::release_roots(instance_roots);
+    heap::release_roots(roots);
+    instance
 }
 
 /// `x.__iter__()`: iterates the field values in declaration order.
@@ -4728,6 +4795,66 @@ deque_entry!(deque_rotate_entry, DequeOp::Rotate, 2);
 deque_entry!(deque_reverse_entry, DequeOp::Reverse, 1);
 deque_entry!(deque_setattr_entry, DequeOp::SetAttr, 3);
 
+/// Declares the `deque` module-level surface: the native bodies live in this
+/// file, so the central spec table has no entries for them. Core slots (`in`,
+/// `len`, comparison operators) call the native function value through the
+/// module dispatcher instead of the method binder, so every body needs a
+/// supplemental spec plus a name-to-operation mapping. The list also feeds
+/// [`function_spec`].
+macro_rules! deque_surface {
+    ($(($name:literal, $op:ident, $min:literal, $max:literal)),* $(,)?) => {
+        static DEQUE_SPECS: &[stdlib::FunctionSpec] = &[
+            $(native_member(concat!("deque.", $name), $min, $max)),*
+        ];
+
+        fn deque_op(method: &str) -> Option<DequeOp> {
+            Some(match method {
+                $($name => DequeOp::$op,)*
+                _ => return None,
+            })
+        }
+    };
+}
+
+deque_surface![
+    ("__init__", Init, 1, 3),
+    ("__repr__", Repr, 1, 1),
+    ("__len__", Len, 1, 1),
+    ("__iter__", Iter, 1, 1),
+    ("__reversed__", Reversed, 1, 1),
+    ("__contains__", Contains, 2, 2),
+    ("__getitem__", GetItem, 2, 2),
+    ("__setitem__", SetItem, 3, 3),
+    ("__delitem__", DelItem, 2, 2),
+    ("__eq__", Eq, 2, 2),
+    ("__ne__", Ne, 2, 2),
+    ("__lt__", Lt, 2, 2),
+    ("__le__", Le, 2, 2),
+    ("__gt__", Gt, 2, 2),
+    ("__ge__", Ge, 2, 2),
+    ("__add__", Add, 2, 2),
+    ("__iadd__", IAdd, 2, 2),
+    ("__mul__", Mul, 2, 2),
+    ("__rmul__", RMul, 2, 2),
+    ("__imul__", IMul, 2, 2),
+    ("__copy__", Copy, 1, 1),
+    ("__setattr__", SetAttr, 3, 3),
+    ("append", Append, 2, 2),
+    ("appendleft", AppendLeft, 2, 2),
+    ("extend", Extend, 2, 2),
+    ("extendleft", ExtendLeft, 2, 2),
+    ("popleft", PopLeft, 1, 1),
+    ("pop", Pop, 1, 2),
+    ("clear", Clear, 1, 1),
+    ("count", Count, 2, 2),
+    ("index", Index, 2, 4),
+    ("insert", Insert, 3, 3),
+    ("remove", Remove, 2, 2),
+    ("rotate", Rotate, 1, 2),
+    ("reverse", Reverse, 1, 1),
+    ("copy", Copy, 1, 1),
+];
+
 fn deque_native_name(name: &str) -> &'static str {
     match name {
         "__init__" => "deque.__init__",
@@ -5784,6 +5911,23 @@ fn collections_repr_call(function: &str, args: &[i64]) -> Option<i64> {
 
 mod specs;
 
+/// `UserString.__hash__` shares the supplemental table even though it is the
+/// only member outside `deque`; the central spec table has no entry for it.
+static USERSTRING_HASH_SPEC: stdlib::FunctionSpec = native_member("UserString.__hash__", 1, 1);
+
+/// `ModuleDef.function_spec` for `collections`: native bodies implemented in
+/// this file (`deque`'s whole surface and `UserString.__hash__`) first, then
+/// the supplemental table in `specs`.
+fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {
+    if name == USERSTRING_HASH_SPEC.name {
+        return Some(&USERSTRING_HASH_SPEC);
+    }
+    DEQUE_SPECS
+        .iter()
+        .find(|spec| spec.name == name)
+        .or_else(|| specs::function_spec(name))
+}
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
@@ -5791,7 +5935,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw: Some(call_kw),
     constant_module: Some(constant_module),
     getattr_module: Some(getattr_module),
-    function_spec: Some(specs::function_spec),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

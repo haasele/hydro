@@ -2574,6 +2574,13 @@ pub struct Lowerer<'a> {
     /// bodies that could not be linked statically. Reading one resolves the
     /// name at runtime and raises the interpreter's import error.
     deferred_imports: HashMap<String, DeferredImport>,
+    /// Function-local `from <module> import <name>` bindings whose spelling a
+    /// module-level import already claims, keyed by the statement start and
+    /// the binding. CPython binds such an import in the function's own scope,
+    /// so it shadows the module-level binding instead of resolving to it; the
+    /// store executed by the statement resolves the freshly imported name
+    /// through the deferred import machinery.
+    function_shadow_imports: HashMap<(usize, String), DeferredImport>,
     /// Names bound by an import statement inside a `try` body whose handlers
     /// catch `ImportError`, keyed by the statement's source start. The import
     /// statement itself resolves each binding at runtime, so a failed import
@@ -2690,6 +2697,13 @@ pub struct Lowerer<'a> {
     /// lowers to a [`HExprKind::GlobalGet`]: the value may exist when the read
     /// runs, and a missing one raises at runtime exactly like CPython.
     dynamic_module_globals: bool,
+    /// The unit reads `globals()`/`vars()` or the `builtins` module anywhere,
+    /// so CPython's `LOAD_GLOBAL` fallback (module namespace, then builtins)
+    /// can observe a rebound builtin at runtime. Bare builtin calls whose
+    /// result would otherwise be fixed by static lowering are then resolved
+    /// through the module's runtime name lookup, see
+    /// [`Self::dynamic_builtin_call`].
+    dynamic_builtin_lookup: bool,
     /// `from X import f [as g]` bindings: name -> (module, function spec).
     imported_functions: HashMap<String, (&'static ModuleSpec, &'static FunctionSpec)>,
     /// `from X import c [as d]` bindings: name -> (module, constant spec).
@@ -3239,6 +3253,7 @@ impl<'a> Lowerer<'a> {
             extension_star_bindings: Vec::new(),
             extension_star_imports: Vec::new(),
             deferred_imports: HashMap::new(),
+            function_shadow_imports: HashMap::new(),
             optional_imports: HashMap::new(),
             pending_extension_loads: Vec::new(),
             collecting_optional_try: false,
@@ -3263,6 +3278,7 @@ impl<'a> Lowerer<'a> {
             session_globals: HashSet::new(),
             module_getattr: false,
             dynamic_module_globals: false,
+            dynamic_builtin_lookup: false,
             imported_functions: HashMap::new(),
             imported_constants: HashMap::new(),
             unpack_counter: 0,
@@ -3520,6 +3536,13 @@ impl<'a> Lowerer<'a> {
         self.dynamic_module_globals
     }
 
+    /// Whether module-level bindings must be mirrored into the runtime global
+    /// table even when no static read was seen: imported units and units that
+    /// expose their namespace through `globals()`/`vars()`.
+    fn mirrors_module_globals(&self) -> bool {
+        self.mirror_all_globals || self.dynamic_module_globals
+    }
+
     /// Whether the unit defines a module-level PEP 562 `__getattr__`.
     pub fn exports_module_getattr(&self) -> bool {
         self.module_getattr
@@ -3702,6 +3725,16 @@ impl<'a> Lowerer<'a> {
         collect_import_bindings(&module.body, &mut module_bound);
         self.dynamic_module_globals =
             self.module_getattr || module_uses_dynamic_globals(&module.body, &module_bound);
+        // A unit that mentions the namespace helpers anywhere (module, class
+        // or function body) can rebind a builtin at runtime, either through
+        // `globals()`/`vars()` or by assigning `builtins.name`. CPython
+        // resolves every global name through the module namespace and then
+        // the builtins namespace, so static builtin lowering would ignore
+        // such a rebinding (`len` stays the native function). Only those
+        // units pay for the runtime lookup; unrelated modules keep the static
+        // builtin calls.
+        self.dynamic_builtin_lookup =
+            self.dynamic_module_globals || unit_reads_runtime_namespace(&module.body);
 
         self.collect_top_imports(&module.body);
         self.collect_nested_imports(&module.body, true, ImportScope::Module);
@@ -3890,7 +3923,7 @@ impl<'a> Lowerer<'a> {
                 // (`from .version import __version__`), and importers read
                 // them through the module value at runtime.
                 ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_)
-                    if !self.session_mode && !self.mirror_all_globals =>
+                    if !self.session_mode && !self.mirrors_module_globals() =>
                 {
                     // A linked import normally runs at compile time and emits
                     // no IR. An extension star import is the exception: the
@@ -4988,7 +5021,10 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
         body: &mut Vec<HStmt>,
     ) {
-        if !self.mirror_all_globals && decl.type_params.is_empty() && decl.name != "load_tests" {
+        if !self.mirrors_module_globals()
+            && decl.type_params.is_empty()
+            && decl.name != "load_tests"
+        {
             return;
         }
         let Some(&fid) = def_ids.get(&start) else {
@@ -5368,12 +5404,40 @@ impl<'a> Lowerer<'a> {
     /// source text, matching CPython's stringified mode; otherwise the
     /// expression is evaluated in the declaring scope (Hydro's eager
     /// annotation model).
+    ///
+    /// A starred annotation (`def f(*args: *Ts)`) is PEP 646's spelling of
+    /// `typing.Unpack[Ts]`: CPython evaluates the star as that subscript
+    /// rather than as an unpacking expression, so the same lowering applies
+    /// here. Any other starred expression still reports the Phase 1
+    /// unsupported diagnostic in [`Self::expr`].
     fn annotation_value(&mut self, annotation: &ast::Expr, fs: &mut FuncState) -> HExpr {
         if self.future_annotations {
             let (line, col) = self.span(annotation.range());
             return HExpr {
                 kind: HExprKind::Const(Const::Str(self.source_text(annotation.range()))),
                 ty: Ty::Concrete(Type::Str),
+                line,
+                col,
+            };
+        }
+        if let ast::Expr::Starred(starred) = annotation {
+            let (line, col) = self.span(annotation.range());
+            let unpack = HExpr {
+                kind: HExprKind::ModuleAttr {
+                    module: "typing".to_string(),
+                    name: "Unpack".to_string(),
+                },
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            };
+            let index = self.expr(&starred.value, fs);
+            return HExpr {
+                kind: HExprKind::Subscript {
+                    object: Box::new(unpack),
+                    index: Box::new(index),
+                },
+                ty: Ty::Concrete(Type::Any),
                 line,
                 col,
             };
@@ -5877,6 +5941,76 @@ impl<'a> Lowerer<'a> {
         true
     }
 
+    /// Claims an import binding, recording a function-local shadow when a
+    /// module-level import already claimed the name.
+    ///
+    /// A `from <module> import <name>` executed inside a function binds that
+    /// function's local, so CPython lets it shadow a module-level import of
+    /// the same spelling. The binding tables are module-scoped, so the nested
+    /// binding cannot replace the top-level one there; remember the statement
+    /// target instead and let [`Self::lower_function_import_from`] bind it in
+    /// the function's own scope, while every other scope keeps resolving the
+    /// module-level import.
+    fn claim_import_binding_or_shadow(
+        &mut self,
+        key: (usize, &str),
+        module: &str,
+        member: &str,
+        path: Option<&str>,
+        nested: bool,
+        shadow: bool,
+    ) -> bool {
+        let (statement, binding) = key;
+        if self.claim_import_binding(binding, nested) {
+            return true;
+        }
+        // Only a function binds an import in its own scope. A module-level
+        // import inside a compound body, or a class-body import, resolves
+        // through the enclosing scope's tables.
+        if shadow {
+            self.record_function_shadow((statement, binding), module, member, path);
+        }
+        false
+    }
+
+    /// Records the deferred binding stored by a shadowed function-local
+    /// import.
+    fn record_function_shadow(
+        &mut self,
+        key: (usize, &str),
+        module: &str,
+        member: &str,
+        path: Option<&str>,
+    ) {
+        let (statement, binding) = key;
+        let submodule = format!("{module}.{member}");
+        let deferred = if self.deferred_modules.contains(&submodule) {
+            DeferredImport {
+                module: submodule,
+                member: None,
+                path: None,
+            }
+        } else {
+            // An extension module is materialised from its shared object;
+            // `from <module> import <member>` reads the member through it.
+            let path =
+                path.map(|path| path.to_string())
+                    .or_else(|| match self.find_extension(module) {
+                        ExtensionLookup::Found { path, .. } => {
+                            Some(path.to_string_lossy().into_owned())
+                        }
+                        _ => None,
+                    });
+            DeferredImport {
+                module: module.to_string(),
+                member: Some(member.to_string()),
+                path,
+            }
+        };
+        self.function_shadow_imports
+            .insert((statement, binding.to_string()), deferred);
+    }
+
     /// Binds `from <module> import <member>` to a runtime read of the source
     /// module's global table.
     fn bind_user_global(&mut self, binding: &str, module: &str, member: &str) {
@@ -6251,7 +6385,14 @@ impl<'a> Lowerer<'a> {
                     Some(name) => name.as_str(),
                     None => member,
                 };
-                if !self.claim_import_binding(binding, nested) {
+                if !self.claim_import_binding_or_shadow(
+                    (statement, binding),
+                    "__main__",
+                    member,
+                    None,
+                    nested,
+                    scope == ImportScope::Function,
+                ) {
                     continue;
                 }
                 self.record_deferred(binding, "__main__", Some(member));
@@ -6361,7 +6502,14 @@ impl<'a> Lowerer<'a> {
                     Some(name) => name.as_str(),
                     None => member,
                 };
-                if !self.claim_import_binding(binding, nested) {
+                if !self.claim_import_binding_or_shadow(
+                    (statement, binding),
+                    imported,
+                    member,
+                    None,
+                    nested,
+                    scope == ImportScope::Function,
+                ) {
                     continue;
                 }
                 // A later binding of the same name replaces an earlier one,
@@ -6561,7 +6709,14 @@ impl<'a> Lowerer<'a> {
                     Some(name) => name.as_str(),
                     None => member,
                 };
-                if !self.claim_import_binding(binding, nested) {
+                if !self.claim_import_binding_or_shadow(
+                    (statement, binding),
+                    imported,
+                    member,
+                    None,
+                    nested,
+                    scope == ImportScope::Function,
+                ) {
                     continue;
                 }
                 self.imported_user_getattrs.remove(binding);
@@ -6617,14 +6772,15 @@ impl<'a> Lowerer<'a> {
         match self.find_extension(imported) {
             ExtensionLookup::Found { path, .. } => {
                 let path = path.to_string_lossy().into_owned();
-                self.collect_extension_members(s, &path, nested);
+                self.collect_extension_members(s, imported, &path, nested, scope);
             }
             ExtensionLookup::Incompatible { path, reason }
                 if self.may_defer_at(imported, nested) =>
             {
                 // Optional import of an unloadable wheel: defer every binding
                 // so the runtime raises the import error inside the `try`.
-                let _ = (path, reason);
+                let _ = reason;
+                let incompatible_path = path.to_string_lossy().into_owned();
                 for alias in &s.names {
                     let member = alias.name.as_str();
                     if member == "*" {
@@ -6641,7 +6797,14 @@ impl<'a> Lowerer<'a> {
                         Some(name) => name.as_str(),
                         None => member,
                     };
-                    if !self.claim_import_binding(binding, nested) {
+                    if !self.claim_import_binding_or_shadow(
+                        (statement, binding),
+                        imported,
+                        member,
+                        Some(incompatible_path.as_str()),
+                        nested,
+                        scope == ImportScope::Function,
+                    ) {
                         continue;
                     }
                     self.record_deferred(binding, imported, Some(member));
@@ -6678,7 +6841,14 @@ impl<'a> Lowerer<'a> {
                         Some(name) => name.as_str(),
                         None => member,
                     };
-                    if !self.claim_import_binding(binding, nested) {
+                    if !self.claim_import_binding_or_shadow(
+                        (statement, binding),
+                        imported,
+                        member,
+                        None,
+                        nested,
+                        scope == ImportScope::Function,
+                    ) {
                         continue;
                     }
                     if self.may_defer_from(imported, member, nested) {
@@ -7106,7 +7276,15 @@ impl<'a> Lowerer<'a> {
     /// stays a lazy member read. The statement also teaches the runtime to
     /// copy the extension's real public namespace into the module globals, so
     /// `globals()` observes the same names CPython's `import *` binds.
-    fn collect_extension_members(&mut self, s: &ast::StmtImportFrom, path: &str, nested: bool) {
+    fn collect_extension_members(
+        &mut self,
+        s: &ast::StmtImportFrom,
+        module: &str,
+        path: &str,
+        nested: bool,
+        scope: ImportScope,
+    ) {
+        let statement = u32::from(s.range.start()) as usize;
         for alias in &s.names {
             let member = alias.name.as_str();
             if member == "*" {
@@ -7128,7 +7306,6 @@ impl<'a> Lowerer<'a> {
                 // on what `import *` binds (`numpy/_core/multiarray.py` reads
                 // ufuncs such as `absolute` through `globals()` even though
                 // they are absent from its own `__all__`).
-                let statement = u32::from(s.range.start()) as usize;
                 if !self
                     .extension_star_imports
                     .iter()
@@ -7175,7 +7352,14 @@ impl<'a> Lowerer<'a> {
                 Some(name) => name.as_str(),
                 None => member,
             };
-            if !self.claim_import_binding(binding, nested) {
+            if !self.claim_import_binding_or_shadow(
+                (statement, binding),
+                module,
+                member,
+                Some(path),
+                nested,
+                scope == ImportScope::Function,
+            ) {
                 continue;
             }
             self.imported_extension_members
@@ -7203,7 +7387,7 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) {
-        let mirror = self.session_mode || self.mirror_all_globals;
+        let mirror = self.session_mode || self.mirrors_module_globals();
         // A linked function imported inside an `ImportError` try binds
         // directly: the compiler checks `infallible_import_functions` before
         // any local slot, so the module body never reads the local and the
@@ -8220,7 +8404,7 @@ impl<'a> Lowerer<'a> {
         // that cell for the class statement, not for the enclosing scope, so
         // it comes before (and replaces) any same-named enclosing capture.
         let mut captures = captures.to_vec();
-        if method_needs_class_cell(decl) {
+        if self.method_needs_defining_class_cell(decl) {
             captures.retain(|(capture, _)| capture != "__class__");
             captures.insert(0, ("__class__".to_string(), true));
         }
@@ -8261,6 +8445,24 @@ impl<'a> Lowerer<'a> {
             }
         }
         plan
+    }
+
+    /// Whether a method must receive its defining class's implicit
+    /// `__class__` cell.
+    ///
+    /// Beyond the explicit `__class__` cases in [`method_needs_class_cell`], a
+    /// class registered inside a function needs the cell for every method with
+    /// a direct zero-argument `super()`: the class is bound in that function,
+    /// not the module globals, so the call has no class value to pass. The
+    /// cell holds the defining class for each class statement, which keeps
+    /// sibling classes in one function scope independent (a shared cell would
+    /// be overwritten by the next class creation) and starts `super()` after
+    /// the class whose body contains the call even when a class hook or a
+    /// `super()` chain reaches the method. Module-level classes keep passing
+    /// their global class binding and publish no cell.
+    fn method_needs_defining_class_cell(&self, decl: &FnDecl<'_>) -> bool {
+        method_needs_class_cell(decl)
+            || (self.method_capture_scope.is_some() && body_has_zero_arg_super(decl.body))
     }
 
     /// Shared signature lowering. `global` controls the module-level checks
@@ -8683,7 +8885,15 @@ impl<'a> Lowerer<'a> {
         // passed to the method as a closure capture. The static `ClassDef`
         // statement carries no method captures, so such a class takes the
         // runtime namespace path.
-        let class_cell = class_body_needs_class_cell(&s.body);
+        //
+        // A class registered inside a function also needs the cell when one of
+        // its methods uses zero-argument `super()`: the class name is not a
+        // module global then, so the call must start from the defining class
+        // carried by this class statement's cell. Sibling classes in one
+        // function scope each publish their own cell; sharing one would make
+        // the last class created overwrite the others' defining class.
+        let class_cell = class_body_needs_class_cell(&s.body)
+            || (self.method_capture_scope.is_some() && class_body_uses_zero_arg_super(&s.body));
         let (global_class, nonlocal_class) = class_body_class_declarations(&s.body);
         // A class registered from inside a function or a class method carries
         // captures, and a method with a generic decorator needs its decorated
@@ -10474,7 +10684,7 @@ impl<'a> Lowerer<'a> {
             global_assignment_targets(stmt, &h)
                 .into_iter()
                 .filter(|(name, _)| {
-                    self.mirror_all_globals
+                    self.mirrors_module_globals()
                         || self.used_globals.contains(name)
                         || is_module_protocol_name(name)
                 })
@@ -10486,7 +10696,7 @@ impl<'a> Lowerer<'a> {
         let class_global = match &h.kind {
             HStmtKind::ClassDef { target, name, .. }
                 if fs.is_module
-                    && (self.mirror_all_globals || self.used_globals.contains(name)) =>
+                    && (self.mirrors_module_globals() || self.used_globals.contains(name)) =>
             {
                 Some((name.clone(), *target))
             }
@@ -10543,7 +10753,11 @@ impl<'a> Lowerer<'a> {
     ///
     /// Collection records the member globally; without a local binding a
     /// function-local import would be shadowed by an unrelated module-level
-    /// `import module` of the same spelling.
+    /// `import module` of the same spelling. When a module-level import
+    /// already claims the name, collection records the statement's own target
+    /// instead (see [`Self::claim_import_binding_or_shadow`]): CPython binds
+    /// the function-local import in its own scope, so the statement stores the
+    /// freshly imported name and every later read in the function sees it.
     fn lower_function_import_from(
         &mut self,
         s: &ast::StmtImportFrom,
@@ -10558,9 +10772,15 @@ impl<'a> Lowerer<'a> {
             &self.package,
         )
         .ok()?;
-        // Only native modules have a compile-time member value to bind. A
-        // deferred user import keeps its existing late-binding path.
-        stdlib::module(&module_name)?;
+        // A native member always binds a local slot, exactly like the
+        // compile-time module member it names. A user or deferred binding
+        // already resolves through the module tables at the use site, so it
+        // only needs a statement of its own where that would be wrong: a
+        // declared `global` (the value must be published into the module
+        // namespace), or a spelling a module-level import already claims (the
+        // function-local import must shadow it).
+        let native = stdlib::module(&module_name).is_some();
+        let statement = u32::from(s.range.start()) as usize;
         let mut body = Vec::new();
         for alias in &s.names {
             if alias.name.as_str() == "*" {
@@ -10570,9 +10790,49 @@ impl<'a> Lowerer<'a> {
                 Some(name) => name.as_str(),
                 None => alias.name.as_str(),
             };
-            let value = if let Some((module, function)) =
-                self.imported_functions.get(binding).copied()
+            if !native && !fs.is_global(binding) && !self.top_level_imports.contains(binding) {
+                continue;
+            }
+            // The value a read of `binding` resolves to, in the same
+            // precedence the name lookup uses. The statement must bind it
+            // where CPython would: a declared `global` writes the module
+            // namespace (`concurrent.futures.__getattr__` declares the
+            // executors global and then imports them inside the function),
+            // every other binding is a function local.
+            //
+            // A binding shadowed by a module-level import resolves from this
+            // statement's own deferred target first: the module-level binding
+            // tables still hold the top-level import, which must not be stored
+            // in the local slot.
+            let value = if let Some(shadow) = self
+                .function_shadow_imports
+                .get(&(statement, binding.to_string()))
+                .cloned()
             {
+                self.deferred_import_expr(
+                    &shadow.module,
+                    shadow.member.as_deref(),
+                    shadow.path.as_deref(),
+                    line,
+                    col,
+                )
+            } else if let Some(&function) = self.infallible_import_functions.get(binding) {
+                HExpr {
+                    kind: HExprKind::FunctionRef(function),
+                    ty: Ty::Concrete(Type::Function),
+                    line,
+                    col,
+                }
+            } else if let Some(&function) = self.imported_user_functions.get(binding) {
+                HExpr {
+                    kind: HExprKind::FunctionRef(function),
+                    ty: Ty::Concrete(Type::Function),
+                    line,
+                    col,
+                }
+            } else if let Some(value) = self.imported_user_global_expr(binding, line, col) {
+                value
+            } else if let Some((module, function)) = self.imported_functions.get(binding).copied() {
                 HExpr {
                     kind: HExprKind::ModuleAttr {
                         module: module.name.to_string(),
@@ -10592,9 +10852,44 @@ impl<'a> Lowerer<'a> {
                     line,
                     col,
                 }
+            } else if let Some((path, member)) = self.imported_extension_members.get(binding) {
+                HExpr {
+                    kind: HExprKind::ExtensionAttr {
+                        path: path.clone(),
+                        member: member.clone(),
+                    },
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                }
+            } else if let Some(module) = self.module_aliases.get(binding).copied() {
+                self.module_ref_expr(module.name, line, col)
+            } else if let Some(module) = self.user_module_aliases.get(binding).cloned() {
+                self.module_ref_expr(&module, line, col)
+            } else if let Some(deferred) = self.deferred_imports.get(binding).cloned() {
+                self.deferred_import_expr(
+                    &deferred.module,
+                    deferred.member.as_deref(),
+                    deferred.path.as_deref(),
+                    line,
+                    col,
+                )
             } else {
                 continue;
             };
+            if fs.is_global(binding) {
+                self.used_globals.insert(binding.to_string());
+                body.push(HStmt {
+                    kind: HStmtKind::GlobalSet {
+                        module: self.dunder_name.clone(),
+                        name: binding.to_string(),
+                        value,
+                    },
+                    line,
+                    col,
+                });
+                continue;
+            }
             let local = self.walrus_local(fs, binding);
             body.push(HStmt {
                 kind: HStmtKind::Assign {
@@ -13814,7 +14109,7 @@ impl<'a> Lowerer<'a> {
                 col,
             });
         }
-        if mirror && (self.mirror_all_globals || self.used_globals.contains(name)) {
+        if mirror && (self.mirrors_module_globals() || self.used_globals.contains(name)) {
             statements.push(HStmt {
                 kind: HStmtKind::GlobalSet {
                     module: self.dunder_name.clone(),
@@ -14338,7 +14633,7 @@ impl<'a> Lowerer<'a> {
         // path and the extra-keyword path emit their own mirror.
         if fs.is_module && !plan.dynamic && plan.keywords.is_empty() {
             let name = s.name.to_string();
-            if self.mirror_all_globals || self.used_globals.contains(&name) {
+            if self.mirrors_module_globals() || self.used_globals.contains(&name) {
                 if let Some(target) = fs.lookup(&name) {
                     let ty = self.functions[fs.fid as usize]
                         .locals
@@ -14866,7 +15161,7 @@ impl<'a> Lowerer<'a> {
         });
         // `push_lowered_stmt` mirrors a bare `ClassDef`; the wrapper hides it,
         // so a module-level class mirrors its own binding here.
-        if fs.is_module && (self.mirror_all_globals || self.used_globals.contains(name)) {
+        if fs.is_module && (self.mirrors_module_globals() || self.used_globals.contains(name)) {
             let ty = self.functions[fs.fid as usize]
                 .locals
                 .get(target as usize)
@@ -15336,7 +15631,7 @@ impl<'a> Lowerer<'a> {
                         // global table (see `push_lowered_stmt`), so a later
                         // read from a function must miss it too.
                         if fs.is_module
-                            && (self.mirror_all_globals || self.used_globals.contains(text))
+                            && (self.mirrors_module_globals() || self.used_globals.contains(text))
                         {
                             targets.push(HDeleteTarget::Global {
                                 module: self.dunder_name.clone(),
@@ -15356,7 +15651,7 @@ impl<'a> Lowerer<'a> {
                         // global has no runtime binding to remove.
                         let was_function = self.fn_ids.remove(text).is_some();
                         if was_function
-                            && !self.mirror_all_globals
+                            && !self.mirrors_module_globals()
                             && !self.used_globals.contains(text)
                         {
                             continue;
@@ -15644,7 +15939,7 @@ impl<'a> Lowerer<'a> {
             };
             then_body.push(HStmt { kind, line, col });
             for (name, local) in stores {
-                if !self.mirror_all_globals && !self.used_globals.contains(&name) {
+                if !self.mirrors_module_globals() && !self.used_globals.contains(&name) {
                     continue;
                 }
                 let ty = self.functions[fs.fid as usize].locals[local as usize].ty;
@@ -15777,7 +16072,7 @@ impl<'a> Lowerer<'a> {
         let ast::Expr::Name(name) = target else {
             return None;
         };
-        if !self.mirror_all_globals && !self.used_globals.contains(name.id.as_str()) {
+        if !self.mirrors_module_globals() && !self.used_globals.contains(name.id.as_str()) {
             return None;
         }
         let (local, cell) = match kind {
@@ -16071,6 +16366,27 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // `@obj.maker(arg)`: CPython reads `obj.maker` (running `__getattr__`)
+        // before it evaluates the arguments. A direct method call dispatches
+        // at call time instead, which reverses that order, so the attribute is
+        // read into a value first and the arguments are lowered for a normal
+        // indirect call.
+        if let ast::Expr::Call(call) = decorator {
+            if let ast::Expr::Attribute(attribute) = &*call.func {
+                let (line, col) = self.span(decorator.range());
+                let object = self.expr(&attribute.value, fs);
+                let callee = HExpr {
+                    kind: HExprKind::GetAttr {
+                        object: Box::new(object),
+                        name: attribute.attr.to_string(),
+                    },
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                };
+                return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+            }
+        }
         self.expr(decorator, fs)
     }
 
@@ -16287,7 +16603,7 @@ impl<'a> Lowerer<'a> {
             return;
         };
         self.apply_decorator_temps(&temps, target, fs, out, line, col);
-        if self.mirror_all_globals || self.used_globals.contains(&name) {
+        if self.mirrors_module_globals() || self.used_globals.contains(&name) {
             let ty = self.functions[fs.fid as usize]
                 .locals
                 .get(target as usize)
@@ -17997,7 +18313,7 @@ impl<'a> Lowerer<'a> {
         bindings
             .iter()
             .filter(|(name, _)| {
-                self.mirror_all_globals || self.used_globals.contains(name.as_str())
+                self.mirrors_module_globals() || self.used_globals.contains(name.as_str())
             })
             .map(|(name, local)| {
                 let ty = self
@@ -22264,6 +22580,22 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether `object.method(...)` may keep the static method-dispatch ABI.
+    ///
+    /// CPython reads `object.method` before it evaluates the arguments. The
+    /// method ABI resolves the attribute inside the call, which reverses that
+    /// order when the receiver answers the name with `__getattr__` (or a
+    /// property getter). A receiver whose static type is a known native value
+    /// cannot hide its methods behind such a hook, so it keeps the fast
+    /// method-table dispatch; an unknown, `Any` or not-yet-inferred receiver
+    /// reads the attribute first and calls the resulting value.
+    fn keeps_static_method_dispatch(&mut self, object: &HExpr) -> bool {
+        matches!(
+            self.infer.resolve(object.ty),
+            Ty::Concrete(ty) if !matches!(ty, Type::Any | Type::Never)
+        )
+    }
+
     fn call_expr(
         &mut self,
         call: &ast::ExprCall,
@@ -22539,6 +22871,10 @@ impl<'a> Lowerer<'a> {
                         let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
                         return self.lower_dynamic_callee_call(callee, call, fs, line, col);
                     }
+                    if !self.keeps_static_method_dispatch(&object) {
+                        let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
+                        return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+                    }
                     let Some((args, star, keywords, double_star)) = self.call_operands(call, fs)
                     else {
                         return self.error_expr(call.range);
@@ -22647,6 +22983,10 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     };
+                }
+                if !self.keeps_static_method_dispatch(&object) {
+                    let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
+                    return self.lower_dynamic_callee_call(callee, call, fs, line, col);
                 }
                 let Some((args, star, keywords, double_star)) = self.call_operands(call, fs) else {
                     return self.error_expr(call.range);
@@ -23281,6 +23621,27 @@ impl<'a> Lowerer<'a> {
         // A builtin call binds the few keywords it supports (`max(key=...)`,
         // `min(key=...)`) and rejects the rest.
         if let Some(builtin) = builtin_by_name(name).filter(|_| !self.unit_shadows_builtin(name)) {
+            // A unit that can rebind names at runtime resolves a bare builtin
+            // call through the module namespace first and the `builtins`
+            // module second, exactly like CPython's `LOAD_GLOBAL`
+            // (`globals()`-installed `len` and `builtins.len = ...` must win).
+            // Only plain function builtins take this path: type spellings and
+            // the frame-sensitive builtins (`super`, `locals`, `globals`,
+            // `eval`, `exec`, ...) keep their static lowering.
+            if self.dynamic_builtin_lookup && is_dynamic_builtin_callable(builtin) {
+                self.used_globals.insert(name.to_string());
+                let (callee_line, callee_col) = self.span(name_expr.range);
+                let callee = HExpr {
+                    kind: HExprKind::GlobalGet {
+                        module: self.dunder_name.clone(),
+                        name: name.to_string(),
+                    },
+                    ty: Ty::Concrete(Type::Any),
+                    line: callee_line,
+                    col: callee_col,
+                };
+                return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+            }
             // `print(*args, sep=, end=, file=, flush=)` is the one builtin
             // whose keywords the runtime binder implements. Lower it through
             // the keyword call ABI (the builtin function value), keeping the
@@ -25575,6 +25936,42 @@ fn is_builtin_type_spelling(builtin: Builtin) -> bool {
     )
 }
 
+/// Whether a bare call of `builtin` may be resolved through the runtime
+/// namespace chain (`module globals`, then the `builtins` module).
+///
+/// A unit that can rebind names at runtime (`globals()`, `builtins.len = ...`)
+/// must observe the new value, so plain function builtins are looked up like
+/// CPython's `LOAD_GLOBAL` instead of being linked statically. Builtin type
+/// spellings keep their class protocol, and the frame-sensitive builtins
+/// (`super`, `locals`, `globals`, `eval`, `exec`, ...) need the static
+/// lowering that supplies their hidden context.
+fn is_dynamic_builtin_callable(builtin: Builtin) -> bool {
+    !is_builtin_type_spelling(builtin)
+        && !matches!(
+            builtin,
+            Builtin::Print
+                | Builtin::Type
+                | Builtin::Object
+                | Builtin::Super
+                | Builtin::Classmethod
+                | Builtin::Staticmethod
+                | Builtin::Property
+                | Builtin::Import
+                | Builtin::Globals
+                | Builtin::Locals
+                | Builtin::Dir
+                | Builtin::Vars
+                | Builtin::Eval
+                | Builtin::Exec
+                | Builtin::Compile
+                | Builtin::Input
+                | Builtin::GetIpython
+                | Builtin::DictMerge
+                | Builtin::ClassFromNamespace
+                | Builtin::GlobalSetDynamic
+        )
+}
+
 /// Class-protocol attributes of a builtin type name.
 ///
 /// The builtin method dispatch behind `obj.method(...)` knows the documented
@@ -26885,8 +27282,11 @@ fn body_has_nested_zero_arg_super(stmts: &[ast::Stmt]) -> bool {
 /// A method reads the cell when its body (or a nested function it defines)
 /// loads or rebinds `__class__`, or when a nested function uses zero-argument
 /// `super()`. A direct zero-argument `super()` in the method body does not
-/// need the cell: the frontend passes the class explicitly and keeps the
-/// existing lowering.
+/// need the cell at module level: the frontend passes the class binding
+/// explicitly and keeps the existing lowering. A class registered inside a
+/// function additionally asks for the cell through
+/// [`Lowerer::method_needs_defining_class_cell`], because its class is not a
+/// module global.
 fn method_needs_class_cell(decl: &FnDecl<'_>) -> bool {
     let mut nonlocals = Vec::new();
     collect_scope_nonlocals(decl.body, &mut nonlocals);
@@ -26943,6 +27343,43 @@ fn class_body_needs_class_cell(body: &[ast::Stmt]) -> bool {
                 if class_body_blocks(other)
                     .iter()
                     .any(|block| class_body_needs_class_cell(block))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether any method of a class body (including the methods of a dynamic
+/// body's conditional branches) uses zero-argument `super()` in its own
+/// frame.
+///
+/// A class statement outside a function has nothing to publish the cell to
+/// beyond the methods that name `__class__` themselves; its zero-argument
+/// `super()` keeps passing the module-level class binding. A class statement
+/// inside a function has no such binding, so its method bodies need the
+/// statement's own cell.
+fn class_body_uses_zero_arg_super(body: &[ast::Stmt]) -> bool {
+    for stmt in body {
+        match stmt {
+            ast::Stmt::FunctionDef(f) => {
+                if body_has_zero_arg_super(&f.body) {
+                    return true;
+                }
+            }
+            ast::Stmt::AsyncFunctionDef(f) => {
+                if body_has_zero_arg_super(&f.body) {
+                    return true;
+                }
+            }
+            // A nested class owns its own cell.
+            ast::Stmt::ClassDef(_) => {}
+            other => {
+                if class_body_blocks(other)
+                    .iter()
+                    .any(|block| class_body_uses_zero_arg_super(block))
                 {
                     return true;
                 }
@@ -29092,11 +29529,22 @@ fn class_free_names(c: &ast::StmtClassDef) -> Vec<String> {
         match stmt {
             ast::Stmt::FunctionDef(f) => {
                 for name in function_free_names(&f.body, f.args.as_ref()) {
+                    // A method's `__class__` (including `nonlocal __class__`
+                    // and an explicit read) resolves to the class statement's
+                    // own implicit cell, which the class creation fills. It is
+                    // never a free name of the enclosing scope, so it must not
+                    // make an enclosing function capture its class cell.
+                    if name == "__class__" {
+                        continue;
+                    }
                     record_name_load(&name, &empty, &mut out, &mut seen);
                 }
             }
             ast::Stmt::AsyncFunctionDef(f) => {
                 for name in function_free_names(&f.body, f.args.as_ref()) {
+                    if name == "__class__" {
+                        continue;
+                    }
                     record_name_load(&name, &empty, &mut out, &mut seen);
                 }
             }
@@ -29432,6 +29880,25 @@ fn module_uses_dynamic_globals(stmts: &[ast::Stmt], shadowed: &HashSet<String>) 
     stmts
         .iter()
         .any(|stmt| stmt_uses_dynamic_globals(stmt, shadowed))
+}
+
+/// Whether any scope of the unit reads a name that can rebind a builtin at
+/// runtime: `globals`, `vars`, the `builtins` module or `__builtins__`.
+///
+/// The walk covers module-level code, class bodies and every function/method
+/// body (see [`collect_free_name_loads`]), because `globals()` and
+/// `builtins.name = value` inside a method still affect that module's name
+/// resolution. A local variable with one of those spellings only costs the
+/// dynamic path, never a wrong result, so the scan stays syntactic.
+fn unit_reads_runtime_namespace(stmts: &[ast::Stmt]) -> bool {
+    let mut loads = Vec::new();
+    collect_free_name_loads(stmts, &mut loads);
+    loads.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "globals" | "vars" | "builtins" | "__builtins__"
+        )
+    })
 }
 
 fn stmt_uses_dynamic_globals(stmt: &ast::Stmt, shadowed: &HashSet<String>) -> bool {

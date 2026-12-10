@@ -9,7 +9,8 @@
 //!
 //! Supported values: `None`, `True`/`False`, tagged integers and
 //! arbitrary-precision heap integers (`BigInt`), floats, strings, bytes,
-//! lists, tuples, dicts, sets, ranges, slices and generated function values.
+//! lists, tuples, dicts, sets, ranges, slices, generated function values and
+//! user instances reconstructed through `__reduce__`.
 //! Function values are restored from their wrapper address, so they are only
 //! meaningful in the same process (or an address-space copy created by
 //! `fork`).
@@ -20,10 +21,20 @@
 //! their inherited descriptors. Native functions and other native objects
 //! stay unsupported in both modes.
 //!
-//! Encoding rejects cycles (the traversal is depth-limited) and unsupported
-//! types; decoding never panics on malformed input and reports
-//! [`PickleError::Corrupt`] instead. Containers are built incrementally so
-//! partially decoded values stay reachable for the conservative collector.
+//! Encoding tracks repeated heap objects (lists, dicts, sets and instances
+//! rebuilt from `__reduce__`) in a memo, so an object reachable twice is
+//! written once and restored with the same identity. This is what makes
+//! `pickle.dumps((iter(seq), seq))` share `seq` between the iterator's target
+//! and the tuple element, and it also makes cyclic containers encodable.
+//! Nesting is still depth-limited for acyclic new objects. Decoding never
+//! panics on malformed input and reports [`PickleError::Corrupt`] instead.
+//! Containers are built incrementally (and their memo slots registered before
+//! their contents) so partially decoded values stay reachable for the
+//! conservative collector and back-references resolve. The memo adds tags
+//! ([`TAG_MEMO`], [`TAG_MEMO_REF`]) without changing any existing object
+//! encoding, so streams written before the memo existed still decode.
+
+use std::collections::HashMap;
 
 use num_bigint::Sign;
 
@@ -66,14 +77,40 @@ const TAG_REDUCED: u8 = 16;
 /// A `slice` value: start, stop and step, each encoded recursively so `None`
 /// and arbitrary bound objects round-trip.
 const TAG_SLICE: u8 = 17;
+/// A runtime iterator: flags (`from_callable`, `exhausted`), the mutation
+/// kind, the position, the tracked length and the target, encoded
+/// recursively. Capturing the runtime state instead of CPython's
+/// `__reduce__` shape keeps every iterator kind (container, legacy sequence,
+/// callable and the lazy combinators) round-trippable through one tag.
+const TAG_ITER: u8 = 18;
+/// Largest iterator mutation kind this format restores.
+const MAX_ITER_KIND: u32 = 18;
+/// A `super(type, obj)` proxy: the starting class and the receiver, each
+/// encoded recursively. CPython pickles supers through
+/// `super.__reduce__`/`__getstate__`; the runtime stores exactly those two
+/// values, so the native tag is equivalent and independent of the hooks.
+const TAG_SUPER: u8 = 19;
+/// Memo definition: `u32` slot followed by the ordinary tag and payload of a
+/// memoized heap object. Slots are assigned in first-visit order, so the
+/// decoder can register a container shell before decoding its contents.
+const TAG_MEMO: u8 = 20;
+/// Back-reference to a previously defined memo slot (`u32` index).
+/// Streams without this tag (and without [`TAG_MEMO`]) still decode.
+const TAG_MEMO_REF: u8 = 21;
+/// A `TAG_REDUCED` instance whose reduction used CPython's new-object form
+/// (`__reconstructor__`/`__newobj__`): the decoder allocates the instance
+/// without running `__init__`, then applies the state.
+const TAG_REDUCED_NEW: u8 = 22;
+const ITER_FROM_CALLABLE: u8 = 1;
+const ITER_EXHAUSTED: u8 = 2;
 
 /// Reason a value could not be serialized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PickleError {
     /// The value contains a type the format cannot represent.
     Unsupported(&'static str),
-    /// Container nesting exceeded [`MAX_DEPTH`] (or a cyclic structure was
-    /// encountered).
+    /// Container nesting exceeded [`MAX_DEPTH`]. Repeated objects and cycles
+    /// are carried by the memo, so only genuinely new nesting counts.
     TooDeep,
     /// The input is malformed or truncated.
     Corrupt,
@@ -110,8 +147,30 @@ pub(crate) fn encode(value: i64, spawn: bool) -> Result<Vec<u8>, PickleError> {
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
-    encode_value(value, 0, spawn, &mut out)?;
+    let mut memo = HashMap::new();
+    encode_value(value, 0, spawn, &mut memo, &mut out)?;
     Ok(out)
+}
+
+/// Starts a memo definition for `value` at the next slot.
+///
+/// The slot precedes the object's ordinary payload (the existing tags are
+/// unchanged), so a back-reference inside that payload resolves to the shell
+/// the decoder has already registered. Objects that are not memoized (tuples,
+/// slices, iterators, supers, functions and primitives) keep their old
+/// encoding and their old size.
+fn memo_define(
+    value: i64,
+    memo: &mut HashMap<i64, u32>,
+    out: &mut Vec<u8>,
+) -> Result<(), PickleError> {
+    let Ok(slot) = u32::try_from(memo.len()) else {
+        return Err(PickleError::Unsupported("container"));
+    };
+    memo.insert(value, slot);
+    out.push(TAG_MEMO);
+    out.extend_from_slice(&slot.to_le_bytes());
+    Ok(())
 }
 
 fn write_len(out: &mut Vec<u8>, len: usize) -> Result<(), PickleError> {
@@ -126,6 +185,7 @@ fn encode_value(
     value: i64,
     depth: usize,
     spawn: bool,
+    memo: &mut HashMap<i64, u32>,
     out: &mut Vec<u8>,
 ) -> Result<(), PickleError> {
     if value == NONE {
@@ -182,14 +242,22 @@ fn encode_value(
         out.extend_from_slice(bytes);
         return Ok(());
     }
+    // Only genuinely memoized heap objects are in the table, so a hit is a
+    // shared reference (including a cycle back to an enclosing container).
+    if let Some(&slot) = memo.get(&value) {
+        out.push(TAG_MEMO_REF);
+        out.extend_from_slice(&slot.to_le_bytes());
+        return Ok(());
+    }
     if depth >= MAX_DEPTH {
         return Err(PickleError::TooDeep);
     }
     if let Some(items) = value::as_list(value) {
+        memo_define(value, memo, out)?;
         out.push(TAG_LIST);
         write_len(out, items.len())?;
         for &item in items {
-            encode_value(item, depth + 1, spawn, out)?;
+            encode_value(item, depth + 1, spawn, memo, out)?;
         }
         return Ok(());
     }
@@ -197,24 +265,26 @@ fn encode_value(
         out.push(TAG_TUPLE);
         write_len(out, items.len())?;
         for &item in items {
-            encode_value(item, depth + 1, spawn, out)?;
+            encode_value(item, depth + 1, spawn, memo, out)?;
         }
         return Ok(());
     }
     if let Some(items) = value::as_set(value) {
+        memo_define(value, memo, out)?;
         out.push(TAG_SET);
         write_len(out, items.len())?;
         for &item in items {
-            encode_value(item, depth + 1, spawn, out)?;
+            encode_value(item, depth + 1, spawn, memo, out)?;
         }
         return Ok(());
     }
     if let Some(pairs) = value::as_dict(value) {
+        memo_define(value, memo, out)?;
         out.push(TAG_DICT);
         write_len(out, pairs.len())?;
         for &(key, item) in pairs {
-            encode_value(key, depth + 1, spawn, out)?;
-            encode_value(item, depth + 1, spawn, out)?;
+            encode_value(key, depth + 1, spawn, memo, out)?;
+            encode_value(item, depth + 1, spawn, memo, out)?;
         }
         return Ok(());
     }
@@ -224,6 +294,55 @@ fn encode_value(
         out.extend_from_slice(&stop.to_le_bytes());
         out.extend_from_slice(&step.to_le_bytes());
         return Ok(());
+    }
+    // Iterators keep the position they reached, so an unpickled iterator
+    // resumes where the original stopped (`pickle.dumps(iter(range(10)))` and
+    // the legacy sequence iterator both round-trip).
+    if let Some(state) = value::as_iter(value) {
+        let Ok(mutation_kind) = u32::try_from(state.mutation_kind) else {
+            return Err(PickleError::Unsupported("iterator"));
+        };
+        let Ok(index) = u64::try_from(state.index) else {
+            return Err(PickleError::Unsupported("iterator"));
+        };
+        let Ok(expected_len) = u64::try_from(state.expected_len) else {
+            return Err(PickleError::Unsupported("iterator"));
+        };
+        let mut flags = 0u8;
+        if state.from_callable {
+            flags |= ITER_FROM_CALLABLE;
+        }
+        if state.exhausted {
+            flags |= ITER_EXHAUSTED;
+        }
+        out.push(TAG_ITER);
+        out.push(flags);
+        out.extend_from_slice(&mutation_kind.to_le_bytes());
+        out.extend_from_slice(&index.to_le_bytes());
+        out.extend_from_slice(&expected_len.to_le_bytes());
+        return encode_value(state.target, depth + 1, spawn, memo, out);
+    }
+    // `super(type, obj)` reconstructs from its two slots. The class is a
+    // reference (module + qualified name), exactly how CPython pickles
+    // classes, because a class object has no value encoding of its own.
+    if let Some(state) = value::as_super(value) {
+        let class = state.class;
+        let module =
+            qualified_class_part(class, "__module__", 10).unwrap_or_else(|| "builtins".to_string());
+        let Some(qualname) = qualified_class_part(class, "__qualname__", 12)
+            .or_else(|| value::class_display_name(class).map(str::to_owned))
+        else {
+            return Err(PickleError::Unsupported("super"));
+        };
+        if module.len() > MAX_NAME || qualname.len() > MAX_NAME {
+            return Err(PickleError::Unsupported("super"));
+        }
+        out.push(TAG_SUPER);
+        write_len(out, module.len())?;
+        out.extend_from_slice(module.as_bytes());
+        write_len(out, qualname.len())?;
+        out.extend_from_slice(qualname.as_bytes());
+        return encode_value(state.object, depth + 1, spawn, memo, out);
     }
     // A `slice` is an ordinary instance of the cached native class, but a
     // primitive value in CPython's data model. Encoding its three bound
@@ -237,9 +356,9 @@ fn encode_value(
             out.push(TAG_SLICE);
             let roots = crate::heap::root_values(&[start, stop, step]);
             let result = (|| -> Result<(), PickleError> {
-                encode_value(start, depth + 1, spawn, out)?;
-                encode_value(stop, depth + 1, spawn, out)?;
-                encode_value(step, depth + 1, spawn, out)?;
+                encode_value(start, depth + 1, spawn, memo, out)?;
+                encode_value(stop, depth + 1, spawn, memo, out)?;
+                encode_value(step, depth + 1, spawn, memo, out)?;
                 Ok(())
             })();
             crate::heap::release_roots(roots);
@@ -309,16 +428,20 @@ fn encode_value(
     // narrower value set; only `pickle.dumps` takes this route.
     if !spawn && value::as_instance(value).is_some() {
         if let Some(reduced) = reduced_instance_parts(value) {
-            let (module, qualname, args, state) = reduced;
-            let roots = crate::heap::root_values(&[args, state]);
+            let roots = crate::heap::root_values(&[reduced.args, reduced.state]);
             let result = (|| -> Result<(), PickleError> {
-                out.push(TAG_REDUCED);
-                write_len(out, module.len())?;
-                out.extend_from_slice(module.as_bytes());
-                write_len(out, qualname.len())?;
-                out.extend_from_slice(qualname.as_bytes());
-                encode_value(args, depth + 1, spawn, out)?;
-                encode_value(state, depth + 1, spawn, out)?;
+                memo_define(value, memo, out)?;
+                out.push(if reduced.new_object {
+                    TAG_REDUCED_NEW
+                } else {
+                    TAG_REDUCED
+                });
+                write_len(out, reduced.module.len())?;
+                out.extend_from_slice(reduced.module.as_bytes());
+                write_len(out, reduced.qualname.len())?;
+                out.extend_from_slice(reduced.qualname.as_bytes());
+                encode_value(reduced.args, depth + 1, spawn, memo, out)?;
+                encode_value(reduced.state, depth + 1, spawn, memo, out)?;
                 Ok(())
             })();
             crate::heap::release_roots(roots);
@@ -328,9 +451,27 @@ fn encode_value(
     Err(PickleError::Unsupported(value::type_name(value)))
 }
 
-/// Calls `value.__reduce__()` and returns `(module, qualname, args, state)`
-/// when it yields the two/three-item form this transport understands.
-fn reduced_instance_parts(value: i64) -> Option<(String, String, i64, i64)> {
+/// The parts of an instance reconstructed through `__reduce__`.
+struct ReducedInstanceParts {
+    module: String,
+    qualname: String,
+    args: i64,
+    state: i64,
+    /// True for CPython's `__reconstructor__`/`__newobj__` form, where the
+    /// instance is allocated without calling `__init__`.
+    new_object: bool,
+}
+
+/// Calls `value.__reduce__()` and normalizes the two/three-item form this
+/// transport understands.
+///
+/// The first element may be the class itself (reconstruct with
+/// `class(*args)`, the form a user `__reduce__` returns) or the runtime's
+/// `__reconstructor__`/`__newobj__` helper (the form the default
+/// `object.__reduce__` returns, whose argument tuple starts with the class).
+/// The latter maps to [`TAG_REDUCED_NEW`] so the decoder allocates the
+/// instance without running `__init__`, exactly like CPython.
+fn reduced_instance_parts(value: i64) -> Option<ReducedInstanceParts> {
     let reduce = crate::core::methods::getattr(value, b"__reduce__".as_ptr(), 10);
     if crate::exc::pending() {
         crate::exc::clear();
@@ -350,16 +491,39 @@ fn reduced_instance_parts(value: i64) -> Option<(String, String, i64, i64)> {
         if items.len() < 2 {
             return None;
         }
-        value::as_class(items[0])?;
-        let class = items[0];
-        let args = items[1];
-        value::as_tuple(args)?;
+        let raw_args = items[1];
+        let arguments = value::as_tuple(raw_args)?;
+        let (class, args, new_object) = if value::as_class(items[0]).is_some() {
+            (items[0], raw_args, false)
+        } else {
+            let callable = value::as_function(items[0])?;
+            let (class, new_args) = match callable.name.as_str() {
+                // `__reconstructor__(cls, base, state)` only carries the class
+                // for reconstruction; the other slots are protocol-0 details.
+                "__reconstructor__" => (*arguments.first()?, Vec::new()),
+                // `__newobj__(cls, *newargs)` carries the arguments intended
+                // for `cls.__new__`, not for `cls.__init__`.
+                "__newobj__" => {
+                    let (&class, rest) = arguments.split_first()?;
+                    (class, rest.to_vec())
+                }
+                _ => return None,
+            };
+            value::as_class(class)?;
+            (class, value::tuple_new(new_args), true)
+        };
         let state = items.get(2).copied().unwrap_or(NONE);
         let module =
             qualified_class_part(class, "__module__", 10).unwrap_or_else(|| "builtins".to_string());
         let qualname = qualified_class_part(class, "__qualname__", 12)
             .or_else(|| value::class_display_name(class).map(str::to_owned))?;
-        Some((module, qualname, args, state))
+        Some(ReducedInstanceParts {
+            module,
+            qualname,
+            args,
+            state,
+            new_object,
+        })
     })();
     crate::heap::release_roots(roots);
     parts
@@ -448,14 +612,29 @@ pub(crate) fn decode(data: &[u8], spawn: bool) -> Result<i64, PickleError> {
     if reader.u8()? != VERSION {
         return Err(PickleError::Corrupt);
     }
-    let value = decode_value(&mut reader, 0, spawn)?;
-    if reader.remaining() != 0 {
-        return Err(PickleError::Corrupt);
-    }
-    Ok(value)
+    // Memo entries and the value being assembled live only in Rust locals,
+    // which the conservative collector cannot see; root the whole decode
+    // region so a collection triggered by a constructor (`__reduce__` call)
+    // cannot reclaim an object already referenced by a back-reference.
+    let roots = crate::heap::root_values(&[]);
+    let mut memo = Vec::new();
+    let result = (|| -> Result<i64, PickleError> {
+        let value = decode_value(&mut reader, 0, spawn, &mut memo)?;
+        if reader.remaining() != 0 {
+            return Err(PickleError::Corrupt);
+        }
+        Ok(value)
+    })();
+    crate::heap::release_roots(roots);
+    result
 }
 
-fn decode_value(reader: &mut Reader<'_>, depth: usize, spawn: bool) -> Result<i64, PickleError> {
+fn decode_value(
+    reader: &mut Reader<'_>,
+    depth: usize,
+    spawn: bool,
+    memo: &mut Vec<i64>,
+) -> Result<i64, PickleError> {
     match reader.u8()? {
         TAG_NONE => Ok(NONE),
         TAG_FALSE => Ok(value::FALSE),
@@ -502,7 +681,7 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize, spawn: bool) -> Result<i6
             let count = reader.u32()?;
             let list = value::list_new(Vec::new());
             for _ in 0..count {
-                let item = decode_value(reader, depth + 1, spawn)?;
+                let item = decode_value(reader, depth + 1, spawn, memo)?;
                 if let Some(mut items) = value::list_items_mut(list) {
                     items.push(item);
                     crate::heap::write_barrier_edge(list, item);
@@ -511,7 +690,7 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize, spawn: bool) -> Result<i6
             Ok(list)
         }
         TAG_TUPLE => {
-            let temp = read_into_list(reader, depth, spawn)?;
+            let temp = read_into_list(reader, depth, spawn, memo)?;
             let items = value::as_list(temp)
                 .map(|items| items.to_vec())
                 .unwrap_or_default();
@@ -524,7 +703,7 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize, spawn: bool) -> Result<i6
             let count = reader.u32()?;
             let set = value::set_new(Vec::new());
             for _ in 0..count {
-                let item = decode_value(reader, depth + 1, spawn)?;
+                let item = decode_value(reader, depth + 1, spawn, memo)?;
                 if let Some(mut items) = value::set_items_mut(set) {
                     items.push(item);
                     crate::heap::write_barrier_edge(set, item);
@@ -539,8 +718,8 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize, spawn: bool) -> Result<i6
             let count = reader.u32()?;
             let dict = value::dict_new(Vec::new());
             for _ in 0..count {
-                let key = decode_value(reader, depth + 1, spawn)?;
-                let item = decode_value(reader, depth + 1, spawn)?;
+                let key = decode_value(reader, depth + 1, spawn, memo)?;
+                let item = decode_value(reader, depth + 1, spawn, memo)?;
                 if let Some(mut pairs) = value::dict_pairs_mut(dict) {
                     crate::container::dict_insert_barrier(dict, &mut pairs, key, item);
                 }
@@ -554,15 +733,59 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize, spawn: bool) -> Result<i6
             Ok(value::range_new(start, stop, step))
         }
         TAG_SLICE => {
-            let start = decode_value(reader, depth + 1, spawn)?;
-            let stop = decode_value(reader, depth + 1, spawn)?;
-            let step = decode_value(reader, depth + 1, spawn)?;
+            let start = decode_value(reader, depth + 1, spawn, memo)?;
+            let stop = decode_value(reader, depth + 1, spawn, memo)?;
+            let step = decode_value(reader, depth + 1, spawn, memo)?;
             // `slice_new` allocates the instance and its attribute table, so
             // the decoded bounds must stay reachable until it returns.
             let roots = crate::heap::root_values(&[start, stop, step]);
             let slice = crate::core::builtins::slice_new(&[start, stop, step]);
             crate::heap::release_roots(roots);
             Ok(slice)
+        }
+        TAG_ITER => {
+            let flags = reader.u8()?;
+            let mutation_kind = reader.u32()?;
+            let index = reader.u64()?;
+            let expected_len = reader.u64()?;
+            if mutation_kind > MAX_ITER_KIND {
+                return Err(PickleError::Corrupt);
+            }
+            let Ok(index) = usize::try_from(index) else {
+                return Err(PickleError::Corrupt);
+            };
+            let Ok(expected_len) = usize::try_from(expected_len) else {
+                return Err(PickleError::Corrupt);
+            };
+            let target = decode_value(reader, depth + 1, spawn, memo)?;
+            Ok(crate::iter::restore(
+                target,
+                index,
+                flags & ITER_FROM_CALLABLE != 0,
+                flags & ITER_EXHAUSTED != 0,
+                mutation_kind as usize,
+                expected_len,
+            ))
+        }
+        TAG_SUPER => {
+            let module_name = reader.string()?;
+            let qualname = reader.string()?;
+            let object = decode_value(reader, depth + 1, spawn, memo)?;
+            let module_value = value::str_alloc(module_name);
+            let roots = crate::heap::root_values(&[module_value, object]);
+            let module = crate::modules::builtins::import_from_core(&[module_value]);
+            if crate::exc::pending() {
+                crate::heap::release_roots(roots);
+                return Err(PickleError::Unsupported("class"));
+            }
+            let Some(class) = resolve_qualified(module, &qualname) else {
+                crate::heap::release_roots(roots);
+                return Err(PickleError::Corrupt);
+            };
+            // `super_new` allocates the proxy; keep both slots reachable.
+            let proxy = value::super_new(class, object);
+            crate::heap::release_roots(roots);
+            Ok(proxy)
         }
         TAG_FUNCTION => {
             if spawn {
@@ -591,48 +814,12 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize, spawn: bool) -> Result<i6
             }
             Ok(value::function_new(wrapper, arity, name))
         }
-        TAG_REDUCED => {
-            if spawn {
-                return Err(PickleError::Corrupt);
-            }
-            let module_name = reader.string()?;
-            let qualname = reader.string()?;
-            let args = decode_value(reader, depth + 1, spawn)?;
-            let state = decode_value(reader, depth + 1, spawn)?;
-            let module_value = value::str_alloc(module_name);
-            let module_roots = crate::heap::root_values(&[module_value, args, state]);
-            let module = crate::modules::builtins::import_from_core(&[module_value]);
-            if crate::exc::pending() {
-                crate::heap::release_roots(module_roots);
-                return Err(PickleError::Unsupported("class"));
-            }
-            let Some(class) = resolve_qualified(module, &qualname) else {
-                crate::heap::release_roots(module_roots);
-                return Err(PickleError::Corrupt);
-            };
-            let Some(items) = value::as_tuple(args) else {
-                crate::heap::release_roots(module_roots);
-                return Err(PickleError::Corrupt);
-            };
-            let call_roots = crate::heap::root_values(&[args, state, class]);
-            let instance = crate::core::builtins::call(class, items.len(), items.as_ptr());
-            if crate::exc::pending() {
-                crate::heap::release_roots(call_roots);
-                crate::heap::release_roots(module_roots);
-                return Err(PickleError::Unsupported("class"));
-            }
-            if state != NONE {
-                if let Some(pairs) = value::as_dict(state) {
-                    for &(key, item) in pairs {
-                        if let Some(name) = value::as_str(key) {
-                            value::instance_setattr(instance, name.to_string(), item);
-                        }
-                    }
-                }
-            }
-            crate::heap::release_roots(call_roots);
-            crate::heap::release_roots(module_roots);
-            Ok(instance)
+        TAG_REDUCED => decode_reduced(reader, depth, spawn, memo, None, false),
+        TAG_REDUCED_NEW => decode_reduced(reader, depth, spawn, memo, None, true),
+        TAG_MEMO => decode_memo(reader, depth, spawn, memo),
+        TAG_MEMO_REF => {
+            let slot = reader.u32()? as usize;
+            memo.get(slot).copied().ok_or(PickleError::Corrupt)
         }
         TAG_MP_QUEUE => {
             if !spawn {
@@ -649,6 +836,171 @@ fn decode_value(reader: &mut Reader<'_>, depth: usize, spawn: bool) -> Result<i6
     }
 }
 
+/// Decodes a memo definition: register the object's shell before its
+/// contents, so self-references (cycles) and later duplicates resolve to the
+/// same heap value.
+fn decode_memo(
+    reader: &mut Reader<'_>,
+    depth: usize,
+    spawn: bool,
+    memo: &mut Vec<i64>,
+) -> Result<i64, PickleError> {
+    let slot = reader.u32()? as usize;
+    if slot != memo.len() {
+        return Err(PickleError::Corrupt);
+    }
+    match reader.u8()? {
+        TAG_LIST => {
+            if depth >= MAX_DEPTH {
+                return Err(PickleError::TooDeep);
+            }
+            let count = reader.u32()?;
+            let list = value::list_new(Vec::new());
+            memo.push(list);
+            crate::heap::push_scoped_root(list);
+            for _ in 0..count {
+                let item = decode_value(reader, depth + 1, spawn, memo)?;
+                if let Some(mut items) = value::list_items_mut(list) {
+                    items.push(item);
+                    crate::heap::write_barrier_edge(list, item);
+                }
+            }
+            Ok(list)
+        }
+        TAG_SET => {
+            if depth >= MAX_DEPTH {
+                return Err(PickleError::TooDeep);
+            }
+            let count = reader.u32()?;
+            let set = value::set_new(Vec::new());
+            memo.push(set);
+            crate::heap::push_scoped_root(set);
+            for _ in 0..count {
+                let item = decode_value(reader, depth + 1, spawn, memo)?;
+                if let Some(mut items) = value::set_items_mut(set) {
+                    items.push(item);
+                    crate::heap::write_barrier_edge(set, item);
+                }
+            }
+            Ok(set)
+        }
+        TAG_DICT => {
+            if depth >= MAX_DEPTH {
+                return Err(PickleError::TooDeep);
+            }
+            let count = reader.u32()?;
+            let dict = value::dict_new(Vec::new());
+            memo.push(dict);
+            crate::heap::push_scoped_root(dict);
+            for _ in 0..count {
+                let key = decode_value(reader, depth + 1, spawn, memo)?;
+                let item = decode_value(reader, depth + 1, spawn, memo)?;
+                if let Some(mut pairs) = value::dict_pairs_mut(dict) {
+                    crate::container::dict_insert_barrier(dict, &mut pairs, key, item);
+                }
+            }
+            Ok(dict)
+        }
+        TAG_REDUCED => decode_reduced(reader, depth, spawn, memo, Some(slot), false),
+        TAG_REDUCED_NEW => decode_reduced(reader, depth, spawn, memo, Some(slot), true),
+        _ => Err(PickleError::Corrupt),
+    }
+}
+
+/// Decodes a `TAG_REDUCED`/`TAG_REDUCED_NEW` instance. With `slot`, the
+/// instance was announced by a memo definition; its slot is reserved before
+/// the constructor arguments and filled before the state, so state
+/// back-references to the instance resolve.
+fn decode_reduced(
+    reader: &mut Reader<'_>,
+    depth: usize,
+    spawn: bool,
+    memo: &mut Vec<i64>,
+    slot: Option<usize>,
+    new_object: bool,
+) -> Result<i64, PickleError> {
+    if spawn {
+        return Err(PickleError::Corrupt);
+    }
+    let module_name = reader.string()?;
+    let qualname = reader.string()?;
+    if let Some(slot) = slot {
+        if slot != memo.len() {
+            return Err(PickleError::Corrupt);
+        }
+        // Reserved in first-visit order, mirroring the encoder; arguments may
+        // allocate further slots before the instance itself exists.
+        memo.push(NONE);
+    }
+    let args = decode_value(reader, depth + 1, spawn, memo)?;
+    let module_value = value::str_alloc(module_name);
+    let module_roots = crate::heap::root_values(&[module_value, args]);
+    let module = crate::modules::builtins::import_from_core(&[module_value]);
+    if crate::exc::pending() {
+        crate::heap::release_roots(module_roots);
+        return Err(PickleError::Unsupported("class"));
+    }
+    let Some(class) = resolve_qualified(module, &qualname) else {
+        crate::heap::release_roots(module_roots);
+        return Err(PickleError::Corrupt);
+    };
+    let Some(items) = value::as_tuple(args) else {
+        crate::heap::release_roots(module_roots);
+        return Err(PickleError::Corrupt);
+    };
+    // `__reconstructor__`/`__newobj__` allocate through `__new__` (no
+    // `__init__`); a user `__reduce__` tuple calls the class itself.
+    let new_function = if new_object && !items.is_empty() {
+        let function = crate::core::methods::getattr(class, b"__new__".as_ptr(), 7);
+        if crate::exc::pending() {
+            crate::heap::release_roots(module_roots);
+            return Err(PickleError::Unsupported("class"));
+        }
+        function
+    } else {
+        NONE
+    };
+    let call_roots = crate::heap::root_values(&[args, class, new_function]);
+    let instance = if new_object {
+        if items.is_empty() {
+            value::instance_new(class)
+        } else {
+            let mut call_args = Vec::with_capacity(items.len() + 1);
+            call_args.push(class);
+            call_args.extend_from_slice(items);
+            crate::core::builtins::call(new_function, call_args.len(), call_args.as_ptr())
+        }
+    } else {
+        crate::core::builtins::call(class, items.len(), items.as_ptr())
+    };
+    if crate::exc::pending() {
+        crate::heap::release_roots(call_roots);
+        crate::heap::release_roots(module_roots);
+        return Err(PickleError::Unsupported("class"));
+    }
+    if let Some(slot) = slot {
+        memo[slot] = instance;
+    }
+    // Drop the class/argument roots before rooting the instance: markers are
+    // LIFO, so a later release must not truncate the instance's own root. It
+    // stays reachable through the memo (and this scoped root) while the state
+    // decodes, including a state back-reference to itself.
+    crate::heap::release_roots(call_roots);
+    crate::heap::release_roots(module_roots);
+    crate::heap::push_scoped_root(instance);
+    let state = decode_value(reader, depth + 1, spawn, memo)?;
+    if state != NONE {
+        if let Some(pairs) = value::as_dict(state) {
+            for &(key, item) in pairs {
+                if let Some(name) = value::as_str(key) {
+                    value::instance_setattr(instance, name.to_string(), item);
+                }
+            }
+        }
+    }
+    Ok(instance)
+}
+
 /// Resolves a dotted `__qualname__` below an already imported module/class.
 fn resolve_qualified(mut value: i64, qualname: &str) -> Option<i64> {
     for part in qualname.split('.') {
@@ -661,14 +1013,19 @@ fn resolve_qualified(mut value: i64, qualname: &str) -> Option<i64> {
     Some(value)
 }
 
-fn read_into_list(reader: &mut Reader<'_>, depth: usize, spawn: bool) -> Result<i64, PickleError> {
+fn read_into_list(
+    reader: &mut Reader<'_>,
+    depth: usize,
+    spawn: bool,
+    memo: &mut Vec<i64>,
+) -> Result<i64, PickleError> {
     if depth >= MAX_DEPTH {
         return Err(PickleError::TooDeep);
     }
     let count = reader.u32()?;
     let list = value::list_new(Vec::new());
     for _ in 0..count {
-        let item = decode_value(reader, depth + 1, spawn)?;
+        let item = decode_value(reader, depth + 1, spawn, memo)?;
         if let Some(mut items) = value::list_items_mut(list) {
             items.push(item);
             crate::heap::write_barrier_edge(list, item);
@@ -920,6 +1277,200 @@ mod tests {
         assert_eq!(decoded.maxsize, 0);
         // Normal pickle mode still rejects native queue objects.
         assert_eq!(encode(queue, false), Err(PickleError::Unsupported("Queue")));
+    }
+
+    #[test]
+    fn iterators_roundtrip_with_their_position() {
+        crate::exc::init();
+        let items = value::list_new(vec![
+            value::encode_int(10).unwrap(),
+            value::encode_int(20).unwrap(),
+            value::encode_int(30).unwrap(),
+        ]);
+        let iterator = crate::iter::iter_of(items);
+        let mut out = value::NONE;
+        assert_eq!(crate::iter::iter_next(iterator, &mut out), 1);
+        assert_eq!(value::as_integer(out), Some(10));
+
+        let bytes = encode(iterator, false).expect("iterator is encodable");
+        assert!(bytes.contains(&TAG_ITER));
+        let decoded = decode(&bytes, false).expect("valid payload");
+        let mut remaining = Vec::new();
+        loop {
+            let mut item = value::NONE;
+            if crate::iter::iter_next(decoded, &mut item) == 0 {
+                break;
+            }
+            remaining.push(value::as_integer(item));
+        }
+        assert_eq!(remaining, vec![Some(20), Some(30)]);
+        assert!(!crate::exc::pending());
+    }
+
+    #[test]
+    fn exhausted_and_legacy_iterators_roundtrip() {
+        crate::exc::init();
+        // An exhausted iterator stays exhausted after unpickling.
+        let items = value::list_new(vec![value::encode_int(1).unwrap()]);
+        let iterator = crate::iter::iter_of(items);
+        let mut out = value::NONE;
+        assert_eq!(crate::iter::iter_next(iterator, &mut out), 1);
+        assert_eq!(crate::iter::iter_next(iterator, &mut out), 0);
+        let bytes = encode(iterator, false).expect("encodable");
+        let decoded = decode(&bytes, false).expect("valid payload");
+        let mut out = value::NONE;
+        assert_eq!(crate::iter::iter_next(decoded, &mut out), 0);
+
+        // A legacy sequence iterator keeps its mutation kind and position.
+        let restored = crate::iter::restore(items, 1, false, false, 6, 0);
+        let bytes = encode(restored, false).expect("encodable");
+        let decoded = decode(&bytes, false).expect("valid payload");
+        let state = value::as_iter(decoded).expect("iterator");
+        assert_eq!(state.mutation_kind, 6);
+        assert_eq!(state.index, 1);
+        assert!(!state.exhausted);
+    }
+
+    #[test]
+    fn memoized_containers_keep_shared_identity() {
+        crate::exc::init();
+        let shared_list = value::list_new(vec![value::encode_int(1).unwrap()]);
+        let shared_dict = value::dict_new(vec![(
+            value::str_alloc("k".into()),
+            value::encode_int(2).unwrap(),
+        )]);
+        let shared_set = value::set_new(vec![value::encode_int(3).unwrap()]);
+        let outer = value::list_new(vec![
+            shared_list,
+            shared_dict,
+            shared_set,
+            shared_list,
+            shared_dict,
+            shared_set,
+        ]);
+
+        let bytes = encode(outer, false).expect("encodable");
+        assert_eq!(bytes[5], TAG_MEMO, "first container starts a memo slot");
+        let decoded = decode(&bytes, false).expect("valid payload");
+        let items = value::as_list(decoded).expect("list");
+        assert_eq!(items.len(), 6);
+        assert_eq!(items[0], items[3], "shared list identity");
+        assert_eq!(items[1], items[4], "shared dict identity");
+        assert_eq!(items[2], items[5], "shared set identity");
+        assert_ne!(items[0], shared_list, "decoding builds fresh objects");
+        assert_eq!(value::repr(decoded), value::repr(outer));
+    }
+
+    #[test]
+    fn cyclic_containers_roundtrip_without_recursing_forever() {
+        crate::exc::init();
+        let list = value::list_new(Vec::new());
+        if let Some(mut items) = value::list_items_mut(list) {
+            items.push(list);
+        }
+        crate::heap::write_barrier_edge(list, list);
+
+        let dict = value::dict_new(Vec::new());
+        if let Some(mut pairs) = value::dict_pairs_mut(dict) {
+            crate::container::dict_insert_barrier(
+                dict,
+                &mut pairs,
+                value::str_alloc("self".into()),
+                dict,
+            );
+        }
+
+        let bytes = encode(value::list_new(vec![list, dict]), false).expect("cycles encode");
+        let decoded = decode(&bytes, false).expect("valid payload");
+        let outer = value::as_list(decoded).expect("outer list");
+        let inner_list = outer[0];
+        assert_eq!(
+            value::as_list(inner_list).map(|items| items.to_vec()),
+            Some(vec![inner_list])
+        );
+        let inner_dict = outer[1];
+        let pairs = value::as_dict(inner_dict).expect("inner dict");
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(value::as_str(pairs[0].0), Some("self"));
+        assert_eq!(pairs[0].1, inner_dict);
+    }
+
+    #[test]
+    fn iterator_target_and_tuple_element_share_identity() {
+        crate::exc::init();
+        let target = value::list_new(vec![
+            value::encode_int(10).unwrap(),
+            value::encode_int(20).unwrap(),
+        ]);
+        let iterator = crate::iter::iter_of(target);
+        let pair = value::tuple_new(vec![iterator, target]);
+        let bytes = encode(pair, false).expect("encodable");
+        let decoded = decode(&bytes, false).expect("valid payload");
+        let items = value::as_tuple(decoded).expect("tuple");
+        let state = value::as_iter(items[0]).expect("iterator");
+        assert_eq!(state.target, items[1], "shared target after decoding");
+    }
+
+    #[test]
+    fn memo_references_are_bounds_checked() {
+        crate::exc::init();
+        // TAG_MEMO_REF naming a slot no definition created.
+        assert_eq!(
+            decode(b"HYD1\x01\x15\x00\x00\x00\x00", false),
+            Err(PickleError::Corrupt)
+        );
+        // TAG_MEMO definitions must be first-visit ordered and memoizable.
+        assert_eq!(
+            decode(b"HYD1\x01\x14\x01\x00\x00\x00", false),
+            Err(PickleError::Corrupt)
+        );
+        assert_eq!(
+            decode(b"HYD1\x01\x14\x00\x00\x00\x00\x03", false),
+            Err(PickleError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn legacy_streams_without_memo_still_decode() {
+        crate::exc::init();
+        // A pre-memo encoder wrote `TAG_LIST` (and every other container)
+        // directly; the decoder must keep accepting those streams.
+        let mut payload = Vec::from(*b"HYD1\x01");
+        payload.push(TAG_LIST);
+        payload.extend_from_slice(&2u32.to_le_bytes());
+        for number in [3i64, 4] {
+            payload.push(TAG_INT);
+            payload.extend_from_slice(&number.to_le_bytes());
+        }
+        let decoded = decode(&payload, false).expect("legacy list");
+        assert_eq!(
+            value::as_list(decoded).map(|items| items
+                .iter()
+                .map(|item| value::as_integer(*item))
+                .collect::<Vec<_>>()),
+            Some(vec![Some(3), Some(4)])
+        );
+    }
+
+    #[test]
+    fn super_proxies_roundtrip() {
+        crate::exc::init();
+        // Resolve a class the decoder can find again by module/qualified
+        // name (`collections.deque` is a native heap class).
+        let module_name = value::str_alloc("collections".to_string());
+        let roots = crate::heap::root_values(&[module_name]);
+        let module = crate::modules::builtins::import_from_core(&[module_name]);
+        crate::heap::release_roots(roots);
+        assert!(!crate::exc::pending());
+        let class = crate::core::methods::getattr(module, b"deque".as_ptr(), 5);
+        assert!(!crate::exc::pending(), "collections.deque resolves");
+
+        let proxy = value::super_new(class, value::NONE);
+        let bytes = encode(proxy, false).expect("super is encodable");
+        let decoded = decode(&bytes, false).expect("valid payload");
+        let state = value::as_super(decoded).expect("super proxy");
+        assert_eq!(state.class, class);
+        assert_eq!(state.object, value::NONE);
     }
 
     #[test]

@@ -528,3 +528,54 @@ fn pickle_pickler_class_dumps_through_the_module_helper() {
     assert!(value::as_class(get("pickle", "Pickler")).is_some());
 }
 
+
+#[test]
+fn pickle_shares_instance_and_iterator_target_identity() {
+    exc::init();
+    // The decoder resolves the class through `__module__`/`__qualname__`, so
+    // bind this test class in the entry module exactly like a script class.
+    let module = crate::modules::module_value_by_name("__main__");
+    let class = value::class_new_multi(
+        "PickleMemoInstance".to_string(),
+        vec![value::object_class()],
+        NONE,
+        Vec::new(),
+        vec![
+            ("__module__".to_string(), string("__main__")),
+            ("__qualname__".to_string(), string("PickleMemoInstance")),
+        ],
+    );
+    assert!(!exc::pending(), "class: {}", message());
+    crate::core::globals::set("__main__", "PickleMemoInstance", class);
+    let roots = heap::root_values(&[module, class]);
+
+    let instance = value::instance_new(class);
+    value::instance_setattr(instance, "n".to_string(), int(5));
+    // Self-referential state must decode back to the same instance.
+    value::instance_setattr(instance, "self_ref".to_string(), instance);
+    // The legacy sequence iterator stores the instance as its target, which
+    // is the pairing CPython's mutating-sequence pickle test asserts on.
+    let iterator = crate::iter::restore(instance, 1, false, false, 6, 0);
+    let pair = value::tuple_new(vec![iterator, instance]);
+
+    let text = value::as_str(call("pickle", "dumps", &[pair]))
+        .expect("shared instance pair is picklable")
+        .to_string();
+    assert!(!exc::pending(), "dumps: {}", message());
+    let decoded = call("pickle", "loads", &[string(&text)]);
+    assert!(!exc::pending(), "loads: {}", message());
+
+    let items = value::as_tuple(decoded).expect("tuple");
+    let state = value::as_iter(items[0]).expect("iterator");
+    assert_eq!(
+        state.target, items[1],
+        "unpickled iterator walks the tuple's instance, not a copy"
+    );
+    assert_eq!(value::instance_attr(items[1], "n"), Some(int(5)));
+    assert_eq!(
+        value::instance_attr(items[1], "self_ref"),
+        Some(items[1]),
+        "self-referential state decodes to the same instance"
+    );
+    heap::release_roots(roots);
+}

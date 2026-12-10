@@ -1,24 +1,19 @@
-//! `itertools`: the iterator combinators used by the supported corpus.
+//! `itertools`: CPython's iterator combinators.
 //!
-//! The runtime has no lazy general-purpose iterator protocol for arbitrary
-//! user callables, so every combinator here materialises finite iterables into
-//! lists (or returns an iterator over a range for `count`). The results are
-//! ordinary lists, which are iterable, indexable and `list(...)`-convertible,
-//! matching what the callers in `rich` observe.
+//! The stream combinators (`filterfalse`, `chain`/`from_iterable`, `cycle`,
+//! `pairwise`, `accumulate`, `starmap`, `compress`, `batched` and
+//! `zip_longest`) are lazy iterators implemented by `core::iter`; each step
+//! pulls only what the caller asked for, so an infinite source stays usable
+//! and `islice(count(), 3)` terminates. The bounded/combinadic helpers
+//! (`permutations`, `combinations`, `product`, `groupby`, `takewhile`,
+//! `dropwhile`, `tee`, `repeat`, `count` and `islice`) materialise their
+//! result into a list (a single pass for `cycle`'s saved items; `repeat`
+//! without a count is capped at [`REPEAT_WITHOUT_TIMES`] items).
 //!
 //! Deliberate limitations, all visible in the returned value:
-//! * `chain`, `cycle`, `repeat`, `accumulate` and `tee` return lists (a single
-//!   pass for `cycle`; `repeat` without a count is capped at
-//!   [`REPEAT_WITHOUT_TIMES`] items);
-//! * `zip_longest` fills shorter iterables with `None` and does not accept the
-//!   keyword-only `fillvalue`;
-//! * `count` returns an iterator over a range with an effectively unbounded
-//!   stop, so repeated `next()` calls advance normally;
-//! * `pairwise` returns a list of adjacent 2-tuples (CPython returns a lazy
-//!   iterator), so an unbounded source is not streamed.
-//!
-//! `islice`, `filterfalse`, `chain` and `zip_longest` are the combinators
-//! `rich` imports; the rest exist so the module surface matches CPython's.
+//! * `islice`, `tee`, `takewhile`, `dropwhile`, `groupby` and the combinadic
+//!   families still return lists rather than lazy CPython objects;
+//! * `repeat` without a count is capped at [`REPEAT_WITHOUT_TIMES`] items.
 
 use super::ModuleDef;
 
@@ -118,23 +113,23 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "islice" => islice(args),
         // Python-2 spellings kept by compatibility layers (`six`). They are
         // aliases of the Python-3 combinators.
-        "imap" => builtins::map_many(args[0], &args[1..]),
+        "imap" => iter::iter_new_map(args[0], &args[1..]),
         "izip" => builtins::zip(args.len(), args.as_ptr()),
-        "izip_longest" => zip_longest(args, NONE),
-        "ifilter" | "ifilterfalse" => builtins::filter(args[0], args[1]),
-        "filterfalse" => filterfalse(args),
-        "chain" => chain(args),
-        "chain.from_iterable" => chain_from_iterable(args[0]),
-        "zip_longest" => zip_longest(args, NONE),
-        "pairwise" => pairwise(args),
+        "izip_longest" => iter::iter_new_zip_longest(args, NONE),
+        "ifilter" => iter::iter_new_filter(args[0], args[1], false),
+        "ifilterfalse" | "filterfalse" => iter::iter_new_filter(args[0], args[1], true),
+        "chain" => iter::iter_new_chain(args),
+        "chain.from_iterable" => iter::iter_new_chain_from_iterable(args[0]),
+        "zip_longest" => iter::iter_new_zip_longest(args, NONE),
+        "pairwise" => iter::iter_new_pairwise(args[0]),
         "count" => count(args),
         "repeat" => repeat(args),
-        "cycle" => cycle(args),
-        "accumulate" => accumulate(args),
+        "cycle" => iter::iter_new_cycle(args[0]),
+        "accumulate" => accumulate_from_args(args),
         "tee" => tee(args),
-        "starmap" => starmap(args),
-        "compress" => compress(args),
-        "batched" => batched(args, NONE),
+        "starmap" => iter::iter_new_starmap(args[0], args[1]),
+        "compress" => iter::iter_new_compress(args[0], args[1]),
+        "batched" => batched_from_args(args, NONE),
         _ => attribute_error(function),
     }
 }
@@ -165,7 +160,7 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) 
                 }
                 bound.push(*argument);
             }
-            return accumulate(&bound);
+            return accumulate_from_args(&bound);
         }
         "batched" => {
             let mut strict = false;
@@ -184,7 +179,7 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) 
                     }
                 }
             }
-            return batched(args, if strict { value::TRUE } else { value::FALSE });
+            return batched_from_args(args, if strict { value::TRUE } else { value::FALSE });
         }
         _ => {}
     }
@@ -296,150 +291,6 @@ fn islice(args: &[i64]) -> i64 {
     result
 }
 
-/// `filterfalse(predicate, iterable)`: keeps the elements the predicate
-/// rejects. A `None` predicate keeps false-y elements, like CPython.
-fn filterfalse(args: &[i64]) -> i64 {
-    let predicate = args[0];
-    let iterator = iter::iter_of(args[1]);
-    if exc::pending() {
-        return NONE;
-    }
-    let result = value::list_new(Vec::new());
-    loop {
-        let mut item = NONE;
-        let status = iter::iter_next(iterator, &mut item);
-        if exc::pending() {
-            return NONE;
-        }
-        if status == 0 {
-            break;
-        }
-        let keep = if predicate == NONE {
-            !value::truthy(item)
-        } else {
-            let argument = item;
-            let outcome = builtins::call(predicate, 1, &argument);
-            if exc::pending() {
-                return NONE;
-            }
-            !value::truthy(outcome)
-        };
-        if keep {
-            push_item(result, item);
-        }
-    }
-    result
-}
-
-/// `chain(*iterables)`: concatenates every argument in order.
-fn chain(args: &[i64]) -> i64 {
-    let result = value::list_new(Vec::new());
-    for &iterable in args {
-        let iterator = iter::iter_of(iterable);
-        if exc::pending() {
-            return NONE;
-        }
-        loop {
-            let mut item = NONE;
-            let status = iter::iter_next(iterator, &mut item);
-            if exc::pending() {
-                return NONE;
-            }
-            if status == 0 {
-                break;
-            }
-            push_item(result, item);
-        }
-    }
-    result
-}
-
-/// `chain.from_iterable(iterable)`: flattens one level of nested iterables.
-fn chain_from_iterable(iterable: i64) -> i64 {
-    let collected = match collect(iterable) {
-        Ok(collected) => collected,
-        Err(error) => return error,
-    };
-    let roots = crate::heap::root_values(&[collected]);
-    let result = chain(&snapshot(collected));
-    crate::heap::release_roots(roots);
-    result
-}
-
-/// `zip_longest(*iterables)`: zips to the longest input, filling with `None`.
-///
-/// `fillvalue` is the keyword-only fill; callers that cannot pass keywords use
-/// `None`, matching CPython's default.
-pub(crate) fn zip_longest(args: &[i64], fill: i64) -> i64 {
-    // Root the per-iterable snapshots while the remaining ones are collected.
-    let sources = value::list_new(Vec::new());
-    for &iterable in args {
-        let collected = match collect(iterable) {
-            Ok(collected) => collected,
-            Err(error) => return error,
-        };
-        push_item(sources, collected);
-    }
-    let handles = snapshot(sources);
-    let mut longest = 0usize;
-    for &handle in &handles {
-        if let Some(items) = value::as_list(handle) {
-            longest = longest.max(items.len());
-        }
-    }
-    let result = value::list_new(Vec::new());
-    for index in 0..longest {
-        let mut row = Vec::with_capacity(handles.len());
-        for &handle in &handles {
-            let item = value::as_list(handle)
-                .and_then(|items| items.get(index).copied())
-                .unwrap_or(fill);
-            row.push(item);
-        }
-        let tuple = value::tuple_new(row);
-        push_item(result, tuple);
-    }
-    result
-}
-
-/// `pairwise(iterable)`: adjacent overlapping pairs as 2-tuples.
-///
-/// CPython returns a lazy iterator; like the other combinators the pairs are
-/// materialised into a list. The previous element is carried in a one-slot
-/// list so the collector can trace it across allocations while the source is
-/// advanced.
-fn pairwise(args: &[i64]) -> i64 {
-    let iterator = iter::iter_of(args[0]);
-    if exc::pending() {
-        return NONE;
-    }
-    let result = value::list_new(Vec::new());
-    let carry = value::list_new(vec![NONE]);
-    let mut has_previous = false;
-    loop {
-        let mut item = NONE;
-        let status = iter::iter_next(iterator, &mut item);
-        if exc::pending() {
-            return NONE;
-        }
-        if status == 0 {
-            break;
-        }
-        if has_previous {
-            let previous = value::as_list(carry)
-                .and_then(|items| items.first().copied())
-                .unwrap_or(NONE);
-            let pair = value::tuple_new(vec![previous, item]);
-            push_item(result, pair);
-        }
-        if let Some(mut items) = value::list_items_mut(carry) {
-            items[0] = item;
-        }
-        crate::heap::write_barrier_edge(carry, item);
-        has_previous = true;
-    }
-    result
-}
 
 /// Hidden attributes of a `count` value: the next number to yield and the
 /// step added after each step (any numeric type, so a tagged-integer range
@@ -600,61 +451,22 @@ fn repeat(args: &[i64]) -> i64 {
     value::iter_new(result)
 }
 
-/// `cycle(iterable)`: a list holding one pass over `iterable`.
-fn cycle(args: &[i64]) -> i64 {
-    match collect(args[0]) {
-        Ok(result) => result,
-        Err(error) => error,
-    }
-}
-
-/// `accumulate(iterable[, function[, initial]])`: the running combinations.
+/// `accumulate(iterable[, function[, initial]])`.
 ///
 /// Without a function the values are added with the runtime's `+` operator.
-fn accumulate(args: &[i64]) -> i64 {
-    if args.is_empty() {
+/// The returned value is the lazy [`crate::iter::iter_new_accumulate`]
+/// iterator; `initial` is only meaningful when the caller supplied a
+/// non-`None` third argument (CPython's keyword-only default).
+fn accumulate_from_args(args: &[i64]) -> i64 {
+    let Some(&iterable) = args.first() else {
         return type_error("accumulate() takes at least 1 argument (0 given)");
-    }
+    };
     let function = args.get(1).copied().unwrap_or(NONE);
-    let initial = args.get(2).copied().unwrap_or(NONE);
-    let iterator = iter::iter_of(args[0]);
-    if exc::pending() {
-        return NONE;
-    }
-    let result = value::list_new(Vec::new());
-    let mut accumulator = NONE;
-    let mut has_accumulator = false;
-    if args.len() > 2 && initial != NONE {
-        accumulator = initial;
-        has_accumulator = true;
-        push_item(result, accumulator);
-    }
-    loop {
-        let mut item = NONE;
-        let status = iter::iter_next(iterator, &mut item);
-        if exc::pending() {
-            return NONE;
-        }
-        if status == 0 {
-            break;
-        }
-        if has_accumulator {
-            accumulator = if function == NONE {
-                ops::binop(ops::OP_ADD, accumulator, item)
-            } else {
-                let pair = [accumulator, item];
-                builtins::call(function, 2, pair.as_ptr())
-            };
-            if exc::pending() {
-                return NONE;
-            }
-        } else {
-            accumulator = item;
-            has_accumulator = true;
-        }
-        push_item(result, accumulator);
-    }
-    result
+    let initial = match args.get(2).copied() {
+        Some(initial) if initial != NONE => Some(initial),
+        _ => None,
+    };
+    iter::iter_new_accumulate(function, iterable, initial)
 }
 
 /// `tee(iterable, n=2)`: `n` independent iterators over a shared snapshot.
@@ -684,109 +496,12 @@ fn tee(args: &[i64]) -> i64 {
     value::tuple_new(snapshot(iterators))
 }
 
-/// `starmap(function, iterable)`: calls `function(*row)` for every row.
-///
-/// Each row is unpacked through the runtime's iterator protocol, so any
-/// iterable of arguments works, exactly like CPython's `function(*args)`.
-fn starmap(args: &[i64]) -> i64 {
-    let function = args[0];
-    let iterator = iter::iter_of(args[1]);
-    if exc::pending() {
-        return NONE;
-    }
-    let result = value::list_new(Vec::new());
-    let roots = crate::heap::root_values(&[result]);
-    loop {
-        let mut row = NONE;
-        let status = iter::iter_next(iterator, &mut row);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        if status == 0 {
-            break;
-        }
-        let row_iterator = iter::iter_of(row);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        let mut arguments: Vec<i64> = Vec::new();
-        loop {
-            let mut item = NONE;
-            let status = iter::iter_next(row_iterator, &mut item);
-            if exc::pending() {
-                crate::heap::release_roots(roots);
-                return NONE;
-            }
-            if status == 0 {
-                break;
-            }
-            arguments.push(item);
-        }
-        let argument_roots = crate::heap::root_values(&arguments);
-        let outcome = builtins::call(function, arguments.len(), arguments.as_ptr());
-        crate::heap::release_roots(argument_roots);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        push_item(result, outcome);
-    }
-    crate::heap::release_roots(roots);
-    result
-}
-
-/// `compress(data, selectors)`: keeps the elements of `data` whose matching
-/// selector is true, stopping at the shorter of the two inputs.
-fn compress(args: &[i64]) -> i64 {
-    let data_iterator = iter::iter_of(args[0]);
-    if exc::pending() {
-        return NONE;
-    }
-    let selector_iterator = iter::iter_of(args[1]);
-    if exc::pending() {
-        return NONE;
-    }
-    let result = value::list_new(Vec::new());
-    let roots = crate::heap::root_values(&[result]);
-    loop {
-        let mut item = NONE;
-        let data_status = iter::iter_next(data_iterator, &mut item);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        if data_status == 0 {
-            break;
-        }
-        let mut selector = NONE;
-        let selector_status = iter::iter_next(selector_iterator, &mut selector);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        if selector_status == 0 {
-            break;
-        }
-        let keep = value::truthy(selector);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        if keep {
-            push_item(result, item);
-        }
-    }
-    crate::heap::release_roots(roots);
-    result
-}
-
-/// `batched(iterable, n, *, strict=False)`: tuples of at most `n` elements.
+/// `batched(iterable, n, *, strict=False)`: validates `n` and builds the lazy
+/// iterator.
 ///
 /// With `strict` the last batch must be complete; a shorter trailing batch
 /// raises `ValueError`, like CPython.
-fn batched(args: &[i64], strict: i64) -> i64 {
+fn batched_from_args(args: &[i64], strict: i64) -> i64 {
     let Some(n) = value::as_integer(args[1]) else {
         return type_error(&format!(
             "'{}' object cannot be interpreted as an integer",
@@ -800,44 +515,7 @@ fn batched(args: &[i64], strict: i64) -> i64 {
     if exc::pending() {
         return NONE;
     }
-    let iterator = iter::iter_of(args[0]);
-    if exc::pending() {
-        return NONE;
-    }
-    let result = value::list_new(Vec::new());
-    let batch = value::list_new(Vec::new());
-    let roots = crate::heap::root_values(&[result, batch]);
-    loop {
-        let mut item = NONE;
-        let status = iter::iter_next(iterator, &mut item);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        if status == 0 {
-            break;
-        }
-        push_item(batch, item);
-        let full = value::as_list(batch).is_some_and(|items| items.len() as i64 >= n);
-        if full {
-            let tuple = value::tuple_new(snapshot(batch));
-            if let Some(mut items) = value::list_items_mut(batch) {
-                items.clear();
-            }
-            push_item(result, tuple);
-        }
-    }
-    let remainder = snapshot(batch);
-    if !remainder.is_empty() {
-        if strict {
-            crate::heap::release_roots(roots);
-            return value_error("batched(): incomplete batch");
-        }
-        let tuple = value::tuple_new(remainder);
-        push_item(result, tuple);
-    }
-    crate::heap::release_roots(roots);
-    result
+    iter::iter_new_batched(args[0], n, strict)
 }
 
 fn itertools_collect(iterable: i64) -> Result<i64, i64> {
@@ -913,7 +591,7 @@ fn itertools_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -
             }
             fill = *argument;
         }
-        return zip_longest(args, fill);
+        return iter::iter_new_zip_longest(args, fill);
     }
     if function != "product" {
         return call_kw(function, args, keywords);
@@ -1128,13 +806,37 @@ fn itertools_combinations_impl(args: &[i64], replacement: bool) -> i64 {
     result
 }
 
-/// `product(*iterables, repeat=1)`: the Cartesian product, with the rightmost
-/// pool varying fastest (the order `itertools.product` yields).
+/// Upper bound on the number of components (arguments times `repeat`) in one
+/// `product` row.
+///
+/// CPython's `product` materialises one pointer per component when the
+/// iterator is created and raises `MemoryError` when that allocation fails;
+/// matching the failure keeps `product(*(['ab'] * 2**5), repeat=2**25)` from
+/// trying to build a multi-gigabyte row.
+const MAX_PRODUCT_COMPONENTS: usize = 1 << 24;
+
+/// `product(*iterables, repeat=1)`: the lazy Cartesian product, with the
+/// rightmost pool varying fastest (the order `itertools.product` yields).
+///
+/// Each argument is materialised once, exactly like CPython's iterator, but
+/// the product of those pools is streamed one tuple per step. That keeps an
+/// enormous product (the pure-Python reference implementations in
+/// `test_itertools` build `product(range(n), repeat=r)` rows) inside
+/// `islice` instead of materialising every row up front.
 fn itertools_product(args: &[i64], repeat: i64) -> i64 {
     if repeat < 0 {
         return exc::raise_with_message(VALUE_ERROR, "repeat argument cannot be negative");
     }
     let repeat = usize::try_from(repeat).unwrap_or(usize::MAX);
+    match args.len().checked_mul(repeat) {
+        Some(count) if count <= MAX_PRODUCT_COMPONENTS => {}
+        _ => {
+            return exc::raise_with_message(
+                exc::MEMORY_ERROR,
+                "product() result has too many components",
+            )
+        }
+    }
     let mut sources = Vec::with_capacity(args.len());
     let mut source_roots = Vec::with_capacity(args.len());
     for &argument in args {
@@ -1153,59 +855,13 @@ fn itertools_product(args: &[i64], repeat: i64) -> i64 {
             }
         }
     }
-    let pools: Vec<Vec<i64>> = sources
-        .iter()
-        .map(|&source| {
-            value::as_list(source)
-                .map(|items| items.to_vec())
-                .unwrap_or_default()
-        })
-        .collect();
-    let result = value::list_new(Vec::new());
-    let result_roots = heap::root_values(&[result]);
-    let count = pools.len().saturating_mul(repeat);
-    let empty_pool = pools.iter().any(|pool| pool.is_empty());
-    if count == 0 {
-        // `product()` and `product(..., repeat=0)` both yield one empty tuple.
-        let tuple = value::tuple_new(Vec::new());
-        container::list_append(result, tuple);
-    } else if !empty_pool {
-        let mut indices = vec![0usize; count];
-        loop {
-            let tuple = value::tuple_new(
-                indices
-                    .iter()
-                    .enumerate()
-                    .map(|(slot, index)| {
-                        let pool = &pools[slot % pools.len()];
-                        pool[*index]
-                    })
-                    .collect(),
-            );
-            container::list_append(result, tuple);
-            let mut slot = count;
-            let mut done = false;
-            while slot > 0 {
-                slot -= 1;
-                let length = pools[slot % pools.len()].len();
-                indices[slot] += 1;
-                if indices[slot] < length {
-                    break;
-                }
-                indices[slot] = 0;
-                if slot == 0 {
-                    done = true;
-                }
-            }
-            if done {
-                break;
-            }
-        }
-    }
-    heap::release_roots(result_roots);
+    let pools = value::list_new(sources);
+    let pools_roots = heap::root_values(&[pools]);
     for start in source_roots.into_iter().rev() {
         heap::release_roots(start);
     }
+    let result = iter::iter_new_product(pools, repeat);
+    heap::release_roots(pools_roots);
     result
 }
 

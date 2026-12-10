@@ -11,8 +11,15 @@ fn list_of(items: Vec<i64>) -> i64 {
     value::list_new(items)
 }
 
+/// Materialises a value the combinators may now return lazily (an iterator)
+/// or eagerly (a list), then extracts its integer elements.
 fn integers(v: i64) -> Vec<i64> {
-    as_list(v)
+    let list = if as_list(v).is_some() {
+        v
+    } else {
+        super::collect(v).unwrap_or_else(|_| value::list_new(Vec::new()))
+    };
+    as_list(list)
         .expect("list result")
         .iter()
         .map(|&item| as_integer(item).expect("integer element"))
@@ -74,7 +81,7 @@ fn zip_longest_fills_with_none() {
     exc::init();
     let first = list_of(vec![int(1), int(2)]);
     let second = list_of(vec![int(3)]);
-    let result = super::call("zip_longest", &[first, second]);
+    let result = super::collect(super::call("zip_longest", &[first, second])).expect("collect");
     let rows = as_list(result).expect("rows");
     assert_eq!(rows.len(), 2);
     let first_row = value::as_tuple(rows[0]).expect("tuple row");
@@ -91,7 +98,7 @@ fn pairwise_yields_adjacent_overlapping_pairs() {
     exc::init();
     let source = list_of(vec![int(1), int(2), int(3)]);
     let result = super::call("pairwise", &[source]);
-    let rows = as_list(result).expect("list result");
+    let rows = as_list(super::collect(result).expect("collect")).expect("list result");
     assert_eq!(rows.len(), 2);
     let first = value::as_tuple(rows[0]).expect("tuple pair");
     assert_eq!(as_integer(first[0]), Some(1));
@@ -104,7 +111,8 @@ fn pairwise_yields_adjacent_overlapping_pairs() {
     for items in [Vec::new(), vec![int(7)]] {
         let pairs = super::call("pairwise", &[list_of(items)]);
         assert!(
-            as_list(pairs).is_some_and(|items| items.is_empty()),
+            as_list(super::collect(pairs).expect("collect"))
+                .is_some_and(|items| items.is_empty()),
             "fewer than two elements produce no pairs"
         );
         assert!(!exc::pending());
@@ -135,10 +143,14 @@ fn repeat_yields_a_fixed_number_of_copies() {
 }
 
 #[test]
-fn cycle_accumulate_and_tee_have_list_semantics() {
+fn cycle_accumulate_and_tee_have_lazy_but_portable_semantics() {
     exc::init();
     let source = list_of(vec![int(1), int(2), int(3)]);
-    assert_eq!(integers(super::call("cycle", &[source])), vec![1, 2, 3]);
+    // `cycle` is infinite (CPython semantics), so bound it with `islice`.
+    let cycled = super::call("cycle", &[source]);
+    let bounded = super::call("islice", &[cycled, int(7)]);
+    assert_eq!(integers(bounded), vec![1, 2, 3, 1, 2, 3, 1]);
+    // `accumulate` is lazy; `integers` materialises it.
     assert_eq!(integers(super::call("accumulate", &[source])), vec![1, 3, 6]);
     let iterators = super::call("tee", &[source]);
     assert_eq!(value::as_tuple(iterators).map(|items| items.len()), Some(2));
@@ -150,14 +162,7 @@ fn itertools_and_literal_eval_dispatch() {
     let first = value::list_new(vec![int(1), int(2)]);
     let second = value::list_new(vec![int(3)]);
     let chained = support::call("itertools", "chain", &[first, second]);
-    assert_eq!(
-        value::as_list(chained)
-            .expect("list result")
-            .iter()
-            .map(|item| as_int(*item))
-            .collect::<Vec<_>>(),
-        vec![1, 2, 3]
-    );
+    assert_eq!(integers(chained), vec![1, 2, 3]);
     assert_eq!(
         value::as_tuple(support::call("ast", "literal_eval", &[string("(1, 2)")]))
             .map(|items| items.len()),
@@ -572,7 +577,62 @@ fn itertools_combinations_validate_r() {
     exc::clear();
 }
 
+/// Product rows are produced one at a time: a product far larger than memory
+/// yields its prefix and stays lazy, where an eager implementation would have
+/// to materialise every row before the first `next`.
+#[test]
+fn product_streams_large_products_lazily() {
+    // 10 ** 9 rows: the old eager implementation would build them all.
+    let pool = value::list_new((0..10).map(int).collect());
+    let product = support::call_kw("itertools", "product", &[pool], &[("repeat", int(9))]);
+    assert!(!exc::pending());
+    assert!(
+        value::as_list(product).is_none(),
+        "product must return a lazy iterator"
+    );
+    let mut rows = Vec::new();
+    for _ in 0..3 {
+        let mut item = value::NONE;
+        assert_eq!(crate::iter::iter_next(product, &mut item), 1);
+        rows.push(
+            value::as_tuple(item)
+                .unwrap_or_default()
+                .iter()
+                .map(|value| as_integer(*value).unwrap_or(i64::MIN))
+                .collect::<Vec<_>>(),
+        );
+    }
+    // The rightmost slot varies fastest; the leading zeros stay put.
+    assert_eq!(rows[0], vec![0; 9]);
+    assert_eq!(rows[1], vec![0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(rows[2], vec![0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    assert!(!exc::pending());
+}
+
+/// A row with more components than the runtime will build raises `MemoryError`
+/// at construction, like CPython's failed pointer-array allocation, instead of
+/// allocating for minutes before the first row.
+#[test]
+fn product_rejects_rows_with_too_many_components() {
+    exc::init();
+    let pool = value::list_new(vec![int(1)]);
+    let _ = support::call_kw(
+        "itertools",
+        "product",
+        &[pool],
+        &[("repeat", int(1 << 25))],
+    );
+    assert_eq!(exc::pending_tag(), i64::from(exc::MEMORY_ERROR));
+    assert_eq!(message(), "product() result has too many components");
+    exc::clear();
+}
+
 fn tuple_ints(list: i64) -> Vec<Vec<i64>> {
+    let list = if value::as_list(list).is_some() {
+        list
+    } else {
+        super::collect(list).unwrap_or_else(|_| value::list_new(Vec::new()))
+    };
     value::as_list(list)
         .unwrap_or_default()
         .iter()

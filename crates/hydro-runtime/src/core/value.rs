@@ -20,7 +20,7 @@
 use std::alloc::Layout;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize};
@@ -259,6 +259,7 @@ pub(crate) struct IterState {
 /// The supported expressions are the ones `typing_inspection` generates:
 /// an identity check, either of two identity checks, an `isinstance` check
 /// against a cached type (or tuple of types), and the literal `False`.
+#[derive(Clone)]
 pub(crate) enum ExecCheck {
     /// `PARAM is NAME`
     Identity { name: String },
@@ -273,6 +274,7 @@ pub(crate) enum ExecCheck {
 }
 
 /// What a function value refers to.
+#[derive(Clone)]
 pub(crate) enum FunctionBody {
     /// Address of a generated `extern "C"` entry point plus the values
     /// captured when a nested function was defined. The wrapper receives
@@ -354,6 +356,7 @@ pub(crate) enum FunctionBody {
 /// traces those edges (see `gc::heap`). `metadata` holds the writable
 /// attribute slots and the function's own `__dict__`, whose values are traced
 /// as well.
+#[derive(Clone)]
 pub(crate) struct ParamMeta {
     pub(crate) name: String,
     pub(crate) kind: ParamKind,
@@ -381,8 +384,13 @@ pub(crate) struct FunctionMetadata {
 pub(crate) struct FunctionMetadataState {
     /// Assigned `__name__`; `None` reports the definition name.
     pub(crate) name: Option<String>,
-    /// Assigned `__qualname__`; `None` reports the plain definition name.
+    /// Assigned `__qualname__`; `None` reports the definition name.
     pub(crate) qualname: Option<String>,
+    /// Lexical `__qualname__` captured when the value was created. Unlike
+    /// [`Self::qualname`] this is not a program assignment; it records the
+    /// defining frame's scope so nested functions and local classes report
+    /// CPython's `outer.<locals>.inner` form.
+    pub(crate) definition_qualname: Option<String>,
     /// Cached `__name__` string object, so repeated reads are identical.
     pub(crate) name_value: Option<i64>,
     /// Cached `__qualname__` string object, so repeated reads are identical.
@@ -400,20 +408,46 @@ pub(crate) struct FunctionMetadataState {
     /// stored. The dictionary is a live object, so `f.__dict__[...] = value`
     /// and `f.__dict__.update(...)` behave like CPython's function dictionary.
     pub(crate) dict: i64,
+    /// An assigned `__code__`. Code objects are immutable native metadata
+    /// with no Hydro children; the value is also rooted when cached so the
+    /// metadata slot (which the collector does not trace through this tuple)
+    /// cannot be collected.
+    pub(crate) code: Option<i64>,
+    /// An assigned `__type_params__` tuple. Like [`Self::code`], the tuple is
+    /// rooted when stored.
+    pub(crate) type_params: Option<i64>,
 }
 
 impl FunctionMetadata {
+    /// Metadata for a function created while `name` is being defined: the
+    /// defining scope (when there is one) is captured as the default
+    /// `__qualname__`.
+    fn with_definition(name: &str) -> FunctionMetadata {
+        let metadata = FunctionMetadata::new();
+        let qualified = definition_qualname(name);
+        let mut state = metadata
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.definition_qualname = qualified;
+        drop(state);
+        metadata
+    }
+
     pub(crate) fn new() -> FunctionMetadata {
         FunctionMetadata {
             state: Mutex::new(FunctionMetadataState {
                 name: None,
                 qualname: None,
+                definition_qualname: None,
                 name_value: None,
                 qualname_value: None,
                 doc: None,
                 module: None,
                 annotations: None,
                 dict: NONE,
+                code: None,
+                type_params: None,
             }),
         }
     }
@@ -454,6 +488,174 @@ impl FunctionMetadata {
 impl Default for FunctionMetadata {
     fn default() -> FunctionMetadata {
         FunctionMetadata::new()
+    }
+}
+
+/// Qualnames of class scopes created by the current program.
+///
+/// `__qualname__` needs to distinguish a class/method chain (`C.m`) from a
+/// function chain (`outer.inner`, which CPython writes as
+/// `outer.<locals>.inner`). The compiler keeps no such marker on a frame name,
+/// so every class creation records its effective qualname here and function
+/// creation consults the set when formatting its defining scope.
+static CLASS_SCOPES: std::sync::LazyLock<Mutex<(u64, HashSet<String>)>> =
+    std::sync::LazyLock::new(|| Mutex::new((0, HashSet::new())));
+
+/// Runs `f` over the live class-scope set, dropping entries owned by a
+/// previous heap generation (a fresh program run).
+fn with_class_scopes<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
+    let mut guard = CLASS_SCOPES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let generation = crate::heap::generation();
+    if guard.0 != generation {
+        guard.0 = generation;
+        guard.1.clear();
+    }
+    f(&mut guard.1)
+}
+
+/// Records the effective `__qualname__` of a newly created class.
+pub(crate) fn record_class_scope(qualname: &str) {
+    if qualname.is_empty() {
+        return;
+    }
+    with_class_scopes(|scopes| {
+        scopes.insert(qualname.to_string());
+    });
+}
+
+/// Whether `scope` names a class or a class member path (`C`, `C.m`,
+/// `Outer.Inner.method`).
+fn scope_is_class_path(scope: &str) -> bool {
+    with_class_scopes(|scopes| {
+        scopes.iter().any(|class| {
+            scope == class.as_str()
+                || scope
+                    .strip_prefix(class.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+    })
+}
+
+/// Formats a defining frame scope as a CPython qualname prefix.
+///
+/// A class/method path is already fully qualified (`C.m`); a function chain
+/// gains `<locals>` between its segments (`outer.<locals>.inner`).
+fn qualify_scope(scope: &str) -> String {
+    if scope.contains("<locals>") || scope_is_class_path(scope) {
+        return scope.to_string();
+    }
+    let segments: Vec<&str> = scope
+        .split('.')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() <= 1 {
+        return scope.to_string();
+    }
+    segments.join(".<locals>.")
+}
+
+thread_local! {
+    /// Python function values whose bodies are currently executing on this
+    /// thread. Nested `def`/`class` statements read the innermost entry to
+    /// qualify themselves against the function's *effective* qualname (which
+    /// applies the compiler's `global`-declared nested definition rule).
+    static CALL_SCOPES: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// RAII scope for one executing Python function body.
+pub(crate) struct CallScopeGuard {
+    mark: Option<usize>,
+}
+
+impl Drop for CallScopeGuard {
+    fn drop(&mut self) {
+        CALL_SCOPES.with(|scopes| {
+            scopes.borrow_mut().pop();
+        });
+        if let Some(mark) = self.mark {
+            crate::heap::release_roots(mark);
+        }
+    }
+}
+
+/// Marks `function` as executing for the duration of its body, when it is a
+/// Python-level body (a generated wrapper, interpreter function or the
+/// runtime `exec` subset). Native callables need no lexical scope.
+pub(crate) fn enter_call_scope(function: i64) -> Option<CallScopeGuard> {
+    let executable = as_function(function).is_some_and(|function| {
+        matches!(
+            &function.body,
+            FunctionBody::Wrapper { .. } | FunctionBody::Host { .. } | FunctionBody::Exec { .. }
+        )
+    });
+    if !executable {
+        return None;
+    }
+    let mark = crate::heap::root_values(std::slice::from_ref(&function));
+    CALL_SCOPES.with(|scopes| scopes.borrow_mut().push(function));
+    Some(CallScopeGuard { mark: Some(mark) })
+}
+
+/// The innermost executing Python function value on this thread.
+fn current_call_scope() -> Option<i64> {
+    CALL_SCOPES.with(|scopes| scopes.borrow().last().copied())
+}
+
+/// Defining scope of a value being created: the innermost executing function's
+/// effective qualname, else the running frame's code qualname.
+fn definition_scope() -> Option<String> {
+    if let Some(current) = current_call_scope() {
+        let qualified = function_qualname(current);
+        if !qualified.is_empty() {
+            return Some(qualified);
+        }
+    }
+    crate::exc::current_definition_scope()
+}
+
+/// Captures the definition-time qualname of `name`, when defined inside
+/// another scope.
+fn definition_qualname(name: &str) -> Option<String> {
+    let scope = definition_scope()?;
+    Some(format!("{}.<locals>.{}", qualify_scope(&scope), name))
+}
+
+/// Defining scope of a class statement.
+///
+/// Only the executing Python function is consulted: the runtime `exec`
+/// evaluator executes module-level code without an activation of its own, so a
+/// fallback to the caller's frame would wrongly qualify `exec("class C: ...")`
+/// as a nested class.
+fn class_definition_scope() -> Option<String> {
+    let current = current_call_scope()?;
+    let qualified = function_qualname(current);
+    (!qualified.is_empty()).then_some(qualified)
+}
+
+/// Whether `function` is bound directly to module global `name`.
+///
+/// CPython gives a `def` whose binding the enclosing scope declares `global` a
+/// bare `__qualname__` (`def f(): global g; def g(): ...` reports `g`). The
+/// runtime only sees the binding, so this is the observable signal for that
+/// compiler rule.
+fn function_is_module_global(function: i64, name: &str) -> bool {
+    crate::core::globals::module_names()
+        .iter()
+        .any(|module| crate::core::globals::lookup(module, name) == Some(function))
+}
+
+/// Installs a class-qualified `__qualname__` on a method function unless the
+/// program already assigned one.
+pub(crate) fn function_set_class_qualname(function: i64, qualname: String) {
+    let Some(func) = as_function(function) else {
+        return;
+    };
+    let mut state = func.metadata.lock();
+    if state.qualname.is_none() {
+        state.qualname = Some(qualname);
+        state.qualname_value = None;
     }
 }
 
@@ -625,6 +827,17 @@ impl LockState {
 
     pub(crate) fn locked(&self) -> bool {
         self.inner().held
+    }
+
+    /// `lock._at_fork_reinit()`: CPython's post-fork reset. Replaces the
+    /// ownership state with a fresh unlocked one (the fork may have happened
+    /// while the lock was held on another thread) and wakes any waiters.
+    /// Valid for both plain locks and reentrant locks.
+    pub(crate) fn at_fork_reinit(&self) {
+        let mut inner = self.inner();
+        *inner = LockInner::unlocked();
+        drop(inner);
+        self.released.notify_all();
     }
 
     /// Whether this is a `threading.RLock` (release is owner-checked).
@@ -5649,7 +5862,26 @@ pub(crate) fn class_has_custom_new(class: i64) -> bool {
         ClassEntry::Method(_, function) => function,
         ClassEntry::Attr(item) => descriptor_target(item),
     };
-    function_native_name(function) != Some("__object_new__")
+    !is_object_new(function)
+}
+
+/// The function value a class namespace resolves `__new__`/`__init__` to.
+fn class_slot_function(class: i64, name: &str) -> Option<i64> {
+    match class_own_lookup(class, name)? {
+        ClassEntry::Method(_, function) => Some(function),
+        ClassEntry::Attr(item) => Some(descriptor_target(item)),
+    }
+}
+
+/// Whether `function` is `object.__new__` (CPython's `tp_new == object_new`).
+pub(crate) fn is_object_new(function: i64) -> bool {
+    class_slot_function(object_class(), "__new__") == Some(function)
+}
+
+/// Whether `function` is `object.__init__` (CPython's
+/// `tp_init == object_init`).
+pub(crate) fn is_object_init(function: i64) -> bool {
+    class_slot_function(object_class(), "__init__") == Some(function)
 }
 
 /// Whether `class` resolves `__init__` to anything but `object.__init__`
@@ -5662,7 +5894,7 @@ pub(crate) fn class_has_custom_init(class: i64) -> bool {
         ClassEntry::Method(_, function) => function,
         ClassEntry::Attr(item) => descriptor_target(item),
     };
-    function_native_name(function) != Some("__object_init__")
+    !is_object_init(function)
 }
 
 /// The callable this class's *own* namespace defines for `name`, with
@@ -7271,10 +7503,19 @@ pub(crate) fn builtin_type_token(v: i64) -> Option<&'static str> {
     if let Some(function) = as_function(v) {
         return match &function.body {
             FunctionBody::Builtin(builtin) if is_builtin_type(builtin) => Some(builtin.name()),
+            // `property` and `super` are builtin type values too. Their type
+            // identity participates in `copy`'s atomic-type sets and the
+            // dispatch table, which store the source spelling and receive the
+            // cached native class from `type(x)`.
+            FunctionBody::Builtin(hydro_ir::Builtin::Property) => Some("property"),
+            FunctionBody::Builtin(hydro_ir::Builtin::Super) => Some("super"),
             FunctionBody::Native {
                 module: "builtins",
                 name,
             } => {
+                if matches!(*name, "property" | "super") {
+                    return Some(*name);
+                }
                 let builtin = hydro_ir::Builtin::from_name(name)?;
                 is_builtin_type(&builtin).then(|| builtin.name())
             }
@@ -7780,6 +8021,24 @@ fn create_class(
         Ok(None) => (Vec::new(), true),
         Err(message) => return crate::exc::raise_with_message(crate::exc::TYPE_ERROR, &message),
     };
+    // A class statement publishes a bare `__qualname__` in its namespace when
+    // the compiler cannot know the runtime scope. Qualify it against the
+    // defining function here (`outer.<locals>.LocalClass`) and use the same
+    // name for every method's `__qualname__`. `type(name, bases, ns)` carries
+    // no `__qualname__` and keeps CPython's bare name.
+    let declared_qualname = attrs
+        .iter()
+        .find_map(|(attr_name, item)| (attr_name.as_str() == "__qualname__").then_some(*item))
+        .and_then(as_str)
+        .map(str::to_string);
+    let effective_qualname = match declared_qualname.as_deref() {
+        Some(declared) if declared == name.as_str() => Some(match class_definition_scope() {
+            Some(scope) => format!("{}.<locals>.{}", qualify_scope(&scope), name),
+            None => name.clone(),
+        }),
+        Some(declared) => Some(declared.to_string()),
+        None => None,
+    };
     let base = bases.first().copied().unwrap_or(NONE);
     // `__classcell__` is the class body's implicit `__class__` cell. CPython
     // consumes it in `type.__new__` (it never shows up in the class `__dict__`)
@@ -7883,7 +8142,10 @@ fn create_class(
             // which cannot carry a method's binding kind. Put the class plan's
             // `@property`/`@classmethod`/`@staticmethod` bindings back.
             restore_method_kinds(created, &methods);
-        } else if result != NONE {
+        } else {
+            // CPython honors the metaclass's result as-is. A `__new__` that
+            // returns `None` (or any non-class) makes the class statement bind
+            // that value; no class is allocated and no subclass hooks run.
             crate::heap::release_roots(namespace_root);
             return result;
         }
@@ -7916,10 +8178,56 @@ fn create_class(
         if let Some(cell) = class_cell {
             cell_set(cell, created);
         }
+        // CPython's `type.__new__` makes a class that defines `__eq__` but no
+        // `__hash__` unhashable: class creation implicitly stores
+        // `__hash__ = None`. The check looks at the class's *own* namespace,
+        // so an explicit hash (including `__hash__ = None`) and dataclass
+        // overrides win, and inherited `__eq__` does not trigger it.
+        if class_own_lookup(created, "__eq__").is_some()
+            && class_own_lookup(created, "__hash__").is_none()
+        {
+            class_set_attr(created, "__hash__".to_string(), NONE);
+        }
     }
     // The new class is not reachable from any root yet, and the hooks below run
     // user code that may allocate and collect.
     let created_root = crate::heap::root_values(std::slice::from_ref(&created));
+    if let Some(qualname) = &effective_qualname {
+        record_class_scope(qualname);
+        if as_class(created).is_some() {
+            let current = class_qualname(created).map(str::to_string);
+            if current.as_deref() != Some(qualname.as_str()) {
+                let text = str_alloc(qualname.clone());
+                let roots = crate::heap::root_values(std::slice::from_ref(&text));
+                class_set_attr(created, "__qualname__".to_string(), text);
+                crate::heap::release_roots(roots);
+                if crate::exc::pending() {
+                    crate::heap::release_roots(created_root);
+                    crate::heap::release_roots(namespace_root);
+                    return NONE;
+                }
+            }
+            for (method_name, function, _) in &set_name_methods {
+                function_set_class_qualname(*function, format!("{qualname}.{method_name}"));
+            }
+            for (attr_name, item) in &set_name_attrs {
+                let target = if as_function(*item).is_some() {
+                    Some(*item)
+                } else if let Some(state) = as_descriptor(*item) {
+                    matches!(
+                        state.kind,
+                        DescriptorKind::Classmethod | DescriptorKind::Staticmethod
+                    )
+                    .then_some(state.target)
+                } else {
+                    None
+                };
+                if let Some(function) = target {
+                    function_set_class_qualname(function, format!("{qualname}.{attr_name}"));
+                }
+            }
+        }
+    }
     // CPython's `type.__new__` calls `__set_name__` on every descriptor in
     // the class namespace before `__init_subclass__` and before the metaclass
     // `__init__` runs. This is the hook EnumType uses to turn `_proto_member`
@@ -8840,6 +9148,7 @@ pub(crate) fn function_new_with_flags(
     name: String,
     flags: u32,
 ) -> i64 {
+    let metadata = FunctionMetadata::with_definition(&name);
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -8852,7 +9161,7 @@ pub(crate) fn function_new_with_flags(
             flags,
             full_entry: 0,
             signature: Vec::new(),
-            metadata: FunctionMetadata::default(),
+            metadata,
             params: Vec::new(),
         }),
     )
@@ -8866,6 +9175,7 @@ pub(crate) fn closure_new_with_flags(
     captures: Vec<i64>,
     flags: u32,
 ) -> i64 {
+    let metadata = FunctionMetadata::with_definition(&name);
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -8878,7 +9188,7 @@ pub(crate) fn closure_new_with_flags(
             flags,
             full_entry: 0,
             signature: Vec::new(),
-            metadata: FunctionMetadata::default(),
+            metadata,
             params: Vec::new(),
         }),
     )
@@ -8998,6 +9308,7 @@ pub(crate) fn host_function_new(
         .filter(|param| param.kind == ParamKind::Positional)
         .map(|param| param.name.clone())
         .collect();
+    let metadata = FunctionMetadata::with_definition(&name);
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -9009,7 +9320,7 @@ pub(crate) fn host_function_new(
             // through the runtime binder for interpreter functions too.
             full_entry: 1,
             signature,
-            metadata: FunctionMetadata::default(),
+            metadata,
             params: positional,
         }),
     )
@@ -9042,6 +9353,7 @@ pub(crate) fn exec_function_new(
         })
         .collect();
     let arity = params.len();
+    let metadata = FunctionMetadata::with_definition(&name);
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -9057,7 +9369,7 @@ pub(crate) fn exec_function_new(
             // runtime binder before it consults the signature.
             full_entry: 0,
             signature,
-            metadata: FunctionMetadata::default(),
+            metadata,
             params,
         }),
     )
@@ -9272,6 +9584,15 @@ pub(crate) fn function_signature(function: i64) -> &'static [ParamMeta] {
     }
 }
 
+/// The globals mapping a runtime-compiled `exec` function carries in its
+/// hidden preamble (`\0hydro-globals`), if any.
+pub(crate) fn function_hidden_globals(function: i64) -> Option<i64> {
+    function_signature(function)
+        .iter()
+        .find(|param| param.name == "\u{0}hydro-globals")
+        .and_then(|param| param.default)
+}
+
 /// Uniform full-argv trampoline address, or `0` when unavailable.
 pub(crate) fn function_full_entry(function: i64) -> usize {
     match as_function(function) {
@@ -9324,18 +9645,65 @@ pub(crate) fn function_name(function: i64) -> String {
     }
 }
 
-/// The Python-visible qualified name of a function value. Hydro stores one
-/// definition name, so an unassigned `__qualname__` reports it.
+/// The Python-visible qualified name of a function value.
+///
+/// An assigned `__qualname__` wins. Otherwise the lexical name captured at
+/// definition time reports CPython's `outer.<locals>.inner` form, except for a
+/// `def` whose enclosing scope declares the name `global` (CPython reports the
+/// bare name there). A bound method forwards its underlying function.
 pub(crate) fn function_qualname(function: i64) -> String {
-    match as_function(function) {
-        Some(func) => func
-            .metadata
-            .lock()
-            .qualname
-            .clone()
-            .unwrap_or_else(|| func.name.clone()),
-        None => String::new(),
+    let Some(func) = as_function(function) else {
+        return String::new();
+    };
+    if let FunctionBody::BoundMethod { receiver, method } = &func.body {
+        if let Some(inner) = crate::core::methods::bound_method_function(*receiver, method) {
+            // Native dictionary methods resolve to another bound-method
+            // record (the private method-receiver class) instead of a plain
+            // function; forwarding through it would cycle.
+            let nested_bound = inner != function
+                && as_function(inner)
+                    .is_some_and(|inner| matches!(&inner.body, FunctionBody::BoundMethod { .. }));
+            if inner != function && !nested_bound {
+                return function_qualname(inner);
+            }
+        }
+        // A native bound method has no function value to carry
+        // `Cls.method`; synthesize CPython's qualified spelling
+        // (`list.append`, `dict.fromkeys`, `float.__getformat__`).
+        let mut qualified = func.name.clone();
+        if !qualified.contains('.') {
+            let owner = builtin_type_name(*receiver)
+                .map(str::to_string)
+                .or_else(|| {
+                    if as_class(*receiver).is_some() {
+                        class_qualname(*receiver).map(str::to_string)
+                    } else {
+                        instance_class_value(*receiver)
+                            .and_then(class_qualname)
+                            .map(str::to_string)
+                    }
+                })
+                .unwrap_or_else(|| type_name_of(*receiver));
+            if !owner.is_empty() && owner != "function" {
+                qualified = format!("{owner}.{qualified}");
+            }
+        }
+        return qualified;
     }
+    let (assigned, definition) = {
+        let state = func.metadata.lock();
+        (state.qualname.clone(), state.definition_qualname.clone())
+    };
+    if let Some(qualified) = assigned {
+        return qualified;
+    }
+    if let Some(qualified) = definition {
+        if qualified.contains("<locals>") && function_is_module_global(function, &func.name) {
+            return func.name.clone();
+        }
+        return qualified;
+    }
+    func.name.clone()
 }
 
 /// The `__doc__` slot: `None` when the program has not assigned a docstring.
@@ -9447,23 +9815,60 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
     if let Some(attribute) = builtin_type_spelling_attribute(function, name) {
         return Some(attribute);
     }
-    // CPython publishes `shutil.rmtree.avoids_symlink_attacks` as a function
-    // attribute. Hydro's native rmtree is path-walk based rather than fd-walk
-    // based, so report the conservative `False`.
-    if name == "avoids_symlink_attacks" {
-        if let Some(func) = as_function(function) {
-            if matches!(
-                &func.body,
-                FunctionBody::Native {
-                    module: "shutil",
-                    name: "rmtree"
-                }
-            ) {
-                return Some(FALSE);
+    let func = as_function(function)?;
+    // A bound method forwards attributes to its underlying function, like
+    // CPython's method objects (`m.attr` is `m.__func__.attr`).
+    if let FunctionBody::BoundMethod { receiver, method } = &func.body {
+        if let Some(attribute) = crate::core::methods::bound_method_function(*receiver, method)
+            .and_then(|inner| function_attribute(inner, name))
+        {
+            return Some(attribute);
+        }
+    }
+    // A `classmethod` value binds the owner through `functools.partial`; the
+    // descriptor protocol reads `__isabstractmethod__` off the wrapped
+    // callable (`_py_abc` computes `__abstractmethods__` this way). Limit the
+    // proxy to that descriptor flag: a partial's other slots keep CPython's
+    // `functools.partial` surface.
+    if name == "__isabstractmethod__" {
+        if let FunctionBody::Partial {
+            function: target,
+            args,
+            keywords,
+        } = &func.body
+        {
+            if let Some(attribute) = function_attribute(*target, name) {
+                return Some(attribute);
+            }
+            // `abc.abstractmethod` (and the deprecated `abstractclassmethod`)
+            // records the flag in abc's side registry instead of the wrapped
+            // function's `__dict__`, so a classmethod-bound `Partial` reads it
+            // through the target's registry entry. Only that binding shape
+            // (one bound class, no keywords) forwards; a plain
+            // `functools.partial` keeps CPython's attribute surface.
+            if keywords.is_empty() && args.len() == 1 && as_class(args[0]).is_some() {
+                let marked = crate::core::globals::registry_get("abc.abstract")
+                    .and_then(as_list)
+                    .is_some_and(|items| items.contains(target));
+                return marked.then_some(TRUE);
             }
         }
     }
-    let dictionary = as_function(function)?.metadata.lock().dict;
+    // CPython publishes `shutil.rmtree.avoids_symlink_attacks` as a function
+    // attribute. Hydro's native rmtree is path-walk based rather than fd-walk
+    // based, so report the conservative `False`.
+    if name == "avoids_symlink_attacks"
+        && matches!(
+            &func.body,
+            FunctionBody::Native {
+                module: "shutil",
+                name: "rmtree"
+            }
+        )
+    {
+        return Some(FALSE);
+    }
+    let dictionary = func.metadata.lock().dict;
     if dictionary == NONE {
         return None;
     }
@@ -9508,6 +9913,11 @@ pub(crate) fn function_attribute_names(function: i64) -> Vec<String> {
     let Some(func) = as_function(function) else {
         return Vec::new();
     };
+    if let FunctionBody::BoundMethod { receiver, method } = &func.body {
+        if let Some(inner) = crate::core::methods::bound_method_function(*receiver, method) {
+            return function_attribute_names(inner);
+        }
+    }
     let dictionary = func.metadata.lock().dict;
     if dictionary == NONE {
         return Vec::new();
@@ -9598,6 +10008,528 @@ pub(crate) fn function_setattr(function: i64, name: &str, new_value: i64) -> boo
             crate::heap::release_roots(roots);
             !crate::exc::pending()
         }
+    }
+}
+
+/// Mutable access to a function value's record.
+fn function_object_mut(function: i64) -> Option<&'static mut FunctionObj> {
+    if !is_heap(function) || (function & !TAG_MASK) == 0 {
+        return None;
+    }
+    // SAFETY: heap tag checked; the function stays live for the call.
+    let obj = unsafe { &mut *((function & !TAG_MASK) as *mut HydroObj) };
+    if obj.kind != KIND_FUNCTION {
+        return None;
+    }
+    match obj.data_mut() {
+        ObjDataMut::Function(func) => Some(func),
+        _ => None,
+    }
+}
+
+/// Positions of the positional parameters (`/` and normal slots) in a
+/// function's attached signature.
+fn function_positional_indices(function: i64) -> Vec<usize> {
+    function_signature(function)
+        .iter()
+        .enumerate()
+        .filter(|(_, param)| matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// `function.__defaults__`: the tuple of positional defaults, or [`NONE`]
+/// when no positional parameter has one.
+pub(crate) fn function_defaults(function: i64) -> i64 {
+    let mut defaults = Vec::new();
+    for index in function_positional_indices(function) {
+        if let Some(default) = function_signature(function)[index].default {
+            defaults.push(default);
+        }
+    }
+    if defaults.is_empty() {
+        return NONE;
+    }
+    tuple_new(defaults)
+}
+
+/// Replaces `function.__defaults__` (a tuple, or [`NONE`] to clear).
+///
+/// CPython maps the tuple onto the trailing positional parameters; this
+/// updates the attached signature so later calls through the runtime binder
+/// observe the new defaults.
+pub(crate) fn function_set_defaults(function: i64, defaults: i64) -> bool {
+    let positional = function_positional_indices(function);
+    if defaults == NONE {
+        let Some(func) = function_object_mut(function) else {
+            return false;
+        };
+        for index in positional {
+            func.signature[index].default = None;
+        }
+        return true;
+    }
+    let Some(items) = as_tuple(defaults).map(|items| items.to_vec()) else {
+        return false;
+    };
+    if items.len() > positional.len() {
+        return false;
+    }
+    let Some(func) = function_object_mut(function) else {
+        return false;
+    };
+    for &index in &positional {
+        func.signature[index].default = None;
+    }
+    let start = positional.len() - items.len();
+    for (offset, item) in items.into_iter().enumerate() {
+        let index = positional[start + offset];
+        func.signature[index].default = Some(item);
+        crate::heap::write_barrier_edge(function, item);
+    }
+    true
+}
+
+/// Clears every positional default (`del f.__defaults__`).
+pub(crate) fn function_clear_defaults(function: i64) {
+    if let Some(func) = function_object_mut(function) {
+        for param in &mut func.signature {
+            if matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly) {
+                param.default = None;
+            }
+        }
+    }
+}
+
+/// `function.__kwdefaults__`: the keyword-only defaults as a fresh mapping,
+/// or [`NONE`] when no keyword-only parameter has one.
+pub(crate) fn function_kwdefaults(function: i64) -> i64 {
+    let mut pairs = Vec::new();
+    for param in function_signature(function) {
+        if param.kind == ParamKind::KwOnly {
+            if let Some(default) = param.default {
+                pairs.push((str_alloc(param.name.clone()), default));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return NONE;
+    }
+    let roots =
+        crate::heap::root_values(&pairs.iter().flat_map(|(k, v)| [*k, *v]).collect::<Vec<_>>());
+    let dict = dict_new(pairs);
+    crate::heap::release_roots(roots);
+    dict
+}
+
+/// Replaces `function.__kwdefaults__` (a mapping, or [`NONE`] to clear).
+pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
+    if defaults == NONE {
+        function_clear_kwdefaults(function);
+        return true;
+    }
+    let Some(pairs) = as_dict(defaults).map(|pairs| pairs.to_vec()) else {
+        return false;
+    };
+    let Some(func) = function_object_mut(function) else {
+        return false;
+    };
+    for param in &mut func.signature {
+        if param.kind != ParamKind::KwOnly {
+            continue;
+        }
+        param.default = pairs
+            .iter()
+            .find_map(|(key, value)| (as_str(*key) == Some(param.name.as_str())).then_some(*value));
+        if let Some(default) = param.default {
+            crate::heap::write_barrier_edge(function, default);
+        }
+    }
+    true
+}
+
+/// Clears every keyword-only default (`del f.__kwdefaults__`).
+pub(crate) fn function_clear_kwdefaults(function: i64) {
+    if let Some(func) = function_object_mut(function) {
+        for param in &mut func.signature {
+            if param.kind == ParamKind::KwOnly {
+                param.default = None;
+            }
+        }
+    }
+}
+
+/// `function.__closure__`: the closure cells as a tuple, or [`NONE`] for a
+/// function with no free variables.
+pub(crate) fn function_closure(function: i64) -> i64 {
+    let Some(func) = as_function(function) else {
+        return NONE;
+    };
+    match &func.body {
+        FunctionBody::Wrapper { captures, .. } | FunctionBody::Host { captures, .. }
+            if !captures.is_empty() =>
+        {
+            tuple_new(captures.clone())
+        }
+        _ => NONE,
+    }
+}
+
+/// Number of free variables a function value carries (CPython's
+/// `len(co_freevars)`).
+pub(crate) fn function_freevar_count(function: i64) -> usize {
+    match as_function(function).map(|func| &func.body) {
+        Some(FunctionBody::Wrapper { captures, .. } | FunctionBody::Host { captures, .. }) => {
+            captures.len()
+        }
+        _ => 0,
+    }
+}
+
+thread_local! {
+    /// Free-variable count of materialised function code objects, keyed by the
+    /// code object's address and tagged with the heap generation that owns it.
+    static CODE_FREEVARS: RefCell<HashMap<usize, (u64, usize)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Records the free-variable count of a materialised function code object.
+pub(crate) fn code_note_freevars(code: i64, count: usize) {
+    let key = (code & !TAG_MASK) as usize;
+    let generation = crate::heap::generation();
+    CODE_FREEVARS.with(|map| {
+        map.borrow_mut().insert(key, (generation, count));
+    });
+}
+
+/// The recorded free-variable count of a code object.
+pub(crate) fn code_freevars(code: i64) -> Option<usize> {
+    let key = (code & !TAG_MASK) as usize;
+    let generation = crate::heap::generation();
+    CODE_FREEVARS.with(|map| {
+        map.borrow()
+            .get(&key)
+            .filter(|(owner, _)| *owner == generation)
+            .map(|(_, count)| *count)
+    })
+}
+
+/// Executable state a code object was materialised from.
+///
+/// Assigning `dst.__code__ = src.__code__` must make calls to `dst` run the
+/// code of `src`, but Hydro's code objects carry metadata only. The snapshot
+/// recorded when the source code object is created lets the assignment swap in
+/// the executable body (entry/token, captures, signature and flags) while the
+/// destination keeps its own `__name__`/`__doc__`/`__dict__`.
+#[derive(Clone)]
+struct CodeBodySnapshot {
+    body: FunctionBody,
+    arity: usize,
+    full_entry: usize,
+    flags: u32,
+    signature: Vec<ParamMeta>,
+    params: Vec<String>,
+    /// `__builtins__` mapping the source function resolved against; a
+    /// `FunctionType(code, globals)` construction inherits it when `globals`
+    /// carries no explicit binding (CPython's bpo-42990 rule).
+    builtins: Option<i64>,
+}
+
+thread_local! {
+    /// Executable-body snapshots of materialised code objects, keyed by the
+    /// code object's address and tagged with the owning heap generation.
+    static CODE_BODIES: RefCell<HashMap<usize, (u64, CodeBodySnapshot)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Hydro values owned by a function body (traced GC edges).
+fn code_body_values(body: &FunctionBody) -> Vec<i64> {
+    match body {
+        FunctionBody::Wrapper { captures, .. } | FunctionBody::Host { captures, .. } => {
+            captures.clone()
+        }
+        FunctionBody::ItemGetter { keys } => keys.clone(),
+        FunctionBody::Partial {
+            function,
+            args,
+            keywords,
+        } => {
+            let mut values = Vec::with_capacity(1 + args.len() + keywords.len());
+            values.push(*function);
+            values.extend_from_slice(args);
+            values.extend(keywords.iter().map(|(_, value)| *value));
+            values
+        }
+        FunctionBody::BoundMethod { receiver, .. } => vec![*receiver],
+        FunctionBody::ContextFunction { manager, function } => vec![*manager, *function],
+        FunctionBody::Exec {
+            globals, locals, ..
+        } => vec![*globals, *locals],
+        FunctionBody::Native { .. }
+        | FunctionBody::Builtin(_)
+        | FunctionBody::AttributeGetter { .. }
+        | FunctionBody::MethodCaller { .. }
+        | FunctionBody::Identity
+        | FunctionBody::Hna { .. } => Vec::new(),
+    }
+}
+
+/// Records the executable body of a freshly materialised code object.
+fn note_code_body(code: i64, function: i64, func: &FunctionObj) {
+    if !matches!(
+        &func.body,
+        FunctionBody::Wrapper { .. } | FunctionBody::Host { .. } | FunctionBody::Exec { .. }
+    ) {
+        return;
+    }
+    // The snapshot lives outside the collector's graph, so every Hydro value
+    // it clones must be rooted for as long as it can be installed on another
+    // function.
+    for value in code_body_values(&func.body) {
+        crate::heap::add_global_root(value);
+    }
+    for param in &func.signature {
+        if let Some(default) = param.default {
+            crate::heap::add_global_root(default);
+        }
+    }
+    let builtins = crate::core::methods::function_builtins_of(function);
+    crate::heap::add_global_root(builtins);
+    let snapshot = CodeBodySnapshot {
+        body: func.body.clone(),
+        arity: func.arity,
+        full_entry: func.full_entry,
+        flags: func.flags,
+        signature: func.signature.clone(),
+        params: func.params.clone(),
+        builtins: Some(builtins),
+    };
+    let key = (code & !TAG_MASK) as usize;
+    let generation = crate::heap::generation();
+    CODE_BODIES.with(|map| {
+        map.borrow_mut().insert(key, (generation, snapshot));
+    });
+}
+
+/// The executable body a code object was materialised from, if still owned by
+/// the current heap generation.
+fn code_body_snapshot(code: i64) -> Option<CodeBodySnapshot> {
+    let key = (code & !TAG_MASK) as usize;
+    let generation = crate::heap::generation();
+    CODE_BODIES.with(|map| {
+        map.borrow()
+            .get(&key)
+            .filter(|(owner, _)| *owner == generation)
+            .map(|(_, snapshot)| snapshot.clone())
+    })
+}
+
+thread_local! {
+    /// Namespace a runtime-constructed function resolves against
+    /// (`types.FunctionType(code, globals)` / `type(f)(code, globals)`), keyed
+    /// by the function object's address and tagged with the owning heap
+    /// generation. The mappings are installed as process roots, so the side
+    /// table (outside the collector's graph) cannot leave a dangling value.
+    static RUNTIME_GLOBALS: RefCell<HashMap<usize, (u64, i64)>> =
+        RefCell::new(HashMap::new());
+    /// `__builtins__` mapping recorded for a runtime-constructed function.
+    static RUNTIME_BUILTINS: RefCell<HashMap<usize, (u64, i64)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The namespace recorded for a runtime-constructed function.
+pub(crate) fn function_runtime_globals(function: i64) -> Option<i64> {
+    let key = (function & !TAG_MASK) as usize;
+    let generation = crate::heap::generation();
+    RUNTIME_GLOBALS.with(|map| {
+        map.borrow()
+            .get(&key)
+            .filter(|(owner, _)| *owner == generation)
+            .map(|(_, globals)| *globals)
+    })
+}
+
+/// The `__builtins__` mapping recorded for a runtime-constructed function.
+pub(crate) fn function_runtime_builtins(function: i64) -> Option<i64> {
+    let key = (function & !TAG_MASK) as usize;
+    let generation = crate::heap::generation();
+    RUNTIME_BUILTINS.with(|map| {
+        map.borrow()
+            .get(&key)
+            .filter(|(owner, _)| *owner == generation)
+            .map(|(_, builtins)| *builtins)
+    })
+}
+
+/// Builds a function from a materialised code object and a live globals
+/// mapping, backing `types.FunctionType(code, globals[, name])` and the
+/// `type(function)(code, globals)` spelling.
+///
+/// The executable body comes from the code object's recorded source snapshot;
+/// compiled bodies resolve module globals against their defining module, so the
+/// supplied mapping is observable through `__globals__` but does not rebind the
+/// compiled name lookups.
+pub(crate) fn function_from_code(code: i64, globals: i64, name: Option<String>) -> Option<i64> {
+    let snapshot = code_body_snapshot(code)?;
+    let state = as_code(code)?;
+    let CodeBodySnapshot {
+        body,
+        arity,
+        full_entry,
+        flags,
+        signature,
+        params,
+        builtins,
+    } = snapshot;
+    // bpo-42990: an explicit `__builtins__` in the supplied globals wins; a
+    // namespace without one inherits the builtins of the code's source scope.
+    let explicit_builtins = as_dict(globals).and_then(|pairs| {
+        pairs.iter().find_map(|(key, item)| {
+            (as_str(*key) == Some("__builtins__"))
+                .then_some(*item)
+                .and_then(|bound| {
+                    if as_dict(bound).is_some() {
+                        Some(bound)
+                    } else {
+                        as_module(bound).map(|module| crate::modules::module_dict(module.name()))
+                    }
+                })
+        })
+    });
+    let inherited_builtins = explicit_builtins.or(builtins);
+    let function_name = name.unwrap_or_else(|| state.name.clone());
+    let function = alloc(
+        KIND_FUNCTION,
+        ObjData::Function(FunctionObj {
+            body,
+            arity,
+            name: function_name,
+            flags,
+            full_entry,
+            signature,
+            metadata: FunctionMetadata::new(),
+            params,
+        }),
+    );
+    crate::heap::add_global_root(globals);
+    let key = (function & !TAG_MASK) as usize;
+    let generation = crate::heap::generation();
+    RUNTIME_GLOBALS.with(|map| {
+        map.borrow_mut().insert(key, (generation, globals));
+    });
+    if let Some(builtins) = inherited_builtins {
+        crate::heap::add_global_root(builtins);
+        RUNTIME_BUILTINS.with(|map| {
+            map.borrow_mut().insert(key, (generation, builtins));
+        });
+    }
+    Some(function)
+}
+
+/// `function.__code__`: the assigned code object, or the metadata
+/// materialised from the attached signature (created once and rooted, so
+/// repeated reads are identical and the untouched metadata slot stays safe).
+pub(crate) fn function_code_value(function: i64) -> i64 {
+    let Some(func) = as_function(function) else {
+        return NONE;
+    };
+    if let Some(code) = func.metadata.lock().code {
+        return code;
+    }
+    let code = code_new(function_code_state(function));
+    code_note_freevars(code, function_freevar_count(function));
+    crate::heap::add_thread_root(code);
+    note_code_body(code, function, func);
+    func.metadata.lock().code = Some(code);
+    code
+}
+
+/// Installs an assigned `function.__code__` value.
+///
+/// The code object's recorded source body (see [`CodeBodySnapshot`]) becomes
+/// the function's executable state, so the copied body runs. Code objects the
+/// runtime did not materialise from a Hydro function keep their metadata-only
+/// meaning.
+pub(crate) fn function_set_code(function: i64, code: i64) -> bool {
+    let Some(target) = function_object_mut(function) else {
+        return false;
+    };
+    if let Some(snapshot) = code_body_snapshot(code) {
+        target.body = snapshot.body;
+        target.arity = snapshot.arity;
+        target.full_entry = snapshot.full_entry;
+        target.flags = snapshot.flags;
+        target.signature = snapshot.signature;
+        target.params = snapshot.params;
+    }
+    crate::heap::add_thread_root(code);
+    target.metadata.lock().code = Some(code);
+    true
+}
+
+/// `function.__type_params__`: the assigned tuple, or the empty tuple.
+pub(crate) fn function_type_params(function: i64) -> i64 {
+    let Some(func) = as_function(function) else {
+        return tuple_new(Vec::new());
+    };
+    match func.metadata.lock().type_params {
+        Some(params) => params,
+        None => tuple_new(Vec::new()),
+    }
+}
+
+/// Replaces `function.__type_params__` with a tuple.
+pub(crate) fn function_set_type_params(function: i64, params: i64) -> bool {
+    if as_tuple(params).is_none() {
+        return false;
+    }
+    let Some(func) = as_function(function) else {
+        return false;
+    };
+    crate::heap::add_thread_root(params);
+    func.metadata.lock().type_params = Some(params);
+    true
+}
+
+/// Removes one entry from a function's `__dict__` (`del f.name`).
+pub(crate) fn function_delattr(function: i64, name: &str) -> bool {
+    if !function_has_attributes(function) {
+        return false;
+    }
+    let Some(func) = as_function(function) else {
+        return false;
+    };
+    let dictionary = func.metadata.lock().dict;
+    if dictionary == NONE {
+        return false;
+    }
+    let key = str_alloc(name.to_string());
+    let roots = crate::heap::root_values(&[key]);
+    let removed = dict_pairs_mut(dictionary)
+        .and_then(|mut pairs| pairs.remove(key))
+        .is_some();
+    crate::heap::release_roots(roots);
+    removed
+}
+
+/// Clears a function's `__doc__` (`del f.__doc__`).
+pub(crate) fn function_clear_doc(function: i64) {
+    if let Some(func) = as_function(function) {
+        func.metadata.lock().doc = None;
+    }
+}
+
+/// Clears a function's `__module__` (`del f.__module__`).
+pub(crate) fn function_clear_module(function: i64) {
+    if let Some(func) = as_function(function) {
+        func.metadata.lock().module = None;
+    }
+}
+
+/// Clears a function's `__annotations__` (`del f.__annotations__`).
+pub(crate) fn function_clear_annotations(function: i64) {
+    if let Some(func) = as_function(function) {
+        func.metadata.lock().annotations = None;
     }
 }
 
@@ -10600,16 +11532,29 @@ fn object_native_class() -> i64 {
     let methods = vec![
         (
             // `object.__new__(cls)`: an uninitialized instance of `cls`, with
-            // CPython's exact-one-argument rule. It is a plain allocator with
-            // no signature, so class construction keeps its default path.
+            // CPython's excess-argument rules. It is a wrapper (not a native
+            // module function) so `object.__new__` answers the class protocol
+            // through `function_attribute` just like the other object slots.
             "__new__".to_string(),
-            crate::core::builtins::builtin_new_function("object")
-                .unwrap_or_else(|| native_function_new("builtins", "__object_new__", usize::MAX)),
+            function_new_with_flags(
+                crate::core::methods::object_new_entry as *const () as usize,
+                1,
+                "object.__new__".to_string(),
+                FUNCTION_FLAG_VARARGS,
+            ),
             MethodKind::Staticmethod,
         ),
         (
+            // `object.__init__`: the varargs wrapper applies CPython's
+            // excess-argument rule (`type->tp_new`/`type->tp_init`) instead of
+            // the central spec's fixed arity.
             "__init__".to_string(),
-            native_function_new("builtins", "__object_init__", usize::MAX),
+            function_new_with_flags(
+                crate::core::methods::object_init_entry as *const () as usize,
+                1,
+                "object.__init__".to_string(),
+                FUNCTION_FLAG_VARARGS,
+            ),
             MethodKind::Normal,
         ),
         (
@@ -10663,8 +11608,42 @@ fn object_native_class() -> i64 {
         ),
         (
             "__reduce_ex__".to_string(),
-            native_function_new("builtins", "__object_reduce_ex__", usize::MAX),
+            function_new_with_flags(
+                crate::core::methods::object_reduce_ex_entry as *const () as usize,
+                1,
+                "__reduce_ex__".to_string(),
+                FUNCTION_FLAG_VARARGS,
+            ),
             MethodKind::Normal,
+        ),
+        (
+            "__reduce__".to_string(),
+            function_new(
+                crate::core::methods::object_reduce_entry as *const () as usize,
+                1,
+                "__reduce__".to_string(),
+            ),
+            MethodKind::Normal,
+        ),
+        (
+            "__getstate__".to_string(),
+            function_new(
+                crate::core::methods::object_getstate_entry as *const () as usize,
+                1,
+                "__getstate__".to_string(),
+            ),
+            MethodKind::Normal,
+        ),
+        (
+            // The default structural subclass hook every ABC consults; it
+            // reports `NotImplemented` so the registry check continues.
+            "__subclasshook__".to_string(),
+            function_new(
+                crate::core::methods::object_subclasshook_entry as *const () as usize,
+                2,
+                "__subclasshook__".to_string(),
+            ),
+            MethodKind::Classmethod,
         ),
         // The attribute protocol. These slots run the default lookup,
         // assignment and deletion, so a class that overrides
@@ -11491,6 +12470,18 @@ pub(crate) fn to_string(v: i64) -> String {
                             if let Some(text) = as_str(result) {
                                 return text.to_string();
                             }
+                            // CPython's `slot_tp_str`: a `__str__` that
+                            // returns a non-string is a TypeError, never the
+                            // default `<Name object>` rendering.
+                            let fallback = instance_default_repr(state);
+                            crate::exc::raise_with_message(
+                                crate::exc::TYPE_ERROR,
+                                &format!(
+                                    "__str__ returned non-string (type {})",
+                                    type_name_of(result)
+                                ),
+                            );
+                            return fallback;
                         }
                     } else if let Some(ClassEntry::Attr(item)) = class_lookup(class, "__str__") {
                         // A dunder assigned after class creation (`C.__str__ =
@@ -11510,6 +12501,15 @@ pub(crate) fn to_string(v: i64) -> String {
                                 if let Some(text) = as_str(result) {
                                     return text.to_string();
                                 }
+                                let fallback = instance_default_repr(state);
+                                crate::exc::raise_with_message(
+                                    crate::exc::TYPE_ERROR,
+                                    &format!(
+                                        "__str__ returned non-string (type {})",
+                                        type_name_of(result)
+                                    ),
+                                );
+                                return fallback;
                             }
                         }
                     }
@@ -11799,6 +12799,19 @@ fn repr_depth(v: i64) -> String {
                 if let Some(text) = as_str(result) {
                     return text.to_string();
                 }
+                // CPython's `slot_tp_repr`: a non-string `__repr__` result is
+                // a TypeError. The default rendering below is only a fallback
+                // for this `String`-returning renderer; the caller surfaces
+                // the pending exception at its next check.
+                let fallback = instance_default_repr(state);
+                crate::exc::raise_with_message(
+                    crate::exc::TYPE_ERROR,
+                    &format!(
+                        "__repr__ returned non-string (type {})",
+                        type_name_of(result)
+                    ),
+                );
+                return fallback;
             }
             // A raising (or non-str) `__repr__` keeps its exception pending:
             // this renderer returns a `String`, so the caller surfaces the
@@ -11817,6 +12830,15 @@ fn repr_depth(v: i64) -> String {
                     if let Some(text) = as_str(result) {
                         return text.to_string();
                     }
+                    let fallback = instance_default_repr(state);
+                    crate::exc::raise_with_message(
+                        crate::exc::TYPE_ERROR,
+                        &format!(
+                            "__repr__ returned non-string (type {})",
+                            type_name_of(result)
+                        ),
+                    );
+                    return fallback;
                 }
             }
         }
@@ -12487,6 +13509,91 @@ mod tests {
 
     extern "C" fn tagged_str_entry(_argv: *const i64) -> i64 {
         str_alloc("tagged".to_string())
+    }
+
+    extern "C" fn non_string_dunder_entry(_argv: *const i64) -> i64 {
+        encode_int(42).unwrap_or(NONE)
+    }
+
+    /// CPython's `slot_tp_str`/`slot_tp_repr` reject a dunder result that is
+    /// not a string with `TypeError("__str__ returned non-string (type X)")`
+    /// instead of silently falling back to the default rendering.
+    #[test]
+    fn instance_dunders_reject_non_string_results() {
+        crate::exc::init();
+        let self_parameter = || ParamMeta {
+            name: "self".to_string(),
+            kind: ParamKind::Positional,
+            default: None,
+        };
+        let build = |name: &'static str| {
+            let method = native_function_new("value_tests", name, usize::MAX);
+            function_set_signature(method, vec![self_parameter()]);
+            function_set_full_entry(method, non_string_dunder_entry as *const () as usize);
+            method
+        };
+        let str_class = class_new(
+            "BadStr".to_string(),
+            NONE,
+            vec![("__str__".to_string(), build("bad_str"))],
+        );
+        let instance = instance_new(str_class);
+        assert_eq!(to_string(instance), "<BadStr object>");
+        assert!(crate::exc::pending());
+        assert_eq!(crate::exc::pending_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            to_string(crate::exc::pending_value()),
+            "__str__ returned non-string (type int)"
+        );
+        crate::exc::clear();
+
+        let repr_class = class_new(
+            "BadRepr".to_string(),
+            NONE,
+            vec![("__repr__".to_string(), build("bad_repr"))],
+        );
+        let instance = instance_new(repr_class);
+        assert_eq!(repr(instance), "<BadRepr object>");
+        assert!(crate::exc::pending());
+        assert_eq!(crate::exc::pending_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            to_string(crate::exc::pending_value()),
+            "__repr__ returned non-string (type int)"
+        );
+        crate::exc::clear();
+    }
+
+    /// A `classmethod` binds its owner through a `Partial`; the descriptor
+    /// flag `abc.abstractclassmethod` sets on the wrapped function must be
+    /// visible through that `Partial`, since `_py_abc` reads it from
+    /// `getattr(Cls.method, "__isabstractmethod__")`.
+    #[test]
+    fn partial_forwards_the_abstract_flag_to_its_target() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let target = native_function_new("value_tests", "_abstract_target", usize::MAX);
+        crate::modules::abc::mark_abstract(target);
+        let owner = class_new("Owner".to_string(), NONE, Vec::new());
+        let bound = partial_new(target, vec![owner]);
+        assert_eq!(
+            function_attribute(bound, "__isabstractmethod__"),
+            Some(TRUE)
+        );
+        crate::exc::clear();
+    }
+
+    #[test]
+    fn lock_at_fork_reinit_resets_the_ownership_state() {
+        crate::exc::init();
+        let lock = lock_new();
+        let state = as_lock(lock).expect("lock object");
+        assert!(state.acquire(true));
+        assert!(state.locked());
+        state.at_fork_reinit();
+        assert!(!state.locked());
+        assert!(state.acquire(false));
+        assert!(state.release());
+        assert!(!crate::exc::pending());
     }
 
     /// A native class method declared with a signature and a full-entry

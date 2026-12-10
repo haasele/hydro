@@ -462,7 +462,7 @@ fn namespace_lookup(namespace: i64, name: &str) -> Option<i64> {
     let result = methods::call(
         namespace,
         b"__missing__".as_ptr(),
-        9,
+        11,
         args.len(),
         args.as_ptr(),
     );
@@ -470,8 +470,9 @@ fn namespace_lookup(namespace: i64, name: &str) -> Option<i64> {
     (!exc::pending()).then_some(result)
 }
 
-/// Storage-only lookup: never invokes `__missing__`. Used while resolving
-/// `__builtins__`, so a lookup miss cannot run arbitrary Python code.
+/// Storage-only lookup: never invokes `__missing__`. Used for frame setup
+/// (`__builtins__` and `__name__`), matching CPython's `PyDict_GetItem`
+/// there, so a lookup miss cannot run the mapping's Python hooks.
 fn namespace_entry(namespace: i64, name: &str) -> Option<i64> {
     value::mapping_pairs(namespace)?
         .iter()
@@ -582,8 +583,13 @@ fn line_of_offset(source: &str, offset: rustpython_parser::text_size::TextSize) 
     1 + source[..offset].matches('\n').count()
 }
 
+/// `globals()['__name__']`, used to stamp `__module__` on classes and
+/// functions defined by dynamic code. Frame setup reads it with a plain
+/// storage lookup: CPython's `PyDict_GetItem` bypasses a `dict` subclass's
+/// `__missing__`, so evaluating code with such a mapping must not run the
+/// hook for `__name__`.
 fn module_label(globals: i64) -> String {
-    namespace_lookup(globals, "__name__")
+    namespace_entry(globals, "__name__")
         .and_then(value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| "__main__".to_string())

@@ -1,6 +1,8 @@
 //! Runtime iterators for `for ... in` over lists, strings, dicts, tuples,
 //! sets, ranges, text files and `csv.reader` snapshots (ARCHITECTURE §3.2),
-//! plus the callable iterator built by `iter(callable, sentinel)`.
+//! plus the callable iterator built by `iter(callable, sentinel)`, the legacy
+//! sequence iterator used for classes that only define `__getitem__`, and the
+//! lazy combinators behind `filter`/`map`/`zip` and `itertools`.
 //!
 //! Container iterators are index-based: the target is not copied, so mutations
 //! made during the loop are observed. Iterating a string yields one-character
@@ -10,7 +12,14 @@
 //! step through the file's own cursor. A CSV reader yields a freshly built
 //! list (or dict for `DictReader`) per parsed row. A callable iterator invokes
 //! its zero-argument callable once per step and stops as soon as the result
-//! equals the sentinel (`==`).
+//! equals the sentinel (`==`), or once the callable raises `StopIteration`.
+//!
+//! The lazy combinators ([`iter_new_filter`], [`iter_new_map`],
+//! [`iter_new_zip`], [`iter_new_zip_longest`], [`iter_new_chain`], ...) keep
+//! their state in the iterator's `target` list, so an infinite source is
+//! consumed only by the steps the caller actually requests. That is what
+//! CPython's lazy `itertools`/`filter`/`map`/`zip` objects do, and it is the
+//! difference between `islice(count(), 3)` terminating and hanging.
 
 use crate::exc::{self, TYPE_ERROR};
 use crate::value;
@@ -78,9 +87,25 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
         }
     }
     if let Some(instance) = value::as_instance(obj) {
-        if let Some(value::ClassEntry::Method(hydro_ir::MethodKind::Normal, function)) =
-            value::class_lookup(instance.class, "__iter__")
+        let iter_entry = value::class_lookup(instance.class, "__iter__");
+        // CPython's legacy sequence protocol: a class without `__iter__` whose
+        // type has a `__getitem__` slot is iterable through a sequence
+        // iterator (`iter(SequenceClass(3))`). An explicit
+        // `__iter__ = None` disables that fallback, exactly like the C slot
+        // staying empty.
+        if iter_entry.is_none() && sequence_protocol_class(instance.class) {
+            return iter_new_sequence(obj);
+        }
+        if let Some(value::ClassEntry::Method(hydro_ir::MethodKind::Normal, function)) = iter_entry
         {
+            // `__iter__ = None` disables iterability (CPython's empty `tp_iter`
+            // slot); it must not be called as a function.
+            if function == value::NONE {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("'{}' object is not iterable", iterable_type_name(obj)),
+                );
+            }
             // A native method (`typing.TypeVarTuple.__iter__`, for example)
             // carries parameter metadata and a uniform full-argv trampoline
             // instead of a callable body, so `builtins::call` would dispatch it
@@ -162,7 +187,7 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
     } else {
         exc::raise_with_message(
             TYPE_ERROR,
-            &format!("'{}' object is not iterable", value::type_name(obj)),
+            &format!("'{}' object is not iterable", iterable_type_name(obj)),
         )
     }
 }
@@ -190,6 +215,88 @@ pub(crate) const TRACK_DEQUE: usize = 3;
 pub(crate) const TRACK_DEQUE_REVERSED: usize = 4;
 /// `reversed(list)`: live backwards walk, appends ignored.
 pub(crate) const TRACK_LIST_REVERSED: usize = 5;
+/// Legacy sequence iterator: calls `target.__getitem__(index)` per step.
+pub(crate) const TRACK_SEQUENCE: usize = 6;
+/// Lazy `filter`/`filterfalse` iterator.
+const TRACK_FILTER: usize = 7;
+/// Lazy `map` iterator.
+const TRACK_MAP: usize = 8;
+/// Lazy `zip` iterator (no fill value).
+const TRACK_ZIP: usize = 9;
+/// Lazy `itertools.starmap` iterator.
+const TRACK_STARMAP: usize = 10;
+/// Lazy `itertools.accumulate` iterator.
+const TRACK_ACCUMULATE: usize = 11;
+/// Lazy `itertools.compress` iterator.
+const TRACK_COMPRESS: usize = 12;
+/// Lazy `itertools.batched` iterator.
+const TRACK_BATCHED: usize = 13;
+/// Lazy `itertools.chain` iterator.
+const TRACK_CHAIN: usize = 14;
+/// Lazy `itertools.cycle` iterator.
+const TRACK_CYCLE: usize = 15;
+/// Lazy `itertools.pairwise` iterator.
+const TRACK_PAIRWISE: usize = 16;
+/// Lazy `itertools.zip_longest` iterator.
+const TRACK_ZIP_LONGEST: usize = 17;
+/// Lazy `itertools.chain.from_iterable` iterator.
+const TRACK_CHAIN_FROM: usize = 18;
+/// Lazy `itertools.product` iterator.
+const TRACK_PRODUCT: usize = 19;
+
+/// One step of a native lazy iterator.
+enum Step {
+    /// The step produced an element.
+    Item(i64),
+    /// The iterator is exhausted (no pending exception).
+    Exhausted,
+    /// The step raised; the exception is pending.
+    Failed,
+}
+
+/// Builds a native lazy iterator whose `target` is `slots`.
+fn new_native_iterator(kind: usize, slots: Vec<i64>) -> i64 {
+    let state = value::list_new(slots);
+    let roots = crate::heap::root_values(&[state]);
+    let iterator = value::iter_new(state);
+    if let Some(state) = value::iter_state_mut(iterator) {
+        state.mutation_kind = kind;
+    }
+    crate::heap::release_roots(roots);
+    iterator
+}
+
+/// Reads slot `index` of a native iterator's state list.
+fn state_slot(state: i64, index: usize) -> i64 {
+    value::as_list(state)
+        .and_then(|items| items.get(index).copied())
+        .unwrap_or(value::NONE)
+}
+
+/// Writes slot `index` of a native iterator's state list.
+fn state_set(state: i64, index: usize, item: i64) {
+    if let Some(mut items) = value::list_items_mut(state) {
+        if let Some(slot) = items.get_mut(index) {
+            *slot = item;
+        }
+    }
+    crate::heap::write_barrier_edge(state, item);
+}
+
+/// Appends `item` to the traced list `list`.
+fn push_state_item(list: i64, item: i64) {
+    if let Some(mut items) = value::list_items_mut(list) {
+        items.push(item);
+    }
+    crate::heap::write_barrier_edge(list, item);
+}
+
+/// Snapshot of a traced list's elements.
+fn state_items(list: i64) -> Vec<i64> {
+    value::as_list(list)
+        .map(|items| items.to_vec())
+        .unwrap_or_default()
+}
 
 /// Current length of the container a tracked iterator walks.
 fn tracked_len(kind: usize, target: i64) -> Option<usize> {
@@ -224,8 +331,45 @@ fn tracked_mutated(kind: usize, target: i64, expected_len: usize) -> bool {
             crate::modules::collections::deque_iter_version(target) != expected_len
         }
         TRACK_LIST_REVERSED | 0 => false,
-        _ => tracked_len(kind, target) != Some(expected_len),
+        // The legacy sequence and lazy combinator iterators own their own
+        // stepping; none of them observes a container size.
+        1 | 2 => tracked_len(kind, target) != Some(expected_len),
+        _ => false,
     }
+}
+
+/// Whether a class takes part in CPython's legacy sequence protocol: no
+/// `__iter__` (the caller checked), but a callable `__getitem__`.
+fn sequence_protocol_class(class: i64) -> bool {
+    match value::class_lookup(class, "__getitem__") {
+        Some(value::ClassEntry::Method(_, _)) => true,
+        Some(value::ClassEntry::Attr(entry)) => value::as_function(entry).is_some(),
+        None => false,
+    }
+}
+
+/// `iter(sequence)` for a class that only defines `__getitem__`.
+///
+/// The iterator keeps the sequence reference and an index, so mutations made
+/// through the sequence are observed by later steps (CPython's
+/// `seqiterobject`). A step past the end drops the reference: `IndexError`
+/// and `StopIteration` from `__getitem__` end the iteration, every other
+/// exception propagates.
+/// Spelling used when `obj` is not iterable: an instance reports its class
+/// name (`'NoIterClass' object is not iterable`), every other value its kind.
+fn iterable_type_name(v: i64) -> String {
+    value::instance_class_value(v)
+        .and_then(value::class_display_name)
+        .map(str::to_string)
+        .unwrap_or_else(|| value::type_name_of(v))
+}
+
+fn iter_new_sequence(sequence: i64) -> i64 {
+    let iterator = value::iter_new(sequence);
+    if let Some(state) = value::iter_state_mut(iterator) {
+        state.mutation_kind = TRACK_SEQUENCE;
+    }
+    iterator
 }
 
 /// Creates an iterator that refuses to continue after its target's length
@@ -289,6 +433,24 @@ pub(crate) fn length_hint(iter: i64) -> Option<usize> {
     }
     if state.exhausted {
         return Some(0);
+    }
+    // The legacy sequence iterator reports `len(sequence) - index` when the
+    // sequence has a `__len__`, and the NotImplemented fallback otherwise
+    // (CPython's `iter_len`).
+    if state.mutation_kind == TRACK_SEQUENCE {
+        let class = value::as_instance(state.target)?.class;
+        value::class_lookup(class, "__len__")?;
+        let len = crate::core::builtins::len(state.target);
+        if exc::pending() {
+            exc::clear();
+            return None;
+        }
+        let len = value::as_integer(len).unwrap_or(0).max(0) as usize;
+        return Some(len.saturating_sub(state.index));
+    }
+    // Every other lazy combinator has no length hint.
+    if state.mutation_kind > TRACK_SEQUENCE {
+        return None;
     }
     // A tracked iterator whose container changed is no longer usable;
     // CPython's `__length_hint__` raises, but reporting zero keeps the size
@@ -515,8 +677,13 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
             };
         }
     }
-    let (target, from_callable, exhausted) = match value::as_iter(iter) {
-        Some(state) => (state.target, state.from_callable, state.exhausted),
+    let (target, from_callable, exhausted, mutation_kind) = match value::as_iter(iter) {
+        Some(state) => (
+            state.target,
+            state.from_callable,
+            state.exhausted,
+            state.mutation_kind,
+        ),
         None => {
             exc::raise_with_message(
                 TYPE_ERROR,
@@ -527,6 +694,12 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     };
     if from_callable {
         return callable_next(iter, target, exhausted, out);
+    }
+    // Legacy sequence iterators and the lazy combinators share one stepping
+    // entry point; both own their state and run user code, so no iterator
+    // borrow is held across the step.
+    if mutation_kind >= TRACK_SEQUENCE {
+        return native_next(iter, mutation_kind, target, exhausted, out);
     }
     // A generator target runs user code on resume, so no iterator borrow is
     // held across the switch.
@@ -660,7 +833,7 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
         let Some(step) = instance_next(target) else {
             exc::raise_with_message(
                 TYPE_ERROR,
-                &format!("'{}' object is not iterable", value::type_name(target)),
+                &format!("'{}' object is not iterable", iterable_type_name(target)),
             );
             return 0;
         };
@@ -679,7 +852,7 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     } else {
         exc::raise_with_message(
             TYPE_ERROR,
-            &format!("'{}' object is not iterable", value::type_name(target)),
+            &format!("'{}' object is not iterable", iterable_type_name(target)),
         );
         return 0;
     };
@@ -722,6 +895,24 @@ fn callable_next(iter: i64, pair: i64, exhausted: bool, out: *mut i64) -> i64 {
     let roots = crate::heap::root_values(&[iter, pair, callable, sentinel]);
     let result = crate::core::builtins::call(callable, 0, std::ptr::null());
     if exc::pending() {
+        let exhausted_by_callable = exc::pending_tag() == exc::STOP_ITERATION as i64;
+        if exhausted_by_callable {
+            // `calliter_iternext` swallows StopIteration: ending the
+            // iteration is the callable's way of saying "no more values".
+            exc::clear();
+            if let Some(state) = value::iter_state_mut(iter) {
+                state.exhausted = true;
+            }
+        }
+        crate::heap::release_roots(roots);
+        return 0;
+    }
+    // gh-101892: the callable may have exhausted this very iterator through a
+    // reentrant `list(iterator)`/`next(iterator)` call. CPython observes the
+    // cleared `it_sentinel` after the call and stops, discarding the returned
+    // value; otherwise the loop would never end when the callable keeps
+    // returning a non-sentinel value.
+    if value::as_iter(iter).is_none_or(|state| state.exhausted) {
         crate::heap::release_roots(roots);
         return 0;
     }
@@ -777,6 +968,890 @@ fn generator_next(generator: i64, out: *mut i64) -> i64 {
         *out = (*ptr).yielded;
     }
     1
+}
+
+// Lazy combinators
+
+/// `filter(predicate, iterable)` / `itertools.filterfalse(predicate,
+/// iterable)`: a lazy iterator that pulls one source item per step until the
+/// predicate keeps it. `invert` selects `filterfalse`.
+///
+/// The predicate is validated eagerly, like CPython; the source is stepped
+/// only by `next`, so an infinite source stays usable (`islice(count(), 3)`).
+/// `None` keeps the truthiness of the item itself (for `filterfalse`, drops
+/// it).
+pub(crate) fn iter_new_filter(predicate: i64, iterable: i64, invert: bool) -> i64 {
+    if predicate != value::NONE && !is_callable(predicate) {
+        return exc::raise_with_message(TYPE_ERROR, "filter() argument 1 must be callable or None");
+    }
+    let iterator = iter_of(iterable);
+    if exc::pending() {
+        return value::NONE;
+    }
+    new_native_iterator(
+        TRACK_FILTER,
+        vec![predicate, value::bool_value(invert), iterator],
+    )
+}
+
+/// `map(function, *iterables)`: a lazy iterator calling `function` with one
+/// item from every iterable per step, stopping at the shortest source.
+///
+/// The callable and the iterators are obtained eagerly (CPython's `map_new`),
+/// but no item is consumed until the first `next`.
+pub(crate) fn iter_new_map(function: i64, iterables: &[i64]) -> i64 {
+    if !is_callable(function) {
+        return exc::raise_with_message(TYPE_ERROR, "map() argument 1 must be callable");
+    }
+    let iterators = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[iterators]);
+    for &iterable in iterables {
+        let iterator = iter_of(iterable);
+        if exc::pending() {
+            crate::heap::release_roots(roots);
+            return value::NONE;
+        }
+        push_state_item(iterators, iterator);
+    }
+    let result = new_native_iterator(TRACK_MAP, vec![function, iterators]);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `zip(*iterables, strict=False)`: a lazy row iterator.
+///
+/// A row that would miss an item ends the iteration; with `strict`, an
+/// argument that turns out to be longer or shorter than the first one to end
+/// raises CPython's `ValueError`.
+pub(crate) fn iter_new_zip(iterables: &[i64], strict: bool) -> i64 {
+    let iterators = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[iterators]);
+    for &iterable in iterables {
+        let iterator = iter_of(iterable);
+        if exc::pending() {
+            crate::heap::release_roots(roots);
+            return value::NONE;
+        }
+        push_state_item(iterators, iterator);
+    }
+    let result = new_native_iterator(TRACK_ZIP, vec![iterators, value::bool_value(strict)]);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `itertools.zip_longest(*iterables, fillvalue=fill)`: a lazy row iterator
+/// that fills exhausted sources and ends when every source is exhausted.
+pub(crate) fn iter_new_zip_longest(iterables: &[i64], fill: i64) -> i64 {
+    let iterators = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[iterators]);
+    for &iterable in iterables {
+        let iterator = iter_of(iterable);
+        if exc::pending() {
+            crate::heap::release_roots(roots);
+            return value::NONE;
+        }
+        push_state_item(iterators, iterator);
+    }
+    let finished = value::list_new(vec![value::FALSE; iterables.len()]);
+    let finished_roots = crate::heap::root_values(&[finished]);
+    let result = new_native_iterator(TRACK_ZIP_LONGEST, vec![iterators, fill, finished]);
+    crate::heap::release_roots(finished_roots);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `itertools.starmap(function, iterable)`: a lazy iterator that unpacks each
+/// source row into the call.
+pub(crate) fn iter_new_starmap(function: i64, iterable: i64) -> i64 {
+    let iterator = iter_of(iterable);
+    if exc::pending() {
+        return value::NONE;
+    }
+    let roots = crate::heap::root_values(&[iterator]);
+    let result = new_native_iterator(TRACK_STARMAP, vec![function, iterator]);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `itertools.accumulate(iterable, function=None, initial=initial)`.
+///
+/// `initial` (when the caller provided a non-`None` one) is yielded first and
+/// seeds the accumulator, exactly like CPython 3.14.
+pub(crate) fn iter_new_accumulate(function: i64, iterable: i64, initial: Option<i64>) -> i64 {
+    let iterator = iter_of(iterable);
+    if exc::pending() {
+        return value::NONE;
+    }
+    let (accumulator, has_accumulator, pending_initial) = match initial {
+        Some(initial) => (initial, value::TRUE, value::TRUE),
+        None => (value::NONE, value::FALSE, value::FALSE),
+    };
+    let roots = crate::heap::root_values(&[iterator, accumulator]);
+    let result = new_native_iterator(
+        TRACK_ACCUMULATE,
+        vec![
+            function,
+            iterator,
+            accumulator,
+            has_accumulator,
+            pending_initial,
+        ],
+    );
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `itertools.compress(data, selectors)`: lazy pairs of data/selector steps.
+pub(crate) fn iter_new_compress(data: i64, selectors: i64) -> i64 {
+    let data_iterator = iter_of(data);
+    if exc::pending() {
+        return value::NONE;
+    }
+    let roots = crate::heap::root_values(&[data_iterator]);
+    let selector_iterator = iter_of(selectors);
+    if exc::pending() {
+        crate::heap::release_roots(roots);
+        return value::NONE;
+    }
+    let selector_roots = crate::heap::root_values(&[selector_iterator]);
+    let result = new_native_iterator(TRACK_COMPRESS, vec![data_iterator, selector_iterator]);
+    crate::heap::release_roots(selector_roots);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `itertools.batched(iterable, n, strict=strict)`: lazy tuples of up to `n`
+/// items; a short trailing batch is a `ValueError` with `strict`.
+pub(crate) fn iter_new_batched(iterable: i64, n: i64, strict: bool) -> i64 {
+    let iterator = iter_of(iterable);
+    if exc::pending() {
+        return value::NONE;
+    }
+    let batch = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[iterator, batch]);
+    let result = new_native_iterator(
+        TRACK_BATCHED,
+        vec![
+            iterator,
+            crate::ops::int_result(n),
+            value::bool_value(strict),
+            batch,
+        ],
+    );
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `itertools.chain(*iterables)`: concatenates the arguments lazily.
+///
+/// An argument's `iter()` is obtained when the previous one is exhausted, so
+/// `chain(count(), 1)` never reaches the invalid second argument until the
+/// infinite first source ends (CPython's `chain`).
+pub(crate) fn iter_new_chain(iterables: &[i64]) -> i64 {
+    let args = value::list_new(iterables.to_vec());
+    let roots = crate::heap::root_values(&[args]);
+    let result = new_native_iterator(
+        TRACK_CHAIN,
+        vec![args, crate::ops::int_result(0), value::NONE],
+    );
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `itertools.chain.from_iterable(iterable)`: flattens one level lazily.
+pub(crate) fn iter_new_chain_from_iterable(iterable: i64) -> i64 {
+    let outer = iter_of(iterable);
+    if exc::pending() {
+        return value::NONE;
+    }
+    let roots = crate::heap::root_values(&[outer]);
+    let result = new_native_iterator(TRACK_CHAIN_FROM, vec![outer, value::NONE]);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `itertools.cycle(iterable)`: yields the source once, then its saved items
+/// forever.
+pub(crate) fn iter_new_cycle(iterable: i64) -> i64 {
+    let source = iter_of(iterable);
+    if exc::pending() {
+        return value::NONE;
+    }
+    let saved = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[source, saved]);
+    let result = new_native_iterator(
+        TRACK_CYCLE,
+        vec![
+            source,
+            saved,
+            crate::ops::int_result(0),
+            crate::ops::int_result(0),
+        ],
+    );
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `itertools.pairwise(iterable)`: lazy adjacent pairs.
+pub(crate) fn iter_new_pairwise(iterable: i64) -> i64 {
+    let source = iter_of(iterable);
+    if exc::pending() {
+        return value::NONE;
+    }
+    let roots = crate::heap::root_values(&[source]);
+    let result = new_native_iterator(TRACK_PAIRWISE, vec![source, value::NONE, value::FALSE]);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `itertools.product(*pools, repeat=repeat)`: a lazy Cartesian product over
+/// already-materialised pools.
+///
+/// The row for a step is derived from the number of rows already emitted
+/// (mixed radix, rightmost slot varying fastest), so the whole product is
+/// never built. A ten-billion-row product costs one tuple per `next` and
+/// stays usable behind `islice`; `pools` holds one list per argument and
+/// `repeat` counts how often that pool list is repeated (the slot count is
+/// `pools.len() * repeat`).
+pub(crate) fn iter_new_product(pools: i64, repeat: usize) -> i64 {
+    let roots = crate::heap::root_values(&[pools]);
+    let result = new_native_iterator(
+        TRACK_PRODUCT,
+        vec![
+            pools,
+            crate::ops::int_result(i64::try_from(repeat).unwrap_or(i64::MAX)),
+            crate::ops::int_result(0),
+        ],
+    );
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// Rebuilds an iterator from the pieces the pickle format stored.
+///
+/// `index`, `from_callable`, `exhausted`, `mutation_kind` and `expected_len`
+/// are the [`value::IterState`] fields; keeping this constructor here lets the
+/// serializer restore any iterator (including the legacy sequence and lazy
+/// combinator kinds) without knowing their layout.
+pub(crate) fn restore(
+    target: i64,
+    index: usize,
+    from_callable: bool,
+    exhausted: bool,
+    mutation_kind: usize,
+    expected_len: usize,
+) -> i64 {
+    let roots = crate::heap::root_values(&[target]);
+    let iterator = value::iter_new(target);
+    if let Some(state) = value::iter_state_mut(iterator) {
+        state.index = index;
+        state.from_callable = from_callable;
+        state.exhausted = exhausted;
+        state.mutation_kind = mutation_kind;
+        state.expected_len = expected_len;
+    }
+    crate::heap::release_roots(roots);
+    iterator
+}
+
+/// Advances one lazy iterator by a step and publishes the outcome.
+///
+/// The iterator's state lives in its `target` list, so a user call made by a
+/// step (`__next__`, a predicate) may allocate, collect or even re-enter this
+/// iterator without invalidating anything. The state is re-read after the
+/// step to record exhaustion.
+fn native_next(iter: i64, kind: usize, target: i64, exhausted: bool, out: *mut i64) -> i64 {
+    if exhausted {
+        return 0;
+    }
+    let step = match kind {
+        TRACK_SEQUENCE => sequence_step(iter, target),
+        TRACK_FILTER => filter_step(target),
+        TRACK_MAP => map_step(target),
+        TRACK_ZIP => zip_step(target),
+        TRACK_ZIP_LONGEST => zip_longest_step(target),
+        TRACK_STARMAP => starmap_step(target),
+        TRACK_ACCUMULATE => accumulate_step(target),
+        TRACK_COMPRESS => compress_step(target),
+        TRACK_BATCHED => batched_step(target),
+        TRACK_CHAIN => chain_step(target, false),
+        TRACK_CHAIN_FROM => chain_step(target, true),
+        TRACK_CYCLE => cycle_step(target),
+        TRACK_PAIRWISE => pairwise_step(target),
+        TRACK_PRODUCT => product_step(target),
+        _ => {
+            exc::raise_with_message(TYPE_ERROR, "'iterator' object is not an iterator");
+            return 0;
+        }
+    };
+    match step {
+        Step::Item(item) => {
+            if let Some(state) = value::iter_state_mut(iter) {
+                state.index += 1;
+            }
+            // SAFETY: every `iter_next` caller supplies a writable slot.
+            unsafe { *out = item };
+            1
+        }
+        Step::Exhausted => {
+            if let Some(state) = value::iter_state_mut(iter) {
+                state.exhausted = true;
+            }
+            0
+        }
+        Step::Failed => 0,
+    }
+}
+
+/// One step of a legacy sequence iterator: `sequence[index]`.
+fn sequence_step(iter: i64, sequence: i64) -> Step {
+    let index = value::as_iter(iter).map_or(0, |state| state.index);
+    let Ok(index) = i64::try_from(index) else {
+        return Step::Failed;
+    };
+    if index == i64::MAX {
+        exc::raise_with_message(exc::OVERFLOW_ERROR, "iter index too large");
+        return Step::Failed;
+    }
+    let argument = crate::ops::int_result(index);
+    let roots = crate::heap::root_values(&[argument]);
+    let result = crate::core::methods::call(
+        sequence,
+        b"__getitem__".as_ptr(),
+        11,
+        1,
+        &argument as *const i64,
+    );
+    crate::heap::release_roots(roots);
+    if exc::pending() {
+        let tag = exc::pending_tag();
+        if tag == i64::from(exc::INDEX_ERROR) || tag == i64::from(exc::STOP_ITERATION) {
+            exc::clear();
+            return Step::Exhausted;
+        }
+        return Step::Failed;
+    }
+    Step::Item(result)
+}
+
+/// Shared body of the lazy combinators' state slots.
+fn filter_step(state: i64) -> Step {
+    let predicate = state_slot(state, 0);
+    let invert = state_slot(state, 1) == value::TRUE;
+    let iterator = state_slot(state, 2);
+    loop {
+        let mut item = value::NONE;
+        if iter_next(iterator, &mut item) == 0 {
+            return if exc::pending() {
+                Step::Failed
+            } else {
+                Step::Exhausted
+            };
+        }
+        let roots = crate::heap::root_values(&[item]);
+        let truth = if predicate == value::NONE {
+            value::truthy(item)
+        } else {
+            let arguments = [item];
+            let verdict = crate::core::builtins::call(predicate, 1, arguments.as_ptr());
+            if exc::pending() {
+                crate::heap::release_roots(roots);
+                return Step::Failed;
+            }
+            value::truthy(verdict)
+        };
+        let keep = truth != invert;
+        crate::heap::release_roots(roots);
+        if exc::pending() {
+            return Step::Failed;
+        }
+        if keep {
+            return Step::Item(item);
+        }
+    }
+}
+
+fn map_step(state: i64) -> Step {
+    let function = state_slot(state, 0);
+    let iterators = state_slot(state, 1);
+    let arguments = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[arguments, iterators]);
+    for iterator in state_items(iterators) {
+        let mut item = value::NONE;
+        if iter_next(iterator, &mut item) == 0 {
+            crate::heap::release_roots(roots);
+            return if exc::pending() {
+                Step::Failed
+            } else {
+                Step::Exhausted
+            };
+        }
+        push_state_item(arguments, item);
+    }
+    let values = state_items(arguments);
+    let result = crate::core::builtins::call(function, values.len(), values.as_ptr());
+    crate::heap::release_roots(roots);
+    if exc::pending() {
+        Step::Failed
+    } else {
+        Step::Item(result)
+    }
+}
+
+fn zip_step(state: i64) -> Step {
+    let iterators = state_slot(state, 0);
+    let strict = state_slot(state, 1) == value::TRUE;
+    let sources = state_items(iterators);
+    // `zip()` with no iterables yields no rows; without this check the empty
+    // loop below would produce `()` forever.
+    if sources.is_empty() {
+        return Step::Exhausted;
+    }
+    let row = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[row, iterators]);
+    for (position, iterator) in sources.iter().enumerate() {
+        let mut item = value::NONE;
+        if iter_next(*iterator, &mut item) == 0 {
+            let failed = exc::pending();
+            if failed {
+                crate::heap::release_roots(roots);
+                return Step::Failed;
+            }
+            if strict {
+                crate::heap::release_roots(roots);
+                zip_strict_ended(&sources, position);
+                // The probe either raised (a length mismatch) or confirmed
+                // that every remaining source is exhausted too.
+                return if exc::pending() {
+                    Step::Failed
+                } else {
+                    Step::Exhausted
+                };
+            }
+            crate::heap::release_roots(roots);
+            return Step::Exhausted;
+        }
+        push_state_item(row, item);
+    }
+    let values = state_items(row);
+    let tuple = value::tuple_new(values);
+    crate::heap::release_roots(roots);
+    Step::Item(tuple)
+}
+
+/// Raises CPython's `strict=True` length error after argument `ended` stopped
+/// a `zip` row.
+fn zip_strict_ended(sources: &[i64], ended: usize) {
+    if ended > 0 {
+        let plural = if ended == 1 { " " } else { "s 1-" };
+        exc::raise_with_message(
+            exc::VALUE_ERROR,
+            &format!(
+                "zip() argument {} is shorter than argument{plural}{ended}",
+                ended + 1
+            ),
+        );
+        return;
+    }
+    for (index, iterator) in sources.iter().enumerate().skip(1) {
+        let mut item = value::NONE;
+        let status = iter_next(*iterator, &mut item);
+        if exc::pending() {
+            return;
+        }
+        if status != 0 {
+            let plural = if index == 1 { " " } else { "s 1-" };
+            exc::raise_with_message(
+                exc::VALUE_ERROR,
+                &format!(
+                    "zip() argument {} is longer than argument{plural}{index}",
+                    index + 1
+                ),
+            );
+            return;
+        }
+    }
+}
+
+fn zip_longest_step(state: i64) -> Step {
+    let iterators = state_slot(state, 0);
+    let fill = state_slot(state, 1);
+    let finished = state_slot(state, 2);
+    let sources = state_items(iterators);
+    let row = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[row, iterators, finished]);
+    let mut produced = false;
+    for (position, iterator) in sources.iter().enumerate() {
+        let done = state_slot(finished, position) == value::TRUE;
+        if done {
+            push_state_item(row, fill);
+            continue;
+        }
+        let mut item = value::NONE;
+        if iter_next(*iterator, &mut item) == 0 {
+            if exc::pending() {
+                crate::heap::release_roots(roots);
+                return Step::Failed;
+            }
+            state_set(finished, position, value::TRUE);
+            push_state_item(row, fill);
+        } else {
+            produced = true;
+            push_state_item(row, item);
+        }
+    }
+    if !produced {
+        crate::heap::release_roots(roots);
+        return Step::Exhausted;
+    }
+    let values = state_items(row);
+    let tuple = value::tuple_new(values);
+    crate::heap::release_roots(roots);
+    Step::Item(tuple)
+}
+
+fn starmap_step(state: i64) -> Step {
+    let function = state_slot(state, 0);
+    let iterator = state_slot(state, 1);
+    let mut row = value::NONE;
+    if iter_next(iterator, &mut row) == 0 {
+        return if exc::pending() {
+            Step::Failed
+        } else {
+            Step::Exhausted
+        };
+    }
+    let row_iterator = iter_of(row);
+    if exc::pending() {
+        return Step::Failed;
+    }
+    let arguments = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[row_iterator, arguments]);
+    loop {
+        let mut item = value::NONE;
+        if iter_next(row_iterator, &mut item) == 0 {
+            if exc::pending() {
+                crate::heap::release_roots(roots);
+                return Step::Failed;
+            }
+            break;
+        }
+        push_state_item(arguments, item);
+    }
+    let values = state_items(arguments);
+    let result = crate::core::builtins::call(function, values.len(), values.as_ptr());
+    crate::heap::release_roots(roots);
+    if exc::pending() {
+        Step::Failed
+    } else {
+        Step::Item(result)
+    }
+}
+
+fn accumulate_step(state: i64) -> Step {
+    let function = state_slot(state, 0);
+    let iterator = state_slot(state, 1);
+    if state_slot(state, 4) == value::TRUE {
+        state_set(state, 4, value::FALSE);
+        return Step::Item(state_slot(state, 2));
+    }
+    let mut item = value::NONE;
+    if iter_next(iterator, &mut item) == 0 {
+        return if exc::pending() {
+            Step::Failed
+        } else {
+            Step::Exhausted
+        };
+    }
+    let previous = state_slot(state, 2);
+    let has_previous = state_slot(state, 3) == value::TRUE;
+    let accumulator = if !has_previous {
+        item
+    } else if function == value::NONE {
+        crate::ops::binop(crate::ops::OP_ADD, previous, item)
+    } else {
+        let arguments = [previous, item];
+        crate::core::builtins::call(function, 2, arguments.as_ptr())
+    };
+    if exc::pending() {
+        return Step::Failed;
+    }
+    state_set(state, 2, accumulator);
+    state_set(state, 3, value::TRUE);
+    Step::Item(accumulator)
+}
+
+fn compress_step(state: i64) -> Step {
+    let data = state_slot(state, 0);
+    let selectors = state_slot(state, 1);
+    let mut item = value::NONE;
+    if iter_next(data, &mut item) == 0 {
+        return if exc::pending() {
+            Step::Failed
+        } else {
+            Step::Exhausted
+        };
+    }
+    let roots = crate::heap::root_values(&[item]);
+    let mut selector = value::NONE;
+    if iter_next(selectors, &mut selector) == 0 {
+        let failed = exc::pending();
+        crate::heap::release_roots(roots);
+        return if failed {
+            Step::Failed
+        } else {
+            Step::Exhausted
+        };
+    }
+    let keep = value::truthy(selector);
+    crate::heap::release_roots(roots);
+    if exc::pending() {
+        return Step::Failed;
+    }
+    if keep {
+        Step::Item(item)
+    } else {
+        compress_step_skip(data, selectors)
+    }
+}
+
+/// Continues a `compress` step after a false selector without recursing.
+fn compress_step_skip(data: i64, selectors: i64) -> Step {
+    loop {
+        let mut item = value::NONE;
+        if iter_next(data, &mut item) == 0 {
+            return if exc::pending() {
+                Step::Failed
+            } else {
+                Step::Exhausted
+            };
+        }
+        let roots = crate::heap::root_values(&[item]);
+        let mut selector = value::NONE;
+        if iter_next(selectors, &mut selector) == 0 {
+            let failed = exc::pending();
+            crate::heap::release_roots(roots);
+            return if failed {
+                Step::Failed
+            } else {
+                Step::Exhausted
+            };
+        }
+        let keep = value::truthy(selector);
+        crate::heap::release_roots(roots);
+        if exc::pending() {
+            return Step::Failed;
+        }
+        if keep {
+            return Step::Item(item);
+        }
+    }
+}
+
+fn batched_step(state: i64) -> Step {
+    let iterator = state_slot(state, 0);
+    let n = value::as_integer(state_slot(state, 1)).unwrap_or(1).max(1) as usize;
+    let strict = state_slot(state, 2) == value::TRUE;
+    let batch = state_slot(state, 3);
+    if let Some(mut items) = value::list_items_mut(batch) {
+        items.clear();
+    }
+    let roots = crate::heap::root_values(&[batch]);
+    let mut size = 0usize;
+    while size < n {
+        let mut item = value::NONE;
+        if iter_next(iterator, &mut item) == 0 {
+            if exc::pending() {
+                crate::heap::release_roots(roots);
+                return Step::Failed;
+            }
+            break;
+        }
+        push_state_item(batch, item);
+        size += 1;
+    }
+    if size == 0 {
+        crate::heap::release_roots(roots);
+        return Step::Exhausted;
+    }
+    if strict && size < n {
+        crate::heap::release_roots(roots);
+        exc::raise_with_message(exc::VALUE_ERROR, "batched(): incomplete batch");
+        return Step::Failed;
+    }
+    let values = state_items(batch);
+    let tuple = value::tuple_new(values);
+    crate::heap::release_roots(roots);
+    Step::Item(tuple)
+}
+
+/// One `chain` step. `from_iterable` selects the iterator-of-iterables form
+/// (state `[outer, current]`) over the variadic form (state `[args, index,
+/// current]`).
+fn chain_step(state: i64, from_iterable: bool) -> Step {
+    loop {
+        let current = if from_iterable {
+            state_slot(state, 1)
+        } else {
+            state_slot(state, 2)
+        };
+        let current = if current == value::NONE {
+            let iterable = if from_iterable {
+                let outer = state_slot(state, 0);
+                let mut item = value::NONE;
+                if iter_next(outer, &mut item) == 0 {
+                    return if exc::pending() {
+                        Step::Failed
+                    } else {
+                        Step::Exhausted
+                    };
+                }
+                item
+            } else {
+                let args = state_slot(state, 0);
+                let index = value::as_integer(state_slot(state, 1)).unwrap_or(0).max(0) as usize;
+                let len = value::as_list(args).map_or(0, |items| items.len());
+                if index >= len {
+                    return Step::Exhausted;
+                }
+                let iterable = value::as_list(args)
+                    .and_then(|items| items.get(index).copied())
+                    .unwrap_or(value::NONE);
+                state_set(state, 1, crate::ops::int_result((index as i64) + 1));
+                iterable
+            };
+            let iterator = iter_of(iterable);
+            if exc::pending() {
+                return Step::Failed;
+            }
+            let slot = if from_iterable { 1 } else { 2 };
+            state_set(state, slot, iterator);
+            iterator
+        } else {
+            current
+        };
+        let mut item = value::NONE;
+        if iter_next(current, &mut item) == 0 {
+            if exc::pending() {
+                return Step::Failed;
+            }
+            let slot = if from_iterable { 1 } else { 2 };
+            state_set(state, slot, value::NONE);
+            continue;
+        }
+        return Step::Item(item);
+    }
+}
+
+fn cycle_step(state: i64) -> Step {
+    let source = state_slot(state, 0);
+    let saved = state_slot(state, 1);
+    let phase = value::as_integer(state_slot(state, 2)).unwrap_or(0);
+    if phase == 0 {
+        let mut item = value::NONE;
+        if iter_next(source, &mut item) == 1 {
+            push_state_item(saved, item);
+            return Step::Item(item);
+        }
+        if exc::pending() {
+            return Step::Failed;
+        }
+        state_set(state, 2, crate::ops::int_result(1));
+        if value::as_list(saved).is_none_or(|items| items.is_empty()) {
+            return Step::Exhausted;
+        }
+    }
+    let len = value::as_list(saved).map_or(0, |items| items.len());
+    if len == 0 {
+        return Step::Exhausted;
+    }
+    let position = value::as_integer(state_slot(state, 3)).unwrap_or(0).max(0) as usize % len;
+    let item = value::as_list(saved)
+        .and_then(|items| items.get(position).copied())
+        .unwrap_or(value::NONE);
+    state_set(
+        state,
+        3,
+        crate::ops::int_result(((position + 1) % len) as i64),
+    );
+    Step::Item(item)
+}
+
+fn pairwise_step(state: i64) -> Step {
+    let source = state_slot(state, 0);
+    loop {
+        let mut item = value::NONE;
+        if iter_next(source, &mut item) == 0 {
+            return if exc::pending() {
+                Step::Failed
+            } else {
+                Step::Exhausted
+            };
+        }
+        if state_slot(state, 2) == value::TRUE {
+            let previous = state_slot(state, 1);
+            let roots = crate::heap::root_values(&[previous, item]);
+            let pair = value::tuple_new(vec![previous, item]);
+            state_set(state, 1, item);
+            crate::heap::release_roots(roots);
+            return Step::Item(pair);
+        }
+        state_set(state, 1, item);
+        state_set(state, 2, value::TRUE);
+    }
+}
+
+/// One `itertools.product` step.
+///
+/// State is `[pools, repeat, position]`: `pools` materialises each argument
+/// once (CPython's iterator also converts its inputs eagerly), and `position`
+/// counts the rows already emitted. The row itself is decoded from `position`
+/// in mixed-radix form, so no index array proportional to the product size is
+/// ever allocated — only the row tuple being returned.
+fn product_step(state: i64) -> Step {
+    let pools = state_slot(state, 0);
+    let repeat = value::as_integer(state_slot(state, 1)).unwrap_or(0).max(0) as usize;
+    let position = value::as_integer(state_slot(state, 2)).unwrap_or(0).max(0) as u64;
+    let Some(pool_list) = value::as_list(pools) else {
+        return Step::Exhausted;
+    };
+    let pool_count = pool_list.len();
+    let count = pool_count.saturating_mul(repeat);
+    let mut lengths = Vec::with_capacity(count);
+    for slot in 0..count {
+        // `pool_count > 0` for every slot that exists, so the modulo is safe.
+        let length = value::as_list(pool_list[slot % pool_count]).map_or(0, |items| items.len());
+        if length == 0 {
+            // An empty pool makes the whole product empty.
+            return Step::Exhausted;
+        }
+        lengths.push(length);
+    }
+    // `suffix[slot]` is the number of rows contributed by the slots from
+    // `slot` on; the rightmost slot changes fastest, matching CPython.
+    let mut suffix = vec![1u64; count + 1];
+    for slot in (0..count).rev() {
+        suffix[slot] = suffix[slot + 1].saturating_mul(lengths[slot] as u64);
+    }
+    if position >= suffix[0] {
+        return Step::Exhausted;
+    }
+    let mut row = Vec::with_capacity(count);
+    for slot in 0..count {
+        let length = lengths[slot] as u64;
+        let index = ((position / suffix[slot + 1]) % length) as usize;
+        let item = value::as_list(pool_list[slot % pool_count])
+            .and_then(|items| items.get(index).copied())
+            .unwrap_or(value::NONE);
+        row.push(item);
+    }
+    let tuple = value::tuple_new(row);
+    state_set(
+        state,
+        2,
+        crate::ops::int_result(position.saturating_add(1) as i64),
+    );
+    Step::Item(tuple)
 }
 
 #[cfg(test)]
@@ -1226,5 +2301,363 @@ mod tests {
         assert_eq!(next_value(instance, int(-1), true), value::NONE);
         assert_eq!(exc::pending_tag(), crate::exc::VALUE_ERROR as i64);
         assert_eq!(value::to_string(exc::pending_value()), "boom");
+    }
+
+    // Legacy sequence protocol (`SequenceClass` in test_iter).
+
+    extern "C" fn sequence_getitem_entry(argv: *const i64) -> i64 {
+        // SAFETY: a `MethodKind::Normal` method receives the receiver first.
+        let (receiver, index) = unsafe { (*argv, *argv.add(1)) };
+        let index = value::as_integer(index).unwrap_or(-1);
+        let length = value::instance_attr(receiver, "n")
+            .and_then(value::as_integer)
+            .unwrap_or(0);
+        if index >= 0 && index < length {
+            int(index)
+        } else {
+            exc::raise_with_message(crate::exc::INDEX_ERROR, "")
+        }
+    }
+
+    fn sequence_class(length: i64) -> i64 {
+        let class = value::class_new(
+            "SequenceClass".to_string(),
+            value::NONE,
+            vec![(
+                "__getitem__".to_string(),
+                value::function_new(
+                    sequence_getitem_entry as *const () as usize,
+                    2,
+                    "__getitem__".to_string(),
+                ),
+            )],
+        );
+        let instance = value::instance_new(class);
+        value::instance_setattr(instance, "n".to_string(), int(length));
+        instance
+    }
+
+    #[test]
+    fn legacy_getitem_sequence_is_iterable() {
+        exc::init();
+        let sequence = sequence_class(3);
+        let iterator = iter_new(sequence);
+        assert_eq!(value::type_name(iterator), "iterator");
+        assert_eq!(take_all(iterator), vec![int(0), int(1), int(2)]);
+        assert!(!exc::pending());
+
+        // A fresh iterator starts at zero again; the sequence saw alternating
+        // reads (`list(seq)` twice in CPython's `check_for_loop`).
+        assert_eq!(take_all(iter_of(sequence)), vec![int(0), int(1), int(2)]);
+        assert!(!exc::pending());
+
+        // A mutation of the sequence is observed by the live iterator.
+        let sequence = sequence_class(5);
+        let iterator = iter_new(sequence);
+        let mut out = 0;
+        assert_eq!(iter_next(iterator, &mut out), 1);
+        assert_eq!(out, int(0));
+        value::instance_setattr(sequence, "n".to_string(), int(2));
+        assert_eq!(take_all(iterator), vec![int(1)]);
+        assert!(!exc::pending());
+
+        // `__iter__ = None` blocks the sequence fallback.
+        exc::init();
+        let blocked = value::class_new(
+            "NoIterClass".to_string(),
+            value::NONE,
+            vec![
+                (
+                    "__getitem__".to_string(),
+                    value::function_new(
+                        sequence_getitem_entry as *const () as usize,
+                        2,
+                        "__getitem__".to_string(),
+                    ),
+                ),
+                ("__iter__".to_string(), value::NONE),
+            ],
+        );
+        let blocked = value::instance_new(blocked);
+        assert_eq!(iter_new(blocked), value::NONE);
+        assert_eq!(exc::pending_tag(), i64::from(TYPE_ERROR));
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "'NoIterClass' object is not iterable"
+        );
+    }
+
+    #[test]
+    fn sequence_iterator_restore_keeps_the_position() {
+        exc::init();
+        let items = value::list_new(vec![int(1), int(2), int(3)]);
+        let iterator = iter_of(items);
+        let mut out = 0;
+        assert_eq!(iter_next(iterator, &mut out), 1);
+        // `restore` is the pickle decoder's constructor: same position, same
+        // remaining elements.
+        let restored = restore(items, 1, false, false, 0, 0);
+        assert_eq!(take_all(restored), vec![int(2), int(3)]);
+        let exhausted = restore(items, 3, false, true, 0, 0);
+        assert_eq!(take_all(exhausted), Vec::<i64>::new());
+        assert!(!exc::pending());
+    }
+
+    // Callable iterators.
+
+    static STOPPING_STEPS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    extern "C" fn stops_after_two(_argv: *const i64) -> i64 {
+        let step = STOPPING_STEPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if step < 2 {
+            int(step)
+        } else {
+            exc::raise_with_message(crate::exc::STOP_ITERATION, "")
+        }
+    }
+
+    #[test]
+    fn callable_iterator_swallows_stop_iteration() {
+        exc::init();
+        STOPPING_STEPS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let iterator = iter_callable(function(stops_after_two), value::NONE);
+        // The callable's StopIteration ends the iteration; it does not leak.
+        assert_eq!(take_all(iterator), vec![int(0), int(1)]);
+        assert!(!exc::pending());
+        let mut out = int(-1);
+        assert_eq!(iter_next(iterator, &mut out), 0);
+        assert!(!exc::pending());
+    }
+
+    static REENTRANT_ITERATOR: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    static REENTRANT_CALLED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    extern "C" fn exhausts_own_iterator(_argv: *const i64) -> i64 {
+        if REENTRANT_CALLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return int(2);
+        }
+        let iterator = REENTRANT_ITERATOR.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = crate::builtins::list_from(iterator);
+        // A non-sentinel result after the reentrant call consumed the sentinel.
+        int(1)
+    }
+
+    #[test]
+    fn callable_iterator_stops_when_reentrantly_exhausted() {
+        exc::init();
+        REENTRANT_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let iterator = iter_callable(function(exhausts_own_iterator), int(2));
+        REENTRANT_ITERATOR.store(iterator, std::sync::atomic::Ordering::SeqCst);
+        let mut out = int(-1);
+        // gh-101892: the callable drained the iterator, so even though it
+        // returned a non-sentinel value no further item is produced.
+        assert_eq!(iter_next(iterator, &mut out), 0);
+        assert!(!exc::pending());
+        assert_eq!(next_value(iterator, value::NONE, false), value::NONE);
+        assert_eq!(exc::pending_tag(), i64::from(crate::exc::STOP_ITERATION));
+    }
+
+    // Lazy combinators over infinite sources.
+
+    static FILTER_SOURCE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    extern "C" fn infinite_counter(_argv: *const i64) -> i64 {
+        let step = FILTER_SOURCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        int(step)
+    }
+
+    extern "C" fn even_predicate(argv: *const i64) -> i64 {
+        // SAFETY: the caller passes exactly one argument.
+        let item = unsafe { *argv };
+        value::bool_value(value::as_integer(item).is_some_and(|n| n % 2 == 0))
+    }
+
+    fn callable(entry: extern "C" fn(*const i64) -> i64, arity: usize) -> i64 {
+        value::function_new(entry as *const () as usize, arity, "callable".to_string())
+    }
+
+    #[test]
+    fn filter_is_lazy_over_an_infinite_source() {
+        exc::init();
+        FILTER_SOURCE.store(0, std::sync::atomic::Ordering::SeqCst);
+        let source = iter_callable(callable(infinite_counter, 0), value::NONE);
+        let filtered = iter_new_filter(callable(even_predicate, 1), source, false);
+        let mut out = 0;
+        let mut values = Vec::new();
+        for _ in 0..4 {
+            assert_eq!(iter_next(filtered, &mut out), 1);
+            values.push(out);
+        }
+        assert_eq!(values, vec![int(0), int(2), int(4), int(6)]);
+        assert!(!exc::pending());
+
+        // `filterfalse` is the same machinery with the predicate inverted.
+        FILTER_SOURCE.store(0, std::sync::atomic::Ordering::SeqCst);
+        let source = iter_callable(callable(infinite_counter, 0), value::NONE);
+        let inverted = iter_new_filter(callable(even_predicate, 1), source, true);
+        let mut values = Vec::new();
+        for _ in 0..3 {
+            assert_eq!(iter_next(inverted, &mut out), 1);
+            values.push(out);
+        }
+        assert_eq!(values, vec![int(1), int(3), int(5)]);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn filter_rejects_a_non_callable_predicate() {
+        exc::init();
+        assert_eq!(
+            iter_new_filter(int(1), value::list_new(Vec::new()), false),
+            value::NONE
+        );
+        assert_eq!(exc::pending_tag(), i64::from(TYPE_ERROR));
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "filter() argument 1 must be callable or None"
+        );
+    }
+
+    static MAP_SOURCE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    extern "C" fn map_counter(_argv: *const i64) -> i64 {
+        int(MAP_SOURCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+    }
+
+    extern "C" fn add_two(argv: *const i64) -> i64 {
+        // SAFETY: the caller passes exactly two arguments.
+        let (left, right) = unsafe { (*argv, *argv.add(1)) };
+        let left = value::as_integer(left).unwrap_or(0);
+        let right = value::as_integer(right).unwrap_or(0);
+        int(left + right)
+    }
+
+    #[test]
+    fn map_and_zip_step_lazily() {
+        exc::init();
+        MAP_SOURCE.store(0, std::sync::atomic::Ordering::SeqCst);
+        let left = iter_callable(callable(map_counter, 0), value::NONE);
+        let right = iter_callable(callable(map_counter, 0), value::NONE);
+        let mapped = iter_new_map(callable(add_two, 2), &[left, right]);
+        let mut out = 0;
+        let mut values = Vec::new();
+        for _ in 0..3 {
+            assert_eq!(iter_next(mapped, &mut out), 1);
+            values.push(out);
+        }
+        // One shared counter across the two sources: 0+1, 2+3, 4+5.
+        assert_eq!(values, vec![int(1), int(5), int(9)]);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn zip_stops_at_the_shortest_source() {
+        exc::init();
+        let finite = value::list_new(vec![int(10), int(20)]);
+        let infinite = iter_callable(callable(infinite_counter, 0), value::NONE);
+        let zipped = iter_new_zip(&[finite, infinite], false);
+        let mut out = 0;
+        let mut rows = Vec::new();
+        while iter_next(zipped, &mut out) == 1 {
+            rows.push(out);
+        }
+        assert_eq!(rows.len(), 2);
+        let first = value::as_tuple(rows[0]).expect("tuple");
+        assert_eq!(value::as_integer(first[0]), Some(10));
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn zip_longest_fills_an_exhausted_source() {
+        exc::init();
+        let first = value::list_new(vec![int(1)]);
+        let second = value::list_new(vec![int(2), int(3)]);
+        let zipped = iter_new_zip_longest(&[first, second], int(9));
+        let rows = take_all(zipped);
+        assert_eq!(rows.len(), 2);
+        let second_row = value::as_tuple(rows[1]).expect("tuple");
+        assert_eq!(value::as_integer(second_row[0]), Some(9));
+        assert_eq!(value::as_integer(second_row[1]), Some(3));
+        assert!(!exc::pending());
+
+        // An infinite source keeps producing rows without being materialised.
+        let first = iter_callable(callable(infinite_counter, 0), value::NONE);
+        let second = value::list_new(vec![int(7)]);
+        let zipped = iter_new_zip_longest(&[first, second], int(9));
+        let mut out = 0;
+        for _ in 0..3 {
+            assert_eq!(iter_next(zipped, &mut out), 1);
+        }
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn chain_is_lazy_and_errors_at_the_bad_argument() {
+        exc::init();
+        let good = value::list_new(vec![int(1), int(2)]);
+        let chained = iter_new_chain(&[good, int(3)]);
+        // Constructing the chain does not touch the invalid argument.
+        assert!(!exc::pending());
+        let mut out = 0;
+        assert_eq!(iter_next(chained, &mut out), 1);
+        assert_eq!(out, int(1));
+        assert_eq!(iter_next(chained, &mut out), 1);
+        assert_eq!(out, int(2));
+        assert_eq!(iter_next(chained, &mut out), 0);
+        assert_eq!(exc::pending_tag(), i64::from(TYPE_ERROR));
+    }
+
+    #[test]
+    fn accumulate_runs_and_seeds_from_initial() {
+        exc::init();
+        let items = value::list_new(vec![int(10), int(5), int(1)]);
+        let plain = iter_new_accumulate(value::NONE, items, None);
+        assert_eq!(take_all(plain), vec![int(10), int(15), int(16)]);
+        let seeded = iter_new_accumulate(value::NONE, items, Some(int(100)));
+        assert_eq!(
+            take_all(seeded),
+            vec![int(100), int(110), int(115), int(116)]
+        );
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn pairwise_and_cycle_are_lazy() {
+        exc::init();
+        let items = value::list_new(vec![int(1), int(2), int(3)]);
+        let pairs = iter_new_pairwise(items);
+        let rows = take_all(pairs);
+        assert_eq!(rows.len(), 2);
+        let first = value::as_tuple(rows[0]).expect("pair");
+        assert_eq!(value::as_integer(first[0]), Some(1));
+        assert_eq!(value::as_integer(first[1]), Some(2));
+
+        let items = value::list_new(vec![int(1), int(2)]);
+        let cycled = iter_new_cycle(items);
+        let mut out = 0;
+        let mut values = Vec::new();
+        for _ in 0..5 {
+            assert_eq!(iter_next(cycled, &mut out), 1);
+            values.push(out);
+        }
+        assert_eq!(values, vec![int(1), int(2), int(1), int(2), int(1)]);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn batched_and_compress_step_lazily() {
+        exc::init();
+        let items = value::list_new(vec![int(1), int(2), int(3), int(4), int(5)]);
+        let batched = iter_new_batched(items, 2, false);
+        let rows = take_all(batched);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(value::as_tuple(rows[2]).map(|row| row.len()), Some(1));
+
+        let data = value::list_new(vec![int(1), int(2), int(3)]);
+        let selectors = value::list_new(vec![int(1), int(0), int(1)]);
+        let compressed = iter_new_compress(data, selectors);
+        assert_eq!(take_all(compressed), vec![int(1), int(3)]);
+        assert!(!exc::pending());
     }
 }

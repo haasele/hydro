@@ -114,6 +114,26 @@ static SPECS: &[(&str, hydro_ir::stdlib::FunctionSpec)] = &[
         "_exitstack_getattr",
         spec("_exitstack_getattr", 2, 2, &[], false),
     ),
+    (
+        "_exitstack_create_exit_wrapper",
+        spec("_exitstack_create_exit_wrapper", 2, 2, &[], false),
+    ),
+    (
+        "_exitstack_create_cb_wrapper",
+        spec("_exitstack_create_cb_wrapper", 1, usize::MAX, &[], true),
+    ),
+    (
+        "_exitstack_push_cm_exit",
+        spec("_exitstack_push_cm_exit", 3, 3, &[], false),
+    ),
+    (
+        "_exitstack_push_async_cm_exit",
+        spec("_exitstack_push_async_cm_exit", 3, 3, &[], false),
+    ),
+    (
+        "_exitstack_push_exit_callback",
+        spec("_exitstack_push_exit_callback", 2, 3, &[], false),
+    ),
     // `AsyncExitStack` methods (receiver inclusive).
     (
         "_async_exitstack_enter",

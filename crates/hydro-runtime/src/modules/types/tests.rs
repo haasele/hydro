@@ -514,18 +514,18 @@ fn get_original_bases_reports_declared_and_recorded_bases() {
 }
 
 #[test]
-fn coroutine_marks_the_function_and_rejects_non_callables() {
+fn coroutine_keeps_generator_functions_and_rejects_non_callables() {
     exc::init();
-    // A generator function receives the runtime's coroutine marker; the
-    // decorator returns the same function object, like CPython.
-    let function = value::function_new_with_flags(1, 0, "gen".to_string(), 0);
+    // A generator function keeps its identity, like CPython (which only
+    // rewrites its code flags).
+    let function = value::function_new_with_flags(
+        1,
+        0,
+        "gen".to_string(),
+        value::FUNCTION_FLAG_GENERATOR,
+    );
     let roots = crate::heap::root_values(&[function]);
     assert_eq!(call("coroutine", &[function]), function);
-    assert!(!exc::pending());
-    assert_eq!(
-        crate::modules::inspect::call("iscoroutinefunction", &[function]),
-        value::TRUE
-    );
     assert!(!exc::pending());
     crate::heap::release_roots(roots);
 

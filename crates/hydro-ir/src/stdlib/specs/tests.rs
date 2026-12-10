@@ -1802,6 +1802,17 @@ use crate::Type;
                 );
             }
         }
+        // Ancillary-data message types the stdlib's `multiprocessing`
+        // reduction layer references (and probes with `hasattr`).
+        for name in ["SCM_RIGHTS", "SCM_CREDENTIALS"] {
+            for module in ["socket", "_socket"] {
+                assert_eq!(
+                    constant(module, name).expect(name).ty,
+                    Type::Int,
+                    "{module}.{name}"
+                );
+            }
+        }
     }
 
 #[test]

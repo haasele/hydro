@@ -2520,6 +2520,15 @@ fn instance_equality(a: i64, b: i64) -> Option<bool> {
         return None;
     }
     if INSTANCE_EQ_DEPTH.with(|depth| depth.get()) >= MAX_EQ_DEPTH {
+        // CPython runs out of C stack here and raises `RecursionError`; an
+        // unconverged comparison must surface the same error instead of
+        // silently reporting "unequal" (test_richcmp.test_recursion).
+        if !exc::pending() {
+            exc::raise_with_message(
+                exc::RECURSION_ERROR,
+                "maximum recursion depth exceeded in comparison",
+            );
+        }
         return Some(false);
     }
     INSTANCE_EQ_DEPTH.with(|depth| depth.set(depth.get() + 1));
@@ -2533,6 +2542,15 @@ fn instance_equality(a: i64, b: i64) -> Option<bool> {
 }
 
 fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
+    // CPython's `PyObject_RichCompareBool` starts every `==` with an identity
+    // test: two references to the same object are equal even when the value is
+    // not reflexive (`nan in [nan]` is True for the very same NaN object).
+    // That shortcut is what container membership, dict lookup and structural
+    // container equality use; the plain `==` operator has its own path in
+    // `ops`.
+    if a == b {
+        return true;
+    }
     // Opaque extension handles own their equality: `tp_richcompare` when the
     // type implements one, identity otherwise.
     if value::is_ext_object(a) || value::is_ext_object(b) {
@@ -2640,12 +2658,6 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
         return dict_view_elements(view)
             .map(|elements| set_like_equal(items, &elements))
             .unwrap_or(false);
-    }
-    // Identity shortcut: equal tagged values are the same immediate or the
-    // same heap object. This also terminates comparisons of self-referential
-    // containers (`a == a`).
-    if a == b {
-        return true;
     }
     if depth >= crate::modules::recursion_limit().min(128) {
         // CPython follows nested containers to its recursion limit and raises

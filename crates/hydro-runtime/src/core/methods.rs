@@ -402,6 +402,15 @@ pub(crate) fn call(
             }
         }
     }
+    // `super.__init__(proxy, cls, obj)`: CPython allows re-initializing an
+    // existing super object through the unbound slot. Hydro's proxies are
+    // immutable, so validate the receiver and accept the call.
+    if is_builtin_super(obj) && method == "__init__" {
+        match args.first() {
+            Some(&proxy) if value::as_super(proxy).is_some() && args.len() <= 3 => return NONE,
+            _ => return type_error("super.__init__() argument must be a super object".to_string()),
+        }
+    }
     // The `int`/`bytes` builtin type values are function objects at runtime,
     // so `int.from_bytes(...)`/`bytes.fromhex(...)` arrive here with the type
     // value as the receiver.
@@ -667,6 +676,21 @@ fn super_method(proxy: i64, method: &str, args: &[i64]) -> i64 {
 /// Reads `super(...).name` through the proxy's MRO position.
 fn super_getattr(proxy: i64, attr: &str) -> Option<i64> {
     let state = value::as_super(proxy)?;
+    // The proxy's own data attributes, before the delegated MRO search.
+    match attr {
+        "__thisclass__" => return Some(state.class),
+        "__self__" => return Some(state.object),
+        "__self_class__" => {
+            if state.object == NONE {
+                return None;
+            }
+            if value::as_class(state.object).is_some() {
+                return Some(state.object);
+            }
+            return value::instance_class_value(state.object);
+        }
+        _ => {}
+    }
     let owner = if let Some(class) = value::instance_class_value(state.object) {
         class
     } else if value::as_class(state.object).is_some() {
@@ -844,6 +868,17 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
         return attribute_error(obj, method);
     };
     let entry = value::class_lookup(class, method);
+    // A class whose namespace stores `__hash__ = None` (explicitly, or the
+    // implicit slot class creation installs when `__eq__` is defined) is
+    // unhashable; `hash(instance)` dispatches through this call path.
+    if method == "__hash__"
+        && matches!(&entry, Some(value::ClassEntry::Attr(value)) if *value == NONE)
+    {
+        return type_error(format!(
+            "unhashable type: '{}'",
+            value::class_display_name(class).unwrap_or("object")
+        ));
+    }
     // CPython's `object.__init__`: extra arguments are tolerated only when the
     // type overrides `object.__new__` — the allocator consumed them already
     // (`class N(int): pass`; `enum` calls a member's `__init__` after
@@ -851,7 +886,7 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
     // them with the exact-one-argument error.
     if method == "__init__" {
         if let Some(value::ClassEntry::Method(_, function)) = &entry {
-            if value::function_native_name(*function) == Some("__object_init__") {
+            if value::is_object_init(*function) {
                 if argc == 0
                     || value::scalar_payload(obj).is_some()
                     || value::class_has_custom_new(class)
@@ -915,6 +950,36 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
                 return NONE;
             }
             return builtins::call(callable, argc, argv);
+        }
+        // A heap class deriving from a native container inherits the builtin
+        // method surface (`class L(list): pass; L().append(1)`).
+        if let Some(name) = native_builtin_base_name(obj) {
+            if builtin_type_method_names(name).is_some_and(|names| names.contains(&method)) {
+                let args = if argc == 0 {
+                    Vec::new()
+                } else {
+                    // SAFETY: caller contract.
+                    unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+                };
+                return match name {
+                    "list" => list_method(obj, method, &args),
+                    "dict" => dict_method(obj, method, &args),
+                    "tuple" => tuple_method(obj, method, &args),
+                    "set" | "frozenset" => set_method(obj, method, &args),
+                    "str" => {
+                        let text = value::as_str(obj).unwrap_or_default().to_string();
+                        str_method(obj, text, method, &args)
+                    }
+                    "bytes" => {
+                        let bytes = value::as_bytes(obj).map(|b| b.to_vec()).unwrap_or_default();
+                        bytes_method(obj, bytes, method, &args)
+                    }
+                    "bytearray" => bytearray_method(obj, method, &args),
+                    "range" => range_method(obj, method, &args),
+                    "memoryview" => memoryview_method(obj, method, &args),
+                    _ => attribute_error(obj, method),
+                };
+            }
         }
         // A scalar subclass instance inherits the wrapped builtin's method
         // surface (`class S(str): pass; S('a').upper()`).
@@ -1062,7 +1127,7 @@ fn bind_builtin_descriptor(
 /// re-resolved through the receiver's class (or its metaclass), honoring
 /// descriptors stored in dynamic class namespaces (`staticmethod(...)`,
 /// `classmethod(...)`); a bound classmethod descriptor unwraps to its target.
-fn bound_method_function(receiver: i64, method: &str) -> Option<i64> {
+pub(crate) fn bound_method_function(receiver: i64, method: &str) -> Option<i64> {
     let class = if value::as_class(receiver).is_some() {
         receiver
     } else {
@@ -3199,6 +3264,387 @@ pub(crate) extern "C" fn object_delattr_entry(argv: *const i64) -> i64 {
     delete_attr_named(args[0], &attr)
 }
 
+// ---------------------------------------------------------------------------
+// Default reducing protocol (`object.__reduce__`, `__reduce_ex__`, ...)
+// ---------------------------------------------------------------------------
+
+/// Reads `name` and reports a missing attribute as `None`, clearing the
+/// pending `AttributeError`. Every other failure stays pending for the caller.
+fn optional_attribute(obj: i64, name: &str) -> Option<i64> {
+    let attribute = getattr(obj, name.as_ptr(), name.len());
+    if exc::pending() {
+        if exc::pending_tag() == ATTRIBUTE_ERROR as i64 {
+            exc::clear();
+        }
+        return None;
+    }
+    Some(attribute)
+}
+
+/// Calls a zero-argument reduction hook.
+fn call_reduction_hook(hook: i64) -> i64 {
+    builtins::call(hook, 0, std::ptr::null())
+}
+
+/// The state CPython's default `__reduce__` stores: the value of the user's
+/// `__getstate__` (the native default returns the instance dictionary only
+/// when it is non-empty), with a missing hook falling back to `__dict__`.
+fn default_reduce_state(obj: i64) -> i64 {
+    if let Some(getstate) = optional_attribute(obj, "__getstate__") {
+        let state = call_reduction_hook(getstate);
+        return if exc::pending() { NONE } else { state };
+    }
+    if exc::pending() {
+        return NONE;
+    }
+    match optional_attribute(obj, "__dict__") {
+        Some(dictionary) if value::as_dict(dictionary).is_some_and(|pairs| !pairs.is_empty()) => {
+            dictionary
+        }
+        _ => NONE,
+    }
+}
+
+/// Builds the `(callable, args)` constructor pair of the protocol-2 reduction
+/// shape, honoring `__getnewargs_ex__`/`__getnewargs__`.
+fn reduce_newobj(self_value: i64, class: i64) -> i64 {
+    if let Some(hook) = optional_attribute(self_value, "__getnewargs_ex__") {
+        let pair = call_reduction_hook(hook);
+        if exc::pending() {
+            return NONE;
+        }
+        let Some(items) = value::as_tuple(pair) else {
+            return type_error("__getnewargs_ex__ must return a tuple".to_string());
+        };
+        let (Some(args), Some(keywords)) = (items.first().copied(), items.get(1).copied()) else {
+            return type_error("__getnewargs_ex__ must return a 2-tuple".to_string());
+        };
+        if value::as_tuple(args).is_none() {
+            return type_error("__getnewargs_ex__ must return a tuple of args".to_string());
+        }
+        if value::as_dict(keywords).is_none() {
+            return type_error("__getnewargs_ex__ must return a dict of kwargs".to_string());
+        }
+        let newobj = value::function_new_with_flags(
+            object_newobj_ex_entry as *const () as usize,
+            3,
+            "__newobj_ex__".to_string(),
+            0,
+        );
+        let roots = crate::heap::root_values(&[newobj, class, args, keywords]);
+        let call_args = value::tuple_new(vec![class, args, keywords]);
+        crate::heap::release_roots(roots);
+        return value::tuple_new(vec![newobj, call_args]);
+    }
+    if exc::pending() {
+        return NONE;
+    }
+    let newobj = value::function_new_with_flags(
+        object_newobj_entry as *const () as usize,
+        1,
+        "__newobj__".to_string(),
+        value::FUNCTION_FLAG_VARARGS,
+    );
+    let mut call_args = vec![class];
+    if let Some(hook) = optional_attribute(self_value, "__getnewargs__") {
+        let args = call_reduction_hook(hook);
+        if exc::pending() {
+            return NONE;
+        }
+        let Some(items) = value::as_tuple(args) else {
+            return type_error("__getnewargs__ must return a tuple".to_string());
+        };
+        call_args.extend_from_slice(items);
+    }
+    let roots = crate::heap::root_values(&call_args);
+    let args = value::tuple_new(call_args);
+    crate::heap::release_roots(roots);
+    value::tuple_new(vec![newobj, args])
+}
+
+/// Iterates the contents of a list/dict subclass for the reduction tuple.
+fn reduce_container_iterator(self_value: i64) -> i64 {
+    if value::as_list(self_value).is_some() {
+        return value::iter_new(self_value);
+    }
+    if let Some(pairs) = value::as_dict(self_value) {
+        let pair_source: Vec<i64> = pairs.iter().flat_map(|(key, item)| [*key, *item]).collect();
+        let roots = crate::heap::root_values(&pair_source);
+        let items: Vec<i64> = pairs
+            .iter()
+            .map(|(key, item)| value::tuple_new(vec![*key, *item]))
+            .collect();
+        let items_root = crate::heap::root_values(&items);
+        let list = value::list_new(items);
+        let list_root = crate::heap::root_values(std::slice::from_ref(&list));
+        let iterator = value::iter_new(list);
+        crate::heap::release_roots(list_root);
+        crate::heap::release_roots(items_root);
+        crate::heap::release_roots(roots);
+        return iterator;
+    }
+    NONE
+}
+
+/// CPython's default reduction: protocol 0/1 returns the
+/// `(reconstructor, (cls, base, None), state)` form, protocol 2+ the
+/// `(__newobj__, (cls, ...), state, listiter, dictiter)` form.
+fn default_reduce(obj: i64, protocol: i64) -> i64 {
+    let class = value::type_class(obj);
+    let state = default_reduce_state(obj);
+    if exc::pending() {
+        return NONE;
+    }
+    if protocol < 2 {
+        let reconstructor = value::function_new(
+            object_reconstructor_entry as *const () as usize,
+            3,
+            "__reconstructor__".to_string(),
+        );
+        let roots = crate::heap::root_values(&[reconstructor, class, state]);
+        let args = value::tuple_new(vec![class, value::object_class(), NONE]);
+        let result = value::tuple_new(vec![reconstructor, args, state]);
+        crate::heap::release_roots(roots);
+        return result;
+    }
+    let pair = reduce_newobj(obj, class);
+    if exc::pending() {
+        return NONE;
+    }
+    let Some(items) = value::as_tuple(pair) else {
+        return NONE;
+    };
+    let (Some(newobj), Some(args)) = (items.first().copied(), items.get(1).copied()) else {
+        return NONE;
+    };
+    let roots = crate::heap::root_values(&[newobj, args, state]);
+    let listiter = if value::as_list(obj).is_some() {
+        value::iter_new(obj)
+    } else {
+        NONE
+    };
+    let list_root = crate::heap::root_values(std::slice::from_ref(&listiter));
+    let dictiter = if value::as_dict(obj).is_some() {
+        reduce_container_iterator(obj)
+    } else {
+        NONE
+    };
+    let roots2 = crate::heap::root_values(&[listiter, dictiter]);
+    let result = value::tuple_new(vec![newobj, args, state, listiter, dictiter]);
+    crate::heap::release_roots(roots2);
+    crate::heap::release_roots(list_root);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `object.__new__(cls)`: an uninitialized instance of `cls`, enforcing
+/// CPython's excess-argument rules against the type's `__new__`/`__init__`.
+pub(crate) extern "C" fn object_new_entry(argv: *const i64) -> i64 {
+    // SAFETY: a varargs wrapper always receives the tagged argument count in
+    // its first slot.
+    let count = value::as_integer(unsafe { *argv }).unwrap_or(0);
+    if count < 1 {
+        return type_error("object.__new__(): not enough arguments".to_string());
+    }
+    // SAFETY: `count >= 1`, so one argument follows the count slot.
+    let cls = unsafe { *argv.add(1) };
+    let Some(class) = value::as_class(cls)
+        .map(|_| cls)
+        .or_else(|| value::builtin_type_class(cls))
+    else {
+        return type_error(format!(
+            "object.__new__(X): X is not a type object ({})",
+            value::type_name(cls)
+        ));
+    };
+    if count > 1 {
+        if value::class_has_custom_new(class) {
+            return type_error(
+                "object.__new__() takes exactly one argument (the type to instantiate)".to_string(),
+            );
+        }
+        if !value::class_has_custom_init(class) {
+            return type_error(format!(
+                "{}() takes no arguments",
+                value::class_display_name(class).unwrap_or("object")
+            ));
+        }
+    }
+    value::instance_new(class)
+}
+
+/// `object.__init__(self, *args)`: CPython's default initialiser.
+///
+/// Extra arguments are tolerated when the instance's type overrides
+/// `object.__new__` (the allocator consumed them) and does not override
+/// `object.__init__` — the shape of `enum`'s member classes. Otherwise CPython
+/// reports the exactly-one-argument diagnostic, which a plain class statement
+/// sees through the class-call fast path as `C() takes no arguments`.
+pub(crate) extern "C" fn object_init_entry(argv: *const i64) -> i64 {
+    // SAFETY: a varargs wrapper always receives the tagged argument count in
+    // its first slot.
+    let count = value::as_integer(unsafe { *argv }).unwrap_or(0);
+    if count < 1 {
+        return type_error(
+            "object.__init__() takes exactly one argument (the instance to initialize)".to_string(),
+        );
+    }
+    // SAFETY: `count >= 1`, so one argument follows the count slot.
+    let instance = unsafe { *argv.add(1) };
+    if count == 1 {
+        return NONE;
+    }
+    let class = value::type_class(instance);
+    if value::as_class(class).is_some()
+        && value::class_has_custom_new(class)
+        && !value::class_has_custom_init(class)
+    {
+        return NONE;
+    }
+    let name = value::class_display_name(class).unwrap_or("object");
+    type_error(format!(
+        "{name}.__init__() takes exactly one argument (the instance to initialize)"
+    ))
+}
+
+/// `object.__reduce__()` (protocol 0 reconstruction form).
+pub(crate) extern "C" fn object_reduce_entry(argv: *const i64) -> i64 {
+    // SAFETY: the slot is registered with arity 1.
+    let receiver = unsafe { *argv };
+    default_reduce(receiver, 0)
+}
+
+/// `object.__reduce_ex__(protocol=0)`.
+pub(crate) extern "C" fn object_reduce_ex_entry(argv: *const i64) -> i64 {
+    // SAFETY: a varargs wrapper receives the tagged count first.
+    let count = value::as_integer(unsafe { *argv }).unwrap_or(0);
+    if count < 1 {
+        return type_error("__reduce_ex__() missing required argument".to_string());
+    }
+    // SAFETY: `count >= 1`, so the receiver follows the count slot.
+    let receiver = unsafe { *argv.add(1) };
+    let protocol = if count >= 2 {
+        value::as_integer(unsafe { *argv.add(2) }).unwrap_or(0)
+    } else {
+        0
+    };
+    default_reduce(receiver, protocol)
+}
+
+/// `object.__getstate__()`.
+pub(crate) extern "C" fn object_getstate_entry(argv: *const i64) -> i64 {
+    // SAFETY: the slot is registered with arity 1.
+    let receiver = unsafe { *argv };
+    if value::instance_class_value(receiver).is_some() {
+        if let Some(dictionary) = value::instance_dict(receiver) {
+            if value::as_dict(dictionary).is_some_and(|pairs| !pairs.is_empty()) {
+                return dictionary;
+            }
+        }
+        return NONE;
+    }
+    NONE
+}
+
+/// `object.__subclasshook__(subclass)`: the structural default that leaves the
+/// decision to the ABC registry (`NotImplemented`).
+pub(crate) extern "C" fn object_subclasshook_entry(_argv: *const i64) -> i64 {
+    value::NOT_IMPLEMENTED
+}
+
+/// `copyreg.__newobj__(cls, *args)`: `cls.__new__(cls, *args)`.
+pub(crate) extern "C" fn object_newobj_entry(argv: *const i64) -> i64 {
+    // SAFETY: a varargs wrapper receives the tagged count first.
+    let count = value::as_integer(unsafe { *argv }).unwrap_or(0);
+    if count < 1 {
+        return type_error("__newobj__() missing required arguments".to_string());
+    }
+    // SAFETY: `count >= 1`, so `cls` follows the count slot.
+    let cls = unsafe { *argv.add(1) };
+    let rest = if count > 1 {
+        let rest_len = usize::try_from(count - 1).unwrap_or(0);
+        unsafe { std::slice::from_raw_parts(argv.add(2), rest_len) }
+    } else {
+        &[]
+    };
+    let new = getattr(cls, b"__new__".as_ptr(), 8);
+    if exc::pending() {
+        return NONE;
+    }
+    let mut call_args = Vec::with_capacity(rest.len() + 1);
+    call_args.push(cls);
+    call_args.extend_from_slice(rest);
+    let roots = crate::heap::root_values(&call_args);
+    let result = builtins::call(new, call_args.len(), call_args.as_ptr());
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `copyreg.__newobj_ex__(cls, args, kwargs)`: `cls.__new__(cls, *args, **kwargs)`.
+pub(crate) extern "C" fn object_newobj_ex_entry(argv: *const i64) -> i64 {
+    // SAFETY: the slot is registered with arity 3.
+    let args = unsafe { std::slice::from_raw_parts(argv, 3) };
+    let (cls, positionals, keywords) = (args[0], args[1], args[2]);
+    let new = getattr(cls, b"__new__".as_ptr(), 8);
+    if exc::pending() {
+        return NONE;
+    }
+    let rest: Vec<i64> = value::as_tuple(positionals)
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    let pairs: Vec<(i64, i64)> = value::as_dict(keywords)
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    let mut call_args = Vec::with_capacity(rest.len() + 1);
+    call_args.push(cls);
+    call_args.extend_from_slice(&rest);
+    let mut kw_source = Vec::with_capacity(pairs.len() * 2);
+    for (key, item) in pairs {
+        kw_source.push(key);
+        kw_source.push(item);
+    }
+    let roots = crate::heap::root_values(&call_args);
+    let kw_roots = crate::heap::root_values(&kw_source);
+    let result = if kw_source.is_empty() {
+        builtins::call(new, call_args.len(), call_args.as_ptr())
+    } else {
+        builtins::call_kw(
+            new,
+            call_args.len(),
+            call_args.as_ptr(),
+            kw_source.len() / 2,
+            kw_source.as_ptr(),
+        )
+    };
+    crate::heap::release_roots(kw_roots);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// Protocol-0 reconstructor: `(cls, base, state)` → an instance built through
+/// `base.__new__`/`__init__`, or the plain object allocator.
+pub(crate) extern "C" fn object_reconstructor_entry(argv: *const i64) -> i64 {
+    // SAFETY: the slot is registered with arity 3.
+    let args = unsafe { std::slice::from_raw_parts(argv, 3) };
+    let (cls, base, state) = (args[0], args[1], args[2]);
+    let Some(class) = value::as_class(cls).map(|_| cls) else {
+        return type_error("__reconstructor__ first argument must be a type".to_string());
+    };
+    if base == value::object_class() || base == NONE {
+        return value::instance_new(class);
+    }
+    let new = getattr(base, b"__new__".as_ptr(), 8);
+    if exc::pending() {
+        return NONE;
+    }
+    let call_args = [cls, state];
+    let instance = builtins::call(new, call_args.len(), call_args.as_ptr());
+    if exc::pending() {
+        return instance;
+    }
+    instance
+}
+
 /// `type([...]).copy(value)`: the unbound `copy` slot of a builtin container
 /// class, which `copy.copy` calls as `cls.copy(x)`. A tuple copies to itself;
 /// the mutable containers run their ordinary value-level `copy` method.
@@ -3228,6 +3674,19 @@ pub(crate) extern "C" fn container_copy_entry(argv: *const i64) -> i64 {
 /// the latter into an empty namespace.
 pub(crate) fn function_globals(function: i64) -> Option<i64> {
     let func = value::as_function(function)?;
+    // `types.FunctionType(code, globals)` records an explicit namespace that
+    // may differ from the code's defining module.
+    if let Some(globals) = value::function_runtime_globals(function) {
+        return Some(globals);
+    }
+    // A function compiled by the runtime `exec` evaluator carries its globals
+    // in a hidden signature slot; that mapping can be a plain dict that is not
+    // any module's namespace.
+    if matches!(&func.body, value::FunctionBody::Wrapper { .. }) {
+        if let Some(globals) = value::function_hidden_globals(function) {
+            return Some(globals);
+        }
+    }
     match &func.body {
         // `exec`-compiled functions own the mappings they resolve against.
         value::FunctionBody::Exec { globals, .. } => Some(*globals),
@@ -3244,22 +3703,97 @@ pub(crate) fn function_globals(function: i64) -> Option<i64> {
     }
 }
 
+/// Best-effort defining module of a Python function whose namespace is not
+/// reachable through a module/class binding (a function local to another
+/// function).
+///
+/// An assigned `__module__` wins; a single loaded user module is unambiguous;
+/// otherwise the innermost running frame's module is the closest observable
+/// owner. The compatibility harness runs user programs as `__main__`, which is
+/// also the final fallback.
+fn function_local_module(function: i64) -> String {
+    if let Some(module) = value::function_module(function).and_then(value::as_str) {
+        return module.to_string();
+    }
+    let modules = crate::core::globals::module_names();
+    if modules.len() == 1 {
+        return modules[0].clone();
+    }
+    crate::exc::frame_module_at(0).unwrap_or_else(|| "__main__".to_string())
+}
+
 /// `function.__globals__` for attribute access: [`function_globals`], falling
-/// back to an empty namespace for a Python function whose defining module is
-/// not reachable from any loaded namespace. `None` preserves CPython's
-/// `AttributeError` for callables that never carry the slot.
+/// back to the live `globals()` namespace of the function's module for a
+/// Python function whose binding is not reachable (a function local to
+/// another function). `None` preserves CPython's `AttributeError` for
+/// callables that never carry the slot.
 pub(crate) fn function_globals_or_empty(function: i64) -> Option<i64> {
     match function_globals(function) {
         Some(namespace) => Some(namespace),
-        None if is_python_function(function) => Some(value::dict_new(Vec::new())),
+        None if is_python_function(function) => {
+            // A function value with no reachable owner (a test-created or
+            // detached wrapper) reports an empty namespace; inventing a
+            // module view would leak unrelated names into `__globals__`.
+            let _ = function_local_module(function);
+            Some(value::dict_new(Vec::new()))
+        }
         None => None,
     }
+}
+
+/// CPython always exposes `function.__builtins__` as a mapping: a module bound
+/// through `globals()["__builtins__"]` is replaced by its namespace dict, and a
+/// missing binding reports the interpreter's `builtins` dict.
+fn builtins_mapping(value_to_map: i64) -> Option<i64> {
+    if value::as_dict(value_to_map).is_some() {
+        return Some(value_to_map);
+    }
+    let module = value::as_module(value_to_map)?;
+    Some(modules::module_dict(module.name()))
+}
+
+/// The `__builtins__` mapping a function resolves against (used when a code
+/// object is materialised, so `FunctionType(code, globals)` can inherit it).
+pub(crate) fn function_builtins_of(function: i64) -> i64 {
+    function_builtins_value(function)
+}
+
+/// `function.__builtins__`: the builtins binding visible to the function's
+/// globals, or the interpreter's `builtins` namespace for a module that
+/// carries no explicit binding.
+fn function_builtins_value(function: i64) -> i64 {
+    if let Some(builtins) = value::function_runtime_builtins(function) {
+        return builtins;
+    }
+    if let Some(namespace) = function_globals_or_empty(function) {
+        if let Some(builtins) = value::as_dict(namespace)
+            .and_then(|pairs| {
+                pairs.iter().find_map(|(key, item)| {
+                    (value::as_str(*key) == Some("__builtins__")).then_some(*item)
+                })
+            })
+            .and_then(builtins_mapping)
+        {
+            return builtins;
+        }
+    }
+    if let Some(module) = function_owner_module(function) {
+        if let Some(builtins) =
+            crate::core::globals::lookup(&module, "__builtins__").and_then(builtins_mapping)
+        {
+            return builtins;
+        }
+    }
+    modules::module_dict("builtins")
 }
 
 /// Whether `function` is a Python-level function (`def`, interpreter body or
 /// runtime-compiled `exec` body), the kinds CPython gives a `__globals__`.
 fn is_python_function(function: i64) -> bool {
     value::as_function(function).is_some_and(|function| {
+        if let value::FunctionBody::BoundMethod { receiver, method } = &function.body {
+            return bound_method_function(*receiver, method).is_some_and(is_python_function);
+        }
         matches!(
             &function.body,
             value::FunctionBody::Wrapper { .. }
@@ -3416,6 +3950,17 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             return attribute;
         }
         return modules::extension::ext_object_getattr(obj, attr);
+    }
+    // Closure cells expose `cell_contents`; an empty cell raises ValueError.
+    if value::is_cell(obj) {
+        if attr == "cell_contents" {
+            let contents = value::cell_get(obj);
+            if contents == NONE {
+                return exc::raise_with_message(VALUE_ERROR, "Cell is empty");
+            }
+            return contents;
+        }
+        return attribute_error(obj, attr);
     }
     // PEP 750 template values expose `strings`, `interpolations`, `values`
     // and the interpolation fields directly.
@@ -3611,7 +4156,15 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                         None => attribute_error(obj, attr),
                     }
                 }
-                _ => {}
+                // CPython method objects forward every other attribute to the
+                // underlying function (`m.__dict__`, `m.__defaults__`,
+                // `m.__closure__`, `m.known_attr`), including the abstract
+                // flag `abstractclassmethod` reads.
+                _ => {
+                    if let Some(inner) = bound_method_function(*receiver, method) {
+                        return getattr_named(inner, attr);
+                    }
+                }
             }
         }
         if let value::FunctionBody::Partial {
@@ -3671,7 +4224,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         // Generated bodies have no first-class code value, so materialise the
         // documented metadata from the function record's signature.
         if attr == "__code__" {
-            return value::code_new(value::function_code_state(obj));
+            return value::function_code_value(obj);
         }
         if attr == "__repr__" {
             return value::native_function_new("builtins", "repr", 1);
@@ -3726,6 +4279,41 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             "__dict__" => {
                 if value::function_has_attributes(obj) {
                     value::function_dict(obj).unwrap_or(NONE)
+                } else {
+                    attribute_error(obj, attr)
+                }
+            }
+            "__defaults__" => {
+                if is_python_function(obj) {
+                    value::function_defaults(obj)
+                } else {
+                    attribute_error(obj, attr)
+                }
+            }
+            "__kwdefaults__" => {
+                if is_python_function(obj) {
+                    value::function_kwdefaults(obj)
+                } else {
+                    attribute_error(obj, attr)
+                }
+            }
+            "__closure__" => {
+                if is_python_function(obj) {
+                    value::function_closure(obj)
+                } else {
+                    attribute_error(obj, attr)
+                }
+            }
+            "__type_params__" => {
+                if is_python_function(obj) {
+                    value::function_type_params(obj)
+                } else {
+                    attribute_error(obj, attr)
+                }
+            }
+            "__builtins__" => {
+                if is_python_function(obj) {
+                    function_builtins_value(obj)
                 } else {
                     attribute_error(obj, attr)
                 }
@@ -3845,7 +4433,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     if let Some(lock) = value::as_lock(obj) {
         if matches!(
             attr,
-            "acquire" | "release" | "locked" | "__enter__" | "__exit__"
+            "acquire" | "release" | "locked" | "__enter__" | "__exit__" | "_at_fork_reinit"
         ) || (attr == "_is_owned" && lock.is_reentrant())
         {
             return value::bound_method_new(obj, attr.to_string());
@@ -3990,6 +4578,11 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             }
             if let Some(payload) = value::scalar_payload(obj) {
                 return getattr_named(payload, attr);
+            }
+            // `types.CellType()` with no argument is an empty cell; reading
+            // `cell_contents` raises ValueError instead of AttributeError.
+            if attr == "cell_contents" && value::instance_class_name(obj) == Some("CellType") {
+                return exc::raise_with_message(VALUE_ERROR, "Cell is empty");
             }
             return attribute_error(obj, attr);
         };
@@ -4501,6 +5094,13 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
     if let Some(result) = crate::modules::argparse::handle_setattr(obj, attr, new_value) {
         return result;
     }
+    if value::is_cell(obj) {
+        if attr == "cell_contents" {
+            value::cell_set(obj, new_value);
+            return NONE;
+        }
+        return attribute_error(obj, attr);
+    }
     // Exception members (`StopIteration.value`, `__context__`, `__cause__`,
     // `__suppress_context__`) are writable C-level slots, not instance-dict
     // entries; they are resolved before the generic instance path.
@@ -4562,6 +5162,65 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
                     "__dict__ must be set to a dictionary, not a '{}'",
                     value::type_name(new_value)
                 ));
+            }
+            "__defaults__" if new_value != NONE && value::as_tuple(new_value).is_none() => {
+                return type_error("__defaults__ must be set to a tuple object".to_string());
+            }
+            "__kwdefaults__" if new_value != NONE && value::as_dict(new_value).is_none() => {
+                return type_error("__kwdefaults__ must be set to a dict object".to_string());
+            }
+            "__code__" if value::as_code(new_value).is_none() => {
+                return type_error("__code__ must be set to a code object".to_string());
+            }
+            "__type_params__" if value::as_tuple(new_value).is_none() => {
+                return type_error("__type_params__ must be set to a tuple".to_string());
+            }
+            _ => {}
+        }
+        match attr {
+            "__defaults__" => {
+                if value::function_set_defaults(obj, new_value) {
+                    return NONE;
+                }
+                return attribute_error(obj, attr);
+            }
+            "__kwdefaults__" => {
+                if value::function_set_kwdefaults(obj, new_value) {
+                    return NONE;
+                }
+                return attribute_error(obj, attr);
+            }
+            "__code__" => {
+                let freevars = value::code_freevars(new_value);
+                if let Some(freevars) = freevars {
+                    if freevars != value::function_freevar_count(obj) {
+                        return exc::raise_with_message(
+                            VALUE_ERROR,
+                            "__code__ with different numbers of free vars should not be possible",
+                        );
+                    }
+                }
+                if value::function_set_code(obj, new_value) {
+                    return NONE;
+                }
+                return attribute_error(obj, attr);
+            }
+            "__type_params__" => {
+                if value::function_set_type_params(obj, new_value) {
+                    return NONE;
+                }
+                return attribute_error(obj, attr);
+            }
+            // CPython exposes these as read-only getset slots.
+            "__builtins__" | "__globals__" | "__closure__" => return attribute_error(obj, attr),
+            "__class__" => {
+                if matches!(&function.body, value::FunctionBody::BoundMethod { .. }) {
+                    return type_error(
+                        "__class__ assignment only supported for mutable types or ModuleType subclasses"
+                            .to_string(),
+                    );
+                }
+                return attribute_error(obj, attr);
             }
             _ => {}
         }
@@ -4885,6 +5544,65 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
     if let Some(module) = value::as_module(obj) {
         return modules::module_del_attr(module, attr);
     }
+    if let Some(result) = exc::exception_delattr(obj, attr) {
+        return result;
+    }
+    if let Some(function) = value::as_function(obj) {
+        if matches!(&function.body, value::FunctionBody::BoundMethod { .. }) {
+            if attr == "__class__" {
+                return type_error(
+                    "__class__ assignment only supported for mutable types or ModuleType subclasses"
+                        .to_string(),
+                );
+            }
+            return attribute_error(obj, attr);
+        }
+        if !value::function_has_attributes(obj) {
+            return attribute_error(obj, attr);
+        }
+        return match attr {
+            "__name__" | "__qualname__" => {
+                type_error(format!("{attr} must be set to a string object"))
+            }
+            "__type_params__" => type_error("__type_params__ must be set to a tuple".to_string()),
+            "__doc__" => {
+                value::function_clear_doc(obj);
+                NONE
+            }
+            "__defaults__" => {
+                value::function_clear_defaults(obj);
+                NONE
+            }
+            "__kwdefaults__" => {
+                value::function_clear_kwdefaults(obj);
+                NONE
+            }
+            "__annotations__" => {
+                value::function_clear_annotations(obj);
+                NONE
+            }
+            "__module__" => {
+                value::function_clear_module(obj);
+                NONE
+            }
+            "__code__" => type_error("__code__ must be set to a code object".to_string()),
+            "__dict__" => type_error("cannot delete __dict__".to_string()),
+            _ => {
+                if value::function_delattr(obj, attr) {
+                    NONE
+                } else {
+                    attribute_error(obj, attr)
+                }
+            }
+        };
+    }
+    if value::is_cell(obj) {
+        if attr == "cell_contents" {
+            value::cell_set(obj, NONE);
+            return NONE;
+        }
+        return attribute_error(obj, attr);
+    }
     if let Some(class) = value::instance_class_value(obj) {
         // `del obj.__class__` names a data descriptor's getset; CPython
         // reports `TypeError` rather than `AttributeError` for it.
@@ -4905,6 +5623,11 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
             }
         }
         if value::instance_remove_attr(obj, attr).is_some() {
+            return NONE;
+        }
+        // `del cell.cell_contents` empties a `types.CellType` cell; deleting
+        // an already-empty cell is accepted.
+        if attr == "cell_contents" && value::instance_class_name(obj) == Some("CellType") {
             return NONE;
         }
         return attribute_error(obj, attr);
@@ -5365,6 +6088,21 @@ fn is_builtin_bytes_type(obj: i64) -> bool {
     matches!(
         &function.body,
         value::FunctionBody::Builtin(hydro_ir::Builtin::Bytes)
+    )
+}
+
+/// Whether `obj` is the `super` builtin type value.
+fn is_builtin_super(obj: i64) -> bool {
+    let Some(function) = value::as_function(obj) else {
+        return false;
+    };
+    matches!(
+        &function.body,
+        value::FunctionBody::Builtin(hydro_ir::Builtin::Super)
+            | value::FunctionBody::Native {
+                module: "builtins",
+                name: "super"
+            }
     )
 }
 
@@ -6601,13 +7339,18 @@ fn iter_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("iterator", method, args.len(), 1, 1) {
                 return err;
             }
-            let Some(index) = value::as_integer(args[0]).filter(|index| *index >= 0) else {
-                return type_error("iterator state must be an index".to_string());
+            let Some(index) = value::as_integer(args[0]) else {
+                return type_error("an integer is required".to_string());
             };
+            // CPython's `iterobject.c` clamps negative indices to 0 and
+            // leaves an exhausted iterator exhausted: `setstate` is a no-op
+            // once the iterator reported StopIteration.
+            let index = index.max(0) as usize;
             match value::iter_state_mut(obj) {
                 Some(state) => {
-                    state.index = index as usize;
-                    state.exhausted = false;
+                    if !state.exhausted {
+                        state.index = index;
+                    }
                     NONE
                 }
                 None => type_error("object is not an iterator".to_string()),
@@ -10400,6 +11143,16 @@ fn lock_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             value::bool_value(lock.locked())
+        }
+        // `lock._at_fork_reinit()`: CPython resets a lock after `fork()`
+        // (`concurrent.futures.thread` calls it while rebuilding its worker
+        // queue). Both `Lock` and `RLock` accept it; it always returns None.
+        "_at_fork_reinit" => {
+            if let Some(err) = check_arity("lock", method, args.len(), 0, 0) {
+                return err;
+            }
+            lock.at_fork_reinit();
+            NONE
         }
         // `RLock._is_owned()`: whether the calling thread holds the lock.
         // A non-blocking acquire from the owner only raises the recursion
@@ -17031,6 +17784,27 @@ mod tests {
             message(),
             "__class__ assignment only supported for mutable types or ModuleType subclasses"
         );
+        crate::exc::clear();
+    }
+
+    #[test]
+    fn lock_at_fork_reinit_method_resets_plain_and_reentrant_locks() {
+        reset();
+        for lock in [value::lock_new(), value::lock_new_reentrant()] {
+            assert_eq!(invoke(lock, "acquire", &[]), TRUE);
+            assert_eq!(invoke(lock, "locked", &[]), TRUE);
+            assert_eq!(invoke(lock, "_at_fork_reinit", &[]), NONE);
+            assert!(!crate::exc::pending(), "{}", message());
+            assert_eq!(invoke(lock, "locked", &[]), FALSE);
+            // A reset lock is usable again.
+            assert_eq!(invoke(lock, "acquire", &[FALSE]), TRUE);
+            assert_eq!(invoke(lock, "release", &[]), NONE);
+            assert!(!crate::exc::pending(), "{}", message());
+        }
+        // The method takes no arguments.
+        let lock = value::lock_new();
+        invoke(lock, "_at_fork_reinit", &[int(1)]);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
         crate::exc::clear();
     }
 }

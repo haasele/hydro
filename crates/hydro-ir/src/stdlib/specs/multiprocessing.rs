@@ -7,11 +7,20 @@ pub(crate) static MULTIPROCESSING_FUNCTIONS: [FunctionSpec; 11] = [
         kw("Queue", 0, 1, Type::Any, &["maxsize"]),
         kw("Pool", 0, 1, Type::Any, &["processes"]),
         f("cpu_count", 0, 0, Type::Int),
-        f("get_start_method", 0, 0, Type::Str),
+        // `get_start_method(allow_none=False)` / `set_start_method(method,
+        // force=False)`: the package-level start-method selectors. `force`
+        // lets a spawned child replace the method its parent chose.
+        kw("get_start_method", 0, 1, Type::Str, &["allow_none"]),
         // `get_context(method=None)`: the process-start context. Hydro's
         // single-process runtime exposes the module's own factories.
         kw("get_context", 0, 1, Type::Any, &["method"]),
-        f("set_start_method", 1, 1, Type::None),
+        kw(
+            "set_start_method",
+            1,
+            2,
+            Type::None,
+            &["method", "force"],
+        ),
         // `_multiprocessing` descriptor helpers. CPython declares
         // `send(handle, buf)` / `recv(handle, size)` only on Windows, where
         // `multiprocessing.connection.Connection` binds them inside

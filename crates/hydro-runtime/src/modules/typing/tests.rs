@@ -923,9 +923,14 @@ fn type_alias_type_stores_attributes_and_reprs_as_its_name() {
     );
     assert_eq!(value::repr(alias), "Shape");
 
-    // A non-generic alias rejects subscription like CPython.
+    // A non-generic alias rejects subscription like CPython. The lowering
+    // tags its aliases for eager-evaluation recovery, so exercise the
+    // constructor path here.
+    let strict = value::instance_new(class);
+    populate_type_alias(strict, text("Shape"), value, empty, text("__main__"));
+    assert!(!exc::pending(), "{:?}", pending_message());
     let class_int = value::class_new("int".to_string(), NONE, Vec::new());
-    let rejected = crate::core::container::subscript(alias, class_int);
+    let rejected = crate::core::container::subscript(strict, class_int);
     assert_eq!(rejected, NONE);
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     assert_eq!(

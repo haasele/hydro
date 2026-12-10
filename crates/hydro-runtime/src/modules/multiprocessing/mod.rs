@@ -363,22 +363,89 @@ fn multiprocessing_call(function: &str, args: &[i64]) -> i64 {
         "recv" => multiprocessing_recv(args),
         "sem_unlink" => multiprocessing_sem_unlink(args),
         "closesocket" => multiprocessing_closesocket(args),
-        "set_start_method" => {
-            let Some(method) = value::as_str(args[0]) else {
+        "set_start_method" => multiprocessing_set_start_method(args, None),
+        _ => missing_attribute("multiprocessing", function),
+    }
+}
+
+/// `set_start_method(method, force=False)`.
+///
+/// `method=None` with a truthy `force` clears an explicit selection, matching
+/// CPython's `DefaultContext.set_start_method`. The single native context
+/// otherwise accepts `fork` and `spawn`; `force` cannot change what is
+/// available, so it is only consumed by the binder.
+fn multiprocessing_set_start_method(args: &[i64], keywords: Option<&[(String, i64)]>) -> i64 {
+    if let Some((name, _)) = keywords.and_then(|keywords| keywords.first()) {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("set_start_method() got an unexpected keyword argument '{name}'"),
+        );
+    }
+    let method = args.first().copied().unwrap_or(NONE);
+    let force = args.get(1).copied().unwrap_or(NONE);
+    if method == NONE {
+        if force != NONE && value::truthy(force) {
+            process::reset_start_method();
+            return NONE;
+        }
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "set_start_method() argument must be str, not NoneType",
+        );
+    }
+    let Some(method) = value::as_str(method) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "set_start_method() argument must be str, not {}",
+                value::type_name(method)
+            ),
+        );
+    };
+    match process::set_start_method(method) {
+        Ok(()) => NONE,
+        Err(message) => exc::raise_with_message(RUNTIME_ERROR, &message),
+    }
+}
+
+/// Keyword-aware `multiprocessing` dispatch.
+///
+/// The shared binder moves the three start-method selectors' declared
+/// parameters (`allow_none`, `method`, `force`) into positional slots; any
+/// keyword left here is unexpected. Every other call is a positional call
+/// whose declared parameters were already bound.
+fn multiprocessing_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    match function {
+        "get_start_method" => {
+            if let Some((name, _)) = keywords.first() {
                 return exc::raise_with_message(
                     TYPE_ERROR,
-                    &format!(
-                        "set_start_method() argument must be str, not {}",
-                        value::type_name(args[0])
-                    ),
+                    &format!("get_start_method() got an unexpected keyword argument '{name}'"),
                 );
-            };
-            match process::set_start_method(method) {
-                Ok(()) => NONE,
-                Err(message) => exc::raise_with_message(RUNTIME_ERROR, &message),
             }
+            // `allow_none=True` only asks CPython to skip resolving a default
+            // context; Hydro always has one resolved start method.
+            value::str_alloc(process::get_start_method())
         }
-        _ => missing_attribute("multiprocessing", function),
+        "get_context" => {
+            if let Some((name, _)) = keywords.first() {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("get_context() got an unexpected keyword argument '{name}'"),
+                );
+            }
+            module_value_by_name("multiprocessing")
+        }
+        "set_start_method" => multiprocessing_set_start_method(args, Some(keywords)),
+        _ => {
+            if let Some((name, _)) = keywords.first() {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("{function}() got an unexpected keyword argument '{name}'"),
+                );
+            }
+            multiprocessing_call(function, args)
+        }
     }
 }
 
@@ -410,6 +477,7 @@ fn multiprocessing_getattr(module: &str, name: &str) -> Option<i64> {
 
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(multiprocessing_call),
+    call_kw: Some(multiprocessing_call_kw),
     constant_module: Some(multiprocessing_constant),
     getattr_module: Some(multiprocessing_getattr),
     ..ModuleDef::EMPTY

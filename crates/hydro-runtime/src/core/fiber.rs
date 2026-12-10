@@ -369,6 +369,10 @@ pub(crate) struct FiberState {
     /// Exception queued by task cancellation and raised when the fiber next
     /// resumes from a suspension point.
     pub(crate) pending_raise: Option<i64>,
+    /// The entry wrapper announced that its `argv` is this fiber's creation
+    /// buffer; the target prologue clears the buffer once the arguments are in
+    /// frame locals (the wrapper itself cannot clear it before loading).
+    pub(crate) args_pending_release: bool,
     /// Fiber this one is currently awaiting (`NONE` when none). Keeps the
     /// awaited object reachable while the awning fiber is suspended.
     pub(crate) awaiting: i64,
@@ -483,6 +487,7 @@ impl FiberState {
             sent: NONE,
             injected: None,
             pending_raise: None,
+            args_pending_release: false,
             awaiting: NONE,
             scheduled: false,
             owned: false,
@@ -1133,14 +1138,17 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
             AWAIT_DEPTH.with(|cell| cell.set(resume_depth));
         }
         (*ptr).running = false;
-        // The generated trampoline has copied the captures and arguments into
-        // the frame locals by the time the first resume suspends or finishes,
-        // so the creation-time buffer must not keep them alive any longer
-        // (CPython's generator frame holds the argument values, not the
-        // caller's tuple: `test_contextlib.test_nokeepref` observes that with
-        // weak references taken at the first `yield`).
+        // Generated entry wrappers release the creation buffer themselves
+        // (via `note_creation_args`/`finish_creation_args_release`) as soon
+        // as the values are copied into frame locals, so a weak reference
+        // taken at the first `yield` sees the arguments released
+        // (`test_contextlib.test_nokeepref`). This backstop covers entries
+        // that never call the hook (native coroutine entry points, Rust test
+        // bodies): by the time the first resume suspends or finishes their
+        // arguments are no longer needed either.
         if first_start {
             (*ptr).args.clear();
+            (*ptr).args_pending_release = false;
         }
         // The suspension/finish path restored the caller's stack bounds
         // before switching back.
@@ -1520,6 +1528,52 @@ pub(crate) fn is_started(value: i64) -> bool {
     value::as_fiber(value)
         .map(|fiber| fiber.started)
         .unwrap_or(false)
+}
+
+/// Notes that the entry wrapper's `argv` is the running fiber's creation
+/// buffer, so the target prologue may release it.
+///
+/// The wrapper calls this *before* loading the arguments (it cannot clear the
+/// buffer first: `argv` points into it). A nested wrapper call receives a
+/// different buffer and leaves the fiber untouched. The buffer is freed later
+/// by [`finish_creation_args_release`], once the target has copied the values
+/// into frame locals; CPython's generator frame holds the parameter values
+/// only in its locals, so an argument rebound by the body must be collectible
+/// during the first resume (`test_contextlib.test_nokeepref`).
+pub(crate) fn note_creation_args(argv: *const i64) {
+    let Some(ptr) = current_ptr() else {
+        return;
+    };
+    if argv.is_null() {
+        return;
+    }
+    // SAFETY: `CURRENT` names the running fiber; the vector is not borrowed
+    // elsewhere while the wrapper runs (the trampoline's raw pointer is only
+    // read before the entry call).
+    unsafe {
+        if !(*ptr).args.is_empty() && (*ptr).args.as_ptr() == argv {
+            (*ptr).args_pending_release = true;
+        }
+    }
+}
+
+/// Releases the running fiber's creation buffer once the target prologue has
+/// copied the entry arguments into frame locals.
+///
+/// A no-op unless the entry wrapper announced the buffer; the call carries no
+/// argument values, so it cannot force the parameter values to be spilled
+/// where the conservative stack scan would keep them alive.
+pub(crate) fn finish_creation_args_release() {
+    let Some(ptr) = current_ptr() else {
+        return;
+    };
+    // SAFETY: `CURRENT` names the running fiber.
+    unsafe {
+        if (*ptr).args_pending_release {
+            (*ptr).args_pending_release = false;
+            (*ptr).args.clear();
+        }
+    }
 }
 
 /// `generator.send(value)`.
@@ -2467,6 +2521,27 @@ mod tests {
         NONE
     }
 
+    /// Entry that releases the creation buffer and reports whether it was
+    /// cleared before the body suspended.
+    extern "C" fn reports_released_creation_args(argv: *const i64) -> i64 {
+        note_creation_args(argv);
+        // Emulates the target prologue: the values would be in frame locals.
+        finish_creation_args_release();
+        let empty = current_ptr().is_some_and(|ptr| unsafe { (*ptr).args.is_empty() });
+        yield_value(value::encode_int(if empty { 1 } else { 0 }).expect("representable"));
+        NONE
+    }
+
+    /// Entry that targets a foreign buffer: the fiber's own args must remain.
+    extern "C" fn reports_foreign_buffer_ignored(_argv: *const i64) -> i64 {
+        let foreign = int(0);
+        note_creation_args(&foreign as *const i64);
+        finish_creation_args_release();
+        let kept = current_ptr().is_some_and(|ptr| unsafe { (*ptr).args.len() == 1 });
+        yield_value(value::encode_int(if kept { 1 } else { 0 }).expect("representable"));
+        NONE
+    }
+
     #[test]
     fn send_delivers_values_and_reports_stop_iteration() {
         let generator = generator(echoes_sent);
@@ -2500,6 +2575,39 @@ mod tests {
         assert!(!is_started(generator));
         exc::init();
         assert_eq!(send_value(generator, NONE), int(1));
+    }
+
+    #[test]
+    fn first_start_releases_the_creation_argument_buffer() {
+        exc::init();
+        let argument = value::list_new(Vec::new());
+        let generator = value::fiber_generator_new(
+            reports_released_creation_args as *const () as usize,
+            "gen".to_string(),
+            vec![argument],
+        )
+        .expect("generator stack");
+        let raw = value::fiber_raw(generator).expect("fiber");
+        // The buffer must stay alive until the body has copied the values.
+        assert_eq!(unsafe { (*raw).args.len() }, 1);
+
+        assert_eq!(send_value(generator, NONE), int(1));
+        assert!(!exc::pending());
+        // The entry hook ran inside the first resume, before it suspended.
+        assert!(unsafe { (*raw).args.is_empty() });
+    }
+
+    #[test]
+    fn a_foreign_argument_buffer_does_not_release_the_creation_args() {
+        exc::init();
+        let generator = value::fiber_generator_new(
+            reports_foreign_buffer_ignored as *const () as usize,
+            "gen".to_string(),
+            vec![int(7)],
+        )
+        .expect("generator stack");
+        assert_eq!(send_value(generator, NONE), int(1));
+        assert!(!exc::pending());
     }
 
     #[test]

@@ -843,6 +843,32 @@ mod user_sequence_tests {
         assert!(!exc::pending());
     }
 
+    /// CPython's `UserString.__hash__` hashes the backing `str`; the class
+    /// must define it explicitly so `__eq__` does not leave it unhashable.
+    #[test]
+    fn userstring_hashing_follows_the_backing_text() {
+        exc::init();
+        let left = make_string(text("abc"));
+        let right = make_string(text("abc"));
+        let other = make_string(text("abd"));
+        assert!(!exc::pending());
+        let hash = crate::core::builtins::hash(left);
+        assert!(!exc::pending(), "hash(UserString) raised");
+        assert_eq!(hash, smethod(left, "__hash__", &[]));
+        assert_eq!(hash, crate::core::builtins::hash(right));
+        assert_ne!(hash, crate::core::builtins::hash(other));
+        // The class owns a real method, not the implicit `__hash__ = None`.
+        let entry = value::class_lookup(userstring_class(), "__hash__");
+        let Some(value::ClassEntry::Method(_, function)) = entry else {
+            panic!("UserString.__hash__ is not a method");
+        };
+        // An unbound call takes the module dispatcher, which needs the
+        // supplemental spec.
+        let unbound = crate::core::builtins::call(function, 1, [left].as_ptr());
+        assert!(!exc::pending());
+        assert_eq!(unbound, hash);
+    }
+
     #[test]
     fn collections_constant_hook_materialises_every_container_class() {
         exc::init();
@@ -1256,6 +1282,25 @@ mod deque_tests {
             items.push(value::as_integer(item).expect("integer"));
         }
         items
+    }
+
+    /// `in` is the core membership operator: it calls the native
+    /// `__contains__` function value through the module dispatcher, not the
+    /// method binder, so the supplemental spec must resolve it by name.
+    #[test]
+    fn membership_operator_scans_items() {
+        exc::init();
+        let d = deque(&[int(1), int(2)]);
+        assert_eq!(ops::binop(ops::OP_IN, int(1), d), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_IN, int(2), d), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_IN, int(9), d), value::FALSE);
+        assert_eq!(ops::binop(ops::OP_IN, int(1), deque(&[])), value::FALSE);
+        assert!(!exc::pending());
+        assert_eq!(deque_call(DequeOp::Contains, &[d, int(2)]), value::TRUE);
+        // The same module dispatch covers the other slots core code calls
+        // directly rather than through a bound method.
+        assert_eq!(value::as_integer(crate::core::builtins::len(d)), Some(2));
+        assert!(!exc::pending());
     }
 
     #[test]

@@ -504,6 +504,24 @@ fn bitwise(op: u32, a: i64, b: i64) -> i64 {
         OP_BIT_OR => "|",
         _ => "^",
     };
+    // User classes may define the bitwise protocol; the native integer path
+    // must not swallow `WeakSet.__or__ = union`-style operators. A class
+    // alias (`__or__ = union`) is a normal function entry, so the shared
+    // instance dispatch resolves it exactly like an explicitly named method.
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        let (name, reflected) = match op {
+            OP_BIT_AND => ("__and__", "__rand__"),
+            OP_BIT_OR => ("__or__", "__ror__"),
+            _ => ("__xor__", "__rxor__"),
+        };
+        if let Some(result) = instance_dunder_binop(a, b, name, reflected) {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error(symbol, a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_bitwise(op, a, b);
     }
@@ -531,6 +549,20 @@ fn bitwise(op: u32, a: i64, b: i64) -> i64 {
 /// arithmetic shift for arbitrarily large counts.
 fn shift(a: i64, b: i64, left: bool) -> i64 {
     let symbol = if left { "<<" } else { ">>" };
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        let (name, reflected) = if left {
+            ("__lshift__", "__rlshift__")
+        } else {
+            ("__rshift__", "__rrshift__")
+        };
+        if let Some(result) = instance_dunder_binop(a, b, name, reflected) {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error(symbol, a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_shift(a, b, left);
     }
@@ -682,33 +714,81 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
     } else if let Some((start, stop, step)) = value::as_range(right) {
         range_contains(start, stop, step, left)
     } else if value::as_instance(right).is_some() {
-        match instance_method_call(right, "__contains__", &[right, left]) {
-            Some(result) => {
-                if exc::pending() {
-                    return result;
+        // A class `__contains__` decides the membership, even when it is the
+        // `None` sentinel: CPython's `sq_contains` slot then raises instead of
+        // falling back to iteration ("`__contains__ = None` blocks the
+        // fallback").
+        let has_contains = value::instance_class_value(right)
+            .and_then(|class| value::class_lookup(class, "__contains__"))
+            .is_some();
+        if has_contains {
+            match instance_method_call(right, "__contains__", &[right, left]) {
+                Some(result) => {
+                    if exc::pending() {
+                        return result;
+                    }
+                    return value::bool_value(value::truthy(result) != negate);
                 }
-                return value::bool_value(value::truthy(result) != negate);
-            }
-            None => {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!(
-                        "argument of type '{}' is not iterable",
-                        value::type_name_of(right)
-                    ),
-                )
+                None => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("'{}' object is not a container", value::type_name_of(right)),
+                    )
+                }
             }
         }
+        // No `__contains__`: `_PySequence_IterSearch` iterates the object,
+        // which also accepts the legacy `__getitem__` protocol.
+        return match iter_search_contains(right, left) {
+            Some(found) => value::bool_value(found != negate),
+            None => value::NONE,
+        };
     } else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "argument of type '{}' is not iterable",
-                operand_type_name(right)
-            ),
-        );
+        // Non-native containers (iterators, generators, extension objects)
+        // and non-containers: iterate, and report CPython's
+        // "not a container or iterable" when `iter()` rejects the operand.
+        return match iter_search_contains(right, left) {
+            Some(found) => value::bool_value(found != negate),
+            None => value::NONE,
+        };
     };
     value::bool_value(found != negate)
+}
+
+/// `_PySequence_IterSearch(..., PY_ITERSEARCH_CONTAINS)`: walk `haystack` and
+/// compare each item with identity-or-equality (`PyObject_RichCompareBool`).
+///
+/// A `TypeError` from `iter()` means the operand is neither a container nor
+/// iterable; CPython replaces it with its container-specific message. Every
+/// other failure (a user `__iter__`/`__next__` raising, for example)
+/// propagates unchanged. `None` reports a pending exception.
+fn iter_search_contains(haystack: i64, needle: i64) -> Option<bool> {
+    let iterator = crate::iter::iter_new(haystack);
+    if exc::pending() {
+        if exc::pending_tag() == i64::from(TYPE_ERROR) {
+            exc::clear();
+            exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "argument of type '{}' is not a container or iterable",
+                    value::type_name_of(haystack)
+                ),
+            );
+        }
+        return None;
+    }
+    loop {
+        let mut item = value::NONE;
+        if crate::iter::iter_next(iterator, &mut item) == 0 {
+            return if exc::pending() { None } else { Some(false) };
+        }
+        if item == needle || container::equals(item, needle) {
+            return Some(true);
+        }
+        if exc::pending() {
+            return None;
+        }
+    }
 }
 
 /// `needle in range(start, stop, step)` with Python semantics: only integral
@@ -1040,7 +1120,11 @@ fn matmul(a: i64, b: i64, inplace: bool) -> i64 {
         }
     }
     if let Some(result) = instance_dunder_binop(a, b, "__matmul__", "__rmatmul__") {
-        return result;
+        return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+            arithmetic_type_error(if inplace { "@=" } else { "@" }, a, b)
+        } else {
+            result
+        };
     }
     let numeric = |v: i64| value::num_of(v).is_some() || value::is_bigint(v);
     if numeric(a) && numeric(b) {
@@ -1254,6 +1338,18 @@ fn modulo(a: i64, b: i64) -> i64 {
 }
 
 fn pow(a: i64, b: i64) -> i64 {
+    // `**` is a protocol hook first: a user `__pow__` on the left operand,
+    // then `__rpow__` on the right one. Without this the numeric paths below
+    // report `TypeError` for every user class.
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__pow__", "__rpow__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("**", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if let Some(result) = complex_pow(a, b) {
         return result;
     }
@@ -1747,7 +1843,7 @@ fn swapped_comparison(op: u32) -> u32 {
 ///
 /// Also used by [`crate::container::equals`], so a user class defines the
 /// equality of its instances even when they sit inside tuples/lists/dicts.
-pub(crate) fn instance_comparison(op: u32, a: i64, b: i64) -> Option<i64> {
+fn instance_comparison_raw(op: u32, a: i64, b: i64) -> Option<i64> {
     match op {
         OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT | OP_GE => {}
         _ => return None,
@@ -1768,7 +1864,7 @@ pub(crate) fn instance_comparison(op: u32, a: i64, b: i64) -> Option<i64> {
                 return Some(result);
             }
             if result != value::NOT_IMPLEMENTED {
-                return Some(value::bool_value(value::truthy(result)));
+                return Some(result);
             }
         }
     }
@@ -1777,7 +1873,7 @@ pub(crate) fn instance_comparison(op: u32, a: i64, b: i64) -> Option<i64> {
         return Some(result);
     }
     if result != value::NOT_IMPLEMENTED {
-        return Some(value::bool_value(value::truthy(result)));
+        return Some(result);
     }
     if !checked_reverse {
         let result = rich_compare_method(b, a, reflected);
@@ -1785,14 +1881,24 @@ pub(crate) fn instance_comparison(op: u32, a: i64, b: i64) -> Option<i64> {
             return Some(result);
         }
         if result != value::NOT_IMPLEMENTED {
-            return Some(value::bool_value(value::truthy(result)));
+            return Some(result);
         }
     }
     None
 }
 
+/// User-class rich comparison coerced to a Python bool.
+///
+/// Container equality asks `PyObject_RichCompareBool`, which applies
+/// truthiness to the method result; operator dispatch uses
+/// [`instance_comparison_raw`] and must return the method's value unchanged
+/// (`list < Vector` returns the Vector).
+pub(crate) fn instance_comparison(op: u32, a: i64, b: i64) -> Option<i64> {
+    instance_comparison_raw(op, a, b).map(|result| value::bool_value(value::truthy(result)))
+}
+
 fn compare(op: u32, a: i64, b: i64) -> i64 {
-    if let Some(result) = instance_comparison(op, a, b) {
+    if let Some(result) = instance_comparison_raw(op, a, b) {
         return result;
     }
     if needs_bigint(a, b) {
@@ -2079,7 +2185,13 @@ pub(crate) fn unop(op: u32, a: i64) -> i64 {
             }
             unary_type_error("+", a)
         }
-        OP_NOT => value::bool_value(!value::truthy(a)),
+        OP_NOT => {
+            let truth = crate::core::methods::truth_test(a);
+            if exc::pending() {
+                return value::NONE;
+            }
+            value::bool_value(!truth)
+        }
         // `~x == -x - 1`; `as_integer` also accepts `bool`, matching Python.
         OP_INVERT => {
             if let Some(n) = value::as_bigint(a) {
@@ -2824,7 +2936,10 @@ mod tests {
         exc::init();
         assert_eq!(binop(OP_IN, int(1), int(2)), NONE);
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
-        assert_eq!(pending_message(), "argument of type 'int' is not iterable");
+        assert_eq!(
+            pending_message(),
+            "argument of type 'int' is not a container or iterable"
+        );
 
         // None is hashable, so this is a plain lookup and yields False.
         exc::init();
@@ -2969,6 +3084,164 @@ mod tests {
         assert_eq!(
             pending_message(),
             "unsupported operand type(s) for <<: 'int' and 'str'"
+        );
+    }
+
+    extern "C" fn op_returns_41(_argv: *const i64) -> i64 {
+        int(41)
+    }
+
+    extern "C" fn op_returns_42(_argv: *const i64) -> i64 {
+        int(42)
+    }
+
+    extern "C" fn op_returns_43(_argv: *const i64) -> i64 {
+        int(43)
+    }
+
+    extern "C" fn op_returns_44(_argv: *const i64) -> i64 {
+        int(44)
+    }
+
+    extern "C" fn op_returns_45(_argv: *const i64) -> i64 {
+        int(45)
+    }
+
+    extern "C" fn op_returns_46(_argv: *const i64) -> i64 {
+        int(46)
+    }
+
+    extern "C" fn op_returns_47(_argv: *const i64) -> i64 {
+        int(47)
+    }
+
+    extern "C" fn op_returns_not_implemented(_argv: *const i64) -> i64 {
+        value::NOT_IMPLEMENTED
+    }
+
+    fn dunder(name: &str, function: usize) -> (String, i64) {
+        (
+            name.to_string(),
+            value::function_new(function as *const () as usize, 2, name.to_string()),
+        )
+    }
+
+    fn instance_with(entries: Vec<(String, i64)>) -> i64 {
+        value::instance_new(value::class_new("Ops".to_string(), NONE, entries))
+    }
+
+    #[test]
+    fn bitwise_shift_and_pow_dispatch_instance_dunders() {
+        exc::init();
+        let cases = [
+            (
+                OP_BIT_OR,
+                "__or__",
+                op_returns_41 as *const () as usize,
+                41i64,
+            ),
+            (
+                OP_BIT_AND,
+                "__and__",
+                op_returns_42 as *const () as usize,
+                42i64,
+            ),
+            (
+                OP_BIT_XOR,
+                "__xor__",
+                op_returns_43 as *const () as usize,
+                43i64,
+            ),
+            (
+                OP_SHL,
+                "__lshift__",
+                op_returns_44 as *const () as usize,
+                44i64,
+            ),
+            (
+                OP_SHR,
+                "__rshift__",
+                op_returns_45 as *const () as usize,
+                45i64,
+            ),
+            (
+                OP_POW,
+                "__pow__",
+                op_returns_46 as *const () as usize,
+                46i64,
+            ),
+        ];
+        for (op, name, function, expected) in cases {
+            let receiver = instance_with(vec![dunder(name, function)]);
+            assert_eq!(
+                as_int(binop(op, receiver, int(1))),
+                expected,
+                "{name} must dispatch"
+            );
+            assert!(!exc::pending(), "{name} dispatch left an exception");
+        }
+
+        // The reflected form is tried when the left operand is native.
+        let reflected = instance_with(vec![dunder("__ror__", op_returns_47 as *const () as usize)]);
+        assert_eq!(as_int(binop(OP_BIT_OR, int(1), reflected)), 47);
+        let reflected_pow = instance_with(vec![dunder(
+            "__rpow__",
+            op_returns_47 as *const () as usize,
+        )]);
+        assert_eq!(as_int(binop(OP_POW, int(2), reflected_pow)), 47);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn binary_dunders_fall_back_to_type_error_on_not_implemented() {
+        exc::init();
+        let left = instance_with(vec![dunder(
+            "__or__",
+            op_returns_not_implemented as *const () as usize,
+        )]);
+        assert_eq!(binop(OP_BIT_OR, left, int(1)), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "unsupported operand type(s) for |: 'Ops' and 'int'"
+        );
+
+        // Both sides declining ends the protocol with a `TypeError`, not the
+        // `NotImplemented` singleton.
+        exc::init();
+        let right = instance_with(vec![dunder(
+            "__ror__",
+            op_returns_not_implemented as *const () as usize,
+        )]);
+        assert_eq!(binop(OP_BIT_OR, left, right), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "unsupported operand type(s) for |: 'Ops' and 'Ops'"
+        );
+
+        exc::init();
+        let shift = instance_with(vec![dunder(
+            "__lshift__",
+            op_returns_not_implemented as *const () as usize,
+        )]);
+        assert_eq!(binop(OP_SHL, shift, int(1)), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "unsupported operand type(s) for <<: 'Ops' and 'int'"
+        );
+
+        exc::init();
+        let matmul_right = instance_with(vec![dunder(
+            "__rmatmul__",
+            op_returns_not_implemented as *const () as usize,
+        )]);
+        assert_eq!(binop(OP_MATMUL, left, matmul_right), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "unsupported operand type(s) for @: 'Ops' and 'Ops'"
         );
     }
 

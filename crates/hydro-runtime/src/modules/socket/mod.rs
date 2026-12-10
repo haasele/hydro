@@ -1500,7 +1500,10 @@ extern "C" {
 /// `gaierror` fallback.
 #[cfg(unix)]
 fn reverse_lookup(host: &str) -> Option<String> {
-    let addr = *resolve(host, 0, AF_UNSPEC).ok()?.first()?;
+    // CPython's `gethostbyaddr` for a host name resolves in the IPv4 family;
+    // `AF_UNSPEC` may pick a different address per lookup and report a
+    // different PTR name for the same host.
+    let addr = *resolve(host, 0, AF_INET).ok()?.first()?;
     let (storage, length) = raw_sockaddr(addr);
     // `NI_MAXHOST` is 1025 in glibc and 255 in musl; one buffer covers both.
     let mut buffer = [0u8; 1025];
@@ -1545,11 +1548,36 @@ fn reverse_lookup(_host: &str) -> Option<String> {
 /// also treats the `0.0.0.0` wildcard that way). A failed lookup returns the
 /// name unchanged, exactly like CPython's `gaierror` fallback.
 fn getfqdn(name: &str) -> String {
-    let mut host = name.trim().to_string();
+    let host = name.trim().to_string();
     if host.is_empty() || host == "0.0.0.0" {
-        host = gethostname();
+        return local_fqdn();
+    }
+    if host == gethostname() {
+        return local_fqdn();
     }
     reverse_lookup(&host).unwrap_or(host)
+}
+
+/// The local host's fully qualified name, resolved once per thread.
+///
+/// Repeated `getfqdn()` calls for the local host would otherwise issue a
+/// fresh name-service query each time; a multi-homed resolver can return a
+/// different PTR name for the same host, so the answer is cached to keep
+/// `getfqdn()`, `getfqdn('')` and `getfqdn('0.0.0.0')` consistent.
+fn local_fqdn() -> String {
+    thread_local! {
+        static LOCAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+    LOCAL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if let Some(name) = cached.as_ref() {
+            return name.clone();
+        }
+        let host = gethostname();
+        let name = reverse_lookup(&host).unwrap_or(host);
+        *cached = Some(name.clone());
+        name
+    })
 }
 
 fn inet_pton(args: &[i64]) -> i64 {
@@ -2097,6 +2125,15 @@ pub(crate) fn constant(module: &str, name: &str) -> i64 {
         "SO_REUSEADDR" => encode_int(2),
         "SO_REUSEPORT" => encode_int(15),
         "SO_ERROR" => encode_int(4),
+        // Ancillary-data message types for `sendmsg`/`recvmsg`, which the
+        // stdlib's `multiprocessing.reduction` uses to pass file descriptors
+        // over an `AF_UNIX` socket.
+        #[cfg(unix)]
+        "SCM_RIGHTS" => encode_int(libc::SCM_RIGHTS as i64),
+        // Linux's credential-passing type; other Unix platforms either lack
+        // it or expose credentials under a different constant.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        "SCM_CREDENTIALS" => encode_int(libc::SCM_CREDENTIALS as i64),
         "IPPROTO_IP" => encode_int(IPPROTO_IP),
         "IPPROTO_TCP" => encode_int(IPPROTO_TCP),
         "IPPROTO_UDP" => encode_int(IPPROTO_UDP),

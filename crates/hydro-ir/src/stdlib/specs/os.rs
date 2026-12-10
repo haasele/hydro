@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_FUNCTIONS: [FunctionSpec; 89] = [
+pub(crate) static OS_FUNCTIONS: [FunctionSpec; 90] = [
         f("getpid", 0, 0, Type::Int),
         f("getppid", 0, 0, Type::Int),
         f("cpu_count", 0, 0, Type::Int),
@@ -168,6 +168,10 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 89] = [
         // `os.close(fd)` and `os.fstat(fd)`: the latter returns an
         // `os.stat_result`-shaped namespace.
         f("close", 1, 1, Type::None),
+        // `closerange(fd_low, fd_high, /)`: close every descriptor in
+        // `[fd_low, fd_high)`, ignoring `EBADF`. C-level in CPython, so both
+        // parameters are positional-only.
+        f("closerange", 2, 2, Type::None),
         f("fstat", 1, 1, Type::Any),
         // `isatty(fd)`/`read(fd, n)`/`write(fd, data)`: descriptor-level
         // queries and I/O. Every parameter of these C-level functions is
@@ -345,6 +349,19 @@ mod tests {
         assert!(
             listdir.dynamic_keywords,
             "listdir(path=...) is accepted by CPython's Python wrapper"
+        );
+    }
+
+    #[test]
+    fn os_closerange_spec_is_positional_only() {
+        let closerange = function("os", "closerange").expect("os.closerange");
+        assert_eq!(
+            (closerange.min_args, closerange.max_args, closerange.ret),
+            (2, 2, Type::None)
+        );
+        assert!(
+            closerange.params.is_empty(),
+            "os.closerange is a C-level function with positional-only parameters"
         );
     }
 }

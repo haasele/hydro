@@ -273,45 +273,45 @@ fn zip_strict_keyword_forms() {
     let right = list(&[int(3)]);
 
     // Without `strict`, `zip` truncates to the shortest source.
-    let zipped = call(zip, &[left, right]);
+    let zipped = hydro_list_from(call(zip, &[left, right]));
     assert_no_error();
     assert_eq!(len(zipped), 1);
 
     // `strict=True` reports the first source that ended after an earlier one.
-    let _ = call_kw(zip, &[left, right], &[("strict", hydro_true())]);
+    let _ = hydro_list_from(call_kw(zip, &[left, right], &[("strict", hydro_true())]));
     assert_error(VALUE_ERROR, "zip() argument 2 is shorter than argument 1");
 
     // `strict=False` keeps the truncating behaviour.
-    let zipped = call_kw(zip, &[left, right], &[("strict", hydro_false())]);
+    let zipped = hydro_list_from(call_kw(zip, &[left, right], &[("strict", hydro_false())]));
     assert_no_error();
     assert_eq!(len(zipped), 1);
 
     // The flag is evaluated by Python truthiness, not by type.
-    let _ = call_kw(zip, &[left, right], &[("strict", int(1))]);
+    let _ = hydro_list_from(call_kw(zip, &[left, right], &[("strict", int(1))]));
     assert_error(VALUE_ERROR, "zip() argument 2 is shorter than argument 1");
 
     // A later source that still yields is reported as longer.
     let first = list(&[int(1)]);
     let second = list(&[int(2), int(3)]);
-    let _ = call_kw(zip, &[first, second], &[("strict", hydro_true())]);
+    let _ = hydro_list_from(call_kw(zip, &[first, second], &[("strict", hydro_true())]));
     assert_error(VALUE_ERROR, "zip() argument 2 is longer than argument 1");
 
     // Three sources use CPython's plural diagnostics.
     let a = list(&[int(1), int(2), int(3)]);
     let b = list(&[int(4), int(5), int(6)]);
     let c = list(&[int(7), int(8)]);
-    let _ = call_kw(zip, &[a, b, c], &[("strict", hydro_true())]);
+    let _ = hydro_list_from(call_kw(zip, &[a, b, c], &[("strict", hydro_true())]));
     assert_error(
         VALUE_ERROR,
         "zip() argument 3 is shorter than arguments 1-2",
     );
 
     // Equal lengths succeed and keep every row.
-    let even = call_kw(
+    let even = hydro_list_from(call_kw(
         zip,
         &[left, list(&[int(4), int(5)])],
         &[("strict", hydro_true())],
-    );
+    ));
     assert_no_error();
     assert_eq!(len(even), 2);
 
@@ -334,7 +334,7 @@ fn zip_strict_keyword_forms() {
     // The first-class value resolves through the `builtins` module too; a
     // plain positional call keeps the truncating behaviour.
     let module_zip = module_get("builtins", "zip");
-    let zipped = call(module_zip, &[left, right]);
+    let zipped = hydro_list_from(call(module_zip, &[left, right]));
     assert_no_error();
     assert_eq!(len(zipped), 1);
 }
