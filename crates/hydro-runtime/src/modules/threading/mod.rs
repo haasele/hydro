@@ -75,6 +75,10 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
                 NONE => current_thread_daemon(),
                 flag => value::truthy(flag),
             };
+            // The spec also accepts `context=` for CPython signature
+            // compatibility (it lands in `args[5]` when the frontend binds
+            // keywords). Hydro's threads inherit the caller's context, so the
+            // slot is ignored rather than rejected.
             // `kwargs` binds by name and is merged onto the target call:
             // binding it as a partial keeps the native thread's positional
             // argument list and makes `target(*args, **kwargs)` exact.

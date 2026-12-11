@@ -3275,6 +3275,9 @@ fn os_path_relpath(args: &[i64]) -> i64 {
 /// its single `path` parameter has already been moved into the positional
 /// slot by the binder, so any remaining name is unknown.
 fn os_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
+    if function == "structseq.__replace__" {
+        return times_result_replace(args, &keywords);
+    }
     if function == "dup2" {
         let mut inheritable = true;
         if let Some(slot) = args.get(2).copied() {
@@ -4033,6 +4036,291 @@ fn os_rusage_value(usage: &libc::rusage) -> i64 {
             stat_int(i128::from(usage.ru_nivcsw)),
         ],
     )
+}
+
+/// `os.times_result`: the five `times(2)` counters, all exposed as `float`.
+static TIMES_RESULT_LAYOUT: StructSeqLayout = StructSeqLayout {
+    name: "os.times_result",
+    module: "os",
+    type_name: "times_result",
+    sequence: &[
+        "user",
+        "system",
+        "children_user",
+        "children_system",
+        "elapsed",
+    ],
+    unnamed: 0,
+    extras: &[],
+};
+
+/// Cached `os.times_result` class. The class owns its `__init__` binding so
+/// the five values can be passed positionally, and carries the `_fields`
+/// tuple plus the `__replace__` hook `copy.replace` looks up on the class.
+fn times_result_class() -> i64 {
+    const KEY: &str = "os.times_result.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let methods = [
+        ("__init__", "times_result.__init__"),
+        ("__len__", "structseq.__len__"),
+        ("__getitem__", "structseq.__getitem__"),
+        ("__iter__", "structseq.__iter__"),
+        ("__repr__", "structseq.__repr__"),
+        ("__eq__", "structseq.__eq__"),
+        ("__replace__", "structseq.__replace__"),
+    ];
+    let mut entries = Vec::with_capacity(methods.len());
+    let mut values = Vec::with_capacity(methods.len());
+    for (attribute, method) in methods {
+        let function = value::native_function_new("os", method, 2);
+        values.push(function);
+        entries.push((attribute.to_string(), function));
+    }
+    let roots = heap::root_values(&values);
+    let class = value::class_new("times_result".to_string(), NONE, entries);
+    let class_roots = heap::root_values(&[class]);
+    value::class_set_attr(
+        class,
+        "n_fields".to_string(),
+        encode_int(TIMES_RESULT_LAYOUT.n_fields() as i64),
+    );
+    value::class_set_attr(
+        class,
+        "n_sequence_fields".to_string(),
+        encode_int(TIMES_RESULT_LAYOUT.n_sequence() as i64),
+    );
+    value::class_set_attr(
+        class,
+        "n_unnamed_fields".to_string(),
+        encode_int(TIMES_RESULT_LAYOUT.unnamed as i64),
+    );
+    let names: Vec<i64> = TIMES_RESULT_LAYOUT
+        .sequence
+        .iter()
+        .map(|name| value::str_from_bytes(name.as_bytes()))
+        .collect();
+    let fields = value::tuple_new(names);
+    let field_roots = heap::root_values(&[fields]);
+    value::class_set_attr(class, "__match_args__".to_string(), fields);
+    value::class_set_attr(class, "_fields".to_string(), fields);
+    globals::registry_set(KEY, class);
+    heap::release_roots(field_roots);
+    heap::release_roots(class_roots);
+    heap::release_roots(roots);
+    class
+}
+
+/// `os.times()`: process, children and elapsed times in clock ticks.
+#[cfg(unix)]
+fn os_times() -> i64 {
+    let mut usage: libc::tms = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` points at a writable `struct tms`.
+    let elapsed = unsafe { libc::times(&mut usage) };
+    if elapsed == -1 {
+        return os_error_from_io("times", std::io::Error::last_os_error(), None);
+    }
+    let ticks = clock_ticks();
+    let seconds = |clock: libc::clock_t| value::float_new(clock as f64 / ticks);
+    times_result_new(vec![
+        seconds(usage.tms_utime),
+        seconds(usage.tms_stime),
+        seconds(usage.tms_cutime),
+        seconds(usage.tms_cstime),
+        value::float_new(elapsed as f64 / ticks),
+    ])
+}
+
+/// Clock ticks per second (`sysconf(_SC_CLK_TCK)`, falling back to 100).
+#[cfg(unix)]
+fn clock_ticks() -> f64 {
+    // SAFETY: `sysconf` only reads the process configuration.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks > 0 {
+        ticks as f64
+    } else {
+        100.0
+    }
+}
+
+/// Non-Unix `os.times()`: the platform has no `times(2)`, so the counters are
+/// zero and only the shape matches CPython.
+#[cfg(not(unix))]
+fn os_times() -> i64 {
+    times_result_new(vec![value::float_new(0.0); 5])
+}
+
+/// Matches an instance of the `times_result` layout. The shared struct-sequence
+/// engine only resolves the layouts it declares, so its methods need this
+/// fallback for `times_result`.
+fn times_result_layout_for(instance: i64) -> Option<&'static StructSeqLayout> {
+    let class = value::instance_class_value(instance)?;
+    let name = value::class_display_name(class)?;
+    (name == TIMES_RESULT_LAYOUT.type_name).then_some(&TIMES_RESULT_LAYOUT)
+}
+
+/// Builds a `times_result` instance from the full five-slot vector.
+fn times_result_new(values: Vec<i64>) -> i64 {
+    let instance = value::instance_new(times_result_class());
+    let roots = heap::root_values(&[instance]);
+    let _ = store_times_result(instance, values);
+    heap::release_roots(roots);
+    instance
+}
+
+/// `times_result.__init__`: accepts the CPython sequence form and the
+/// five-value positional form.
+fn times_result_init(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "times_result() missing self");
+    };
+    if args.len() == TIMES_RESULT_LAYOUT.n_sequence() + 1 {
+        store_times_result(instance, args[1..].to_vec())
+    } else {
+        structseq_init(&TIMES_RESULT_LAYOUT, args)
+    }
+}
+
+/// Publishes a full `times_result` slot vector on an instance.
+fn store_times_result(instance: i64, values: Vec<i64>) -> i64 {
+    let roots = heap::root_values(&[instance]);
+    let value_roots = heap::root_values(&values);
+    let tuple = value::tuple_new(values.clone());
+    let tuple_roots = heap::root_values(&[tuple]);
+    value::instance_setattr(instance, STRUCTSEQ_VALUES.to_string(), tuple);
+    for (index, name) in TIMES_RESULT_LAYOUT.named_slots() {
+        value::instance_setattr(instance, name.to_string(), values[index]);
+    }
+    heap::release_roots(tuple_roots);
+    heap::release_roots(value_roots);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// Method dispatch for the `times_result` layout (shared `structseq.*` set).
+fn times_result_method_call(function: &str, args: &[i64]) -> Option<i64> {
+    let method = function.strip_prefix("structseq.")?;
+    let instance = args.first().copied()?;
+    let layout = times_result_layout_for(instance)?;
+    Some(match method {
+        "__len__" => encode_int(layout.n_sequence() as i64),
+        "__getitem__" => {
+            let Some(values) = structseq_values(instance) else {
+                return Some(exc::raise_with_message(
+                    TYPE_ERROR,
+                    "descriptor '__getitem__' requires a struct sequence",
+                ));
+            };
+            let Some(&key) = args.get(1) else {
+                return Some(exc::raise_with_message(
+                    TYPE_ERROR,
+                    "__getitem__() missing key",
+                ));
+            };
+            let sequence = value::tuple_new(values[..layout.n_sequence()].to_vec());
+            // Python slices arrive as `slice` instances; the direct container
+            // path has no object protocol, so honour the bounds here.
+            if value::instance_class_value(key) == Some(crate::builtins::slice_class()) {
+                let start = value::instance_attr(key, "start").unwrap_or(NONE);
+                let stop = value::instance_attr(key, "stop").unwrap_or(NONE);
+                let step = value::instance_attr(key, "step").unwrap_or(NONE);
+                let roots = heap::root_values(&[sequence, start, stop, step]);
+                let sliced = container::slice(sequence, start, stop, step);
+                heap::release_roots(roots);
+                return Some(sliced);
+            }
+            container::subscript(sequence, key)
+        }
+        "__iter__" => {
+            let Some(values) = structseq_values(instance) else {
+                return Some(exc::raise_with_message(
+                    TYPE_ERROR,
+                    "descriptor '__iter__' requires a struct sequence",
+                ));
+            };
+            let sequence = value::tuple_new(values[..layout.n_sequence()].to_vec());
+            iter::iter_of(sequence)
+        }
+        "__repr__" => {
+            let Some(values) = structseq_values(instance) else {
+                return Some(exc::raise_with_message(
+                    TYPE_ERROR,
+                    "descriptor '__repr__' requires a struct sequence",
+                ));
+            };
+            let mut text = format!("{}(", layout.name);
+            for (index, name) in layout.sequence.iter().enumerate() {
+                if index > 0 {
+                    text.push_str(", ");
+                }
+                text.push_str(name);
+                text.push('=');
+                text.push_str(&value::to_string(values[index]));
+            }
+            text.push(')');
+            value::str_alloc(text)
+        }
+        "__eq__" => {
+            let Some(left) = args.first().copied().and_then(structseq_values) else {
+                return Some(value::NOT_IMPLEMENTED);
+            };
+            let other = args.get(1).copied().unwrap_or(NONE);
+            let right = if let Some(right) = structseq_values(other) {
+                right
+            } else if let Some(items) = value::as_tuple(other) {
+                items.to_vec()
+            } else if let Some(items) = value::as_list(other) {
+                items.to_vec()
+            } else {
+                return Some(value::NOT_IMPLEMENTED);
+            };
+            if right.len() != layout.n_sequence() {
+                return Some(FALSE);
+            }
+            for index in 0..layout.n_sequence() {
+                let equal = ops::binop(ops::OP_EQ, left[index], right[index]);
+                if exc::pending() {
+                    return Some(NONE);
+                }
+                if !value::truthy(equal) {
+                    return Some(FALSE);
+                }
+            }
+            TRUE
+        }
+        _ => return None,
+    })
+}
+
+/// `structseq.__replace__`: rebuilds the value with named fields replaced.
+fn times_result_replace(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    let Some(instance) = args.first().copied() else {
+        return exc::raise_with_message(TYPE_ERROR, "__replace__() missing self");
+    };
+    let Some(layout) = times_result_layout_for(instance) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "__replace__() is not supported for this struct sequence",
+        );
+    };
+    let Some(mut values) = structseq_values(instance) else {
+        return exc::raise_with_message(TYPE_ERROR, "__replace__() requires a struct sequence");
+    };
+    let mut unknown = Vec::new();
+    for (name, replacement) in keywords {
+        match layout.slot_for(name) {
+            Some(slot) => values[slot] = *replacement,
+            None => unknown.push(name.as_str()),
+        }
+    }
+    if !unknown.is_empty() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("Got unexpected field name(s): {unknown:?}"),
+        );
+    }
+    times_result_new(values)
 }
 
 /// Shared body of `os.wait3(options)` and `os.wait4(pid, options)`.
@@ -4798,6 +5086,15 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
     if let Some(result) = structseq_method_call("os", function, args) {
         return result;
     }
+    if let Some(result) = times_result_method_call(function, args) {
+        return result;
+    }
+    if function == "times_result.__init__" {
+        return times_result_init(args);
+    }
+    if function == "structseq.__replace__" {
+        return times_result_replace(args, &[]);
+    }
     if let Some(method) = function.strip_prefix("popen.") {
         return popen_method(method, args);
     }
@@ -4823,6 +5120,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "getppid" => encode_int(parent_pid()),
         "cpu_count" => encode_int(cpu_count()),
         "process_cpu_count" => encode_int(process_cpu_count()),
+        "times" => os_times(),
         "umask" => os_umask(args),
         "getcwd" => match std::env::current_dir() {
             Ok(path) => value::str_alloc(path.to_string_lossy().into_owned()),
@@ -6540,6 +6838,8 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
             value::str_from_bytes(pathsep.as_bytes())
         }
         "environ" => environ_dict(),
+        // `os.times_result`: the class of the value returned by `os.times()`.
+        "times_result" => times_result_class(),
         // `os.environb`: the raw-bytes environment mapping.
         "environb" => environb_dict(),
         // `os.PathLike` is the abstract base of path objects; Hydro path values
@@ -6610,3 +6910,102 @@ mod specs;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod times_result_tests {
+    use super::*;
+    use crate::modules::helpers::test_support::*;
+
+    #[test]
+    fn times_result_class_exposes_the_five_fields() {
+        exc::init();
+        let class = get("os", "times_result");
+        assert_eq!(value::class_display_name(class), Some("times_result"));
+        for (name, expected) in [
+            ("n_fields", 5),
+            ("n_sequence_fields", 5),
+            ("n_unnamed_fields", 0),
+        ] {
+            assert_eq!(as_int(attribute(class, name)), expected, "{name}");
+        }
+        let fields = attribute(class, "_fields");
+        let names: Vec<&str> = value::as_tuple(fields)
+            .expect("_fields tuple")
+            .iter()
+            .map(|field| value::as_str(*field).expect("field name"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "user",
+                "system",
+                "children_user",
+                "children_system",
+                "elapsed"
+            ]
+        );
+    }
+
+    #[test]
+    fn os_times_returns_the_times_result_value() {
+        exc::init();
+        let result = call("os", "times", &[]);
+        assert!(!exc::pending());
+        assert_eq!(
+            value::class_display_name(value::instance_class_value(result).expect("instance")),
+            Some("times_result")
+        );
+        let values = structseq_values(result).expect("times_result values");
+        assert_eq!(values.len(), 5);
+        for value in &values {
+            assert!(as_float(*value) >= 0.0);
+        }
+        assert_eq!(structseq_field(result, "user"), Some(values[0]));
+        assert_eq!(structseq_field(result, "elapsed"), Some(values[4]));
+        assert_eq!(crate::builtins::len(result), int(5));
+        assert_eq!(
+            as_float(container::subscript(result, int(0))),
+            as_float(values[0])
+        );
+    }
+
+    #[test]
+    fn times_result_constructs_positionally_and_replaces_fields() {
+        exc::init();
+        let class = get("os", "times_result");
+        let values = [1.0, 2.0, 3.0, 4.0, 5.0].map(value::float_new);
+        let instance = call_value(class, &values);
+        assert!(!exc::pending());
+        let stored = structseq_values(instance).expect("constructed times_result");
+        assert_eq!(stored, values.to_vec());
+        assert_eq!(crate::builtins::len(instance), int(5));
+
+        let slice = crate::builtins::slice_new(&[int(1), int(3)]);
+        let window = container::subscript(instance, slice);
+        assert_eq!(value::as_tuple(window).expect("slice tuple"), &values[1..3]);
+
+        let replaced = call_kw(
+            "os",
+            "structseq.__replace__",
+            &[instance],
+            &[("user", value::float_new(9.0))],
+        );
+        assert!(!exc::pending());
+        let replaced_values = structseq_values(replaced).expect("replaced times_result");
+        assert_eq!(as_float(replaced_values[0]), 9.0);
+        assert_eq!(as_float(replaced_values[1]), 2.0);
+
+        exc::init();
+        assert_eq!(
+            call_kw(
+                "os",
+                "structseq.__replace__",
+                &[instance],
+                &[("error", value::float_new(1.0))],
+            ),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert!(message().contains("unexpected field name"));
+    }
+}

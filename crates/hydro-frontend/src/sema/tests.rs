@@ -3860,3 +3860,120 @@ fn range_index_returns_int() {
         "missing argument is diagnosed: {diags:?}"
     );
 }
+
+#[test]
+fn complex_methods_on_literals_resolve() {
+    let source = "a = (1+2j).__getnewargs__()\n\
+                  b = (1+2j).conjugate()\n\
+                  c = (1+2j).__abs__()\n";
+    let program = crate::check_source(source, "test.py").expect("complex methods are known");
+    assert_eq!(assigned_type(&program, 0), Type::Tuple);
+    assert_eq!(assigned_type(&program, 1), Type::Complex);
+    assert_eq!(assigned_type(&program, 2), Type::Float);
+
+    // An unknown method on a complex literal stays a static error.
+    assert_eq!(
+        check_errors("print((1+2j).nope())\n"),
+        vec!["type 'complex' has no method 'nope'"]
+    );
+}
+
+#[test]
+fn int_is_integer_and_round_resolve() {
+    let source = "a = (1).is_integer()\nb = (1).__round__(None)\n";
+    let program = crate::check_source(source, "test.py").expect("int methods are known");
+    assert_eq!(assigned_type(&program, 0), Type::Bool);
+    assert_eq!(assigned_type(&program, 1), Type::Int);
+}
+
+#[test]
+fn dict_update_takes_no_arguments_and_copy_returns_a_dict() {
+    let source = "d = {}\na = d.update()\nb = d.copy()\n";
+    let program = crate::check_source(source, "test.py").expect("update()/copy() typecheck");
+    assert_eq!(assigned_type(&program, 1), Type::None);
+    assert_eq!(assigned_type(&program, 2), Type::Dict);
+    // `update()` is callable without an operand.
+    crate::check_source("d = {}\nd.update()\n", "test.py").expect("update() is optional");
+}
+
+#[test]
+fn bytes_hex_accepts_separator_arguments() {
+    let source = "a = b'ab'.hex('.')\nb = b'ab'.hex('.', 8)\n";
+    let program = crate::check_source(source, "test.py").expect("bytes.hex arguments typecheck");
+    assert_eq!(assigned_type(&program, 0), Type::Str);
+    assert_eq!(assigned_type(&program, 1), Type::Str);
+    assert_eq!(
+        check_errors("b'ab'.hex('.', 8, 1)\n"),
+        vec!["bytes.hex() takes 0 to 2 positional argument(s) (3 given)"]
+    );
+}
+
+#[test]
+fn bytes_tuple_keys_and_item_assignment_defer_for_values() {
+    crate::check_source("m = bytes(1)\nprint(m[()])\n", "test.py")
+        .expect("a bytes-valued receiver defers a tuple key");
+    crate::check_source("m = bytes(1)\nm[0] = 1\n", "test.py")
+        .expect("a bytes-valued receiver defers item assignment");
+
+    // A written-out byte string keeps the static diagnostics.
+    assert_eq!(
+        check_errors("b'ab'[()]\n"),
+        vec!["bytes index must be int, not tuple"]
+    );
+    assert_eq!(
+        check_errors("b'ab'['x']\n"),
+        vec!["bytes index must be int, not str"]
+    );
+    assert_eq!(
+        check_errors("b'ab'[0] = 1\n"),
+        vec!["'bytes' object does not support item assignment"]
+    );
+}
+
+#[test]
+fn ord_accepts_bytes_like_arguments() {
+    let program = crate::check_source("a = ord(b'1')\n", "test.py")
+        .expect("ord accepts a one-byte bytes object");
+    assert_eq!(assigned_type(&program, 0), Type::Int);
+    // Non-str/bytes arguments are still rejected.
+    assert_eq!(
+        check_errors("print(ord(1))\n"),
+        vec!["ord() argument must be str, not int"]
+    );
+}
+
+#[test]
+fn unhashable_values_held_in_locals_defer_to_the_runtime() {
+    for source in [
+        "elem = [1]\ns = {1}\nprint(elem in s)\n",
+        "elem = [1]\ns = {1}\ns.add(elem)\n",
+        "s = {1}\ns.discard(set(range(3)))\n",
+        "key = [1]\nd = {}\nprint(key in d)\n",
+    ] {
+        assert!(check_errors(source).is_empty(), "{source}");
+    }
+
+    // Literal containers keep the static diagnostic.
+    assert_eq!(
+        check_errors("print([1] in {1})\n"),
+        vec!["unhashable type: 'list'"]
+    );
+    assert_eq!(
+        check_errors("s = {1}\ns.add([1])\n"),
+        vec!["unhashable type: 'list'"]
+    );
+    assert_eq!(
+        check_errors("s = {1}\ns.discard({1})\n"),
+        vec!["unhashable type: 'set'"]
+    );
+}
+
+#[test]
+fn concrete_local_reassigned_from_an_inferred_expression_defers() {
+    // `suboffsets = ()` and a later list-valued expression (test_buffer): the
+    // expression is inferred on its own instead of being pinned to the
+    // slot's earlier tuple type.
+    let source = "def f():\n    x = ()\n    x = [1] + [2]\n    return tuple(x)\n";
+    crate::check_source(source, "test.py")
+        .expect("a later list expression must not be pinned to the earlier tuple");
+}

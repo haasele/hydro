@@ -68,6 +68,7 @@ module io
   fn FileIO min=1 max=4 ret=Any params=["file", "mode", "closefd", "opener"] dynamic_keywords=false
   fn BufferedReader min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn BufferedWriter min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
+  fn BufferedRandom min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn TextIOWrapper min=1 max=6 ret=Any params=["buffer", "encoding", "errors", "newline", "line_buffering", "write_through"] dynamic_keywords=false
   fn IncrementalNewlineDecoder min=2 max=3 ret=Any params=["decoder", "translate", "errors"] dynamic_keywords=false
   fn _IOBase min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -100,6 +101,7 @@ module _io
   fn FileIO min=1 max=4 ret=Any params=["file", "mode", "closefd", "opener"] dynamic_keywords=false
   fn BufferedReader min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn BufferedWriter min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
+  fn BufferedRandom min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn TextIOWrapper min=1 max=6 ret=Any params=["buffer", "encoding", "errors", "newline", "line_buffering", "write_through"] dynamic_keywords=false
   fn IncrementalNewlineDecoder min=2 max=3 ret=Any params=["decoder", "translate", "errors"] dynamic_keywords=false
   fn _IOBase min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -123,7 +125,7 @@ module functools
   fn _unwrap_partialmethod min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _singledispatchmethod_get min=1 max=3 ret=Any params=[] dynamic_keywords=false
   fn cached_property min=1 max=1 ret=Any params=["func"] dynamic_keywords=true
-  fn partialmethod min=1 max=18446744073709551615 ret=Any params=["func"] dynamic_keywords=true
+  fn partialmethod min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
   fn singledispatch min=1 max=1 ret=Any params=["func"] dynamic_keywords=true
   fn singledispatchmethod min=1 max=1 ret=Any params=["func"] dynamic_keywords=true
   fn total_ordering min=1 max=1 ret=Any params=["cls"] dynamic_keywords=true
@@ -146,7 +148,7 @@ module _functools
   fn _unwrap_partialmethod min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _singledispatchmethod_get min=1 max=3 ret=Any params=[] dynamic_keywords=false
   fn cached_property min=1 max=1 ret=Any params=["func"] dynamic_keywords=true
-  fn partialmethod min=1 max=18446744073709551615 ret=Any params=["func"] dynamic_keywords=true
+  fn partialmethod min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
   fn singledispatch min=1 max=1 ret=Any params=["func"] dynamic_keywords=true
   fn singledispatchmethod min=1 max=1 ret=Any params=["func"] dynamic_keywords=true
   fn total_ordering min=1 max=1 ret=Any params=["cls"] dynamic_keywords=true
@@ -724,6 +726,7 @@ module builtins
   fn super min=0 max=2 ret=Any params=[] dynamic_keywords=false
   fn reversed min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn __import__ min=1 max=5 ret=Any params=["name", "globals", "locals", "fromlist", "level"] dynamic_keywords=false
+  fn complex min=0 max=2 ret=Any params=[] dynamic_keywords=false
   fn set min=0 max=1 ret=Set params=[] dynamic_keywords=false
   fn range min=1 max=3 ret=Range params=[] dynamic_keywords=false
   fn list min=0 max=1 ret=List params=[] dynamic_keywords=false
@@ -1021,6 +1024,9 @@ module os
   fn geteuid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn getgid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn getegid min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn times min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn structseq.__replace__ min=1 max=1 ret=Any params=[] dynamic_keywords=true
+  fn times_result.__init__ min=1 max=6 ret=Any params=[] dynamic_keywords=false
   fn abort min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn getenvb min=1 max=2 ret=Any params=["name", "default"] dynamic_keywords=false
   fn close min=1 max=1 ret=None params=[] dynamic_keywords=false
@@ -1109,6 +1115,7 @@ module os
   const O_ACCMODE ty=Int
   const O_LARGEFILE ty=Int
   const stat_result ty=Any
+  const times_result ty=Any
   const statvfs_result ty=Any
   const supports_dir_fd ty=Set
   const supports_fd ty=Set
@@ -1623,7 +1630,7 @@ module _thread
   const _local ty=Any
   const TIMEOUT_MAX ty=Float
 module threading
-  fn Thread min=0 max=5 ret=Any params=["target", "args", "name", "daemon", "kwargs"] dynamic_keywords=false
+  fn Thread min=0 max=6 ret=Any params=["target", "args", "name", "daemon", "kwargs", "context"] dynamic_keywords=false
   fn Timer min=2 max=4 ret=Any params=["interval", "function", "args", "kwargs"] dynamic_keywords=false
   fn _timer_init min=1 max=5 ret=None params=["self", "interval", "function", "args", "kwargs"] dynamic_keywords=true
   fn _timer_run min=1 max=1 ret=None params=[] dynamic_keywords=false
@@ -1721,7 +1728,7 @@ module pickle
   fn _Unpickler min=1 max=5 ret=Any params=["file", "fix_imports", "encoding", "errors", "buffers"] dynamic_keywords=false
   fn Unpickler min=1 max=5 ret=Any params=["file", "fix_imports", "encoding", "errors", "buffers"] dynamic_keywords=false
   fn decode_long min=1 max=2 ret=Any params=[] dynamic_keywords=false
-  fn PickleBuffer min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn PickleBuffer min=0 max=1 ret=Any params=[] dynamic_keywords=false
   const DEFAULT_PROTOCOL ty=Int
   const HIGHEST_PROTOCOL ty=Int
   const __all__ ty=List
@@ -2478,8 +2485,8 @@ module unittest
   fn addClassCleanup min=2 max=18446744073709551615 ret=None params=["function"] dynamic_keywords=true
   fn doClassCleanups min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn enterClassContext min=2 max=2 ret=Any params=[] dynamic_keywords=false
-  fn skipIf min=2 max=2 ret=Any params=[] dynamic_keywords=false
-  fn skipUnless min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn skipIf min=2 max=2 ret=Any params=["condition", "reason"] dynamic_keywords=false
+  fn skipUnless min=2 max=2 ret=Any params=["condition", "reason"] dynamic_keywords=false
   fn _skip_apply min=3 max=3 ret=Any params=[] dynamic_keywords=false
   fn _identity min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _three_way_cmp min=2 max=2 ret=Int params=[] dynamic_keywords=false
@@ -5076,6 +5083,9 @@ module posix
   fn geteuid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn getgid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn getegid min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn times min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn structseq.__replace__ min=1 max=1 ret=Any params=[] dynamic_keywords=true
+  fn times_result.__init__ min=1 max=6 ret=Any params=[] dynamic_keywords=false
   fn abort min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn getenvb min=1 max=2 ret=Any params=["name", "default"] dynamic_keywords=false
   fn close min=1 max=1 ret=None params=[] dynamic_keywords=false
@@ -5164,6 +5174,7 @@ module posix
   const O_ACCMODE ty=Int
   const O_LARGEFILE ty=Int
   const stat_result ty=Any
+  const times_result ty=Any
   const statvfs_result ty=Any
   const supports_dir_fd ty=Set
   const supports_fd ty=Set
@@ -5553,7 +5564,7 @@ module _pickle
   fn _Unpickler min=1 max=5 ret=Any params=["file", "fix_imports", "encoding", "errors", "buffers"] dynamic_keywords=false
   fn Unpickler min=1 max=5 ret=Any params=["file", "fix_imports", "encoding", "errors", "buffers"] dynamic_keywords=false
   fn decode_long min=1 max=2 ret=Any params=[] dynamic_keywords=false
-  fn PickleBuffer min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn PickleBuffer min=0 max=1 ret=Any params=[] dynamic_keywords=false
   const DEFAULT_PROTOCOL ty=Int
   const HIGHEST_PROTOCOL ty=Int
   const __all__ ty=List

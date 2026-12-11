@@ -41,6 +41,9 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
     if let Some(method) = function.strip_prefix("BytesIO.") {
         return bytes_io_method(method, args);
     }
+    if let Some(method) = function.strip_prefix("BufferedRandom.") {
+        return buffered_random_method(method, args);
+    }
     if let Some(method) = function.strip_prefix("TextIOWrapper.") {
         return text_io_wrapper_method(method, args);
     }
@@ -56,6 +59,7 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
         "FileIO" => file_io_new(args),
         "BufferedReader" => buffered_reader_new(args),
         "BufferedWriter" => buffered_writer_new(args),
+        "BufferedRandom" => buffered_random_new(args),
         "text_encoding" => io_text_encoding(args),
         "open_code" => io_open_code(args),
         _ => missing_attribute("io", function),
@@ -94,6 +98,7 @@ fn io_all_list() -> i64 {
         "BufferedIOBase",
         "BufferedWriter",
         "BufferedReader",
+        "BufferedRandom",
         "FileIO",
         "IncrementalNewlineDecoder",
         "IOBase",
@@ -693,6 +698,7 @@ pub(crate) fn io_file_class(class: value::FileClass) -> i64 {
             io_base_class("BufferedIOBase"),
             Vec::new(),
         ),
+        value::FileClass::BufferedRandom => buffered_random_class(),
         value::FileClass::TextIOWrapper => text_io_wrapper_class(),
     }
 }
@@ -1857,6 +1863,160 @@ fn buffered_writer_new(args: &[i64]) -> i64 {
     }
 }
 
+/// The cached `io.BufferedRandom` class.
+///
+/// A `BytesIO` raw stream has no native file body to share, so the constructor
+/// wraps it in an instance of this class and forwards the binary buffer
+/// methods to the raw stream. A native file object is instead exposed as a
+/// second [`value::FileClass::BufferedRandom`] view, like the other buffered
+/// wrappers.
+fn buffered_random_class() -> i64 {
+    let native = |name: &'static str, arity: usize| value::native_function_new("io", name, arity);
+    in_memory_class(
+        "BufferedRandom",
+        io_base_class("BufferedIOBase"),
+        vec![
+            ("read".to_string(), native("BufferedRandom.read", 2)),
+            ("readline".to_string(), native("BufferedRandom.readline", 2)),
+            ("write".to_string(), native("BufferedRandom.write", 2)),
+            ("seek".to_string(), native("BufferedRandom.seek", 3)),
+            ("tell".to_string(), native("BufferedRandom.tell", 1)),
+            ("truncate".to_string(), native("BufferedRandom.truncate", 2)),
+            ("flush".to_string(), native("BufferedRandom.flush", 1)),
+            ("close".to_string(), native("BufferedRandom.close", 1)),
+            ("readable".to_string(), native("BufferedRandom.readable", 1)),
+            ("writable".to_string(), native("BufferedRandom.writable", 1)),
+            ("seekable".to_string(), native("BufferedRandom.seekable", 1)),
+            (
+                "__enter__".to_string(),
+                native("BufferedRandom.__enter__", 1),
+            ),
+            (
+                "__exit__".to_string(),
+                native("BufferedRandom.__exit__", 4),
+            ),
+        ],
+    )
+}
+
+/// Closes a `BufferedRandom` instance and the raw stream it wraps.
+fn buffered_random_close(instance: i64) -> i64 {
+    if let Some(raw) = value::instance_attr(instance, "raw") {
+        bytes_io_method("close", &[raw]);
+    }
+    io_store(instance, IO_CLOSED, TRUE);
+    NONE
+}
+
+/// Dispatches `io.BufferedRandom.<method>`; the receiver is `args[0]`.
+fn buffered_random_method(method: &str, args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("BufferedRandom.{method}() missing self"),
+        );
+    };
+    match method {
+        "__enter__" => return io_enter(instance),
+        "__exit__" => {
+            buffered_random_close(instance);
+            return FALSE;
+        }
+        "close" => return buffered_random_close(instance),
+        _ => {}
+    }
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    let Some(raw) = value::instance_attr(instance, "raw") else {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    };
+    if method == "truncate" {
+        let requested = match args.get(1).copied() {
+            None | Some(NONE) => i64::try_from(io_pos(raw)).unwrap_or(i64::MAX),
+            Some(argument) => match io_size_arg(argument) {
+                Ok(size) => size,
+                Err(error) => return error,
+            },
+        };
+        if requested < 0 {
+            return exc::raise_with_message(
+                VALUE_ERROR,
+                &format!("negative size value {requested}"),
+            );
+        }
+        let mut data: Vec<u8> = value::as_bytes(io_data(raw)).unwrap_or(&[]).to_vec();
+        let size = usize::try_from(requested).unwrap_or(usize::MAX);
+        if data.len() > size {
+            data.truncate(size);
+        }
+        io_store(raw, IO_DATA, value::bytes_new(data));
+        return ops::int_result(requested);
+    }
+    let mut forwarded = Vec::with_capacity(args.len());
+    forwarded.push(raw);
+    forwarded.extend_from_slice(&args[1..]);
+    bytes_io_method(method, &forwarded)
+}
+
+/// `io.BufferedRandom(raw, buffer_size=DEFAULT_BUFFER_SIZE)`.
+///
+/// The raw stream must be a binary file object opened for both reading and
+/// writing; a `BytesIO` is wrapped in the native class, a native file object
+/// becomes a second view with the `BufferedRandom` class.
+fn buffered_random_new(args: &[i64]) -> i64 {
+    let Some(&raw) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BufferedRandom() missing required argument 'raw'",
+        );
+    };
+    if let Some(stream) = bytes_io_instance(raw) {
+        if let Err(raised) = buffered_size_arg(args, "BufferedRandom") {
+            return raised;
+        }
+        let instance = value::instance_new(buffered_random_class());
+        let roots = heap::root_values(&[instance]);
+        io_store(instance, "raw", stream);
+        io_store(instance, IO_CLOSED, FALSE);
+        heap::release_roots(roots);
+        return instance;
+    }
+    let Some(file) = value::as_file(raw) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "BufferedRandom() raw must be a binary file object, not {}",
+                value::type_name_of(raw)
+            ),
+        );
+    };
+    if !file.binary() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BufferedRandom() raw must be a binary file object",
+        );
+    }
+    if file.closed() {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    }
+    if !file.is_read_write() {
+        let message = if file.mode() == 'r' {
+            "underlying stream is not writable"
+        } else {
+            "underlying stream is not readable"
+        };
+        return exc::raise_with_message(VALUE_ERROR, message);
+    }
+    if let Err(raised) = buffered_size_arg(args, "BufferedRandom") {
+        return raised;
+    }
+    match value::file_wrap(raw, value::FileClass::BufferedRandom) {
+        Some(wrapped) => wrapped,
+        None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
+    }
+}
+
 /// Decodes raw buffer bytes through the `codecs` dispatcher so the wrapper's
 /// declared encoding and its `errors` handler (`strict`/`ignore`/`replace`
 /// and the registered handlers) are the ones `codecs` already implements.
@@ -2980,6 +3140,7 @@ fn io_getattr(module: &str, name: &str) -> Option<i64> {
             "_FileIO" => return Some(io_file_class(value::FileClass::FileIO)),
             "_BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
             "_BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
+            "_BufferedRandom" => return Some(io_file_class(value::FileClass::BufferedRandom)),
             _ => {}
         }
     }
@@ -2996,6 +3157,7 @@ fn io_getattr(module: &str, name: &str) -> Option<i64> {
             "FileIO" => return Some(io_file_class(value::FileClass::FileIO)),
             "BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
             "BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
+            "BufferedRandom" => return Some(io_file_class(value::FileClass::BufferedRandom)),
             // `Lib/io.py`'s simple blocking-I/O ABCs; pure Python, so `_io`
             // does not expose them.
             "Reader" if module == "io" => return Some(io_protocol_class("Reader")),

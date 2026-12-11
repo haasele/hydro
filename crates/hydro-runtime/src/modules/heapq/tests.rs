@@ -180,3 +180,48 @@ fn errors_do_not_panic() {
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     exc::clear();
 }
+
+#[test]
+fn merge_reads_each_sources_own_keys() {
+    exc::init();
+    // Three streams of different lengths with equal integer keys. The old
+    // comparison read the incumbent's position from the candidate's key list,
+    // running past its end and comparing an int with the `None` fallback.
+    let long = list(&[int(0), int(0), int(0), int(0), int(0)]);
+    let short_a = list(&[int(0)]);
+    let short_b = list(&[int(0)]);
+    let merged = call("merge", &[long, short_a, short_b]);
+    assert!(!exc::pending(), "merge raised: {}", value::to_string(exc::pending_value()));
+    let merged = numbers(merged);
+    assert_eq!(merged, vec![0; 7]);
+
+    // Equal keys keep input order (stability): all of the first stream's ties
+    // are emitted before the second stream's.
+    let first = list(&[int(1), int(3)]);
+    let second = list(&[int(1), int(2)]);
+    let merged = call("merge", &[first, second]);
+    assert!(!exc::pending(), "merge raised: {}", value::to_string(exc::pending_value()));
+    assert_eq!(numbers(merged), vec![1, 1, 2, 3]);
+}
+
+#[test]
+fn heap_operations_read_the_live_list() {
+    exc::init();
+    let heap_value = list(&[int(3), int(1), int(2), int(4)]);
+    assert_eq!(call("heapify", &[heap_value]), NONE);
+    assert!(!exc::pending());
+    let heap = HeapList { value: heap_value };
+    // A user comparison may clear the list mid-sift; CPython's Python heap
+    // then fails its next indexed access. The sift helpers must observe the
+    // live length rather than a snapshot.
+    value::list_items_mut(heap_value).unwrap().clear();
+    assert!(sift_down(&heap, 0, 1, HeapKind::Min).is_err());
+    assert_eq!(exc::pending_tag(), INDEX_ERROR as i64);
+    exc::clear();
+    assert!(heap.get(0).is_err());
+    assert_eq!(exc::pending_tag(), INDEX_ERROR as i64);
+    exc::clear();
+    // The same guard rejects an out-of-range write after a shrink.
+    assert!(heap.set(0, int(1)).is_err());
+    assert_eq!(exc::pending_tag(), INDEX_ERROR as i64);
+}

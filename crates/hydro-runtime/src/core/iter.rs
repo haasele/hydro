@@ -1,7 +1,8 @@
 //! Runtime iterators for `for ... in` over lists, strings, dicts, tuples,
 //! sets, ranges, text files, standard streams and `csv.reader` snapshots
 //! (ARCHITECTURE §3.2), plus the callable iterator built by
-//! `iter(callable, sentinel)`.
+//! `iter(callable, sentinel)` and the `__getitem__` sequence protocol used by
+//! classes that define neither `__iter__` nor `__next__`.
 //!
 //! Container iterators are index-based: the target is not copied, so mutations
 //! made during the loop are observed. Iterating a string yields one-character
@@ -14,7 +15,7 @@
 //! iterator invokes its zero-argument callable once per step and stops as
 //! soon as the result equals the sentinel (`==`).
 
-use crate::exc::{self, TYPE_ERROR};
+use crate::exc::{self, INDEX_ERROR, TYPE_ERROR};
 use crate::value;
 use std::io::BufRead;
 
@@ -131,6 +132,14 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
     }
     if let Some(values) = value::namedtuple_values(obj) {
         return value::iter_new(value::list_new(values));
+    }
+    // Python's sequence protocol: a type with `__getitem__` is iterable even
+    // without `__iter__`. The iterator calls `obj[0]`, `obj[1]`, ... until
+    // `IndexError` (Python 2-style iteration; test_hash's `DefaultIterSeq`).
+    if let Some(instance) = value::as_instance(obj) {
+        if sequence_getitem(instance.class).is_some() {
+            return value::iter_new(obj);
+        }
     }
     let generator = value::as_fiber(obj)
         .map(|fiber| fiber.kind == crate::fiber::FiberKind::Generator)
@@ -294,6 +303,56 @@ fn instance_next(obj: i64) -> Option<InstanceStep> {
     Some(InstanceStep::Item(item))
 }
 
+/// The callable bound to `class.__getitem__`, if the type supplies Python's
+/// sequence-protocol slot.
+fn sequence_getitem(class: i64) -> Option<i64> {
+    match value::class_lookup(class, "__getitem__")? {
+        value::ClassEntry::Method(hydro_ir::MethodKind::Normal, function) => Some(function),
+        // A runtime class assignment (`C.__getitem__ = fn`) binds like a
+        // class-body function, exactly as for `__next__` above.
+        value::ClassEntry::Attr(function) if value::as_function(function).is_some() => {
+            Some(function)
+        }
+        _ => None,
+    }
+}
+
+/// One step of the sequence protocol: `obj.__getitem__(index)`.
+///
+/// Older-style iterables implement neither `__iter__` nor `__next__` and are
+/// walked with `0, 1, ...` until `__getitem__` raises `IndexError` (which ends
+/// iteration). Any other exception propagates. Returns `None` when `obj` is not
+/// an instance or its type supplies no callable `__getitem__`.
+fn instance_getitem(obj: i64, index: usize) -> Option<InstanceStep> {
+    let class = value::as_instance(obj)?.class;
+    let function = sequence_getitem(class)?;
+    let position = crate::ops::int_result(index as i64);
+    let item = if !value::function_signature(function).is_empty()
+        && value::function_full_entry(function) != 0
+    {
+        crate::core::methods::call_user_method(
+            obj,
+            class,
+            hydro_ir::MethodKind::Normal,
+            function,
+            "__getitem__",
+            &[position],
+            &[],
+        )
+    } else {
+        let arguments = [obj, position];
+        crate::core::builtins::call(function, 2, arguments.as_ptr())
+    };
+    if exc::pending() {
+        return Some(if exc::pending_tag() == INDEX_ERROR as i64 {
+            InstanceStep::Exhausted
+        } else {
+            InstanceStep::Failed
+        });
+    }
+    Some(InstanceStep::Item(item))
+}
+
 /// `next(obj[, default])`: advances an iterator or generator by one step.
 ///
 /// Returns the element. At the end, raises `StopIteration` when no default was
@@ -418,6 +477,32 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     };
 
     let target = state.target;
+    // Snapshot copies first so the mutation checks (which borrow the target)
+    // do not conflict with the `state` borrow. `dict_len == usize::MAX` marks
+    // a target that is not a dict-like; only those iterators are checked.
+    let dict_len = state.dict_len;
+    let dict_epoch = state.dict_epoch;
+    if dict_len != usize::MAX {
+        match crate::core::container::dict_like_len(target) {
+            Some(len) if len != dict_len => {
+                exc::raise_with_message(
+                    exc::RUNTIME_ERROR,
+                    "dictionary changed size during iteration",
+                );
+                state.exhausted = true;
+                return 0;
+            }
+            _ => {}
+        }
+        if dict_epoch != 0 && crate::core::container::dict_like_epoch(target) != Some(dict_epoch) {
+            exc::raise_with_message(
+                exc::RUNTIME_ERROR,
+                "dictionary keys changed during iteration",
+            );
+            state.exhausted = true;
+            return 0;
+        }
+    }
     // Read from the target before updating the index so a failed step never
     // advances the iterator. Files and CSV readers keep their own cursor in
     // the target; that cursor advances with each yielded line/row.
@@ -514,8 +599,28 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
         crate::csv::reader_item(target)
     } else if value::as_instance(target).is_some() {
         // A wrapper around a user iterator delegates to its `__next__`, with
-        // the same exhaustion/exception rules as the direct instance path.
-        let Some(step) = instance_next(target) else {
+        // the same exhaustion/exception rules as the direct instance path. A
+        // type without `__next__` but with `__getitem__` follows Python's
+        // sequence protocol instead, stepping `target[index]` until
+        // `IndexError`.
+        // `__next__`/`__getitem__` run user code, so read the position
+        // first and hold no iterator borrow across the call.
+        let index = state.index;
+        if let Some(step) = instance_next(target) {
+            return match step {
+                InstanceStep::Item(item) => {
+                    // SAFETY: the caller supplied a writable `i64` slot.
+                    unsafe { *out = item };
+                    1
+                }
+                InstanceStep::Exhausted => {
+                    exc::clear();
+                    0
+                }
+                InstanceStep::Failed => 0,
+            };
+        }
+        let Some(step) = instance_getitem(target, index) else {
             exc::raise_with_message(
                 TYPE_ERROR,
                 &format!("'{}' object is not iterable", value::type_name(target)),
@@ -524,6 +629,11 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
         };
         return match step {
             InstanceStep::Item(item) => {
+                // `__getitem__` runs user code, so no iterator borrow is held
+                // across it; reacquire the state only to advance the index.
+                if let Some(state) = value::iter_state_mut(iter) {
+                    state.index = index + 1;
+                }
                 // SAFETY: the caller supplied a writable `i64` slot.
                 unsafe { *out = item };
                 1
@@ -831,6 +941,63 @@ mod tests {
         // The generator is accepted directly by `next`, without a wrapper.
         assert_eq!(value::type_name(gen), "generator");
         assert_eq!(next_value(gen, value::NONE, false), int(1));
+    }
+
+    static GETITEM_INDICES: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+
+    /// `seq[index]` for `0 <= index < 3`, `IndexError` beyond (the shape of
+    /// test_hash's `DefaultIterSeq`, which defines only `__len__` and
+    /// `__getitem__`).
+    extern "C" fn sequence_getitem_entry(argv: *const i64) -> i64 {
+        // SAFETY: slot 1 is the already-evaluated index argument. No panics:
+        // an unexpected argument or poisoned log is ignored instead of
+        // unwinding across `extern "C"`.
+        let index = value::as_integer(unsafe { *argv.add(1) }).unwrap_or(-1);
+        if let Ok(mut log) = GETITEM_INDICES.lock() {
+            log.push(index);
+        }
+        if index < 3 {
+            int(index * 10)
+        } else {
+            exc::raise_with_message(INDEX_ERROR, "sequence index out of range")
+        }
+    }
+
+    #[test]
+    fn sequence_protocol_iterates_getitem_until_index_error() {
+        exc::init();
+        GETITEM_INDICES.lock().expect("index log").clear();
+        let class = value::class_new(
+            "DefaultIterSeq".to_string(),
+            value::NONE,
+            vec![(
+                "__getitem__".to_string(),
+                value::function_new(
+                    sequence_getitem_entry as *const () as usize,
+                    2,
+                    "__getitem__".to_string(),
+                ),
+            )],
+        );
+        let instance = value::instance_new(class);
+
+        // A `__getitem__`-only type is iterable and `iter()` produces a
+        // distinct iterator that walks `0, 1, 2, ...`.
+        assert!(is_iterable(instance));
+        let iterator = iter_of(instance);
+        assert_ne!(iterator, instance);
+        assert_eq!(value::type_name(iterator), "iterator");
+        assert_eq!(take_all(iterator), vec![int(0), int(10), int(20)]);
+        assert!(!exc::pending());
+        assert_eq!(
+            *GETITEM_INDICES.lock().expect("index log"),
+            vec![0, 1, 2, 3]
+        );
+
+        // The iterator is exhausted after `IndexError` and stays exhausted.
+        let mut out = int(-1);
+        assert_eq!(iter_next(iterator, &mut out), 0);
+        assert!(!exc::pending());
     }
 
     #[test]

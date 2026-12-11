@@ -36,6 +36,36 @@ fn render_args(argv: &[i64]) -> String {
     out
 }
 
+/// A program rebinding of `sys.stdout` (`contextlib.redirect_stdout` and
+/// friends), which `print` must route through exactly like CPython.
+///
+/// `None` means the module still exposes the native stream, so the fast
+/// descriptor write path is used.
+fn redirected_stdout() -> Option<i64> {
+    crate::core::globals::attribute_override("sys", "stdout")
+}
+
+/// Writes `text` through a rebound `sys.stdout` object's `write` method and
+/// optionally flushes it.
+fn write_redirected_stdout(stream: i64, text: &str, flush: bool) -> i64 {
+    let written = value::str_alloc(text.to_string());
+    let arguments = [written];
+    let _ = crate::core::methods::call(
+        stream,
+        b"write".as_ptr(),
+        5,
+        arguments.len(),
+        arguments.as_ptr(),
+    );
+    if exc::pending() {
+        return NONE;
+    }
+    if flush {
+        let _ = crate::core::methods::call(stream, b"flush".as_ptr(), 5, 0, std::ptr::null());
+    }
+    NONE
+}
+
 /// `print(*argv)`: space-separated `str()` output plus a newline, flushed.
 /// Returns `None`.
 pub(crate) fn print(argc: usize, argv: *const i64) -> i64 {
@@ -47,6 +77,9 @@ pub(crate) fn print(argc: usize, argv: *const i64) -> i64 {
     };
     let mut text = render_args(args);
     text.push('\n');
+    if let Some(stream) = redirected_stdout() {
+        return write_redirected_stdout(stream, &text, true);
+    }
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
     let _ = stdout.write_all(text.as_bytes());
@@ -118,6 +151,12 @@ pub(crate) fn print_with_keywords(
     }
     text.push_str(&end);
     if file == NONE {
+        if let Some(stream) = redirected_stdout() {
+            // `print(..., end=...)` keeps CPython's implicit flush only for
+            // interactive streams; the fast path below always flushes, so the
+            // redirected path does the same for compatibility.
+            return write_redirected_stdout(stream, &text, true);
+        }
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
         let _ = stdout.write_all(text.as_bytes());
@@ -346,6 +385,21 @@ pub(crate) fn ord_value(v: i64) -> i64 {
     // Code-point view: lone surrogates are stored as mirror scalars, so the
     // raw UTF-8 view would report the wrong length/value for them.
     let Some(codes) = value::as_str_codes(v) else {
+        // CPython 3.14 accepts a bytes-like of length 1 as well
+        // (`ord(b'1') == 49`); the length error uses the "string of length N"
+        // wording, while every other type keeps the generic message.
+        if let Some(bytes) = value::as_bytes(v) {
+            return match bytes {
+                [byte] => ops::int_result(*byte as i64),
+                _ => exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "ord() expected a character, but string of length {} found",
+                        bytes.len()
+                    ),
+                ),
+            };
+        }
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -730,6 +784,16 @@ pub(crate) fn abs(v: i64) -> i64 {
     }
     if let Some(f) = value::as_float(v) {
         return value::float_new(f.abs());
+    }
+    if let Some((real, imag)) = complex_components(v) {
+        return value::float_new(real.hypot(imag));
+    }
+    // `abs(obj)` runs the instance `__abs__` slot before reporting the
+    // operand type, exactly like CPython's `PyNumber_Absolute`.
+    if value::as_instance(v).is_some() {
+        if let Some(result) = crate::core::ops::instance_method_call(v, "__abs__", &[v]) {
+            return result;
+        }
     }
     exc::raise_with_message(
         TYPE_ERROR,
@@ -2089,6 +2153,16 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
             crate::host::call_slots(*token, captures, args, func.flags, &func.name)
         }
         FunctionBody::Native { module, name } => {
+            // A native class method synthesized with signature metadata and a
+            // full-entry trampoline (`collections.deque.__len__`, argparse
+            // parser methods) is called directly here when the incoming
+            // positional layout already matches its declared slots. The
+            // trampoline ABI receives exactly `signature.len()` values.
+            if !func.signature.is_empty() && func.full_entry != 0 && argc == func.signature.len() {
+                let trampoline: extern "C" fn(*const i64) -> i64 =
+                    unsafe { std::mem::transmute(func.full_entry) };
+                return trampoline(argv);
+            }
             // `object.__str__` and `object.__repr__` are universal defaults
             // whose native bodies call the generic renderers. Invoked on an
             // instance (directly, or through `x.__str__()`), dispatching them
@@ -3413,6 +3487,64 @@ pub(crate) fn call_kw(
             };
             let ndigits = slots[1].unwrap_or(NONE);
             return round_value(number, ndigits);
+        }
+        // `memoryview(object)`: the single parameter is named `object`, so it
+        // may be passed by keyword. Any other name is rejected instead of
+        // silently dropped (the compiler forwards unknown builtin keywords to
+        // this binder).
+        if matches!(builtin, Builtin::MemoryView) {
+            if argc > 1 {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("memoryview() takes at most 1 argument ({argc} given)"),
+                );
+            }
+            let pairs = if kwargc == 0 {
+                &[][..]
+            } else {
+                if kw_argv.is_null() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "keyword arguments were passed without an argument buffer",
+                    );
+                }
+                // SAFETY: the caller validated the buffer and its length.
+                unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) }
+            };
+            let mut object: Option<i64> = None;
+            for pair in pairs.as_chunks::<2>().0 {
+                let Some(keyword) = value::as_str(pair[0]) else {
+                    return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
+                };
+                if keyword != "object" {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("memoryview() got an unexpected keyword argument '{keyword}'"),
+                    );
+                }
+                if object.is_some() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "memoryview() got multiple values for argument 'object'",
+                    );
+                }
+                if argc >= 1 {
+                    // A positional operand plus the named one is the same
+                    // over-supplied call CPython reports as an arity error.
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("memoryview() takes at most 1 argument ({} given)", argc + 1),
+                    );
+                }
+                object = Some(pair[1]);
+            }
+            let Some(object) = object else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "memoryview() missing required argument 'object' (pos 1)",
+                );
+            };
+            return call_builtin(*builtin, 1, &object);
         }
         // `max`/`min` bind `key=` and the keyword-only `default=` here; the
         // direct lowering path appends the key slot instead.
@@ -6960,7 +7092,7 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         },
         Builtin::Bool => match args {
             [] => value::FALSE,
-            [value] => value::bool_value(value::truthy(*value)),
+            [value] => value::truthy_value(*value),
             _ => builtin_arity_error("bool", "at most 1", argc),
         },
         Builtin::Type => match args {
@@ -8774,6 +8906,11 @@ pub(crate) fn complex_class() -> i64 {
                 "conjugate".to_string(),
                 native_method(complex_conjugate, 1, "conjugate"),
             ),
+            // `abs(c)` / `c.__abs__()`: the magnitude, a float.
+            (
+                "__abs__".to_string(),
+                native_method(complex_abs_method, 1, "__abs__"),
+            ),
             (
                 "__eq__".to_string(),
                 native_method(complex_eq_method, 2, "__eq__"),
@@ -9027,6 +9164,13 @@ extern "C" fn complex_conjugate(argv: *const i64) -> i64 {
     let this = unsafe { *argv };
     let (real, imag) = complex_components(this).unwrap_or((0.0, 0.0));
     build_complex(real, -imag)
+}
+
+extern "C" fn complex_abs_method(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes `self` first.
+    let this = unsafe { *argv };
+    let (real, imag) = complex_components(this).unwrap_or((0.0, 0.0));
+    value::float_new(real.hypot(imag))
 }
 
 extern "C" fn complex_eq_method(argv: *const i64) -> i64 {
@@ -13330,6 +13474,55 @@ mod tests {
             pending_message(),
             "int() can't convert non-string with explicit base"
         );
+    }
+
+    #[test]
+    fn memoryview_keyword_binds_object() {
+        exc::init();
+        let memoryview = value::builtin_function_new(Builtin::MemoryView);
+        let data = value::bytes_new(b"abc".to_vec());
+        let roots = crate::heap::root_values(&[data]);
+        let mut words = [string("object"), data];
+        let view = call_kw(memoryview, 0, std::ptr::null(), 1, words.as_mut_ptr());
+        assert!(!exc::pending(), "{}", pending_message());
+        assert!(value::as_memoryview(view).is_some());
+
+        // Any other keyword name is rejected instead of being dropped.
+        let mut words = [string("argument"), data];
+        let _ = call_kw(memoryview, 0, std::ptr::null(), 1, words.as_mut_ptr());
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "memoryview() got an unexpected keyword argument 'argument'"
+        );
+        exc::clear();
+
+        // A positional operand and the named one collide.
+        let mut words = [string("object"), data];
+        let _ = call_kw(memoryview, 1, [data].as_ptr(), 1, words.as_mut_ptr());
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "memoryview() takes at most 1 argument (2 given)"
+        );
+        exc::clear();
+        crate::heap::release_roots(roots);
+    }
+
+    #[test]
+    fn bool_rejects_keywords_through_the_generic_binder() {
+        exc::init();
+        // `bool`/`float`/`list`/`tuple` expose only positional operands;
+        // the compiler forwards the names and the runtime rejects them.
+        let boolean = value::builtin_function_new(Builtin::Bool);
+        let mut words = [string("x"), int(10)];
+        let _ = call_kw(boolean, 0, std::ptr::null(), 1, words.as_mut_ptr());
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "bool() does not accept keyword arguments"
+        );
+        exc::clear();
     }
 
     #[test]

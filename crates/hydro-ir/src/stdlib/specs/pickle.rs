@@ -79,7 +79,10 @@ pub(crate) static PICKLE_FUNCTIONS: [FunctionSpec; 14] = [
         // `PickleBuffer(buffer)`: the out-of-band buffer wrapper. The runtime
         // value is a real class carrying `raw`/`release`; the module call
         // constructs it (there is no PEP 688 buffer protocol export yet).
-        f("PickleBuffer", 1, 1, Type::Any),
+        // CPython raises `TypeError` for a missing argument at run time, so
+        // the static minimum stays at zero and the runtime dispatch guards
+        // the empty call.
+        f("PickleBuffer", 0, 1, Type::Any),
 ];
 
 pub(crate) static PICKLE_CONSTANTS: [ConstantSpec; 77] = [

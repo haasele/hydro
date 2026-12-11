@@ -462,6 +462,14 @@ pub struct HTemplateInterpolation {
 /// Positional arguments plus `(name, value)` keyword pairs of a lowered call.
 type LoweredArguments = (Vec<HExpr>, Vec<(String, HExpr)>);
 
+/// How a direct builtin call's operands were lowered: either the positional
+/// slots for a `Callee::Builtin` call, or a complete keyword-call expression
+/// whose runtime binder receives the positional prefix and the named values.
+enum BuiltinCallArguments {
+    Positional(Vec<HExpr>),
+    Keywords(HExpr),
+}
+
 /// Positional arguments, an optional starred operand, keyword pairs and an
 /// optional `**mapping` operand of a lowered call.
 type LoweredCallOperands = (
@@ -1044,8 +1052,8 @@ struct FuncState {
     globals: HashSet<String>,
     loop_depth: u32,
     /// True while lowering a lambda body. A lambda is a closure scope like a
-    /// nested function, but `yield` inside it is rejected: the synthetic
-    /// function never runs as a generator.
+    /// nested function; this flag distinguishes it for class-body
+    /// assignment-expression rules.
     in_lambda: bool,
     /// `async def` body being lowered: `await` is allowed.
     is_async: bool,
@@ -4282,7 +4290,10 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
     ) {
         let name = function.name.to_string();
-        if !name.starts_with("test") {
+        // pytest's default collection pattern is the glob `test_*`, so a
+        // module-level function named exactly `test` (test_decimal's CLI
+        // helper) is not a test and must not require fixtures.
+        if !name.starts_with("test_") {
             return;
         }
         let skip = pytest_skip(&function.decorator_list);
@@ -16740,14 +16751,6 @@ impl<'a> Lowerer<'a> {
             self.error_at_code(y.range, codes::CONTROL, "yield outside a function");
             return None;
         }
-        if fs.in_lambda {
-            self.error_at_code(
-                y.range,
-                codes::UNSUPPORTED,
-                "yield is not supported inside a lambda",
-            );
-            return None;
-        }
         if !fs.is_generator {
             self.error_at_code(
                 y.range,
@@ -19493,12 +19496,6 @@ impl<'a> Lowerer<'a> {
             ast::Expr::Yield(y) => {
                 if fs.is_module {
                     self.error_at_code(y.range, codes::CONTROL, "yield outside a function");
-                } else if fs.in_lambda {
-                    self.error_at_code(
-                        y.range,
-                        codes::UNSUPPORTED,
-                        "yield is not supported inside a lambda",
-                    );
                 } else if !fs.is_generator {
                     self.error_at_code(
                         y.range,
@@ -19518,12 +19515,6 @@ impl<'a> Lowerer<'a> {
             ast::Expr::YieldFrom(y) => {
                 if fs.is_module {
                     self.error_at_code(y.range, codes::CONTROL, "yield outside a function");
-                } else if fs.in_lambda {
-                    self.error_at_code(
-                        y.range,
-                        codes::UNSUPPORTED,
-                        "yield is not supported inside a lambda",
-                    );
                 } else if !fs.is_generator {
                     self.error_at_code(
                         y.range,
@@ -19581,6 +19572,12 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) -> HExpr {
+        // A `yield`/`yield from` in the body makes the lambda a generator
+        // function, exactly like a nested `def`: calling the lambda creates a
+        // generator object and the expression's value is produced on resume.
+        // The scan stops at nested lambdas and comprehensions, so only this
+        // lambda's own yields count.
+        let is_generator = expr_has_yield(&l.body);
         // Free names in first-use order that this scope binds: the captures.
         // Names bound by the lambda itself were already removed.
         //
@@ -19879,7 +19876,7 @@ impl<'a> Lowerer<'a> {
             locals,
             body: Vec::new(),
             is_async: false,
-            is_generator: false,
+            is_generator,
             is_module: false,
             line,
             col,
@@ -19902,7 +19899,7 @@ impl<'a> Lowerer<'a> {
             loop_depth: 0,
             in_lambda: true,
             is_async: false,
-            is_generator: false,
+            is_generator,
             genexp_frame: false,
             class_ns: None,
         };
@@ -22038,8 +22035,11 @@ impl<'a> Lowerer<'a> {
             };
         }
 
-        // A builtin call binds the few keywords it supports (`max(key=...)`,
-        // `min(key=...)`) and rejects the rest.
+        // A builtin call binds the keywords it can check statically
+        // (`max(key=...)`, `min(key=...)`, `sorted(...)`); every other named
+        // operand is forwarded to the runtime keyword binder, which implements
+        // the builtin's real signature and raises CPython's `TypeError` for an
+        // unsupported name (`bool(x=1)`).
         if let Some(builtin) = builtin_by_name(name).filter(|_| !self.unit_shadows_builtin(name)) {
             // `print(*args, sep=, end=, file=, flush=)` is the one builtin
             // whose keywords the runtime binder implements. Lower it through
@@ -22129,8 +22129,12 @@ impl<'a> Lowerer<'a> {
                     col,
                 };
             }
-            let Some(mut args) = self.builtin_call_arguments(builtin, call, fs, line, col) else {
+            let Some(operands) = self.builtin_call_arguments(builtin, call, fs, line, col) else {
                 return self.error_expr(call.range);
+            };
+            let mut args = match operands {
+                BuiltinCallArguments::Positional(args) => args,
+                BuiltinCallArguments::Keywords(expr) => return expr,
             };
             if builtin == Builtin::Globals {
                 // `globals()` needs the owning module's namespace. The unit
@@ -23917,6 +23921,70 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Lower a builtin call with keywords the compiler does not bind itself to
+    /// the runtime keyword binder (`hydro_call_kw` on the builtin value).
+    ///
+    /// The keywords travel in source order after the positional prefix; the
+    /// runtime implements each builtin's real signature and reports CPython's
+    /// `TypeError` for names it does not accept (`bool(x=1)`, `float(x=1)`,
+    /// ...), instead of the compiler rejecting the call. A `**mapping` is not
+    /// supported in this call form; a duplicate name is a syntax error and is
+    /// reported here for the same reason as `print`'s.
+    fn lower_builtin_keywords(
+        &mut self,
+        builtin: Builtin,
+        call: &ast::ExprCall,
+        fs: &mut FuncState,
+        line: u32,
+        col: u32,
+    ) -> Option<HExpr> {
+        let args = self.plain_call_args(call, fs)?;
+        let mut keywords: Vec<(String, HExpr)> = Vec::with_capacity(call.keywords.len());
+        for keyword in &call.keywords {
+            let Some(name) = keyword.arg.as_ref() else {
+                self.error_at_code(
+                    keyword.range,
+                    codes::CALL,
+                    format!(
+                        "{}() does not accept **mapping arguments in this position",
+                        builtin.name()
+                    ),
+                );
+                return None;
+            };
+            if keywords
+                .iter()
+                .any(|(existing, _)| existing.as_str() == name.as_str())
+            {
+                self.error_at_code(
+                    keyword.range,
+                    codes::CALL,
+                    format!(
+                        "{}() got multiple values for keyword argument '{name}'",
+                        builtin.name()
+                    ),
+                );
+                return None;
+            }
+            keywords.push((name.to_string(), self.expr(&keyword.value, fs)));
+        }
+        Some(HExpr {
+            kind: HExprKind::CallKw {
+                callee: Box::new(HExpr {
+                    kind: HExprKind::BuiltinRef(builtin),
+                    ty: Ty::Concrete(Type::Function),
+                    line,
+                    col,
+                }),
+                args,
+                keywords,
+            },
+            ty: self.infer.fresh(),
+            line,
+            col,
+        })
+    }
+
     fn builtin_call_arguments(
         &mut self,
         builtin: Builtin,
@@ -23924,7 +23992,7 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
         line: u32,
         col: u32,
-    ) -> Option<Vec<HExpr>> {
+    ) -> Option<BuiltinCallArguments> {
         let mut args = self.plain_call_args(call, fs)?;
         // `property(fget, fset, fdel, doc)`: the four components may also be
         // passed by name, with gaps filled by `None`.
@@ -23980,7 +24048,7 @@ impl<'a> Lowerer<'a> {
             }
             // `property()` with no arguments builds a blank descriptor; the
             // slots stay unset and attributes are assigned afterwards.
-            return Some(
+            return Some(BuiltinCallArguments::Positional(
                 slots
                     .into_iter()
                     .take(provided)
@@ -23993,7 +24061,7 @@ impl<'a> Lowerer<'a> {
                         })
                     })
                     .collect(),
-            );
+            ));
         }
         // `eval(source, globals=None, locals=None)` and
         // `exec(source, globals=None, locals=None, /, *, closure=None)`
@@ -24065,13 +24133,24 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             };
-            return Some(
+            return Some(BuiltinCallArguments::Positional(
                 slots
                     .into_iter()
                     .take(provided)
                     .map(|slot| slot.unwrap_or_else(none))
                     .collect(),
-            );
+            ));
+        }
+        // `int(x=0, base=10)` and `round(number, ndigits=None)` implement
+        // their real signatures in the runtime keyword binder: `int` rejects
+        // the positional-only `x` name while accepting `base`, and `round`
+        // binds both parameters by name. Route the calls there before the
+        // generic parameter-slot binder below (which would accept `int(x=)`
+        // and cannot parse `round`).
+        if !call.keywords.is_empty() && matches!(builtin, Builtin::Int | Builtin::Round) {
+            return Some(BuiltinCallArguments::Keywords(
+                self.lower_builtin_keywords(builtin, call, fs, line, col)?,
+            ));
         }
         // Builtins whose `builtins` spec names their parameters bind keywords
         // through the same positional-slot binder as native module functions:
@@ -24083,7 +24162,7 @@ impl<'a> Lowerer<'a> {
                 if !spec.params.is_empty() && !spec.dynamic_keywords {
                     let (args, keywords) = self.module_arguments(call, fs, spec, line, col)?;
                     debug_assert!(keywords.is_empty());
-                    return Some(args);
+                    return Some(BuiltinCallArguments::Positional(args));
                 }
             }
         }
@@ -24138,6 +24217,15 @@ impl<'a> Lowerer<'a> {
                 reverse = Some(self.expr(&keyword.value, fs));
                 continue;
             }
+            // `max`/`min`/`sorted` bind their keywords statically; any other
+            // builtin keeps the names for the runtime binder, which implements
+            // the real signature and raises CPython's `TypeError` for an
+            // unsupported name (`bool(x=1)`, `list(sequence=[])`, ...).
+            if !accepts_key {
+                return Some(BuiltinCallArguments::Keywords(
+                    self.lower_builtin_keywords(builtin, call, fs, line, col)?,
+                ));
+            }
             self.error_at_code(
                 keyword.range,
                 codes::CALL,
@@ -24175,7 +24263,7 @@ impl<'a> Lowerer<'a> {
             if args.len() == 2 {
                 args.push(reverse.unwrap_or_else(none));
             }
-            return Some(args);
+            return Some(BuiltinCallArguments::Positional(args));
         }
         if accepts_key {
             if args.is_empty() {
@@ -24188,7 +24276,7 @@ impl<'a> Lowerer<'a> {
             }
             args.push(key.unwrap_or_else(none));
         }
-        Some(args)
+        Some(BuiltinCallArguments::Positional(args))
     }
 
     // ------------------------------------------------------------------

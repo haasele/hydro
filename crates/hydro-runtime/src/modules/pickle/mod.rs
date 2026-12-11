@@ -323,8 +323,18 @@ fn pickle_call(function: &str, args: &[i64]) -> i64 {
         "Unpickler.load" => pickle_unpickler_load(args),
         "Unpickler.find_class" => pickle_unpickler_find_class(args),
         "Unpickler.persistent_load" => pickle_unpickler_persistent_load(args),
-        // `PickleBuffer(buffer)` and its buffer-export surface.
-        "PickleBuffer" => pickle_buffer_new(args[0]),
+        // `PickleBuffer(buffer)` and its buffer-export surface. CPython
+        // reports the missing argument at call time, so the spec allows the
+        // empty call and this arm raises the same `TypeError`.
+        "PickleBuffer" => {
+            let Some(&source) = args.first() else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "PickleBuffer() takes exactly 1 positional argument (0 given)",
+                );
+            };
+            pickle_buffer_new(source)
+        }
         "PickleBuffer.raw" => pickle_buffer_raw(args[0]),
         "PickleBuffer.release" => pickle_buffer_release(args[0]),
         "PickleBuffer.__bytes__" => pickle_buffer_bytes(args[0]),
