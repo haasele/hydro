@@ -113,21 +113,14 @@ fn format_spec_with_nested_expression_and_reused_quotes() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn replacement_fields_nested_in_format_spec() {
     // Two levels of nesting through a format spec are legal (CPython allows a
     // curly-bracket expression depth of two, `MAX_EXPR_NESTING`). This is the
     // shape used by test_fstring.py's `test_format_specifier_expressions`.
-=======
-fn three_level_format_spec_nesting() {
-    // CPython's MAX_EXPR_NESTING is 3: the outer field plus two fields nested
-    // in its format spec. See test_fstring.test_format_specifier_expressions.
->>>>>>> main
     let expr = parse_expr(r#"f'result: {value:{width:{0}}.{precision:1}}'"#);
     let Expr::JoinedStr(joined) = &expr else {
         panic!("expected JoinedStr, got {expr:?}");
     };
-<<<<<<< HEAD
     // The `result: ` prefix plus the interpolation.
     assert_eq!(joined.values.len(), 2, "{:?}", joined.values);
     let Expr::FormattedValue(value) = &joined.values[1] else {
@@ -218,7 +211,16 @@ fn newline_in_format_spec_of_single_quoted_fstring_is_rejected() {
         "{error:?}"
     );
     parse_expr("f\"\"\"{x:\n>10}\"\"\"");
-=======
+}
+
+#[test]
+fn three_level_format_spec_nesting() {
+    // CPython's MAX_EXPR_NESTING is 3: the outer field plus two fields nested
+    // in its format spec. See test_fstring.test_format_specifier_expressions.
+    let expr = parse_expr(r#"f'result: {value:{width:{0}}.{precision:1}}'"#);
+    let Expr::JoinedStr(joined) = &expr else {
+        panic!("expected JoinedStr, got {expr:?}");
+    };
     let value = joined
         .values
         .iter()
@@ -551,5 +553,4 @@ fn format_spec_text_decodes_escapes_unless_raw() {
     assert_eq!(spec_constant(r"f'{x:\n}'"), "\n");
     assert_eq!(spec_constant(r"f'{x:\x41}'"), "A");
     assert_eq!(spec_constant(r"rf'{x:\n}'"), "\\n");
->>>>>>> main
 }

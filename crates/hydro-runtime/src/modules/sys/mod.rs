@@ -1035,10 +1035,6 @@ fn sys_call(function: &str, args: &[i64]) -> i64 {
         // `0`; a program that installs a limit reads back the value it set.
         "get_int_max_str_digits" => encode_int(INT_MAX_STR_DIGITS.load(Ordering::Acquire)),
         "set_int_max_str_digits" => sys_set_int_max_str_digits(args),
-        "get_coroutine_origin_tracking_depth" => {
-            encode_int(COROUTINE_ORIGIN_DEPTH.load(Ordering::Acquire))
-        }
-        "set_coroutine_origin_tracking_depth" => sys_set_coroutine_origin_tracking_depth(args),
         // No remote-debug protocol is compiled into this runtime, so no
         // `-X remote_debug` configuration can be active.
         "is_remote_debug_enabled" => FALSE,
@@ -1688,35 +1684,6 @@ fn sys_setrecursionlimit(args: &[i64]) -> i64 {
 /// `0` means "no limit", which is CPython's spelling for a disabled limit and
 /// the truthful default here: Hydro's int↔str conversions are unbounded.
 static INT_MAX_STR_DIGITS: AtomicI64 = AtomicI64::new(0);
-
-/// `sys.get_coroutine_origin_tracking_depth`/`set_...`: the depth coroutine
-/// objects use when capturing `cr_origin` (default `0`, tracking disabled).
-static COROUTINE_ORIGIN_DEPTH: AtomicI64 = AtomicI64::new(0);
-
-/// `sys.set_coroutine_origin_tracking_depth(depth)`: records the depth.
-///
-/// CPython rejects a negative depth with `ValueError` and keeps the previous
-/// value; the same validation applies here.
-fn sys_set_coroutine_origin_tracking_depth(args: &[i64]) -> i64 {
-    let argument = args.first().copied().unwrap_or(NONE);
-    let Some(number) = value::to_bigint(argument) else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "'{}' object cannot be interpreted as an integer",
-                value::type_name(argument)
-            ),
-        );
-    };
-    let Some(depth) = number.to_i64() else {
-        return exc::raise_with_message(OVERFLOW_ERROR, "Python int too large to convert to C int");
-    };
-    if depth < 0 {
-        return exc::raise_with_message(VALUE_ERROR, "depth must be >= 0");
-    }
-    COROUTINE_ORIGIN_DEPTH.store(depth, Ordering::Release);
-    NONE
-}
 
 /// `sys.set_int_max_str_digits(maxdigits)`: validates and records the limit.
 ///

@@ -69,7 +69,6 @@ pub static _TESTINTERNALCAPI: ModuleSpec = ModuleSpec {
         f("DecodeLocaleEx", 1, 3, Type::Str),
         f("get_co_framesize", 1, 1, Type::Int),
         f("get_co_localskinds", 1, 1, Type::Dict),
-<<<<<<< HEAD
         // `test_getpath` reads the interpreter's `Modules/getpath.py` through
         // this entry point (it returns the compiled code object). It is only
         // called when the test is run outside a source tree; the source-tree
@@ -78,7 +77,6 @@ pub static _TESTINTERNALCAPI: ModuleSpec = ModuleSpec {
         // `test_tracemalloc` reads the recorded allocation traceback for a
         // `(domain, pointer)` pair; `None` when no trace was recorded.
         f("_PyTraceMalloc_GetTraceback", 2, 2, Type::Any),
-=======
         f("new_instruction_sequence", 0, 0, Type::Any),
         // The CPython compiler stages exist as names so callers that only
         // exercise the instruction-sequence surface compile; invoking them
@@ -86,7 +84,6 @@ pub static _TESTINTERNALCAPI: ModuleSpec = ModuleSpec {
         f("compiler_codegen", 3, 4, Type::Any),
         f("optimize_cfg", 3, 3, Type::Any),
         f("assemble_code_object", 3, 3, Type::Any),
-        f("get_getpath_codeobject", 0, 0, Type::Any),
         f("code_returns_only_none", 1, 1, Type::Bool),
         kw(
             "get_code_var_counts",
@@ -117,7 +114,6 @@ pub static _TESTINTERNALCAPI: ModuleSpec = ModuleSpec {
         f("InstructionSequence.add_nested", 2, 2, Type::None),
         f("InstructionSequence.get_nested", 1, 1, Type::List),
         f("InstructionSequence.get_instructions", 1, 1, Type::List),
->>>>>>> main
     ],
     constants: &[
         c("SIZEOF_PYGC_HEAD", Type::Int),

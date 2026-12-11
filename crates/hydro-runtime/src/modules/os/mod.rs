@@ -5541,27 +5541,10 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "remove" => os_remove_path("remove", args),
         "unlink" => os_remove_path("unlink", args),
         "rmdir" => os_rmdir(args),
-<<<<<<< HEAD
         // `os.rename` and `os.replace` are the same atomic `rename(2)`; the
         // reported error keeps the spelling the caller used.
         "rename" => os_rename_path("rename", args),
         "replace" => os_rename_path("replace", args),
-=======
-        "rename" => {
-            let (Some(from), Some(to)) =
-                (value::as_path_like(args[0]), value::as_path_like(args[1]))
-            else {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    "rename() arguments must be path strings",
-                );
-            };
-            match std::fs::rename(from, to) {
-                Ok(()) => NONE,
-                Err(error) => os_syscall_error("rename", error, Some(from)),
-            }
-        }
->>>>>>> main
         "symlink" => {
             let (Some(src), Some(dst)) =
                 (value::as_path_like(args[0]), value::as_path_like(args[1]))

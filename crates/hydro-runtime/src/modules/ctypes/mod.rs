@@ -4065,9 +4065,26 @@ fn com_error_attr(args: &[i64], index: usize) -> i64 {
     let Some(&instance) = args.first() else {
         return type_error("descriptor requires a 'COMError' object");
     };
-    value::as_exc_instance(instance)
-        .and_then(|state| state.data.arg_values.get(index).copied())
-        .unwrap_or(NONE)
+    let Some(state) = value::as_exc_instance(instance) else {
+        return NONE;
+    };
+    if let Some(value) = state.data.arg_values.get(index) {
+        return *value;
+    }
+    // `COMError` inherits `OSError`'s initializer, which keeps only the first
+    // two arguments in `args` and records a third as its `$filename` slot.
+    // The documented `details` attribute is exactly that third argument.
+    if index == 2 {
+        if let Some((_, value)) = state
+            .data
+            .keywords
+            .iter()
+            .find(|(name, _)| name == "$filename")
+        {
+            return *value;
+        }
+    }
+    NONE
 }
 
 // -------------------------------------------------------------------------

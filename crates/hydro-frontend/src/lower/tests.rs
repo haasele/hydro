@@ -2370,22 +2370,25 @@ fn undefined_name_in_a_function_body_is_a_runtime_lookup() {
 
 #[test]
 fn unsupported_construct_sets_the_span_and_help() {
-<<<<<<< HEAD
-    // A `for` target outside the supported subset (here a literal, which is
-    // not assignable) is rejected with the generic unsupported diagnostic at
-    // the target's own span.
-    let source = "obj = None\nitems = []\nfor 1 in items:\n    pass\n";
-=======
     // A pytest marker cannot decorate a class, so it is rejected with the
     // generic unsupported diagnostic at the decorator's own span. (A class
     // keyword splat is now forwarded, so it is no longer an example.)
     let source = "@pytest.mark.slow\nclass C:\n    pass\n";
->>>>>>> main
     let (_, _, diags) = lower_source(source, &parse(source));
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(diags[0].code, codes::UNSUPPORTED);
     assert_eq!(diags[0].line, 1);
     assert!(diags[0].end_col > diags[0].col, "span clamps to the line");
+
+    // A `for` target outside the supported subset (here a literal, which is
+    // not assignable) is rejected with the generic unsupported diagnostic at
+    // the target's own span.
+    let source = "obj = None\nitems = []\nfor 1 in items:\n    pass\n";
+    let (_, _, diags) = lower_source(source, &parse(source));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code, codes::UNSUPPORTED);
+    assert_eq!((diags[0].line, diags[0].col), (3, 5));
+    assert!(diags[0].end_col > 5, "span clamps to the first line");
 
     // The generic help accompanies the lowerer's `error_at` diagnostics; a
     // keyword-bearing `range()` call is one construct that remains rejected.

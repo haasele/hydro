@@ -383,28 +383,6 @@ fn prefix_before_quote(out: &str) -> Option<StringKind> {
     StringKind::try_from(c1).ok()
 }
 
-<<<<<<< HEAD
-fn is_interpolating(out: &str) -> bool {
-    prefix_before_quote(out)
-        .map(|kind| kind.is_any_fstring() || kind.is_any_tstring())
-        .unwrap_or(false)
-}
-
-/// Whether the scanner is currently copying the *expression* part of a
-/// replacement field, i.e. a field that has not switched into its format spec
-/// yet.
-///
-/// PEP 701 tokenizes a replacement-field expression like any other bracketed
-/// expression, so a single-quoted f-string may span lines while inside one
-/// (`f"{call(\n    arg)}"`). The literal text and the format spec of the
-/// innermost field still end at a newline — CPython rejects that with "newlines
-/// are not allowed in format specifiers for single quoted f-strings".
-fn inside_field_expression(frames: &[Frame]) -> bool {
-    frames.last().map(|frame| !frame.in_spec).unwrap_or(false)
-}
-
-=======
->>>>>>> main
 /// Scan the body of an f-string / template-string literal.
 ///
 /// * `quote`/`triple` describe the enclosing literal.
@@ -509,12 +487,6 @@ fn scan_body<C: CharCursor>(
             }
         };
 
-<<<<<<< HEAD
-        // Only literal text and format specs are bound to the physical line for
-        // a single-quoted literal; see `inside_field_expression`.
-        if ch == '\n' && !triple && !inside_field_expression(&frames) {
-            return Err(newline_error(kind, cursor.position()));
-=======
         if ch == '\n' && !triple {
             // PEP 701 allows a newline inside a replacement field's expression
             // even for single-quoted literals; literal text (including format
@@ -529,7 +501,6 @@ fn scan_body<C: CharCursor>(
                     cursor.position(),
                 ));
             }
->>>>>>> main
         }
 
         if frames.is_empty() {
@@ -707,14 +678,8 @@ fn scan_body<C: CharCursor>(
             }
             '#' => {
                 // Comments are allowed inside replacement fields (PEP 701).
-<<<<<<< HEAD
-                // A comment always runs to a newline, and this branch is only
-                // reachable from the expression part of a field, where that
-                // newline is legal even in a single-quoted literal.
-=======
                 // They always end at a newline; newlines are allowed inside
                 // an expression even for a single-quoted literal.
->>>>>>> main
                 loop {
                     match cursor.advance() {
                         Some(next) => {

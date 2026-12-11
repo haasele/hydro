@@ -680,8 +680,6 @@ module sys
   fn call_tracing min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn remote_exec min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn _is_gil_enabled min=0 max=0 ret=Bool params=[] dynamic_keywords=false
-  fn get_coroutine_origin_tracking_depth min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn set_coroutine_origin_tracking_depth min=1 max=1 ret=None params=[] dynamic_keywords=false
   const argv ty=List
   const warnoptions ty=List
   const float_info ty=Any
@@ -6263,15 +6261,12 @@ module _testinternalcapi
   fn DecodeLocaleEx min=1 max=3 ret=Str params=[] dynamic_keywords=false
   fn get_co_framesize min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn get_co_localskinds min=1 max=1 ret=Dict params=[] dynamic_keywords=false
-<<<<<<< HEAD
   fn get_getpath_codeobject min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn _PyTraceMalloc_GetTraceback min=2 max=2 ret=Any params=[] dynamic_keywords=false
-=======
   fn new_instruction_sequence min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn compiler_codegen min=3 max=4 ret=Any params=[] dynamic_keywords=false
   fn optimize_cfg min=3 max=3 ret=Any params=[] dynamic_keywords=false
   fn assemble_code_object min=3 max=3 ret=Any params=[] dynamic_keywords=false
-  fn get_getpath_codeobject min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn code_returns_only_none min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn get_code_var_counts min=1 max=5 ret=Dict params=["code", "globalnames", "attrnames", "globalsns", "builtinsns"] dynamic_keywords=false
   fn verify_stateless_code min=1 max=4 ret=None params=["code", "globalnames", "globalsns", "builtinsns"] dynamic_keywords=false
@@ -6281,7 +6276,6 @@ module _testinternalcapi
   fn InstructionSequence.add_nested min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn InstructionSequence.get_nested min=1 max=1 ret=List params=[] dynamic_keywords=false
   fn InstructionSequence.get_instructions min=1 max=1 ret=List params=[] dynamic_keywords=false
->>>>>>> main
   const SIZEOF_PYGC_HEAD ty=Int
   const SIZEOF_MANAGED_PRE_HEADER ty=Int
   const SIZEOF_PYOBJECT ty=Int
@@ -6987,11 +6981,9 @@ module _hydro_sidecar
   fn alive min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   const PROTOCOL_VERSION ty=Int
   const MAX_FRAME ty=Int
-<<<<<<< HEAD
 module _posixshmem
   fn shm_open min=2 max=4 ret=Int params=["path", "flags", "mode", "dir_fd"] dynamic_keywords=false
   fn shm_unlink min=1 max=2 ret=None params=["path", "dir_fd"] dynamic_keywords=false
-=======
 module _testcapi
   fn config_get min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn pyobject_vectorcall min=3 max=3 ret=Any params=[] dynamic_keywords=false
@@ -7018,6 +7010,5 @@ module _testcapi
   const PY_SSIZE_T_MIN ty=Int
   const PY_SSIZE_T_MAX ty=Int
   const awaitType ty=Any
->>>>>>> main
 module _posixsubprocess
   fn fork_exec min=0 max=18446744073709551615 ret=Int params=[] dynamic_keywords=false

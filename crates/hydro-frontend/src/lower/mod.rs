@@ -1242,223 +1242,6 @@ static TYPES_CELLTYPE_MEMBER: FunctionSpec = FunctionSpec {
     dynamic_keywords: false,
 };
 
-<<<<<<< HEAD
-/// Native modules whose CPython implementation is a builtin, a C extension or
-/// a frozen module (`socket` is the deliberate exception: Hydro's table covers
-/// the C-level surface and stays authoritative for it).
-///
-/// The `hydro_ir::stdlib` tables for these modules are authoritative: a name
-/// the table does not list is a typo, so an unknown member keeps the
-/// compile-time diagnostic. Everything else is a Python-source module whose
-/// table is only an approximation of a `Lib/*.py` file; an unknown member
-/// there resolves at runtime and raises the same `AttributeError` CPython
-/// raises.
-fn native_module(name: &str) -> bool {
-    matches!(
-        name,
-        // Builtins and core C accelerators.
-        "sys"
-            | "builtins"
-            | "math"
-            | "cmath"
-            | "time"
-            | "itertools"
-            | "_functools"
-            | "_operator"
-            | "_thread"
-            | "_signal"
-            | "_io"
-            | "_socket"
-            | "select"
-            | "errno"
-            | "_bisect"
-            | "_heapq"
-            | "_stat"
-            | "binascii"
-            | "_collections"
-            | "_codecs"
-            | "_imp"
-            | "_opcode"
-            | "_string"
-            | "_weakref"
-            | "_warnings"
-            | "marshal"
-            | "_tokenize"
-            | "gc"
-            | "atexit"
-            | "_contextvars"
-            | "_ctypes"
-            | "_decimal"
-            | "_struct"
-            | "struct"
-            | "unicodedata"
-            | "zlib"
-            | "mmap"
-            | "_abc"
-            | "_datetime"
-            | "_locale"
-            | "_types"
-            | "_typing"
-            | "_sre"
-            | "_ssl"
-            | "posix"
-            | "zipimport"
-            | "_sysconfig"
-            | "faulthandler"
-            | "_suggestions"
-            | "_json"
-            | "_csv"
-            | "_pickle"
-            | "_random"
-            | "_statistics"
-            | "_queue"
-            | "_asyncio"
-            | "_multiprocessing"
-            | "_zoneinfo"
-            | "_ast"
-            | "_testinternalcapi"
-            | "_testbuffer"
-            // POSIX and platform modules implemented by C extensions.
-            | "pwd"
-            | "grp"
-            | "resource"
-            | "fcntl"
-            | "syslog"
-            | "termios"
-            | "array"
-            | "readline"
-            | "_curses"
-            | "pyexpat"
-            // Hashing, compression and database accelerators.
-            | "_hashlib"
-            | "_sha1"
-            | "_sha2"
-            | "_sha3"
-            | "_md5"
-            | "_blake2"
-            | "_hmac"
-            | "_uuid"
-            | "_bz2"
-            | "_lzma"
-            | "_zstd"
-            | "_sqlite3"
-            | "_gdbm"
-            | "_dbm"
-            | "_codecs_cn"
-            | "_codecs_jp"
-            | "_codecs_kr"
-            | "_codecs_tw"
-            | "_codecs_hk"
-            | "_codecs_iso2022"
-            | "_multibytecodec"
-            // Frozen import machinery.
-            | "_frozen_importlib"
-            | "_frozen_importlib_external"
-            // Hydro's own native modules (no CPython `Lib` source exists).
-            | "socket"
-            | "os.path"
-            | "postgres"
-            | "memcached"
-            | "_hydro_sidecar"
-    )
-}
-
-/// Memoized filesystem decisions for [`python_source_module`].
-///
-/// The search roots and one boolean per module name are kept for the process,
-/// so an attribute read never stats the filesystem more than once per module.
-/// The environment snapshot that selected the roots is part of the cache: when
-/// a caller changes `HYDRO_STDLIB_DIR`, `PYTHONPATH` or the site-packages
-/// variables (tests do), the roots and decisions are recomputed instead of
-/// reporting a stale answer.
-#[derive(Default)]
-struct PythonSourceCache {
-    env: Vec<Option<std::ffi::OsString>>,
-    roots: Option<Vec<PathBuf>>,
-    modules: HashMap<String, bool>,
-}
-
-static PYTHON_SOURCE_CACHE: std::sync::LazyLock<std::sync::Mutex<PythonSourceCache>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(PythonSourceCache::default()));
-
-/// Environment variables [`crate::python_source_roots`] reads, in the order
-/// the cache must notice a change to them.
-fn python_source_env() -> Vec<Option<std::ffi::OsString>> {
-    [
-        "HYDRO_SITE_PACKAGES",
-        "VIRTUAL_ENV",
-        "CONDA_PREFIX",
-        "PYTHONPATH",
-        "HYDRO_STDLIB_DIR",
-    ]
-    .into_iter()
-    .map(std::env::var_os)
-    .collect()
-}
-
-/// Whether `name` is a module whose CPython implementation is Python source.
-///
-/// A module is dynamic when `<root>/<dotted path>.py` or
-/// `<root>/<dotted path>/__init__.py` exists under any root returned by
-/// [`crate::python_source_roots`] (`HYDRO_SITE_PACKAGES`, venv/conda
-/// site-packages, `PYTHONPATH`, and the vendored `stdlib/py` tree). Native
-/// modules ([`native_module`]) keep the compile-time diagnostic, and the
-/// answer is cached per module for the process.
-fn python_source_module(name: &str) -> bool {
-    if native_module(name) || !crate::is_dotted_identifier(name) {
-        return false;
-    }
-    let env = python_source_env();
-    let mut cache = PYTHON_SOURCE_CACHE
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if cache.env != env {
-        cache.env = env;
-        cache.roots = None;
-        cache.modules.clear();
-    }
-    if let Some(dynamic) = cache.modules.get(name) {
-        return *dynamic;
-    }
-    if cache.roots.is_none() {
-        cache.roots = Some(crate::python_source_roots());
-    }
-    let dynamic = {
-        let roots = cache.roots.as_deref().expect("search roots initialized");
-        module_source_exists(name, roots)
-    };
-    cache.modules.insert(name.to_string(), dynamic);
-    dynamic
-}
-
-/// Whether `<root>/<dotted path>.py` or `<root>/<dotted path>/__init__.py`
-/// exists under any search root.
-fn module_source_exists(name: &str, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|root| {
-        let mut path = root.clone();
-        for part in name.split('.') {
-            path.push(part);
-        }
-        path.with_extension("py").is_file() || path.join("__init__.py").is_file()
-    })
-}
-
-/// Modules whose attribute namespace is a dynamic mapping at runtime.
-///
-/// `builtins` and `sys` are ordinary mutable module namespaces: programs
-/// install arbitrary names on them (`setattr(sys, "spam", 1)`) and read names
-/// that are intentionally absent to observe `AttributeError`
-/// (`builtins.undef`). `ctypes`/`_ctypes` expose a build-dependent surface
-/// (`if os.name == "nt": from _ctypes import CopyComPointer, ...`), so their
-/// unlisted names also resolve at runtime. A static spec cannot describe those
-/// names, so unknown members compile as runtime reads; the runtime returns the
-/// program's assignment or raises CPython's `AttributeError`.
-fn dynamic_namespace_module(name: &str) -> bool {
-    matches!(name, "builtins" | "sys" | "ctypes" | "_ctypes")
-}
-
-=======
->>>>>>> main
 /// Members CPython exposes only on some builds.
 ///
 /// `sys.pypy_version_info` exists only under PyPy, `os.O_BINARY` and
@@ -8906,23 +8689,6 @@ impl<'a> Lowerer<'a> {
                     col,
                 });
             }
-<<<<<<< HEAD
-            // A namespace module such as `builtins` or `sys` keeps names the
-            // curated table does not list; read them at runtime, where an
-            // absent one raises the same `AttributeError` CPython raises.
-            if python_source_module(module.name) || dynamic_namespace_module(module.name) {
-                return Some(HExpr {
-                    kind: HExprKind::ModuleAttr {
-                        module: module.name.to_string(),
-                        name: member.to_string(),
-                    },
-                    ty: Ty::Concrete(Type::Any),
-                    line,
-                    col,
-                });
-            }
-            return None;
-=======
             // A member absent from the native spec is read at runtime: the
             // runtime module namespace is the authority, so an attribute a
             // program installs (`setattr(sys, "spam", 1)`) resolves and a
@@ -8938,7 +8704,6 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             });
->>>>>>> main
         };
         match found {
             ModuleMember::Function(function) => Some(HExpr {
@@ -9055,20 +8820,6 @@ impl<'a> Lowerer<'a> {
                 self.error_expr(call.range)
             }
             None => {
-<<<<<<< HEAD
-                // A build-specific member (`os.startfile` is Windows-only)
-                // resolves at runtime, where this host reports the same
-                // `AttributeError` CPython does. The guard around the call
-                // keeps the read from running on the wrong platform.
-                if runtime_conditional_member(module.name, member)
-                    || python_source_module(module.name)
-                    || dynamic_namespace_module(module.name)
-                {
-                    return self.lower_dynamic_call(call, fs, line, col);
-                }
-                self.error_unknown_member(call.range, module, member);
-                self.error_expr(call.range)
-=======
                 // The member is absent from the native spec but may exist in
                 // the runtime namespace (a build-specific attribute such as
                 // `os.startfile`, or a name the program installs with
@@ -9076,7 +8827,6 @@ impl<'a> Lowerer<'a> {
                 // through the runtime binder: a genuinely absent name raises
                 // the same `AttributeError` CPython raises at call time.
                 self.lower_dynamic_call(call, fs, line, col)
->>>>>>> main
             }
         }
     }
@@ -18662,14 +18412,6 @@ impl<'a> Lowerer<'a> {
         local
     }
 
-<<<<<<< HEAD
-    /// Lower one clause target.
-    ///
-    /// `desugared` marks a comprehension the lowerer unrolls into statements (a
-    /// generator expression or an asynchronous comprehension). Only those may
-    /// carry a general assignment target: an eager list/set/dict comprehension
-    /// is emitted as an IR node whose target is a name or an unpacking.
-=======
     /// Resolve one comprehension clause target.
     ///
     /// Returns the target plus an optional per-iteration store expression for
@@ -18677,18 +18419,18 @@ impl<'a> Lowerer<'a> {
     /// first filter, after the item binds and before the source filters and
     /// inner clauses, which is exactly CPython's `STORE_ATTR`/`STORE_SUBSCR`
     /// position.
->>>>>>> main
+    ///
+    /// `desugared` marks a comprehension the lowerer unrolls into statements (a
+    /// generator expression or an asynchronous comprehension). Only those may
+    /// carry a general assignment target: an eager list/set/dict comprehension
+    /// is emitted as an IR node whose target is a name or an unpacking.
     fn lower_comp_target(
         &mut self,
         target: &ast::Expr,
         fs: &mut FuncState,
         saved: &mut Vec<(String, Option<LocalId>)>,
-<<<<<<< HEAD
         desugared: bool,
-    ) -> HCompTarget {
-=======
     ) -> (HCompTarget, Option<HExpr>) {
->>>>>>> main
         match target {
             ast::Expr::Name(n) => (
                 HCompTarget::Name(self.bind_comp_name(fs, n.id.as_str(), saved)),
@@ -18705,10 +18447,14 @@ impl<'a> Lowerer<'a> {
             }
             // `for obj.attr in ...` / `for obj[key] in ...`: CPython evaluates
             // the receiver (and index) on every iteration and stores the item
-            // through it. The item binds a synthetic local and a filter
-            // expression replays the store before the source filters run. The
-            // receiver expressions are lowered here, so the frame's capture
-            // plan sees their free names.
+            // through it. A desugared comprehension writes the store through
+            // the clause's own local; an eager comprehension keeps a name
+            // target and replays the store as its first filter expression.
+            // The receiver expressions are lowered here, so the frame's
+            // capture plan sees their free names.
+            ast::Expr::Attribute(_) | ast::Expr::Subscript(_) if desugared => {
+                (self.comp_store_target(target, fs), None)
+            }
             ast::Expr::Attribute(_) | ast::Expr::Subscript(_) => {
                 let item = self.comp_local(fs);
                 match self.comp_target_store(target, item, fs) {
@@ -18716,7 +18462,7 @@ impl<'a> Lowerer<'a> {
                     None => (HCompTarget::Name(item), None),
                 }
             }
-            other if desugared => self.comp_store_target(other, fs),
+            other if desugared => (self.comp_store_target(other, fs), None),
             other => {
                 self.error_at(other.range(), "unsupported comprehension target");
                 // Keep lowering with a hidden local so later diagnostics still
@@ -18726,7 +18472,6 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-<<<<<<< HEAD
     /// Bind a general assignment target (`tgt[0]`, `obj.attr`, `tgt[0:1]`, ...)
     /// inside a desugared comprehension clause.
     ///
@@ -18739,7 +18484,22 @@ impl<'a> Lowerer<'a> {
         let (line, col) = self.span(target.range());
         let item = self.comp_local(fs);
         let value = HExpr {
-=======
+            kind: HExprKind::Local(item),
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        };
+        match self.lower_store(target, value, fs) {
+            Some(store) => HCompTarget::Store {
+                item,
+                store: Box::new(store),
+            },
+            // The target form was rejected; keep lowering with the hidden
+            // local so later diagnostics still refer to a well-formed clause.
+            None => HCompTarget::Name(item),
+        }
+    }
+
     /// Build the expression that stores comprehension item `item` through an
     /// attribute or subscript target.
     ///
@@ -18754,23 +18514,11 @@ impl<'a> Lowerer<'a> {
     ) -> Option<HExpr> {
         let (line, col) = self.span(target.range());
         let item_expr = HExpr {
->>>>>>> main
             kind: HExprKind::Local(item),
             ty: Ty::Concrete(Type::Any),
             line,
             col,
         };
-<<<<<<< HEAD
-        match self.lower_store(target, value, fs) {
-            Some(store) => HCompTarget::Store {
-                item,
-                store: Box::new(store),
-            },
-            // The target form was rejected; keep lowering with the hidden
-            // local so later diagnostics still refer to a well-formed clause.
-            None => HCompTarget::Name(item),
-        }
-=======
         let store = match target {
             ast::Expr::Attribute(attr) => {
                 let object = self.expr(&attr.value, fs);
@@ -18832,7 +18580,6 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         })
->>>>>>> main
     }
 
     /// Check a comprehension unpack target (including nested containers)
@@ -18981,18 +18728,14 @@ impl<'a> Lowerer<'a> {
         iterable: HExpr,
         desugared: bool,
     ) -> HCompClause {
-<<<<<<< HEAD
-        let target = self.lower_comp_target(&generator.target, fs, saved, desugared);
-        let mut conditions = Vec::with_capacity(generator.ifs.len());
-=======
-        let (target, target_store) = self.lower_comp_target(&generator.target, fs, saved);
+        let (target, target_store) =
+            self.lower_comp_target(&generator.target, fs, saved, desugared);
         let mut conditions = Vec::with_capacity(generator.ifs.len() + 1);
         // An attribute/subscript target's store runs before the source
         // filters, matching CPython's `STORE_ATTR`/`STORE_SUBSCR`.
         if let Some(store) = target_store {
             conditions.push(store);
         }
->>>>>>> main
         for condition in &generator.ifs {
             conditions.push(self.expr(condition, fs));
         }
@@ -19964,17 +19707,12 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Resolve the target of a `for`/`async for` statement: a plain name
-<<<<<<< HEAD
-    /// already bound in this scope, a plain name declared `global`, a sequence
-    /// of unpacking targets, or any other assignment target (`tgt[0]`,
-    /// `obj.attr`, `tgt[0:1]`, ...), which binds a hidden local and stores the
-    /// item through the target on every iteration.
-=======
     /// already bound in this scope, a plain name declared `global`, an
     /// attribute/subscript target (bound through a hidden item local and the
-    /// ordinary store machinery on every iteration) or a sequence of unpacking
-    /// targets. Any other target form is diagnosed here.
->>>>>>> main
+    /// ordinary store machinery on every iteration), a sequence of unpacking
+    /// targets, or any other assignment target (`tgt[0]`, `obj.attr`,
+    /// `tgt[0:1]`, ...), which binds a hidden local and stores the item
+    /// through the target on every iteration.
     fn resolve_loop_target(
         &mut self,
         target: &ast::Expr,
@@ -21634,41 +21372,6 @@ impl<'a> Lowerer<'a> {
         // like `ForEach`; the target then stores into the fresh cell. An
         // attribute/subscript target replays its ordinary store instead.
         let mut after_item = self.loop_cell_inits(fs, &s.body, Some(s.target.as_ref()), line, col);
-<<<<<<< HEAD
-        match unpack_targets {
-            Some(targets) => after_item.push(HStmt {
-                kind: HStmtKind::Unpack {
-                    targets,
-                    value: item_ref.clone(),
-                },
-                line,
-                col,
-            }),
-            None => match name {
-                Some(local) if fs.is_cell(local) => {
-                    after_item.push(HStmt {
-                        kind: HStmtKind::CellAssign {
-                            target: local,
-                            value: item_ref.clone(),
-                        },
-                        line,
-                        col,
-                    });
-                }
-                Some(local) => {
-                    if let Some(name) = &class_name {
-                        // `STORE_NAME` for the class namespace: the awaited
-                        // item is published there on every iteration.
-                        after_item.push(self.class_loop_store(fs, name, local, line, col));
-                    }
-                }
-                None => {
-                    // `global name`: every iteration stores the awaited item
-                    // into the runtime global table. A general target
-                    // (`tgt[0]`, `obj.attr`, ...) has no name binding; its
-                    // store is emitted below through `store_target`.
-                    if let Some(name) = global_name {
-=======
         if matches!(
             s.target.as_ref(),
             ast::Expr::Attribute(_) | ast::Expr::Subscript(_)
@@ -21681,7 +21384,7 @@ impl<'a> Lowerer<'a> {
                 Some(targets) => after_item.push(HStmt {
                     kind: HStmtKind::Unpack {
                         targets,
-                        value: item_ref,
+                        value: item_ref.clone(),
                     },
                     line,
                     col,
@@ -21691,7 +21394,7 @@ impl<'a> Lowerer<'a> {
                         after_item.push(HStmt {
                             kind: HStmtKind::CellAssign {
                                 target: local,
-                                value: item_ref,
+                                value: item_ref.clone(),
                             },
                             line,
                             col,
@@ -21706,30 +21409,23 @@ impl<'a> Lowerer<'a> {
                     }
                     None => {
                         // `global name`: every iteration stores the awaited item
-                        // into the runtime global table.
-                        let name = global_name.expect("loop target validated above");
->>>>>>> main
-                        after_item.push(HStmt {
-                            kind: HStmtKind::GlobalSet {
-                                module: self.dunder_name.clone(),
-                                name,
-<<<<<<< HEAD
-                                value: item_ref.clone(),
-=======
-                                value: item_ref,
->>>>>>> main
-                            },
-                            line,
-                            col,
-                        });
+                        // into the runtime global table. A general target
+                        // (`tgt[0]`, `obj.attr`, ...) has no name binding; its
+                        // store is emitted below.
+                        if let Some(name) = global_name {
+                            after_item.push(HStmt {
+                                kind: HStmtKind::GlobalSet {
+                                    module: self.dunder_name.clone(),
+                                    name,
+                                    value: item_ref.clone(),
+                                },
+                                line,
+                                col,
+                            });
+                        }
                     }
-<<<<<<< HEAD
-                }
-            },
-=======
                 },
             }
->>>>>>> main
         }
         if general {
             // A general target (`tgt[0]`, `obj.attr`, ...): the hidden item
@@ -22985,7 +22681,7 @@ impl<'a> Lowerer<'a> {
                     let member = a.attr.as_str();
                     // A nested native module (`os.path`, `collections.abc`)
                     // is itself a first-class module value. It must win over
-                    // the parent's `python_source_module` fallback, which would
+                    // the parent's runtime attribute fallback, which would
                     // otherwise read it as a plain attribute of the parent.
                     if let Some(spec) = nested_module(module.name, member) {
                         return self.module_ref_expr(spec.name, line, col);
