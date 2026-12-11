@@ -4554,7 +4554,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 }
                 _ => {}
             },
-            _ => {}
         }
     }
     if value::as_frame(obj).is_some() {
