@@ -236,7 +236,7 @@ class StageCommandTests(unittest.TestCase):
             rendered,
             "cargo fmt --all -- --check; "
             "cargo clippy --workspace --all-targets -- -D warnings; "
-            "cargo nextest run --workspace",
+            "cargo nextest run --no-fail-fast --workspace",
         )
         self.assertEqual(render_gate_commands(make_task(gate=[])), "none")
         with_extra = render_gate_commands(

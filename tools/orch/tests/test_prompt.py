@@ -91,7 +91,7 @@ class PromptTests(unittest.TestCase):
             "Done means:",
             "cargo fmt --all -- --check",
             "cargo clippy --workspace --all-targets -- -D warnings",
-            "cargo nextest run --workspace",
+            "cargo nextest run --no-fail-fast --workspace",
         ]
         for text in expected:
             with self.subTest(text=text):
@@ -102,7 +102,7 @@ class PromptTests(unittest.TestCase):
         task = make_task("cmd", gate=["clippy", "nextest"], crates=["a", "b"])
         footer = build_footer(task)
         self.assertIn("cargo clippy -p a -p b --all-targets -- -D warnings", footer)
-        self.assertIn("cargo nextest run -p a -p b", footer)
+        self.assertIn("cargo nextest run --no-fail-fast -p a -p b", footer)
 
     def test_footer_renders_empty_gate(self):
         """Test footer renders empty gate."""
