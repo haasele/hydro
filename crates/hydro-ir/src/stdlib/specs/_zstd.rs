@@ -12,7 +12,14 @@ pub static _ZSTD: ModuleSpec = ModuleSpec {
         f("get_frame_info", 1, 1, Type::Tuple),
         f("train_dict", 3, 3, Type::Bytes),
         f("finalize_dict", 5, 5, Type::Bytes),
-        f("get_param_bounds", 2, 2, Type::Tuple),
+        // `get_param_bounds($module, /, parameter, is_compress)`.
+        kw(
+            "get_param_bounds",
+            2,
+            2,
+            Type::Tuple,
+            &["parameter", "is_compress"],
+        ),
         f("set_parameter_types", 2, 2, Type::Any),
         f("_zstd_compressor_init", 1, 4, Type::Any),
         f("_zstd_compress", 2, 3, Type::Bytes),

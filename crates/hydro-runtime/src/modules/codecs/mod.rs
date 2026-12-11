@@ -394,6 +394,9 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         // that overrides the identity byte<->code-point table.
         "charmap_encode" => charmap_encode_entry(args),
         "charmap_decode" => charmap_decode_entry(args),
+        "charmap_build" => charmap_build(args),
+        "make_identity_dict" => make_identity_dict(args),
+        "make_encoding_map" => make_encoding_map(args),
         "lookup" => lookup(args),
         "getdecoder" => codec_member(args, "decode"),
         "getencoder" => codec_member(args, "encode"),
@@ -1203,6 +1206,78 @@ fn charmap_decode_entry(args: &[i64]) -> i64 {
     }
     let consumed = ops::int_result(data.len() as i64);
     value::tuple_new(vec![value::str_alloc(value::str_from_codes(out)), consumed])
+}
+
+/// `charmap_build(map)` -> the encoding table for a 256-entry decoding
+/// string: every character of `map` maps to the byte index holding it.
+///
+/// CPython's C implementation returns an opaque trie; every consumer in the
+/// stdlib (`encodings/*.py` pass it back to `charmap_encode`) only needs a
+/// code-point -> byte mapping, which is the dict form here.
+fn charmap_build(args: &[i64]) -> i64 {
+    let Some(map) = value::as_str(args[0]) else {
+        return type_error(&format!(
+            "charmap_build() argument 1 must be str, not {}",
+            value::type_name(args[0])
+        ));
+    };
+    let codes: Vec<u32> = value::str_codes(map).take(256).collect();
+    if codes.is_empty() {
+        return type_error("charmap_build() argument must not be an empty string");
+    }
+    let mut pairs = Vec::with_capacity(codes.len());
+    for (index, code) in codes.into_iter().enumerate() {
+        pairs.push((
+            ops::int_result(i64::from(code)),
+            ops::int_result(index as i64),
+        ));
+    }
+    value::dict_new(pairs)
+}
+
+/// `make_identity_dict(rng)` -> `{item: item}` for every item yielded.
+fn make_identity_dict(args: &[i64]) -> i64 {
+    let iterator = crate::iter::iter_new(args[0]);
+    if exc::pending() {
+        return NONE;
+    }
+    let mut pairs = Vec::new();
+    loop {
+        let mut item = NONE;
+        let status = crate::iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            return NONE;
+        }
+        if status == 0 {
+            break;
+        }
+        pairs.push((item, item));
+    }
+    value::dict_new(pairs)
+}
+
+/// `make_encoding_map(decoding_map)` -> the inverse mapping.
+///
+/// A target that several keys decode to is ambiguous, so it is stored as
+/// `None` and the charmap encoder reports it as undefined.
+fn make_encoding_map(args: &[i64]) -> i64 {
+    let Some(source) = value::as_dict(args[0]) else {
+        return type_error(&format!(
+            "make_encoding_map() argument must be a dict, not {}",
+            value::type_name(args[0])
+        ));
+    };
+    let mut pairs: Vec<(i64, i64)> = Vec::with_capacity(source.len());
+    for (key, item) in source {
+        match pairs
+            .iter_mut()
+            .find(|(target, _)| crate::core::container::equals(*target, *item))
+        {
+            Some(slot) => slot.1 = NONE,
+            None => pairs.push((*item, *key)),
+        }
+    }
+    value::dict_new(pairs)
 }
 
 /// Encodes `text` as UTF-8, including the lone surrogates a runtime string

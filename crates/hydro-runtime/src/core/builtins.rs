@@ -1978,6 +1978,14 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
     if let Some(state) = value::as_ext_function(function) {
         return modules::extension::call_value(state, argc, argv);
     }
+    // `staticmethod` objects are callable themselves since Python 3.10
+    // (`@staticmethod` at module scope, then calling the result); they call
+    // their wrapped target. `classmethod` and `property` stay non-callable.
+    if let Some(state) = value::as_descriptor(function) {
+        if state.kind == value::DescriptorKind::Staticmethod {
+            return call(state.target, argc, argv);
+        }
+    }
     if let Some(instance) = value::as_instance(function) {
         if value::class_lookup(instance.class, "__call__").is_some() {
             return methods::call(function, b"__call__".as_ptr(), "__call__".len(), argc, argv);
@@ -2697,6 +2705,13 @@ pub(crate) fn call_kw(
     }
     if value::as_ext_object(function).is_some() {
         return modules::extension::ext_object_call_kw(function, argc, argv, kwargc, kw_argv);
+    }
+    // A `staticmethod` object is callable and forwards both arguments and
+    // keywords to its wrapped target (Python 3.10+).
+    if let Some(state) = value::as_descriptor(function) {
+        if state.kind == value::DescriptorKind::Staticmethod {
+            return call_kw(state.target, argc, argv, kwargc, kw_argv);
+        }
     }
     if value::as_class(function).is_some() {
         let class = function;
