@@ -314,6 +314,12 @@ fn operator_call(function: &str, args: &[i64]) -> i64 {
         "not_" => ops::unop(ops::OP_NOT, args[0]),
         "abs" => crate::builtins::abs(args[0]),
         "truth" => value::truthy_value(args[0]),
+        // Identity comparisons. The operands are tagged values, so identity
+        // is the raw handle comparison.
+        "is_" => value::bool_value(args[0] == args[1]),
+        "is_not" => value::bool_value(args[0] != args[1]),
+        "is_none" => value::bool_value(args[0] == value::NONE),
+        "is_not_none" => value::bool_value(args[0] != value::NONE),
         _ => missing_attribute("operator", function),
     }
 }

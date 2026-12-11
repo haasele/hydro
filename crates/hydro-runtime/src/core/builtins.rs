@@ -3695,17 +3695,14 @@ pub(crate) fn call_kw(
                     let Some(keyword) = value::as_str(pair[0]) else {
                         return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
                     };
-                    if merged_keywords
-                        .iter()
-                        .any(|(existing, _)| existing.as_str() == keyword)
+                    if let Some(existing) = merged_keywords
+                        .iter_mut()
+                        .find(|(existing, _)| existing.as_str() == keyword)
                     {
-                        return exc::raise_with_message(
-                            TYPE_ERROR,
-                            &format!(
-                                "{}() got multiple values for keyword argument '{keyword}'",
-                                func.name
-                            ),
-                        );
+                        // `functools.partial`: call-site keywords override the
+                        // keywords bound at construction time.
+                        existing.1 = pair[1];
+                        continue;
                     }
                     merged_keywords.push((keyword.to_string(), pair[1]));
                 }
@@ -7503,6 +7500,12 @@ fn dir_value(object: i64) -> i64 {
                 .into_iter()
                 .map(|(name, _)| name),
         );
+    } else if let Some(pairs) = value::as_namespace(object) {
+        // A compiled module's namespace (or an `argparse.Namespace`) is a
+        // native attribute bag; `dir()` lists its bound names.
+        names.push("__class__".to_string());
+        names.push("__dict__".to_string());
+        names.extend(pairs.iter().map(|(name, _)| name.clone()));
     } else if let Some(function) = value::as_function(object) {
         // A bound method proxies the underlying function's metadata and
         // attribute dictionary, like CPython's method objects.

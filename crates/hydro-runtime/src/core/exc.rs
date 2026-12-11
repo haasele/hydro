@@ -6070,6 +6070,16 @@ pub(crate) fn exception_attr(object: i64, name: &str) -> Option<i64> {
         "msg" if is_syntax_tag(data.tag) => {
             keyword_value(data, "msg").unwrap_or_else(|| value::str_alloc(data.msg.clone()))
         }
+        // The unicode error family keeps its structured members as the
+        // positional arguments `(encoding, object, start, end, reason)`.
+        "encoding" | "object" | "start" | "end" | "reason"
+            if matches!(
+                data.tag,
+                UNICODE_DECODE_ERROR | UNICODE_ENCODE_ERROR | UNICODE_TRANSLATE_ERROR
+            ) =>
+        {
+            unicode_error_member(data, name)?
+        }
         _ => {
             if !exception_keyword_names(data.tag).contains(&name) {
                 return None;
@@ -6077,6 +6087,30 @@ pub(crate) fn exception_attr(object: i64, name: &str) -> Option<i64> {
             keyword_value(data, name).unwrap_or(NONE)
         }
     })
+}
+
+/// The structured members of a `UnicodeDecodeError`/`UnicodeEncodeError`/
+/// `UnicodeTranslateError`, recovered from the positional payload.
+///
+/// The encode/decode constructors take `(encoding, object, start, end,
+/// reason)`; `UnicodeTranslateError` omits the leading encoding.
+fn unicode_error_member(data: &ExcData, name: &str) -> Option<i64> {
+    let translate = data.tag == UNICODE_TRANSLATE_ERROR;
+    let slot = |index: usize| data.args.get(index);
+    let text = |index: usize| slot(index).map(|item| value::str_from_bytes(item.as_bytes()));
+    let position = |index: usize| {
+        slot(index)
+            .and_then(|item| item.parse::<i64>().ok())
+            .map(|number| value::encode_int(number).unwrap_or(NONE))
+    };
+    match name {
+        "encoding" if !translate => text(0),
+        "object" => text(if translate { 0 } else { 1 }),
+        "start" => position(if translate { 1 } else { 2 }),
+        "end" => position(if translate { 2 } else { 3 }),
+        "reason" => text(if translate { 3 } else { 4 }),
+        _ => None,
+    }
 }
 
 /// Assigns a writable exception attribute. Returns `None` when `name` is not
