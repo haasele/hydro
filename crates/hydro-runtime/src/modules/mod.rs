@@ -80,7 +80,7 @@ pub(crate) use math::floor_sqrt_int;
 #[allow(unused_imports)]
 pub(crate) use pathlib::pathlib_instantiate;
 #[allow(unused_imports)]
-pub(crate) use random::random_method;
+pub(crate) use random::{random_method, random_method_kw};
 #[allow(unused_imports)]
 pub(crate) use sys::{python_hexversion, recursion_limit};
 pub(crate) use threading::THREAD_STACK_SIZE;
@@ -313,7 +313,17 @@ fn resolve_native(
     module: &str,
     function: &str,
 ) -> Option<(&'static str, &'static str, &'static stdlib::FunctionSpec)> {
-    let module_name = stdlib::module(module)?.name;
+    let Some(central) = stdlib::module(module) else {
+        // A fallback-only directory module (`subprocess`) has no central
+        // spec: the vendored Python source is the provider, and the native
+        // dispatcher only serves internal callers. Its directory-local table
+        // supplies both the arity and the interned module name.
+        let definition = registry::lookup(module)?;
+        let spec = definition.function_spec?(function)?;
+        let module_name = registry::canonical_name(module)?;
+        return Some((module_name, spec.name, spec));
+    };
+    let module_name = central.name;
     if let Some(spec) = supplemental_function(module, function) {
         return Some((module_name, spec.name, spec));
     }
@@ -596,7 +606,10 @@ fn alias_target(module: &str) -> Option<&'static str> {
         "_statistics" => "statistics",
         "_queue" => "queue",
         "_bisect" => "bisect",
-        "_heapq" => "heapq",
+        // `_heapq` is deliberately absent: `_heapq.heapify.__module__` must be
+        // `_heapq` (test_heapq checks the accelerator's own spelling), and the
+        // `_heapq` spec already dispatches into the shared heapq
+        // implementation.
         "_struct" => "struct",
         "_asyncio" => "asyncio",
         "_multiprocessing" => "multiprocessing",
@@ -671,7 +684,7 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     // `ntpath` member keeps sharing `os.path`'s platform behaviour through
     // the alias below).
     if module == "ntpath" && name == "splitroot" {
-        return value::native_function_new("ntpath", "splitroot", 1);
+        return value::native_function_cached("ntpath", "splitroot", 1);
     }
     // Accelerator and platform alias modules (`_abc`, `_types`, `posix`,
     // `posixpath`, `_frozen_importlib_external`, ...) expose the members of
@@ -713,7 +726,7 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     }
     if let Some(spec) = stdlib::function(module, name) {
         let module_name = stdlib::module(module).map(|m| m.name).unwrap_or("<module>");
-        return value::native_function_new(module_name, spec.name, spec.max_args);
+        return value::native_function_cached(module_name, spec.name, spec.max_args);
     }
     if stdlib::constant(module, name).is_some() {
         return constant_value(module, name);
@@ -1575,24 +1588,42 @@ fn sys_implementation() -> i64 {
     implementation
 }
 
-/// Builds `sys.path` from the environment.
+/// Builds `sys.path` from the environment and the running program.
 ///
-/// Order: `HYDRO_SITE_PACKAGES`, the site-packages directories of
-/// `VIRTUAL_ENV` then `CONDA_PREFIX`, `PYTHONPATH` and finally the
-/// pure-Python standard library modules vendored with Hydro (`stdlib/py`, see
-/// [`bundled_stdlib_root`]). The vendored tree comes last so any explicit
+/// The main script's directory comes first, like CPython's `sys.path[0]`.
+/// Official-test helpers such as `test.support.findfile` resolve relative
+/// data files (`subprocessdata/fd_status.py`) against the script directory;
+/// without it they return a relative path that cannot be executed from the
+/// test runner's working directory.
+///
+/// The rest is ordered as before: `HYDRO_SITE_PACKAGES`, the site-packages
+/// directories of `VIRTUAL_ENV` then `CONDA_PREFIX`, `PYTHONPATH` and finally
+/// the pure-Python standard library modules vendored with Hydro (`stdlib/py`,
+/// see [`bundled_stdlib_root`]). The vendored tree comes last so any explicit
 /// environment root shadows it; no other stdlib override variable is
 /// consulted. Empty, missing and non-directory entries are dropped and
 /// duplicates are kept once, so the result is deterministic for a given
 /// environment.
 pub(crate) fn search_path() -> Vec<String> {
-    search_path_from(
+    let mut path = Vec::new();
+    // Only a JIT program has a source file; an AOT binary's argv[0] is the
+    // executable, not a script to resolve imports against.
+    if let Some(source) = crate::concurrency::process::jit_source() {
+        if let Some(directory) = source.parent() {
+            let directory = directory.to_string_lossy().into_owned();
+            if !directory.is_empty() {
+                path.push(directory);
+            }
+        }
+    }
+    path.extend(search_path_from(
         std::env::var_os("HYDRO_SITE_PACKAGES").as_deref(),
         std::env::var_os("PYTHONPATH").as_deref(),
         std::env::var_os("VIRTUAL_ENV").as_deref(),
         std::env::var_os("CONDA_PREFIX").as_deref(),
         bundled_stdlib_root().as_deref(),
-    )
+    ));
+    path
 }
 
 /// Directory of the pure-Python standard library modules vendored with Hydro

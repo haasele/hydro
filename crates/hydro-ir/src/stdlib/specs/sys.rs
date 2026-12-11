@@ -95,6 +95,9 @@ pub static SYS: ModuleSpec = ModuleSpec {
     ],
     constants: &[
         c("argv", Type::List),
+        // `sys.warnoptions`: the warning filters requested by the
+        // environment (identity-stable list).
+        c("warnoptions", Type::List),
         // `sys.float_info`: the platform IEEE-754 binary64 limits.
         c("float_info", Type::Any),
         // `sys.thread_info`: native thread-library metadata.

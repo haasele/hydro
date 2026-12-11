@@ -18,11 +18,13 @@
 //! * Lock order: `GLOBAL` (registry) before the heap mutex, never after.
 //!   `GLOBAL` is only held after all threads are parked or briefly during the
 //!   sweep partition, never across a payload drop. `GRAPH_LOCK` serialises
-//!   container mutation against marking; `WORKLIST` is never held while
-//!   acquiring `GRAPH_LOCK`, a queue mutex or `GLOBAL`. `GC_LOCK` is only
-//!   taken with `try_lock`, so a second collector skips. `GLOBAL_ROOTS` (the
-//!   process-wide root list) is taken by the mutator for an append and by the
-//!   marker for its walk; the walk may take `WORKLIST`, never the reverse.
+//!   container mutation against marking and is reentrant on one thread (user
+//!   code running under a container guard may read a cell); `WORKLIST` is
+//!   never held while acquiring `GRAPH_LOCK`, a queue mutex or `GLOBAL`.
+//!   `GC_LOCK` is only taken with `try_lock`, so a second collector skips.
+//!   `GLOBAL_ROOTS` (the process-wide root list) is taken by the mutator for
+//!   an append and by the marker for its walk; the walk may take `WORKLIST`,
+//!   never the reverse.
 //!   `FINALIZERS` is a leaf: it may be taken under `GLOBAL` or the local heap
 //!   and it may push to `WORKLIST` while holding it, but it is never held
 //!   across user code, a payload drop or another GC lock. No guard is held
@@ -567,12 +569,66 @@ pub(crate) const BLACK: u8 = 2;
 /// across a blocking operation or a safepoint.
 static GRAPH_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+// Per-thread nesting depth of [`GRAPH_LOCK`].
+//
+// The graph lock is taken across user code (a container mutation may run a
+// user `__eq__`), and that code can re-enter the collector through
+// [`crate::value`] container accessors. A plain [`Mutex`] is not reentrant,
+// so the outermost acquisition owns the mutex and nested ones only record
+// that this thread already holds it.
+std::thread_local! {
+    static GRAPH_LOCK_DEPTH: Cell<usize> = const { Cell::new(0) };
+    // The real guard lives here, not in a particular `GraphLockGuard`, so an
+    // out-of-order drop cannot release the mutex while a nested holder on the
+    // same thread is still alive. The last drop (depth reaches 0) clears it.
+    static GRAPH_LOCK_OWNER: RefCell<Option<MutexGuard<'static, ()>>> = const { RefCell::new(None) };
+}
+
+/// Reentrant handle to the graph lock, returned by [`graph_lock`].
+///
+/// Every acquisition increments a per-thread depth; the outermost one takes
+/// the real [`MutexGuard`] and parks it in thread-local storage until the
+/// depth returns to zero.
+pub(crate) struct GraphLockGuard {
+    _private: (),
+}
+
+impl Drop for GraphLockGuard {
+    fn drop(&mut self) {
+        let remaining = GRAPH_LOCK_DEPTH.with(|depth| {
+            let remaining = depth.get().saturating_sub(1);
+            depth.set(remaining);
+            remaining
+        });
+        if remaining == 0 {
+            GRAPH_LOCK_OWNER.with(|owner| {
+                let guard = owner.borrow_mut().take();
+                drop(guard);
+            });
+        }
+    }
+}
+
 /// Locks the graph, ignoring poisoning: a panic in user code must not leave
 /// the collector or a container mutator permanently locked out.
-pub(crate) fn graph_lock() -> MutexGuard<'static, ()> {
-    GRAPH_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+///
+/// Reentrant on the calling thread: the outermost call takes [`GRAPH_LOCK`],
+/// nested calls only increase the depth, and only the outermost drop releases
+/// the mutex for other threads.
+pub(crate) fn graph_lock() -> GraphLockGuard {
+    let depth = GRAPH_LOCK_DEPTH.get();
+    if depth == 0 {
+        let guard = GRAPH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        GRAPH_LOCK_OWNER.with(|owner| {
+            *owner.borrow_mut() = Some(guard);
+        });
+        GRAPH_LOCK_DEPTH.set(1);
+    } else {
+        GRAPH_LOCK_DEPTH.set(depth + 1);
+    }
+    GraphLockGuard { _private: () }
 }
 
 /// Set while a shared-mode collection is marking. Allocations are born grey
@@ -5389,6 +5445,29 @@ mod tests {
         STATS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The graph lock must be reentrant on one thread: a container mutation
+    /// holds it while user code (e.g. `__eq__`) may read a closure cell and
+    /// take it again. The spawned thread leaks if the lock is not reentrant,
+    /// which is why the wait is bounded instead of an unbounded `recv`.
+    #[test]
+    fn graph_lock_nests_on_one_thread() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let outer = graph_lock();
+            {
+                let _nested = graph_lock();
+                let _deepest = graph_lock();
+                tx.send(()).expect("graph lock test receiver dropped");
+            }
+            drop(outer);
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("nested graph_lock() calls deadlocked");
+        worker.join().expect("graph lock worker panicked");
+        // The outermost drop must have released the mutex for this thread.
+        drop(graph_lock());
     }
 
     #[test]

@@ -102,7 +102,12 @@ def make_fake_harness(directory, name="omp", body='echo "agent-output" >> allowe
 
 
 def env_with_path(directory):
-    """Return an environment with directory prepended to PATH."""
+    """Return an environment with directory prepended to PATH.
+
+    Tests never touch the real systemd: harness scopes are disabled unless a
+    test explicitly enables them with fake systemd-run/systemctl scripts.
+    """
     env = os.environ.copy()
     env["PATH"] = str(directory) + os.pathsep + env.get("PATH", "")
+    env["HYDRO_ORCH_SCOPE"] = "off"
     return env

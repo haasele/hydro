@@ -331,6 +331,7 @@ pub(crate) fn is_virtual_instance(value: i64, ancestor: i64) -> bool {
         return false;
     }
     let class = value::type_class(value);
+<<<<<<< HEAD
     // The ABC hook decides before any real or registered edge; a definite
     // `False` from it vetoes a registration, matching `__subclasscheck__`.
     if value::as_class(class).is_some() {
@@ -340,6 +341,13 @@ pub(crate) fn is_virtual_instance(value: i64, ancestor: i64) -> bool {
         if is_virtual_subclass_after_hook(class, ancestor) {
             return true;
         }
+=======
+    // Native scalars report their builtin spelling, which names the cached
+    // native class the ABC registry stores; resolve it before matching edges.
+    let class = value::builtin_type_class(class).unwrap_or(class);
+    if value::as_class(class).is_some() && is_virtual_subclass(class, ancestor) {
+        return true;
+>>>>>>> main
     }
     if VIRTUAL_EDGES.load(Ordering::Relaxed) == 0 {
         return false;
@@ -645,10 +653,15 @@ fn edge_matches_instance(value: i64, target: i64) -> bool {
 
 /// Whether two edge targets name the same class.
 ///
-/// Extension handles are distinct heap values even when they wrap the same
-/// `PyTypeObject`, so a second registration of the same C class must compare
-/// the underlying type pointer instead of the handle.
+/// A builtin type spelling (`dict`) and the cached native class it names are
+/// the same target: the native registrations record the class, while
+/// `Mapping.register(dict)` passes the spelling. Extension handles are
+/// distinct heap values even when they wrap the same `PyTypeObject`, so a
+/// second registration of the same C class must compare the underlying type
+/// pointer instead of the handle.
 fn same_target(left: i64, right: i64) -> bool {
+    let left = value::builtin_type_class(left).unwrap_or(left);
+    let right = value::builtin_type_class(right).unwrap_or(right);
     if left == right {
         return true;
     }

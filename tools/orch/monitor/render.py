@@ -106,6 +106,10 @@ def _task_line(task: dict) -> str:
         line += f"\n    gate: {stages}"
     if task.get("error"):
         line += f"\n    error: {task['error']}"
+    for record in task.get("steering") or []:
+        line += (
+            f"\n    steered [{record.get('kind', '?')}]: {record.get('text', '')}"
+        )
     return line
 
 
@@ -120,7 +124,15 @@ def _tasks_text(state: dict) -> list[str]:
         lines.append("  n/a (.hydro/orch missing)")
         return lines
     for item in running:
-        lines.append(f"  running: {item.get('id')}  stream={item.get('stream')}")
+        control = " steerable" if item.get("has_control") else ""
+        lines.append(
+            f"  running: {item.get('id')}  {_text(item.get('harness'))}"
+            f"{control}  stream={item.get('stream')}"
+        )
+        for record in item.get("steering") or []:
+            lines.append(
+                f"    steered [{record.get('kind', '?')}]: {record.get('text', '')}"
+            )
     if not results and not running:
         lines.append("  no tasks recorded")
     for task in results:
@@ -136,6 +148,49 @@ def _tasks_text(state: dict) -> list[str]:
             f"[{entry.get('status', '?')}]  rounds={_text(entry.get('rounds'), '0')}  "
             f"{_text(entry.get('duration')):>8}  {entry.get('cost_text', 'n/a'):>10}  "
             f"failed={failed}{title}"
+        )
+    return lines
+
+
+def _coord_holder_text(holder: dict) -> str:
+    """Render one slot holder or waiter as a single line."""
+    lane = holder.get("lane") or "main"
+    task = holder.get("task")
+    who = lane + (f" task {task}" if task else "")
+    command = holder.get("command") or "n/a"
+    age = holder.get("age_text") or "n/a"
+    pid = holder.get("pid")
+    suffix = f"pid {pid}" if pid else "no pid"
+    return f"{who}: {command} ({age}, {suffix})"
+
+
+def _coord_text(state: dict) -> list[str]:
+    """Render the build slots, waiters and board section of the text view."""
+    coord = state.get("coord") or {}
+    lines = ["== COORDINATION"]
+    if not coord.get("available"):
+        lines.append("  n/a (no build slots or board yet)")
+        return lines
+    for slot in coord.get("slots") or []:
+        holder = slot.get("holder")
+        if holder:
+            lines.append(f"  slot {slot.get('index')}: {_coord_holder_text(holder)}")
+        else:
+            lines.append(f"  slot {slot.get('index')}: free")
+    waiters = coord.get("waiters") or []
+    for waiter in waiters:
+        lines.append(f"  waiting: {_coord_holder_text(waiter)}")
+    board = coord.get("board") or []
+    lines.append(f"  board (last {len(board)}):")
+    if not board:
+        lines.append("    n/a")
+    for entry in board:
+        who = str(entry.get("lane") or "main")
+        if entry.get("task"):
+            who += f"/{entry['task']}"
+        lines.append(
+            f"    {entry.get('ts', '?')}  {who:<14} [{entry.get('kind', 'note')}] "
+            f"{entry.get('text', '')}"
         )
     return lines
 
@@ -314,6 +369,7 @@ def render_text(state: dict, show_all: bool = False) -> str:
     for section in (
         _now_text,
         _alerts_text,
+        _coord_text,
         _agents_text,
         _tasks_text,
         _streams_text,
@@ -401,6 +457,34 @@ def _html_agents(state: dict) -> str:
     return "".join(parts)
 
 
+def _html_steering(entry: dict) -> str:
+    """Render one task's steering log (already recorded messages)."""
+    records = entry.get("steering") or []
+    if not records:
+        return ""
+    items = []
+    for record in records:
+        reply = str(record.get("reply") or "")
+        suffix = f" ({reply})" if reply and reply != "ok" else ""
+        items.append(
+            f'<li>{_esc(record.get("ts"))} [{_esc(record.get("kind"))}] '
+            f'{_esc(record.get("text"))}{_esc(suffix)}</li>'
+        )
+    return '<ul class="steering">' + "".join(items) + "</ul>"
+
+
+def _steer_form(task_id: object) -> str:
+    """Render the steering input of one live omp task."""
+    return (
+        f'<form class="steer" data-task="{_esc(task_id)}">'
+        '<input type="text" name="message" placeholder="steer this agent" '
+        'autocomplete="off">'
+        '<button type="submit">steer</button>'
+        '<span class="steer-result"></span>'
+        "</form>"
+    )
+
+
 def _html_tasks(state: dict) -> str:
     """Render the dispatcher task list HTML."""
     tasks = state.get("tasks") or {}
@@ -410,7 +494,12 @@ def _html_tasks(state: dict) -> str:
     for item in tasks.get("running") or []:
         parts.append(
             f'<div class="task running"><span class="tid">{_esc(item.get("id"))}</span> '
-            f'{_chip("running")} <span class="muted">{_esc(item.get("stream"))}</span></div>'
+            f'{_chip("running")} '
+            f'<span class="muted">{_esc(item.get("harness"))} · '
+            f'{_esc(item.get("stream"))}</span>'
+            + _html_steering(item)
+            + (_steer_form(item.get("id")) if item.get("has_control") else "")
+            + "</div>"
         )
     for task in tasks.get("results") or []:
         stages = " ".join(
@@ -426,6 +515,7 @@ def _html_tasks(state: dict) -> str:
             f'<span class="muted">rounds={_esc(task.get("rounds"))} · '
             f'{_esc(task.get("duration"))} · cost {_esc(task.get("cost_text"))}</span>'
             + (f'<div class="stages">{stages}</div>' if stages else "")
+            + _html_steering(task)
             + (
                 f'<div class="error">{_esc(task.get("error"))}</div>'
                 if task.get("error")
@@ -458,6 +548,56 @@ def _html_tasks(state: dict) -> str:
         )
     else:
         parts.append('<p class="muted">no ledger entries</p>')
+    return "".join(parts)
+
+
+def _html_coord(state: dict) -> str:
+    """Render the build slots, waiters and board panel HTML."""
+    coord = state.get("coord") or {}
+    if not coord.get("available"):
+        return '<p class="muted">n/a (no build slots or board yet)</p>'
+    parts = ['<ul class="slots">']
+    for slot in coord.get("slots") or []:
+        holder = slot.get("holder")
+        if holder:
+            parts.append(
+                f'<li><b>slot {_esc(slot.get("index"))}</b> held by '
+                f'{_esc(_coord_holder_text(holder))}</li>'
+            )
+        else:
+            parts.append(f'<li><b>slot {_esc(slot.get("index"))}</b> free</li>')
+    parts.append("</ul>")
+    waiters = coord.get("waiters") or []
+    if waiters:
+        parts.append(
+            '<p class="muted">waiting: '
+            + "; ".join(_esc(_coord_holder_text(waiter)) for waiter in waiters)
+            + "</p>"
+        )
+    board = coord.get("board") or []
+    parts.append(f'<h3>board (last {len(board)})</h3>')
+    if not board:
+        parts.append('<p class="muted">n/a</p>')
+        return "".join(parts)
+    rows = []
+    for entry in board:
+        who = str(entry.get("lane") or "main")
+        if entry.get("task"):
+            who += f"/{entry['task']}"
+        rows.append(
+            "<tr>"
+            f"<td>{_esc(entry.get('ts'))}</td>"
+            f"<td>{_esc(who)}</td>"
+            f"<td>{_esc(entry.get('kind'))}</td>"
+            f"<td>{_esc(entry.get('text'))}</td>"
+            "</tr>"
+        )
+    parts.append(
+        '<table class="board"><thead><tr><th>ts</th><th>lane/task</th>'
+        "<th>kind</th><th>note</th></tr></thead><tbody>"
+        + "".join(rows)
+        + "</tbody></table>"
+    )
     return "".join(parts)
 
 
@@ -849,6 +989,63 @@ function renderAgents(root, state) {
   }
 }
 
+const steerDrafts = new Map();
+
+function renderSteering(parent, records) {
+  if (!records || !records.length) return;
+  const list = add(parent, 'ul', 'steering');
+  for (const record of records) {
+    const reply = value(record.reply, '');
+    const suffix = reply && reply !== 'ok' ? ' (' + reply + ')' : '';
+    add(list, 'li', null, value(record.ts) + ' [' + value(record.kind) + '] ' + value(record.text) + suffix);
+  }
+}
+
+function addSteerForm(parent, taskId) {
+  const form = add(parent, 'form', 'steer');
+  form.dataset.task = taskId;
+  const input = add(form, 'input', null);
+  input.type = 'text';
+  input.name = 'message';
+  input.placeholder = 'steer this agent';
+  input.autocomplete = 'off';
+  input.value = steerDrafts.get(taskId) || '';
+  input.addEventListener('input', () => steerDrafts.set(taskId, input.value));
+  const button = add(form, 'button', null, 'steer');
+  button.type = 'submit';
+  add(form, 'span', 'steer-result');
+}
+
+async function submitSteer(form) {
+  const task = form.dataset.task;
+  const input = form.querySelector('input[name="message"]');
+  const status = form.querySelector('.steer-result');
+  const message = (input && input.value ? input.value : '').trim();
+  if (!message) { if (status) status.textContent = 'empty message'; return; }
+  if (status) status.textContent = 'sending…';
+  try {
+    const response = await fetch('/api/steer', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task: task, message: message }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.ok) throw new Error(data.error || ('HTTP ' + response.status));
+    if (status) status.textContent = 'steered';
+    if (input) input.value = '';
+    steerDrafts.delete(task);
+  } catch (err) {
+    if (status) status.textContent = 'error: ' + (err && err.message ? err.message : err);
+  }
+}
+
+document.addEventListener('submit', (event) => {
+  const form = event.target.closest('form.steer');
+  if (!form) return;
+  event.preventDefault();
+  submitSteer(form);
+});
+
 function renderTasks(root, state) {
   const tasks = state.tasks || {};
   if (!tasks.available) { add(root, 'p', 'muted', 'n/a (.hydro/orch missing)'); return; }
@@ -856,7 +1053,9 @@ function renderTasks(root, state) {
     const div = add(root, 'div', 'task running');
     add(div, 'span', 'tid', value(item.id));
     chip(div, 'running');
-    add(div, 'span', 'muted', ' ' + value(item.stream));
+    add(div, 'span', 'muted', ' ' + value(item.harness) + ' · ' + value(item.stream));
+    renderSteering(div, item.steering);
+    if (item.has_control) addSteerForm(div, item.id);
   }
   for (const task of tasks.results || []) {
     const div = add(root, 'div', 'task');
@@ -873,6 +1072,7 @@ function renderTasks(root, state) {
         add(row, 'span', 'muted', ' ' + value(stage.duration_text) + '  ');
       }
     }
+    renderSteering(div, task.steering);
     if (task.error) add(div, 'div', 'error', task.error);
   }
   add(root, 'h3', null, 'ledger');
@@ -1248,8 +1448,46 @@ function renderSystem(root, state) {
   add(line, 'b', null, value(system.disk_text));
 }
 
+function coordHolderText(holder) {
+  const who = value(holder.lane) + (holder.task ? ' task ' + holder.task : '');
+  return who + ': ' + value(holder.command) + ' (' + value(holder.age_text) + ')';
+}
+
+function renderCoord(root, state) {
+  const coord = state.coord || {};
+  if (!coord.available) { add(root, 'p', 'muted', 'n/a (no build slots or board yet)'); return; }
+  for (const slot of coord.slots || []) {
+    if (slot.holder) {
+      const line = add(root, 'p');
+      add(line, 'b', null, 'slot ' + value(slot.index));
+      add(line, 'span', null, ' held by ' + coordHolderText(slot.holder));
+    } else {
+      add(root, 'p', 'muted', 'slot ' + value(slot.index) + ': free');
+    }
+  }
+  for (const waiter of coord.waiters || []) {
+    add(root, 'p', 'muted', 'waiting: ' + coordHolderText(waiter));
+  }
+  const board = coord.board || [];
+  add(root, 'h3', null, 'board (last ' + board.length + ')');
+  if (!board.length) { add(root, 'p', 'muted', 'n/a'); return; }
+  const table = add(root, 'table', 'board');
+  const head = add(table, 'thead');
+  const row = add(head, 'tr');
+  for (const name of ['ts', 'lane/task', 'kind', 'note']) add(row, 'th', null, name);
+  const body = add(table, 'tbody');
+  for (const entry of board) {
+    const tr = add(body, 'tr');
+    add(tr, 'td', null, value(entry.ts));
+    add(tr, 'td', null, value(entry.lane) + (entry.task ? '/' + entry.task : ''));
+    add(tr, 'td', null, value(entry.kind));
+    add(tr, 'td', null, value(entry.text));
+  }
+}
+
 const SECTIONS = {
   now: renderNow,
+  coord: renderCoord,
   agents: renderAgents,
   tasks: renderTasks,
   streams: renderStreams,
@@ -1399,6 +1637,18 @@ td.session { color: var(--muted); }
 details.blocks { margin: 6px 0; }
 details.blocks summary { color: var(--muted); cursor: pointer; }
 details.blocks pre { margin: 4px 0 4px 16px; white-space: pre-wrap; word-break: break-word; color: var(--text); }
+ul.steering { margin: 4px 0 4px 16px; color: var(--muted); }
+ul.steering li { list-style: none; }
+form.steer { display: flex; gap: 6px; align-items: center; margin: 6px 0 2px; }
+form.steer input {
+  background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 3px 8px; min-width: 280px; font: inherit;
+}
+form.steer button {
+  background: var(--bg); color: var(--accent); border: 1px solid var(--accent);
+  border-radius: 6px; padding: 3px 10px; font: inherit; cursor: pointer;
+}
+form.steer .steer-result { color: var(--muted); }
 #conn { margin-left: 8px; }
 #conn.bad { animation: pulse 1.6s infinite; }
 @keyframes pulse { 50% { opacity: .45; } }
@@ -1411,6 +1661,7 @@ details.blocks pre { margin: 4px 0 4px 16px; white-space: pre-wrap; word-break: 
 </header>
 <div id="now">__NOW__</div>
 <div id="banner">__BANNER__</div>
+<section><h2>Coordination</h2><div id="coord">__COORD__</div></section>
 <section><h2>Agents</h2><div id="agents">__AGENTS__</div></section>
 <section><h2>Dispatcher tasks</h2><div id="tasks">__TASKS__</div></section>
 <section><h2>Live activity</h2><div id="streams">__STREAMS__</div></section>
@@ -1455,6 +1706,7 @@ def render_page(state: dict) -> str:
         "__UPDATED__": _esc(state.get("generated")),
         "__NOW__": _html_now(state),
         "__BANNER__": _html_alerts(state),
+        "__COORD__": _html_coord(state),
         "__AGENTS__": _html_agents(state),
         "__TASKS__": _html_tasks(state),
         "__STREAMS__": _html_streams(state),

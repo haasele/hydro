@@ -2051,7 +2051,10 @@ fn call_wrapper(wrapper: usize) -> i64 {
 }
 
 fn is_plain_test(name: &str) -> bool {
-    !name.contains('.') && name.starts_with("test") && !name.ends_with("__hydro_impl")
+    // pytest's default `python_functions = test_*` is a glob: a function named
+    // exactly `test` is not collected (test_decimal.py defines a module-level
+    // helper `test(arith=None, ...)`), and neither is `tests`.
+    !name.contains('.') && name.starts_with("test_") && !name.ends_with("__hydro_impl")
 }
 
 fn class_test_names() -> Vec<(String, i64, String)> {

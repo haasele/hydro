@@ -22,6 +22,33 @@ fn lower_source(source: &str, module: &ast::ModModule) -> (LHir, Infer, Vec<Diag
     (hir, infer, diags)
 }
 
+/// Lowers `source` with dynamic module bindings enabled, as an imported unit
+/// gets during module lowering.
+fn lower_source_dynamic(source: &str) -> (LHir, Infer, Vec<Diagnostic>) {
+    let module = parse(source);
+    let mut infer = Infer::new();
+    let mut lowerer = Lowerer::new(source, "test.py", &mut infer);
+    lowerer.set_dynamic_module_bindings(true);
+    let hir = lowerer.lower_module(&module);
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    (hir, infer, diags)
+}
+
+/// Like [`lower_source_dynamic`] but also mirrors every module-body binding
+/// into the unit's runtime global table, as a real imported unit is lowered.
+fn lower_source_dynamic_mirrored(source: &str) -> (LHir, Infer, Vec<Diagnostic>) {
+    let module = parse(source);
+    let mut infer = Infer::new();
+    let mut lowerer = Lowerer::new(source, "test.py", &mut infer);
+    lowerer.set_dynamic_module_bindings(true);
+    lowerer.set_mirror_all_globals(true);
+    let hir = lowerer.lower_module(&module);
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    (hir, infer, diags)
+}
+
 fn assigned<'a>(hir: &'a LHir, name: &str) -> &'a HExpr {
     let locals = &hir.functions[0].locals;
     for stmt in &hir.functions[0].body {
@@ -1986,6 +2013,63 @@ fn propagated_dynamic_globals_do_not_shadow_explicit_definitions() {
         matches!(&value.kind, HExprKind::Local(_)),
         "the parameter must win, got {:?}",
         value.kind
+    );
+}
+
+#[test]
+fn literal_false_import_stays_deferred_for_class_annotations() {
+    // CPython 3.14 evaluates annotations lazily, so `_colorize`'s
+    // `if False: from typing import ClassVar` is harmless. Hydro evaluates
+    // annotations eagerly: the name must stay a deferred import instead of
+    // becoming a read of the unit's runtime global table, which the dead
+    // import never populates (`NameError: ClassVar`).
+    let source = "if False:\n    from typing import ClassVar\n\nclass C:\n    x: ClassVar[int]\n";
+    let (hir, _, diags) = lower_source_dynamic_mirrored(source);
+    assert!(diags.is_empty(), "{diags:?}");
+    let annotations = hir.functions[0]
+        .body
+        .iter()
+        .find_map(|stmt| match &stmt.kind {
+            HStmtKind::ClassDef {
+                name, attributes, ..
+            } if name == "C" => attributes
+                .iter()
+                .find_map(|(key, value)| (key == "__annotations__").then_some(value)),
+            _ => None,
+        })
+        .expect("class C must publish its __annotations__ mapping");
+    let HExprKind::Dict(entries) = &annotations.kind else {
+        panic!(
+            "expected a class annotations mapping, got {:?}",
+            annotations.kind
+        );
+    };
+    let annotation = entries
+        .iter()
+        .find_map(|(key, value)| match &key.kind {
+            HExprKind::Const(Const::Str(name)) if name == "x" => Some(value),
+            _ => None,
+        })
+        .expect("annotation for x");
+    let HExprKind::Subscript { object, .. } = &annotation.kind else {
+        panic!("expected ClassVar[int], got {:?}", annotation.kind);
+    };
+    assert!(
+        matches!(
+            &object.kind,
+            HExprKind::DeferredImport { module, member, .. }
+                if module == "typing" && member.as_deref() == Some("ClassVar")
+        ),
+        "the dead import must stay deferred, got {:?}",
+        object.kind
+    );
+    assert!(
+        !matches!(
+            &object.kind,
+            HExprKind::GlobalGet { name, .. } if name == "ClassVar"
+        ),
+        "the dead import must not read the unit's global table, got {:?}",
+        object.kind
     );
 }
 
@@ -6077,6 +6161,29 @@ fn lambda_bare_star_keyword_only_default() {
 }
 
 #[test]
+fn lambda_with_yield_is_a_generator_function() {
+    let source = "g = lambda: (yield)\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let lambda = function(&hir, "<lambda>");
+    assert!(lambda.is_generator, "a lambda with a yield is a generator");
+    let HStmtKind::Return(Some(body)) = &lambda.body[0].kind else {
+        panic!("expected the lambda return statement");
+    };
+    assert!(matches!(&body.kind, HExprKind::Yield { .. }));
+    // A nested lambda's yield belongs to the nested function only.
+    let source = "outer = lambda: (lambda: (yield))\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let outer = function(&hir, "<lambda>");
+    assert!(!outer.is_generator);
+    assert!(hir
+        .functions
+        .iter()
+        .any(|function| function.name == "<lambda>" && function.is_generator));
+}
+
+#[test]
 fn lambda_keyword_only_follows_positional_and_varargs() {
     let source = "f = lambda x, *args, key=0: (x, args, key)\n";
     let (hir, _, diags) = lower_source(source, &parse(source));
@@ -7423,7 +7530,11 @@ fn native_constructor_keywords_are_reordered() {
         (module.as_str(), function.as_str()),
         ("threading", "Thread")
     );
+<<<<<<< HEAD
     // `Thread(target=None, args=(), name=None, daemon=None, kwargs=None,
+=======
+    // `Thread(target=None, args=(), name=None, *, daemon=None, kwargs=None,
+>>>>>>> main
     // context=None)`: all six parameter slots are positional after the
     // keyword reordering.
     assert_eq!(args.len(), 6);
@@ -14036,6 +14147,121 @@ fn sorted_rejects_conflicting_or_unsupported_keywords() {
             diags[0].message
         );
     }
+}
+
+#[test]
+fn unsupported_builtin_keywords_lower_to_the_runtime_binder() {
+    // CPython accepts these calls syntactically and raises `TypeError` from
+    // the builtin at runtime; the lowering therefore keeps the names for
+    // `hydro_call_kw` instead of rejecting the call.
+    let source = "\
+a = bool(x=10)
+b = float(x='1')
+c = list(sequence=[])
+d = tuple(sequence=())
+e = memoryview(object=b'')
+";
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    for name in ["a", "b", "c", "d", "e"] {
+        let value = assigned(&hir, name);
+        let HExprKind::CallKw {
+            callee,
+            args,
+            keywords,
+        } = &value.kind
+        else {
+            panic!("expected a keyword call for {name}, got {:?}", value.kind);
+        };
+        assert!(
+            matches!(&callee.kind, HExprKind::BuiltinRef(_)),
+            "{name}: {:?}",
+            callee.kind
+        );
+        assert!(args.is_empty(), "{name}");
+        assert_eq!(keywords.len(), 1, "{name}");
+    }
+    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
+}
+
+#[test]
+fn int_and_round_keywords_lower_to_the_runtime_binder() {
+    // `int` and `round` implement their real signatures in the runtime binder:
+    // `base`/`ndigits` by name, and `int(x=...)` is rejected there because `x`
+    // is positional-only in CPython.
+    let source = "\
+a = int('10', base=2)
+b = round(1.23, ndigits=1)
+c = int(x=1.2)
+";
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    for (name, expected, positional, keyword) in [
+        ("a", Builtin::Int, 1, "base"),
+        ("b", Builtin::Round, 1, "ndigits"),
+        ("c", Builtin::Int, 0, "x"),
+    ] {
+        let value = assigned(&hir, name);
+        let HExprKind::CallKw {
+            callee,
+            args,
+            keywords,
+        } = &value.kind
+        else {
+            panic!("expected a keyword call for {name}, got {:?}", value.kind);
+        };
+        assert!(
+            matches!(&callee.kind, HExprKind::BuiltinRef(builtin) if *builtin == expected),
+            "{name}: {:?}",
+            callee.kind
+        );
+        assert_eq!(args.len(), positional, "{name}");
+        let names: Vec<&str> = keywords.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, [keyword], "{name}");
+    }
+    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
+}
+
+#[test]
+fn partialmethod_forwards_extra_keywords_to_the_wrapped_callable() {
+    // `func` is positional-only in CPython's `partialmethod(func, /, *args,
+    // **keywords)`, so `self=`/`func=` are stored on the descriptor and
+    // forwarded to the wrapped callable at call time.
+    let source = "\
+import functools
+def capture(*args, **kwargs):
+    return None
+p = functools.partialmethod(capture, self=1, func=2)
+q = functools.partialmethod(capture, 10)
+";
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let HExprKind::ModuleCall {
+        module,
+        function,
+        args,
+        keywords,
+    } = &assigned(&hir, "p").kind
+    else {
+        panic!(
+            "expected a partialmethod module call, got {:?}",
+            assigned(&hir, "p").kind
+        );
+    };
+    assert_eq!(module, "functools");
+    assert_eq!(function, "partialmethod");
+    assert_eq!(args.len(), 1, "the wrapped callable stays positional");
+    let names: Vec<&str> = keywords.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["self", "func"]);
+    let HExprKind::ModuleCall { args, keywords, .. } = &assigned(&hir, "q").kind else {
+        panic!(
+            "expected a partialmethod module call, got {:?}",
+            assigned(&hir, "q").kind
+        );
+    };
+    assert_eq!(args.len(), 2, "plain positional operands are preserved");
+    assert!(keywords.is_empty());
+    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
 }
 
 #[test]
@@ -21216,6 +21442,7 @@ def f():
 }
 
 #[test]
+<<<<<<< HEAD
 fn private_names_are_mangled_in_class_scopes() {
     let module = parse(concat!(
         "class Outer:\n",
@@ -21925,10 +22152,67 @@ def f(xs):
         ),
         "expected the static builtin call, got {:#?}",
         returned.kind
+=======
+fn dynamic_module_bindings_re_read_an_imported_function_call() {
+    // An imported unit can be monkeypatched through its module object
+    // (`pty.select = mock`), so its calls re-read the module global table
+    // instead of statically linking the import.
+    let source = "\
+from os import getpid
+def f():
+    return getpid()
+";
+    let (hir, _, diags) = lower_source_dynamic(source);
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = function_body(&hir, "f");
+    let HStmtKind::Return(Some(value)) = &body[0].kind else {
+        panic!("expected a return statement");
+    };
+    let HExprKind::IndirectCall { callee, .. } = &value.kind else {
+        panic!("expected an indirect call, got {:?}", value.kind);
+    };
+    assert!(
+        matches!(
+            &callee.kind,
+            HExprKind::GlobalGet { module, name }
+                if module == "__main__" && name == "getpid"
+        ),
+        "the callee must read the module global table, got {:?}",
+        callee.kind
     );
 }
 
 #[test]
+fn dynamic_module_bindings_re_read_a_local_function_call() {
+    let source = "\
+def g():
+    return 1
+def f():
+    return g()
+";
+    let (hir, _, diags) = lower_source_dynamic(source);
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = function_body(&hir, "f");
+    let HStmtKind::Return(Some(value)) = &body[0].kind else {
+        panic!("expected a return statement");
+    };
+    let HExprKind::IndirectCall { callee, .. } = &value.kind else {
+        panic!("expected an indirect call, got {:?}", value.kind);
+    };
+    assert!(
+        matches!(
+            &callee.kind,
+            HExprKind::GlobalGet { module, name }
+                if module == "__main__" && name == "g"
+        ),
+        "the callee must read the module global table, got {:?}",
+        callee.kind
+>>>>>>> main
+    );
+}
+
+#[test]
+<<<<<<< HEAD
 fn builtin_calls_resolve_through_the_namespace_in_a_dynamic_module() {
     // `globals()`/`builtins.name = ...` can install a replacement `len`, so
     // the call must read the name at runtime (module namespace first, then
@@ -21990,10 +22274,57 @@ def foo():
     assert!(
         found,
         "expected the decorator to be an attribute read followed by a call: {body:#?}"
+=======
+fn default_lowering_keeps_module_bindings_static() {
+    let imported = "\
+from os import getpid
+def f():
+    return getpid()
+";
+    let (hir, _, diags) = lower_source(imported, &parse(imported));
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = function_body(&hir, "f");
+    let HStmtKind::Return(Some(value)) = &body[0].kind else {
+        panic!("expected a return statement");
+    };
+    assert!(
+        matches!(
+            &value.kind,
+            HExprKind::ModuleCall { module, function, .. }
+                if module == "os" && function == "getpid"
+        ),
+        "the entry module keeps the static module call, got {:?}",
+        value.kind
+    );
+
+    let local = "\
+def g():
+    return 1
+def f():
+    return g()
+";
+    let (hir, _, diags) = lower_source(local, &parse(local));
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = function_body(&hir, "f");
+    let HStmtKind::Return(Some(value)) = &body[0].kind else {
+        panic!("expected a return statement");
+    };
+    assert!(
+        matches!(
+            &value.kind,
+            HExprKind::Call {
+                callee: Callee::Function(_),
+                ..
+            }
+        ),
+        "the entry module keeps the static function call, got {:?}",
+        value.kind
+>>>>>>> main
     );
 }
 
 #[test]
+<<<<<<< HEAD
 fn function_import_from_binds_a_declared_global() {
     // `concurrent.futures.__getattr__` declares the executors `global` and
     // imports them inside the function; the import statement must publish the
@@ -22094,4 +22425,79 @@ fn nested_class_statement_in_a_function_binds_through_its_cell() {
         outer.body
     );
     assert_eq!(function(&hir, "Inner.value").capture_count, 1);
+=======
+fn dynamic_module_bindings_re_read_a_value_binding() {
+    let source = "\
+from os import getpid
+def f():
+    return getpid
+";
+    let (hir, _, diags) = lower_source_dynamic(source);
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = function_body(&hir, "f");
+    let HStmtKind::Return(Some(value)) = &body[0].kind else {
+        panic!("expected a return statement");
+    };
+    assert!(
+        matches!(
+            &value.kind,
+            HExprKind::GlobalGet { module, name }
+                if module == "__main__" && name == "getpid"
+        ),
+        "the read must come from the module global table, got {:?}",
+        value.kind
+    );
+
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = function_body(&hir, "f");
+    let HStmtKind::Return(Some(value)) = &body[0].kind else {
+        panic!("expected a return statement");
+    };
+    assert!(
+        matches!(
+            &value.kind,
+            HExprKind::ModuleAttr { module, name }
+                if module == "os" && name == "getpid"
+        ),
+        "the entry module keeps the static module attribute, got {:?}",
+        value.kind
+    );
+}
+
+#[test]
+fn dynamic_module_bindings_keep_a_nested_import_static() {
+    // A nested import is a function-local binding with no module-level mirror
+    // ordering, so even an imported unit keeps its static link.
+    let source = "\
+def f():
+    from os import getpid
+    return getpid()
+";
+    let (hir, _, diags) = lower_source_dynamic(source);
+    assert!(diags.is_empty(), "{diags:?}");
+    let value = function_body(&hir, "f")
+        .iter()
+        .find_map(|stmt| match &stmt.kind {
+            HStmtKind::Return(Some(value)) => Some(value),
+            _ => None,
+        })
+        .expect("expected a return statement");
+    // The import binds a function local, so the call stays a static/local
+    // call and never becomes an indirect read of the module global table.
+    let static_call = match &value.kind {
+        HExprKind::CallKw { callee, .. } => matches!(&callee.kind, HExprKind::Local(_)),
+        HExprKind::Call {
+            callee: Callee::Function(_),
+            ..
+        }
+        | HExprKind::ModuleCall { .. } => true,
+        _ => false,
+    };
+    assert!(
+        static_call,
+        "the nested import must keep its static/local call, got {:?}",
+        value.kind
+    );
+>>>>>>> main
 }

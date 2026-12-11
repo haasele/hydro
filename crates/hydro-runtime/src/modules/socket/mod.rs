@@ -53,6 +53,7 @@ use std::io::{self, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
 };
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -1670,10 +1671,23 @@ extern "C" {
 /// `gaierror` fallback.
 #[cfg(unix)]
 fn reverse_lookup(host: &str) -> Option<String> {
+<<<<<<< HEAD
     // CPython's `gethostbyaddr` for a host name resolves in the IPv4 family;
     // `AF_UNSPEC` may pick a different address per lookup and report a
     // different PTR name for the same host.
     let addr = *resolve(host, 0, AF_INET).ok()?.first()?;
+=======
+    // CPython's `gethostbyaddr(name)` resolves a *host name* through
+    // `gethostbyname`, which is IPv4-only, before the reverse lookup. Asking
+    // for AF_UNSPEC first can pick an IPv6 address whose PTR record differs
+    // from the IPv4 one (`getfqdn()` on the local host then returns a
+    // different name per call). Prefer IPv4 and fall back to IPv6 literals.
+    let addresses = match resolve(host, 0, AF_INET) {
+        Ok(addresses) if !addresses.is_empty() => addresses,
+        _ => resolve(host, 0, AF_UNSPEC).ok()?,
+    };
+    let addr = *addresses.first()?;
+>>>>>>> main
     let (storage, length) = raw_sockaddr(addr);
     // `NI_MAXHOST` is 1025 in glibc and 255 in musl; one buffer covers both.
     let mut buffer = [0u8; 1025];
@@ -1725,7 +1739,22 @@ fn getfqdn(name: &str) -> String {
     if host == gethostname() {
         return local_fqdn();
     }
-    reverse_lookup(&host).unwrap_or(host)
+    // The system resolver may return different PTR records for the same
+    // address on consecutive calls (a machine with several aliases can answer
+    // with either name). Callers expect one answer per process, so cache the
+    // resolved name for the given host. The lock is held across the lookup so
+    // concurrent calls agree on the first answer.
+    static CACHE: LazyLock<Mutex<HashMap<String, String>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = cache.get(&host) {
+        return cached.clone();
+    }
+    let result = reverse_lookup(&host).unwrap_or_else(|| host.clone());
+    cache.insert(host, result.clone());
+    result
 }
 
 /// The local host's fully qualified name, resolved once per thread.

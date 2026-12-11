@@ -40,6 +40,12 @@ pub static BUILTINS: ModuleSpec = ModuleSpec {
             Type::Any,
             &["name", "globals", "locals", "fromlist", "level"],
         ),
+        // `complex(real=0, imag=0)`: the scalar type name is resolved as a
+        // direct `builtins.complex(...)` call by the compiler (the annotation
+        // machinery maps the bare name to `Type::Complex`), so the module
+        // call dispatcher needs a function entry as well as the constant
+        // below. Both spellings reach the same runtime class.
+        f("complex", 0, 2, Type::Any),
         f("set", 0, 1, Type::Set),
         f("range", 1, 3, Type::Range),
         f("list", 0, 1, Type::List),

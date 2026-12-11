@@ -269,7 +269,7 @@ fn defaultdict_methods_and_attributes_match_dict() {
     hydro_subscript_set(dd, text("k"), text("v"));
     assert_str(
         hydro_to_str(getattr(dd, "default_factory")),
-        "<function str>",
+        "<class 'str'>",
     );
     let key = [text("k")];
     assert_str(
@@ -312,7 +312,7 @@ fn defaultdict_accepts_zero_one_and_two_positional_arguments() {
     assert_no_error();
     assert_str(
         hydro_to_str(getattr(factory_only, "default_factory")),
-        "<function list>",
+        "<class 'list'>",
     );
     assert_int(hydro_len(factory_only), 0);
 

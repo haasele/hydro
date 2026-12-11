@@ -71,6 +71,7 @@ use crate::modules::abc;
 use crate::ops;
 use crate::value::{self, FunctionBody, ParamMeta, NONE};
 
+<<<<<<< HEAD
 mod specs;
 
 use specs::function_spec;
@@ -97,30 +98,58 @@ const CLASSES: &[(&str, Option<&str>)] = &[
     ("Mapping", Some("Collection")),
     ("MutableMapping", Some("Mapping")),
     ("Sequence", Some("Collection")),
+=======
+/// Class name and its bases, in declaration order. The runtime class model
+/// stores the full base tuple, so `Collection(Sized, Iterable, Container)` and
+/// `Sequence(Reversible, Collection)` keep CPython's real ancestry: a native
+/// container registered with `MutableSequence` is a `Reversible` through the
+/// ordinary class chain, exactly as in `_collections_abc`.
+const CLASSES: &[(&str, &[&str])] = &[
+    ("Hashable", &[]),
+    ("Awaitable", &[]),
+    ("Coroutine", &["Awaitable"]),
+    ("AsyncIterable", &[]),
+    ("AsyncIterator", &["AsyncIterable"]),
+    ("AsyncGenerator", &["AsyncIterator"]),
+    ("Iterable", &[]),
+    ("Iterator", &["Iterable"]),
+    ("Generator", &["Iterator"]),
+    ("Reversible", &["Iterable"]),
+    ("Sized", &[]),
+    ("Container", &[]),
+    ("Callable", &[]),
+    ("Collection", &["Sized", "Iterable", "Container"]),
+    ("Set", &["Collection"]),
+    ("MutableSet", &["Set"]),
+    ("Mapping", &["Collection"]),
+    ("MutableMapping", &["Mapping"]),
+    ("Sequence", &["Reversible", "Collection"]),
+>>>>>>> main
     // `ByteString` is CPython's read-only bytes-sequence ABC: `__getitem__`
     // and `__len__` are abstract, and `__subclasshook__` matches a candidate
     // declaring both (see [`bytestring_class`]).
-    ("ByteString", Some("Sequence")),
-    ("MutableSequence", Some("Sequence")),
-    ("MappingView", Some("Sized")),
-    ("KeysView", Some("MappingView")),
-    ("ItemsView", Some("MappingView")),
-    ("ValuesView", Some("MappingView")),
+    ("ByteString", &["Sequence"]),
+    ("MutableSequence", &["Sequence"]),
+    ("MappingView", &["Sized"]),
+    ("KeysView", &["MappingView"]),
+    ("ItemsView", &["MappingView"]),
+    ("ValuesView", &["MappingView"]),
     // PEP 688. Like every name above this one is an `ABCMeta` instance;
-    // `Buffer` additionally declares `__buffer__` and `__subclasshook__`: see
-    // [`buffer_class`].
-    ("Buffer", None),
+    // `Buffer` additionally declares `__buffer__` and its `__subclasshook__`:
+    // see [`buffer_class`].
+    ("Buffer", &[]),
 ];
 
 /// Registry key of the `Buffer` ABC (also its cache key).
 const BUFFER_KEY: &str = "collections.abc.Buffer";
 
-/// The primary base of `name`, if it declares one.
-fn base_name(name: &str) -> Option<&'static str> {
+/// The bases of `name` (empty when it declares none).
+fn base_names(name: &str) -> &'static [&'static str] {
     CLASSES
         .iter()
         .find(|(class, _)| *class == name)
-        .and_then(|(_, base)| *base)
+        .map(|(_, bases)| *bases)
+        .unwrap_or(&[])
 }
 
 /// The ABCs whose CPython definitions carry a structural `__subclasshook__`,
@@ -192,6 +221,86 @@ fn is_abc(name: &str) -> bool {
     CLASSES.iter().any(|(class, _)| *class == name)
 }
 
+<<<<<<< HEAD
+=======
+/// The native class value a registration target name denotes.
+///
+/// `array` is not a builtin spelling: its class lives in the `array` module,
+/// so it is materialised through the module's own constant hook instead of
+/// reaching into the module's internals.
+fn native_target(name: &str) -> i64 {
+    match name {
+        "array" => crate::modules::array_mod::constant("array").unwrap_or(NONE),
+        other => value::native_class(other),
+    }
+}
+
+/// Native containers CPython makes virtual subclasses of `name` when
+/// `_collections_abc` is imported (`MutableSequence.register(list)`, ...),
+/// plus the structural `__subclasshook__` matches the runtime cannot infer
+/// (native types carry no `__getitem__`/`__iter__` in their class namespace).
+///
+/// The target set is deliberately complete for every ABC a caller can reach
+/// first: `from collections.abc import Reversible` alone still observes
+/// `isinstance([], Reversible)`.
+fn native_registrations(name: &str) -> &'static [&'static str] {
+    const SEQUENCES: &[&str] = &[
+        "tuple",
+        "str",
+        "bytes",
+        "bytearray",
+        "range",
+        "memoryview",
+        "list",
+        "array",
+    ];
+    const ITERABLES: &[&str] = &[
+        "tuple",
+        "str",
+        "bytes",
+        "bytearray",
+        "range",
+        "memoryview",
+        "list",
+        "array",
+        "dict",
+        "set",
+        "frozenset",
+    ];
+    match name {
+        "Iterable" | "Sized" | "Container" | "Collection" => ITERABLES,
+        "Reversible" => &[
+            "tuple",
+            "str",
+            "bytes",
+            "bytearray",
+            "range",
+            "memoryview",
+            "list",
+            "array",
+            "dict",
+        ],
+        "Sequence" => SEQUENCES,
+        "ByteString" => &["bytes", "bytearray"],
+        "MutableSequence" => &["list", "bytearray", "array"],
+        "Mapping" | "MutableMapping" => &["dict"],
+        "Set" => &["frozenset"],
+        "MutableSet" => &["set"],
+        _ => &[],
+    }
+}
+
+/// Records the native virtual-subclass edges for a freshly created ABC.
+fn register_native_subclasses(name: &str, class: i64) {
+    for target in native_registrations(name) {
+        let subclass = native_target(target);
+        if subclass == NONE || subclass == class {
+            continue;
+        }
+        let _ = abc::register_from_method(&[class, subclass]);
+    }
+}
+>>>>>>> main
 
 /// Returns (creating on first use) the class object for `name`.
 ///
@@ -211,7 +320,14 @@ fn class_for(name: &str) -> i64 {
     if let Some(cached) = globals::registry_get(&key) {
         return cached;
     }
+<<<<<<< HEAD
     let bases = bases_for(name);
+=======
+    let bases = base_names(name)
+        .iter()
+        .map(|&base| class_for(base))
+        .collect::<Vec<_>>();
+>>>>>>> main
     // Every ABC is an `ABCMeta` instance, exactly like CPython: `register` is
     // not stored in the class namespace but inherited from the metaclass, so
     // `Mapping.register(X)` binds `Mapping` and records into the single
@@ -219,6 +335,7 @@ fn class_for(name: &str) -> i64 {
     // the same way). The metaclass object itself is cached in the process-wide
     // registry, so no thread creates a second one.
     let metaclass = abc::constant("ABCMeta");
+<<<<<<< HEAD
     // The bases are rooted by the registry, but the method values built below
     // are not: root every one until the class owns them.
     let mut roots = vec![heap::root_values(&bases), heap::root_values(&[metaclass])];
@@ -249,6 +366,22 @@ fn class_for(name: &str) -> i64 {
     // for the rest of the heap generation.
     globals::registry_set(&key, class);
     register_native_abc_edges(name, class);
+=======
+    let mut roots_source = bases.clone();
+    roots_source.push(metaclass);
+    // `bases` and `metaclass` are referenced only by this Rust frame until the
+    // class owns them, so root them across the allocation.
+    let roots = heap::root_values(&roots_source);
+    let class = value::class_new_multi(name.to_string(), bases, metaclass, Vec::new(), Vec::new());
+    heap::release_roots(roots);
+    // Publish the class before any further allocation: the registry roots it
+    // for the rest of the heap generation.
+    globals::registry_set(&key, class);
+    // Native containers are virtual subclasses in `_collections_abc`; recording
+    // them here makes `isinstance([], Sequence)` and its siblings answer like
+    // CPython without a Python-level `__subclasshook__`.
+    register_native_subclasses(name, class);
+>>>>>>> main
     class
 }
 
@@ -578,6 +711,7 @@ fn bytestring_class() -> i64 {
     let class = value::class_new_multi("ByteString".to_string(), vec![base], NONE, methods, attrs);
     heap::release_roots(roots);
     globals::registry_set(BYTESTRING_KEY, class);
+    register_native_subclasses("ByteString", class);
     class
 }
 

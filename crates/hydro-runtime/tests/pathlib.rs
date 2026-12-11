@@ -449,7 +449,8 @@ fn mkdir_parents_and_exist_ok() {
     let nested = path(dir.path.join("a/b").to_str().expect("UTF-8"));
     // Without `parents` the missing "a" makes this fail.
     method(nested, "mkdir", &[]);
-    assert_eq!(error_tag(), 10);
+    // FileNotFoundError (ENOENT).
+    assert_eq!(error_tag(), 15);
     clear_error();
 
     method(nested, "mkdir", &[hydro_true()]);
@@ -462,12 +463,13 @@ fn mkdir_parents_and_exist_ok() {
 
     // `exist_ok=False` reports the conflict.
     method(nested, "mkdir", &[hydro_true(), hydro_false()]);
-    assert_eq!(error_tag(), 10);
+    // FileExistsError (EEXIST).
+    assert_eq!(error_tag(), 61);
     clear_error();
 
     // The single-level form also checks `exist_ok`.
     method(nested, "mkdir", &[]);
-    assert_eq!(error_tag(), 10);
+    assert_eq!(error_tag(), 61);
     clear_error();
     method(nested, "mkdir", &[hydro_false(), hydro_true()]);
     assert_no_error();
@@ -476,7 +478,8 @@ fn mkdir_parents_and_exist_ok() {
     method(single, "mkdir", &[]);
     assert_no_error();
     method(single, "mkdir", &[]);
-    assert_eq!(error_tag(), 10);
+    // FileExistsError (EEXIST).
+    assert_eq!(error_tag(), 61);
     clear_error();
 
     // Wrong flag type.
@@ -612,12 +615,13 @@ fn missing_paths_and_bad_encodings_raise() {
 
     let value = method(missing, "read_text", &[]);
     assert_eq!(value, hydro_none());
-    assert_eq!(error_tag(), 10);
+    // FileNotFoundError (ENOENT).
+    assert_eq!(error_tag(), 15);
     clear_error();
 
     let value = method(missing, "read_bytes", &[]);
     assert_eq!(value, hydro_none());
-    assert_eq!(error_tag(), 10);
+    assert_eq!(error_tag(), 15);
     clear_error();
 
     let existing = path(dir.path.join("file.txt").to_str().expect("UTF-8"));
@@ -629,9 +633,9 @@ fn missing_paths_and_bad_encodings_raise() {
     assert_eq!(error_tag(), 0);
     clear_error();
 
-    // `iterdir` on a missing directory is an OSError as well.
+    // `iterdir` on a missing directory is a FileNotFoundError as well.
     method(missing, "iterdir", &[]);
-    assert_eq!(error_tag(), 10);
+    assert_eq!(error_tag(), 15);
     clear_error();
 }
 

@@ -10,8 +10,9 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import gate, git, guards, harness, ledger, lock
-from .task import Task, TaskError, load_task
+from . import control, coord, gate, git, guards, harness, ledger, lock
+from . import lane as lane_module
+from .task import ID_PATTERN, Task, TaskError, load_task
 
 EXIT_CODES = {"green": 0, "red": 1, "rejected": 1, "error": 2}
 
@@ -39,6 +40,7 @@ class RunContext:
     branch: str
     task_dir: Path
     effort: str = "max"
+    mem_max: str | None = None
     status: str = "error"
     error: str | None = None
     rounds: int = 0
@@ -51,7 +53,11 @@ class RunContext:
 
 
 def cmd_run(
-    task_file: str, merge: bool, dry_run: bool, repo: str | None = None
+    task_file: str,
+    merge: bool,
+    dry_run: bool,
+    repo: str | None = None,
+    mem_max: str | None = None,
 ) -> int:
     """Run one task through the dispatcher."""
     root = resolve_repo(repo)
@@ -66,7 +72,7 @@ def cmd_run(
     if dry_run:
         return _dry_run(task, root)
     try:
-        return _execute_run(task, root, merge)
+        return _execute_run(task, root, merge, mem_max)
     except git.GitError as exc:
         print(f"orch: error: {exc}", file=sys.stderr)
         return 2
@@ -176,17 +182,21 @@ def _dry_run(task: Task, repo_root: Path) -> int:
     return 0
 
 
-def _execute_run(task: Task, repo_root: Path, merge: bool) -> int:
+def _execute_run(
+    task: Task, repo_root: Path, merge: bool, mem_max: str | None = None
+) -> int:
     """Execute the full run algorithm under the run lock and record a result."""
     try:
         with lock.RunLock(repo_root, task.id):
-            return _execute_locked(task, repo_root, merge)
+            return _execute_locked(task, repo_root, merge, mem_max)
     except lock.LockError as exc:
         print(f"orch: error: {exc}", file=sys.stderr)
         return 2
 
 
-def _execute_locked(task: Task, repo_root: Path, merge: bool) -> int:
+def _execute_locked(
+    task: Task, repo_root: Path, merge: bool, mem_max: str | None = None
+) -> int:
     """Execute the full run algorithm and always record a result."""
     try:
         base = git.head_rev(repo_root)
@@ -202,6 +212,7 @@ def _execute_locked(task: Task, repo_root: Path, merge: bool) -> int:
         original_branch=original,
         branch=f"orch/{task.id}",
         task_dir=task_dir,
+        mem_max=mem_max,
     )
     task_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -249,7 +260,13 @@ def _run_harness_round(ctx: RunContext, prompt: str, round_no: int) -> None:
     """Invoke the harness once and record the result."""
     prompt_arg = harness.prepare_prompt_arg(ctx.task, prompt, ctx.task_dir, round_no)
     run = harness.run_harness(
-        ctx.task, prompt_arg, ctx.repo_root, ctx.task_dir, round_no, ctx.effort
+        ctx.task,
+        prompt_arg,
+        ctx.repo_root,
+        ctx.task_dir,
+        round_no,
+        ctx.effort,
+        mem_max=ctx.mem_max,
     )
     ctx.harness_runs.append(run)
     if run.error is not None:
@@ -435,3 +452,143 @@ def _print_summary(ctx: RunContext) -> None:
         f"orch: {ctx.task.id} {ctx.status} in {duration:.1f}s "
         f"branch={ctx.branch} head={ctx.head[:7]}{suffix}"
     )
+
+
+def _live_task_dirs(base: Path) -> list[Path]:
+    """Return task directories under base that currently have a control socket."""
+    try:
+        entries = sorted(entry for entry in base.iterdir() if entry.is_dir())
+    except OSError:
+        return []
+    return [entry for entry in entries if control.has_control(entry)]
+
+
+def resolve_control_target(target: str, repo_root: Path) -> tuple[Path, str]:
+    """Resolve a task id or lane name to (task_dir, lane) in repo_root.
+
+    ``lane/<N>`` (or ``lanes/<N>``) selects the lane's hydro worktree; the
+    lane must have exactly one live control channel, otherwise the caller has
+    to name the task (``--repo <lane>/hydro``).  Everything else is a task id
+    inside ``<repo>/.hydro/orch``.
+    """
+    text = str(target).strip()
+    if text.startswith(("lane/", "lanes/")):
+        number = text.split("/", 1)[1]
+        canonical = lane_module.canonical_root(repo_root)
+        try:
+            lane = lane_module.lane_for(canonical, number)
+        except lane_module.LaneError as exc:
+            raise OrchError(str(exc)) from exc
+        if not lane.hydro.is_dir():
+            raise OrchError(f"lane {number} has no hydro worktree: {lane.hydro}")
+        live = _live_task_dirs(lane.hydro / ".hydro" / "orch")
+        if len(live) == 1:
+            return live[0], coord.lane_name(lane.hydro)
+        if not live:
+            raise OrchError(f"lane {number} has no live control channel")
+        names = ", ".join(entry.name for entry in live)
+        raise OrchError(
+            f"lane {number} has several live tasks ({names}); "
+            f"pick one with --repo {lane.hydro}"
+        )
+    if ID_PATTERN.fullmatch(text) is None:
+        raise OrchError(f"invalid task id '{target}'")
+    return repo_root / ".hydro" / "orch" / text, coord.lane_name(repo_root)
+
+
+def _control_unavailable(task_dir: Path) -> str:
+    """Explain why a task directory has no steerable control channel."""
+    result_path = task_dir / "result.json"
+    try:
+        data = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    harness_name = data.get("harness") if isinstance(data, dict) else None
+    if harness_name and harness_name != "omp":
+        return f"{task_dir.name}: steering not supported ({harness_name} harness)"
+    if harness_name:
+        return f"{task_dir.name}: run is not active"
+    if not task_dir.is_dir():
+        return f"no task directory {task_dir}"
+    return f"{task_dir.name}: steering not supported (no live omp control channel)"
+
+
+def _send_control(
+    kind: str, target: str, message: str | None, repo: str | None
+) -> tuple[int, Path | None, str]:
+    """Send one steering request; return (exit code, task dir, description)."""
+    root = resolve_repo(repo)
+    if root is None:
+        print("orch: error: not inside a git repository", file=sys.stderr)
+        return 2, None, "not inside a git repository"
+    task_dir: Path | None = None
+    try:
+        task_dir, _lane = resolve_control_target(target, root)
+        if not control.has_control(task_dir):
+            raise OrchError(_control_unavailable(task_dir))
+        if kind == "abort":
+            line = "abort"
+        else:
+            text = control.sanitize_text(message or "")
+            if not text:
+                raise OrchError("empty message")
+            line = f"{kind} {text}"
+        reply = control.send(control.control_path(task_dir), line)
+    except (OrchError, control.ControlError) as exc:
+        print(f"orch: error: {exc}", file=sys.stderr)
+        return 2, task_dir, str(exc)
+    if reply == "ok":
+        print(f"{kind}: {task_dir.name} ok")
+        return 0, task_dir, reply
+    print(f"orch: error: {task_dir.name}: {reply}", file=sys.stderr)
+    return 1, task_dir, reply
+
+
+def cmd_steer(target: str, message: str, repo: str | None = None) -> int:
+    """Send a steering message to a running omp task."""
+    return _send_control("steer", target, message, repo)[0]
+
+
+def cmd_followup(target: str, message: str, repo: str | None = None) -> int:
+    """Queue a follow-up message for a running omp task."""
+    return _send_control("followup", target, message, repo)[0]
+
+
+def cmd_abort(target: str, repo: str | None = None) -> int:
+    """Abort the current run of a running omp task."""
+    return _send_control("abort", target, None, repo)[0]
+
+
+def cmd_say_steer(
+    text: str, target: str, kind: str = "note", repo: str | None = None
+) -> int:
+    """Steer a running task and append the same text to the board."""
+    if kind not in coord.BOARD_KINDS:
+        print(f"orch: error: unknown board kind '{kind}'", file=sys.stderr)
+        return 2
+    root = resolve_repo(repo)
+    if root is None:
+        print("orch: error: not inside a git repository", file=sys.stderr)
+        return 2
+    lane = coord.lane_name(root)
+    task_name: str | None = None
+    steer_code = 1
+    try:
+        task_dir, lane = resolve_control_target(target, root)
+        task_name = task_dir.name
+        if control.has_control(task_dir):
+            reply = control.send(
+                control.control_path(task_dir), f"steer {control.sanitize_text(text)}"
+            )
+            if reply == "ok":
+                steer_code = 0
+                print(f"steer: {task_name} ok")
+            else:
+                print(f"orch: error: {task_name}: {reply}", file=sys.stderr)
+        else:
+            print(f"orch: warning: {_control_unavailable(task_dir)}", file=sys.stderr)
+    except (OrchError, control.ControlError) as exc:
+        print(f"orch: warning: not steered: {exc}", file=sys.stderr)
+    entry = coord.append_board(kind, text, lane=lane, task=task_name)
+    print(f"board: wrote {coord.format_board_entry(entry)}")
+    return steer_code

@@ -70,6 +70,13 @@ pub static CODECS: ModuleSpec = ModuleSpec {
         f("surrogateescape_errors", 1, 1, Type::Any),
         // Encoding/decoding entry points CPython exposes from `_codecs`.
         f("readbuffer_encode", 1, 2, Type::Bytes),
+        // The single-byte accelerator entry points `Lib/codecs.py` re-exports
+        // from `_codecs`.
+        f("latin_1_encode", 1, 2, Type::Tuple),
+        f("latin_1_decode", 1, 2, Type::Tuple),
+        f("ascii_encode", 1, 2, Type::Tuple),
+        f("ascii_decode", 1, 2, Type::Tuple),
+        f("escape_encode", 1, 2, Type::Tuple),
         f("utf_7_encode", 1, 2, Type::Bytes),
         f("utf_7_decode", 1, 2, Type::Tuple),
         f("utf_8_encode", 1, 1, Type::Bytes),

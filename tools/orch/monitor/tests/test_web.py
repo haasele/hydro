@@ -12,7 +12,16 @@ import monitor
 import render
 import sources
 
-REQUIRED_KEYS = {"agents", "tasks", "streams", "git", "official", "system", "alerts"}
+REQUIRED_KEYS = {
+    "agents",
+    "tasks",
+    "streams",
+    "git",
+    "official",
+    "system",
+    "coord",
+    "alerts",
+}
 
 
 class EscapingTests(unittest.TestCase):

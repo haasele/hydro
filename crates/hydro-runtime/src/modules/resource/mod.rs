@@ -107,19 +107,20 @@ fn getrlimit(args: &[i64]) -> i64 {
     value::tuple_new(vec![soft, hard])
 }
 
-/// Maps a raw `rlim_t` to CPython's limit representation (`-1` = unlimited).
+/// Maps a raw `rlim_t` to CPython's tagged-integer limit representation
+/// (`-1` = unlimited).
 ///
 /// A finite limit may exceed `i64` on 64-bit platforms (`rlim_t` is unsigned),
-/// so the value is promoted to a heap integer instead of saturating.
+/// so the value is promoted to a heap integer instead of saturating. Every
+/// result is a Python `int`, never a raw representation value.
 #[cfg(unix)]
 fn rlim_to_value(limit: libc::rlim_t) -> i64 {
     if limit == libc::RLIM_INFINITY {
-        return -1;
+        return int_value(-1);
     }
-    let raw = limit;
-    match i64::try_from(raw) {
-        Ok(value) => value,
-        Err(_) => value::bigint_new(num_bigint::BigInt::from(raw)),
+    match i64::try_from(limit) {
+        Ok(number) => int_value(number),
+        Err(_) => value::bigint_new(num_bigint::BigInt::from(limit)),
     }
 }
 

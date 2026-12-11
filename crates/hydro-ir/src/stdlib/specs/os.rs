@@ -2,7 +2,11 @@
 
 use super::super::prelude::*;
 
+<<<<<<< HEAD
 pub(crate) static OS_FUNCTIONS: [FunctionSpec; 91] = [
+=======
+pub(crate) static OS_FUNCTIONS: [FunctionSpec; 105] = [
+>>>>>>> main
         f("getpid", 0, 0, Type::Int),
         f("getppid", 0, 0, Type::Int),
         f("cpu_count", 0, 0, Type::Int),
@@ -87,7 +91,9 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 91] = [
         // `os.open(path, flags, mode=0o777)` returns the new descriptor.
         f("open", 2, 3, Type::Int),
         f("dup", 1, 1, Type::Int),
-        f("dup2", 2, 2, Type::Int),
+        // `dup2(fd, fd2, inheritable=True)`: the optional `inheritable`
+        // argument is accepted positionally and by name, as in CPython.
+        kw("dup2", 2, 3, Type::Int, &["fd", "fd2", "inheritable"]),
         // `os.pipe()`: the `(read_fd, write_fd)` pair.
         f("pipe", 0, 0, Type::Tuple),
         kw_dynamic("register_at_fork", 0, usize::MAX, Type::None, &[]),
@@ -168,6 +174,20 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 91] = [
         f("geteuid", 0, 0, Type::Int),
         f("getgid", 0, 0, Type::Int),
         f("getegid", 0, 0, Type::Int),
+        // `os.times()`: the process, children and elapsed times as a
+        // `times_result` struct sequence.
+        f("times", 0, 0, Type::Any),
+        // The shared struct-sequence replacement hook (`copy.replace`). It
+        // receives the instance positionally and the field names as keywords.
+        kw_dynamic("structseq.__replace__", 1, 1, Type::Any, &[]),
+        // `times_result(sequence)` / `times_result(user, system,
+        // children_user, children_system, elapsed)`: the receiver plus either
+        // one sequence or the five values.
+        f("times_result.__init__", 1, 6, Type::Any),
+        // `abort()`: terminate the process immediately.
+        f("abort", 0, 0, Type::None),
+        // `getenvb(name, default=None)`: a raw-bytes environment lookup.
+        kw("getenvb", 1, 2, Type::Any, &["name", "default"]),
         // `os.close(fd)` and `os.fstat(fd)`: the latter returns an
         // `os.stat_result`-shaped namespace.
         f("close", 1, 1, Type::None),
@@ -237,6 +257,10 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 91] = [
         // `getpgid(pid)`: the process group of another process. CPython
         // accepts `pid` by name.
         kw("getpgid", 1, 1, Type::Int, &["pid"]),
+        // `getsid(pid)`: the session id of another process (`0` is the
+        // caller), and `getgroups()`: the supplementary group ids.
+        f("getsid", 1, 1, Type::Int),
+        f("getgroups", 0, 0, Type::List),
         // Extended attributes. `follow_symlinks` is keyword-only in CPython,
         // but the binder keeps one positional slot per declared name;
         // `setxattr`'s `flags` slot precedes it, exactly as CPython's
@@ -263,15 +287,51 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 91] = [
             Type::None,
             &["path", "attribute", "follow_symlinks"],
         ),
+        // `get_exec_path(env=None)`: the executable search directories.
+        kw("get_exec_path", 0, 1, Type::List, &["env"]),
+        // `confstr(name)`: a C library configuration string.
+        f("confstr", 1, 1, Type::Str),
+        // Wait-status classification helpers.
+        f("WIFSTOPPED", 1, 1, Type::Bool),
+        f("WSTOPSIG", 1, 1, Type::Int),
+        f("WIFEXITED", 1, 1, Type::Bool),
+        f("WEXITSTATUS", 1, 1, Type::Int),
+        f("WIFSIGNALED", 1, 1, Type::Bool),
+        f("WTERMSIG", 1, 1, Type::Int),
+        // `posix_spawn(path, argv, env, *, ...)`: the pid of the new process.
+        kw(
+            "posix_spawn",
+            3,
+            10,
+            Type::Int,
+            &[
+                "path",
+                "argv",
+                "env",
+                "file_actions",
+                "setpgroup",
+                "resetids",
+                "setsid",
+                "setsigmask",
+                "setsigdef",
+                "scheduler",
+            ],
+        ),
 ];
 
+<<<<<<< HEAD
 pub(crate) static OS_CONSTANTS: [ConstantSpec; 49] = [
+=======
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 53] = [
+>>>>>>> main
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
         c("curdir", Type::Str),
         c("pardir", Type::Str),
         c("environ", Type::Dict),
+        // `environb`: the same mapping with raw `bytes` keys and values.
+        c("environb", Type::Dict),
         c("PathLike", Type::Any),
         // `os.scandir` result types: `DirEntry` (imported by test_genericalias)
         // and the iterator class returned by `scandir()`.
@@ -294,6 +354,11 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 49] = [
         c("SEEK_HOLE", Type::Int),
         // `os.WNOHANG`: the non-blocking flag for the `waitpid` family.
         c("WNOHANG", Type::Int),
+        // `posix_spawn` file-action tags.
+        c("POSIX_SPAWN_OPEN", Type::Int),
+        c("POSIX_SPAWN_CLOSE", Type::Int),
+        c("POSIX_SPAWN_DUP2", Type::Int),
+        c("POSIX_SPAWN_CLOSEFROM", Type::Int),
         c("F_OK", Type::Int),
         c("X_OK", Type::Int),
         c("W_OK", Type::Int),
@@ -322,6 +387,8 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 49] = [
         // The `os.stat` result type and the `dir_fd`/fd/`follow_symlinks`
         // support sets CPython derives from `os.supports_*`.
         c("stat_result", Type::Any),
+        // `os.times()` returns the five-field `times_result` struct sequence.
+        c("times_result", Type::Any),
         c("statvfs_result", Type::Any),
         c("supports_dir_fd", Type::Set),
         c("supports_fd", Type::Set),
@@ -360,6 +427,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn os_closerange_spec_is_positional_only() {
         let closerange = function("os", "closerange").expect("os.closerange");
         assert_eq!(
@@ -369,6 +437,16 @@ mod tests {
         assert!(
             closerange.params.is_empty(),
             "os.closerange is a C-level function with positional-only parameters"
+=======
+    fn os_times_and_times_result_specs_are_registered() {
+        let times = function("os", "times").expect("os.times");
+        assert_eq!((times.min_args, times.max_args), (0, 0));
+        assert_eq!(times.ret, Type::Any);
+        assert!(times.params.is_empty(), "times() is positional-only");
+        assert_eq!(
+            constant("os", "times_result").expect("os.times_result").ty,
+            Type::Any
+>>>>>>> main
         );
     }
 }

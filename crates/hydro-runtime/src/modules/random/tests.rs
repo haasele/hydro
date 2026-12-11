@@ -40,7 +40,7 @@ fn random_getrandbits_draws_the_requested_width() {
     exc::init();
     assert_eq!(call("random", "getrandbits", &[int(-1)]), NONE);
     assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
-    assert_eq!(message(), "number of bits must be non-negative");
+    assert_eq!(message(), "Cannot convert negative int");
 
     // Memory is capped at the runtime-wide BigInt limit.
     exc::init();
@@ -283,6 +283,7 @@ fn random_gauss_and_normalvariate_are_seeded_draws() {
     assert!(value::as_instance(get("random", "Random")).is_some());
 }
 
+<<<<<<< HEAD
 #[test]
 fn randrange_and_randint_accept_arbitrary_precision_bounds() {
     exc::init();
@@ -364,4 +365,187 @@ fn randrange_and_randint_accept_arbitrary_precision_bounds() {
     exc::init();
     assert_eq!(call("random", "randint", &[big("9"), big("5")]), NONE);
     assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+=======
+
+#[test]
+fn random_mt19937_matches_cpython_seeded_sequences() {
+    exc::init();
+    // CPython 3.14 `random.Random(3456147).random()` bit patterns.
+    let rng = call("random", "Random", &[int(3_456_147)]);
+    let expected = [
+        0x3fea_c362_300d_90d2u64,
+        0x3fe9_d16f_7436_5005,
+        0x3fe1_ebb4_352e_4c4d,
+        0x3fe1_a742_2abf_9c11,
+    ];
+    for bits in expected {
+        let draw = method(rng, "random", &[]);
+        assert!(!exc::pending(), "{}", message());
+        assert_eq!(as_float(draw).to_bits(), bits);
+    }
+
+    // `getrandbits(100)` and `randrange(2**99)` after seed 1234567.
+    let rng = call("random", "Random", &[int(1_234_567)]);
+    let drawn = method(rng, "getrandbits", &[int(100)]);
+    assert_eq!(
+        as_big(drawn),
+        BigInt::parse_bytes(b"97904845777343510404718956115", 10).unwrap()
+    );
+    // String seeds: version 1 uses the Python-2 string hash, version 2 the
+    // SHA-512 expansion (`int.from_bytes(a + sha512(a).digest())`).
+    let rng = call("random", "Random", &[int(0)]);
+    assert_eq!(method(rng, "seed", &[string("nofar"), int(1)]), NONE);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        as_float(method(rng, "random", &[])).to_bits(),
+        0x3fe8_6453_1450_5ad7
+    );
+    assert_eq!(
+        method(rng, "seed", &[string("the quick brown fox"), int(2)]),
+        NONE
+    );
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(
+        as_float(method(rng, "random", &[])).to_bits(),
+        0x3fc1_239d_dfb1_1b7c
+    );
+
+    let rng = call("random", "Random", &[int(1_234_567)]);
+    let big_stop = value::bigint_new(BigInt::from(1u64) << 99);
+    let drawn = method(rng, "randrange", &[big_stop]);
+    assert_eq!(
+        as_big(drawn),
+        BigInt::parse_bytes(b"97904845777343510404718956115", 10).unwrap()
+    );
+}
+
+#[test]
+fn random_getstate_setstate_roundtrip() {
+    exc::init();
+    let rng = call("random", "Random", &[int(0)]);
+    let draw_sequence = |rng| -> Vec<u64> {
+        (0..5)
+            .map(|_| as_float(method(rng, "random", &[])).to_bits())
+            .collect()
+    };
+    let first = draw_sequence(rng);
+    let state = method(rng, "getstate", &[]);
+    assert!(!exc::pending(), "{}", message());
+    let outer = value::as_tuple(state).expect("state tuple");
+    assert_eq!(outer.len(), 3);
+    assert_eq!(as_int(outer[0]), 3);
+    let internal = value::as_tuple(outer[1]).expect("internal state tuple");
+    assert_eq!(internal.len(), 625);
+    let index = as_int(internal[624]);
+    assert!((0..=624).contains(&index));
+    let second = draw_sequence(rng);
+    assert_ne!(first, second);
+
+    // Restoring the saved state replays the same sequence.
+    assert_eq!(method(rng, "setstate", &[state]), NONE);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(draw_sequence(rng), second);
+
+    // A version-2 state (the pickle format) is accepted too.
+    let version2 = value::tuple_new(vec![int(2), outer[1], NONE]);
+    assert_eq!(method(rng, "setstate", &[version2]), NONE);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(draw_sequence(rng), second);
+
+    // Invalid states are rejected without changing the generator.
+    exc::init();
+    assert_eq!(method(rng, "setstate", &[int(1)]), NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    exc::clear();
+    let short = value::tuple_new(vec![int(3), value::tuple_new(vec![int(1)]), NONE]);
+    assert_eq!(method(rng, "setstate", &[short]), NONE);
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    exc::clear();
+    let saved = method(rng, "getstate", &[]);
+    let first_draw = as_float(method(rng, "random", &[])).to_bits();
+    let mut broken = value::as_tuple(outer[1]).unwrap().to_vec();
+    broken[0] = string("not-a-number");
+    let broken = value::tuple_new(vec![
+        int(3),
+        value::tuple_new(broken),
+        NONE,
+    ]);
+    exc::init();
+    assert_eq!(method(rng, "setstate", &[broken]), NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    exc::clear();
+    // The rejected state must not advance or corrupt the generator: the next
+    // draw is the saved state's second draw, and replaying the saved state
+    // reproduces both.
+    let second_draw = as_float(method(rng, "random", &[])).to_bits();
+    assert_eq!(method(rng, "setstate", &[saved]), NONE);
+    assert_eq!(as_float(method(rng, "random", &[])).to_bits(), first_draw);
+    assert_eq!(as_float(method(rng, "random", &[])).to_bits(), second_draw);
+}
+
+#[test]
+fn random_randrange_sample_and_choices_basics() {
+    exc::init();
+    let rng = call("random", "Random", &[int(8_675_309)]);
+    let population = value::range_new(0, 10, 1);
+
+    // CPython's `sample(range(10), 3)` for this seed: [6, 3, 4].
+    let rng_ref = value::as_random(rng).unwrap();
+    let sampled = dispatch(rng_ref, "sample", &[population, int(3)], &[]);
+    assert!(!exc::pending(), "{}", message());
+    let sampled = value::as_list(sampled).expect("sample list");
+    let picked: Vec<i64> = sampled.iter().map(|&item| as_int(item)).collect();
+    assert_eq!(picked, vec![6, 3, 4]);
+
+    // Uniform choices are `floor(random() * n)`; cum_weights=range(1, n+1)
+    // must select the same indexes for the same seed.
+    let rng = call("random", "Random", &[int(0)]);
+    let rng_ref = value::as_random(rng).unwrap();
+    let uniform = dispatch(rng_ref, "choices", &[population], &[("k".to_string(), int(5))]);
+    assert!(!exc::pending(), "{}", message());
+    let uniform: Vec<i64> = value::as_list(uniform)
+        .unwrap()
+        .iter()
+        .map(|&item| as_int(item))
+        .collect();
+    assert_eq!(uniform, vec![8, 7, 4, 2, 5]);
+
+    let rng = call("random", "Random", &[int(0)]);
+    let rng_ref = value::as_random(rng).unwrap();
+    let cumulative = value::list_new((1i64..=10).map(int).collect());
+    let weighted = dispatch(
+        rng_ref,
+        "choices",
+        &[population],
+        &[
+            ("cum_weights".to_string(), cumulative),
+            ("k".to_string(), int(5)),
+        ],
+    );
+    assert!(!exc::pending(), "{}", message());
+    let weighted: Vec<i64> = value::as_list(weighted)
+        .unwrap()
+        .iter()
+        .map(|&item| as_int(item))
+        .collect();
+    assert_eq!(weighted, uniform);
+
+    // Empty ranges and non-integer arguments report CPython's errors.
+    exc::init();
+    assert_eq!(method(rng, "randrange", &[int(3), int(3)]), NONE);
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    exc::clear();
+    let drawn = method(rng, "randrange", &[int(0), int(10), int(2)]);
+    assert!(!exc::pending(), "{}", message());
+    assert!((0..10).contains(&as_int(drawn)) && as_int(drawn) % 2 == 0);
+    let drawn = method(rng, "randint", &[int(2), int(2)]);
+    assert_eq!(as_int(drawn), 2);
+
+    // Sample larger than the population is a ValueError, not a crash.
+    exc::init();
+    let rng_ref = value::as_random(rng).unwrap();
+    assert_eq!(dispatch(rng_ref, "sample", &[population, int(11)], &[]), NONE);
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    exc::clear();
+>>>>>>> main
 }

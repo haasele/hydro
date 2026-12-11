@@ -37,21 +37,22 @@ mod ordereddict_tests {
         call(&function, &argv)
     }
 
+    fn view_elements(view: i64) -> Vec<i64> {
+        let state = value::as_dict_view(view).expect("dict view");
+        crate::core::container::dict_view_elements(state).expect("set-like dict view")
+    }
+
     fn keys(instance: i64) -> Vec<String> {
-        let result = method(instance, "keys", &[]);
-        value::as_list(result)
-            .expect("keys list")
-            .iter()
-            .map(|&key| string(key))
+        view_elements(method(instance, "keys", &[]))
+            .into_iter()
+            .map(string)
             .collect()
     }
 
     fn pairs(instance: i64) -> Vec<(String, i64)> {
-        let result = method(instance, "items", &[]);
-        value::as_list(result)
-            .expect("items list")
-            .iter()
-            .map(|&pair| {
+        view_elements(method(instance, "items", &[]))
+            .into_iter()
+            .map(|pair| {
                 let tuple = value::as_tuple(pair).expect("pair tuple");
                 (string(tuple[0]), number(tuple[1]))
             })
@@ -1031,14 +1032,21 @@ mod pprint_dispatch_tests {
         let handler = value::native_function_new("pprint", "_pprint_wrapper", 0);
         for name in ["UserDict", "UserList", "UserString"] {
             let class = crate::modules::module_get_by_name("_collections", name);
-            // `repr()` of an instance and `type(obj).__repr__` both need a
-            // normal method entry; an attribute entry would not bind.
+            // `pprint` keys its dispatch table by `type(obj).__repr__`; the
+            // class stores a callable entry (a method, or a function
+            // attribute when the wrapper needs a Rust trampoline) that
+            // supports stable identity for the dispatch key.
+            let entry = value::class_lookup(class, "__repr__");
+            let callable = match entry {
+                Some(value::ClassEntry::Method(MethodKind::Normal, function)) => {
+                    value::as_function(function).is_some()
+                }
+                Some(value::ClassEntry::Attr(item)) => value::as_function(item).is_some(),
+                _ => false,
+            };
             assert!(
-                matches!(
-                    value::class_lookup(class, "__repr__"),
-                    Some(value::ClassEntry::Method(MethodKind::Normal, _))
-                ),
-                "_collections.{name}.__repr__ must be a normal class method"
+                callable,
+                "_collections.{name}.__repr__ must be a callable class entry"
             );
             let key = attr(class, "__repr__");
             assert!(!exc::pending(), "_collections.{name}.__repr__ raised");

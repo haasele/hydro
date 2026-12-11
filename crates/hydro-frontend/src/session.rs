@@ -286,6 +286,13 @@ impl SessionCompiler {
     ) -> Result<SessionFragment, Vec<Diagnostic>> {
         self.fragment += 1;
         let key = PathBuf::from(format!("<session-entry-{}>", self.fragment));
+        let root = import_root.clone().unwrap_or_else(|| {
+            Path::new(filename)
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        });
         let entry_index = match import_root {
             Some(root) => {
                 self.loader
@@ -296,12 +303,25 @@ impl SessionCompiler {
                 .load_source(key, source.to_string(), filename.to_string())?,
         };
 
+        // Link modules referenced only from nested blocks, including bundled
+        // pure-Python standard-library modules (the official test files import
+        // `doctest` from `load_tests`). New units are appended after this
+        // fragment's entry, because earlier fragments are indexed by position;
+        // they are lowered before the entry below so its nested imports bind
+        // the linked exports instead of a runtime stub. Only this fragment's
+        // units are considered, so a failed fragment leaves earlier units
+        // untouched.
+        let first_new_unit = self.lowered_units;
+        if self.loader.diags.is_empty() {
+            self.loader
+                .preload_deferred_modules_appended(&root, first_new_unit);
+        }
+
         let unit_count = self.loader.units.len();
         self.exports.resize(unit_count, HashMap::new());
         self.dynamic_units.resize(unit_count, false);
         self.getattr_units.resize(unit_count, false);
         self.extension_star_units.resize(unit_count, Vec::new());
-        let first_new_unit = self.lowered_units;
         // Reversed package/submodule cycles and the initializer order they
         // imply. `tea -c` runs through this session pipeline (the IR
         // interpreter), so it must use the same ordering and deferred binding
@@ -324,7 +344,12 @@ impl SessionCompiler {
         let bound_names = source_bound_names(&parsed.module);
         let imports = source_imports(&parsed.module);
 
-        for index in first_new_unit..unit_count {
+        // The preloaded units are appended after the fragment's other units,
+        // but the lowerer resolves exports only for units it has already
+        // lowered. Walk the fragment's dependency graph so every unit precedes
+        // its importers and the entry (the fragment main) is lowered last.
+        let lower_order = fragment_lower_order(&self.loader.units, first_new_unit, entry_index);
+        for index in lower_order {
             let unit = &self.loader.units[index];
             let is_entry = index == entry_index;
             let base = self.functions.len() as FunctionId;
@@ -541,6 +566,47 @@ impl SessionCompiler {
         self.class_registry = snapshot.class_registry;
         self.function_registry = snapshot.function_registry;
     }
+}
+
+/// Units of the current fragment in lowering order: dependencies before their
+/// importers, with the fragment entry last.
+///
+/// Module loading normally appends dependencies first, but the deferred
+/// preload appends the modules it links *after* the fragment's own units, so
+/// index order is not a valid lowering order. Only units from `first_new_unit`
+/// on are visited: earlier units belong to previous fragments and are already
+/// lowered. The traversal is a post-order DFS over `deps`, so an importer is
+/// emitted only after everything it reads exports from. Cycles do not occur
+/// (the loader records a still-initializing target as late instead of adding an
+/// edge); `visited` still makes the walk terminate on any future cycle.
+fn fragment_lower_order(
+    units: &[crate::LoadedModule],
+    first_new_unit: usize,
+    entry_index: usize,
+) -> Vec<usize> {
+    let mut order = Vec::with_capacity(units.len().saturating_sub(first_new_unit));
+    let mut visited = vec![false; units.len()];
+    let roots = std::iter::once(entry_index).chain(first_new_unit..units.len());
+    for root in roots {
+        if visited[root] {
+            continue;
+        }
+        visited[root] = true;
+        let mut stack = vec![(root, 0usize)];
+        while let Some((index, position)) = stack.pop() {
+            if position < units[index].deps.len() {
+                let dep = units[index].deps[position];
+                stack.push((index, position + 1));
+                if dep >= first_new_unit && dep < units.len() && !visited[dep] {
+                    visited[dep] = true;
+                    stack.push((dep, 0));
+                }
+            } else {
+                order.push(index);
+            }
+        }
+    }
+    order
 }
 
 /// Whether `source` is an incomplete fragment that a REPL should buffer.

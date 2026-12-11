@@ -1179,11 +1179,18 @@ fn constant_hook(name: &str) -> Option<i64> {
     Some(constant(name))
 }
 
-/// Materialises `builtins.object` and the runtime-only `eval`/`exec` function
-/// values the central spec cannot express.
+/// Materialises builtin type values the central spec names as functions.
+///
+/// `complex` and `slice` are cached class objects in the runtime, so the
+/// module attribute must be the class itself (`type(1j) is builtins.complex`
+/// and `isinstance(1j, builtins.complex)`); the callable spec remains the
+/// construction path. `object` and the runtime-only `eval`/`exec` function
+/// values are also served here.
 fn attribute(name: &str) -> Option<i64> {
     match name {
         "object" => Some(value::object_class()),
+        "complex" => Some(core_builtins::complex_class()),
+        "slice" => Some(core_builtins::slice_class()),
         "eval" => Some(value::builtin_function_new(Builtin::Eval)),
         "exec" => Some(value::builtin_function_new(Builtin::Exec)),
         _ => None,

@@ -68,6 +68,7 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>
 /// Attaches the parameter signatures these assertions need to a native
 /// `TestCase` class.
 ///
+<<<<<<< HEAD
 /// [`crate::modules::unittest::test_case`] declares the methods themselves in
 /// its class table (a frozen `ClassEntry::Method`, so instance access binds
 /// the receiver). A native method binds keyword arguments and applies omitted
@@ -178,23 +179,191 @@ pub(crate) fn install(class: i64) {
         class,
         "assertWarns",
         &[
+=======
+/// `modules::unittest` builds the class and its method table; the new methods
+/// are installed afterwards with [`value::class_set_attr`], which keeps the
+/// class definition in one owner and avoids a second dispatch table. Call this
+/// right after `unittest::test_case()` (idempotent: it simply reassigns the
+/// same native function values).
+///
+/// A native function stored as a class attribute has to carry a declared
+/// signature for the shared binder in `core::methods` to treat it as a
+/// method: the signature's leading parameter is `self`, which both binds the
+/// receiver for `case.assertWarns(...)` and lets the binder fill named
+/// arguments (`msg=`, `places=`, ...). The full-argv entry is the trampoline
+/// that receives one slot per declared parameter, in declaration order.
+pub(crate) fn install(class: i64) {
+    for assertion in SIGNED_ASSERTIONS {
+        let function = value::native_function_new("unittest", assertion.native, assertion.arity);
+        value::class_set_attr(class, assertion.python.to_string(), function);
+        let signature = assertion
+            .params
+            .iter()
+            .map(|(name, kind, default)| value::ParamMeta {
+                name: (*name).to_string(),
+                kind: *kind,
+                default: *default,
+            })
+            .collect();
+        value::function_set_signature(function, signature);
+        value::function_set_full_entry(function, assertion.entry as *const () as usize);
+    }
+}
+
+/// One assertion installed as a native class attribute, with the signature and
+/// full-argv trampoline the shared method binder dispatches.
+struct SignedAssertion {
+    /// Python-visible attribute name on `TestCase`.
+    python: &'static str,
+    /// Native dispatch name in the module table.
+    native: &'static str,
+    /// Minimum native argument count, including the receiver.
+    arity: usize,
+    /// Declared parameters; the first one is always the receiver (`self`).
+    params: &'static [(&'static str, ParamKind, Option<i64>)],
+    /// Full-argv entry receiving one slot per declared parameter.
+    entry: extern "C" fn(*const i64) -> i64,
+}
+
+/// Declares the trampolines for assertions with a fixed parameter list.
+macro_rules! fixed_entries {
+    ($($entry:ident: $method:literal [$count:expr]),* $(,)?) => {
+        $(
+            extern "C" fn $entry(arguments: *const i64) -> i64 {
+                // SAFETY: the binder materialises one slot per declared parameter.
+                let slots = unsafe { std::slice::from_raw_parts(arguments, $count) };
+                dispatch($method, slots, &[])
+                    .unwrap_or_else(|| missing_method("TestCase", $method))
+            }
+        )*
+    };
+}
+
+/// Declares the trampolines for assertions shaped like
+/// `(self, fixed..., *args, **kwargs)`.
+macro_rules! splat_entries {
+    ($($entry:ident: $method:literal [$count:expr]),* $(,)?) => {
+        $(
+            extern "C" fn $entry(arguments: *const i64) -> i64 {
+                // SAFETY: the binder materialises one slot per declared parameter.
+                let slots = unsafe { std::slice::from_raw_parts(arguments, $count) };
+                let (args, keywords) = flatten_splat(slots);
+                dispatch($method, &args, &keywords)
+                    .unwrap_or_else(|| missing_method("TestCase", $method))
+            }
+        )*
+    };
+}
+
+fixed_entries! {
+    assert_is_subclass_entry: "assertIsSubclass" [4],
+    assert_not_is_subclass_entry: "assertNotIsSubclass" [4],
+    assert_logs_entry: "assertLogs" [3],
+    assert_no_logs_entry: "assertNoLogs" [3],
+    assert_starts_with_entry: "assertStartsWith" [4],
+    assert_not_starts_with_entry: "assertNotStartsWith" [4],
+    assert_ends_with_entry: "assertEndsWith" [4],
+    assert_not_ends_with_entry: "assertNotEndsWith" [4],
+    fail_if_entry: "failIf" [3],
+    fail_unless_entry: "failUnless" [3],
+    fail_if_equal_entry: "failIfEqual" [4],
+    fail_unless_equal_entry: "failUnlessEqual" [4],
+    fail_if_almost_equal_entry: "failIfAlmostEqual" [6],
+    fail_unless_almost_equal_entry: "failUnlessAlmostEqual" [6],
+}
+
+splat_entries! {
+    assert_warns_entry: "assertWarns" [4],
+    assert_warns_regex_entry: "assertWarnsRegex" [5],
+    fail_unless_raises_entry: "failUnlessRaises" [3],
+}
+
+/// Turns the `(self, fixed..., *args, **kwargs)` slots back into the positional
+/// vector and keyword pairs the assertion implementations read.
+///
+/// The binder stores a native method's `*args` as a list and its `**kwargs` as
+/// a dict; the trailing two slots always hold those collected values.
+fn flatten_splat(slots: &[i64]) -> (Vec<i64>, Vec<(String, i64)>) {
+    let split = slots.len().saturating_sub(2);
+    let mut args: Vec<i64> = slots[..split].to_vec();
+    if let Some(items) = value::as_list(slots[split]) {
+        args.extend_from_slice(items);
+    } else if let Some(items) = value::as_tuple(slots[split]) {
+        args.extend_from_slice(items);
+    }
+    let keywords = value::as_dict(slots[split + 1])
+        .map(|pairs| {
+            pairs
+                .iter()
+                .filter_map(|(name, item)| {
+                    value::as_str(*name).map(|name| (name.to_string(), *item))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (args, keywords)
+}
+
+/// The assertions this module owns, in installation order.
+const SIGNED_ASSERTIONS: &[SignedAssertion] = &[
+    SignedAssertion {
+        python: "assertIsSubclass",
+        native: "TestCase.assertIsSubclass",
+        arity: 3,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("cls", ParamKind::Positional, None),
+            ("superclass", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: assert_is_subclass_entry,
+    },
+    SignedAssertion {
+        python: "assertNotIsSubclass",
+        native: "TestCase.assertNotIsSubclass",
+        arity: 3,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("cls", ParamKind::Positional, None),
+            ("superclass", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: assert_not_is_subclass_entry,
+    },
+    SignedAssertion {
+        python: "assertWarns",
+        native: "TestCase.assertWarns",
+        arity: 2,
+        params: &[
+>>>>>>> main
             ("self", ParamKind::Positional, None),
             ("expected_warning", ParamKind::Positional, None),
             ("args", ParamKind::VarArg, None),
             ("kwargs", ParamKind::KwArg, None),
         ],
+<<<<<<< HEAD
         assert_warns_entry as *const () as usize,
     );
     sign_method(
         class,
         "assertWarnsRegex",
         &[
+=======
+        entry: assert_warns_entry,
+    },
+    SignedAssertion {
+        python: "assertWarnsRegex",
+        native: "TestCase.assertWarnsRegex",
+        arity: 3,
+        params: &[
+>>>>>>> main
             ("self", ParamKind::Positional, None),
             ("expected_warning", ParamKind::Positional, None),
             ("expected_regex", ParamKind::Positional, None),
             ("args", ParamKind::VarArg, None),
             ("kwargs", ParamKind::KwArg, None),
         ],
+<<<<<<< HEAD
         assert_warns_regex_entry as *const () as usize,
     );
     // `_assertNotWarns` is CPython's private context-manager helper; it shares
@@ -313,6 +482,182 @@ extern "C" fn assert_warns_regex_entry(arguments: *const i64) -> i64 {
 extern "C" fn assert_not_warns_entry(arguments: *const i64) -> i64 {
     warns_entry(arguments, false, true)
 }
+=======
+        entry: assert_warns_regex_entry,
+    },
+    SignedAssertion {
+        python: "assertLogs",
+        native: "TestCase.assertLogs",
+        arity: 1,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("logger", ParamKind::Positional, Some(NONE)),
+            ("level", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: assert_logs_entry,
+    },
+    SignedAssertion {
+        python: "assertNoLogs",
+        native: "TestCase.assertNoLogs",
+        arity: 1,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("logger", ParamKind::Positional, Some(NONE)),
+            ("level", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: assert_no_logs_entry,
+    },
+    SignedAssertion {
+        python: "assertStartsWith",
+        native: "TestCase.assertStartsWith",
+        arity: 3,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("s", ParamKind::Positional, None),
+            ("prefix", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: assert_starts_with_entry,
+    },
+    SignedAssertion {
+        python: "assertNotStartsWith",
+        native: "TestCase.assertNotStartsWith",
+        arity: 3,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("s", ParamKind::Positional, None),
+            ("prefix", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: assert_not_starts_with_entry,
+    },
+    SignedAssertion {
+        python: "assertEndsWith",
+        native: "TestCase.assertEndsWith",
+        arity: 3,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("s", ParamKind::Positional, None),
+            ("suffix", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: assert_ends_with_entry,
+    },
+    SignedAssertion {
+        python: "assertNotEndsWith",
+        native: "TestCase.assertNotEndsWith",
+        arity: 3,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("s", ParamKind::Positional, None),
+            ("suffix", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: assert_not_ends_with_entry,
+    },
+    SignedAssertion {
+        python: "failIf",
+        native: "TestCase.failIf",
+        arity: 2,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("expr", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: fail_if_entry,
+    },
+    SignedAssertion {
+        python: "failUnless",
+        native: "TestCase.failUnless",
+        arity: 2,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("expr", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: fail_unless_entry,
+    },
+    SignedAssertion {
+        python: "failIfEqual",
+        native: "TestCase.failIfEqual",
+        arity: 3,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("first", ParamKind::Positional, None),
+            ("second", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: fail_if_equal_entry,
+    },
+    SignedAssertion {
+        python: "failUnlessEqual",
+        native: "TestCase.failUnlessEqual",
+        arity: 3,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("first", ParamKind::Positional, None),
+            ("second", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: fail_unless_equal_entry,
+    },
+    SignedAssertion {
+        python: "failIfAlmostEqual",
+        native: "TestCase.failIfAlmostEqual",
+        arity: 3,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("first", ParamKind::Positional, None),
+            ("second", ParamKind::Positional, None),
+            ("places", ParamKind::Positional, Some(NONE)),
+            ("msg", ParamKind::Positional, Some(NONE)),
+            ("delta", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: fail_if_almost_equal_entry,
+    },
+    SignedAssertion {
+        python: "failUnlessAlmostEqual",
+        native: "TestCase.failUnlessAlmostEqual",
+        arity: 3,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("first", ParamKind::Positional, None),
+            ("second", ParamKind::Positional, None),
+            ("places", ParamKind::Positional, Some(NONE)),
+            ("msg", ParamKind::Positional, Some(NONE)),
+            ("delta", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: fail_unless_almost_equal_entry,
+    },
+    SignedAssertion {
+        python: "failUnlessRaises",
+        native: "TestCase.failUnlessRaises",
+        arity: 2,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("args", ParamKind::VarArg, None),
+            ("kwargs", ParamKind::KwArg, None),
+        ],
+        entry: fail_unless_raises_entry,
+    },
+    // `_assertNotWarns` is CPython's private helper behind `assertNotWarns`.
+    // It is not in the static spec table (CPython exposes only the private
+    // name), so the class attribute carries its own full signature and entry:
+    // the shared method binder binds `msg=` and calls the trampoline directly,
+    // exactly like the signed public assertions.
+    SignedAssertion {
+        python: "_assertNotWarns",
+        native: "TestCase.assertWarns",
+        arity: 2,
+        params: &[
+            ("self", ParamKind::Positional, None),
+            ("expected_warning", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, Some(NONE)),
+        ],
+        entry: assert_not_warns_entry,
+    },
+];
+>>>>>>> main
 
 fn dispatch(function: &str, args: &[i64], keywords: &[(String, i64)]) -> Option<i64> {
     let qualified = function.strip_prefix("unittest.").unwrap_or(function);

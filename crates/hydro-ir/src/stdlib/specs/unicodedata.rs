@@ -11,6 +11,7 @@ pub static UNICODEDATA: ModuleSpec = ModuleSpec {
         f("east_asian_width", 1, 1, Type::Str),
         f("bidirectional", 1, 1, Type::Str),
         f("decomposition", 1, 1, Type::Str),
+        f("mirrored", 1, 1, Type::Int),
         f("normalize", 2, 2, Type::Str),
         f("is_normalized", 2, 2, Type::Bool),
         f("name", 1, 2, Type::Str),

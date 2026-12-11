@@ -1,0 +1,25 @@
+#!/bin/sh
+# Build-slot shim for cargo. The dispatcher, gate stages and lanes get this
+# directory first on PATH. Heavy subcommands wait for one of N machine-wide
+# slots; light ones pass straight through to the real cargo.
+#
+# The real cargo is the next cargo on PATH after this directory, or
+# ~/.cargo/bin/cargo. Resolve this script's own directory without trusting
+# $0 (a PATH lookup leaves argv[0] as the bare name).
+set -u
+
+SELF=$0
+case "$SELF" in
+  /*) ;;
+  */*) SELF="$(cd "$(dirname "$SELF")" 2>/dev/null && pwd)/$(basename "$SELF")" ;;
+  *) SELF=$(command -v "$SELF" 2>/dev/null || true) ;;
+esac
+DIR=$(dirname "${SELF:-.}")
+
+for PY in python3 /usr/bin/python3 /usr/local/bin/python3; do
+  if command -v "$PY" >/dev/null 2>&1; then
+    exec "$PY" "$DIR/_cargo.py" "$@"
+  fi
+done
+echo "cargo: shim cannot find python3" >&2
+exit 127

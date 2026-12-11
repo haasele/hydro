@@ -51,6 +51,50 @@ fn getrlimit_and_setrlimit_round_trip() {
 
 #[cfg(unix)]
 #[test]
+fn getrlimit_returns_tagged_python_ints() {
+    exc::init();
+    let resource = libc::RLIMIT_NOFILE;
+    let limits = call("getrlimit", &[int(i64::from(resource as i32))]);
+    assert!(!exc::pending(), "getrlimit failed: {}", message());
+    let items = value::as_tuple(limits).expect("(soft, hard) tuple");
+    assert_eq!(items.len(), 2);
+    // Both entries are Python `int`s, not raw representation values.
+    assert_eq!(value::type_name(items[0]), "int", "soft limit is not an int");
+    assert_eq!(value::type_name(items[1]), "int", "hard limit is not an int");
+
+    let mut raw: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `raw` is valid storage for the kernel to fill in.
+    assert_eq!(unsafe { libc::getrlimit(resource as _, &mut raw) }, 0);
+    let expected = |limit: libc::rlim_t| {
+        if limit == libc::RLIM_INFINITY {
+            -1
+        } else {
+            limit as i64
+        }
+    };
+    assert_eq!(
+        value::as_integer(items[0]),
+        Some(expected(raw.rlim_cur)),
+        "soft limit must match the kernel"
+    );
+    assert_eq!(
+        value::as_integer(items[1]),
+        Some(expected(raw.rlim_max)),
+        "hard limit must match the kernel"
+    );
+
+    // `RLIM_INFINITY` is CPython's `-1`, and finite values are their number.
+    assert!(value::is_int(rlim_to_value(libc::RLIM_INFINITY)));
+    assert_eq!(
+        value::as_integer(rlim_to_value(libc::RLIM_INFINITY)),
+        Some(-1)
+    );
+    assert!(value::is_int(rlim_to_value(1024)));
+    assert_eq!(value::as_integer(rlim_to_value(1024)), Some(1024));
+}
+
+#[cfg(unix)]
+#[test]
 fn getrusage_returns_cpython_fields() {
     exc::init();
     let usage = call("getrusage", &[constant("RUSAGE_SELF").expect("constant")]);

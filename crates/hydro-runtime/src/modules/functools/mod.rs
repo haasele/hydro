@@ -3411,6 +3411,46 @@ fn cmp_key_eq(args: &[i64]) -> i64 {
 /// `partialmethod` stores them and `cached_property` binds `func`.
 fn functools_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
     match function {
+        // `@lru_cache(maxsize=..., typed=...)`: the keyword names bind to the
+        // two positional parameters, and a lone callable positional argument
+        // still means the decorator is applied directly.
+        "lru_cache" => {
+            let mut maxsize = args.first().copied();
+            let mut typed = args.get(1).copied();
+            for (name, item) in &keywords {
+                let slot = match name.as_str() {
+                    "maxsize" => &mut maxsize,
+                    "typed" => &mut typed,
+                    _ => {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!("lru_cache() got an unexpected keyword argument '{name}'"),
+                        )
+                    }
+                };
+                if slot.is_some() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("lru_cache() got multiple values for argument '{name}'"),
+                    );
+                }
+                *slot = Some(*item);
+            }
+            let mut bound = Vec::new();
+            match (maxsize, typed) {
+                (Some(maxsize), Some(typed)) => {
+                    bound.push(maxsize);
+                    bound.push(typed);
+                }
+                (Some(maxsize), None) => bound.push(maxsize),
+                (None, Some(typed)) => {
+                    bound.push(ops::int_result(128));
+                    bound.push(typed);
+                }
+                (None, None) => {}
+            }
+            lru_cache_new(&bound)
+        }
         "partial" => value::partial_new_with_keywords(args[0], args[1..].to_vec(), keywords),
         "partialmethod" => new_partialmethod(args, &keywords),
         "cached_property" => new_cached_property(args, &keywords),

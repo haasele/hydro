@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::{BigInt, Sign};
@@ -248,6 +248,7 @@ pub(crate) struct IterState {
     /// Set once a callable iterator produced the sentinel; later `next` calls
     /// report exhaustion without invoking the callable again.
     pub(crate) exhausted: bool,
+<<<<<<< HEAD
     /// Which temporarily-immutable container the iterator walks: `0` for an
     /// ordinary iterator, otherwise the tracked kind selected by
     /// `core::iter` (`1` dict, `2` set, `3` deque, `4` reversed deque).
@@ -255,6 +256,13 @@ pub(crate) struct IterState {
     /// Container length when a tracked iterator was created; a later size
     /// change makes the next step raise `RuntimeError` like CPython.
     pub(crate) expected_len: usize,
+=======
+    /// Length of the target when it is dict-like, `usize::MAX` otherwise.
+    /// Snapshot taken at iterator creation for fail-fast mutation checks.
+    pub(crate) dict_len: usize,
+    /// Mutation epoch of the target when it is dict-like, `0` when untracked.
+    pub(crate) dict_epoch: u64,
+>>>>>>> main
 }
 
 /// Return expression of a tiny function compiled by the runtime `exec`
@@ -995,39 +1003,45 @@ impl PathState {
 /// Mutable PRNG state of a `random.Random` object (or of the module's global
 /// generator).
 ///
-/// The algorithm is SplitMix64, which is deterministic for a given seed but
-/// deliberately *not* reproducible against CPython's Mersenne Twister.
+/// The core is CPython's Mersenne Twister (`modules::random::RandomCore`), so
+/// seeded sequences, `getstate`/`setstate` tuples and `gauss_next` match the
+/// reference implementation. The state lives behind a mutex because a `Random`
+/// object may be shared between Hydro threads.
 pub(crate) struct RandomState {
-    state: Mutex<u64>,
-    /// `true` for `random.SystemRandom`: every draw comes from the operating
-    /// system and seeding is ignored.
+    core: Mutex<crate::modules::random::RandomCore>,
     os_backed: bool,
 }
 
 impl RandomState {
     /// Creates a generator seeded from [`entropy_seed`].
     pub(crate) fn new() -> RandomState {
-        RandomState::seeded(entropy_seed())
+        RandomState {
+            core: Mutex::new(crate::modules::random::RandomCore::from_entropy()),
+            os_backed: false,
+        }
     }
 
     /// Creates a generator for an explicit 64-bit seed.
     pub(crate) fn seeded(seed: u64) -> RandomState {
         RandomState {
-            state: Mutex::new(mix64(seed)),
+            core: Mutex::new(crate::modules::random::RandomCore::seeded(seed)),
             os_backed: false,
         }
     }
 
     /// Creates a generator seeded from the process environment.
     pub(crate) fn from_entropy() -> RandomState {
-        RandomState::seeded(entropy_seed())
+        RandomState {
+            core: Mutex::new(crate::modules::random::RandomCore::from_entropy()),
+            os_backed: false,
+        }
     }
 
     /// Creates the unconditionally entropy-backed generator behind
     /// `random.SystemRandom`.
     pub(crate) fn os_backed() -> RandomState {
         RandomState {
-            state: Mutex::new(0),
+            core: Mutex::new(crate::modules::random::RandomCore::os_backed()),
             os_backed: true,
         }
     }
@@ -1037,8 +1051,9 @@ impl RandomState {
         self.os_backed
     }
 
-    fn state(&self) -> MutexGuard<'_, u64> {
-        self.state
+    /// Locks the underlying Mersenne Twister state.
+    pub(crate) fn core(&self) -> MutexGuard<'_, crate::modules::random::RandomCore> {
+        self.core
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -1049,7 +1064,7 @@ impl RandomState {
         if self.os_backed {
             return;
         }
-        *self.state() = mix64(seed);
+        self.core().reset(seed);
     }
 
     /// Reseeds from the environment (`seed()` / `seed(None)`).
@@ -1057,41 +1072,24 @@ impl RandomState {
         if self.os_backed {
             return;
         }
-        self.reset(entropy_seed());
+        self.core().reset_entropy();
     }
 
-    /// Next 64 bits: SplitMix64 normally, fresh OS entropy for
+    /// Next 64 bits: the Mersenne Twister normally, fresh OS entropy for
     /// `SystemRandom`.
     pub(crate) fn next_u64(&self) -> u64 {
-        if self.os_backed {
-            let mut bytes = [0u8; 8];
-            fill_entropy(&mut bytes).expect("operating system entropy source unavailable");
-            return u64::from_le_bytes(bytes);
-        }
-        let mut state = self.state();
-        *state = state.wrapping_add(SPLITMIX_GAMMA);
-        mix64(*state)
+        self.core().next_u64()
     }
 
     /// Uniform float in `[0, 1)` with 53 random bits.
     pub(crate) fn next_f64(&self) -> f64 {
-        (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+        self.core().next_f64()
     }
 
     /// Uniform integer in `0..width` (`width > 0`), rejection-sampled to
     /// avoid modulo bias.
     pub(crate) fn below(&self, width: u64) -> u64 {
-        debug_assert!(width > 0);
-        if width == 1 {
-            return 0;
-        }
-        let zone = (u64::MAX / width) * width;
-        loop {
-            let draw = self.next_u64();
-            if draw < zone {
-                return draw % width;
-            }
-        }
+        self.core().below(width)
     }
 }
 
@@ -1739,7 +1737,7 @@ impl FileEncoding {
         Some(match normalized.as_str() {
             "utf_8" | "utf8" | "u8" | "cp65001" => FileEncoding::Utf8,
             "utf_8_sig" | "utf8_sig" => FileEncoding::Utf8Sig,
-            "ascii" | "us_ascii" | "us" | "646" | "ansi_x3.4.1968" => FileEncoding::Ascii,
+            "ascii" | "us_ascii" | "us" | "646" | "ansi_x3.4_1968" => FileEncoding::Ascii,
             "latin_1" | "latin1" | "latin" | "iso8859_1" | "iso_8859_1" | "iso_latin_1" | "l1"
             | "cp819" | "8859" | "819" | "iso8859" | "cp28591" => FileEncoding::Latin1,
             "utf_16" | "utf16" | "u16" | "unicodelittleunmarked" => FileEncoding::Utf16,
@@ -1755,7 +1753,41 @@ impl FileEncoding {
         })
     }
 
-    fn name(self) -> &'static str {
+    /// Stable small integer identifying the codec, for native objects that
+    /// must remember a resolved encoding without re-parsing its name.
+    pub(crate) fn code(self) -> i64 {
+        match self {
+            FileEncoding::Utf8 => 0,
+            FileEncoding::Utf8Sig => 1,
+            FileEncoding::Utf16 => 2,
+            FileEncoding::Utf16Le => 3,
+            FileEncoding::Utf16Be => 4,
+            FileEncoding::Utf32 => 5,
+            FileEncoding::Utf32Le => 6,
+            FileEncoding::Utf32Be => 7,
+            FileEncoding::Latin1 => 8,
+            FileEncoding::Ascii => 9,
+        }
+    }
+
+    /// Recovers a codec stored by [`FileEncoding::code`].
+    pub(crate) fn from_code(code: i64) -> Option<FileEncoding> {
+        Some(match code {
+            0 => FileEncoding::Utf8,
+            1 => FileEncoding::Utf8Sig,
+            2 => FileEncoding::Utf16,
+            3 => FileEncoding::Utf16Le,
+            4 => FileEncoding::Utf16Be,
+            5 => FileEncoding::Utf32,
+            6 => FileEncoding::Utf32Le,
+            7 => FileEncoding::Utf32Be,
+            8 => FileEncoding::Latin1,
+            9 => FileEncoding::Ascii,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             FileEncoding::Utf8 => "utf-8",
             FileEncoding::Utf8Sig => "utf-8-sig",
@@ -1875,7 +1907,7 @@ fn encode_failure(encoding: FileEncoding, code: u32, position: usize) -> FileErr
 }
 
 /// Encodes `text` with a concrete codec (the BOM is written separately).
-fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec<u8>, FileError> {
+pub(crate) fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec<u8>, FileError> {
     let encoding = encoding.native();
     let mut out = Vec::with_capacity(encoding.byte_len(text));
     match encoding {
@@ -1951,7 +1983,7 @@ fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec<u8>, FileE
 
 /// Decodes `bytes` with a concrete codec. Any BOM has already been stripped
 /// by the caller.
-fn decode_file_text(bytes: &[u8], encoding: FileEncoding) -> Result<String, FileError> {
+pub(crate) fn decode_file_text(bytes: &[u8], encoding: FileEncoding) -> Result<String, FileError> {
     match encoding.native() {
         FileEncoding::Utf8 | FileEncoding::Utf8Sig => match std::str::from_utf8(bytes) {
             Ok(text) => Ok(text.to_string()),
@@ -2071,6 +2103,12 @@ enum FileBody {
     ReadWrite(std::fs::File),
     /// Live child-process pipe (`Popen.stdout`/`stderr`).
     Pipe(std::io::BufReader<std::process::ChildStdout>),
+    /// Unbuffered read stream over an owned descriptor (`io.FileIO`, an
+    /// `io.open(fd, 'rb', buffering=0)` stream and `os.fdopen` with
+    /// `buffering=0`). Reads go straight to the descriptor, so bytes past the
+    /// requested count stay in the kernel and `select()` keeps reporting the
+    /// descriptor readable, like CPython's raw `FileIO`.
+    Raw(std::process::ChildStdout),
 }
 
 /// Native `io` class a file object currently reports.
@@ -2086,6 +2124,7 @@ pub(crate) enum FileClass {
     FileIO,
     BufferedReader,
     BufferedWriter,
+    BufferedRandom,
     TextIOWrapper,
 }
 
@@ -2096,6 +2135,7 @@ impl FileClass {
             FileClass::BufferedReader => 1,
             FileClass::BufferedWriter => 2,
             FileClass::TextIOWrapper => 3,
+            FileClass::BufferedRandom => 4,
         }
     }
 
@@ -2104,6 +2144,7 @@ impl FileClass {
             1 => FileClass::BufferedReader,
             2 => FileClass::BufferedWriter,
             3 => FileClass::TextIOWrapper,
+            4 => FileClass::BufferedRandom,
             _ => FileClass::FileIO,
         }
     }
@@ -2202,6 +2243,56 @@ impl FileState {
             } else {
                 FileClass::TextIOWrapper.tag()
             }),
+        }
+    }
+
+    /// Wraps an owned read-only OS descriptor as a live pipe-backed stream.
+    ///
+    /// The descriptor must be open and unique to the returned state (callers
+    /// duplicate a caller-owned fd first). Reads block in the OS like the
+    /// native subprocess pipes; nothing is snapshotted at construction.
+    ///
+    /// `buffered` selects the representation CPython uses for the same
+    /// constructor: a `BufReader` for the buffered wrappers, which may read
+    /// ahead, and the bare descriptor for a raw (`buffering=0`) stream, which
+    /// must not consume past the requested byte count.
+    #[cfg(unix)]
+    fn new_fd_read(
+        path: String,
+        mode: char,
+        fd: std::os::unix::io::RawFd,
+        binary: bool,
+        encoding: FileEncoding,
+        buffered: bool,
+    ) -> FileState {
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        // SAFETY: the caller transfers ownership of a valid open descriptor.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let reader = std::process::ChildStdout::from(owned);
+        let body = if buffered {
+            FileBody::Pipe(std::io::BufReader::new(reader))
+        } else {
+            FileBody::Raw(reader)
+        };
+        let class = if !buffered {
+            FileClass::FileIO
+        } else if binary {
+            FileClass::BufferedReader
+        } else {
+            FileClass::TextIOWrapper
+        };
+        FileState {
+            inner: Arc::new(Mutex::new(FileInner {
+                body: Some(body),
+                cursor: 0,
+                resolved: encoding.native(),
+                bom: 0,
+            })),
+            path,
+            mode,
+            binary,
+            encoding,
+            class: AtomicU8::new(class.tag()),
         }
     }
 
@@ -2322,6 +2413,29 @@ impl FileState {
         self.binary
     }
 
+    /// Whether the stream body supports both reading and writing.
+    ///
+    /// Only a `+` mode (`FileBody::ReadWrite`) does; plain read and write modes
+    /// are one-way. `io.BufferedRandom` needs both.
+    pub(crate) fn is_read_write(&self) -> bool {
+        matches!(self.lock().body.as_ref(), Some(FileBody::ReadWrite(_)))
+    }
+
+    /// Whether this object reads a live, non-seekable stream.
+    ///
+    /// `FileBody::Pipe` covers pipes and every buffered descriptor wrapped by
+    /// `io.open(fd, ...)`; `FileBody::Raw` covers the unbuffered form. Those
+    /// cannot be repositioned, so text wrappers consume them incrementally
+    /// instead of reading to end: reading a single line must stop at the
+    /// newline, not wait for the writer to close.
+    pub(crate) fn is_pipe(&self) -> bool {
+        let inner = self.lock();
+        matches!(
+            inner.body.as_ref(),
+            Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_))
+        )
+    }
+
     /// Native `io` class this object currently reports.
     pub(crate) fn class(&self) -> FileClass {
         FileClass::from_tag(self.class.load(std::sync::atomic::Ordering::Relaxed))
@@ -2360,6 +2474,17 @@ impl FileState {
                     Err(FileError::Os("fileno is unsupported".to_string()))
                 }
             }
+            Some(FileBody::Raw(reader)) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd as _;
+                    Ok(reader.as_raw_fd())
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(FileError::Os("fileno is unsupported".to_string()))
+                }
+            }
             Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => {
                 #[cfg(unix)]
                 {
@@ -2374,6 +2499,39 @@ impl FileState {
             Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) => {
                 Err(FileError::Os("Bad file descriptor".to_string()))
             }
+            None => Err(FileError::Closed),
+        }
+    }
+
+    /// Whether the stream refers to a terminal.
+    ///
+    /// Snapshot read bodies have no live descriptor (CPython's regular file
+    /// objects still hold one, but they always answer `False` here); a closed
+    /// stream raises like `fileno` does.
+    pub(crate) fn isatty(&self) -> Result<bool, FileError> {
+        let inner = self.lock();
+        match &inner.body {
+            #[cfg(unix)]
+            Some(FileBody::Pipe(reader)) => {
+                use std::os::unix::io::AsRawFd as _;
+                // SAFETY: `isatty` only inspects the descriptor.
+                Ok(unsafe { libc::isatty(reader.get_ref().as_raw_fd()) } == 1)
+            }
+            #[cfg(unix)]
+            Some(FileBody::Raw(reader)) => {
+                use std::os::unix::io::AsRawFd as _;
+                // SAFETY: `isatty` only inspects the descriptor.
+                Ok(unsafe { libc::isatty(reader.as_raw_fd()) } == 1)
+            }
+            #[cfg(unix)]
+            Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => {
+                use std::os::unix::io::AsRawFd as _;
+                // SAFETY: `isatty` only inspects the descriptor.
+                Ok(unsafe { libc::isatty(file.as_raw_fd()) } == 1)
+            }
+            Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) => Ok(false),
+            #[cfg(not(unix))]
+            Some(_) => Ok(false),
             None => Err(FileError::Closed),
         }
     }
@@ -2398,7 +2556,11 @@ impl FileState {
         } = &mut *inner;
         if let Some(FileBody::Pipe(reader)) = body {
             let bytes = pipe_read(reader, limit, false)?;
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+            return pipe_text(&bytes, *resolved);
+        }
+        if let Some(FileBody::Raw(reader)) = body {
+            let bytes = raw_read(reader, limit)?;
+            return pipe_text(&bytes, *resolved);
         }
         if let Some(FileBody::ReadWrite(file)) = body {
             if self.binary {
@@ -2473,6 +2635,9 @@ impl FileState {
         if let Some(FileBody::Pipe(reader)) = body {
             return pipe_read(reader, limit, false);
         }
+        if let Some(FileBody::Raw(reader)) = body {
+            return raw_read(reader, limit);
+        }
         if let Some(FileBody::ReadWrite(file)) = body {
             if !self.binary {
                 return Err(FileError::Value(
@@ -2530,7 +2695,14 @@ impl FileState {
             if bytes.is_empty() {
                 return Ok(None);
             }
-            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+            return Ok(Some(pipe_text(&bytes, *resolved)?));
+        }
+        if let Some(FileBody::Raw(reader)) = body {
+            let bytes = raw_read_line(reader, limit)?;
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(pipe_text(&bytes, *resolved)?));
         }
         if let Some(FileBody::ReadWrite(file)) = body {
             if self.binary {
@@ -2622,6 +2794,10 @@ impl FileState {
         let FileInner { body, cursor, .. } = &mut *inner;
         if let Some(FileBody::Pipe(reader)) = body {
             let bytes = pipe_read(reader, limit, true)?;
+            return Ok(if bytes.is_empty() { None } else { Some(bytes) });
+        }
+        if let Some(FileBody::Raw(reader)) = body {
+            let bytes = raw_read_line(reader, limit)?;
             return Ok(if bytes.is_empty() { None } else { Some(bytes) });
         }
         if let Some(FileBody::ReadWrite(file)) = body {
@@ -2834,9 +3010,10 @@ impl FileState {
         let mut inner = self.lock();
         let FileInner { body, .. } = &mut *inner;
         match body {
-            Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) | Some(FileBody::Pipe(_)) => {
-                Ok(())
-            }
+            Some(FileBody::Read(_))
+            | Some(FileBody::ReadBytes(_))
+            | Some(FileBody::Pipe(_))
+            | Some(FileBody::Raw(_)) => Ok(()),
             Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => {
                 use std::io::Write as _;
                 file.flush()
@@ -2911,25 +3088,176 @@ fn pipe_read(
     limit: Option<i64>,
     line: bool,
 ) -> Result<Vec<u8>, FileError> {
-    use std::io::{BufRead as _, Read as _};
-    let mut data = Vec::new();
-    let result = if line {
-        reader.read_until(b'\n', &mut data)
-    } else {
-        match limit {
-            Some(n) if n >= 0 => reader.take(n as u64).read_to_end(&mut data),
-            _ => reader.read_to_end(&mut data),
-        }
-    };
-    result.map_err(|error| FileError::Os(error.to_string()))?;
+    use std::io::Read as _;
     if line {
-        if let Some(limit) = limit {
-            if limit >= 0 && data.len() > limit as usize {
-                data.truncate(limit as usize);
+        return pipe_read_line(reader, limit);
+    }
+    let mut data = Vec::new();
+    match limit {
+        Some(n) if n >= 0 => reader.take(n as u64).read_to_end(&mut data),
+        _ => reader.read_to_end(&mut data),
+    }
+    .map_err(|error| FileError::Os(error.to_string()))?;
+    Ok(data)
+}
+
+/// Reads one line from a live pipe, consuming at most `limit` bytes.
+///
+/// `BufRead::read_until` would consume the whole line and then truncate it,
+/// losing the tail. `fill_buf`/`consume` stops exactly at the limit so a later
+/// read sees the rest.
+fn pipe_read_line(
+    reader: &mut std::io::BufReader<std::process::ChildStdout>,
+    limit: Option<i64>,
+) -> Result<Vec<u8>, FileError> {
+    use std::io::BufRead as _;
+    let max = limit.and_then(|limit| {
+        if limit < 0 {
+            None
+        } else {
+            Some(usize::try_from(limit).unwrap_or(usize::MAX))
+        }
+    });
+    let mut data = Vec::new();
+    loop {
+        if max.is_some_and(|max| data.len() >= max) {
+            break;
+        }
+        let (end, newline) = {
+            let available = reader
+                .fill_buf()
+                .map_err(|error| FileError::Os(error.to_string()))?;
+            if available.is_empty() {
+                break;
             }
+            let remaining = max.map_or(usize::MAX, |max| max - data.len());
+            let take = available.len().min(remaining);
+            let mut end = take;
+            let mut newline = false;
+            if let Some(position) = available[..take].iter().position(|byte| *byte == b'\n') {
+                end = position + 1;
+                newline = true;
+            }
+            data.extend_from_slice(&available[..end]);
+            (end, newline)
+        };
+        reader.consume(end);
+        if newline {
+            break;
         }
     }
     Ok(data)
+}
+
+/// Largest buffer a single raw `read(2)` fills before returning; also the
+/// chunk size used when a raw read runs to end of file.
+const RAW_READ_CHUNK: usize = 8192;
+
+/// Reads from a raw (unbuffered) descriptor.
+///
+/// A sized read issues exactly one `read(2)` for at most `limit` bytes and
+/// never consumes more, so bytes past the requested count stay in the kernel
+/// (`select()` keeps reporting the descriptor readable). A negative or absent
+/// limit reads to end of file.
+fn raw_read(
+    reader: &mut std::process::ChildStdout,
+    limit: Option<i64>,
+) -> Result<Vec<u8>, FileError> {
+    use std::io::Read as _;
+    let max = match limit {
+        Some(n) if n >= 0 => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+        _ => None,
+    };
+    match max {
+        Some(0) => Ok(Vec::new()),
+        Some(max) => {
+            // A short read is legal for a raw stream, so allocate exactly the
+            // requested size and report whatever the single syscall filled.
+            let mut data: Vec<u8> = Vec::new();
+            if data.try_reserve_exact(max).is_err() {
+                return Err(FileError::Os("out of memory".to_string()));
+            }
+            data.resize(max, 0);
+            loop {
+                match reader.read(&mut data) {
+                    Ok(0) => {
+                        data.clear();
+                        return Ok(data);
+                    }
+                    Ok(read) => {
+                        data.truncate(read);
+                        return Ok(data);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(FileError::Os(error.to_string())),
+                }
+            }
+        }
+        None => {
+            let mut data = Vec::new();
+            let mut buffer = [0u8; RAW_READ_CHUNK];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => return Ok(data),
+                    Ok(read) => data.extend_from_slice(&buffer[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(FileError::Os(error.to_string())),
+                }
+            }
+        }
+    }
+}
+
+/// Reads one line from a raw descriptor without consuming past the newline.
+///
+/// The bytes are fetched one at a time, like CPython's raw `FileIO.readline`,
+/// so a later read of the same descriptor sees everything after the line.
+fn raw_read_line(
+    reader: &mut std::process::ChildStdout,
+    limit: Option<i64>,
+) -> Result<Vec<u8>, FileError> {
+    use std::io::Read as _;
+    let max = limit.and_then(|limit| {
+        if limit < 0 {
+            None
+        } else {
+            Some(usize::try_from(limit).unwrap_or(usize::MAX))
+        }
+    });
+    let mut data = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if max.is_some_and(|max| data.len() >= max) {
+            break;
+        }
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                data.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(FileError::Os(error.to_string())),
+        }
+    }
+    Ok(data)
+}
+
+/// Decodes text read from a live descriptor stream ([`FileBody::Pipe`] or
+/// [`FileBody::Raw`]).
+///
+/// Native subprocess pipes keep their historical lossy UTF-8 decoding; an
+/// fd-backed stream created with another `encoding` uses the strict file
+/// decoder so the requested codec is honoured.
+fn pipe_text(bytes: &[u8], encoding: FileEncoding) -> Result<String, FileError> {
+    match encoding {
+        FileEncoding::Utf8 | FileEncoding::Utf8Sig => {
+            Ok(String::from_utf8_lossy(bytes).into_owned())
+        }
+        _ => decode_file_text(bytes, encoding),
+    }
 }
 
 fn read_chars(body: &mut Option<FileBody>) -> Result<&mut Vec<char>, FileError> {
@@ -2942,7 +3270,7 @@ fn read_chars(body: &mut Option<FileBody>) -> Result<&mut Vec<char>, FileError> 
         Some(FileBody::ReadWrite(_)) => Err(FileError::Os(
             "file not open for reading as text".to_string(),
         )),
-        Some(FileBody::Pipe(_)) => Err(FileError::Value(
+        Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) => Err(FileError::Value(
             "cannot read binary pipe as text".to_string(),
         )),
         None => Err(FileError::Closed),
@@ -2959,7 +3287,7 @@ fn read_bytes_body(body: &mut Option<FileBody>) -> Result<&mut Vec<u8>, FileErro
         Some(FileBody::ReadWrite(_)) => Err(FileError::Os(
             "file not open for reading as bytes".to_string(),
         )),
-        Some(FileBody::Pipe(_)) => Err(FileError::Value(
+        Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) => Err(FileError::Value(
             "cannot read text file as bytes".to_string(),
         )),
         None => Err(FileError::Closed),
@@ -2999,7 +3327,9 @@ fn body_len(
                 .map_err(|error| FileError::Os(error.to_string()))?;
             Ok(content.chars().count())
         }
-        Some(FileBody::Pipe(_)) => Err(FileError::Os("file is not seekable".to_string())),
+        Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) => {
+            Err(FileError::Os("file is not seekable".to_string()))
+        }
         None => Err(FileError::Closed),
     }
 }
@@ -3007,9 +3337,10 @@ fn body_len(
 fn write_file(body: &mut Option<FileBody>) -> Result<&mut std::fs::File, FileError> {
     match body {
         Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => Ok(file),
-        Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) | Some(FileBody::Pipe(_)) => {
-            Err(FileError::Os("file not open for writing".to_string()))
-        }
+        Some(FileBody::Read(_))
+        | Some(FileBody::ReadBytes(_))
+        | Some(FileBody::Pipe(_))
+        | Some(FileBody::Raw(_)) => Err(FileError::Os("file not open for writing".to_string())),
         None => Err(FileError::Closed),
     }
 }
@@ -3059,6 +3390,10 @@ pub(crate) struct NamespaceState {
 /// payloads) never enter the mapping.
 pub(crate) struct Attributes {
     entries: Mutex<Vec<(String, i64)>>,
+    /// Name → position in `entries`. Only inspected while the entries lock is
+    /// held; `index_valid` records whether it reflects the current vector.
+    index: Mutex<HashMap<String, usize>>,
+    index_valid: AtomicBool,
     /// Live instance mapping (`0` when `__dict__` was never materialised).
     live: AtomicI64,
 }
@@ -3072,6 +3407,8 @@ impl Attributes {
     fn new() -> Attributes {
         Attributes {
             entries: Mutex::new(Vec::new()),
+            index: Mutex::new(HashMap::new()),
+            index_valid: AtomicBool::new(true),
             live: AtomicI64::new(0),
         }
     }
@@ -3082,6 +3419,37 @@ impl Attributes {
         self.entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Locks the name index.
+    fn lock_index(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Returns the name index for `entries`, rebuilding it when a mutation
+    /// invalidated it. The caller must hold the entries lock; the lock order
+    /// is always entries first, then index.
+    fn ensure_index(&self, entries: &[(String, i64)]) -> MutexGuard<'_, HashMap<String, usize>> {
+        let mut index = self.lock_index();
+        if !self.index_valid.load(std::sync::atomic::Ordering::Acquire) {
+            index.clear();
+            index.reserve(entries.len());
+            for (position, (name, _)) in entries.iter().enumerate() {
+                index.entry(name.clone()).or_insert(position);
+            }
+            self.index_valid
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        index
+    }
+
+    /// Marks the index stale after an in-place change to the entries vector.
+    /// The caller must hold the entries lock.
+    fn invalidate_index(&self) {
+        self.index_valid
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// The live mapping backing `obj.__dict__`, if one was materialised.
@@ -3129,20 +3497,24 @@ impl Attributes {
                 return Attributes::live_lookup(mapping, name);
             }
         }
-        entries
-            .iter()
-            .find(|(existing, _)| existing.as_str() == name)
+        let index = self.ensure_index(entries.as_slice());
+        index
+            .get(name)
+            .copied()
+            .and_then(|position| entries.get(position))
             .map(|(_, value)| *value)
     }
 
     /// Stores `name` in a locked table, keeping the first insertion position.
-    fn set_entry(entries: &mut Vec<(String, i64)>, owner: i64, name: String, value: i64) {
-        let position = entries
-            .iter()
-            .position(|(existing, _)| existing.as_str() == name.as_str());
-        match position {
-            Some(index) => entries[index].1 = value,
-            None => entries.push((name, value)),
+    fn set_entry(&self, entries: &mut Vec<(String, i64)>, owner: i64, name: String, value: i64) {
+        let mut index = self.ensure_index(entries.as_slice());
+        match index.get(&name).copied() {
+            Some(position) => entries[position].1 = value,
+            None => {
+                let position = entries.len();
+                entries.push((name.clone(), value));
+                index.insert(name, position);
+            }
         }
         crate::heap::write_barrier_edge(owner, value);
     }
@@ -3153,7 +3525,7 @@ impl Attributes {
     pub(crate) fn set(&self, owner: i64, name: String, value: i64) {
         if name.starts_with('\u{0}') {
             let mut entries = self.lock();
-            Attributes::set_entry(&mut entries, owner, name, value);
+            self.set_entry(&mut entries, owner, name, value);
             return;
         }
         loop {
@@ -3161,7 +3533,7 @@ impl Attributes {
             if mapping == 0 {
                 let mut entries = self.lock();
                 if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                    Attributes::set_entry(&mut entries, owner, name, value);
+                    self.set_entry(&mut entries, owner, name, value);
                     return;
                 }
                 continue;
@@ -3228,20 +3600,20 @@ impl Attributes {
     pub(crate) fn remove(&self, name: &str) -> Option<i64> {
         if name.starts_with('\u{0}') {
             let mut entries = self.lock();
-            let position = entries
-                .iter()
-                .position(|(existing, _)| existing.as_str() == name)?;
-            return Some(entries.remove(position).1);
+            let position = *self.ensure_index(entries.as_slice()).get(name)?;
+            let removed = entries.remove(position).1;
+            self.invalidate_index();
+            return Some(removed);
         }
         loop {
             let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
             if mapping == 0 {
                 let mut entries = self.lock();
                 if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                    let position = entries
-                        .iter()
-                        .position(|(existing, _)| existing.as_str() == name)?;
-                    return Some(entries.remove(position).1);
+                    let position = *self.ensure_index(entries.as_slice()).get(name)?;
+                    let removed = entries.remove(position).1;
+                    self.invalidate_index();
+                    return Some(removed);
                 }
                 continue;
             }
@@ -3256,11 +3628,9 @@ impl Attributes {
             // Keep the reflection cache from resurrecting the removed name.
             let mut entries = self.lock();
             if self.live.load(std::sync::atomic::Ordering::Acquire) == mapping {
-                if let Some(position) = entries
-                    .iter()
-                    .position(|(existing, _)| existing.as_str() == name)
-                {
+                if let Some(position) = self.ensure_index(entries.as_slice()).get(name).copied() {
                     entries.remove(position);
+                    self.invalidate_index();
                 }
             }
             drop(entries);
@@ -3309,6 +3679,7 @@ impl Attributes {
             }
             entries.retain(|(name, _)| name.starts_with('\u{0}'));
             entries.push((LIVE_DICT_KEY.to_string(), mapping));
+            self.invalidate_index();
             crate::heap::write_barrier_edge(owner, mapping);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
@@ -3334,6 +3705,7 @@ impl Attributes {
             }
             entries.retain(|(name, _)| name.starts_with('\u{0}'));
             entries.push((LIVE_DICT_KEY.to_string(), mapping));
+            self.invalidate_index();
             crate::heap::write_barrier_edge(owner, mapping);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
@@ -3377,6 +3749,7 @@ impl Attributes {
         entries.retain(|(name, _)| name.starts_with('\u{0}'));
         entries.push((LIVE_DICT_KEY.to_string(), mapping));
         entries.extend(visible);
+        self.invalidate_index();
     }
 }
 
@@ -3404,12 +3777,19 @@ pub(crate) struct ClassState {
     /// Explicit metaclass, or `NONE` when the default `type` behaviour applies.
     pub(crate) metaclass: i64,
     pub(crate) methods: Vec<(String, i64, MethodKind)>,
+    /// Method name → position in `methods`; filled once at construction.
+    pub(crate) method_positions: HashMap<String, usize>,
     pub(crate) attrs: Vec<(String, i64)>,
+<<<<<<< HEAD
     /// The frozen body namespace in publication order (attribute names in
     /// the order the class statement evaluated them, followed by method names
     /// the namespace did not already carry). Both the metaclass namespace and
     /// `Cls.__dict__` iterate this one list, so their orders never diverge.
     pub(crate) definition_order: Vec<String>,
+=======
+    /// Attribute name → position in `attrs`; filled once at construction.
+    pub(crate) attr_positions: HashMap<String, usize>,
+>>>>>>> main
     /// Attributes assigned through `Cls.name = value` after creation.
     pub(crate) overlay: Attributes,
     /// Names removed through `del Cls.name` after creation.
@@ -3424,17 +3804,14 @@ pub(crate) struct ClassState {
 
 impl ClassState {
     fn method(&self, name: &str) -> Option<(MethodKind, i64)> {
-        self.methods
-            .iter()
-            .find(|(existing, _, _)| existing.as_str() == name)
-            .map(|(_, function, kind)| (*kind, *function))
+        let position = *self.method_positions.get(name)?;
+        let (_, function, kind) = &self.methods[position];
+        Some((*kind, *function))
     }
 
     fn attr(&self, name: &str) -> Option<i64> {
-        self.attrs
-            .iter()
-            .find(|(existing, _)| existing.as_str() == name)
-            .map(|(_, value)| *value)
+        let position = *self.attr_positions.get(name)?;
+        Some(self.attrs[position].1)
     }
 
     /// Locks the post-creation overlay for the collector; the guard must stay
@@ -5740,16 +6117,32 @@ pub(crate) fn as_interpolation(
 /// definition name. Strings are immutable, so the borrowed `'static` payload
 /// stays valid as long as the class keeps the overlay entry alive.
 pub(crate) fn class_display_name(v: i64) -> Option<&'static str> {
-    let state = as_class(v)?;
-    // Only the runtime assignment slot renames the class: a `__name__` entry
-    // in the class body is ordinary class data, shadowed by the metatype's
-    // `__name__` descriptor in CPython.
-    if let Some(name) = state.overlay.get("__name__") {
-        if let Some(text) = as_str(name) {
-            return Some(text);
+    if let Some(state) = as_class(v) {
+        // Only the runtime assignment slot renames the class: a `__name__`
+        // entry in the class body is ordinary class data, shadowed by the
+        // metatype's `__name__` descriptor in CPython.
+        if let Some(name) = state.overlay.get("__name__") {
+            if let Some(text) = as_str(name) {
+                return Some(text);
+            }
         }
+        return Some(state.name.as_str());
     }
-    Some(state.name.as_str())
+    // A builtin type spelling is a function value in the runtime but names
+    // the same class in Python; callers that accept either spelling
+    // (`type(x)`, `bytes`, `int`) read the display name through here.
+    let function = as_function(v)?;
+    match &function.body {
+        FunctionBody::Builtin(builtin) if is_builtin_type(builtin) => Some(builtin.name()),
+        FunctionBody::Native {
+            module: "builtins",
+            name,
+        } => {
+            let builtin = hydro_ir::Builtin::from_name(name)?;
+            is_builtin_type(&builtin).then(|| builtin.name())
+        }
+        _ => None,
+    }
 }
 
 /// The dotted spelling CPython's `type.__repr__` shows inside `<class '...'>`.
@@ -6002,7 +6395,11 @@ pub(crate) fn class_lookup_after_owner(
 }
 
 /// Full C3 linearization of `class`, starting with the class itself.
+///
+/// A builtin type spelling (`int`, `list`, ...) names the same class as its
+/// cached native class, so both spellings report the identical hierarchy.
 pub(crate) fn class_mro(class: i64) -> Vec<i64> {
+    let class = builtin_type_class(class).unwrap_or(class);
     let Some(state) = as_class(class) else {
         return Vec::new();
     };
@@ -6018,7 +6415,12 @@ pub(crate) fn class_metaclass(class: i64) -> i64 {
 }
 
 /// Whether `subclass` is `ancestor` or derives from it through the C3 MRO.
+///
+/// Both operands accept the builtin type spelling (`int`) as well as the
+/// cached native class it names.
 pub(crate) fn is_subclass_of(subclass: i64, ancestor: i64) -> bool {
+    let subclass = builtin_type_class(subclass).unwrap_or(subclass);
+    let ancestor = builtin_type_class(ancestor).unwrap_or(ancestor);
     if as_class(subclass).is_none() {
         return false;
     }
@@ -7113,7 +7515,10 @@ pub(crate) enum GraphGuard {
     /// Local heap: the only collector runs on this thread.
     Local,
     /// Shared heap: a concurrent marker may inspect the payload.
-    Shared { _lock: MutexGuard<'static, ()> },
+    Shared {
+        /// Reentrant graph lock; see [`crate::heap::graph_lock`].
+        _lock: crate::heap::GraphLockGuard,
+    },
 }
 
 impl<T> ContainerGuard<T> {
@@ -9489,7 +9894,19 @@ fn allocate_class(
     has_dict: bool,
     definition_order: Vec<String>,
 ) -> i64 {
+<<<<<<< HEAD
     alloc(
+=======
+    let mut method_positions = HashMap::with_capacity(methods.len());
+    for (position, (name, _, _)) in methods.iter().enumerate() {
+        method_positions.entry(name.clone()).or_insert(position);
+    }
+    let mut attr_positions = HashMap::with_capacity(attrs.len());
+    for (position, (name, _)) in attrs.iter().enumerate() {
+        attr_positions.entry(name.clone()).or_insert(position);
+    }
+    let class = alloc(
+>>>>>>> main
         KIND_CLASS,
         ObjData::Class(ClassState {
             name,
@@ -9498,8 +9915,13 @@ fn allocate_class(
             mro,
             metaclass,
             methods,
+            method_positions,
             attrs,
+<<<<<<< HEAD
             definition_order,
+=======
+            attr_positions,
+>>>>>>> main
             overlay: Attributes::new(),
             deleted: Mutex::new(Vec::new()),
             slots,
@@ -9851,8 +10273,13 @@ pub(crate) fn iter_new(target: i64) -> i64 {
             index: 0,
             from_callable: false,
             exhausted: false,
+<<<<<<< HEAD
             mutation_kind: 0,
             expected_len: 0,
+=======
+            dict_len: crate::core::container::dict_like_len(target).unwrap_or(usize::MAX),
+            dict_epoch: crate::core::container::dict_like_epoch(target).unwrap_or(0),
+>>>>>>> main
         })),
     )
 }
@@ -9871,8 +10298,13 @@ pub(crate) fn iter_callable_new(callable: i64, sentinel: i64) -> i64 {
             index: 0,
             from_callable: true,
             exhausted: false,
+<<<<<<< HEAD
             mutation_kind: 0,
             expected_len: 0,
+=======
+            dict_len: usize::MAX,
+            dict_epoch: 0,
+>>>>>>> main
         })),
     );
     crate::gc::heap::release_roots(roots);
@@ -10127,6 +10559,11 @@ pub(crate) fn closure_new_with_flags(
 /// Allocates a native module function value. `arity` is the upper bound from
 /// `hydro_ir::stdlib`; the actual call arity is validated by the module
 /// dispatcher against the central spec.
+///
+/// The value is **not** canonicalised: callers that customise it afterwards
+/// (signature, full entry, parameter metadata) own a private callable. Module
+/// attribute resolution uses [`native_function_cached`] instead so repeated
+/// reads observe CPython's singleton module functions.
 pub(crate) fn native_function_new(module: &'static str, name: &'static str, arity: usize) -> i64 {
     alloc(
         KIND_FUNCTION,
@@ -10141,6 +10578,41 @@ pub(crate) fn native_function_new(module: &'static str, name: &'static str, arit
             params: Vec::new(),
         }),
     )
+}
+
+/// Canonical native module function value for attribute reads.
+///
+/// CPython's module functions are singleton objects: `operator.abs is
+/// operator.abs`, and reading an attribute must keep returning the same
+/// value. Module attribute resolution materialises a value per access, so the
+/// value is canonicalised in the global registry, exactly like
+/// [`builtin_function_new`]. The cache key includes the heap generation (a
+/// reset frees the value) and the arity (a module may publish distinct
+/// callables under one name, such as a getset descriptor's getter and
+/// setter). Internal class-method builders must use [`native_function_new`]:
+/// the singleton they would otherwise receive is shared with every attribute
+/// read, so a per-class signature or trampoline must never be stored on it.
+pub(crate) fn native_function_cached(
+    module: &'static str,
+    name: &'static str,
+    arity: usize,
+) -> i64 {
+    let key = format!(
+        "native.function:{}:{}:{}:{}",
+        crate::heap::generation(),
+        module,
+        name,
+        arity
+    );
+    if let Some(cached) = crate::core::globals::registry_get(&key) {
+        return cached;
+    }
+    let value = native_function_new(module, name, arity);
+    // Root before publishing: a collection running on another thread must
+    // never observe the registry entry before the value is reachable.
+    crate::heap::add_global_root(value);
+    crate::core::globals::registry_set(&key, value);
+    value
 }
 
 /// Allocates a function value backed by an HNA module export.
@@ -10727,6 +11199,7 @@ pub(crate) fn function_annotations(function: i64) -> Option<i64> {
     as_function(function).and_then(|func| func.metadata.lock().annotations)
 }
 
+<<<<<<< HEAD
 /// `f.__annotations__`: create (and cache) the empty dictionary CPython
 /// materializes on first access, so repeated reads are the same object.
 pub(crate) fn function_annotations_value(function: i64) -> i64 {
@@ -10796,6 +11269,74 @@ pub(crate) fn function_set_module(function: i64, module: i64) -> bool {
     func.metadata.lock().module = Some(module);
     crate::heap::write_barrier_edge(function, module);
     true
+=======
+/// Attribute dictionaries shared by every evaluation of the same generated
+/// function value.
+///
+/// A `FunctionRef` expression materialises a fresh `FunctionObj` each time it
+/// is evaluated, so an attribute assigned through one reference
+/// (`patch.object = ...`) would otherwise be invisible to the next one.
+/// CPython has one function object per definition whose `__dict__` persists;
+/// keying the dictionary by the generated wrapper reproduces that without
+/// sharing the function's parameter metadata. Closures are excluded: every
+/// closure instance is a distinct function object.
+static SHARED_FUNCTION_ATTRS: LazyLock<Mutex<HashMap<usize, i64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn shared_function_entry(function: i64) -> Option<usize> {
+    let func = as_function(function)?;
+    let FunctionBody::Wrapper { entry, captures } = &func.body else {
+        return None;
+    };
+    if captures.is_empty() {
+        Some(*entry)
+    } else {
+        None
+    }
+}
+
+/// Reads the existing shared attribute dictionary without creating one.
+fn shared_function_attr_dict_existing(function: i64) -> Option<i64> {
+    let entry = shared_function_entry(function)?;
+    SHARED_FUNCTION_ATTRS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&entry)
+        .copied()
+}
+
+/// The shared attribute dictionary for a non-closure generated function,
+/// created on first use and rooted for the life of the program run.
+fn shared_function_attr_dict(function: i64) -> Option<i64> {
+    let entry = shared_function_entry(function)?;
+    {
+        let shared = SHARED_FUNCTION_ATTRS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(dictionary) = shared.get(&entry) {
+            return Some(*dictionary);
+        }
+    }
+    let dictionary = dict_new(Vec::new());
+    // Root before publishing: a collection may run before the map insert.
+    crate::heap::add_global_root(dictionary);
+    let mut shared = SHARED_FUNCTION_ATTRS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = shared.get(&entry) {
+        return Some(*existing);
+    }
+    shared.insert(entry, dictionary);
+    Some(dictionary)
+}
+
+/// Drops the shared function attribute dictionaries at program reset.
+pub(crate) fn clear_shared_function_attributes() {
+    SHARED_FUNCTION_ATTRS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+>>>>>>> main
 }
 
 /// Reads `name` from a function's attribute dictionary.
@@ -10847,6 +11388,7 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
             }
         }
     }
+<<<<<<< HEAD
     // CPython publishes `shutil.rmtree.avoids_symlink_attacks` as a function
     // attribute. Hydro's native rmtree is path-walk based rather than fd-walk
     // based, so report the conservative `False`.
@@ -10862,6 +11404,17 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
         return Some(FALSE);
     }
     let dictionary = func.metadata.lock().dict;
+=======
+    if let Some(dictionary) = shared_function_attr_dict_existing(function) {
+        if let Some(value) = as_dict(dictionary)?
+            .iter()
+            .find_map(|(key, item)| (as_str(*key) == Some(name)).then_some(*item))
+        {
+            return Some(value);
+        }
+    }
+    let dictionary = as_function(function)?.metadata.lock().dict;
+>>>>>>> main
     if dictionary == NONE {
         return None;
     }
@@ -10906,28 +11459,39 @@ pub(crate) fn function_attribute_names(function: i64) -> Vec<String> {
     let Some(func) = as_function(function) else {
         return Vec::new();
     };
+<<<<<<< HEAD
     if let FunctionBody::BoundMethod { receiver, method } = &func.body {
         if let Some(inner) = crate::core::methods::bound_method_function(*receiver, method) {
             return function_attribute_names(inner);
         }
     }
     let dictionary = func.metadata.lock().dict;
+=======
+    let mut names = Vec::new();
+    let shared = shared_function_attr_dict_existing(function);
+    let dictionary = shared.unwrap_or_else(|| func.metadata.lock().dict);
+>>>>>>> main
     if dictionary == NONE {
-        return Vec::new();
+        return names;
     }
-    as_dict(dictionary)
-        .map(|pairs| {
-            pairs
-                .iter()
-                .filter_map(|(key, _)| as_str(*key).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    if let Some(pairs) = as_dict(dictionary) {
+        for (key, _) in pairs {
+            if let Some(name) = as_str(*key) {
+                if !names.iter().any(|existing| existing == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names
 }
 
 /// The live function attribute dictionary (`__dict__`), created on first
 /// access so `f.__dict__[...] = value` and `f.__dict__.update(...)` persist.
 pub(crate) fn function_dict(function: i64) -> Option<i64> {
+    if let Some(dictionary) = shared_function_attr_dict(function) {
+        return Some(dictionary);
+    }
     let func = as_function(function)?;
     let existing = func.metadata.lock().dict;
     if existing != NONE {
@@ -10987,8 +11551,16 @@ pub(crate) fn function_setattr(function: i64, name: &str, new_value: i64) -> boo
             if as_dict(new_value).is_none() {
                 return false;
             }
-            func.metadata.lock().dict = new_value;
-            crate::heap::write_barrier_edge(function, new_value);
+            if let Some(entry) = shared_function_entry(function) {
+                crate::heap::add_global_root(new_value);
+                SHARED_FUNCTION_ATTRS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(entry, new_value);
+            } else {
+                func.metadata.lock().dict = new_value;
+                crate::heap::write_barrier_edge(function, new_value);
+            }
             true
         }
         _ => {
@@ -11739,6 +12311,73 @@ pub(crate) fn file_new_pipe(reader: std::process::ChildStdout, binary: bool) -> 
     alloc(
         KIND_FILE,
         ObjData::File(FileState::new_pipe(reader, binary)),
+    )
+}
+
+/// Allocates a read-only file object around an owned OS descriptor.
+///
+/// The state takes ownership of `fd`: closing the file closes it. Callers that
+/// must leave a caller-owned descriptor open duplicate it first. A `buffered`
+/// stream wraps the descriptor in a `BufReader`; the raw form reads the
+/// descriptor directly and never consumes past a requested byte count.
+/// Nothing is read at construction, so `readline` blocks on a live pipe or
+/// terminal.
+#[cfg(unix)]
+pub(crate) fn file_new_fd_read(
+    path: String,
+    fd: std::os::unix::io::RawFd,
+    mode: char,
+    binary: bool,
+    encoding: FileEncoding,
+    buffered: bool,
+) -> i64 {
+    alloc(
+        KIND_FILE,
+        ObjData::File(FileState::new_fd_read(
+            path, mode, fd, binary, encoding, buffered,
+        )),
+    )
+}
+
+/// Allocates a write/append-mode fd-backed file object.
+///
+/// The state takes ownership of `fd`; see [`file_new_fd_read`].
+#[cfg(unix)]
+pub(crate) fn file_new_fd_write(
+    path: String,
+    fd: std::os::unix::io::RawFd,
+    mode: char,
+    binary: bool,
+    encoding: FileEncoding,
+) -> i64 {
+    use std::os::unix::io::FromRawFd as _;
+    // SAFETY: the caller transfers ownership of a valid open descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    alloc(
+        KIND_FILE,
+        ObjData::File(FileState::new_write(path, mode, file, binary, encoding)),
+    )
+}
+
+/// Allocates a read/write (`+` mode) fd-backed file object.
+///
+/// The state takes ownership of `fd`; see [`file_new_fd_read`].
+#[cfg(unix)]
+pub(crate) fn file_new_fd_read_write(
+    path: String,
+    fd: std::os::unix::io::RawFd,
+    mode: char,
+    binary: bool,
+    encoding: FileEncoding,
+) -> i64 {
+    use std::os::unix::io::FromRawFd as _;
+    // SAFETY: the caller transfers ownership of a valid open descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    alloc(
+        KIND_FILE,
+        ObjData::File(FileState::new_read_write(
+            path, mode, file, binary, encoding,
+        )),
     )
 }
 
@@ -13605,6 +14244,38 @@ pub(crate) fn type_reference(v: i64) -> i64 {
     type_class(v)
 }
 
+/// The builtin type a native scalar value reports from `type()`.
+///
+/// Hydro's scalar spellings (`int`, `float`, `str`, `bytes`, `bool`) are
+/// cached builtin function values. `__class__` of a scalar must name the very
+/// same value `type(x)` returns, so [`type_class`] resolves every native
+/// scalar through this helper and the constructor cache. Instances (including
+/// subclasses of a scalar and the native `complex` value) are not scalars
+/// here: their `type()` is their real class.
+fn native_scalar_builtin(v: i64) -> Option<hydro_ir::Builtin> {
+    if is_int(v) || is_bigint(v) {
+        return Some(hydro_ir::Builtin::Int);
+    }
+    if is_special(v) {
+        return matches!(v, TRUE | FALSE).then_some(hydro_ir::Builtin::Bool);
+    }
+    if !is_heap(v) || as_instance(v).is_some() {
+        return None;
+    }
+    if as_float(v).is_some() {
+        return Some(hydro_ir::Builtin::Float);
+    }
+    if as_str(v).is_some() {
+        return Some(hydro_ir::Builtin::Str);
+    }
+    // `as_bytes` also accepts `bytearray`; only an exact `bytes` payload is a
+    // scalar here.
+    if as_bytearray(v).is_none() && as_bytes(v).is_some() {
+        return Some(hydro_ir::Builtin::Bytes);
+    }
+    None
+}
+
 pub(crate) fn type_class(v: i64) -> i64 {
     if let Some(instance) = as_instance(v) {
         return instance.class;
@@ -13633,6 +14304,12 @@ pub(crate) fn type_class(v: i64) -> i64 {
     if let Some(file) = as_file(v) {
         return crate::modules::io_file_class(file.class());
     }
+    // The standard streams are text streams over descriptor 0/1/2: report the
+    // same cached class object as `io.TextIOWrapper` so `type(sys.stdin)` is
+    // that class and `isinstance(sys.stdin, io.TextIOBase)` holds.
+    if as_std_stream(v).is_some() {
+        return crate::modules::io_file_class(FileClass::TextIOWrapper);
+    }
     // A `functools.partial` value is stored as a function value, but it is an
     // instance of `functools.partial`, not of `function`.
     if let Some(function) = as_function(v) {
@@ -13646,6 +14323,13 @@ pub(crate) fn type_class(v: i64) -> i64 {
             }
             _ => {}
         }
+    }
+    // Native scalars present the same cached builtin value as their source
+    // spelling, so `(1).__class__ is int`, `type(1) is int` and
+    // `int is int` all hold. User subclasses of a scalar were handled by the
+    // instance branch above.
+    if let Some(builtin) = native_scalar_builtin(v) {
+        return builtin_function_new(builtin);
     }
     let name = type_name_of(v);
     // Opaque runtime kinds report `object`; use the cached root class rather
@@ -13680,6 +14364,15 @@ pub(crate) fn type_name_of(v: i64) -> String {
     if as_instance(v).is_some() {
         return "instance".to_string();
     }
+    // Function values are never classes, even when their body names a builtin
+    // type; their runtime type is `function` (or `partial`), which
+    // `class_display_name` must not rewrite.
+    if let Some(function) = as_function(v) {
+        return match &function.body {
+            FunctionBody::Partial { .. } => "partial".to_string(),
+            _ => "function".to_string(),
+        };
+    }
     if let Some(name) = class_display_name(v) {
         return name.to_string();
     }
@@ -13691,6 +14384,11 @@ pub(crate) fn type_name_of(v: i64) -> String {
     type_name(v).to_string()
 }
 
+/// Fast, non-raising truthiness used for internal dispatch decisions.
+///
+/// Instances are classified from their payload without consulting `__bool__`
+/// or `__len__`; callers that need Python's protocol (and the pending
+/// exception it can raise) must use [`truthy_value`].
 pub(crate) fn truthy(v: i64) -> bool {
     if is_int(v) {
         return (v >> 3) != 0;
@@ -13800,6 +14498,72 @@ pub(crate) fn truthy(v: i64) -> bool {
     }
     // Reserved tags are treated defensively as falsy.
     false
+}
+
+/// Python truthiness for a value, consulting the instance protocol.
+///
+/// Returns [`TRUE`] or [`FALSE`]. A user `__bool__` must return a real bool;
+/// a non-bool result, a raising `__bool__`/`__len__`, or a non-integer
+/// `__len__` result leaves an exception pending and returns [`NONE`]. Callers
+/// that dispatch on the result must poll the pending exception (in generated
+/// code, `hydro_exc_pending`) instead of treating `NONE` as falsy.
+pub(crate) fn truthy_value(v: i64) -> i64 {
+    if is_heap(v) {
+        // SAFETY: heap tag checked; object rooted (collector frees only
+        // unreachable objects).
+        if let Some(ObjDataRef::Instance(state)) = unsafe { as_obj(v) }.map(|obj| obj.data_ref()) {
+            return instance_truthy_value(v, state.class);
+        }
+    }
+    bool_value(truthy(v))
+}
+
+/// Calls the class-supplied protocol method `name` with `v` as receiver.
+///
+/// `None` when the class does not supply the method or the entry cannot be
+/// called as an instance method.
+fn instance_protocol_call(v: i64, class: i64, name: &str) -> Option<i64> {
+    class_lookup(class, name)?;
+    crate::core::ops::instance_method_call(v, name, &[v])
+}
+
+/// Protocol-aware truthiness of a class instance: `__bool__`, then `__len__`,
+/// then the native payload rules of [`truthy`].
+fn instance_truthy_value(v: i64, class: i64) -> i64 {
+    if let Some(result) = instance_protocol_call(v, class, "__bool__") {
+        if crate::exc::pending() {
+            return NONE;
+        }
+        return match result {
+            TRUE => TRUE,
+            FALSE => FALSE,
+            other => crate::exc::raise_with_message(
+                crate::exc::TYPE_ERROR,
+                &format!("__bool__ should return bool, returned {}", type_name(other)),
+            ),
+        };
+    }
+    if let Some(result) = instance_protocol_call(v, class, "__len__") {
+        if crate::exc::pending() {
+            return NONE;
+        }
+        if let Some(length) = as_integer(result) {
+            return bool_value(length != 0);
+        }
+        if let Some(length) = as_bigint(result) {
+            return bool_value(length.sign() != Sign::NoSign);
+        }
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            &format!(
+                "'__len__' should return an integer, not {}",
+                type_name(result)
+            ),
+        );
+    }
+    // Scalar payload subclasses and native set/dict subclass instances keep
+    // their builtin truthiness, like CPython's inherited slots.
+    bool_value(truthy(v))
 }
 
 /// Calls a class-level dunder found by [`class_lookup`] with `instance` bound
@@ -13957,7 +14721,18 @@ pub(crate) fn descriptor_repr(state: &DescriptorState) -> String {
     if state.kind == DescriptorKind::TypeAnnotations {
         return "<attribute '__annotations__' of 'type' objects>".to_string();
     }
+<<<<<<< HEAD
     format!("<{}({})>", state.kind.type_name(), repr_depth(state.target))
+=======
+    let inner = if let Some(function) = as_function(state.target) {
+        function_value_text(function)
+    } else if let Some(name) = class_display_name(state.target) {
+        format!("<class '{name}'>")
+    } else {
+        repr_depth(state.target)
+    };
+    format!("<{}({})>", state.kind.type_name(), inner)
+>>>>>>> main
 }
 
 /// CPython-style identity rendering of a generator/coroutine object.
@@ -13971,6 +14746,34 @@ fn fiber_repr(state: &crate::fiber::FiberState) -> String {
         fallback.to_string()
     } else {
         format!("<{} object {}>", kind, state.name)
+    }
+}
+
+/// Python `repr`/`str` rendering of a function value.
+///
+/// A builtin type spelling (`int`, `list`, ...) is represented internally as a
+/// function value but is a class in Python, so it renders like one:
+/// `repr(int)` is `<class 'int'>` and `print(type(1))` prints the same.
+fn function_value_text(function: &FunctionObj) -> String {
+    let builtin_type = match &function.body {
+        FunctionBody::Builtin(builtin) => is_builtin_type(builtin).then(|| builtin.name()),
+        // `complex` and `object` are served by the `builtins` module
+        // dispatcher instead of a `Builtin` variant, but they name real
+        // classes and render like one.
+        FunctionBody::Native {
+            module: "builtins",
+            name,
+        } => match *name {
+            "complex" | "object" => Some(*name),
+            other => hydro_ir::Builtin::from_name(other)
+                .filter(is_builtin_type)
+                .map(|builtin| builtin.name()),
+        },
+        _ => None,
+    };
+    match builtin_type {
+        Some(name) => format!("<class '{name}'>"),
+        None => format!("<function {}>", function.name),
     }
 }
 
@@ -14020,14 +14823,36 @@ pub(crate) fn to_string(v: i64) -> String {
                 ObjDataRef::MemoryView(state) => memoryview_repr(state),
                 ObjDataRef::DictView(state) => dict_view_repr(state, v),
                 ObjDataRef::Super(state) => super_repr(state),
-                // `str(exception instance)` is its message, or the original
-                // extension object's `str()` when it came from a C extension.
-                ObjDataRef::ExcInstance(state) => match state.data.object {
-                    Some(object) => crate::capi::object_str(
-                        ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
-                    ),
-                    None => state.data.msg.clone(),
-                },
+                // `str(exception instance)` is a user subclass's `__str__`
+                // when it defines one (subprocess.TimeoutExpired formats its
+                // timeout that way); otherwise it is the exception message or
+                // the original extension object's `str()`.
+                ObjDataRef::ExcInstance(state) => {
+                    if !crate::exc::pending() {
+                        if let Some(ClassEntry::Method(hydro_ir::MethodKind::Normal, function)) =
+                            class_lookup(state.class, "__str__")
+                        {
+                            // `object.__str__` is the universal fallback, not
+                            // an exception message; using it would recurse or
+                            // dispatch a builtin slot that does not exist for
+                            // exception payloads. Only a real override wins.
+                            if function_native_name(function) != Some("__object_str__") {
+                                let result = call_instance_dunder(v, function);
+                                if !crate::exc::pending() {
+                                    if let Some(text) = as_str(result) {
+                                        return text.to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    match state.data.object {
+                        Some(object) => crate::capi::object_str(
+                            ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
+                        ),
+                        None => state.data.msg.clone(),
+                    }
+                }
                 ObjDataRef::Descriptor(state) => descriptor_repr(state),
                 ObjDataRef::Float(f) => format_float(f),
                 ObjDataRef::BigInt(n) => n.to_string(),
@@ -14043,7 +14868,7 @@ pub(crate) fn to_string(v: i64) -> String {
                 | ObjDataRef::Tuple(_)
                 | ObjDataRef::Set(_) => repr_depth(v),
                 ObjDataRef::Range { .. } => repr_depth(v),
-                ObjDataRef::Function(function) => format!("<function {}>", function.name),
+                ObjDataRef::Function(function) => function_value_text(function),
                 ObjDataRef::Lock(_) => "<lock object>".to_string(),
                 ObjDataRef::Iter(_) => "<iterator>".to_string(),
                 ObjDataRef::Thread(thread) => {
@@ -14329,10 +15154,7 @@ fn factory_repr(factory: i64) -> String {
         return "None".to_string();
     }
     if let Some(function) = as_function(factory) {
-        return match &function.body {
-            FunctionBody::Builtin(builtin) => format!("<class '{}'>", builtin.name()),
-            _ => format!("<function {}>", function.name),
-        };
+        return function_value_text(function);
     }
     repr_depth(factory)
 }
@@ -14378,6 +15200,24 @@ fn repr_depth(v: i64) -> String {
         return super_repr(state);
     }
     if let Some(state) = as_exc_instance(v) {
+        // A user exception subclass that defines `__repr__` owns the
+        // rendering; the default `BaseException.__repr__` is not stored in the
+        // class namespace, so `class_lookup` only finds an override here.
+        if !crate::exc::pending() {
+            if let Some(ClassEntry::Method(hydro_ir::MethodKind::Normal, function)) =
+                class_lookup(state.class, "__repr__")
+            {
+                // The inherited `object.__repr__` is not an exception repr.
+                if function_native_name(function) != Some("__object_repr__") {
+                    let result = call_instance_dunder(v, function);
+                    if !crate::exc::pending() {
+                        if let Some(text) = as_str(result) {
+                            return text.to_string();
+                        }
+                    }
+                }
+            }
+        }
         return exc_instance_repr(state);
     }
     if let Some(state) = as_descriptor(v) {
@@ -14651,11 +15491,29 @@ fn repr_depth(v: i64) -> String {
     to_string(v)
 }
 
+/// CPython's `Py_UNICODE_ISPRINTABLE` rule: a character is printable unless
+/// its Unicode category is a control/format/surrogate/private-use/unassigned
+/// class or a separator other than the ASCII space. `repr` escapes the rest.
+///
+/// The category table is CPython 3.14's Unicode 16.0.0 database (shared with
+/// the `unicodedata` module), so `repr('\U0001DCBA')` escapes the unassigned
+/// code point exactly like CPython.
+fn is_python_printable(ch: char) -> bool {
+    if ch.is_ascii() {
+        return (' '..='~').contains(&ch);
+    }
+    !matches!(
+        crate::modules::unicodedata::category_of(ch),
+        "Cc" | "Cf" | "Cs" | "Co" | "Cn" | "Zl" | "Zp" | "Zs"
+    )
+}
+
 /// Quotes a string like Python's `repr`: single quotes by default, double
 /// quotes when the string contains a single quote but no double quote; `\\`,
-/// the active quote, `\n`, `\r`, `\t` escaped and other control bytes rendered
-/// as `\xNN`. Lone surrogates live in the internal mirror block (see
-/// [`SURROGATE_STORAGE_BASE`]) and render as `\uNNNN`, as CPython does.
+/// the active quote, `\n`, `\r`, `\t` escaped and every other non-printable
+/// code point rendered as `\xNN`, `\uNNNN` or `\UNNNNNNNN` (lowercase hex),
+/// exactly like CPython. Lone surrogates live in the internal mirror block
+/// (see [`SURROGATE_STORAGE_BASE`]) and render as `\uNNNN`, as CPython does.
 pub(crate) fn quote_str(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
         '"'
@@ -14679,8 +15537,14 @@ pub(crate) fn quote_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() && (c as u32) <= 0xff => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
+            c if !is_python_printable(c) => {
+                if code <= 0xff {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else if code <= 0xffff {
+                    out.push_str(&format!("\\u{code:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{code:08x}"));
+                }
             }
             c => out.push(c),
         }
@@ -14823,6 +15687,110 @@ mod tests {
         assert!(truthy(encode_int(-3).unwrap()));
     }
 
+    extern "C" fn bool_false_entry(_argv: *const i64) -> i64 {
+        FALSE
+    }
+
+    extern "C" fn bool_true_entry(_argv: *const i64) -> i64 {
+        TRUE
+    }
+
+    extern "C" fn bool_nonbool_entry(_argv: *const i64) -> i64 {
+        encode_int(1).expect("representable")
+    }
+
+    extern "C" fn bool_raise_entry(_argv: *const i64) -> i64 {
+        crate::exc::raise_with_message(crate::exc::RUNTIME_ERROR, "boom")
+    }
+
+    extern "C" fn len_zero_entry(_argv: *const i64) -> i64 {
+        encode_int(0).expect("representable")
+    }
+
+    extern "C" fn len_three_entry(_argv: *const i64) -> i64 {
+        encode_int(3).expect("representable")
+    }
+
+    /// A class carrying one native protocol method.
+    fn protocol_class(name: &str, method: &str, entry: extern "C" fn(*const i64) -> i64) -> i64 {
+        let entry = entry as *const () as usize;
+        let function = function_new(entry, 1, format!("{name}.{method}"));
+        class_new(name.to_string(), NONE, vec![(method.to_string(), function)])
+    }
+
+    #[test]
+    fn instance_truthiness_uses_bool_and_len_protocols() {
+        crate::exc::init();
+
+        let false_class = protocol_class("Falsy", "__bool__", bool_false_entry);
+        assert_eq!(truthy_value(instance_new(false_class)), FALSE);
+        assert!(!crate::exc::pending());
+
+        let true_class = protocol_class("Truthy", "__bool__", bool_true_entry);
+        assert_eq!(truthy_value(instance_new(true_class)), TRUE);
+        assert!(!crate::exc::pending());
+
+        // A class that only defines `__len__` follows its result.
+        let empty_class = protocol_class("EmptyLen", "__len__", len_zero_entry);
+        assert_eq!(truthy_value(instance_new(empty_class)), FALSE);
+        let full_class = protocol_class("FullLen", "__len__", len_three_entry);
+        assert_eq!(truthy_value(instance_new(full_class)), TRUE);
+        assert!(!crate::exc::pending());
+    }
+
+    #[test]
+    fn instance_bool_protocol_reports_invalid_results_and_exceptions() {
+        crate::exc::init();
+
+        let invalid_class = protocol_class("BadBool", "__bool__", bool_nonbool_entry);
+        assert_eq!(truthy_value(instance_new(invalid_class)), NONE);
+        assert_eq!(crate::exc::pending_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(
+            to_string(crate::exc::pending_value()),
+            "__bool__ should return bool, returned int"
+        );
+        crate::exc::clear();
+
+        let raising_class = protocol_class("RaisingBool", "__bool__", bool_raise_entry);
+        assert_eq!(truthy_value(instance_new(raising_class)), NONE);
+        assert_eq!(crate::exc::pending_tag(), crate::exc::RUNTIME_ERROR as i64);
+        crate::exc::clear();
+    }
+
+    #[test]
+    fn builtin_collection_classes_follow_length_truthiness() {
+        crate::exc::init();
+
+        // `collections.deque`: empty is falsy, one element is truthy.
+        let deque_class = crate::modules::collections::deque_class();
+        let empty = crate::core::builtins::call(deque_class, 0, std::ptr::null());
+        assert_eq!(truthy_value(empty), FALSE);
+        assert!(!crate::exc::pending());
+        let one = encode_int(1).expect("representable");
+        let items = list_new(vec![one]);
+        let full = crate::core::builtins::call(deque_class, 1, [items].as_ptr());
+        assert_eq!(truthy_value(full), TRUE);
+        assert!(!crate::exc::pending());
+
+        let mapping = dict_new(vec![(str_from_bytes(b"k"), one)]);
+        // `collections.UserDict` exposes its size through `__len__`.
+        let userdict_class = crate::modules::collections::userdict_class();
+        let empty = crate::core::builtins::call(userdict_class, 0, std::ptr::null());
+        assert_eq!(truthy_value(empty), FALSE);
+        assert!(!crate::exc::pending());
+        let full = crate::core::builtins::call(userdict_class, 1, [mapping].as_ptr());
+        assert_eq!(truthy_value(full), TRUE);
+        assert!(!crate::exc::pending());
+
+        // `collections.OrderedDict` likewise.
+        let empty = crate::modules::collections::call("OrderedDict", &[]);
+        assert_eq!(truthy_value(empty), FALSE);
+        assert!(!crate::exc::pending());
+        let full = crate::modules::collections::call("OrderedDict", &[mapping]);
+        assert_eq!(truthy_value(full), TRUE);
+        assert!(!crate::exc::pending());
+    }
+
     #[test]
     fn strings_are_utf8_and_truthy() {
         let s = str_from_bytes("héllo".as_bytes());
@@ -14872,6 +15840,35 @@ mod tests {
 
         let nested = list_new(vec![list_new(vec![one, encode_int(2).unwrap()]), dict]);
         assert_eq!(to_string(nested), "[[1, 2], {'k': 1}]");
+    }
+
+    #[test]
+    fn container_subclass_instances_expose_their_own_attributes() {
+        crate::exc::init();
+        // `class L(list): pass`, allocated with the list payload the class
+        // call installs.
+        let class = class_new("L".to_string(), native_class("list"), Vec::new());
+        let payload = list_new(vec![encode_int(1).unwrap()]);
+        let instance = instance_new(class);
+        instance_set_container_payload(instance, payload);
+        assert_eq!(container_payload(instance), Some(payload));
+        assert_eq!(as_list(instance).map(|items| items.len()), Some(1));
+        assert_eq!(type_class(instance), class);
+
+        // Setting and reading an ordinary attribute leaves the payload alone,
+        // and `__dict__` exposes the attribute without the reserved entry.
+        assert_eq!(instance_attr(instance, "x"), None);
+        let five = encode_int(5).unwrap();
+        instance_setattr(instance, "x".to_string(), five);
+        assert_eq!(instance_attr(instance, "x"), Some(five));
+        assert_eq!(as_list(instance).map(|items| items.len()), Some(1));
+        let mapping = instance_dict(instance).expect("container subclass instance dict");
+        let mapping_pairs = as_dict(mapping)
+            .map(|pairs| pairs.to_vec())
+            .expect("instance dict");
+        assert_eq!(mapping_pairs.len(), 1);
+        assert_eq!(as_str(mapping_pairs[0].0), Some("x"));
+        assert_eq!(mapping_pairs[0].1, five);
     }
 
     #[test]
@@ -14925,6 +15922,83 @@ mod tests {
         assert_eq!(repr(str_from_bytes(b"a\\b")), "'a\\\\b'");
         assert_eq!(repr(str_from_bytes(b"a\nb\r\t")), "'a\\nb\\r\\t'");
         assert_eq!(repr(str_from_bytes(&[0x01])), "'\\x01'");
+        // CPython escapes every non-printable code point, not just bytes:
+        // unassigned (`Cn`), format (`Cf`), separator (`Zs`) and private-use
+        // (`Co`) characters use `\xNN`/`\uNNNN`/`\UNNNNNNNN` with lowercase
+        // hex digits, while printable non-ASCII text stays literal.
+        assert_eq!(quote_str("\u{1DCBA}"), "'\\U0001dcba'");
+        assert_eq!(quote_str("\u{00A0}"), "'\\xa0'");
+        assert_eq!(quote_str("\u{200B}"), "'\\u200b'");
+        assert_eq!(quote_str("\u{2028}"), "'\\u2028'");
+        assert_eq!(quote_str("\u{E000}"), "'\\ue000'");
+        assert_eq!(quote_str("\u{FFFD}"), "'\u{FFFD}'");
+        assert_eq!(quote_str("\u{1F600}"), "'\u{1F600}'");
+    }
+
+    #[test]
+    fn native_function_values_are_singletons() {
+        crate::exc::init();
+        let first = native_function_cached("cache_tests", "_singleton", 1);
+        let second = native_function_cached("cache_tests", "_singleton", 1);
+        assert_eq!(first, second);
+        assert!(crate::heap::global_root_contains(first));
+        // A different arity is a different callable (a getset descriptor's
+        // getter and setter share their attribute name), so the cache must
+        // never hand one spelling the other's arity.
+        let setter = native_function_cached("cache_tests", "_singleton", 2);
+        assert_ne!(first, setter);
+        // Internal class-method builders own customisable values; they must
+        // not receive the attribute-read singleton.
+        let fresh = native_function_new("cache_tests", "_singleton", 1);
+        assert_ne!(fresh, first);
+        assert_ne!(fresh, native_function_new("cache_tests", "_singleton", 1));
+        assert!(!crate::exc::pending());
+    }
+
+    #[test]
+    fn builtin_type_values_present_class_semantics() {
+        crate::exc::init();
+        let int_value = builtin_function_new(hydro_ir::Builtin::Int);
+        assert_eq!(repr(int_value), "<class 'int'>");
+        assert_eq!(to_string(int_value), "<class 'int'>");
+        assert_eq!(builtin_function_new(hydro_ir::Builtin::Int), int_value);
+
+        // `type(x)`, `x.__class__` and the source spelling are one value.
+        let one = encode_int(1).expect("tagged int");
+        assert_eq!(type_reference(one), int_value);
+        assert_eq!(type_class(one), int_value);
+        assert_eq!(
+            crate::core::methods::getattr(one, b"__class__".as_ptr(), "__class__".len()),
+            int_value
+        );
+
+        assert_eq!(
+            type_class(TRUE),
+            builtin_function_new(hydro_ir::Builtin::Bool)
+        );
+        assert_eq!(
+            type_class(float_new(1.5)),
+            builtin_function_new(hydro_ir::Builtin::Float)
+        );
+        assert_eq!(
+            type_class(str_alloc("x".to_string())),
+            builtin_function_new(hydro_ir::Builtin::Str)
+        );
+        assert_eq!(
+            type_class(bytes_new(b"x".to_vec())),
+            builtin_function_new(hydro_ir::Builtin::Bytes)
+        );
+        // `pickle.bytes_types` and other class-valued attributes report the
+        // name of the cached `type(x)` value.
+        assert_eq!(
+            class_display_name(type_class(bytes_new(Vec::new()))),
+            Some("bytes")
+        );
+
+        // Containers keep their real class in `type_class`: their method
+        // surface (unbound `list.copy`, subclass bases) needs a class object.
+        assert!(as_class(type_class(list_new(Vec::new()))).is_some());
+        assert!(!crate::exc::pending());
     }
 
     #[test]

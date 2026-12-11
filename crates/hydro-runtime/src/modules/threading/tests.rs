@@ -235,6 +235,7 @@ fn thread_construction_supports_kwargs_and_hooks() {
 }
 
 #[test]
+<<<<<<< HEAD
 fn thread_class_exposes_and_runs_the_lifecycle() {
     exc::init();
     // `threading.Thread` is a class value, so the methods are real attributes.
@@ -277,4 +278,35 @@ fn thread_class_exposes_and_runs_the_lifecycle() {
     assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
     assert_eq!(message(), "threads can only be started once");
     exc::clear();
+=======
+fn threading_timer_runs_the_target_after_the_interval_and_cancels() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static RAN: AtomicBool = AtomicBool::new(false);
+    extern "C" fn mark(_argv: *const i64) -> i64 {
+        RAN.store(true, Ordering::SeqCst);
+        NONE
+    }
+
+    exc::init();
+    let target = value::function_new(mark as *const () as usize, 0, "mark".to_string());
+    let timer = call("threading", "Timer", &[value::float_new(0.01), target]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(method(timer, "start", &[]), NONE);
+    assert_eq!(method(timer, "join", &[]), NONE);
+    assert!(
+        RAN.load(Ordering::SeqCst),
+        "Timer.run must call the target after the interval"
+    );
+
+    // A cancelled timer still starts a thread, but its body returns as soon
+    // as the finished event is set instead of calling the target.
+    RAN.store(false, Ordering::SeqCst);
+    let cancelled = call("threading", "Timer", &[value::float_new(30.0), target]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(method(cancelled, "cancel", &[]), NONE);
+    assert_eq!(method(cancelled, "start", &[]), NONE);
+    assert_eq!(method(cancelled, "join", &[]), NONE);
+    assert!(!RAN.load(Ordering::SeqCst), "cancel must suppress the call");
+>>>>>>> main
 }
