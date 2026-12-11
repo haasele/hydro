@@ -1,0 +1,380 @@
+{
+  "backlog": {
+    "by_error": [
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <_SubTest testMethod=>: AssertionError: {'fse[36 chars]f-8:strict', 'stdout_info': 'utf-8:strict', 's[72 chars]: ''} != {'fse[36 chars]f-8:surrogateescape', 'stdout_info': 'utf-8:su[100 chars]: ''}",
+        "tests": [
+          "test_c_locale_coercion.py"
+        ]
+      }
+    ],
+    "by_module": [
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "(unclassified)",
+        "tests": [
+          "test_c_locale_coercion.py"
+        ]
+      }
+    ]
+  },
+  "meta": {
+    "checkpoint": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/results.jsonl",
+    "complete": true,
+    "cpython": {
+      "path": "/home/lh/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/bin/python3.14",
+      "version": "3.14.9"
+    },
+    "cwd": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro",
+    "date": "2026-12-11T01:44:37Z",
+    "elapsed_seconds": 18.1,
+    "hydro": {
+      "path": "/home/lh/Documents/GitHub/private/haasele/lanes/1/tea/target/release/tea",
+      "version": "tea 0.1.0"
+    },
+    "interrupted": false,
+    "json_path": "tests/orch/c4-subset.json",
+    "log_dir": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official",
+    "md_path": "tests/orch/c4-subset.md",
+    "options": {
+      "limit": null,
+      "min_avail_mb": 1500,
+      "only": [
+        "test__locale.py",
+        "test__opcode.py",
+        "test__osx_support.py",
+        "test_bigaddrspace.py",
+        "test_c_locale_coercion.py",
+        "test_colorsys.py",
+        "test_dictviews.py",
+        "test_errno.py",
+        "test_exception_variations.py",
+        "test_fnmatch.py",
+        "test_generator_stop.py",
+        "test_int_literal.py"
+      ],
+      "oracle_cache": true,
+      "relevant": true,
+      "resume": false,
+      "timeout": 120.0,
+      "workers": 1
+    },
+    "python_target": "3.14.9",
+    "skipped_irrelevant": [],
+    "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9"
+  },
+  "summary": {
+    "backlog": 1,
+    "by_status": {
+      "cpython_fail": 0,
+      "error": 0,
+      "expected_fail": 0,
+      "hydro_fail": 1,
+      "hydro_pass": 11,
+      "memkill": 0,
+      "timeout": 0,
+      "zero_tests": 0
+    },
+    "completed": 12,
+    "failed": 1,
+    "passed": 11,
+    "selected": 12
+  },
+  "tests": [
+    {
+      "cpython": {
+        "duration_ms": 251.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 6 test(s)",
+      "generated": "2026-12-11T01:44:21Z",
+      "hydro": {
+        "duration_ms": 2252.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test__locale.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test__locale.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 7 test(s)",
+      "generated": "2026-12-11T01:44:24Z",
+      "hydro": {
+        "duration_ms": 3503.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test__opcode.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test__opcode.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 16 test(s)",
+      "generated": "2026-12-11T01:44:27Z",
+      "hydro": {
+        "duration_ms": 2252.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test__osx_support.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test__osx_support.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 6 test(s)",
+      "generated": "2026-12-11T01:44:29Z",
+      "hydro": {
+        "duration_ms": 2002.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_bigaddrspace.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_bigaddrspace.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 1251.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <_SubTest testMethod=>: AssertionError: {'fse[36 chars]f-8:strict', 'stdout_info': 'utf-8:strict', 's[72 chars]: ''} != {'fse[36 chars]f-8:surrogateescape', 'stdout_info': 'utf-8:su[100 chars]: ''}",
+      "generated": "2026-12-11T01:44:33Z",
+      "hydro": {
+        "duration_ms": 4004.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_c_locale_coercion.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_c_locale_coercion.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 8 test(s)",
+      "generated": "2026-12-11T01:44:33Z",
+      "hydro": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_colorsys.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_colorsys.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 16 test(s)",
+      "generated": "2026-12-11T01:44:35Z",
+      "hydro": {
+        "duration_ms": 2502.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_dictviews.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_dictviews.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 3 test(s)",
+      "generated": "2026-12-11T01:44:36Z",
+      "hydro": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_errno.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_errno.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 30 test(s)",
+      "generated": "2026-12-11T01:44:36Z",
+      "hydro": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_exception_variations.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_exception_variations.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 24 test(s)",
+      "generated": "2026-12-11T01:44:36Z",
+      "hydro": {
+        "duration_ms": 251.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_fnmatch.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_fnmatch.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 2 test(s)",
+      "generated": "2026-12-11T01:44:36Z",
+      "hydro": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_generator_stop.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_generator_stop.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 6 test(s)",
+      "generated": "2026-12-11T01:44:37Z",
+      "hydro": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_int_literal.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_int_literal.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    }
+  ]
+}

@@ -1188,6 +1188,73 @@ mod namedtuple_tests {
         assert_eq!(invoke(tuple, "__eq__", &[replaced]), value::FALSE);
         assert!(!exc::pending());
     }
+
+    #[test]
+    fn namedtuple_new_is_an_implicit_static_method_for_subclasses() {
+        exc::init();
+        let base = namedtuple_class();
+        assert!(!exc::pending(), "namedtuple() raised");
+        let base_roots = heap::root_values(std::slice::from_ref(&base));
+
+        // The generated class owns `__new__`; it is a static method, so a
+        // class read hands back the function itself, unbound.
+        let Some(value::ClassEntry::Method(kind, new)) = value::class_lookup(base, "__new__")
+        else {
+            panic!("namedtuple class has no __new__ entry");
+        };
+        assert_eq!(kind, MethodKind::Staticmethod);
+        assert_eq!(
+            crate::core::methods::getattr(base, b"__new__".as_ptr(), 7),
+            new
+        );
+        // `super().__new__` must resolve the generated constructor, not the
+        // native `tuple.__new__` allocator.
+        assert_eq!(value::class_lookup_owner(base, "__new__"), Some(base));
+
+        // The explicit-class call `super().__new__(cls, a, b)` lowers to a
+        // call of the static function value with the subclass as `cls`.
+        let subclass = value::class_new_full("T".to_string(), base, Vec::new(), Vec::new());
+        let roots = heap::root_values(&[subclass]);
+        let args = [subclass, int(1), int(2)];
+        let instance = crate::core::builtins::call(new, args.len(), args.as_ptr());
+        assert!(!exc::pending(), "super().__new__ equivalent raised");
+        let instance_roots = heap::root_values(std::slice::from_ref(&instance));
+        assert_eq!(value::type_class(instance), subclass);
+        assert_eq!(
+            value::instance_attr(instance, "a").and_then(value::as_integer),
+            Some(1)
+        );
+        assert_eq!(
+            value::instance_attr(instance, "b").and_then(value::as_integer),
+            Some(2)
+        );
+        heap::release_roots(instance_roots);
+
+        // A short buffer is rejected by the module guard before it is read.
+        let short = [subclass, int(3)];
+        let rejected = crate::core::builtins::call(new, short.len(), short.as_ptr());
+        assert_eq!(rejected, NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        exc::clear();
+
+        // Plain construction still routes through the generated class.
+        let plain_args = [int(3), int(4)];
+        let plain = crate::core::builtins::call(base, plain_args.len(), plain_args.as_ptr());
+        assert!(!exc::pending(), "NT(3, 4) raised");
+        let plain_roots = heap::root_values(std::slice::from_ref(&plain));
+        assert_eq!(value::type_class(plain), base);
+        assert_eq!(
+            value::instance_attr(plain, "a").and_then(value::as_integer),
+            Some(3)
+        );
+        assert_eq!(
+            value::instance_attr(plain, "b").and_then(value::as_integer),
+            Some(4)
+        );
+        heap::release_roots(plain_roots);
+        heap::release_roots(roots);
+        heap::release_roots(base_roots);
+    }
 }
 
 #[cfg(test)]
@@ -1305,19 +1372,55 @@ mod pprint_dispatch_moved_tests {
         let constructed = call_value(class, &[NONE, value::dict_new(vec![(string("a"), int(1))])]);
         assert!(value::as_defaultdict(constructed).is_some());
 
-        // The placeholders expose the same stable attribute shape.
-        for (name, expected) in [("deque", "deque([])"), ("ChainMap", "ChainMap({})")] {
-            let placeholder = get("collections", name);
-            assert!(value::as_class(placeholder).is_some(), "{name}");
-            let repr_function = attribute(placeholder, "__repr__");
-            assert!(value::as_function(repr_function).is_some(), "{name}");
-            assert_eq!(attribute(placeholder, "__repr__"), repr_function);
-            let instance = value::instance_new(placeholder);
-            assert_eq!(
-                value::as_str(call_value(repr_function, &[instance])),
-                Some(expected)
-            );
-        }
+        // The real `deque`/`ChainMap` classes are exposed by both module
+        // spellings (and by the central spec constants).
+        let deque = get("collections", "deque");
+        assert!(value::as_class(deque).is_some());
+        assert_eq!(get("_collections", "deque"), deque);
+        assert_eq!(constant("deque"), deque);
+        let deque_repr = attribute(deque, "__repr__");
+        assert!(value::as_function(deque_repr).is_some());
+        assert_eq!(attribute(deque, "__repr__"), deque_repr);
+        let empty = call_value(deque, &[]);
+        assert!(deque_instance(empty));
+        let items = value::list_new(vec![int(1), int(2)]);
+        let instance = call_value(deque, &[items]);
+        assert!(deque_instance(instance));
+        assert_eq!(attribute(value::type_class(instance), "__repr__"), deque_repr);
+        let elements = deque_items(instance);
+        assert_eq!(elements.len(), 2);
+        assert_eq!(as_int(elements[0]), 1);
+        assert_eq!(as_int(elements[1]), 2);
+        let limited = call_value(
+            deque,
+            &[value::list_new(vec![int(1), int(2), int(3)]), int(2)],
+        );
+        assert!(deque_instance(limited));
+        let trimmed = deque_items(limited);
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(as_int(trimmed[0]), 2);
+        assert_eq!(as_int(trimmed[1]), 3);
+        assert_eq!(as_int(deque_maxlen(limited)), 2);
+
+        let chainmap = get("collections", "ChainMap");
+        assert!(value::as_class(chainmap).is_some());
+        assert_eq!(get("_collections", "ChainMap"), chainmap);
+        assert_eq!(constant("ChainMap"), chainmap);
+        let chainmap_repr = attribute(chainmap, "__repr__");
+        assert!(value::as_function(chainmap_repr).is_some());
+        assert_eq!(attribute(chainmap, "__repr__"), chainmap_repr);
+        let mapping = value::dict_new(vec![(string("a"), int(1))]);
+        let chain = call_value(chainmap, &[mapping]);
+        assert!(chainmap_instance(chain));
+        assert_eq!(
+            attribute(value::type_class(chain), "__repr__"),
+            chainmap_repr
+        );
+        assert_eq!(chainmap_maps(chain).len(), 1);
+        assert_eq!(
+            chainmap_lookup(chain, string("a")).map(as_int),
+            Some(1)
+        );
     }
 
     #[test]

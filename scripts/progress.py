@@ -18,7 +18,9 @@ import sys
 from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parent.parent
-CPYTHON_REPORT = ROOT / "benchmarks/compat/cpython-3.14.9.json"
+# Newest official-suite triage (relevant tests only; excludes tests that are
+# unsupported by design or fail under CPython itself).
+CPYTHON_REPORT = ROOT / "tests/orch/triage-postclusters.json"
 STDLIB_REPORT = ROOT / "benchmarks/compat/latest.json"
 OUTPUT = ROOT / "docs/progress.svg"
 
@@ -70,16 +72,16 @@ def render(cpython: dict, stdlib: dict) -> str:
         )
     svg_rows = [
         row(
-            "CPython 3.14.9 Lib/test",
+            "CPython 3.14.9 Lib/test (relevant)",
             suite["passed"],
-            suite.get("total", suite.get("selected", suite.get("completed", 0))),
+            suite.get("selected", suite.get("total", suite.get("completed", 0))),
             42,
             True,
         ),
         row("Stdlib modules importable", counts["ok"], counts["total"], 72, True),
         *layer_rows,
     ]
-    date = stdlib["meta"]["date"][:10]
+    date = str(cpython.get("meta", {}).get("date") or stdlib["meta"]["date"])[:10]
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="960" height="234" viewBox="0 0 960 234" font-family="Arial, Helvetica, sans-serif" role="img" aria-label="Hydro compatibility progress">
 <title>Hydro compatibility progress</title>
 <text x="24" y="22" fill="{STRONG}" font-size="16" font-weight="600">Hydro compatibility progress</text>

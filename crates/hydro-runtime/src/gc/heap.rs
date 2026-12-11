@@ -76,6 +76,8 @@
 //! # Finalizers
 //!
 //! A class instance whose class defines `__del__` is finalized exactly once.
+//! An unreachable generator whose body started and has not finished is closed
+//! the same way (CPython's `_PyGen_Finalize`), so its `finally` blocks run.
 //! The sweep's liveness decision is the trigger: after the final worklist
 //! drain, an unreachable (white) instance is resurrected (marked grey),
 //! recorded in the process-wide [`FinalizerState`] and queued; the sweep then
@@ -936,6 +938,13 @@ pub(crate) fn weakref_supported(target: i64) -> bool {
             | ObjDataRef::Function(_)
             | ObjDataRef::ExtFunction(_)
             | ObjDataRef::Module(_)
+            // CPython makes generators/coroutines/async generators weak
+            // referenceable (PEP 342; `test_genexps` proxies a generator),
+            // and code objects gained `__weakref__` in 3.12.
+            | ObjDataRef::Fiber(_)
+            | ObjDataRef::Code(_)
+            // Exception instances are ordinary weak-referenceable objects.
+            | ObjDataRef::ExcInstance(_)
     )
 }
 
@@ -1401,23 +1410,19 @@ pub(crate) fn run_pending_weakref_callbacks() {
         let argument = [item.reference];
         crate::builtins::call(item.callback, 1, argument.as_ptr());
         if exc::pending() {
-            let text = crate::value::to_string(exc::pending_value());
-            {
-                use std::io::Write as _;
-                let stderr = std::io::stderr();
-                let mut stderr = stderr.lock();
-                let _ = writeln!(stderr, "Exception ignored in weakref callback: {text}");
-                let _ = stderr.flush();
-            }
-            exc::clear();
+            // CPython reports a raising weakref callback through
+            // `sys.unraisablehook` (the reference is `UnraisableHookArgs.object`),
+            // not on a private stderr channel.
+            exc::report_unraisable(exc::pending_value(), item.reference, "weakref callback");
         }
         weakrefs_unpin(&[item.reference]);
     }
 }
 
-/// One `__del__` invocation waiting to run outside every GC lock.
+/// One finalizer invocation waiting to run outside every GC lock.
 struct PendingFinalizer {
-    /// Tagged instance the method is called on.
+    /// Tagged instance the method is called on, or the tagged generator that
+    /// still owes its `finally` blocks a run.
     instance: i64,
     /// Token of the thread that owns the heap the instance was found in.
     owner: u64,
@@ -1425,6 +1430,9 @@ struct PendingFinalizer {
     /// the owner thread runs a private-heap finalizer; a shared one may be
     /// run by whichever thread drains the queue.
     shared: bool,
+    /// Whether the receiver is an unreachable generator finalized with
+    /// `close()` semantics instead of a `__del__` method.
+    fiber: bool,
 }
 
 impl PendingFinalizer {
@@ -1522,7 +1530,7 @@ fn lock_finalizers() -> MutexGuard<'static, FinalizerState> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Whether any `__del__` call is queued.
+/// Whether any finalizer (`__del__` call or generator close) is queued.
 pub(crate) fn finalizers_pending() -> bool {
     PENDING_FINALIZERS.load(Ordering::Acquire) != 0
 }
@@ -1554,6 +1562,23 @@ pub(crate) fn is_finalized(value: i64) -> bool {
 unsafe fn instance_at(addr: usize) -> Option<i64> {
     // SAFETY: the caller guarantees a live registered cell.
     if unsafe { object_at(addr) }.kind != crate::value::KIND_INSTANCE {
+        return None;
+    }
+    Some((addr as i64) | TAG_HEAP)
+}
+
+/// Borrows `addr` as a generator/coroutine value, or `None` for every other
+/// kind.
+///
+/// Only generators that started and have not finished need finalization, so
+/// [`crate::core::fiber::needs_finalization`] filters afterwards.
+///
+/// # Safety
+///
+/// `addr` must be a live registered cell address.
+unsafe fn fiber_at(addr: usize) -> Option<i64> {
+    // SAFETY: the caller guarantees a live registered cell.
+    if unsafe { object_at(addr) }.kind != crate::value::KIND_FIBER {
         return None;
     }
     Some((addr as i64) | TAG_HEAP)
@@ -1631,6 +1656,31 @@ fn queue_finalizer(addr: usize, instance: i64, shared: bool, clear_weak: bool) -
         instance,
         owner,
         shared,
+        fiber: false,
+    });
+    PENDING_FINALIZERS.fetch_add(1, Ordering::AcqRel);
+    true
+}
+
+/// Queues `value` (an unreachable generator still owing `finally` blocks) for
+/// `close()`-style finalization unless its cell is already pending.
+fn queue_fiber(addr: usize, value: i64, shared: bool) -> bool {
+    let mut state = lock_finalizers();
+    // The pin keeps a queued generator off the white list, so a later cycle
+    // normally never reaches this point for the same cell; the explicit check
+    // makes the exactly-once rule independent of that invariant.
+    if state
+        .pending
+        .iter()
+        .any(|item| item.fiber && item.addr() == addr)
+    {
+        return false;
+    }
+    state.pending.push(PendingFinalizer {
+        instance: value,
+        owner: current_gc_token(),
+        shared,
+        fiber: true,
     });
     PENDING_FINALIZERS.fetch_add(1, Ordering::AcqRel);
     true
@@ -1717,20 +1767,24 @@ pub(crate) fn run_pending_finalizers() -> bool {
                 record.ran = true;
             }
         }
-        let function = finalizer_method(item.instance);
-        if function != crate::value::NONE {
-            call_finalizer(function, item.instance);
-        }
-        if exc::pending() {
-            let text = crate::value::to_string(exc::pending_value());
-            {
-                use std::io::Write as _;
-                let stderr = std::io::stderr();
-                let mut stderr = stderr.lock();
-                let _ = writeln!(stderr, "Exception ignored in __del__: {text}");
-                let _ = stderr.flush();
+        if item.fiber {
+            // `close()` semantics for an unreachable generator: the body may
+            // run `finally` blocks and raise, so it happens here, never under
+            // a GC lock. `needs_finalization` is false once the close ran, so
+            // a later collection treats the (now closed) fiber as ordinary
+            // garbage. A raising body is reported by the fiber module itself.
+            crate::core::fiber::finalize_unreachable(item.instance);
+        } else {
+            let function = finalizer_method(item.instance);
+            if function != crate::value::NONE {
+                call_finalizer(function, item.instance);
             }
-            exc::clear();
+            if exc::pending() {
+                // A raising finalizer is an unraisable exception: report it
+                // through `sys.unraisablehook` with the instance as `object`
+                // and clear the pending slot (CPython's `slot_tp_finalize`).
+                exc::report_unraisable(exc::pending_value(), item.instance, "");
+            }
         }
     }
     true
@@ -1947,13 +2001,17 @@ unsafe fn is_white_cycle(start: usize, addresses: &AddressSet) -> bool {
 }
 
 /// Resurrects unreachable instances of the thread-local heap whose class
-/// defines `__del__` and queues their method, before the sweep releases cells.
+/// defines `__del__` and unreachable generators whose body still owes its
+/// `finally` blocks a run, and queues their finalizer, before the sweep
+/// releases cells.
 ///
 /// Runs with the only thread stopped and after the final worklist drain, so
-/// white means unreachable. Each queued instance is marked grey: the sweep
-/// keeps it and the following drain traces its attributes, which `__del__`
-/// reads later. An instance already tracked (its finalizer ran in an earlier
-/// cycle) is left white and reclaimed normally.
+/// white means unreachable. Each queued object is marked grey: the sweep
+/// keeps it and the following drain traces its attributes/frame, which the
+/// finalizer reads later. An instance already tracked (its finalizer ran in
+/// an earlier cycle) is left white and reclaimed normally; a generator whose
+/// close already ran no longer needs finalization and is reclaimed the same
+/// way.
 ///
 /// The white subgraph is inspected first, while every candidate is still
 /// white, to classify cyclic garbage (whose weak references must be cleared
@@ -1962,6 +2020,7 @@ unsafe fn is_white_cycle(start: usize, addresses: &AddressSet) -> bool {
 fn resurrect_local_finalizers(heap: &HeapState) {
     let tracked = tracked_finalizer_addresses();
     let mut candidates: Vec<(usize, i64, bool)> = Vec::new();
+    let mut fibers: Vec<(usize, i64)> = Vec::new();
     for &obj in &heap.objects {
         // SAFETY: every registered pointer is live and the sweep has not
         // released a cell yet.
@@ -1972,26 +2031,34 @@ fn resurrect_local_finalizers(heap: &HeapState) {
         if tracked.contains(&addr) {
             continue;
         }
-        // SAFETY: as above; the instance payload (if any) is intact.
-        let Some(instance) = (unsafe { instance_at(addr) }) else {
-            continue;
-        };
-        if finalizer_method(instance) == crate::value::NONE {
-            continue;
+        // SAFETY: as above; the payload (if any) is intact.
+        if let Some(instance) = unsafe { instance_at(addr) } {
+            if finalizer_method(instance) == crate::value::NONE {
+                continue;
+            }
+            // SAFETY: the only thread is stopped, so the white graph is stable.
+            let cyclic = unsafe { is_white_cycle(addr, &heap.addresses) };
+            candidates.push((addr, instance, cyclic));
+        } else if let Some(fiber) = unsafe { fiber_at(addr) } {
+            if crate::core::fiber::needs_finalization(fiber) {
+                fibers.push((addr, fiber));
+            }
         }
-        // SAFETY: the only thread is stopped, so the white graph is stable.
-        let cyclic = unsafe { is_white_cycle(addr, &heap.addresses) };
-        candidates.push((addr, instance, cyclic));
     }
     for (addr, instance, cyclic) in candidates {
         if queue_finalizer(addr, instance, false, cyclic) {
             mark_grey(addr);
         }
     }
+    for (addr, fiber) in fibers {
+        if queue_fiber(addr, fiber, false) {
+            mark_grey(addr);
+        }
+    }
 }
 
 /// Resurrects unreachable instances of the process-wide heap whose class
-/// defines `__del__` and queues their method.
+/// defines `__del__` and unreachable generators that still need closing.
 ///
 /// Runs in the final stop-the-world phase, after the rescan and before the
 /// weak table freeze: no cell is released until the partition, so the
@@ -2015,25 +2082,34 @@ fn resurrect_shared_finalizers(addresses: &AddressSet) {
     };
     let tracked = tracked_finalizer_addresses();
     let mut queued: Vec<(usize, i64, bool)> = Vec::new();
+    let mut fibers: Vec<(usize, i64)> = Vec::new();
     for addr in candidates {
         if tracked.contains(&addr) {
             continue;
         }
         // SAFETY: the world is stopped and no cell has been released, so the
         // address still names a live registered object.
-        let Some(instance) = (unsafe { instance_at(addr) }) else {
-            continue;
-        };
-        if finalizer_method(instance) == crate::value::NONE {
-            continue;
+        if let Some(instance) = unsafe { instance_at(addr) } {
+            if finalizer_method(instance) == crate::value::NONE {
+                continue;
+            }
+            // SAFETY: every other thread is parked at a safepoint, so the white
+            // graph cannot change under the walk.
+            let cyclic = unsafe { is_white_cycle(addr, addresses) };
+            queued.push((addr, instance, cyclic));
+        } else if let Some(fiber) = unsafe { fiber_at(addr) } {
+            if crate::core::fiber::needs_finalization(fiber) {
+                fibers.push((addr, fiber));
+            }
         }
-        // SAFETY: every other thread is parked at a safepoint, so the white
-        // graph cannot change under the walk.
-        let cyclic = unsafe { is_white_cycle(addr, addresses) };
-        queued.push((addr, instance, cyclic));
     }
     for (addr, instance, cyclic) in queued {
         if queue_finalizer(addr, instance, true, cyclic) {
+            mark_grey(addr);
+        }
+    }
+    for (addr, fiber) in fibers {
+        if queue_fiber(addr, fiber, true) {
             mark_grey(addr);
         }
     }
@@ -3694,26 +3770,24 @@ fn snapshot_roots(registry: &HashMap<i64, Arc<ThreadGc>>) -> Option<Vec<RootSnap
     Some(snapshots)
 }
 
-/// Byte extents of the precise frames/ranges in `snapshots`, plus the native
-/// stack extents of generated frames, sorted and merged.
-///
-/// Conservative stack scans skip these bytes: the precise slots are marked
-/// exactly, so scanning their raw words again would only resurrect stale
-/// values that the precise shadow stack has already forgotten (a slot reused
-/// for a dead temporary). Generated frames report `sp..stack_high`, which
-/// covers their spill slots too: those are not precise roots, but every live
-/// tagged value in the frame also has a precise slot, so the whole frame is
-/// exclusively precise and a conservative pass over it is pure liability.
-/// Rust-side frames (interpreter, tests) report no extent and stay scanned.
-///
-/// Merging makes the exclusion check a single linear pass alongside the scan
-/// cursor.
-fn precise_exclusions(snapshots: &[RootSnapshot]) -> Vec<(usize, usize)> {
-    let mut extents: Vec<(usize, usize)> = Vec::new();
-    for snapshot in snapshots {
-        push_precise_extents(&snapshot.precise, &mut extents);
+/// Appends the byte extents covered by precise root descriptors.
+fn push_root_extents(
+    frames: &[roots::RootFrame],
+    ranges: &[roots::RootRange],
+    extents: &mut Vec<(usize, usize)>,
+) {
+    for frame in frames {
+        if frame.high > frame.low {
+            extents.push((frame.low, frame.high));
+        }
     }
-    merge_extents(extents)
+    for range in ranges {
+        let low = range.base as usize;
+        let high = low.saturating_add(range.count.saturating_mul(8));
+        if high > low {
+            extents.push((low, high));
+        }
+    }
 }
 
 /// Adds one root set's precise slot arrays, scope ranges and generated-frame
@@ -3736,7 +3810,32 @@ fn push_precise_extents(precise: &PublishedRoots, extents: &mut Vec<(usize, usiz
     }
 }
 
-/// Sorts and coalesces half-open byte extents for [`scan_stack_excluding`].
+/// Appends the precise root extents of every registered fiber in `objects`.
+///
+/// A suspended fiber's live frame slots sit on its private stack, and
+/// `FiberState::trace` marks exactly those slots through `saved_roots` once
+/// the fiber object itself is reachable. The stack is also scanned
+/// conservatively as a lifetime root range, so mixed-mode scans must skip the
+/// precise extents here too: otherwise a slot that holds the generator itself
+/// (a `gen.send(gen)` refcycle) would mark the fiber from its own stack, and it
+/// could never become white for finalization.
+fn push_fiber_root_extents(objects: &[*mut HydroObj], extents: &mut Vec<(usize, usize)>) {
+    for &obj in objects {
+        // SAFETY: every registry pointer is live, and this runs either on the
+        // single owning thread (local mode) or with the world stopped before
+        // any cell is released (shared mode).
+        if let ObjDataRef::Fiber(fiber) = unsafe { (*obj).data_ref() } {
+            push_root_extents(
+                fiber.saved_roots.frames(),
+                fiber.saved_roots.ranges(),
+                extents,
+            );
+        }
+    }
+}
+
+/// Sorts and merges overlapping or adjacent byte extents, so a conservative
+/// scan can skip them with a single monotonic cursor.
 fn merge_extents(mut extents: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     extents.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(extents.len());
@@ -3749,6 +3848,26 @@ fn merge_extents(mut extents: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     merged
 }
 
+/// Byte extents of the precise frames/ranges in `snapshots` plus the extras
+/// gathered by the caller, sorted and merged.
+///
+/// Conservative stack scans skip these bytes: the precise slots are marked
+/// exactly, so scanning their raw words again would only resurrect stale
+/// values that the precise shadow stack has already forgotten (a slot reused
+/// for a dead temporary). Generated frames contribute their `sp..stack_high`
+/// extent (their spills are exclusively precise), and suspended fibers
+/// contribute their saved root extents as extras (see
+/// [`push_fiber_root_extents`]). Merging makes the exclusion check a single
+/// linear pass alongside the scan cursor.
+fn precise_exclusions(snapshots: &[RootSnapshot], extra: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut extents: Vec<(usize, usize)> = Vec::new();
+    for snapshot in snapshots {
+        push_precise_extents(&snapshot.precise, &mut extents);
+    }
+    extents.extend_from_slice(extra);
+    merge_extents(extents)
+}
+
 /// Marks every root of a snapshot set plus the caller's live stack,
 /// registers and pending exception.
 ///
@@ -3756,7 +3875,8 @@ fn merge_extents(mut extents: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// [`mark_word`], so a stale tagged value can only be ignored (the address
 /// index validates it), never dereferenced. In strict mode (`strict`) no
 /// conservative stack/register scan runs at all; in mixed mode those scans
-/// skip the byte extents of the precise slots.
+/// skip the byte extents of the precise slots and the saved roots of suspended
+/// fibers (`fiber_extents`).
 fn mark_roots(
     snapshots: &[RootSnapshot],
     extra_root: Option<i64>,
@@ -3764,10 +3884,11 @@ fn mark_roots(
     self_sp: usize,
     self_high: usize,
     strict: bool,
+    fiber_extents: &[(usize, usize)],
 ) {
     let precise_on = precise_enabled();
-    let exclusions = if precise_on {
-        precise_exclusions(snapshots)
+    let exclusions = if precise_on && !strict {
+        precise_exclusions(snapshots, fiber_extents)
     } else {
         Vec::new()
     };
@@ -3928,20 +4049,33 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
     if !all_threads_registered(&registry) {
         return abort_shared_collection();
     }
-    let addresses = {
+    let (addresses, fiber_extents) = {
         // All other threads are parked: the registry and address index are
-        // stable while they are copied.
+        // stable while they are copied. Suspended fibers' precise slots are
+        // excluded from the conservative scan of their private stacks, so a
+        // self-referential generator is not kept alive by its own frame.
         let heap = lock_global();
-        heap.addresses.clone()
+        let mut fiber_extents = Vec::new();
+        if !strict && precise_enabled() {
+            push_fiber_root_extents(&heap.objects, &mut fiber_extents);
+        }
+        (heap.addresses.clone(), fiber_extents)
     };
     let Some(snapshots) = snapshot_roots(&registry) else {
         return abort_shared_collection();
     };
     mark_roots(
-        &snapshots, extra_root, &addresses, self_sp, self_high, strict,
+        &snapshots,
+        extra_root,
+        &addresses,
+        self_sp,
+        self_high,
+        strict,
+        &fiber_extents,
     );
     drop(snapshots);
     drop(addresses);
+    drop(fiber_extents);
     // Release the world: the mutators run while the worklist drains.
     GC_REQUESTED.store(false, Ordering::SeqCst);
     GC_CONDVAR.notify_all();
@@ -3967,17 +4101,28 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
     // The registry lock stays held across rescan and drain: no thread can
     // register, allocate or publish a barrier once every other thread is
     // parked, so the final drain is complete.
-    let addresses = {
+    let (addresses, fiber_extents) = {
         let heap = lock_global();
-        heap.addresses.clone()
+        let mut fiber_extents = Vec::new();
+        if !strict && precise_enabled() {
+            push_fiber_root_extents(&heap.objects, &mut fiber_extents);
+        }
+        (heap.addresses.clone(), fiber_extents)
     };
     let Some(snapshots) = snapshot_roots(&registry) else {
         return abort_shared_collection();
     };
     mark_roots(
-        &snapshots, extra_root, &addresses, self_sp, self_high, strict,
+        &snapshots,
+        extra_root,
+        &addresses,
+        self_sp,
+        self_high,
+        strict,
+        &fiber_extents,
     );
     drop(snapshots);
+    drop(fiber_extents);
     drain_worklist();
     // Defensive: no grey object should survive the final drain. If one does
     // (a barrier/allocation that raced a phase transition), re-queue it now
@@ -4000,9 +4145,10 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
         }
         drain_worklist();
     }
-    // Unreachable instances whose class defines `__del__` must not be
-    // partitioned away: resurrect them and queue their methods now, while the
-    // world is stopped and no cell is released, so the finalizer can run on an
+    // Unreachable instances whose class defines `__del__`, and unreachable
+    // generators whose body still owes `finally` blocks, must not be
+    // partitioned away: resurrect them and queue their finalizer now, while
+    // the world is stopped and no cell is released, so it can run on an
     // intact object after the cycle. The rescan index classifies each
     // candidate's white subgraph as cyclic or acyclic.
     resurrect_shared_finalizers(&addresses);
@@ -4363,14 +4509,18 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
     // read directly (no publication needed).
     let precise = roots::snapshot_current();
     let precise_on = precise_enabled();
-    let exclusions = if !precise_on {
+    let strict = strict_scans();
+    let exclusions = if !precise_on || strict {
         Vec::new()
     } else {
         let mut extents: Vec<(usize, usize)> = Vec::new();
         push_precise_extents(&precise, &mut extents);
+        // Suspended fibers' precise slots live on their private stacks, which
+        // are scanned conservatively; skip those bytes so a generator's own
+        // frame cannot keep the generator alive (a refcycle).
+        push_fiber_root_extents(&heap.objects, &mut extents);
         merge_extents(extents)
     };
-    let strict = strict_scans();
     {
         let addresses = &heap.addresses;
 
@@ -4676,8 +4826,8 @@ unsafe fn trace(addr: usize) {
                         mark_value(item);
                     }
                     if let Some(subparsers) = &parser.subparsers {
-                        for &(_, child, _) in &subparsers.parsers {
-                            mark_value(child);
+                        for entry in &subparsers.parsers {
+                            mark_value(entry.parser);
                         }
                     }
                 }
@@ -4894,8 +5044,15 @@ unsafe fn trace(addr: usize) {
                     // GC edges, like CPython's function slots and `__dict__`.
                     // The snapshot is taken under the metadata lock, so a
                     // concurrent assignment cannot tear a value.
-                    let (doc, module, annotations, dictionary, name_value, qualname_value) =
-                        function.metadata.trace_edges();
+                    let (
+                        doc,
+                        module,
+                        annotations,
+                        kwdefaults,
+                        dictionary,
+                        name_value,
+                        qualname_value,
+                    ) = function.metadata.trace_edges();
                     if let Some(doc) = doc {
                         mark_value(doc);
                     }
@@ -4904,6 +5061,9 @@ unsafe fn trace(addr: usize) {
                     }
                     if let Some(annotations) = annotations {
                         mark_value(annotations);
+                    }
+                    if let Some(kwdefaults) = kwdefaults {
+                        mark_value(kwdefaults);
                     }
                     if let Some(name_value) = name_value {
                         mark_value(name_value);
@@ -5642,6 +5802,79 @@ mod tests {
     fn register_test_object(heap: &mut HeapState, label: &str) -> usize {
         let tagged = register_box(heap, KIND_STR, ObjData::Str(String::from(label)));
         cell_address(tagged)
+    }
+
+    /// A started generator needs closing; the collector's fiber path queues
+    /// it as a fiber (not a `__del__` instance) and the close clears the flag
+    /// later cycles use to avoid re-queueing it.
+    #[test]
+    fn unreachable_generator_is_queued_for_close() {
+        let _guard = heap_reset_test_guard();
+        reset();
+        // The body never runs user code in this test; resuming it during
+        // `close()` returns immediately.
+        extern "C" fn empty_body(_argv: *const i64) -> i64 {
+            crate::value::NONE
+        }
+        let gen = crate::value::fiber_generator_new(
+            empty_body as *const () as usize,
+            "g".to_string(),
+            Vec::new(),
+        )
+        .expect("fiber stack");
+        // A generator whose body never started has nothing to finalize.
+        assert!(!crate::core::fiber::needs_finalization(gen));
+        crate::value::fiber_state_mut(gen)
+            .expect("generator payload")
+            .started = true;
+        assert!(crate::core::fiber::needs_finalization(gen));
+
+        let addr = cell_address(gen);
+        // SAFETY: `gen` was just registered on this heap.
+        assert!(unsafe { fiber_at(addr) }.is_some());
+        // SAFETY: as above.
+        assert!(unsafe { instance_at(addr) }.is_none());
+        assert!(queue_fiber(addr, gen, false));
+        {
+            let state = lock_finalizers();
+            let item = state
+                .pending
+                .iter()
+                .find(|item| item.addr() == addr)
+                .expect("generator queued");
+            assert!(item.fiber);
+            // Generators must not enter the instance bookkeeping behind
+            // `gc.is_finalized`.
+            assert!(!state.tracked.contains_key(&addr));
+        }
+        // Take the entry out exactly like `run_pending_finalizers` does before
+        // calling close semantics; the fiber is pinned by `draining` there.
+        {
+            let mut state = lock_finalizers();
+            let position = state
+                .pending
+                .iter()
+                .position(|item| item.addr() == addr)
+                .expect("generator queued");
+            let item = state.pending.remove(position);
+            PENDING_FINALIZERS.fetch_sub(1, Ordering::AcqRel);
+            state.draining.push(item.instance);
+        }
+        // The drain routes a fiber entry to close semantics, which finishes
+        // the body; `needs_finalization` then turns false, so a later
+        // collection can never queue it again.
+        assert!(crate::core::fiber::finalize_unreachable(gen));
+        assert!(!crate::core::fiber::needs_finalization(gen));
+        {
+            let mut state = lock_finalizers();
+            if let Some(position) = state.draining.iter().position(|&value| value == gen) {
+                state.draining.swap_remove(position);
+            }
+        }
+        // A reset drops any remaining bookkeeping together with the heap,
+        // exactly as thread exit does, so no runnable finalizer is left
+        // behind.
+        reset();
     }
 
     /// Serialises and clears the process-wide weak table for one test.

@@ -18,8 +18,8 @@
 //! * `__reduce__`/`__reduce_ex__` return the reconstruction tuple
 //!   `(type(self), self.args[, instance_dict])`, which is what `copy`,
 //!   `copyreg` and `pickle` consume.
-//! * `with_traceback` accepts only `None`: Hydro records the raise location
-//!   in the payload and has no traceback object type.
+//! * `with_traceback` validates its argument and stores an explicitly assigned
+//!   traceback chain (`None` clears it); a later raise prepends its own frame.
 
 use super::{exception_arity, ExcData, NONE, TYPE_ERROR};
 use crate::value;
@@ -99,29 +99,91 @@ pub(super) fn reduce_ex(object: i64, data: &ExcData, args: &[i64]) -> i64 {
 
 /// `BaseException.__init__(*args)`.
 ///
-/// CPython stores the positional arguments as `self.args`. Hydro's built-in
-/// exception payload is immutable after construction, so the call is accepted
-/// with any arity and the instance keeps its construction-time `args`; the
-/// method exists so `e.__init__` resolves and `super().__init__(...)` chains do
-/// not report `AttributeError`.
-pub(super) fn init(_object: i64, _data: &ExcData, _args: &[i64]) -> i64 {
+/// CPython stores the positional arguments as `self.args` and derives `str`
+/// from them; `OSError` and its subclasses additionally parse
+/// `(errno, strerror[, filename[, winerror[, filename2]]])` into their member
+/// descriptors. A user subclass reaches this through
+/// `super().__init__(message)`, which is why the arguments must replace (not
+/// keep) the ones the allocator saw.
+pub(super) fn init(object: i64, args: &[i64]) -> i64 {
+    let Some(data) = value::exception_data(object) else {
+        return NONE;
+    };
+    let tag = data.tag;
+    // Groups validate their `(message, exceptions)` pair in the constructor;
+    // `BaseExceptionGroup.__init__` must not reset the derived fields.
+    if super::is_group_tag(tag) {
+        return NONE;
+    }
+    let os_error = super::is_os_error_tag(tag);
+    let os_fields = if os_error {
+        super::parse_os_error_fields(tag, args)
+    } else {
+        None
+    };
+    let mut rendered = Vec::with_capacity(args.len());
+    let mut reprs = Vec::with_capacity(args.len());
+    for &item in args {
+        rendered.push(value::to_string(item));
+        reprs.push(value::repr(item));
+    }
+    let message = match &os_fields {
+        Some(fields) => fields.message.clone(),
+        None => super::message_from_args(tag, &rendered, &reprs),
+    };
+    let Some(data) = super::exception_data_mut(object) else {
+        return NONE;
+    };
+    // CPython's `oserror_init` replaces every member descriptor; with fewer
+    // than two arguments (`OSError("boom")`) they all become `None`.
+    if os_error {
+        data.keywords.retain(|(keyword, _)| {
+            !matches!(
+                keyword.as_str(),
+                "errno" | "strerror" | "filename" | "filename2" | "characters_written"
+            )
+        });
+    }
+    match os_fields {
+        Some(fields) => {
+            data.args = fields
+                .args
+                .iter()
+                .map(|&item| value::to_string(item))
+                .collect();
+            data.arg_reprs = fields.args.iter().map(|&item| value::repr(item)).collect();
+            data.arg_values = fields.args;
+            for (name, item) in fields.keywords {
+                super::set_exception_keyword(data, &name, item);
+            }
+        }
+        None => {
+            data.args = rendered;
+            data.arg_reprs = reprs;
+            data.arg_values = args.to_vec();
+        }
+    }
+    data.msg = message;
     NONE
 }
 
-/// `BaseException.with_traceback(tb)`: returns the receiver.
+/// `BaseException.with_traceback(tb)`: sets `__traceback__` and returns the
+/// receiver.
 ///
-/// Hydro has no traceback object type (`__traceback__` is always `None`, the
-/// raise location lives in the payload), so `None` is the only accepted
-/// argument.
+/// CPython accepts a traceback or `None` (which clears the chain); anything
+/// else is a `TypeError`. A later `raise` prepends its own frame to the chain,
+/// so the assigned object remains the `tb_next` of the new head.
 pub(super) fn with_traceback(object: i64, args: &[i64]) -> i64 {
     if args.len() != 1 {
         return exception_arity("with_traceback", 1, args.len());
     }
-    if args[0] == NONE {
-        return object;
+    let traceback = args[0];
+    if traceback != NONE && !super::is_traceback(traceback) {
+        return super::raise_with_message(
+            TYPE_ERROR,
+            "with_traceback() argument must be a traceback or None",
+        );
     }
-    super::raise_with_message(
-        TYPE_ERROR,
-        "with_traceback() argument must be a traceback or None",
-    )
+    super::set_exception_traceback(object, traceback);
+    object
 }

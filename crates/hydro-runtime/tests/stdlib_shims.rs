@@ -572,10 +572,19 @@ fn weakref_module_is_native_and_truthful() {
     let _ = hydro_call(ref_constant, 2, callback_args.as_ptr());
     assert_error_tag(TYPE_ERROR);
 
-    // A proxy around a non-callable target raises instead of pretending.
+    // A proxy around a non-callable target is a `ProxyType` instance that
+    // forwards the object protocol, exactly like CPython.
     let plain = hydro_instance_new(object);
-    let _ = module("_weakref", "proxy", &[plain]);
-    assert_error_tag(NOT_IMPLEMENTED_ERROR);
+    let non_callable_proxy = module("_weakref", "proxy", &[plain]);
+    assert_no_error();
+    assert_same(
+        hydro_getattr(
+            non_callable_proxy,
+            b"__class__".as_ptr(),
+            b"__class__".len(),
+        ),
+        proxy_type,
+    );
 
     // A callable proxy forwards calls to its target.
     let target_function = hydro_builtin_function("list".as_ptr(), "list".len());

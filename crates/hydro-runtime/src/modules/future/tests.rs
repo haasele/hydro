@@ -108,7 +108,7 @@ fn future_and_types_are_reachable() {
     );
 
     let class = value::as_class(get("types", "TracebackType")).expect("class value");
-    assert_eq!(class.name, "TracebackType");
+    assert_eq!(class.name, "traceback");
 
     let mapping = value::dict_new(vec![(string("a"), int(1))]);
     let namespace = call("types", "SimpleNamespace", &[mapping]);

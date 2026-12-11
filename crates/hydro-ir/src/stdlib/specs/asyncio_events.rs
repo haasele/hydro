@@ -9,9 +9,11 @@ use super::super::prelude::*;
 /// exposed. `_event_loop_policy` is `None` until a policy is installed, and
 /// this runtime has no pluggable policy API, so it always reads `None` —
 /// exactly what `test.support.maybe_get_event_loop_policy()` expects on an
-/// interpreter with no policy set.
+/// interpreter with no policy set. `_set_event_loop_policy(policy)` accepts
+/// the assignment (tests clear the policy with `None`) but has no pluggable
+/// policy to install.
 pub static ASYNCIO_EVENTS: ModuleSpec = ModuleSpec {
     name: "asyncio.events",
-    functions: &[],
+    functions: &[f("_set_event_loop_policy", 1, 1, Type::None)],
     constants: &[c("_event_loop_policy", Type::Any)],
 };

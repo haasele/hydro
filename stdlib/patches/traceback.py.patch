@@ -1,0 +1,21 @@
+--- a/traceback.py
++++ b/traceback.py
+@@ -423,8 +423,16 @@
+ def _get_code_position(code, instruction_index):
+     if instruction_index < 0:
+         return (None, None, None, None)
+-    positions_gen = code.co_positions()
+-    return next(itertools.islice(positions_gen, instruction_index // 2, None))
++    # ``co_positions()`` is an iterator upstream but a plain sequence here,
++    # and a code object may expose no positions at all (Hydro keeps only line
++    # numbers, so the table is empty). A traceback built with a non-negative
++    # ``tb_lasti`` must still be summarisable: iterate explicitly and report
++    # unknown positions instead of letting StopIteration escape.
++    # ``itertools.islice`` also returns a plain sequence here, so iterate its
++    # result before taking the first element.
++    positions_gen = iter(code.co_positions())
++    return next(iter(itertools.islice(positions_gen, instruction_index // 2, None)),
++                (None, None, None, None))
+ 
+ 
+ _RECURSIVE_CUTOFF = 3 # Also hardcoded in traceback.c.

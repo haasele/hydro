@@ -21,10 +21,11 @@
 //! applies `SO_RCVTIMEO`/`SO_SNDTIMEO` and a zero timeout puts the descriptor
 //! in non-blocking mode. Non-blocking readiness failures (`EAGAIN`/`EWOULDBLOCK`)
 //! raise `OSError` with errno 11 (`BlockingIOError` semantics); finite timeouts
-//! raise `OSError("timed out")`. The runtime's exception registry has no
-//! dedicated `BlockingIOError`/`socket.timeout`/`SSLError` tags (only the
-//! fixed `ExcKind` set in `hydro-ir`), so TLS failures are reported as `OSError`
-//! carrying an `[SSL] ...` message.
+//! raise `TimeoutError("timed out")` (the class `socket.timeout` resolves to,
+//! still catchable as `OSError`). The runtime's exception registry has no
+//! dedicated `BlockingIOError`/`SSLError` tags (only the fixed `ExcKind` set in
+//! `hydro-ir`), so TLS failures are reported as `OSError` carrying an
+//! `[SSL] ...` message.
 //!
 //! IPv6 sockets bind and format with the usual `(host, port, flowinfo,
 //! scopeid)` 4-tuple; host strings in brackets (`[::1]`) are accepted
@@ -71,7 +72,9 @@ use rustls_pki_types::{
 use hydro_ir::MethodKind;
 
 use crate::core::globals;
-use crate::exc::{self, ATTRIBUTE_ERROR, OS_ERROR, TYPE_ERROR, UNICODE_ERROR, VALUE_ERROR};
+use crate::exc::{
+    self, ATTRIBUTE_ERROR, OS_ERROR, TIMEOUT_ERROR, TYPE_ERROR, UNICODE_ERROR, VALUE_ERROR,
+};
 use crate::heap;
 use crate::value::{self, NONE};
 
@@ -348,8 +351,11 @@ fn io_error(error: io::Error) -> i64 {
     }
 }
 
+/// Finite socket timeouts. CPython raises `TimeoutError` (the value
+/// `socket.timeout` resolves to); the `OSError` inheritance keeps
+/// `except OSError:` handlers working.
 fn timeout_error() -> i64 {
-    os_error("timed out")
+    exc::raise_with_message(TIMEOUT_ERROR, "timed out")
 }
 
 /// `BlockingIOError`-style failure. The exception registry has no dedicated
@@ -376,7 +382,7 @@ fn is_timeout(error: &io::Error) -> bool {
 
 /// Maps a network error using the socket's timeout mode: a non-blocking
 /// descriptor reports `BlockingIOError` semantics, a finite timeout reports
-/// "timed out", and any other failure keeps its errno text.
+/// `TimeoutError("timed out")`, and any other failure keeps its errno text.
 fn map_net_error(error: io::Error, timeout: Option<Duration>) -> i64 {
     match error.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
@@ -2458,16 +2464,24 @@ pub(crate) fn constant(module: &str, name: &str) -> i64 {
 ///
 /// `socket`/`SocketType` resolve to the cached class `type()` reports for a
 /// socket object, so identity, `isinstance` and construction through the
-/// class all work. Hydro has a single tagged `OSError` family for socket
-/// failures (including resolution and timeout errors), so `error`,
-/// `gaierror` and `timeout` all resolve to that class.
+/// class all work.
+///
+/// The exception attributes follow CPython 3.14 exactly: `error` *is*
+/// `OSError` (an alias, not a subclass), `timeout` *is* `TimeoutError`, and
+/// `gaierror`/`herror` are distinct `OSError` subclasses so `repr`, `raise`
+/// and `except socket.gaierror:` keep their identity. They inherit
+/// `OSError`'s constructor, so `gaierror(errno, strerror)` reports the errno
+/// members like CPython's resolver classes.
 pub(crate) fn class_value(module: &str, name: &str) -> Option<i64> {
     if !matches!(module, "socket" | "_socket") {
         return None;
     }
     match name {
         "socket" | "SocketType" => Some(socket_type_class()),
-        "error" | "gaierror" | "timeout" => Some(exc::exception_class(OS_ERROR)),
+        "error" => Some(exc::exception_class(OS_ERROR)),
+        "timeout" => Some(exc::exception_class(TIMEOUT_ERROR)),
+        "gaierror" => Some(socket_error_class("gaierror")),
+        "herror" => Some(socket_error_class("herror")),
         _ => None,
     }
 }
@@ -6873,34 +6887,34 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
     Some(constant(module, name))
 }
 
-/// `socket.herror`/`socket.gaierror`-style exception classes: real `OSError`
-/// subclasses so `raise`/`except` see the class hierarchy.
+/// `socket.gaierror`/`socket.herror`: real `OSError` subclasses so `raise`,
+/// `except` and `__base__` see the class hierarchy. Each class is cached in
+/// the registry so both the `socket` and `_socket` spellings return the same
+/// class object, and rebuilt when the cached base belongs to an earlier
+/// runtime initialisation.
 fn socket_error_class(name: &str) -> i64 {
+    // The class must derive from the thread's live `OSError` class: the
+    // native exception class cache is rebuilt per runtime initialisation, so
+    // a registry entry whose base belongs to an earlier generation is stale.
+    let base = exc::exception_class(OS_ERROR);
     let key = format!("socket.{name}.class");
     if let Some(class) = globals::registry_get(&key) {
-        return class;
+        if value::class_mro(class).get(1) == Some(&base) {
+            return class;
+        }
     }
-    let class = value::class_new(name.to_string(), exc::exception_class(OS_ERROR), Vec::new());
+    let class = value::class_new(name.to_string(), base, Vec::new());
     let roots = heap::root_values(std::slice::from_ref(&class));
     globals::registry_set(&key, class);
     heap::release_roots(roots);
     class
 }
 
-/// Module attribute materialisation: the `herror` exception class plus the
-/// cached `socket`/`SocketType`/`error`/`gaierror`/`timeout` class values.
-fn getattr_module(module: &str, name: &str) -> Option<i64> {
-    if matches!(module, "socket" | "_socket") && name == "herror" {
-        return Some(socket_error_class("herror"));
-    }
-    class_value(module, name)
-}
-
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call_module: Some(call_module),
     call_kw_module: Some(call_kw_module),
     constant_module: Some(constant_module),
-    getattr_module: Some(getattr_module),
+    getattr_module: Some(class_value),
     ..ModuleDef::EMPTY
 };
 

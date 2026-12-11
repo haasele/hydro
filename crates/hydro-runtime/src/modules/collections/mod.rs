@@ -205,6 +205,26 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "Counter" => counter_new(args, &[]),
         "defaultdict" => defaultdict_construct(args, &[]),
         "namedtuple" => namedtuple(args),
+        // `namedtuple.__new__` is implicitly a static method: the class comes
+        // from the caller (directly or through a `super().__new__` value), not
+        // from a bound receiver.
+        "_namedtuple_new" => {
+            let Some(&class) = args.first() else {
+                return type_error("_namedtuple_new() missing required argument 'cls'");
+            };
+            let required = if value::as_class(class).is_some() {
+                1 + field_names(class).len()
+            } else {
+                1
+            };
+            if args.len() < required {
+                return type_error(&format!(
+                    "_namedtuple_new() takes at least {required} positional arguments ({} given)",
+                    args.len()
+                ));
+            }
+            namedtuple_new_entry(args.as_ptr())
+        }
         "_count_elements" => count_elements(args),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
@@ -218,6 +238,13 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 /// `Counter(**kwds)` counts them. No other `collections` constructor accepts
 /// dynamic keywords.
 pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    // The shared binder moves every declared parameter name into the
+    // positional vector first. A call whose keywords were all declared
+    // (`namedtuple(..., module="m")`) therefore reaches this dispatcher with
+    // none left and follows the positional path.
+    if keywords.is_empty() {
+        return call(function, args);
+    }
     match function {
         "defaultdict" => defaultdict_construct(args, keywords),
         "OrderedDict" => ordereddict_new(args, keywords),
@@ -4308,28 +4335,30 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
             default: (index >= default_start).then(|| default_values[index - default_start]),
         });
     }
-    // CPython's generated `__new__(_cls, fields...)` allocates the tuple
-    // payload from the field values (and their defaults) and stores the field
-    // attributes. Namedtuples define no `__init__`: a subclass that overrides
-    // `__new__` (like `doctest.TestResults`) reaches this through
-    // `super().__new__(cls, ...)` and keeps its own keyword-only parameters.
+    // `__new__` carries the same field signature with the class slot named
+    // `cls`. CPython defines it as a static method, so an explicit
+    // `super().__new__(cls, ...)` passes the class itself and no receiver is
+    // bound twice.
+    let mut new_signature: Vec<ParamMeta> = signature
+        .iter()
+        .map(|param| ParamMeta {
+            name: param.name.clone(),
+            kind: param.kind,
+            default: param.default,
+        })
+        .collect();
+    new_signature[0].name = "cls".to_string();
+    // CPython's namedtuple defines `__new__` and no `__init__`; the
+    // inheritance chain's `object.__init__` tolerates the constructor
+    // arguments because the class overrides `__new__`. Keeping a field
+    // `__init__` would reject keyword-only extensions a subclass accepts in
+    // its own `__new__` (`doctest.TestResults(..., skipped=...)`).
     let new = keep(
         live,
-        value::function_new_with_flags(
-            0,
-            usize::MAX,
-            "namedtuple.__new__".to_string(),
-            0,
-        ),
+        value::native_function_new("collections", "_namedtuple_new", usize::MAX),
     );
-    let mut new_signature = signature;
-    if let Some(class_parameter) = new_signature.first_mut() {
-        // CPython names the generated `__new__` receiver `_cls` so a field
-        // named `cls` cannot collide with it.
-        class_parameter.name = "_cls".to_string();
-    }
     value::function_set_signature(new, new_signature);
-    value::function_set_full_entry(new, namedtuple_new as *const () as usize);
+    value::function_set_full_entry(new, namedtuple_new_entry as *const () as usize);
 
     let mut methods: Vec<(String, i64, MethodKind)> = vec![
         ("__new__".to_string(), new, MethodKind::Staticmethod),
@@ -4428,26 +4457,27 @@ fn string_list(items: &[i64]) -> Result<Vec<String>, i64> {
     Ok(names)
 }
 
-/// `namedtuple.__new__(cls, fields...)`: allocates an instance of `cls` whose
-/// tuple payload holds the bound field values (defaults already filled by the
-/// binder). This is CPython's generated `_tuple_new` wrapper; subclass calls
-/// such as `super().__new__(cls, a, b)` reach it through the class MRO.
-extern "C" fn namedtuple_new(argv: *const i64) -> i64 {
-    // SAFETY: the signature declares `cls` plus one slot per field, so the
-    // class-call binder supplies exactly that many values.
+/// `namedtuple.__init__`: stores each bound positional slot as a field
+/// attribute. The binder has already filled defaults, so every slot exists.
+/// `namedtuple.__new__`: allocates an instance of the class the caller passes
+/// and stores each field slot. CPython's generated tuples define this as a
+/// static method, so subclasses reach it through `super().__new__(cls, ...)`
+/// without a second receiver binding.
+extern "C" fn namedtuple_new_entry(argv: *const i64) -> i64 {
+    // SAFETY: the dispatcher validated at least one slot.
     let class = unsafe { *argv };
     if value::as_class(class).is_none() {
-        return type_error("namedtuple.__new__() requires a type as its first argument");
+        return type_error("__new__() argument 'cls' must be a class");
     }
     let names = field_names(class);
-    let values = unsafe { std::slice::from_raw_parts(argv.add(1), names.len()) };
-    let payload = value::tuple_new(values.to_vec());
-    let roots = heap::root_values(std::slice::from_ref(&payload));
+    let count = names.len();
+    // SAFETY: the dispatcher validated `1 + count` readable slots.
+    let args = unsafe { std::slice::from_raw_parts(argv, count + 1) };
+    let roots = heap::root_values(args);
     let instance = value::instance_new(class);
-    value::instance_set_container_payload(instance, payload);
     let instance_roots = heap::root_values(std::slice::from_ref(&instance));
-    for (name, &field) in names.into_iter().zip(values.iter()) {
-        value::instance_setattr(instance, name, field);
+    for (index, name) in names.into_iter().enumerate() {
+        value::instance_setattr(instance, name, args[index + 1]);
     }
     heap::release_roots(instance_roots);
     heap::release_roots(roots);
@@ -6702,8 +6732,10 @@ fn defaultdict_reduce_value(obj: i64) -> i64 {
 
 /// Instance `__repr__` bodies for the placeholder `collections` classes.
 ///
-/// They are stored as class attributes, so a read through the class returns
-/// the same function value (the shape `pprint` keys its dispatch table by).
+/// The class attributes are stored as plain data, so a read through the class
+/// returns the same function value (the shape `pprint` keys its dispatch table
+/// by). Calling that value directly re-enters the module dispatcher, so the
+/// real `deque`/`ChainMap` renderers are wired back here as well.
 fn collections_repr_call(function: &str, args: &[i64]) -> Option<i64> {
     match function {
         // Direct module-level calls of the stored `__repr__` functions bypass
@@ -6787,8 +6819,8 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
 };
 
 /// Positional dispatch shared by the `collections` and `_collections`
-/// spellings: the cached `__repr__` bodies (`defaultdict.__repr__` and the
-/// placeholder classes) come first, then the module's own table.
+/// spellings: the cached `__repr__` bodies come first, then the module's own
+/// table.
 fn call_module(_module: &str, function: &str, args: &[i64]) -> i64 {
     match collections_repr_call(function, args) {
         Some(result) => result,
@@ -6816,8 +6848,8 @@ fn constant_value(name: &str) -> Option<i64> {
 }
 
 /// `module_get_default_named`'s `collections` block, identical for both
-/// spellings: the cached class values, the placeholder `deque`/`ChainMap`
-/// classes and the cached `_count_elements` function object.
+/// spellings: the cached class values and the cached `_count_elements`
+/// function object.
 fn getattr_module(_module: &str, name: &str) -> Option<i64> {
     Some(match name {
         "defaultdict" => collections_defaultdict_class(),

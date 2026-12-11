@@ -548,6 +548,10 @@ const STR_METHODS: &[(&str, MethodSig)] = &[
     ),
     ("zfill", MethodSig::new(1, 1, &[ArgKind::Int], Type::Str)),
     (
+        "expandtabs",
+        MethodSig::new(0, 1, &[ArgKind::Int], Type::Str),
+    ),
+    (
         "join",
         MethodSig::new(1, 1, &[ArgKind::Iterable], Type::Str),
     ),
@@ -573,7 +577,23 @@ const STR_METHODS: &[(&str, MethodSig)] = &[
             Type::Bool,
         ),
     ),
-    ("find", MethodSig::new(1, 1, &[ArgKind::Str], Type::Int)),
+    // `str.find(sub[, start[, end]])` / the index variants slice the search.
+    (
+        "find",
+        MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
+    ),
+    (
+        "rfind",
+        MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
+    ),
+    (
+        "index",
+        MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
+    ),
+    (
+        "rindex",
+        MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
+    ),
     (
         "count",
         MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
@@ -659,7 +679,7 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
         ),
     ),
     (
-        "index",
+        "rfind",
         MethodSig::new(
             1,
             3,
@@ -668,7 +688,7 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
         ),
     ),
     (
-        "rfind",
+        "index",
         MethodSig::new(
             1,
             3,
@@ -889,6 +909,17 @@ fn closest_method(name: &str, table: &'static [(&'static str, MethodSig)]) -> Op
     diag::closest(name, candidates()).or_else(|| diag::closest_within(name, candidates(), 3))
 }
 
+/// Whether `name` is a protocol dunder (`__len__`, `__dir__`, `__ne__`).
+///
+/// Python resolves these through the type's slots at runtime, so a concrete
+/// receiver's builtin method table is not a complete list: CPython answers
+/// `[].__dir__()` and `None.__ne__(None)` even though neither is an instance
+/// method entry of the type's `list`/`NoneType` surface. An unknown dunder is
+/// therefore a runtime lookup, not a compile error.
+fn is_protocol_dunder(name: &str) -> bool {
+    name.len() > 4 && name.starts_with("__") && name.ends_with("__")
+}
+
 /// Whether a method lookup through `kind` is decided at runtime even when the
 /// inferred receiver type is a concrete builtin.
 ///
@@ -932,26 +963,6 @@ fn is_builtin_class_value(builtin: Builtin) -> bool {
             | Builtin::Frozenset
             | Builtin::Range
             | Builtin::MemoryView
-            | Builtin::Type
-    )
-}
-
-/// Whether the HIR value of `builtin` is a class that accepts type
-/// parameters (`tuple[int, ...]`, `list[str]`, `dict[str, int]`, `set[T]`,
-/// `frozenset[T]`, `type[T]`).
-///
-/// CPython serves these through `__class_getitem__`; Hydro has no generic
-/// substitution, so the subscription only has to typecheck (the runtime
-/// builds an alias value) and any other builtin class value keeps rejecting
-/// `builtin[...]` with `'function' object is not subscriptable`.
-fn is_generic_builtin(builtin: Builtin) -> bool {
-    matches!(
-        builtin,
-        Builtin::Tuple
-            | Builtin::List
-            | Builtin::Dict
-            | Builtin::Set
-            | Builtin::Frozenset
             | Builtin::Type
     )
 }
@@ -1314,8 +1325,6 @@ struct CallArity {
     /// Parameters bound from the positional stream, in signature order:
     /// name, binding kind and whether a default can fill it.
     positional: Vec<(String, ParamKind, bool)>,
-    /// Keyword-only parameters: name and whether a default can fill it.
-    kwonly: Vec<(String, bool)>,
     has_vararg: bool,
     /// Number of parameter slots after the closure captures.
     slots: usize,
@@ -1333,7 +1342,6 @@ impl CallArity {
         let mut arity = CallArity {
             name: name.to_string(),
             positional: Vec::new(),
-            kwonly: Vec::new(),
             has_vararg: false,
             slots: params.len(),
         };
@@ -1347,7 +1355,9 @@ impl CallArity {
                         .positional
                         .push((param.name.clone(), param.kind, optional));
                 }
-                ParamKind::KwOnly => arity.kwonly.push((param.name.clone(), optional)),
+                // Keyword-only parameters are bound by the runtime binder
+                // (`CallKw`); they do not constrain a positional call.
+                ParamKind::KwOnly => {}
                 ParamKind::VarArg => arity.has_vararg = true,
                 // `**kwargs` accepts every keyword name; it constrains neither
                 // the positional arity nor the required parameters.
@@ -1386,39 +1396,6 @@ impl CallArity {
         Some(format!(
             "{}() takes {} positional argument(s) but {} were given",
             self.name, self.slots, given
-        ))
-    }
-
-    /// Diagnostic for a call that carries keyword arguments, or `None` when
-    /// the call is acceptable.
-    ///
-    /// `given` counts the positional arguments and `keywords` the supplied
-    /// keyword names. A required parameter is satisfied by either stream; a
-    /// positional-only parameter only by the positional one.
-    fn keyword_error(&self, given: usize, keywords: &[&str]) -> Option<String> {
-        let bound_positionally = given.min(self.positional.len());
-        for (index, (param, kind, optional)) in self.positional.iter().enumerate() {
-            if *optional || index < bound_positionally {
-                continue;
-            }
-            if *kind != ParamKind::PosOnly && keywords.contains(&param.as_str()) {
-                continue;
-            }
-            return Some(self.missing_message(param, *kind));
-        }
-        for (param, optional) in &self.kwonly {
-            if !optional && !keywords.contains(&param.as_str()) {
-                return Some(self.missing_message(param, ParamKind::KwOnly));
-            }
-        }
-        if self.has_vararg || given <= self.positional.len() {
-            return None;
-        }
-        Some(format!(
-            "{}() takes {} positional argument(s) but {} were given",
-            self.name,
-            self.positional.len(),
-            given
         ))
     }
 }
@@ -1702,6 +1679,40 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Locals whose slot is still an open inference variable at these lines.
+    /// They have no established type yet, so a branch may make them concrete
+    /// on one path only.
+    fn open_local_slots(&mut self, f: &HFunction) -> Vec<LocalId> {
+        f.locals
+            .iter()
+            .enumerate()
+            .filter_map(|(id, local)| match self.inf.resolve(local.ty) {
+                Ty::Var(_) => Some(id as LocalId),
+                Ty::Concrete(_) => None,
+            })
+            .collect()
+    }
+
+    /// Join the types a branch established for locals that had none before it.
+    ///
+    /// An assignment inside a conditional block runs on some paths only, so
+    /// binding a still-open slot there would make the sibling arm (and the
+    /// code after the block) treat the local as definitely holding that value:
+    /// `col = None` in one arm followed by `col -= 1` in the other
+    /// (`test_code.py`'s `parse_location_table`). A slot with no single static
+    /// type across the paths becomes dynamic, and the runtime operators decide
+    /// when the value is used.
+    fn join_conditionally_bound(&mut self, open_before: &[LocalId], f: &HFunction) {
+        for &id in open_before {
+            let ty = f.locals[id as usize].ty;
+            if let Ty::Concrete(joined) = self.inf.resolve(ty) {
+                if joined != Type::Any {
+                    self.force_any(ty);
+                }
+            }
+        }
+    }
+
     /// Check `stmts` with `facts` narrowed for the branch guarded by them.
     ///
     /// The facts are scoped to the branch: the caller's narrowing is restored
@@ -1953,6 +1964,14 @@ impl<'a> Checker<'a> {
                     Ty::Var(_) => {
                         let _ = self.inf.unify(value.ty, Ty::Concrete(Type::Any));
                     }
+                    // `*_, _ = ...` and `a, b = None` are legal syntax: the
+                    // unpacking protocol raises `TypeError` when the statement
+                    // executes, so the literal constant is accepted here.
+                    Ty::Concrete(Type::None)
+                        if matches!(
+                            &value.kind,
+                            HExprKind::Const(Const::Ellipsis | Const::None)
+                        ) => {}
                     Ty::Concrete(got) => {
                         self.error(
                             value.line,
@@ -1980,8 +1999,17 @@ impl<'a> Checker<'a> {
                     None if widened => Ty::Concrete(Type::Any),
                     None => local_ty,
                 };
-                let a = self.inf.freeze(read_ty);
-                let b = self.inf.freeze(value.ty);
+                let value_is_type = self.is_type_operand(value);
+                let a = if value_is_type {
+                    Ty::Concrete(Type::Any)
+                } else {
+                    self.inf.freeze(read_ty)
+                };
+                let b = if value_is_type {
+                    Ty::Concrete(Type::Any)
+                } else {
+                    self.inf.freeze(value.ty)
+                };
                 self.ops.push(Op {
                     kind: OpKind::Bin(*op),
                     a,
@@ -2062,8 +2090,13 @@ impl<'a> Checker<'a> {
                 self.narrow_facts(cond, f, true, &mut then_facts);
                 let mut else_facts = Vec::new();
                 self.narrow_facts(cond, f, false, &mut else_facts);
+                // An arm may bind a local the other arm still sees as open;
+                // join those slots before checking the sibling arm.
+                let open_before = self.open_local_slots(f);
                 self.check_stmts_narrowed(then_body, f, &then_facts, has_value, has_bare);
+                self.join_conditionally_bound(&open_before, f);
                 self.check_stmts_narrowed(else_body, f, &else_facts, has_value, has_bare);
+                self.join_conditionally_bound(&open_before, f);
             }
             HStmtKind::While {
                 cond,
@@ -2075,8 +2108,12 @@ impl<'a> Checker<'a> {
                 self.narrow_facts(cond, f, true, &mut body_facts);
                 let mut else_facts = Vec::new();
                 self.narrow_facts(cond, f, false, &mut else_facts);
+                // The body may run zero times, so its bindings are a join.
+                let open_before = self.open_local_slots(f);
                 self.check_stmts_narrowed(body, f, &body_facts, has_value, has_bare);
+                self.join_conditionally_bound(&open_before, f);
                 self.check_stmts_narrowed(else_body, f, &else_facts, has_value, has_bare);
+                self.join_conditionally_bound(&open_before, f);
             }
             HStmtKind::ForRange {
                 var,
@@ -2111,8 +2148,11 @@ impl<'a> Checker<'a> {
                 if let Some(step) = step {
                     self.check_range_arg("step", step, f);
                 }
+                let open_before = self.open_local_slots(f);
                 self.check_stmts(body, f, has_value, has_bare);
+                self.join_conditionally_bound(&open_before, f);
                 self.check_stmts(else_body, f, has_value, has_bare);
+                self.join_conditionally_bound(&open_before, f);
             }
             HStmtKind::ForEach {
                 var,
@@ -2125,25 +2165,13 @@ impl<'a> Checker<'a> {
                     self.force_any(iterable.ty);
                 }
                 let iterable_ty = self.inf.resolve(iterable.ty);
+                // A non-iterable operand is legal Python: CPython raises
+                // `TypeError` when the loop executes, never at compile time.
                 match iterable_ty {
-                    Ty::Concrete(Type::List)
-                    | Ty::Concrete(Type::Str)
-                    | Ty::Concrete(Type::Bytes)
-                    | Ty::Concrete(Type::Dict)
-                    | Ty::Concrete(Type::Tuple)
-                    | Ty::Concrete(Type::Set)
-                    | Ty::Concrete(Type::Range)
-                    | Ty::Concrete(Type::Any) => {}
                     Ty::Var(_) => {
                         let _ = self.inf.unify(iterable.ty, Ty::Concrete(Type::Any));
                     }
-                    Ty::Concrete(got) => {
-                        self.error(
-                            iterable.line,
-                            iterable.col,
-                            format!("'{}' object is not iterable", got.name()),
-                        );
-                    }
+                    Ty::Concrete(_) => {}
                 }
                 let var_ty = f.locals[*var as usize].ty;
                 // The loop target is assigned on every iteration.
@@ -2156,8 +2184,11 @@ impl<'a> Checker<'a> {
                     Type::Any
                 };
                 let _ = self.inf.unify(var_ty, Ty::Concrete(element));
+                let open_before = self.open_local_slots(f);
                 self.check_stmts(body, f, has_value, has_bare);
+                self.join_conditionally_bound(&open_before, f);
                 self.check_stmts(else_body, f, has_value, has_bare);
+                self.join_conditionally_bound(&open_before, f);
             }
             HStmtKind::Return(value) => match value {
                 Some(value) => {
@@ -2311,7 +2342,10 @@ impl<'a> Checker<'a> {
                 else_body,
                 finally_body,
             } => {
+                // The body may raise before its assignments run.
+                let open_before = self.open_local_slots(f);
                 self.check_stmts(body, f, has_value, has_bare);
+                self.join_conditionally_bound(&open_before, f);
                 for handler in handlers {
                     if let Some(exc_expr) = &handler.exc_expr {
                         // The matcher is a runtime expression evaluated when
@@ -2324,9 +2358,15 @@ impl<'a> Checker<'a> {
                         // dynamic instead of guessing a static type.
                         let _ = self.inf.unify(ty, Ty::Concrete(Type::Any));
                     }
+                    // Only one handler runs, so each arm's bindings are a
+                    // join for the arms checked after it.
+                    let handler_before = self.open_local_slots(f);
                     self.check_stmts(&handler.body, f, has_value, has_bare);
+                    self.join_conditionally_bound(&handler_before, f);
                 }
+                let else_before = self.open_local_slots(f);
                 self.check_stmts(else_body, f, has_value, has_bare);
+                self.join_conditionally_bound(&else_before, f);
                 self.check_stmts(finally_body, f, has_value, has_bare);
             }
         }
@@ -2457,50 +2497,22 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Validate a comprehension's clauses outward-in. Each iterable must be
-    /// iterable; targets are dynamic; conditions accept any truthy value.
+    /// Validate a comprehension's clauses outward-in. Iterability is a runtime
+    /// check (CPython compiles a non-iterable operand); targets are dynamic;
+    /// conditions accept any truthy value.
     fn check_comp_clauses(&mut self, clauses: &[HCompClause], f: &HFunction) {
         for clause in clauses {
             self.check_expr(&clause.iterable, f);
             if self.inf.is_gradual(clause.iterable.ty) {
                 self.force_any(clause.iterable.ty);
             }
-            if clause.is_async {
-                // An asynchronous iterable only needs `__aiter__`; library and
-                // user objects are dynamically typed, so only a concrete
-                // builtin that has no such protocol is statically impossible.
-                match self.inf.resolve(clause.iterable.ty) {
-                    Ty::Var(_) => {
-                        let _ = self.inf.unify(clause.iterable.ty, Ty::Concrete(Type::Any));
-                    }
-                    Ty::Concrete(Type::Any) => {}
-                    Ty::Concrete(got) => self.error(
-                        clause.iterable.line,
-                        clause.iterable.col,
-                        format!("'{}' object is not async iterable", got.name()),
-                    ),
+            // A non-iterable operand is legal Python: CPython raises
+            // `TypeError` when the comprehension runs, never at compile time.
+            match self.inf.resolve(clause.iterable.ty) {
+                Ty::Var(_) => {
+                    let _ = self.inf.unify(clause.iterable.ty, Ty::Concrete(Type::Any));
                 }
-            } else {
-                match self.inf.resolve(clause.iterable.ty) {
-                    Ty::Concrete(Type::List)
-                    | Ty::Concrete(Type::Tuple)
-                    | Ty::Concrete(Type::Set)
-                    | Ty::Concrete(Type::Range)
-                    | Ty::Concrete(Type::Str)
-                    | Ty::Concrete(Type::Bytes)
-                    | Ty::Concrete(Type::Dict)
-                    | Ty::Concrete(Type::Any) => {}
-                    Ty::Var(_) => {
-                        let _ = self.inf.unify(clause.iterable.ty, Ty::Concrete(Type::Any));
-                    }
-                    Ty::Concrete(got) => {
-                        self.error(
-                            clause.iterable.line,
-                            clause.iterable.col,
-                            format!("'{}' object is not iterable", got.name()),
-                        );
-                    }
-                }
+                Ty::Concrete(_) => {}
             }
             match &clause.target {
                 HCompTarget::Name(id) => {
@@ -2598,13 +2610,20 @@ impl<'a> Checker<'a> {
     fn check_slice_bound(&mut self, bound: &Option<Box<HExpr>>, f: &HFunction) {
         if let Some(bound) = bound {
             self.check_expr(bound, f);
-            self.check_slice_index(bound);
+            // A slice bound of the wrong type is a `TypeError` raised when the
+            // slice object is built at runtime, so only a module-level literal
+            // body keeps the static diagnostic; inside a function the bound is
+            // checked dynamically like every other value use.
+            self.check_slice_index(bound, f.is_module);
         }
     }
 
     /// Slice bounds and step follow Python's `slice.indices`: integers, booleans
-    /// (as `int`), or `None`. Unknown types bind to `int`.
-    fn check_slice_index(&mut self, expr: &HExpr) {
+    /// (as `int`), or `None`. Unknown types bind to `int`. A concrete wrong
+    /// type is a `TypeError` raised when the slice object is built, so the
+    /// diagnostic is only reported at module level; inside a function body the
+    /// bound is checked by the runtime.
+    fn check_slice_index(&mut self, expr: &HExpr, module_level: bool) {
         match self.inf.resolve(expr.ty) {
             Ty::Concrete(Type::Int)
             | Ty::Concrete(Type::BigInt)
@@ -2617,7 +2636,7 @@ impl<'a> Checker<'a> {
             Ty::Concrete(_) => {
                 if self.inf.is_gradual(expr.ty) || is_gradual_receiver(&expr.kind) {
                     self.force_any(expr.ty);
-                } else {
+                } else if module_level {
                     self.error_code(
                         expr.line,
                         expr.col,
@@ -2626,6 +2645,40 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
+        }
+    }
+
+    /// Whether an operand expression is a class/type value rather than an
+    /// ordinary runtime value.
+    ///
+    /// `int`, `str`, exception classes and other builtin type values are
+    /// objects that only answer an operator at runtime: CPython resolves the
+    /// dunder when the expression is evaluated and raises `TypeError` then.
+    /// Annotations are lazily evaluated expressions (`z: 1 + int` is legal
+    /// source until evaluated), so such an operand must not make the
+    /// operation a static error. A plain `def` reference stays an ordinary
+    /// function value (`f + 1` keeps its diagnostic).
+    fn is_type_operand(&mut self, expr: &HExpr) -> bool {
+        match &expr.kind {
+            HExprKind::BuiltinRef(_) | HExprKind::ExceptionClass(_) => true,
+            HExprKind::FunctionRef(_) => false,
+            // A function-typed value that is not a plain `def` reference is a
+            // class value read through a module/local (`range`, a class
+            // imported from another module); its runtime type decides.
+            _ => matches!(self.inf.resolve(expr.ty), Ty::Concrete(Type::Function)),
+        }
+    }
+
+    /// Snapshot an operand for the deferred operator queue.
+    ///
+    /// A type value is recorded as `Any`: the operator pair then type-checks
+    /// dynamically instead of being rejected, while a pair of concrete
+    /// non-class values (`1 + "x"`) keeps its diagnostic.
+    fn operand_snapshot(&mut self, expr: &HExpr) -> Ty {
+        if self.is_type_operand(expr) {
+            Ty::Concrete(Type::Any)
+        } else {
+            self.inf.freeze(expr.ty)
         }
     }
 
@@ -2721,9 +2774,11 @@ impl<'a> Checker<'a> {
                     self.force_any(lhs.ty);
                 }
                 // The queue is solved after the whole body is walked, so
-                // snapshot the operand types recorded at this point.
-                let a = self.inf.freeze(lhs.ty);
-                let b = self.inf.freeze(rhs.ty);
+                // snapshot the operand types recorded at this point. A class
+                // value operand (`1 + int`) stays dynamic; the runtime raises
+                // the `TypeError` only if the expression is evaluated.
+                let a = self.operand_snapshot(lhs);
+                let b = self.operand_snapshot(rhs);
                 self.ops.push(Op {
                     kind: OpKind::Bin(*op),
                     a,
@@ -2736,7 +2791,8 @@ impl<'a> Checker<'a> {
             }
             HExprKind::Un { op, operand } => {
                 self.check_expr(operand, f);
-                let a = self.inf.freeze(operand.ty);
+                // `-int` is legal source and only fails when evaluated.
+                let a = self.operand_snapshot(operand);
                 self.ops.push(Op {
                     kind: OpKind::Un(*op),
                     a,
@@ -2866,15 +2922,16 @@ impl<'a> Checker<'a> {
                 // the static integer-index check is skipped and the result is
                 // dynamic.
                 let slice_index = Self::index_has_slice(index);
-                // A builtin class value is a function at runtime, but the
-                // generic ones accept type parameters in annotations
-                // (`tuple[int, ...]`, `list[str]`). Hydro has no generic
-                // substitution: the runtime builds an alias value, so the
-                // result is dynamic and the index operands are unconstrained.
-                if matches!(
-                    &object.kind,
-                    HExprKind::BuiltinRef(builtin) if is_generic_builtin(*builtin)
-                ) {
+                // A builtin type/class value and any other `function`-typed
+                // receiver are class values at runtime, and PEP 585 aliases
+                // (`x = list; x[int]`, `range[1]`, `collections.Counter[int]`)
+                // are built by the runtime. Only a plain `def` reference is
+                // definitely a function value (`f[0]`). Hydro has no generic
+                // substitution: the runtime builds the alias and reports the
+                // CPython `TypeError` for a type that is not subscriptable.
+                if matches!(self.inf.resolve(object.ty), Ty::Concrete(Type::Function))
+                    && !matches!(&object.kind, HExprKind::FunctionRef(_))
+                {
                     let _ = self.inf.unify(expr.ty, Ty::Concrete(Type::Any));
                     return;
                 }
@@ -3159,24 +3216,11 @@ impl<'a> Checker<'a> {
                 for (_, value) in keywords {
                     self.check_expr(value, f);
                 }
-                // A call through the function value of a known function still
-                // binds the same signature: a required parameter is satisfied
-                // by a positional argument or by a keyword of its name.
-                let arity = match &callee.kind {
-                    HExprKind::FunctionRef(id) => {
-                        self.prog.functions.get(*id as usize).map(CallArity::of)
-                    }
-                    _ => None,
-                };
-                if let Some(arity) = arity {
-                    let names = keywords
-                        .iter()
-                        .map(|(name, _)| name.as_str())
-                        .collect::<Vec<_>>();
-                    if let Some(message) = arity.keyword_error(args.len(), &names) {
-                        self.error_code(expr.line, expr.col, codes::CALL, message);
-                    }
-                }
+                // A `CallKw` is the runtime call protocol: even when the callee
+                // is a `FunctionRef`, the call-time binder owns positional,
+                // keyword-only and unknown-keyword validation. CPython raises
+                // those `TypeError`s only when the call executes, so no
+                // compile-time arity diagnostic is emitted here.
                 self.force_any(expr.ty);
             }
             HExprKind::CallFull {
@@ -3546,6 +3590,13 @@ impl<'a> Checker<'a> {
                             self.force_any(expr.ty);
                             return;
                         }
+                        // Protocol dunders dispatch on the runtime type, not
+                        // on the builtin method table (`[].__dir__()`,
+                        // `None.__ne__(None)`); the runtime resolves them.
+                        if is_protocol_dunder(method) {
+                            self.force_any(expr.ty);
+                            return;
+                        }
                         self.error_no_method(expr, receiver, method, None);
                         self.force_any(expr.ty);
                         return;
@@ -3553,6 +3604,14 @@ impl<'a> Checker<'a> {
                 };
                 let Some(entry) = table.iter().find(|entry| entry.0 == method) else {
                     if is_gradual_receiver(&object.kind) {
+                        self.force_any(expr.ty);
+                        return;
+                    }
+                    // A dunder the typed table does not spell still exists on
+                    // the runtime type or is looked up through the protocol
+                    // machinery; a concrete receiver must not be a compile
+                    // error for it.
+                    if is_protocol_dunder(method) {
                         self.force_any(expr.ty);
                         return;
                     }
@@ -3717,8 +3776,13 @@ impl<'a> Checker<'a> {
     }
 
     /// Validate `left in right` for concrete operand types, reporting the
-    /// Python-style diagnostic when the right operand cannot be iterated or
-    /// the left operand is not hashable/str where required.
+    /// Python-style diagnostic when the left operand is not hashable/str where
+    /// the container requires it.
+    ///
+    /// A right operand that is not iterable is legal Python: CPython compiles
+    /// the expression and raises `TypeError` only when it executes, which a
+    /// short-circuited comparison chain may never do. The result type is
+    /// therefore still `bool`.
     fn membership_result(&mut self, left: Type, right: Type, line: u32, col: u32) -> Option<Type> {
         match right {
             Type::Any | Type::List | Type::Tuple => Some(Type::Bool),
@@ -3766,14 +3830,10 @@ impl<'a> Checker<'a> {
                     Some(Type::Bool)
                 }
             }
-            other => {
-                self.error(
-                    line,
-                    col,
-                    format!("'{}' object is not iterable", other.name()),
-                );
-                None
-            }
+            // A non-iterable right operand is a runtime `TypeError` in
+            // CPython, never a compile-time rejection: a short-circuited
+            // chain such as `1 < 1 in 1` never evaluates the membership.
+            _ => Some(Type::Bool),
         }
     }
 
@@ -4014,16 +4074,10 @@ impl<'a> Checker<'a> {
             Builtin::Type => {
                 // `type(x)` reports an object's type; `type(name, bases, ns)`
                 // creates a class and may forward class-header keywords to the
-                // metaclass (checked by the runtime).
-                if count != 1 && count != 3 {
-                    self.error_code(
-                        line,
-                        col,
-                        codes::CALL,
-                        format!("type() takes 1 or 3 arguments ({count} given)"),
-                    );
-                    return;
-                }
+                // metaclass. CPython's compiler accepts every arity and the
+                // call raises `TypeError: type() takes 1 or 3 arguments` only
+                // when it executes (`assertRaises(TypeError): type()`), so the
+                // runtime owns the check.
                 let _ = self.inf.unify(out, Ty::Concrete(Type::Any));
             }
             Builtin::Super => {
@@ -4173,20 +4227,12 @@ impl<'a> Checker<'a> {
                 }
                 let (ty, arg_line, arg_col) = args[0];
                 self.check_builtin_iterable(Builtin::Sorted, ty, arg_line, arg_col);
-                if let Some((ty, arg_line, arg_col)) = args.get(1) {
-                    match self.inf.resolve(*ty) {
-                        Ty::Var(_) => {
-                            let _ = self.inf.unify(*ty, Ty::Concrete(Type::Any));
-                        }
-                        Ty::Concrete(Type::Function)
-                        | Ty::Concrete(Type::None)
-                        | Ty::Concrete(Type::Any)
-                        | Ty::Concrete(Type::Never) => {}
-                        Ty::Concrete(t) => self.error(
-                            *arg_line,
-                            *arg_col,
-                            format!("sorted() key must be callable or None, not {}", t.name()),
-                        ),
+                if let Some((ty, _, _)) = args.get(1) {
+                    // CPython validates the `key` callable when it calls it,
+                    // not when `sorted` runs; a non-callable key is a legal
+                    // expression until then.
+                    if matches!(self.inf.resolve(*ty), Ty::Var(_)) {
+                        let _ = self.inf.unify(*ty, Ty::Concrete(Type::Any));
                     }
                 }
                 let _ = self.inf.unify(out, Ty::Concrete(Type::List));
@@ -4596,23 +4642,13 @@ impl<'a> Checker<'a> {
                     let _ = self.inf.unify(out, Ty::Concrete(Type::List));
                     return;
                 }
-                let (ty, arg_line, arg_col) = args[0];
-                match self.inf.resolve(ty) {
-                    Ty::Var(_) => {
-                        let _ = self.inf.unify(ty, Ty::Concrete(Type::Any));
-                    }
-                    Ty::Concrete(Type::Function)
-                    | Ty::Concrete(Type::Any)
-                    | Ty::Concrete(Type::Never) => {}
-                    Ty::Concrete(Type::None) if builtin == Builtin::Filter => {}
-                    Ty::Concrete(_) => {
-                        let message = if builtin == Builtin::Map {
-                            "map() argument 1 must be callable"
-                        } else {
-                            "filter() argument 1 must be callable or None"
-                        };
-                        self.error(arg_line, arg_col, message);
-                    }
+                // CPython validates the callable when the result is consumed,
+                // so a non-callable first argument (`filter(42, (1, 2))`) is a
+                // legal construction that only fails at call time; only the
+                // iterable argument is a static contract.
+                let (ty, _, _) = args[0];
+                if matches!(self.inf.resolve(ty), Ty::Var(_)) {
+                    let _ = self.inf.unify(ty, Ty::Concrete(Type::Any));
                 }
                 let (ty, arg_line, arg_col) = args[1];
                 match self.inf.resolve(ty) {
@@ -4677,8 +4713,8 @@ impl<'a> Checker<'a> {
                     Ty::Var(_) => {
                         let _ = self.inf.unify(ty, Ty::Concrete(Type::Str));
                     }
-                    // CPython also accepts bytes-like arguments of length one
-                    // (`ord(b'1') == 49`).
+                    // CPython's `ord` also accepts a `bytes`/`bytearray`
+                    // payload of length one (`ord(b'A') == 65`).
                     Ty::Concrete(Type::Str)
                     | Ty::Concrete(Type::Bytes)
                     | Ty::Concrete(Type::Any)
@@ -5155,17 +5191,14 @@ impl<'a> Checker<'a> {
                 Ty::Concrete(Type::BigInt) => {
                     self.bind_type(op.out, Type::BigInt, op.line, op.col);
                 }
-                Ty::Concrete(t) => {
+                Ty::Concrete(_) => {
+                    // CPython's compiler does not type-check a unary operand:
+                    // `~'s'`/`-[]` compile and raise `TypeError` when the
+                    // operation executes, so only its result is unknown here.
                     if self.inf.is_gradual(op.a) {
                         // An unannotated parameter is gradual; a callsite
                         // narrowing it to a non-int is not a static contract.
                         self.force_any(op.a);
-                    } else {
-                        self.error(
-                            op.line,
-                            op.col,
-                            format!("bad operand type for unary ~: '{}'", t.name()),
-                        );
                     }
                     self.force_any(op.out);
                 }
@@ -5186,19 +5219,12 @@ impl<'a> Checker<'a> {
                     };
                     self.bind_type(op.out, result, op.line, op.col);
                 }
-                Ty::Concrete(t) => {
+                Ty::Concrete(_) => {
+                    // Unary `+`/`-` on a non-numeric value is a runtime
+                    // `TypeError` in CPython (`-[]`, `+'s'` compile fine), so
+                    // the result is dynamic, not a compile error.
                     if self.inf.is_gradual(op.a) {
                         self.force_any(op.a);
-                    } else {
-                        self.error(
-                            op.line,
-                            op.col,
-                            format!(
-                                "bad operand type for unary {}: '{}'",
-                                unary.symbol(),
-                                t.name()
-                            ),
-                        );
                     }
                     self.force_any(op.out);
                 }
@@ -5323,24 +5349,10 @@ impl<'a> Checker<'a> {
                     // `int` byte value.
                     Type::Bytes => {}
                     // Any value is accepted; the runtime decides membership.
-                    Type::List | Type::Tuple | Type::Dict | Type::Set | Type::Range => {}
-                    _ => {
-                        let known_slot = if var_is_lhs { op.b } else { op.a };
-                        if self.inf.is_gradual(known_slot) {
-                            // A call site narrowed an unannotated parameter to
-                            // a non-iterable; its runtime value may differ.
-                            self.force_any(known_slot);
-                            self.force_any(op.out);
-                            return;
-                        }
-                        self.error(
-                            op.line,
-                            op.col,
-                            format!("'{}' object is not iterable", known.name()),
-                        );
-                        self.force_any(op.out);
-                        return;
-                    }
+                    // A non-iterable operand is a runtime TypeError in CPython
+                    // and may be short-circuited, so it is never a compile
+                    // error.
+                    _ => {}
                 }
             }
             // The right side may be any iterable; the result is always bool.

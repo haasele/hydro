@@ -30,7 +30,7 @@ profiling flavors) and `tea brew`/`tea build` (AOT).
 ![Hydro compatibility progress: CPython 3.14.9 test suite and stdlib modules](docs/progress.svg)
 
 The chart is generated from the differential reports by
-`python3 scripts/progress.py`. The CPython row counts suites that pass under
+`python3 scripts/progress.py`. The CPython row counts relevant official test files that pass under
 both CPython 3.14.9 and Hydro; the stdlib rows count modules that import, split
 by implementation layer. Exact case lists live in
 [`docs/CPYTHON_TESTS.md`](docs/CPYTHON_TESTS.md) and
@@ -38,11 +38,10 @@ by implementation layer. Exact case lists live in
 
 Current state of work (Cargo version 0.1.0, no public release yet): the runtime
 monorepo carries the unit/integration suites; CLI/E2E/AOT tests live in Tea.
-Compatibility target: **CPython 3.14.9**; the last full official `Lib/test`
-run is **36/398** harness exits (some imported-harness files still run 0
-tests); post-run rechecks recovered `test_dictviews` and `test_plistlib`
-(**39 known**), while `test_yield_from` remains the single previously
-pinned regression, tracked in
+Compatibility target: **CPython 3.14.9**. The latest triage of the official
+`Lib/test` suite (2026-12-11, relevant tests only) has **66 of 346** tests
+passing under Hydro (31 before the fix-loop clusters of that day); the
+remaining backlog is grouped by first error in
 [`docs/CPYTHON_TESTS.md`](docs/CPYTHON_TESTS.md). The generated stdlib import
 matrix is **288/297** ([`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)).
 Hydro JIT (`tea infuse`) and AOT (`tea build`) share this runtime and IR.
@@ -100,10 +99,9 @@ maxima across shards.
 | **Hydro JIT** | **0.11 / 0.85 ms** | **2.91 / 5.47 ms** | **84,628** | **28.83 ms** | **0.78 cores** |
 
 Measured 2026-10-29 on the same Linux x86_64 host; fixed-load and certified
-GET runs are separate. Hydro's static GET path is native epoll and never
-enters Python; POST uses native `postgres.insert_device` and
-`memcached.set`. The microbenchmark table above remains the compute-bound
-comparison.
+GET runs are separate. All six apps implement the same API against the same
+PostgreSQL and Memcached instances. The microbenchmark table above remains the
+compute-bound comparison.
 
 ## Requirements
 
@@ -366,8 +364,8 @@ documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 - `./scripts/verify.sh`: `cargo fmt --check`, Clippy (`-D warnings`), runtime
   build, **`cargo nextest run --workspace` on all cores**, fuzz smoke and the
-  offline CPython manifest check. The 2026-10-30 run lists 2905 tests
-  (2905 passed, 1 skipped). CLI/E2E/AOT gates live in the Tea repository.
+  offline CPython manifest check. Current test counts are kept in
+  [`AGENTS.md`](AGENTS.md). CLI/E2E/AOT gates live in the Tea repository.
 - CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (Ubuntu, stable
   Rust, fmt/clippy/nextest/verify, no secrets).
 - Benchmarks: [`benchmarks/HYDRO.md`](benchmarks/HYDRO.md) describes readiness and

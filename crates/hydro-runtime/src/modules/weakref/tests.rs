@@ -218,13 +218,17 @@ fn callable_proxy_accepts_and_runs_callback() {
 }
 
 #[test]
-fn non_callable_proxy_raises_clearly() {
+fn non_callable_proxy_is_a_reference_proxy() {
     let _guard = weak_guard();
     exc::init();
     let target = target_instance("C");
-    assert_eq!(module_proxy(&[target]), NONE);
-    assert_eq!(exc::pending_tag(), NOT_IMPLEMENTED_ERROR as i64);
-    exc::clear();
+    // A non-callable target is supported: CPython returns a `ProxyType`
+    // instance that forwards the object protocol rather than refusing the
+    // proxy.
+    let proxy = module_proxy(&[target]);
+    assert!(!exc::pending());
+    assert_eq!(as_instance(proxy).unwrap().class, proxy_class());
+    assert_eq!(crate::heap::weakref_target(proxy), target);
 }
 
 #[test]

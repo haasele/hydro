@@ -63,6 +63,7 @@ pub static CONTEXTLIB: ModuleSpec = ModuleSpec {
         f("_nullcontext_exit", 4, 4, Type::Bool),
         kw_dynamic("_contextmanager_call", 1, usize::MAX, Type::Any, &[]),
         f("_contextmanager_decorate", 2, 2, Type::Any),
+        f("_contextmanager_init", 4, 4, Type::None),
         f("_contextmanager_enter", 1, 1, Type::Any),
         f("_contextmanager_exit", 4, 4, Type::Bool),
         // `closing(thing)`: a context manager whose `__exit__` closes the
@@ -126,6 +127,7 @@ mod tests {
         assert!(call.dynamic_keywords);
         for (name, arity) in [
             ("_contextmanager_decorate", 2),
+            ("_contextmanager_init", 4),
             ("_contextmanager_enter", 1),
             ("_contextmanager_exit", 4),
         ] {

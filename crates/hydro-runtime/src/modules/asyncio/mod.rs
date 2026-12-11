@@ -27,14 +27,26 @@
 //!   `__aexit__` raises `TimeoutError` once the deadline has passed.
 //! * `asyncio.Runner()` wraps `run`/`close` and the synchronous context
 //!   manager protocol over the thread's loop.
+//! * `asyncio.new_event_loop()` returns a native loop handle:
+//!   `run_until_complete(coro)` drives a coroutine on the thread's loop,
+//!   `create_task(coro)` queues a task even while the loop is not running,
+//!   `call_later(delay, callback, *args)` queues a timed callback, and
+//!   `close()`/`is_closed()`/`is_running()` report and drop the loop state.
+//!   `asyncio.set_event_loop`, `get_event_loop` and `get_running_loop`
+//!   manage the current/running loop handles, while
+//!   `asyncio.events._set_event_loop_policy` is accepted (there is no
+//!   pluggable policy).
 //! * `asyncio.staggered.staggered_race(coro_fns, delay)` runs the candidate
 //!   coroutine functions in order and returns `(winner, index, exceptions)`.
 //!
 //! Known deviations: failures inside a `TaskGroup` propagate as the first
 //! exception rather than as an `ExceptionGroup`; `Timeout` reports expiry when
-//! the body returns instead of cancelling every suspension; and
+//! the body returns instead of cancelling every suspension;
 //! `staggered_race` starts its candidates sequentially (the driver has no
-//! select-style wait) while keeping the result contract.
+//! select-style wait) while keeping the result contract; and every loop handle
+//! names the one single-threaded loop of its thread, so `shutdown_asyncgens()`
+//! has no loop-held finalizer queue to drain (async generators are finalized
+//! when their fiber is collected).
 //!
 //! Everything else resolves to `AttributeError` through the spec table. There
 //! is one single-threaded loop with no GIL: tasks interleave only at explicit
@@ -76,6 +88,13 @@ struct Driver {
     ready: VecDeque<i64>,
     timers: Vec<(Instant, i64)>,
     joins: Vec<(i64, Vec<i64>)>,
+    /// `loop.call_later` callbacks waiting for their deadline:
+    /// `(deadline, callback, extra arguments)`.
+    calls: Vec<(Instant, i64, Vec<i64>)>,
+    /// Callbacks whose deadline passed. Drained by the loop driver *outside*
+    /// the thread-local borrow, because a callback may re-enter an asyncio API
+    /// (`task.cancel()` wakes the scheduler).
+    due_calls: Vec<(i64, Vec<i64>)>,
 }
 
 impl Driver {
@@ -89,6 +108,8 @@ impl Driver {
             ready: VecDeque::new(),
             timers: Vec::new(),
             joins: Vec::new(),
+            calls: Vec::new(),
+            due_calls: Vec::new(),
         }
     }
 
@@ -115,6 +136,17 @@ impl Driver {
         fiber::set_scheduled(task, true);
         self.root(task);
         self.timers.push((when, task));
+    }
+
+    /// Queues a `loop.call_later` callback. Both the callback and its extra
+    /// arguments are rooted in the loop's root list: they wait in a Rust
+    /// vector that the collector does not scan.
+    fn push_call(&mut self, when: Instant, callback: i64, args: &[i64]) {
+        self.root(callback);
+        for &argument in args {
+            self.root(argument);
+        }
+        self.calls.push((when, callback, args.to_vec()));
     }
 
     /// Forces `task` onto the ready queue, removing a stale timer/ready entry
@@ -144,7 +176,7 @@ impl Driver {
             // a finished join waiter can never consume a wakeup.
             self.timers.retain(|&(_, task)| !fiber::is_done(task));
             self.joins.retain(|(caller, _)| !fiber::is_done(*caller));
-            if self.timers.is_empty() {
+            if self.timers.is_empty() && self.calls.is_empty() {
                 return None;
             }
             self.wait_for_timer();
@@ -231,10 +263,43 @@ impl Driver {
         }
     }
 
-    /// Sleeps until the earliest timer, parking the thread for the collector,
-    /// then moves every due timer back to the ready queue.
+    /// Pops the next *already runnable* task without waiting for a timer.
+    /// Used to make progress on queued work while a `run_until_complete`
+    /// future is already complete under the eager await model.
+    fn next_ready(&mut self) -> Option<i64> {
+        while let Some(task) = self.ready.pop_front() {
+            fiber::set_scheduled(task, false);
+            if fiber::is_done(task) {
+                self.complete(task);
+                continue;
+            }
+            return Some(task);
+        }
+        None
+    }
+
+    /// Moves every callback whose deadline already passed to `due_calls`.
+    fn expire_calls(&mut self) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        self.calls.retain(|(when, callback, args)| {
+            if *when <= now {
+                due.push((*callback, args.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        self.due_calls.extend(due);
+    }
+
+    /// Sleeps until the earliest timer (or `call_later` deadline), parking the
+    /// thread for the collector, then moves every due timer back to the ready
+    /// queue and every due callback to `due_calls` for the caller to invoke.
     fn wait_for_timer(&mut self) {
-        let Some(&(when, _)) = self.timers.iter().min_by_key(|(when, _)| *when) else {
+        let next_timer = self.timers.iter().map(|&(when, _)| when).min();
+        let next_call = self.calls.iter().map(|&(when, _, _)| when).min();
+        let Some(when) = next_timer.into_iter().chain(next_call).min() else {
             return;
         };
         let now = Instant::now();
@@ -254,6 +319,7 @@ impl Driver {
         for task in due {
             self.ready.push_back(task);
         }
+        self.expire_calls();
     }
 
     /// Runs this (non-persistent) driver until `finished` or no work is left.
@@ -300,7 +366,11 @@ impl LoopState {
     /// alive for the next `run`.
     fn reset_work(&mut self) {
         let roots = value::list_new(Vec::new());
-        crate::heap::set_persistent_root(self.root_slot, roots);
+        // `usize::MAX` is the "no thread registration" sentinel; outside the
+        // runtime there is no collector to root the driver's queue for.
+        if self.root_slot != usize::MAX {
+            crate::heap::set_persistent_root(self.root_slot, roots);
+        }
         self.driver = Driver::with_roots(roots);
         self.current = NONE;
     }
@@ -371,10 +441,37 @@ fn drive_root(root: i64) -> bool {
             return true;
         }
         let Some(task) = with_loop(|state| state.driver.next_task()).flatten() else {
+            // No runnable fiber: run `call_later` callbacks whose deadline
+            // passed (a callback may wake a task), otherwise the loop is
+            // quiescent.
+            if drain_due_callbacks() {
+                continue;
+            }
             return fiber::is_done(root);
         };
         step_task(task);
     }
+}
+
+/// Runs the `call_later` callbacks whose deadlines passed, outside the
+/// thread-local loop borrow. Returns whether any callback ran.
+fn drain_due_callbacks() -> bool {
+    let pending =
+        with_loop(|state| std::mem::take(&mut state.driver.due_calls)).unwrap_or_default();
+    if pending.is_empty() {
+        return false;
+    }
+    for (callback, arguments) in pending {
+        // Both values stay reachable through the driver's root list until the
+        // loop resets, so no extra root is needed across the call.
+        crate::builtins::call(callback, arguments.len(), arguments.as_ptr());
+        if exc::pending() {
+            let raised = exc::pending_value();
+            let _ = exc::clear();
+            eprintln!("Exception in callback: {}", value::to_string(raised));
+        }
+    }
+    true
 }
 
 /// Every fiber scheduled on this loop that has not finished yet.
@@ -417,6 +514,9 @@ fn shutdown_leftovers(root: i64) {
             break;
         }
         let Some(task) = with_loop(|state| state.driver.next_task()).flatten() else {
+            if drain_due_callbacks() {
+                continue;
+            }
             break;
         };
         step_task(task);
@@ -446,6 +546,7 @@ fn run(args: &[i64]) -> i64 {
         state.current = NONE;
         state.driver.push_ready(value);
     });
+    publish_running_loop(ensure_running_loop_instance());
     let finished = drive_root(value);
     if !finished {
         with_loop(|state| {
@@ -453,6 +554,7 @@ fn run(args: &[i64]) -> i64 {
             state.current = NONE;
             state.reset_work();
         });
+        clear_running_loop();
         return exc::raise_with_message(RUNTIME_ERROR, "event loop has no runnable tasks");
     }
     // The root finished; cancel whatever it left behind before tearing down.
@@ -462,6 +564,7 @@ fn run(args: &[i64]) -> i64 {
         state.current = NONE;
         state.reset_work();
     });
+    clear_running_loop();
     // The driver queues were reset, so root the finished task while
     // `finish_value` possibly allocates the pending exception copy.
     let token = crate::heap::root_values(&[value]);
@@ -1257,6 +1360,411 @@ extern "C" fn runner_exit_entry(_argv: *const i64) -> i64 {
     value::FALSE
 }
 
+// -------------------------------------------------------------------------
+// Event-loop objects (asyncio.new_event_loop)
+// -------------------------------------------------------------------------
+
+/// Instance attribute marking a closed loop.
+const LOOP_CLOSED: &str = "_closed";
+/// Instance attribute holding the loop's exception handler (`None` default).
+const LOOP_EXCEPTION_HANDLER: &str = "_exception_handler";
+/// Registry key holding the loop whose `run_until_complete`/`run` is driving
+/// the thread (`None` when no loop is running).
+const RUNNING_LOOP_KEY: &str = "asyncio.running_loop";
+/// Registry key holding the current event loop installed by `set_event_loop`.
+const CURRENT_LOOP_KEY: &str = "asyncio.current_loop";
+
+/// The cached native `_Loop` class.
+fn loop_class() -> i64 {
+    let key = "asyncio.Loop";
+    if let Some(cached) = globals::registry_get(key) {
+        return cached;
+    }
+    let methods = vec![
+        native_method(
+            "run_until_complete",
+            "_asyncio_loop_run_until_complete",
+            loop_run_until_complete_entry,
+            vec![self_parameter(), positional_parameter("future")],
+        ),
+        native_method(
+            "create_task",
+            "_asyncio_loop_create_task",
+            loop_create_task_entry,
+            vec![self_parameter(), positional_parameter("coro")],
+        ),
+        native_method(
+            "call_later",
+            "_asyncio_loop_call_later",
+            loop_call_later_entry,
+            vec![
+                self_parameter(),
+                positional_parameter("delay"),
+                positional_parameter("callback"),
+                value::ParamMeta {
+                    name: "args".to_string(),
+                    kind: hydro_ir::ParamKind::VarArg,
+                    default: None,
+                },
+            ],
+        ),
+        native_method(
+            "close",
+            "_asyncio_loop_close",
+            loop_close_entry,
+            vec![self_parameter()],
+        ),
+        native_method(
+            "is_closed",
+            "_asyncio_loop_is_closed",
+            loop_is_closed_entry,
+            vec![self_parameter()],
+        ),
+        native_method(
+            "is_running",
+            "_asyncio_loop_is_running",
+            loop_is_running_entry,
+            vec![self_parameter()],
+        ),
+        native_method(
+            "set_exception_handler",
+            "_asyncio_loop_set_exception_handler",
+            loop_set_exception_handler_entry,
+            vec![self_parameter(), positional_parameter("handler")],
+        ),
+        native_method(
+            "get_exception_handler",
+            "_asyncio_loop_get_exception_handler",
+            loop_get_exception_handler_entry,
+            vec![self_parameter()],
+        ),
+        native_method(
+            "shutdown_asyncgens",
+            "_asyncio_loop_shutdown_asyncgens",
+            loop_shutdown_asyncgens_entry,
+            vec![self_parameter()],
+        ),
+    ];
+    let values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
+    let roots = crate::heap::root_values(&values);
+    let class = value::class_new_full("_Loop".to_string(), NONE, methods, Vec::new());
+    let class_roots = crate::heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(key, class);
+    crate::heap::release_roots(class_roots);
+    crate::heap::release_roots(roots);
+    class
+}
+
+/// `asyncio.new_event_loop()`: a handle on the thread's native loop.
+///
+/// The runtime has one loop per thread; a fresh handle drops pending work from
+/// a previous loop, mirroring the independent state a new CPython loop has.
+fn new_event_loop() -> i64 {
+    ensure_loop();
+    with_loop(|state| {
+        if !state.running {
+            state.reset_work();
+        }
+    });
+    let class = loop_class();
+    let roots = crate::heap::root_values(&[class]);
+    let instance = value::instance_new(class);
+    let instance_roots = crate::heap::root_values(&[instance]);
+    value::instance_setattr(instance, LOOP_CLOSED.to_string(), FALSE);
+    value::instance_setattr(instance, LOOP_EXCEPTION_HANDLER.to_string(), NONE);
+    crate::heap::release_roots(instance_roots);
+    crate::heap::release_roots(roots);
+    instance
+}
+
+/// Whether `value` is one of the native loop handles.
+fn is_loop(value: i64) -> bool {
+    value::instance_attr(value, LOOP_CLOSED).is_some()
+}
+
+fn loop_closed(instance: i64) -> bool {
+    value::instance_attr(instance, LOOP_CLOSED) == Some(TRUE)
+}
+
+fn running_loop_value() -> Option<i64> {
+    globals::registry_get(RUNNING_LOOP_KEY).filter(|&value| value != NONE)
+}
+
+fn current_loop_value() -> Option<i64> {
+    globals::registry_get(CURRENT_LOOP_KEY).filter(|&value| value != NONE)
+}
+
+fn publish_running_loop(loop_value: i64) {
+    globals::registry_set(RUNNING_LOOP_KEY, loop_value);
+}
+
+fn clear_running_loop() {
+    globals::registry_set(RUNNING_LOOP_KEY, NONE);
+}
+
+/// The loop object reported by `get_running_loop()` while the driver runs.
+fn ensure_running_loop_instance() -> i64 {
+    if let Some(loop_value) = running_loop_value() {
+        return loop_value;
+    }
+    // `loop_new_without_reset` would avoid dropping scheduled work; the
+    // running-loop handle must not disturb the driver it describes.
+    let class = loop_class();
+    let roots = crate::heap::root_values(&[class]);
+    let instance = value::instance_new(class);
+    let instance_roots = crate::heap::root_values(&[instance]);
+    value::instance_setattr(instance, LOOP_CLOSED.to_string(), FALSE);
+    value::instance_setattr(instance, LOOP_EXCEPTION_HANDLER.to_string(), NONE);
+    globals::registry_set(RUNNING_LOOP_KEY, instance);
+    crate::heap::release_roots(instance_roots);
+    crate::heap::release_roots(roots);
+    instance
+}
+
+/// `asyncio.set_event_loop(loop)`: installs the current loop handle.
+fn set_event_loop(args: &[i64]) -> i64 {
+    let loop_value = args[0];
+    if loop_value != NONE && !is_loop(loop_value) {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "loop must be an instance of AbstractEventLoop or None, not '{}'",
+                value::type_name(loop_value)
+            ),
+        );
+    }
+    globals::registry_set(CURRENT_LOOP_KEY, loop_value);
+    NONE
+}
+
+/// `asyncio.get_event_loop()`: the running loop, else the installed one.
+fn get_event_loop() -> i64 {
+    if let Some(loop_value) = running_loop_value() {
+        return loop_value;
+    }
+    if let Some(loop_value) = current_loop_value() {
+        return loop_value;
+    }
+    exc::raise_with_message(
+        RUNTIME_ERROR,
+        "There is no current event loop in thread 'MainThread'",
+    )
+}
+
+/// `asyncio.get_running_loop()`: the loop currently driving this thread.
+fn get_running_loop() -> i64 {
+    if let Some(loop_value) = running_loop_value() {
+        return loop_value;
+    }
+    if loop_running() {
+        return ensure_running_loop_instance();
+    }
+    exc::raise_with_message(RUNTIME_ERROR, "no running event loop")
+}
+
+/// `loop.run_until_complete(future)`: drives `future` to completion.
+///
+/// The coroutine (or a task already created on this loop) runs on the thread's
+/// native loop; tasks it schedules keep running after this call returns, like a
+/// CPython loop. A non-fiber value is already complete under Hydro's eager
+/// await model; it is returned unchanged after the loop runs every already
+/// runnable task and due `call_later` callback once.
+fn loop_run_until_complete(instance: i64, future: i64) -> i64 {
+    if loop_closed(instance) {
+        return exc::raise_with_message(RUNTIME_ERROR, "Event loop is closed");
+    }
+    if loop_running() {
+        return exc::raise_with_message(RUNTIME_ERROR, "This event loop is already running");
+    }
+    if !fiber::is_fiber(future) {
+        // The eager await model leaves nothing for this call to drive, but a
+        // queued task or an already-due `call_later` callback must still make
+        // progress exactly as it would during a CPython loop step.
+        ensure_loop();
+        publish_running_loop(instance);
+        with_loop(|state| {
+            state.running = true;
+            state.current = NONE;
+        });
+        loop {
+            let task = with_loop(|state| {
+                state.driver.expire_calls();
+                state.driver.next_ready()
+            })
+            .flatten();
+            match task {
+                Some(task) => step_task(task),
+                None => {
+                    if !drain_due_callbacks() {
+                        break;
+                    }
+                }
+            }
+        }
+        with_loop(|state| {
+            state.running = false;
+            state.current = NONE;
+        });
+        clear_running_loop();
+        return future;
+    }
+    if fiber::kind(future) != Some(FiberKind::Coroutine) {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "An asyncio.Future, a coroutine or an awaitable is required",
+        );
+    }
+    ensure_loop();
+    publish_running_loop(instance);
+    with_loop(|state| {
+        state.running = true;
+        state.current = NONE;
+        state.driver.push_ready(future);
+    });
+    let finished = drive_root(future);
+    with_loop(|state| {
+        state.running = false;
+        state.current = NONE;
+    });
+    clear_running_loop();
+    if !finished {
+        return exc::raise_with_message(
+            RUNTIME_ERROR,
+            "Event loop stopped before Future completed.",
+        );
+    }
+    let token = crate::heap::root_values(&[future]);
+    let result = fiber::finish_value(future);
+    crate::heap::release_roots(token);
+    result
+}
+
+/// `loop.create_task(coro)`: schedules a coroutine on this loop.
+///
+/// Unlike `asyncio.create_task`, a loop object accepts tasks while it is not
+/// running: they wait in the ready queue until the next
+/// `run_until_complete`/`run`.
+fn loop_create_task(instance: i64, coro: i64) -> i64 {
+    if loop_closed(instance) {
+        return exc::raise_with_message(RUNTIME_ERROR, "Event loop is closed");
+    }
+    if fiber::kind(coro) != Some(FiberKind::Coroutine) {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "a coroutine was expected, got something else",
+        );
+    }
+    ensure_loop();
+    let token = crate::heap::root_values(&[coro]);
+    fiber::mark_owned(coro);
+    with_loop(|state| state.driver.push_ready(coro));
+    crate::heap::release_roots(token);
+    coro
+}
+
+/// `loop.call_later(delay, callback, *args)`: runs `callback` after `delay`
+/// seconds of loop time.
+fn loop_call_later(instance: i64, delay: i64, callback: i64, extra: i64) -> i64 {
+    if loop_closed(instance) {
+        return exc::raise_with_message(RUNTIME_ERROR, "Event loop is closed");
+    }
+    let seconds = match crate::modules::number(delay) {
+        Ok(seconds) => seconds,
+        Err(err) => return err,
+    };
+    if crate::builtins::callable(callback) != TRUE {
+        return exc::raise_with_message(TYPE_ERROR, "callback must be a callable");
+    }
+    let arguments: Vec<i64> = value::as_list(extra)
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    let when = if seconds.is_finite() && seconds > 0.0 && seconds < u64::MAX as f64 {
+        Instant::now()
+            .checked_add(Duration::from_secs_f64(seconds))
+            .unwrap_or_else(Instant::now)
+    } else {
+        Instant::now()
+    };
+    ensure_loop();
+    with_loop(|state| state.driver.push_call(when, callback, &arguments));
+    NONE
+}
+
+fn loop_close(instance: i64) -> i64 {
+    if loop_running() {
+        return exc::raise_with_message(RUNTIME_ERROR, "Cannot close a running event loop");
+    }
+    if !loop_closed(instance) {
+        with_loop(|state| state.reset_work());
+        value::instance_setattr(instance, LOOP_CLOSED.to_string(), TRUE);
+    }
+    NONE
+}
+
+extern "C" fn loop_run_until_complete_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self, future]`.
+    let (instance, future) = unsafe { (*argv, *argv.add(1)) };
+    loop_run_until_complete(instance, future)
+}
+
+extern "C" fn loop_create_task_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self, coro]`.
+    let (instance, coro) = unsafe { (*argv, *argv.add(1)) };
+    loop_create_task(instance, coro)
+}
+
+extern "C" fn loop_call_later_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self, delay, callback, args]`.
+    let (instance, delay, callback, extra) =
+        unsafe { (*argv, *argv.add(1), *argv.add(2), *argv.add(3)) };
+    loop_call_later(instance, delay, callback, extra)
+}
+
+extern "C" fn loop_close_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    loop_close(unsafe { *argv })
+}
+
+extern "C" fn loop_is_closed_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    if loop_closed(unsafe { *argv }) {
+        TRUE
+    } else {
+        FALSE
+    }
+}
+
+extern "C" fn loop_is_running_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    let instance = unsafe { *argv };
+    if loop_running() && running_loop_value() == Some(instance) {
+        TRUE
+    } else {
+        FALSE
+    }
+}
+
+extern "C" fn loop_set_exception_handler_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self, handler]`.
+    let (instance, handler) = unsafe { (*argv, *argv.add(1)) };
+    value::instance_setattr(instance, LOOP_EXCEPTION_HANDLER.to_string(), handler);
+    NONE
+}
+
+extern "C" fn loop_get_exception_handler_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    value::instance_attr(unsafe { *argv }, LOOP_EXCEPTION_HANDLER).unwrap_or(NONE)
+}
+
+/// `loop.shutdown_asyncgens()`: the loop-level async-generator finalizer.
+///
+/// Hydro finalizes an async generator when its last reference dies (the
+/// fiber's own finalization), so there is no loop-held queue of scheduled
+/// finalizers to drain here; the already-complete work is `None`.
+extern "C" fn loop_shutdown_asyncgens_entry(_argv: *const i64) -> i64 {
+    NONE
+}
+
 /// `asyncio.staggered.staggered_race(coro_fns, delay)`.
 ///
 /// Starts each coroutine function in turn, returning `(winner_result,
@@ -1359,9 +1867,29 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "wait_for" => wait_for(args),
         "timeout" => timeout(args),
         "Runner" => runner_new(),
+        "new_event_loop" => new_event_loop(),
+        "set_event_loop" => set_event_loop(args),
+        "get_event_loop" => get_event_loop(),
+        "get_running_loop" => get_running_loop(),
         "staggered_race" => staggered_race(args),
         _ => missing_attribute(function),
     }
+}
+
+/// Module-aware dispatch for the `asyncio` tree.
+///
+/// `asyncio.events` owns the policy hook (`_set_event_loop_policy`); every
+/// other name belongs to the top-level `asyncio` surface.
+pub(crate) fn call_module(module: &str, function: &str, args: &[i64]) -> i64 {
+    if module == "asyncio.events" {
+        return match function {
+            // The runtime has no pluggable policy: clearing it is accepted and
+            // leaves the single native loop in place.
+            "_set_event_loop_policy" => NONE,
+            _ => super::missing_attribute(module, function),
+        };
+    }
+    call(function, args)
 }
 
 /// Materialises a constant of the nested `asyncio.coroutines` module.
@@ -1468,7 +1996,7 @@ fn getattr_module(module: &str, name: &str) -> Option<i64> {
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
-    call: Some(call),
+    call_module: Some(call_module),
     constant_module: Some(constant_module),
     getattr_module: Some(getattr_module),
     ..ModuleDef::EMPTY

@@ -107,7 +107,11 @@ pub(crate) fn parse_args(func_args: Vec<FunctionArgument>) -> Result<ArgumentLis
                 // Positional arguments mustn't follow keyword arguments.
                 if !keywords.is_empty() && !is_starred(&value) {
                     return Err(LexicalError {
-                        error: LexicalErrorType::PositionalArgumentError,
+                        error: if double_starred {
+                            LexicalErrorType::PositionalArgumentAfterUnpackedError
+                        } else {
+                            LexicalErrorType::PositionalArgumentError
+                        },
                         location: value.start(),
                     });
                 // Allow starred arguments after keyword arguments but

@@ -885,6 +885,113 @@ fn wrap_socket_reports_unsupported_and_missing_hostname() {
     let _ = method(socket, "close", &[]);
 }
 
+#[test]
+fn socket_exception_classes_follow_cpython_314() {
+    exc::init();
+    let os_error = exc::exception_class(OS_ERROR);
+    let timeout_class = exc::exception_class(TIMEOUT_ERROR);
+
+    // `socket.error` is the `OSError` class itself and `socket.timeout` is
+    // `TimeoutError` (CPython 3.10+); neither is a distinct subclass.
+    for module in ["socket", "_socket"] {
+        assert_eq!(class_value(module, "error"), Some(os_error), "{module}.error");
+        assert_eq!(
+            class_value(module, "timeout"),
+            Some(timeout_class),
+            "{module}.timeout"
+        );
+    }
+
+    // `gaierror`/`herror` are distinct direct `OSError` subclasses, cached so
+    // both module spellings return one class object.
+    let gaierror = class_value("socket", "gaierror").expect("socket.gaierror");
+    let herror = class_value("socket", "herror").expect("socket.herror");
+    assert_ne!(gaierror, os_error);
+    assert_ne!(herror, os_error);
+    assert_ne!(gaierror, herror);
+    for (name, class) in [("gaierror", gaierror), ("herror", herror)] {
+        assert_eq!(value::class_display_name(class), Some(name));
+        // `__base__` is the next entry after the class itself in its MRO.
+        assert_eq!(value::class_mro(class).get(1), Some(&os_error), "{name}");
+        assert_eq!(
+            value::exception_tag_of_derived_class(class),
+            Some(OS_ERROR),
+            "{name}"
+        );
+        let base = crate::methods::getattr(class, b"__base__".as_ptr(), "__base__".len());
+        assert_eq!(base, os_error, "{name}.__base__");
+        assert!(value::is_subclass_of(class, os_error), "{name}");
+        assert_eq!(class_value("_socket", name), Some(class), "_socket.{name}");
+    }
+
+    // The inherited `OSError` constructor parses `(errno, strerror)`, so
+    // resolver errors keep CPython's errno members and `str()`.
+    let message = value::str_alloc("Name or service not known".to_string());
+    let args = [encode_int(2), message];
+    let roots = heap::root_values(&args);
+    let instance = crate::builtins::call(gaierror, 2, args.as_ptr());
+    assert!(!exc::pending());
+    assert!(value::as_exc_instance(instance).is_some());
+    assert_eq!(value::type_class(instance), gaierror);
+    let errno = crate::methods::getattr(instance, b"errno".as_ptr(), "errno".len());
+    let strerror = crate::methods::getattr(instance, b"strerror".as_ptr(), "strerror".len());
+    assert_eq!(value::as_integer(errno), Some(2));
+    assert_eq!(value::as_str(strerror), Some("Name or service not known"));
+    assert_eq!(
+        value::to_string(instance),
+        "[Errno 2] Name or service not known"
+    );
+
+    // `raise gaierror(...)` is caught by `except gaierror`, the inherited
+    // `except OSError`/`except Exception` handlers, but not the sibling
+    // `herror` class.
+    let _ = exc::raise_value(instance);
+    let pending = exc::pending_value();
+    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+    assert_eq!(exc::matches_handler_value(pending, gaierror), 1);
+    assert_eq!(exc::matches_handler_value(pending, herror), 0);
+    assert_eq!(exc::matches_handler_value(pending, os_error), 1);
+    let exception = exc::exception_class(crate::exc::EXCEPTION);
+    assert_eq!(exc::matches_handler_value(pending, exception), 1);
+    exc::clear();
+    heap::release_roots(roots);
+
+    // `raise socket.herror` (the class itself) allocates the no-argument
+    // instance and keeps its class, so the OSError handlers still match.
+    let _ = exc::raise_value(herror);
+    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+    let pending = exc::pending_value();
+    assert_eq!(value::type_class(pending), herror);
+    assert_eq!(exc::matches_handler_value(pending, herror), 1);
+    assert_eq!(exc::matches_handler_value(pending, os_error), 1);
+    exc::clear();
+
+    // A `TimeoutError` instance keeps the alias class and is catchable both
+    // by its own name and by the inherited `OSError`.
+    let message = value::str_alloc("timed out".to_string());
+    let roots = heap::root_values(&[message]);
+    let instance = crate::builtins::call(timeout_class, 1, &message as *const i64);
+    assert!(!exc::pending());
+    assert_eq!(value::type_class(instance), timeout_class);
+    let _ = exc::raise_value(instance);
+    assert_eq!(exc::pending_tag(), TIMEOUT_ERROR as i64);
+    let pending = exc::pending_value();
+    assert_eq!(exc::matches_handler_value(pending, timeout_class), 1);
+    assert_eq!(exc::matches_handler_value(pending, os_error), 1);
+    exc::clear();
+    heap::release_roots(roots);
+
+    // A real socket timeout raises the same class the module exposes, so
+    // `except socket.timeout:` and `except OSError:` both catch it.
+    assert_eq!(timeout_error(), NONE);
+    assert_eq!(exc::pending_tag(), TIMEOUT_ERROR as i64);
+    let pending = exc::pending_value();
+    assert_eq!(value::to_string(pending), "timed out");
+    assert_eq!(exc::matches_handler_value(pending, timeout_class), 1);
+    assert_eq!(exc::matches_handler_value(pending, os_error), 1);
+    exc::clear();
+}
+
 #[cfg(unix)]
 #[test]
 fn cmsg_sizes_match_the_platform_macros() {

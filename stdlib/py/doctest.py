@@ -265,11 +265,10 @@ def _indent(s, indent=4):
     Add the given number of space characters to the beginning of
     every non-blank line in `s`, and return the result.
     """
-    # Prefix every non-blank line.  Hydro's `re` drops look-around
-    # assertions instead of evaluating them, so the `(?!$)` test is spelled
-    # as a split/join: it indents exactly the same lines while leaving the
-    # newlines themselves untouched.
-    return '\n'.join(indent*' ' + line if line else line
+    # Upstream spells this as ``re.sub('(?m)^(?!$)', indent*' ', s)``; this
+    # regex engine does not implement look-around, and dropping ``(?!$)``
+    # would indent blank lines too, so split and indent explicitly.
+    return '\n'.join((indent*' ' + line) if line else line
                      for line in s.split('\n'))
 
 def _exception_traceback(exc_info):
@@ -611,6 +610,100 @@ class DocTest:
 ## 3. DocTestParser
 ######################################################################
 
+class _ExampleBlock:
+    """One ``>>>`` example located by :func:`_example_blocks`.
+
+    It exposes the subset of the regular-expression match interface
+    ``DocTestParser.parse``/``_parse_example`` use: ``group`` for the
+    ``source``/``indent``/``want`` groups and ``start``/``end`` offsets into
+    the parsed string.
+    """
+
+    __slots__ = ('_start', '_end', '_source', '_indent', '_want')
+
+    def __init__(self, start, end, source, indent, want):
+        self._start = start
+        self._end = end
+        self._source = source
+        self._indent = indent
+        self._want = want
+
+    def start(self, group=None):
+        return self._start
+
+    def end(self):
+        return self._end
+
+    def group(self, name=None):
+        if name == 'source':
+            return self._source
+        if name == 'indent':
+            return self._indent
+        if name == 'want':
+            return self._want
+        raise IndexError(name)
+
+
+def _example_blocks(string):
+    """Yield the doctest examples in ``string`` as :class:`_ExampleBlock`.
+
+    This is the line-based equivalent of the upstream ``_EXAMPLE_RE``
+    ``finditer`` loop, written without look-around assertions: Hydro's regex
+    engine does not implement them, so the negative look-aheads that keep PS1
+    lines out of ``want`` were dropped and consecutive examples merged.  A
+    block starts at a PS1 line (optional spaces then ``>>>``), continues with
+    PS2 lines (optional spaces then ``...``), and its ``want`` is the run of
+    following non-blank lines that do not start a new PS1 line.
+    """
+
+    lines = string.splitlines(keepends=True)
+    offsets = []
+    position = 0
+    for line in lines:
+        offsets.append(position)
+        position += len(line)
+    blocks = []
+    index = 0
+    while index < len(lines):
+        body = lines[index][:-1] if lines[index].endswith('\n') else lines[index]
+        stripped = body.lstrip(' ')
+        if not stripped.startswith('>>>'):
+            index += 1
+            continue
+        indent = len(body) - len(stripped)
+        start = offsets[index]
+        source_parts = [body]
+        following = index + 1
+        while following < len(lines):
+            next_body = (lines[following][:-1]
+                         if lines[following].endswith('\n') else lines[following])
+            if next_body.lstrip(' ').startswith('...'):
+                source_parts.append(next_body)
+                following += 1
+            else:
+                break
+        source = '\n'.join(source_parts)
+        want_parts = []
+        cursor = following
+        while cursor < len(lines):
+            want_body = (lines[cursor][:-1]
+                         if lines[cursor].endswith('\n') else lines[cursor])
+            if not want_body.strip():
+                break
+            if want_body.lstrip(' ').startswith('>>>'):
+                break
+            want_parts.append(want_body)
+            cursor += 1
+        want = ''.join(part + '\n' for part in want_parts)
+        last_index = cursor - 1 if want_parts else following - 1
+        if last_index < index:
+            last_index = index
+        end = offsets[last_index] + len(lines[last_index])
+        blocks.append(_ExampleBlock(start, end, source, ' ' * indent, want))
+        index = last_index + 1
+    return blocks
+
+
 class DocTestParser:
     """
     A class used to parse strings containing doctest examples.
@@ -627,23 +720,10 @@ class DocTestParser:
             (?:\n           [ ]*  \.\.\. .*)*)  # PS2 lines
         \n?
         # Want consists of any non-blank lines that do not start with PS1.
-        # Hydro's `re` cannot evaluate look-around assertions; it drops them
-        # from the pattern when compiling, which would make this `want` group
-        # swallow every following PS1 line.  The two negative assertions
-        # CPython uses here ("not a blank line", "not a line starting with
-        # PS1") are therefore spelled out per line: anything that is not
-        # blank, except a line beginning with spaces followed by `>>>`.
-        # Lines beginning with `>` or `>>` are ordinary want lines, so each
-        # such prefix gets its own alternative.  `(?: \n | $ )` ends the
-        # line; the `$` arm only matters for a final line without a newline
-        # (the `\n` arm is tried first at every line ending).
-        (?P<want> (?:
-              [ ]* [^> \n] [^\n]* (?: \n | $ )  # first char isn't `>`
-            | [ ]* >      [^>\n] [^\n]* (?: \n | $ )  # `>` then a non-`>`
-            | [ ]* >               (?: \n | $ )       # `>` alone
-            | [ ]* >>     [^>\n] [^\n]* (?: \n | $ )  # `>>` then a non-`>`
-            | [ ]* >>              (?: \n | $ )       # `>>` alone
-          )*)
+        (?P<want> (?:(?![ ]*$)    # Not a blank line
+                     (?![ ]*>>>)  # Not a line starting with PS1
+                     .+$\n?       # But any other line
+                  )*)
         ''', re.MULTILINE | re.VERBOSE)
 
     # A regular expression for handling `want` strings that contain
@@ -669,11 +749,8 @@ class DocTestParser:
         """, re.VERBOSE | re.MULTILINE | re.DOTALL)
 
     # A callable returning a true value iff its argument is a blank line
-    # or contains a single comment.  Without `re.MULTILINE`, CPython's `$`
-    # also matches just before a final newline, while Hydro's `$` matches
-    # only at the very end of the string; the optional trailing newline
-    # (with `fullmatch`) covers that final newline.
-    _IS_BLANK_OR_COMMENT = re.compile(r'^[ ]*(#.*)?\n?').fullmatch
+    # or contains a single comment.
+    _IS_BLANK_OR_COMMENT = re.compile(r'^[ ]*(#.*)?$').match
 
     def parse(self, string, name='<string>'):
         """
@@ -692,7 +769,7 @@ class DocTestParser:
         output = []
         charno, lineno = 0, 0
         # Find all doctest examples in the string:
-        for m in self._EXAMPLE_RE.finditer(string):
+        for m in _example_blocks(string):
             # Add the pre-example text to `output`.
             output.append(string[charno:m.start()])
             # Update lineno (lines before this example)
@@ -821,10 +898,9 @@ class DocTestParser:
         return options
 
     # This regular expression finds the indentation of every non-blank
-    # line in a string.
-    # Consumes the line's first non-blank character as well; only the leading
-    # spaces (group 1) are used, and Hydro's `re` would drop the equivalent
-    # look-ahead.
+    # line in a string.  Upstream ends the pattern with ``(?=\S)``; this
+    # regex engine has no look-around, so the non-space character itself is
+    # matched and ignored (only group 1 is used).
     _INDENT_RE = re.compile(r'^([ ]*)\S', re.MULTILINE)
 
     def _min_indent(self, s):
@@ -1822,10 +1898,10 @@ class OutputChecker:
         # If <BLANKLINE>s are being used, then replace blank lines
         # with <BLANKLINE> in the actual output string.
         if not (optionflags & DONT_ACCEPT_BLANKLINE):
-            # Match the newline too and put it back: Hydro's `re` drops the
-            # look-ahead CPython uses, and selecting the same blank lines
-            # this way is identical.
-            got = re.sub('(?m)^[ ]*\n', BLANKLINE_MARKER + '\n', got)
+            # Mark blank lines in the actual output for display.  Upstream
+            # spells this as ``^[ ]*(?=\n)``; this regex engine does not
+            # implement look-around, so consume the newline and put it back.
+            got = re.sub(r'(?m)^[ ]*$\n', BLANKLINE_MARKER + '\n', got)
 
         # Check if we should use diff.
         if self._do_a_fancy_diff(want, got, optionflags):

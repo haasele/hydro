@@ -1888,7 +1888,11 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
             drop(pairs);
             return type_error(dict_key_unhashable_message(index));
         }
+        let builtins = crate::modules::testinternalcapi::is_builtins_namespace(obj);
         dict_insert_barrier(obj, &mut pairs, index, new_value);
+        if builtins {
+            crate::modules::testinternalcapi::note_rare_builtin_dict();
+        }
         return NONE;
     }
     if value::as_defaultdict(obj).is_some() {
@@ -1975,10 +1979,17 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
             drop(dict);
             return type_error(dict_key_unhashable_message(index));
         }
+        let builtins = crate::modules::testinternalcapi::is_builtins_namespace(obj);
         return match dict.remove(index) {
-            Some(_) => NONE,
-            // The guard must be released before the exception allocates; the
-            // KeyError keeps the key object itself, not its rendered repr.
+            Some(_) => {
+                if builtins {
+                    crate::modules::testinternalcapi::note_rare_builtin_dict();
+                }
+                NONE
+            }
+            // Python's `KeyError` message is the repr of the missing key; the
+            // payload also keeps the key object itself. The guard must be
+            // released before the exception allocates.
             None => {
                 drop(dict);
                 exc::raise_key_error(index)

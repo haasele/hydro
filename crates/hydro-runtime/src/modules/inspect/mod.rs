@@ -950,7 +950,22 @@ fn signature_class() -> i64 {
     let empty = empty_class();
     let mut roots = Roots::new();
     roots.keep(&[empty]);
-    let definitions: [MethodDefinition; 10] = [
+    let definitions: [MethodDefinition; 11] = [
+        (
+            "from_callable",
+            "Signature.from_callable",
+            vec![
+                param("cls", ParamKind::Positional, None),
+                param("obj", ParamKind::Positional, None),
+                param("follow_wrapped", ParamKind::KwOnly, Some(TRUE)),
+                param("globals", ParamKind::KwOnly, Some(NONE)),
+                param("locals", ParamKind::KwOnly, Some(NONE)),
+                param("eval_str", ParamKind::KwOnly, Some(FALSE)),
+                param("annotation_format", ParamKind::KwOnly, Some(NONE)),
+            ],
+            signature_from_callable_entry,
+            MethodKind::Classmethod,
+        ),
         (
             "__init__",
             "Signature.__init__",
@@ -1057,6 +1072,10 @@ fn signature_class() -> i64 {
     roots.keep(&method_values);
     let class = value::class_new_full("Signature".to_string(), NONE, methods, Vec::new());
     cache("inspect.Signature.class", class);
+    // CPython exposes the `_empty` marker on the class itself, so
+    // `Signature.empty` is the same object as `inspect.empty` (and as
+    // `Parameter.empty`). libclinic uses it as a dataclass field default.
+    value::class_set_attr(class, "empty".to_string(), empty);
     class
 }
 
@@ -1143,6 +1162,21 @@ extern "C" fn signature_init_entry(argv: *const i64) -> i64 {
     // SAFETY: three declared parameter slots.
     let args = unsafe { std::slice::from_raw_parts(argv, 3) };
     signature_init_impl(args)
+}
+
+/// `Signature.from_callable(obj, *, follow_wrapped=True, globals=None,
+/// locals=None, eval_str=False, annotation_format=Format.VALUE)`.
+///
+/// `follow_wrapped` is honoured; the annotation-evaluation parameters are
+/// accepted for signature compatibility and ignored, because Hydro builds
+/// signatures eagerly, like [`signature_of_callable`].
+extern "C" fn signature_from_callable_entry(argv: *const i64) -> i64 {
+    // SAFETY: the fixed-arity signature fills one slot per parameter, with
+    // the declared defaults for omitted keyword-only arguments.
+    let args = unsafe { std::slice::from_raw_parts(argv, 7) };
+    let obj = args[1];
+    let follow_wrapped = args[2] == NONE || value::truthy(args[2]);
+    signature_of_callable(obj, follow_wrapped)
 }
 
 fn signature_replace_impl(args: &[i64]) -> i64 {
@@ -2097,6 +2131,54 @@ fn is_async_generator_function(obj: i64) -> bool {
 
 fn fiber_kind_of(obj: i64) -> Option<crate::fiber::FiberKind> {
     value::as_fiber(obj).map(|fiber| fiber.kind)
+}
+
+/// `inspect.getgeneratorstate(generator)`.
+///
+/// The runtime's fiber record already distinguishes the four states, so a real
+/// generator is answered without materialising `gi_frame`. Generator-like
+/// wrappers (for example `types._GeneratorWrapper`, which `types.coroutine`
+/// returns for generators compiled outside the runtime) are handled through
+/// CPython 3.14's own attribute sequence: `gi_running`, then `gi_suspended`,
+/// then `gi_frame is None`. A value that is neither raises the same
+/// `AttributeError` CPython does for the first missing attribute.
+fn getgeneratorstate_impl(generator: i64) -> i64 {
+    if let Some(fiber) = value::as_fiber(generator) {
+        if fiber.kind == crate::fiber::FiberKind::Generator {
+            return text(if fiber.running {
+                "GEN_RUNNING"
+            } else if fiber.done {
+                "GEN_CLOSED"
+            } else if fiber.started {
+                "GEN_SUSPENDED"
+            } else {
+                "GEN_CREATED"
+            });
+        }
+    }
+    let running = methods::getattr(generator, b"gi_running".as_ptr(), "gi_running".len());
+    if exc::pending() {
+        return NONE;
+    }
+    if value::truthy(running) {
+        return text("GEN_RUNNING");
+    }
+    let suspended = methods::getattr(generator, b"gi_suspended".as_ptr(), "gi_suspended".len());
+    if exc::pending() {
+        return NONE;
+    }
+    if value::truthy(suspended) {
+        return text("GEN_SUSPENDED");
+    }
+    let frame = methods::getattr(generator, b"gi_frame".as_ptr(), "gi_frame".len());
+    if exc::pending() {
+        return NONE;
+    }
+    if frame == NONE {
+        text("GEN_CLOSED")
+    } else {
+        text("GEN_CREATED")
+    }
 }
 
 fn is_awaitable(obj: i64) -> bool {
@@ -3956,6 +4038,14 @@ pub(crate) fn constant(name: &str) -> i64 {
         "_VAR_POSITIONAL" => kind_member(VAR_POSITIONAL).unwrap_or(NONE),
         "_KEYWORD_ONLY" => kind_member(KEYWORD_ONLY).unwrap_or(NONE),
         "_VAR_KEYWORD" => kind_member(VAR_KEYWORD).unwrap_or(NONE),
+        // Generator state labels: CPython defines these in its Python
+        // `inspect.py`, which this native module shadows. `str`/`repr` of the
+        // plain strings already contain the label, matching the oracle.
+        "GEN_CREATED" => text("GEN_CREATED"),
+        "GEN_RUNNING" => text("GEN_RUNNING"),
+        "GEN_SUSPENDED" => text("GEN_SUSPENDED"),
+        "GEN_CLOSED" => text("GEN_CLOSED"),
+        "getgeneratorstate" => value::native_function_new("inspect", "getgeneratorstate", 1),
         _ => class_value("inspect", name).unwrap_or_else(|| {
             exc::raise_with_message(
                 ATTRIBUTE_ERROR,
@@ -3997,6 +4087,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             fiber_kind_of(args[0]) == Some(crate::fiber::FiberKind::AsyncGenerator),
         ),
         "isawaitable" => value::bool_value(is_awaitable(args[0])),
+        "getgeneratorstate" => getgeneratorstate_impl(args[0]),
         "istraceback" => istraceback_impl(args[0]),
         "ismethodwrapper" => ismethodwrapper_impl(args[0]),
         "getmro" => getmro_impl(args[0]),
@@ -4164,6 +4255,8 @@ const fn method_spec(name: &'static str, min: usize, max: usize) -> hydro_ir::st
 }
 
 static METHOD_SPECS: &[hydro_ir::stdlib::FunctionSpec] = &[
+    // `inspect.getgeneratorstate(gen)`: the return is one of the GEN_* labels.
+    method_spec("getgeneratorstate", 1, 1),
     method_spec("_ParameterKind.__str__", 1, 1),
     method_spec("_ParameterKind.__repr__", 1, 1),
     method_spec("_ParameterKind.__eq__", 2, 2),
@@ -4216,14 +4309,46 @@ pub(crate) fn function_spec(name: &str) -> Option<&'static hydro_ir::stdlib::Fun
     METHOD_SPECS.iter().find(|spec| spec.name == name)
 }
 
+/// Runtime-only attributes of `inspect`.
+///
+/// The shared dispatcher consults this hook before the static table, so the
+/// GEN_* labels and the native `getgeneratorstate` function it materialises
+/// are readable even though the central spec cannot express module constants
+/// added here.
+fn attribute(name: &str) -> Option<i64> {
+    match name {
+        "GEN_CREATED" | "GEN_RUNNING" | "GEN_SUSPENDED" | "GEN_CLOSED" => Some(text(name)),
+        "getgeneratorstate" => Some(value::native_function_new(
+            "inspect",
+            "getgeneratorstate",
+            1,
+        )),
+        _ => class_value("inspect", name),
+    }
+}
+
+/// Extra names `vars(inspect)` lists beyond the central spec: the generator
+/// state labels and their query live only in CPython's Python source, which
+/// this native module shadows.
+fn names() -> &'static [&'static str] {
+    &[
+        "GEN_CREATED",
+        "GEN_RUNNING",
+        "GEN_SUSPENDED",
+        "GEN_CLOSED",
+        "getgeneratorstate",
+    ]
+}
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     call_kw: Some(call_kw),
     constant: Some(|name| Some(constant(name))),
-    getattr: Some(|name| class_value("inspect", name)),
+    getattr: Some(attribute),
     function_spec: Some(function_spec),
+    names: Some(names),
     ..ModuleDef::EMPTY
 };
 

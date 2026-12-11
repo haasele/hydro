@@ -674,6 +674,8 @@ module sys
   fn setprofile min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn gettrace min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn getprofile min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn get_coroutine_origin_tracking_depth min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn set_coroutine_origin_tracking_depth min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn displayhook min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn call_tracing min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn remote_exec min=2 max=2 ret=None params=[] dynamic_keywords=false
@@ -683,6 +685,7 @@ module sys
   const argv ty=List
   const warnoptions ty=List
   const float_info ty=Any
+  const float_repr_style ty=Str
   const thread_info ty=Any
   const hash_info ty=Any
   const path_importer_cache ty=Dict
@@ -723,7 +726,6 @@ module sys
   const exec_prefix ty=Str
   const base_exec_prefix ty=Str
   const platlibdir ty=Str
-  const float_repr_style ty=Str
   const int_info ty=Any
   const dont_write_bytecode ty=Bool
   const pycache_prefix ty=Any
@@ -755,7 +757,7 @@ module builtins
   fn sum min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn enumerate min=1 max=2 ret=Any params=["iterable", "start"] dynamic_keywords=false
   fn zip min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
-  fn map min=2 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn map min=2 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
   fn filter min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn bytes min=0 max=3 ret=Bytes params=[] dynamic_keywords=false
   fn bytearray min=0 max=3 ret=Any params=[] dynamic_keywords=false
@@ -799,8 +801,9 @@ module builtins
   fn issubclass min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn open min=1 max=8 ret=Any params=["file", "mode", "buffering", "encoding", "errors", "newline", "closefd", "opener"] dynamic_keywords=false
   fn __object_new__ min=0 max=1 ret=Any params=[] dynamic_keywords=false
-  fn __object_init__ min=0 max=1 ret=None params=[] dynamic_keywords=false
+  fn __object_init__ min=0 max=18446744073709551615 ret=None params=[] dynamic_keywords=false
   fn __exception_init__ min=0 max=18446744073709551615 ret=None params=[] dynamic_keywords=false
+  fn __exception_new__ min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
   fn __object_str__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn __object_repr__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn __object_format__ min=1 max=2 ret=Str params=[] dynamic_keywords=false
@@ -826,7 +829,6 @@ module builtins
   const BrokenPipeError ty=Any
   const BufferError ty=Any
   const BytesWarning ty=Any
-  const CancelledError ty=Any
   const ChildProcessError ty=Any
   const ConnectionAbortedError ty=Any
   const ConnectionError ty=Any
@@ -866,11 +868,12 @@ module builtins
   const ReferenceError ty=Any
   const ResourceWarning ty=Any
   const RuntimeError ty=Any
+  const PythonFinalizationError ty=Any
   const RuntimeWarning ty=Any
-  const Skipped ty=Any
   const StopAsyncIteration ty=Any
   const StopIteration ty=Any
   const SyntaxError ty=Any
+  const _IncompleteInputError ty=Any
   const SyntaxWarning ty=Any
   const SystemError ty=Any
   const SystemExit ty=Any
@@ -885,7 +888,6 @@ module builtins
   const UserWarning ty=Any
   const ValueError ty=Any
   const Warning ty=Any
-  const XFailed ty=Any
   const ZeroDivisionError ty=Any
   const None ty=None
   const True ty=Bool
@@ -1879,6 +1881,9 @@ module argparse
   fn _ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn Action.__repr__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn handle.add_argument min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn handle.add_parser min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn handle.add_argument_group min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn handle.add_mutually_exclusive_group min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
   fn Namespace.__eq__ min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn Namespace.__ne__ min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn Namespace.__contains__ min=2 max=2 ret=Bool params=[] dynamic_keywords=false
@@ -2012,6 +2017,7 @@ module _weakref
   fn _weakref_proxy_eq min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn _weakref_proxy_ne min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn _weakref_proxy_repr min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn _weakref_proxy_iter min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _weakref_proxy_call min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
   const ref ty=Any
   const ReferenceType ty=Any
@@ -2525,6 +2531,10 @@ module asyncio
   fn gather min=0 max=18446744073709551615 ret=List params=[] dynamic_keywords=false
   fn create_task min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn current_task min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn new_event_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn set_event_loop min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn get_event_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn get_running_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn TaskGroup min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn Runner min=0 max=2 ret=Any params=["debug", "loop_factory"] dynamic_keywords=false
   fn wait_for min=2 max=2 ret=Any params=["aw", "timeout"] dynamic_keywords=false
@@ -2536,6 +2546,7 @@ module asyncio
 module asyncio.coroutines
   const _is_coroutine ty=Any
 module asyncio.events
+  fn _set_event_loop_policy min=1 max=1 ret=None params=[] dynamic_keywords=false
   const _event_loop_policy ty=Any
 module asyncio.staggered
   fn staggered_race min=2 max=3 ret=Any params=["coro_fns", "delay", "loop"] dynamic_keywords=false
@@ -2940,6 +2951,7 @@ module dataclasses
   const InitVar ty=Any
   const Field ty=Any
   const MISSING ty=Any
+  const KW_ONLY ty=Any
   const _HAS_DEFAULT_FACTORY ty=Any
 module datetime
   fn _datetime_now min=0 max=1 ret=Any params=[] dynamic_keywords=false
@@ -3020,6 +3032,7 @@ module contextlib
   fn _nullcontext_exit min=4 max=4 ret=Bool params=[] dynamic_keywords=false
   fn _contextmanager_call min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
   fn _contextmanager_decorate min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _contextmanager_init min=4 max=4 ret=None params=[] dynamic_keywords=false
   fn _contextmanager_enter min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _contextmanager_exit min=4 max=4 ret=Bool params=[] dynamic_keywords=false
   fn closing min=1 max=1 ret=Any params=[] dynamic_keywords=false
@@ -3285,6 +3298,7 @@ module inspect
   fn isbuiltin min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn isroutine min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn isgeneratorfunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn getgeneratorstate min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn iscoroutinefunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn markcoroutinefunction min=1 max=1 ret=Any params=["func"] dynamic_keywords=false
   fn isasyncgenfunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
@@ -3331,6 +3345,10 @@ module inspect
   fn getclosurevars min=1 max=1 ret=Any params=["func"] dynamic_keywords=false
   fn getmodulename min=1 max=1 ret=Any params=["path"] dynamic_keywords=false
   const _sentinel ty=Any
+  const GEN_CREATED ty=Str
+  const GEN_RUNNING ty=Str
+  const GEN_SUSPENDED ty=Str
+  const GEN_CLOSED ty=Str
   const empty ty=Any
   const _empty ty=Any
   const Signature ty=Any
@@ -5946,6 +5964,10 @@ module _asyncio
   fn gather min=0 max=18446744073709551615 ret=List params=[] dynamic_keywords=false
   fn create_task min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn current_task min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn new_event_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn set_event_loop min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn get_event_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn get_running_loop min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn TaskGroup min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn Runner min=0 max=2 ret=Any params=["debug", "loop_factory"] dynamic_keywords=false
   fn wait_for min=2 max=2 ret=Any params=["aw", "timeout"] dynamic_keywords=false
@@ -6241,8 +6263,25 @@ module _testinternalcapi
   fn DecodeLocaleEx min=1 max=3 ret=Str params=[] dynamic_keywords=false
   fn get_co_framesize min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn get_co_localskinds min=1 max=1 ret=Dict params=[] dynamic_keywords=false
+<<<<<<< HEAD
   fn get_getpath_codeobject min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn _PyTraceMalloc_GetTraceback min=2 max=2 ret=Any params=[] dynamic_keywords=false
+=======
+  fn new_instruction_sequence min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn compiler_codegen min=3 max=4 ret=Any params=[] dynamic_keywords=false
+  fn optimize_cfg min=3 max=3 ret=Any params=[] dynamic_keywords=false
+  fn assemble_code_object min=3 max=3 ret=Any params=[] dynamic_keywords=false
+  fn get_getpath_codeobject min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn code_returns_only_none min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn get_code_var_counts min=1 max=5 ret=Dict params=["code", "globalnames", "attrnames", "globalsns", "builtinsns"] dynamic_keywords=false
+  fn verify_stateless_code min=1 max=4 ret=None params=["code", "globalnames", "globalsns", "builtinsns"] dynamic_keywords=false
+  fn InstructionSequence.addop min=7 max=7 ret=None params=[] dynamic_keywords=false
+  fn InstructionSequence.new_label min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn InstructionSequence.use_label min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn InstructionSequence.add_nested min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn InstructionSequence.get_nested min=1 max=1 ret=List params=[] dynamic_keywords=false
+  fn InstructionSequence.get_instructions min=1 max=1 ret=List params=[] dynamic_keywords=false
+>>>>>>> main
   const SIZEOF_PYGC_HEAD ty=Int
   const SIZEOF_MANAGED_PRE_HEADER ty=Int
   const SIZEOF_PYOBJECT ty=Int
@@ -6948,8 +6987,37 @@ module _hydro_sidecar
   fn alive min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   const PROTOCOL_VERSION ty=Int
   const MAX_FRAME ty=Int
+<<<<<<< HEAD
 module _posixshmem
   fn shm_open min=2 max=4 ret=Int params=["path", "flags", "mode", "dir_fd"] dynamic_keywords=false
   fn shm_unlink min=1 max=2 ret=None params=["path", "dir_fd"] dynamic_keywords=false
+=======
+module _testcapi
+  fn config_get min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn pyobject_vectorcall min=3 max=3 ret=Any params=[] dynamic_keywords=false
+  fn remove_mem_hooks min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn set_nomemory min=1 max=2 ret=None params=[] dynamic_keywords=false
+  fn run_in_subinterp min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn awaitType.__init__ min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn awaitType.__await__ min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  const WITH_PYMALLOC ty=Bool
+  const WITH_MIMALLOC ty=Bool
+  const UCHAR_MAX ty=Int
+  const SHRT_MIN ty=Int
+  const SHRT_MAX ty=Int
+  const USHRT_MAX ty=Int
+  const INT_MIN ty=Int
+  const INT_MAX ty=Int
+  const UINT_MAX ty=Int
+  const LONG_MIN ty=Int
+  const LONG_MAX ty=Int
+  const ULONG_MAX ty=Int
+  const LLONG_MIN ty=Int
+  const LLONG_MAX ty=Int
+  const ULLONG_MAX ty=Int
+  const PY_SSIZE_T_MIN ty=Int
+  const PY_SSIZE_T_MAX ty=Int
+  const awaitType ty=Any
+>>>>>>> main
 module _posixsubprocess
   fn fork_exec min=0 max=18446744073709551615 ret=Int params=[] dynamic_keywords=false

@@ -82,13 +82,11 @@ const CLASSES: &[&str] = &[
     "ClassType",
     "CoroutineType",
     "EllipsisType",
-    "GeneratorType",
     "GetSetDescriptorType",
     "LambdaType",
     "MappingProxyType",
     "MemberDescriptorType",
     "NoneType",
-    "TracebackType",
 ];
 
 /// The `types` names whose module value is a callable *predicate* rather than a
@@ -120,17 +118,28 @@ pub(crate) fn constant(name: &str) -> i64 {
         // the `isinstance` route through `type_check_target`.
         "FunctionType" => function_type_class(),
         "UnionType" => union_type_class(),
+        // Generator instances report `type(gen) == types.GeneratorType`; both
+        // spellings resolve to the cached native class `type()` materialises
+        // for the `"generator"` runtime type. `isinstance(gen,
+        // types.GeneratorType)` then follows the same named-type check
+        // (`named_type_check`'s `"generator"` arm).
+        "GeneratorType" => value::native_class("generator"),
         "DynamicClassAttribute" => dynamic_class_attribute_class(),
         // The module value is the cached class (see [`class_value`]); the
         // constructor remains the module call handled by [`call`].
         "SimpleNamespace" => simple_namespace_class(),
+        // `types.MethodType(func, obj)`: a real `method` class whose instances
+        // bind `func` to `obj`. A tag-only class rejected every constructor
+        // argument, so no stdlib use of `MethodType` could build a callable.
+        "MethodType" => method_type_class(),
         // `types.ModuleType(name[, doc])`: a real class with a module-shaped
         // initialiser, so subclasses (`six._LazyModule`) can call
         // `super().__init__(name)`.
         "ModuleType" => module_type_class(),
-        // `types.MethodType` is CPython's `method` type: the class of the
-        // values the constructor below produces.
-        "MethodType" => method_type_class(),
+        // The real traceback class the runtime materialises, so
+        // `isinstance(e.__traceback__, types.TracebackType)` and
+        // `types.TracebackType(tb_next, frame, lasti, lineno)` both work.
+        "TracebackType" => exc::traceback_class(),
         "NoneType" => value::type_class(NONE),
         // `types.GenericAlias` is the class every parameterized alias is an
         // instance of; CPython serves it from the `typing` machinery.
@@ -205,6 +214,76 @@ fn module_type_init(args: &[i64]) -> i64 {
     value::instance_setattr(instance, "__spec__".to_string(), NONE);
     heap::release_roots(roots);
     NONE
+}
+
+/// Whether `v` is callable, including instances whose class defines
+/// `__call__` (CPython's `PyCallable_Check`).
+fn is_callable(v: i64) -> bool {
+    crate::builtins::callable(v) == value::TRUE
+        || value::as_instance(v)
+            .is_some_and(|instance| value::class_lookup(instance.class, "__call__").is_some())
+}
+
+/// `types.MethodType.__init__(self, function, instance)`.
+fn method_type_init_module(args: &[i64]) -> i64 {
+    let Some(&method) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "method() missing self");
+    };
+    let (Some(function), Some(instance)) = (args.get(1).copied(), args.get(2).copied()) else {
+        return exc::raise_with_message(TYPE_ERROR, "method() takes exactly 2 arguments");
+    };
+    if !is_callable(function) {
+        return exc::raise_with_message(TYPE_ERROR, "first argument must be callable");
+    }
+    // CPython's `method_new` rejects `None` as the instance; a `None` receiver
+    // would silently change the call signature of `func`.
+    if instance == NONE {
+        return exc::raise_with_message(TYPE_ERROR, "instance must not be None");
+    }
+    let roots = heap::root_values(&[function, instance]);
+    value::instance_setattr(method, "__func__".to_string(), function);
+    value::instance_setattr(method, "__self__".to_string(), instance);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// The callable/receiver pair stored on a `types.MethodType` instance.
+fn method_type_parts(method: i64) -> Result<(i64, i64), i64> {
+    let Some(function) = value::instance_attr(method, "__func__") else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            "'method' object has no attribute '__func__'",
+        ));
+    };
+    let Some(receiver) = value::instance_attr(method, "__self__") else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            "'method' object has no attribute '__self__'",
+        ));
+    };
+    Ok((function, receiver))
+}
+
+/// `method(instance, *args)`: calls the stored function with the receiver
+/// prepended, exactly like an attribute-bound method call.
+fn method_type_call_module(args: &[i64]) -> i64 {
+    let Some(&method) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "method() missing self");
+    };
+    let (function, receiver) = match method_type_parts(method) {
+        Ok(parts) => parts,
+        Err(raised) => return raised,
+    };
+    // The receiver/func live only in the instance attribute table; root the
+    // instance and both values while the call runs so a collection inside the
+    // callee cannot reclaim them.
+    let roots = heap::root_values(&[method, function, receiver]);
+    let mut call_args = Vec::with_capacity(args.len());
+    call_args.push(receiver);
+    call_args.extend_from_slice(&args[1..]);
+    let result = crate::builtins::call(function, call_args.len(), call_args.as_ptr());
+    heap::release_roots(roots);
+    result
 }
 
 /// `types.CellType([value])`: a cell object holding `value` (empty when
@@ -416,17 +495,6 @@ fn method_type_attribute_hook(
     value::function_set_signature(function, signature);
     value::function_set_full_entry(function, entry as *const () as usize);
     function
-}
-
-/// `types.MethodType(function, instance)` through the module-call path.
-///
-/// Routes through the class call so the constructor logic (validation and the
-/// metadata slots) lives in one place.
-fn method_type_new(args: &[i64]) -> i64 {
-    let function = args.first().copied().unwrap_or(NONE);
-    let instance = args.get(1).copied().unwrap_or(NONE);
-    let call_args = [function, instance];
-    crate::builtins::call(method_type_class(), call_args.len(), call_args.as_ptr())
 }
 
 /// Validates and stores the bound-method slots on `method`.
@@ -672,12 +740,26 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         }
         "prepare_class" => prepare_class(args),
         "CellType" => cell_type_new(args),
+        // Native members of the `method` class. Class instantiation reaches
+        // `__init__` through the keyword-capable native path, so both dispatch
+        // forms are wired.
+        "MethodType.__init__" => method_type_init_module(args),
+        "MethodType.__call__" => method_type_call_module(args),
+        // The class value is materialised through `constant`; a direct
+        // module-call spelling constructs one through the same class.
+        "MethodType" => {
+            let class = method_type_class();
+            crate::builtins::call(class, args.len(), args.as_ptr())
+        }
         // The mapping proxy is a read-only view; returning the mapping is
         // sufficient for the `tomllib` immutable-table construction.
         "MappingProxyType" => args.first().copied().unwrap_or(NONE),
         "ModuleType.__init__" => module_type_init(args),
-        // `types.MethodType(function, instance)`.
-        "MethodType" => method_type_new(args),
+        // Native members of the traceback class (see `exc::traceback_class`).
+        "TracebackType.__init__" => exc::traceback_init(args),
+        "TracebackType.__setattr__" => exc::traceback_setattr(args),
+        "TracebackType.__delattr__" => exc::traceback_delattr(args),
+        "TracebackType.__eq__" => exc::traceback_eq(args),
         // `types.FunctionType(code, globals, ...)`.
         "FunctionType" => function_type_new(args),
         // `types.UnionType[a, b, ...]` through the module-call path (the
@@ -1179,6 +1261,27 @@ fn resolve_bases(bases: i64) -> i64 {
 /// Keyword-aware `types` dispatch: `DynamicClassAttribute` accepts the four
 /// CPython parameter names.
 pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    // CPython's `method` constructor is positional-only. The generic native
+    // binder offers the declared parameter names, so refuse them here before
+    // any argument is consumed.
+    if function == "MethodType.__init__" {
+        if let Some((name, _)) = keywords.first() {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("method() got an unexpected keyword argument '{name}'"),
+            );
+        }
+        return method_type_init_module(args);
+    }
+    if function == "MethodType.__call__" {
+        if let Some((name, _)) = keywords.first() {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("method() got an unexpected keyword argument '{name}'"),
+            );
+        }
+        return method_type_call_module(args);
+    }
     if function == "new_class" {
         return new_class(args, keywords);
     }

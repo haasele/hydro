@@ -270,7 +270,15 @@ pub(crate) fn import_module(name_arg: i64, package_arg: i64) -> i64 {
     // (implicit when `_install` has not run) and program-defined finders at
     // their exact position.
     let path = importlib_util::parent_finder_path(&name);
-    if let Some(module) = importlib_util::meta_path_import(&name, path.as_deref()) {
+    let mut imported = importlib_util::meta_path_import(&name, path.as_deref());
+    // Hydro resolves a dotted name per search root (`docs/STDLIB.md`): when
+    // the parent package's own `__path__` does not hold the leaf, another
+    // root can, so retry without the parent finder path. PathFinder itself
+    // keeps CPython's strict `path` semantics.
+    if imported.is_none() && path.is_some() && !exc::pending() {
+        imported = importlib_util::meta_path_import(&name, None);
+    }
+    if let Some(module) = imported {
         if module != NONE {
             bind_child(&name, module);
         }
@@ -405,7 +413,7 @@ pub(crate) fn load_spec(name: &str, spec: i64) -> i64 {
 /// the remainder is appended as a dotted suffix. Absolute names pass through
 /// unchanged. A relative name without a package raises `TypeError`, and
 /// escaping the top-level package raises `ImportError`, matching CPython.
-fn resolve_relative(name: &str, package_arg: i64) -> Result<String, i64> {
+pub(crate) fn resolve_relative(name: &str, package_arg: i64) -> Result<String, i64> {
     if !name.starts_with('.') {
         return Ok(name.to_string());
     }

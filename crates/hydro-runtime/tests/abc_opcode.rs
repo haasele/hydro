@@ -357,8 +357,10 @@ fn abstract_methods_are_reported_through_the_metaclass() {
     assert_contains(abstracts, text("render"));
 
     // A concrete override clears the name; the property is computed from the
-    // live namespace and MRO.
-    let concrete = function(render_stub, 1, "render");
+    // live namespace and MRO. The override is a distinct function value (the
+    // ABI canonicalises functions with an identical wrapper and name, which
+    // would make it the same abstract function as the base).
+    let concrete = function(render_stub, 1, "concrete_render");
     let derived = class_multi_with_meta("Derived", &[base], NONE, &[("render", concrete, 0)], &[]);
     assert_eq!(hydro_len(getattr(derived, "__abstractmethods__")), int(0));
     assert_no_error();

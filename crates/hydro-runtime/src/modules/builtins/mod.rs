@@ -107,12 +107,34 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             let class = args.first().copied().unwrap_or_else(value::object_class);
             value::instance_new(class)
         }
-        "__object_init__" => NONE,
+        // `object.__init__`: extra arguments are rejected exactly when the
+        // receiver's type does not override `object.__new__` (CPython's
+        // `tp_new != object_new` test). The allocator of a class that does
+        // override it already consumed the arguments.
+        "__object_init__" => {
+            if let Some(&receiver) = args.first() {
+                if args.len() > 1
+                    && value::as_instance(receiver).is_some()
+                    && !value::class_has_custom_new(value::type_class(receiver))
+                {
+                    return type_error(
+                        "object.__init__() takes exactly one argument (the instance to initialize)",
+                    );
+                }
+            }
+            NONE
+        }
         "__exception_init__" => match args.split_first() {
             Some((receiver, rest)) => {
                 crate::exc::exception_method_call(*receiver, "__init__", rest).unwrap_or(NONE)
             }
             None => NONE,
+        },
+        // `BaseException.__new__(cls[, *args])`: the allocator a user
+        // exception subclass reaches through `super().__new__(...)`.
+        "__exception_new__" => match args.split_first() {
+            Some((class, rest)) => crate::exc::exception_new_from_class(*class, rest, &[]),
+            None => type_error("BaseException.__new__() takes at least 1 argument"),
         },
         "__object_str__" => core_builtins::call_builtin(Builtin::Str, args.len(), args.as_ptr()),
         "__object_repr__" => core_builtins::call_builtin(Builtin::Repr, args.len(), args.as_ptr()),
@@ -137,20 +159,24 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             };
             value::bool_value(equal)
         }
+        // CPython's `object.__ne__` slot negates the result of `left == right`
+        // (full rich dispatch) and reports `NotImplemented` when that
+        // comparison declines. A class that stores `__ne__ = object.__ne__`
+        // (for example `unittest.mock._Call`) therefore still compares through
+        // its own `__eq__`.
         "__object_ne__" => {
-            let equal = match (args.first(), args.get(1)) {
-                (Some(left), Some(right)) => {
-                    if value::scalar_payload(*left).is_some()
-                        || value::scalar_payload(*right).is_some()
-                    {
-                        container::equals(*left, *right)
-                    } else {
-                        left == right
-                    }
-                }
-                _ => false,
+            let (Some(left), Some(right)) = (args.first().copied(), args.get(1).copied()) else {
+                return NOT_IMPLEMENTED;
             };
-            value::bool_value(!equal)
+            if value::scalar_payload(left).is_some() || value::scalar_payload(right).is_some() {
+                return value::bool_value(!container::equals(left, right));
+            }
+            match ops::instance_comparison(ops::OP_EQ, left, right) {
+                Some(result) if result != NOT_IMPLEMENTED => {
+                    value::bool_value(!value::truthy(result))
+                }
+                _ => NOT_IMPLEMENTED,
+            }
         }
         "__object_hash__" => {
             // `object.__hash__` is the identity hash; routing through
@@ -247,6 +273,31 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 /// source, and `type(name, bases, namespace, **kwds)` forwards the class-header
 /// keywords to the metaclass resolved from the bases.
 pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    // `map(function, iterable, *iterables, strict=...)`: CPython 3.14's only
+    // keyword. The flag is any truthy object, like `zip(strict=...)`.
+    if function == "map" {
+        let mut strict = false;
+        let mut seen = false;
+        for (name, item) in keywords {
+            if name != "strict" {
+                return type_error(&format!(
+                    "map() got an unexpected keyword argument '{name}'"
+                ));
+            }
+            if seen {
+                return type_error("map() got multiple values for keyword argument 'strict'");
+            }
+            strict = value::truthy(*item);
+            seen = true;
+        }
+        if args.len() < 2 {
+            return type_error(&format!(
+                "map() takes at least 2 arguments ({} given)",
+                args.len()
+            ));
+        }
+        return core_builtins::map_many_strict(args[0], &args[1..], strict);
+    }
     if function == "dict" {
         if args.len() > 1 {
             return type_error(&format!(
@@ -298,7 +349,13 @@ pub(crate) fn constant(name: &str) -> i64 {
             }
             match exception_tag(name) {
                 Some(tag) => exc::exception_class(tag),
-                None => missing_attribute(name),
+                // CPython 3.14 additions without an `ExcKind` tag
+                // (`PythonFinalizationError`, `_IncompleteInputError`) are real
+                // subclasses of their tagged base, cached in the registry.
+                None => match exc::dynamic_exception_class(name) {
+                    Some(class) => class,
+                    None => missing_attribute(name),
+                },
             }
         }
     }
@@ -775,7 +832,6 @@ fn exception_tag(name: &str) -> Option<u32> {
         "BrokenPipeError" => exc::BROKEN_PIPE_ERROR,
         "BufferError" => exc::BUFFER_ERROR,
         "BytesWarning" => exc::BYTES_WARNING,
-        "CancelledError" => exc::CANCELLED_ERROR,
         "ChildProcessError" => exc::CHILD_PROCESS_ERROR,
         "ConnectionAbortedError" => exc::CONNECTION_ABORTED_ERROR,
         "ConnectionError" => exc::CONNECTION_ERROR,
@@ -836,9 +892,9 @@ fn exception_tag(name: &str) -> Option<u32> {
         "ValueError" => exc::VALUE_ERROR,
         "Warning" => exc::WARNING,
         "ZeroDivisionError" => exc::ZERO_DIVISION_ERROR,
-        // Runtime-internal exception tags that libraries probe by name.
-        "Skipped" => exc::SKIPPED,
-        "XFailed" => exc::XFAILED,
+        // Runtime-internal `CancelledError`/`Skipped`/`XFailed` keep their
+        // tags but are not builtins constants: `asyncio` exposes
+        // `CancelledError` and `unittest` exposes the other two.
         _ => return None,
     })
 }
@@ -892,9 +948,30 @@ fn id_value(v: i64) -> i64 {
 /// reflection table of builtin type methods.
 fn dir(args: &[i64]) -> i64 {
     if args.is_empty() {
-        return exc::raise_with_message(
-            NOT_IMPLEMENTED_ERROR,
-            "dir() without arguments is not supported: Hydro has no frame namespace",
+        // `dir()` is `sorted(locals())` of the calling frame; the runtime
+        // entry is reachable through a first-class value, so recover the
+        // innermost activation instead of the codegen-materialized statics.
+        let Some(frame) = crate::exc::frame_at(0) else {
+            return exc::raise_with_message(
+                NOT_IMPLEMENTED_ERROR,
+                "dir() without arguments is not supported: Hydro has no frame namespace",
+            );
+        };
+        let locals = crate::exc::frame_locals(&frame);
+        let mut names: Vec<&str> = value::as_dict(locals)
+            .map(|pairs| {
+                pairs
+                    .iter()
+                    .filter_map(|(name, _)| value::as_str(*name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort_unstable();
+        return value::list_new(
+            names
+                .into_iter()
+                .map(|name| value::str_alloc(name.to_string()))
+                .collect(),
         );
     }
     let object = args[0];
@@ -934,6 +1011,18 @@ fn dir(args: &[i64]) -> i64 {
                 )
             }
         }
+    } else if matches!(
+        value::type_name(object),
+        "NoneType" | "NotImplementedType"
+    ) {
+        // `None`/`NotImplemented` inherit the object protocol; `dir()` reports
+        // it (plus their own `__bool__`) instead of raising.
+        names.extend(
+            core_builtins::OBJECT_PROTOCOL_NAMES
+                .iter()
+                .map(|name| (*name).to_string()),
+        );
+        names.push("__bool__".to_string());
     } else {
         return exc::raise_with_message(
             NOT_IMPLEMENTED_ERROR,
@@ -979,17 +1068,27 @@ fn collect_class_names(class: i64, names: &mut Vec<String>) {
 /// raise `TypeError` like CPython's "argument must have `__dict__`" path.
 fn vars(args: &[i64]) -> i64 {
     if args.is_empty() {
-        return exc::raise_with_message(
-            NOT_IMPLEMENTED_ERROR,
-            "vars() without arguments is not supported: Hydro has no frame namespace",
-        );
+        // `vars()` without an argument is `locals()` of the calling frame.
+        return match crate::exc::frame_at(0) {
+            Some(frame) => crate::exc::frame_locals(&frame),
+            None => exc::raise_with_message(
+                NOT_IMPLEMENTED_ERROR,
+                "vars() without arguments is not supported: Hydro has no frame namespace",
+            ),
+        };
     }
     let object = args[0];
     let pairs: Vec<(String, i64)> = if value::as_instance(object).is_some() {
-        // Match `obj.__dict__`: `instance_dict` snapshots the attribute table.
-        let Some(mapping) = value::instance_dict(object) else {
-            return type_error("instance has no __dict__");
-        };
+        // `vars(obj)` reads `obj.__dict__`, so a class-level data descriptor
+        // named `__dict__` (a property) participates.
+        let mapping = crate::core::methods::getattr(object, b"__dict__".as_ptr(), 8);
+        if exc::pending() {
+            if exc::pending_tag() == exc::ATTRIBUTE_ERROR as i64 {
+                exc::clear();
+                return type_error("vars() argument must have __dict__ attribute");
+            }
+            return NONE;
+        }
         return mapping;
     } else if let Some(state) = value::as_class(object) {
         let mut pairs = Vec::with_capacity(state.methods.len() + state.attrs.len());
@@ -1023,15 +1122,113 @@ fn vars(args: &[i64]) -> i64 {
     namespace
 }
 
+/// Reads `name` from a globals mapping value without raising on a miss.
+///
+/// The runtime spells a module namespace as either a `dict` (`globals()` and
+/// the compiler's direct `__import__` lowering) or a namespace pair list
+/// (native module snapshots), so both are consulted.
+fn mapping_get(mapping: i64, name: &str) -> Option<i64> {
+    if let Some(entries) = value::as_dict(mapping) {
+        return entries
+            .iter()
+            .find_map(|(key, item)| (value::as_str(*key) == Some(name)).then_some(*item));
+    }
+    value::as_namespace(mapping)?
+        .iter()
+        .find_map(|(key, item)| (key.as_str() == name).then_some(*item))
+}
+
+/// Package context for a relative `__import__`, mirroring CPython's
+/// `_calc___package__`: the caller's `globals["__package__"]` wins, otherwise
+/// the innermost running frame's module supplies its package.
+///
+/// The frame fallback reads `__package__` from the module's global store and,
+/// when that is absent, treats a module carrying `__path__` as its own package
+/// and every other module as living in its parent package. `None` means no
+/// package could be determined.
+fn import_package(globals_arg: i64) -> Result<Option<String>, i64> {
+    if let Some(package) = mapping_get(globals_arg, "__package__") {
+        return match value::as_str(package) {
+            Some("") => Ok(None),
+            Some(name) => Ok(Some(name.to_string())),
+            None if package == NONE => Ok(None),
+            None => Err(exc::raise_with_message(
+                TYPE_ERROR,
+                "__package__ not set to a string",
+            )),
+        };
+    }
+    let Some(module) = (0..exc::frame_depth()).find_map(exc::frame_module_at) else {
+        return Ok(None);
+    };
+    if let Some(package) = globals::lookup(&module, "__package__") {
+        return match value::as_str(package) {
+            Some("") => Ok(None),
+            Some(name) => Ok(Some(name.to_string())),
+            None if package == NONE => Ok(None),
+            None => Err(exc::raise_with_message(
+                TYPE_ERROR,
+                "__package__ not set to a string",
+            )),
+        };
+    }
+    // A package's `__package__` is its own name; only packages carry
+    // `__path__`, so that read distinguishes them from plain modules.
+    if globals::lookup(&module, "__path__").is_some() {
+        return Ok(Some(module));
+    }
+    Ok(module.rsplit_once('.').map(|(parent, _)| parent.to_string()))
+}
+
+/// Imports an already-absolute `name` and applies CPython's `__import__`
+/// binding rule.
+///
+/// `fromlist` requests the submodule instead of its top-level package. Its
+/// truthiness follows Python's, so a list, tuple or string with any element
+/// selects the full dotted module and an empty one the top-level package.
+fn import_absolute(name: &str, name_value: i64, fromlist: i64) -> i64 {
+    let want_full = fromlist != NONE && value::truthy(fromlist);
+    if !want_full {
+        if let Some((top, _)) = name.split_once('.') {
+            if let Some(module) = modules::registry_lookup(top) {
+                // `import a.b` binds `a` but still imports and registers the
+                // `a.b` submodule in `sys.modules`, exactly like CPython.
+                if modules::registry_lookup(name).is_none() {
+                    modules::importlib::call("import_module", &[name_value]);
+                    if exc::pending() {
+                        return NONE;
+                    }
+                }
+                return module;
+            }
+        }
+    }
+    if let Some(module) = modules::registry_lookup(name) {
+        return module;
+    }
+    // Defer to the import machinery for the exact `ModuleNotFoundError`, then
+    // prefer the registered module value: `importlib.import_module` may build a
+    // temporary namespace object that does not answer `getattr`.
+    let imported = modules::importlib::call("import_module", &[name_value]);
+    if exc::pending() {
+        return NONE;
+    }
+    modules::registry_lookup(name).unwrap_or(imported)
+}
+
 /// `__import__(name, globals=None, locals=None, fromlist=(), level=0)`.
 ///
 /// The entry point for both call shapes: `builtins.__import__(...)` (through
 /// [`call`]), the compiler's direct `__import__` lowering and the runtime
 /// keyword binder all reach it with a positional five-slot vector. Missing
 /// optional slots are `None`, which is how the defaults (`globals=None`,
-/// `locals=None`, `fromlist=()`, `level=0`) are spelled. `globals` and
-/// `locals` are accepted for signature compatibility only; resolution never
-/// consults a caller frame.
+/// `locals=None`, `fromlist=()`, `level=0`) are spelled.
+///
+/// A positive `level` is a relative import: the package comes from the
+/// `globals` mapping's `__package__`, falling back to the innermost running
+/// frame's module. The name is resolved with
+/// `importlib._bootstrap._resolve_name`'s dot rules and then imported exactly
+/// like the equivalent absolute name.
 ///
 /// Resolution is registry-based, matching `importlib.import_module`: names the
 /// program cannot see statically still resolve to their already-loaded module
@@ -1052,49 +1249,61 @@ pub(crate) fn import_from_core(args: &[i64]) -> i64 {
             value::type_name(name_value)
         ));
     };
-    let name = name.to_string();
-    let level = args.get(4).copied().unwrap_or(NONE);
-    let relative = match value::as_integer(level) {
-        Some(level) => level != 0,
-        None => value::truthy(level),
+    let mut name = name.to_string();
+    let level_arg = args.get(4).copied().unwrap_or(NONE);
+    let level = match value::as_integer(level_arg) {
+        Some(level) => level,
+        None if value::truthy(level_arg) => {
+            return type_error(&format!(
+                "__import__() argument 5 must be int, not '{}'",
+                value::type_name(level_arg)
+            ));
+        }
+        None => 0,
     };
-    if relative {
-        return exc::raise_with_message(
-            IMPORT_ERROR,
-            "relative imports are not supported by Hydro",
-        );
+    if level < 0 {
+        return exc::raise_with_message(VALUE_ERROR, "level must be >= 0");
     }
-    // `fromlist` requests the submodule instead of its top-level package. Its
-    // truthiness follows Python's, so a list, tuple or string with any element
-    // selects the full dotted module and an empty one the top-level package.
-    let fromlist = args.get(3).copied().unwrap_or(NONE);
-    let want_full = fromlist != NONE && value::truthy(fromlist);
-    if !want_full {
-        if let Some((top, _)) = name.split_once('.') {
-            if let Some(module) = modules::registry_lookup(top) {
-                // `import a.b` binds `a` but still imports and registers the
-                // `a.b` submodule in `sys.modules`, exactly like CPython.
-                if modules::registry_lookup(&name).is_none() {
-                    modules::importlib::call("import_module", &[name_value]);
-                    if exc::pending() {
-                        return NONE;
-                    }
-                }
-                return module;
+    let mut name_value = name_value;
+    if level != 0 {
+        let package = match import_package(args.get(1).copied().unwrap_or(NONE)) {
+            Ok(Some(package)) => package,
+            Ok(None) => {
+                return exc::raise_with_message(
+                    IMPORT_ERROR,
+                    "attempted relative import with no known parent package",
+                );
             }
+            Err(raised) => return raised,
+        };
+        // `_resolve_name` strips `level - 1` components from the package, so a
+        // level beyond the package's depth escapes the top-level package.
+        // Bounding it here also keeps the synthesized dot prefix small.
+        let parts = package.split('.').filter(|part| !part.is_empty()).count();
+        let level = usize::try_from(level).unwrap_or(usize::MAX);
+        if level > parts {
+            return exc::raise_with_message(
+                IMPORT_ERROR,
+                "attempted relative import beyond top-level package",
+            );
+        }
+        let package_value = value::str_alloc(package);
+        let roots = crate::heap::root_values(&[package_value]);
+        let dotted = format!("{}{name}", ".".repeat(level));
+        let resolved = modules::importlib::resolve_relative(&dotted, package_value);
+        crate::heap::release_roots(roots);
+        match resolved {
+            Ok(resolved) => {
+                name = resolved;
+                name_value = value::str_alloc(name.clone());
+            }
+            Err(raised) => return raised,
         }
     }
-    if let Some(module) = modules::registry_lookup(&name) {
-        return module;
-    }
-    // Defer to the import machinery for the exact `ModuleNotFoundError`, then
-    // prefer the registered module value: `importlib.import_module` may build a
-    // temporary namespace object that does not answer `getattr`.
-    let imported = modules::importlib::call("import_module", &[name_value]);
-    if exc::pending() {
-        return NONE;
-    }
-    modules::registry_lookup(&name).unwrap_or(imported)
+    let roots = crate::heap::root_values(&[name_value]);
+    let result = import_absolute(&name, name_value, args.get(3).copied().unwrap_or(NONE));
+    crate::heap::release_roots(roots);
+    result
 }
 
 /// Entry points consumed by the shared dispatcher through the generated
@@ -1193,14 +1402,147 @@ fn attribute(name: &str) -> Option<i64> {
         "slice" => Some(core_builtins::slice_class()),
         "eval" => Some(value::builtin_function_new(Builtin::Eval)),
         "exec" => Some(value::builtin_function_new(Builtin::Exec)),
-        _ => None,
+        // Native exception slots installed on every exception class. Method
+        // binding resolves their `builtins` module spelling through this
+        // table, so `super().__new__(...)` and `__init__` stay callable.
+        "__exception_new__" => Some(value::native_function_new(
+            "builtins",
+            "__exception_new__",
+            usize::MAX,
+        )),
+        "__exception_init__" => Some(value::native_function_new(
+            "builtins",
+            "__exception_init__",
+            usize::MAX,
+        )),
+        // The CPython 3.14 exception additions are not in the central spec
+        // (no `ExcKind` tag); serve them as derived class values so
+        // `getattr(builtins, name)` and `dir(builtins)` observe them.
+        _ => exc::dynamic_exception_class(name),
     }
 }
 
 /// Extra names `vars(builtins)` lists beyond the central spec.
 fn names() -> &'static [&'static str] {
-    &["eval", "exec"]
+    &[
+        "eval",
+        "exec",
+        "PythonFinalizationError",
+        "_IncompleteInputError",
+    ]
 }
 
 #[cfg(test)]
 mod tests;
+
+/// `object.__init__` arity: extra arguments are tolerated only when the
+/// receiver's type overrides `object.__new__` (CPython's `tp_new != object_new`
+/// test), because that allocator already consumed them.
+#[cfg(test)]
+mod object_init_tests {
+    use super::*;
+
+    #[test]
+    fn object_init_rejects_extra_arguments_without_a_custom_new() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let class = value::class_new("Plain".to_string(), NONE, Vec::new());
+        let instance = value::instance_new(class);
+        let extra = value::encode_int(1).expect("representable");
+        assert_eq!(call("__object_init__", &[instance, extra]), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "object.__init__() takes exactly one argument (the instance to initialize)"
+        );
+
+        // A class that supplies its own allocator already consumed the extra
+        // arguments, so the inherited initializer accepts them.
+        exc::init();
+        let new = value::function_new(1, 1, "__new__".to_string());
+        let custom = value::class_new(
+            "Custom".to_string(),
+            NONE,
+            vec![("__new__".to_string(), new)],
+        );
+        let instance = value::instance_new(custom);
+        assert_eq!(call("__object_init__", &[instance, extra]), NONE);
+        assert!(!exc::pending(), "{}", value::to_string(exc::pending_value()));
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    fn string(text: &str) -> i64 {
+        value::str_from_bytes(text.as_bytes())
+    }
+
+    fn int(n: i64) -> i64 {
+        value::encode_int(n).expect("representable")
+    }
+
+    #[test]
+    fn relative_import_resolves_against_the_globals_package() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let globals = value::dict_new(vec![(string("__package__"), string("os"))]);
+        let args = [
+            string("path"),
+            globals,
+            NONE,
+            value::tuple_new(vec![string("path")]),
+            int(1),
+        ];
+        let module = import_from_core(&args);
+        assert!(
+            !exc::pending(),
+            "unexpected exception: {}",
+            value::to_string(exc::pending_value())
+        );
+        assert_eq!(
+            module,
+            modules::registry_lookup("os.path").expect("os.path is registered")
+        );
+    }
+
+    #[test]
+    fn relative_import_without_a_package_reports_cpython_message() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let args = [
+            string(".x"),
+            value::dict_new(Vec::new()),
+            NONE,
+            value::tuple_new(Vec::new()),
+            int(1),
+        ];
+        assert_eq!(import_from_core(&args), NONE);
+        assert_eq!(exc::pending_tag(), IMPORT_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "attempted relative import with no known parent package"
+        );
+    }
+
+    #[test]
+    fn relative_import_beyond_top_level_package_is_rejected() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let globals = value::dict_new(vec![(string("__package__"), string("os"))]);
+        let args = [
+            string("path"),
+            globals,
+            NONE,
+            value::tuple_new(vec![string("path")]),
+            int(2),
+        ];
+        assert_eq!(import_from_core(&args), NONE);
+        assert_eq!(exc::pending_tag(), IMPORT_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "attempted relative import beyond top-level package"
+        );
+    }
+}

@@ -381,11 +381,79 @@ fn type_union_error(a: i64, b: i64) -> i64 {
     )
 }
 
+/// Augmented assignment (`x op= y`): try the left operand's in-place dunder
+/// (`__iadd__`, `__isub__`, ...) and fall back to the ordinary binary operator
+/// when the method is missing or returns `NotImplemented`.
+///
+/// CPython's in-place protocol returns the method result verbatim when it is
+/// not `NotImplemented` (including `None`), and otherwise repeats the normal
+/// binary dispatch (`__add__`, `__radd__`, native concatenation, ...).
+pub(crate) fn inplace_binop(op: u32, a: i64, b: i64) -> i64 {
+    if let Some(name) = inplace_dunder_name(op) {
+        // A class that defines the in-place hook but stores a non-callable
+        // value (`__iadd__ = None`) blocks the inherited hook: CPython then
+        // attempts to call that value and raises `TypeError` instead of
+        // falling back to `__add__`.
+        if let Some(class) = value::instance_class_value(a) {
+            if let Some(entry) = value::class_lookup(class, name) {
+                if let Some(result) = instance_method_call(a, name, &[a, b]) {
+                    if exc::pending() || result != value::NOT_IMPLEMENTED {
+                        return result;
+                    }
+                } else if !exc::pending() {
+                    let display = match &entry {
+                        value::ClassEntry::Attr(entry) => value::type_name(*entry).to_string(),
+                        _ => "NoneType".to_string(),
+                    };
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("'{display}' object is not callable"),
+                    );
+                }
+            }
+        }
+    }
+    // `@=` falls back to the binary protocol (`__matmul__`/`__rmatmul__`),
+    // not a second `__imatmul__` attempt.
+    let fallback = if op == OP_MATMUL_INPLACE {
+        OP_MATMUL
+    } else {
+        op
+    };
+    binop(fallback, a, b)
+}
+
+/// In-place method name for a `hydro_binop` operator code.
+fn inplace_dunder_name(op: u32) -> Option<&'static str> {
+    Some(match op {
+        OP_ADD => "__iadd__",
+        OP_SUB => "__isub__",
+        OP_MUL => "__imul__",
+        OP_DIV => "__itruediv__",
+        OP_FLOOR_DIV => "__ifloordiv__",
+        OP_MOD => "__imod__",
+        OP_POW => "__ipow__",
+        OP_BIT_AND => "__iand__",
+        OP_BIT_OR => "__ior__",
+        OP_BIT_XOR => "__ixor__",
+        OP_SHL => "__ilshift__",
+        OP_SHR => "__irshift__",
+        OP_MATMUL_INPLACE => "__imatmul__",
+        _ => return None,
+    })
+}
+
 pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
     // `str % args` is Python's printf-style formatting, not a numeric
     // operation. The template is copied out before any allocation.
     if op == OP_MOD {
         if let Some(template) = value::as_str(a) {
+            // A `str` subclass may override `__mod__` (or supply `__rmod__`
+            // on the other operand); CPython dispatches the override before
+            // the native printf-style formatting.
+            if let Some(result) = instance_dunder_binop(a, b, "__mod__", "__rmod__") {
+                return result;
+            }
             let template = template.to_string();
             return match crate::format::percent_format(&template, b) {
                 Ok(text) => value::str_alloc(text),
@@ -912,20 +980,26 @@ pub(crate) fn instance_dunder_binop(a: i64, b: i64, op: &str, reflected: &str) -
 
 /// Calls a normal user instance method with already-evaluated arguments.
 pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> Option<i64> {
-    let state = value::as_instance(instance)?;
-    match value::class_lookup(state.class, name)? {
+    // Builtin-payload subclasses (`class S(str)`, `class L(list)`, user
+    // exception subclasses) carry their class on the object just like a plain
+    // heap instance, so operator dispatch must reach their overrides too.
+    let class = value::instance_class_value(instance)?;
+    match value::class_lookup(class, name)? {
         value::ClassEntry::Method(MethodKind::Normal, function) => {
-            // A class-body method with full signature metadata (for example
-            // `types.MethodType.__eq__`, whose body is a native full entry)
-            // must bind through the method binder; a plain positional call
-            // would dispatch the native name against the module spec instead.
+            // A native method with a declared signature and a full-argv entry
+            // (`TypeVar.__or__`, for one. A class-body method with full
+            // signature metadata, for example `types.MethodType.__eq__`, is
+            // the same shape) is bound by the same user-method binder as a
+            // generated method. Reaching it through `builtins::call` would
+            // dispatch by its module/name pair and require a module-level spec
+            // entry that operator-only slots do not have.
             if !value::function_signature(function).is_empty()
                 && value::function_full_entry(function) != 0
             {
                 let rest = args.get(1..).unwrap_or_default();
                 Some(crate::core::methods::call_user_method(
                     instance,
-                    state.class,
+                    class,
                     MethodKind::Normal,
                     function,
                     name,
@@ -947,7 +1021,7 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
                 let rest = args.get(1..).unwrap_or_default();
                 Some(crate::core::methods::call_user_method(
                     instance,
-                    state.class,
+                    class,
                     MethodKind::Normal,
                     entry,
                     name,
@@ -1055,6 +1129,15 @@ pub(crate) fn add(a: i64, b: i64) -> i64 {
             }
             _ => return overflow(),
         }
+    }
+    // PEP 750: `Template + Template` merges the touching literal parts and
+    // concatenates the interpolations; one template and one non-template is
+    // a `TypeError` with CPython's wording.
+    if let (Some(left), Some(right)) = (value::as_template(a), value::as_template(b)) {
+        return crate::core::template::concat(left, right);
+    }
+    if let Some(raised) = crate::core::template::concat_mismatch(a, b) {
+        return raised;
     }
     arithmetic_type_error("+", a, b)
 }
@@ -1353,7 +1436,7 @@ fn floor_div(a: i64, b: i64) -> i64 {
     match (value::num_of(a), value::num_of(b)) {
         (Some(Num::Int(p)), Some(Num::Int(q))) => {
             if q == 0 {
-                return zero_div("integer division or modulo by zero");
+                return zero_div("division by zero");
             }
             let (Some(quo), Some(rem)) = (p.checked_div(q), p.checked_rem(q)) else {
                 // `i64::MIN / -1` is the one truncated case that does not fit;
@@ -1374,7 +1457,7 @@ fn floor_div(a: i64, b: i64) -> i64 {
         (Some(x), Some(y)) => {
             let denom = to_f64(y);
             if denom == 0.0 {
-                return zero_div("integer division or modulo by zero");
+                return zero_div("division by zero");
             }
             value::float_new((to_f64(x) / denom).floor())
         }
@@ -1398,7 +1481,7 @@ fn modulo(a: i64, b: i64) -> i64 {
     match (value::num_of(a), value::num_of(b)) {
         (Some(Num::Int(p)), Some(Num::Int(q))) => {
             if q == 0 {
-                return zero_div("integer modulo by zero");
+                return zero_div("division by zero");
             }
             let Some(rem) = p.checked_rem(q) else {
                 // `i64::MIN % -1` is zero although the primitive overflows.
@@ -1417,7 +1500,7 @@ fn modulo(a: i64, b: i64) -> i64 {
         (Some(x), Some(y)) => {
             let denom = to_f64(y);
             if denom == 0.0 {
-                return zero_div("integer modulo by zero");
+                return zero_div("division by zero");
             }
             let mut rem = to_f64(x) % denom;
             if rem != 0.0 && ((rem < 0.0) != (denom < 0.0)) {
@@ -1641,7 +1724,7 @@ fn big_floor_div(a: i64, b: i64) -> i64 {
     match (big_operand(a), big_operand(b)) {
         (Some(BigOperand::Int(p)), Some(BigOperand::Int(q))) => {
             if q.sign() == Sign::NoSign {
-                return zero_div("integer division or modulo by zero");
+                return zero_div("division by zero");
             }
             let (quotient, _) = integer_floor_divmod(&p, &q);
             value::bigint_new(quotient)
@@ -1651,7 +1734,7 @@ fn big_floor_div(a: i64, b: i64) -> i64 {
                 return float_overflow();
             };
             if denominator == 0.0 {
-                return zero_div("integer division or modulo by zero");
+                return zero_div("division by zero");
             }
             let Some(numerator) = big_operand_to_f64(&x) else {
                 return float_overflow();
@@ -1666,7 +1749,7 @@ fn big_modulo(a: i64, b: i64) -> i64 {
     match (big_operand(a), big_operand(b)) {
         (Some(BigOperand::Int(p)), Some(BigOperand::Int(q))) => {
             if q.sign() == Sign::NoSign {
-                return zero_div("integer modulo by zero");
+                return zero_div("division by zero");
             }
             let (_, remainder) = integer_floor_divmod(&p, &q);
             value::bigint_new(remainder)
@@ -1676,7 +1759,7 @@ fn big_modulo(a: i64, b: i64) -> i64 {
                 return float_overflow();
             };
             if denominator == 0.0 {
-                return zero_div("integer modulo by zero");
+                return zero_div("division by zero");
             }
             let Some(numerator) = big_operand_to_f64(&x) else {
                 return float_overflow();
@@ -2650,11 +2733,11 @@ mod tests {
 
         exc::init();
         binop(OP_FLOOR_DIV, int(1), int(0));
-        assert_eq!(pending_message(), "integer division or modulo by zero");
+        assert_eq!(pending_message(), "division by zero");
 
         exc::init();
         binop(OP_MOD, int(1), int(0));
-        assert_eq!(pending_message(), "integer modulo by zero");
+        assert_eq!(pending_message(), "division by zero");
     }
 
     #[test]
@@ -3037,6 +3120,104 @@ mod tests {
         assert_eq!(binop(OP_EQ, derived_value, base_value), TRUE);
         // `Base() < Derived()` asks `Derived.__gt__` first.
         assert_eq!(binop(OP_LT, base_value, derived_value), TRUE);
+    }
+
+    /// The dynamic operators dispatch user dunders (`__mul__`, `__truediv__`,
+    /// `__floordiv__`, `__mod__`, `__pow__`, bitwise and shifts), not only
+    /// `+`/`-`/`@`.
+    #[test]
+    fn arithmetic_and_bitwise_dunders_dispatch() {
+        extern "C" fn return_first(argv: *const i64) -> i64 {
+            // SAFETY: the runtime passes a two-value argument vector.
+            unsafe { *argv }
+        }
+        exc::init();
+        let names = [
+            "__imul__",
+            "__mul__",
+            "__rmul__",
+            "__itruediv__",
+            "__truediv__",
+            "__rtruediv__",
+            "__ifloordiv__",
+            "__floordiv__",
+            "__rfloordiv__",
+            "__imod__",
+            "__mod__",
+            "__rmod__",
+            "__ipow__",
+            "__pow__",
+            "__rpow__",
+            "__iand__",
+            "__and__",
+            "__rand__",
+            "__ior__",
+            "__or__",
+            "__ror__",
+            "__ixor__",
+            "__xor__",
+            "__rxor__",
+            "__ilshift__",
+            "__lshift__",
+            "__rlshift__",
+            "__irshift__",
+            "__rshift__",
+            "__rrshift__",
+        ];
+        let methods: Vec<(String, i64)> = names
+            .iter()
+            .map(|name| (name.to_string(), method(return_first, name)))
+            .collect();
+        let class = value::class_new("Ops".to_string(), NONE, methods);
+        let instance = value::instance_new(class);
+        let one = int(1);
+
+        for op in [
+            OP_MUL,
+            OP_DIV,
+            OP_FLOOR_DIV,
+            OP_MOD,
+            OP_POW,
+            OP_BIT_AND,
+            OP_BIT_OR,
+            OP_BIT_XOR,
+            OP_SHL,
+            OP_SHR,
+        ] {
+            assert_eq!(binop(op, instance, one), instance, "binary op {op}");
+            assert_eq!(binop(op, one, instance), instance, "reflected op {op}");
+            assert_eq!(
+                inplace_binop(op, instance, one),
+                instance,
+                "in-place op {op}"
+            );
+            assert!(!exc::pending(), "{}", pending_message());
+        }
+    }
+
+    /// `__imul__` returning `NotImplemented` falls back to the binary
+    /// operator, exactly like CPython's in-place protocol.
+    #[test]
+    fn inplace_not_implemented_falls_back_to_binary() {
+        extern "C" fn not_implemented(_argv: *const i64) -> i64 {
+            value::NOT_IMPLEMENTED
+        }
+        extern "C" fn return_first(argv: *const i64) -> i64 {
+            // SAFETY: the runtime passes a two-value argument vector.
+            unsafe { *argv }
+        }
+        exc::init();
+        let class = value::class_new(
+            "Fallback".to_string(),
+            NONE,
+            vec![
+                ("__imul__".to_string(), method(not_implemented, "__imul__")),
+                ("__mul__".to_string(), method(return_first, "__mul__")),
+            ],
+        );
+        let instance = value::instance_new(class);
+        assert_eq!(inplace_binop(OP_MUL, instance, int(2)), instance);
+        assert!(!exc::pending(), "{}", pending_message());
     }
 
     /// `__eq__ = None` is still invoked by the slot wrapper, so the operator
@@ -3842,10 +4023,10 @@ mod tests {
 
         exc::init();
         assert_eq!(binop(OP_FLOOR_DIV, positive, int(0)), NONE);
-        assert_eq!(pending_message(), "integer division or modulo by zero");
+        assert_eq!(pending_message(), "division by zero");
         exc::init();
         assert_eq!(binop(OP_MOD, positive, int(0)), NONE);
-        assert_eq!(pending_message(), "integer modulo by zero");
+        assert_eq!(pending_message(), "division by zero");
     }
 
     #[test]

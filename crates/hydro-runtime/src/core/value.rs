@@ -235,7 +235,9 @@ pub(crate) struct HydroObj {
 /// next position to yield; it belongs to one `for` loop. A callable iterator
 /// (`iter(callable, sentinel)`) instead stores the `(callable, sentinel)`
 /// tuple in `target`, so the collector reaches both values through the normal
-/// iterator edge, and sets `from_callable`.
+/// iterator edge, and sets `from_callable`. A lazy `filter(predicate,
+/// iterable)` iterator stores `(predicate, source)` in `target` and sets
+/// `from_filter`; the source is itself an iterator.
 pub(crate) struct IterState {
     pub(crate) target: i64,
     /// Next position to yield. `u128` so a range iterator can be moved past
@@ -245,6 +247,8 @@ pub(crate) struct IterState {
     pub(crate) index: u128,
     /// True for `iter(callable, sentinel)`.
     pub(crate) from_callable: bool,
+    /// True for the lazy iterator returned by `filter`.
+    pub(crate) from_filter: bool,
     /// Set once a callable iterator produced the sentinel; later `next` calls
     /// report exhaustion without invoking the callable again.
     pub(crate) exhausted: bool,
@@ -413,6 +417,11 @@ pub(crate) struct FunctionMetadataState {
     /// Assigned `__annotations__`; absent because Hydro keeps no annotation
     /// payload on function values.
     pub(crate) annotations: Option<i64>,
+    /// Assigned `__kwdefaults__`; `None` means the slot was never written and
+    /// the signature's literal keyword-only defaults apply. `Some(NONE)` is a
+    /// written `None` (every keyword-only parameter is required), otherwise
+    /// the dictionary supplies defaults by parameter name.
+    pub(crate) kwdefaults: Option<i64>,
     /// The function's `__dict__`, [`NONE`] until the first attribute is
     /// stored. The dictionary is a live object, so `f.__dict__[...] = value`
     /// and `f.__dict__.update(...)` behave like CPython's function dictionary.
@@ -454,6 +463,7 @@ impl FunctionMetadata {
                 doc: None,
                 module: None,
                 annotations: None,
+                kwdefaults: None,
                 dict: NONE,
                 code: None,
                 type_params: None,
@@ -478,6 +488,7 @@ impl FunctionMetadata {
         Option<i64>,
         Option<i64>,
         Option<i64>,
+        Option<i64>,
         i64,
         Option<i64>,
         Option<i64>,
@@ -487,6 +498,7 @@ impl FunctionMetadata {
             state.doc,
             state.module,
             state.annotations,
+            state.kwdefaults,
             state.dict,
             state.name_value,
             state.qualname_value,
@@ -712,6 +724,11 @@ pub(crate) struct FunctionObj {
     /// [`FUNCTION_FLAG_VARARGS`] / [`FUNCTION_FLAG_DYNAMIC_DEFAULTS`] bits for
     /// a generated wrapper. Native and builtin bodies keep `0`.
     pub(crate) flags: u32,
+    /// Source line of the statement that created this value: the `def` line
+    /// for a generated wrapper, captured when its `def` statement ran. That is
+    /// CPython's `co_firstlineno` for [`Self::code`]. Native and derived
+    /// callables have no source position and keep `0`.
+    pub(crate) def_line: u32,
     /// User-visible positional parameter names of a generated wrapper.
     /// `functools.partial` uses them to bind keyword arguments by name; derived
     /// callables (native functions, getters, partials) have none.
@@ -6049,7 +6066,8 @@ const CO_ASYNC_GENERATOR: u32 = 0x0200;
 /// `co_varnames` lists parameter slots in CPython order (positionals,
 /// keyword-only parameters, `*args`, `**kwargs`). `co_nlocals` reports the
 /// number of parameter slots because the function value keeps no separate
-/// record of body locals.
+/// record of body locals. `co_firstlineno` is the definition line recorded
+/// when the value was created.
 pub(crate) fn function_code_state(function: i64) -> CodeState {
     let signature = function_signature(function);
     let params: Vec<&ParamMeta> = signature
@@ -6098,11 +6116,16 @@ pub(crate) fn function_code_state(function: i64) -> CodeState {
         (false, false) => 0,
     };
     let nlocals = varnames.len();
+    // The value records the line of the statement that created it, which is
+    // the `def` line for a generated wrapper; native and derived callables
+    // carry none, so their code objects report CPython's "unknown" 0 instead
+    // of an invented position.
+    let first_line = as_function(function).map_or(0, |func| func.def_line);
     CodeState {
         name: function_name(function),
         qualname: function_qualname(function),
         filename: "<hydro>".to_string(),
-        first_line: 0,
+        first_line,
         argcount,
         posonlyargcount,
         kwonlyargcount,
@@ -9614,11 +9637,25 @@ fn call_set_name(owner: i64, value: i64, name: &str) {
     // over the value's type (its MRO) and never through the instance
     // dictionary or an instance `__getattr__`. A descriptor class that only
     // defines `__getattr__` therefore has no `__set_name__`, exactly like
-    // CPython. Values with no instance class (native callables, builtin
-    // descriptors) keep the regular probe, which cannot consult an arbitrary
-    // `__getattr__` either.
-    let has_hook = match instance_class_value(value) {
-        Some(class) => class_lookup(class, "__set_name__").is_some(),
+    // CPython. Deciding the type first also keeps an ordinary value from
+    // generating (and tracing) a transient `AttributeError`. A class value is
+    // probed through its metaclass; opaque extension objects, whose type is
+    // only known to the extension, keep the raising probe.
+    let hook_possible = if let Some(class) = instance_class_value(value) {
+        Some(class_lookup(class, "__set_name__").is_some())
+    } else if as_class(value).is_some() {
+        let metaclass = class_metaclass(value);
+        Some(metaclass != NONE && class_lookup(metaclass, "__set_name__").is_some())
+    } else if as_ext_object(value).is_some() {
+        None
+    } else {
+        Some(false)
+    };
+    if hook_possible == Some(false) {
+        return;
+    }
+    let has_hook = match hook_possible {
+        Some(found) => found,
         None => {
             let probed = crate::core::methods::hasattr(value, b"__set_name__".as_ptr(), 12);
             if crate::exc::pending() {
@@ -10370,6 +10407,7 @@ pub(crate) fn iter_new(target: i64) -> i64 {
             target,
             index: 0,
             from_callable: false,
+            from_filter: false,
             exhausted: false,
             mutation_kind: 0,
             expected_len: 0,
@@ -10392,6 +10430,7 @@ pub(crate) fn iter_callable_new(callable: i64, sentinel: i64) -> i64 {
             target: pair,
             index: 0,
             from_callable: true,
+            from_filter: false,
             exhausted: false,
             mutation_kind: 0,
             expected_len: 0,
@@ -10596,6 +10635,13 @@ pub(crate) fn function_new(wrapper: usize, arity: usize, name: String) -> i64 {
 }
 
 /// Allocates a function value carrying the given generator/coroutine flags.
+///
+/// Generated code evaluates the value at the `def` statement, so the current
+/// source line is that definition's line; it is recorded as the code object's
+/// `co_firstlineno`. Separate evaluations allocate separate objects; their
+/// attribute and annotation storage is shared by generated wrapper entry (see
+/// [`shared_function_attr_dict`]), so `mock.patch.object`-style writes stay
+/// visible through every reference.
 pub(crate) fn function_new_with_flags(
     wrapper: usize,
     arity: usize,
@@ -10603,6 +10649,7 @@ pub(crate) fn function_new_with_flags(
     flags: u32,
 ) -> i64 {
     let metadata = FunctionMetadata::with_definition(&name);
+    let def_line = crate::exc::source_line();
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -10613,6 +10660,7 @@ pub(crate) fn function_new_with_flags(
             arity,
             name,
             flags,
+            def_line,
             full_entry: 0,
             signature: Vec::new(),
             metadata,
@@ -10622,6 +10670,9 @@ pub(crate) fn function_new_with_flags(
 }
 
 /// Allocates a closure value carrying the given generator/coroutine flags.
+///
+/// Like [`function_new_with_flags`], the `def` statement that created the
+/// closure is the current source line, which becomes `co_firstlineno`.
 pub(crate) fn closure_new_with_flags(
     wrapper: usize,
     arity: usize,
@@ -10629,6 +10680,7 @@ pub(crate) fn closure_new_with_flags(
     captures: Vec<i64>,
     flags: u32,
 ) -> i64 {
+    let def_line = crate::exc::source_line();
     let metadata = FunctionMetadata::with_definition(&name);
     alloc(
         KIND_FUNCTION,
@@ -10640,6 +10692,7 @@ pub(crate) fn closure_new_with_flags(
             arity,
             name,
             flags,
+            def_line,
             full_entry: 0,
             signature: Vec::new(),
             metadata,
@@ -10666,6 +10719,7 @@ pub(crate) fn native_function_new(module: &'static str, name: &'static str, arit
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -10740,6 +10794,7 @@ pub(crate) fn hna_function_new(
             flags: 0,
             full_entry: 0,
             signature,
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params,
         }),
@@ -10765,6 +10820,7 @@ pub(crate) fn builtin_function_new(builtin: hydro_ir::Builtin) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -10802,6 +10858,10 @@ pub(crate) fn host_function_new(
         .filter(|param| param.kind == ParamKind::Positional)
         .map(|param| param.name.clone())
         .collect();
+    // The interpreter publishes the statement's line before evaluating it, so
+    // a `def` reached here records the same definition line a compiled `def`
+    // does.
+    let def_line = crate::exc::source_line();
     let metadata = FunctionMetadata::with_definition(&name);
     alloc(
         KIND_FUNCTION,
@@ -10814,6 +10874,7 @@ pub(crate) fn host_function_new(
             // through the runtime binder for interpreter functions too.
             full_entry: 1,
             signature,
+            def_line,
             metadata,
             params: positional,
         }),
@@ -10863,6 +10924,7 @@ pub(crate) fn exec_function_new(
             // runtime binder before it consults the signature.
             full_entry: 0,
             signature,
+            def_line: 0,
             metadata,
             params,
         }),
@@ -10881,6 +10943,7 @@ pub(crate) fn attribute_getter_new(names: Vec<String>) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -10899,6 +10962,7 @@ pub(crate) fn item_getter_new(keys: Vec<i64>) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -10916,6 +10980,7 @@ pub(crate) fn method_caller_new(name: String) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -10984,6 +11049,7 @@ pub(crate) fn partial_new_with_keywords(
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -11282,6 +11348,10 @@ pub(crate) fn function_module(function: i64) -> Option<i64> {
     // helpers (for example `plistlib.ParserCreate`) from module APIs.
     match &func.body {
         FunctionBody::Native { module, .. } => Some(str_alloc((*module).to_string())),
+        // Compiler builtins (`enumerate`, `zip`, `map`, `property`, ...) are
+        // functions to Hydro but types to CPython; either way they are defined
+        // by the `builtins` module and report it as `__module__`.
+        FunctionBody::Builtin(_) => Some(str_alloc("builtins".to_string())),
         _ => None,
     }
 }
@@ -11289,6 +11359,108 @@ pub(crate) fn function_module(function: i64) -> Option<i64> {
 /// The assigned `__annotations__`, or `None` when the slot is absent.
 pub(crate) fn function_annotations(function: i64) -> Option<i64> {
     as_function(function).and_then(|func| func.metadata.lock().annotations)
+}
+
+/// `__annotations__` for attribute access: the assigned mapping, or the empty
+/// dictionary CPython creates lazily on the first read of a Python-level
+/// function's annotations.
+///
+/// The lazily created mapping is stored on the function, so repeated reads
+/// share one object (CPython 3.10+). Native functions, builtins and derived
+/// callables (`functools.partial`, operator helpers) have no annotation slot in
+/// CPython, so they report `None` and the caller keeps raising
+/// `AttributeError`.
+pub(crate) fn function_annotations_or_empty(function: i64) -> Option<i64> {
+    let func = as_function(function)?;
+    if let Some(annotations) = func.metadata.lock().annotations {
+        return Some(annotations);
+    }
+    if !matches!(
+        &func.body,
+        FunctionBody::Wrapper { .. } | FunctionBody::Host { .. } | FunctionBody::Exec { .. }
+    ) {
+        return None;
+    }
+    let annotations = dict_new(Vec::new());
+    let roots = crate::heap::root_values(std::slice::from_ref(&annotations));
+    func.metadata.lock().annotations = Some(annotations);
+    crate::heap::write_barrier_edge(function, annotations);
+    crate::heap::release_roots(roots);
+    Some(annotations)
+}
+
+/// `__closure__` of a function value: a tuple of the captured cells, or
+/// [`NONE`] when the callable captures nothing.
+///
+/// Generated wrappers and interpreter functions record their captured values
+/// on the body. A capture that is already a closure cell is reported as is; a
+/// plain captured value is wrapped in a fresh cell so the tuple keeps
+/// CPython's element shape (`func.__closure__[i].cell_contents`). Native
+/// functions, builtins and derived callables have no free variables and
+/// report `None`.
+pub(crate) fn function_closure(function: i64) -> i64 {
+    let Some(func) = as_function(function) else {
+        return NONE;
+    };
+    let captures = match &func.body {
+        FunctionBody::Wrapper { captures, .. } | FunctionBody::Host { captures, .. } => captures,
+        _ => return NONE,
+    };
+    if captures.is_empty() {
+        return NONE;
+    }
+    let mut cells = Vec::with_capacity(captures.len());
+    let mut roots = Vec::with_capacity(captures.len() + 1);
+    for &capture in captures {
+        let cell = if is_cell(capture) {
+            capture
+        } else {
+            cell_new(capture)
+        };
+        roots.push(crate::heap::root_values(std::slice::from_ref(&cell)));
+        cells.push(cell);
+    }
+    let tuple = tuple_new(cells);
+    roots.push(crate::heap::root_values(std::slice::from_ref(&tuple)));
+    for start in roots.into_iter().rev() {
+        crate::heap::release_roots(start);
+    }
+    tuple
+}
+
+/// The explicitly written `__kwdefaults__` slot, or `None` when the program
+/// never assigned it (the signature's literal defaults still apply).
+///
+/// A written `None` reports `Some(NONE)` and makes every keyword-only
+/// parameter required, exactly like CPython's function object.
+pub(crate) fn function_kwdefaults_slot(function: i64) -> Option<i64> {
+    as_function(function).and_then(|func| func.metadata.lock().kwdefaults)
+}
+
+/// The default a call must use for `param`, honoring an assigned
+/// `__kwdefaults__` snapshot from [`function_kwdefaults_slot`].
+///
+/// A keyword-only parameter takes its value from the dictionary when the name
+/// is present, becomes required when the name is absent (or the slot is
+/// `None`), and keeps the signature's literal default otherwise. Hidden
+/// parameters (whose names start with NUL) always keep their literal default,
+/// because no Python code can name them.
+pub(crate) fn default_for_param(
+    assigned_kwdefaults: Option<i64>,
+    param: &ParamMeta,
+) -> Option<i64> {
+    if param.kind != ParamKind::KwOnly || param.name.starts_with('\0') {
+        return param.default;
+    }
+    match assigned_kwdefaults {
+        None => param.default,
+        Some(NONE) => None,
+        Some(dictionary) => as_dict(dictionary).and_then(|pairs| {
+            pairs.iter().find_map(|(key, item)| {
+                (as_str(*key) == Some(param.name.as_str())).then_some(*item)
+            })
+        }),
+    }
 }
 
 /// `f.__annotations__`: create (and cache) the empty dictionary CPython
@@ -11774,6 +11946,9 @@ pub(crate) fn function_kwdefaults(function: i64) -> i64 {
 pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
     if defaults == NONE {
         function_clear_kwdefaults(function);
+        if let Some(func) = as_function(function) {
+            func.metadata.lock().kwdefaults = Some(NONE);
+        }
         return true;
     }
     let Some(pairs) = as_dict(defaults).map(|pairs| pairs.to_vec()) else {
@@ -11782,6 +11957,10 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
     let Some(func) = function_object_mut(function) else {
         return false;
     };
+    // The call binder reads the assigned mapping through the slot
+    // ([`function_kwdefaults_slot`]), so an explicitly written dictionary takes
+    // precedence over the signature's literal defaults.
+    func.metadata.lock().kwdefaults = Some(defaults);
     for param in &mut func.signature {
         if param.kind != ParamKind::KwOnly {
             continue;
@@ -11804,22 +11983,6 @@ pub(crate) fn function_clear_kwdefaults(function: i64) {
                 param.default = None;
             }
         }
-    }
-}
-
-/// `function.__closure__`: the closure cells as a tuple, or [`NONE`] for a
-/// function with no free variables.
-pub(crate) fn function_closure(function: i64) -> i64 {
-    let Some(func) = as_function(function) else {
-        return NONE;
-    };
-    match &func.body {
-        FunctionBody::Wrapper { captures, .. } | FunctionBody::Host { captures, .. }
-            if !captures.is_empty() =>
-        {
-            tuple_new(captures.clone())
-        }
-        _ => NONE,
     }
 }
 
@@ -12055,6 +12218,7 @@ pub(crate) fn function_from_code(code: i64, globals: i64, name: Option<String>) 
             flags,
             full_entry,
             signature,
+            def_line: 0,
             metadata: FunctionMetadata::new(),
             params,
         }),
@@ -12195,6 +12359,7 @@ pub(crate) fn bound_method_new(receiver: i64, method: String) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -12212,6 +12377,7 @@ pub(crate) fn context_function_new(manager: i64, function: i64) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -12230,6 +12396,7 @@ pub(crate) fn identity_function_new(name: &str) -> i64 {
             flags: 0,
             full_entry: 0,
             signature: Vec::new(),
+            def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
@@ -12272,7 +12439,12 @@ fn fiber_alloc(
     name: String,
     args: Vec<i64>,
 ) -> Option<i64> {
-    let state = crate::fiber::FiberState::new(kind, entry, name, args)?;
+    let mut state = crate::fiber::FiberState::new(kind, entry, name, args)?;
+    // Coroutine origin metadata is captured at creation time, before the body
+    // runs, exactly when CPython snapshots the creating frame chain.
+    if kind == crate::fiber::FiberKind::Coroutine {
+        state.origin = crate::core::trace::capture_coroutine_origin();
+    }
     Some(alloc(KIND_FIBER, ObjData::Fiber(state)))
 }
 
@@ -12893,6 +13065,24 @@ pub(crate) fn native_class(name: &str) -> i64 {
             Vec::new(),
             Vec::new(),
         )
+    } else if matches!(name, "generator" | "coroutine" | "async_generator") {
+        // `type(gen)`/`type(agen)` report real classes whose protocol methods
+        // are reachable both unbound (`type(it).__anext__(it)`) and through
+        // `types.GeneratorType`/`CoroutineType`/`AsyncGeneratorType`.
+        crate::core::methods::fiber_type_class(name)
+    } else if name == "Interpolation" {
+        // `type(t"...".interpolations[0])` is the class user code matches
+        // against. Positional class patterns need `__match_args__`, exactly
+        // like CPython's `_PyInterpolation_InitTypes`.
+        let class = class_new("Interpolation".to_string(), NONE, Vec::new());
+        let roots = crate::heap::root_values(&[class]);
+        let fields = ["value", "expression", "conversion", "format_spec"]
+            .into_iter()
+            .map(|field| str_alloc(field.to_string()))
+            .collect();
+        class_set_attr(class, "__match_args__".to_string(), tuple_new(fields));
+        crate::heap::release_roots(roots);
+        class
     } else if name == "property" {
         // `type(property(...))`, the base of `class P(property)` and the
         // `builtins.property` spelling share this class.
@@ -14512,6 +14702,19 @@ pub(crate) fn truthy(v: i64) -> bool {
         return v == TRUE || v == NOT_IMPLEMENTED;
     }
     if is_heap(v) {
+        // A class instance answers truthiness through user code (`__bool__`,
+        // then `__len__`), so resolve it before the immutable borrow of the
+        // heap object below is taken.
+        if let Some(class) = as_instance(v).map(|state| state.class) {
+            return instance_truthy(v, class);
+        }
+        // A user exception subclass carries an instance-like payload but is
+        // not a `KIND_INSTANCE`; its class may define `__bool__`/`__len__`
+        // (`class FalsyEG(ExceptionGroup)`), so resolve it before the borrow
+        // below for the same re-entrancy reason.
+        if let Some(state) = as_exc_instance(v) {
+            return instance_truthy(v, state.class);
+        }
         // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
         return match unsafe { as_obj(v) }.map(|o| o.data_ref()) {
             Some(ObjDataRef::Str(s)) => !s.is_empty(),
@@ -14540,11 +14743,11 @@ pub(crate) fn truthy(v: i64) -> bool {
             Some(ObjDataRef::DictView(state)) => as_dict(state.dict)
                 .map(|pairs| !pairs.is_empty())
                 .unwrap_or(false),
-            // `super` proxies, exception instances and descriptor values are
-            // always truthy.
-            Some(ObjDataRef::Super(_))
-            | Some(ObjDataRef::ExcInstance(_))
-            | Some(ObjDataRef::Descriptor(_)) => true,
+            // `super` proxies and descriptor values are always truthy.
+            Some(ObjDataRef::Super(_)) | Some(ObjDataRef::Descriptor(_)) => true,
+            // User exception subclass instances were resolved before the
+            // borrow (their class slots may run arbitrary Python code).
+            Some(ObjDataRef::ExcInstance(_)) => true,
             // Like CPython, a lock object is always truthy.
             Some(ObjDataRef::Lock(_)) => true,
             // Synchronisation objects are always truthy.
@@ -14572,19 +14775,9 @@ pub(crate) fn truthy(v: i64) -> bool {
             // `dict` subclass instance is truthy exactly when its mapping has
             // entries, like CPython.
             Some(ObjDataRef::Class(_)) => true,
-            Some(ObjDataRef::Instance(state)) => {
-                if let Some(payload) = scalar_payload(v) {
-                    truthy(payload)
-                } else if let Some(items) = container_payload(v).and_then(as_set) {
-                    // A set/frozenset (subclass) instance is truthy exactly
-                    // when it holds an element, like CPython.
-                    !items.is_empty()
-                } else if is_native_dict_subclass(state.class) {
-                    dict_instance_truthy(v, state.class)
-                } else {
-                    true
-                }
-            }
+            // Class instances were resolved before the borrow (their slots
+            // may run arbitrary Python code); this arm is unreachable.
+            Some(ObjDataRef::Instance(_)) => true,
             // Generator and coroutine objects are always truthy.
             Some(ObjDataRef::Fiber(_)) => true,
             // Function objects are always truthy.
@@ -14611,6 +14804,120 @@ pub(crate) fn truthy(v: i64) -> bool {
     }
     // Reserved tags are treated defensively as falsy.
     false
+}
+
+/// Truthiness of a class instance.
+///
+/// Native payloads keep their established rules first: a scalar subclass
+/// compares as the wrapped value, a set subclass by its element count, and a
+/// native `dict` subclass by its mapping length. Every other instance follows
+/// CPython's slot lookup: `type(obj).__bool__` decides when present, otherwise
+/// `type(obj).__len__ > 0`, otherwise the instance is truthy.
+fn instance_truthy(v: i64, class: i64) -> bool {
+    if let Some(payload) = scalar_payload(v) {
+        return truthy(payload);
+    }
+    if let Some(items) = container_payload(v).and_then(as_set) {
+        return !items.is_empty();
+    }
+    if is_native_dict_subclass(class) && !dict_subclass_overrides_truthiness(class) {
+        return dict_instance_truthy(v, class);
+    }
+    if let Some(entry) = class_lookup(class, "__bool__") {
+        if let Some(result) = call_instance_slot(v, entry) {
+            if crate::exc::pending() {
+                return false;
+            }
+            if result == TRUE {
+                return true;
+            }
+            if result == FALSE {
+                return false;
+            }
+            // `__bool__` is one of the slots CPython insists on a real bool from.
+            crate::exc::raise_with_message(
+                crate::exc::TYPE_ERROR,
+                &format!(
+                    "__bool__ should return bool, returned {}",
+                    type_name(result)
+                ),
+            );
+            return false;
+        }
+    }
+    if let Some(entry) = class_lookup(class, "__len__") {
+        if let Some(result) = call_instance_slot(v, entry) {
+            if crate::exc::pending() {
+                return false;
+            }
+            let Some(length) = as_integer(result) else {
+                crate::exc::raise_with_message(
+                    crate::exc::TYPE_ERROR,
+                    &format!(
+                        "'__len__' should return an integer, not {}",
+                        type_name(result)
+                    ),
+                );
+                return false;
+            };
+            if length < 0 {
+                crate::exc::raise_with_message(
+                    crate::exc::VALUE_ERROR,
+                    "__len__() should return >= 0",
+                );
+                return false;
+            }
+            return length > 0;
+        }
+    }
+    // A builtin-container subclass with no user `__bool__`/`__len__` answers
+    // through the base container's length (`class S(list); bool(S())` is
+    // False). The list base has no materialised `__len__` method, so the
+    // payload decides here.
+    if let Some(items) = container_payload_of(v, KIND_LIST).and_then(as_list) {
+        return !items.is_empty();
+    }
+    if let Some(items) = container_payload_of(v, KIND_TUPLE).and_then(as_tuple) {
+        return !items.is_empty();
+    }
+    true
+}
+
+/// Whether a native `dict` subclass replaces the mapping truthiness with its
+/// own `__bool__`/`__len__` slot.
+///
+/// The native `dict` methods keep the mapping rule; anything else is a user
+/// override and runs through the generic instance slot path.
+fn dict_subclass_overrides_truthiness(class: i64) -> bool {
+    if class_lookup(class, "__bool__").is_some() {
+        return true;
+    }
+    match class_lookup(class, "__len__") {
+        Some(ClassEntry::Method(_, function)) => !is_native_dict_method(function),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Runs a class-level `__bool__`/`__len__` entry with `instance` bound to the
+/// receiver, rooting the instance across the user call.
+///
+/// Only ordinary methods and plain function attributes are callable slots
+/// here; anything else keeps the "no slot" default rather than misbinding.
+fn call_instance_slot(instance: i64, entry: ClassEntry) -> Option<i64> {
+    let function = match entry {
+        ClassEntry::Method(MethodKind::Normal, function) => function,
+        // A non-callable attribute is still the slot's value in CPython, so
+        // report it and let the caller's return-type check raise.
+        ClassEntry::Attr(item) => item,
+        // staticmethod/classmethod/property slots bind differently; keep the
+        // slot "absent" instead of misbinding the receiver.
+        _ => return None,
+    };
+    let roots = crate::heap::root_values(std::slice::from_ref(&instance));
+    let result = call_instance_dunder(instance, function);
+    crate::heap::release_roots(roots);
+    Some(result)
 }
 
 /// Python truthiness for a value, consulting the instance protocol.
@@ -14851,10 +15158,12 @@ fn fiber_repr(state: &crate::fiber::FiberState) -> String {
         crate::fiber::FiberKind::Coroutine => ("coroutine", "<coroutine object>"),
         crate::fiber::FiberKind::AsyncGenerator => ("async_generator", "<async_generator object>"),
     };
+    // The address is fixed at `0x0` (like code/frame reprs in this runtime) so
+    // output stays deterministic; doctests match it after an ellipsis.
     if state.name.is_empty() {
-        fallback.to_string()
+        format!("{fallback} at 0x0")
     } else {
-        format!("<{} object {}>", kind, state.name)
+        format!("<{} object {} at 0x0>", kind, state.name)
     }
 }
 
@@ -14959,7 +15268,7 @@ pub(crate) fn to_string(v: i64) -> String {
                         Some(object) => crate::capi::object_str(
                             ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
                         ),
-                        None => state.data.msg.clone(),
+                        None => crate::exc::exception_message(&state.data),
                     }
                 }
                 ObjDataRef::Descriptor(state) => descriptor_repr(state),
@@ -14970,7 +15279,7 @@ pub(crate) fn to_string(v: i64) -> String {
                     Some(object) => crate::capi::object_str(
                         ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
                     ),
-                    None => e.msg.clone(),
+                    None => crate::exc::exception_message(e),
                 },
                 ObjDataRef::List(_)
                 | ObjDataRef::Dict(_)

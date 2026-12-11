@@ -614,6 +614,128 @@ fn io_open_keyword_binding_places_encoding_after_buffering() {
     assert!(message().contains("binary mode doesn't take an encoding argument"));
 }
 
+/// The `StringIO.truncate` method value and its siblings, as an unbound
+/// class-member function (the shape `doctest._SpoofOut` calls them through).
+fn string_io_member(name: &str) -> i64 {
+    match value::class_lookup(get("io", "StringIO"), name) {
+        Some(value::ClassEntry::Method(_, function))
+        | Some(value::ClassEntry::Attr(function)) => function,
+        None => panic!("missing StringIO.{name}"),
+    }
+}
+
+#[test]
+fn string_io_truncate_matches_cpython_semantics() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let stream = call("io", "StringIO", &[string("hello")]);
+    assert_eq!(as_int(method(stream, "seek", &[int(2)])), 2);
+    // No argument truncates to the current position and keeps it there.
+    assert_eq!(as_int(method(stream, "truncate", &[])), 2);
+    assert_eq!(value::as_str(method(stream, "getvalue", &[])), Some("he"));
+    assert_eq!(as_int(method(stream, "tell", &[])), 2);
+
+    // A size past the buffer is a no-op that returns the requested size;
+    // CPython does not extend the string or move the position.
+    assert_eq!(as_int(method(stream, "truncate", &[int(8)])), 8);
+    assert_eq!(value::as_str(method(stream, "getvalue", &[])), Some("he"));
+    assert_eq!(as_int(method(stream, "tell", &[])), 2);
+
+    // Shrinking below the position leaves `tell()` alone (CPython documents
+    // "the current file position is unchanged"); the next write pads the gap
+    // with NUL characters.
+    assert_eq!(as_int(method(stream, "seek", &[int(5)])), 5);
+    assert_eq!(as_int(method(stream, "truncate", &[int(1)])), 1);
+    assert_eq!(value::as_str(method(stream, "getvalue", &[])), Some("h"));
+    assert_eq!(as_int(method(stream, "tell", &[])), 5);
+    assert_eq!(as_int(method(stream, "write", &[string("Z")])), 1);
+    assert_eq!(
+        value::as_str(method(stream, "getvalue", &[])),
+        Some("h\u{0}\u{0}\u{0}\u{0}Z")
+    );
+    assert!(!exc::pending(), "{}", message());
+}
+
+#[test]
+fn string_io_truncate_rejects_bad_sizes_and_closed_streams() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let stream = call("io", "StringIO", &[string("abc")]);
+    assert_eq!(method(stream, "truncate", &[int(-1)]), NONE);
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    assert_eq!(message(), "Negative size value -1");
+
+    exc::init();
+    let stream = call("io", "StringIO", &[string("abc")]);
+    assert_eq!(method(stream, "truncate", &[string("x")]), NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert_eq!(message(), "argument should be integer or None, not 'str'");
+
+    exc::init();
+    let stream = call("io", "StringIO", &[string("abc")]);
+    method(stream, "close", &[]);
+    assert_eq!(method(stream, "truncate", &[]), NONE);
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    assert_eq!(message(), "I/O operation on closed file.");
+}
+
+#[test]
+fn string_io_members_work_unbound_for_a_spoofout_subclass() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let write = string_io_member("write");
+    let getvalue = string_io_member("getvalue");
+    let seek = string_io_member("seek");
+    let tell = string_io_member("tell");
+    let truncate = string_io_member("truncate");
+    let flush = string_io_member("flush");
+    let stream = call("io", "StringIO", &[]);
+
+    // `doctest._SpoofOut` calls the base implementations unbound, passing the
+    // subclass instance explicitly.
+    assert_eq!(as_int(call_value(write, &[stream, string("ab")])), 2);
+    assert_eq!(as_int(call_value(write, &[stream, string("cd")])), 2);
+    assert_eq!(call_value(flush, &[stream]), NONE);
+    assert_eq!(as_int(call_value(seek, &[stream, int(1)])), 1);
+    assert_eq!(as_int(call_value(truncate, &[stream])), 1);
+    assert_eq!(value::as_str(call_value(getvalue, &[stream])), Some("a"));
+    assert_eq!(as_int(call_value(tell, &[stream])), 1);
+
+    // `_SpoofOut.truncate(size)` seeks first, then truncates to the position;
+    // the doctest runner uses `truncate(0)` to clear captured output.
+    assert_eq!(as_int(call_value(seek, &[stream, int(0)])), 0);
+    assert_eq!(as_int(call_value(truncate, &[stream, int(0)])), 0);
+    assert_eq!(value::as_str(call_value(getvalue, &[stream])), Some(""));
+
+    // The remaining surface the subclass inherits.
+    assert_eq!(attribute(stream, "closed"), FALSE);
+    for name in ["readable", "writable", "seekable"] {
+        assert_eq!(call_value(string_io_member(name), &[stream]), TRUE, "{name}");
+    }
+    assert_eq!(
+        value::as_str(call_value(string_io_member("readline"), &[stream])),
+        Some("")
+    );
+    assert_eq!(
+        value::as_str(call_value(string_io_member("read"), &[stream])),
+        Some("")
+    );
+
+    // An actual subclass instance with no `__init__` (the shape of
+    // `doctest._SpoofOut`) resolves the inherited methods through its MRO and
+    // keeps the stream state on the instance.
+    let class = value::class_new("_SpoofOut".to_string(), get("io", "StringIO"), Vec::new());
+    let class_roots = crate::heap::root_values(&[class]);
+    let spoof = value::instance_new(class);
+    let spoof_roots = crate::heap::root_values(&[spoof]);
+    assert_eq!(as_int(call_value(write, &[spoof, string("xy\n")])), 3);
+    assert_eq!(as_int(method(spoof, "seek", &[int(0)])), 0);
+    assert_eq!(as_int(method(spoof, "truncate", &[int(1)])), 1);
+    assert_eq!(value::as_str(method(spoof, "getvalue", &[])), Some("x"));
+    assert!(!exc::pending(), "{}", message());
+    crate::heap::release_roots(spoof_roots);
+    crate::heap::release_roots(class_roots);
+}
 
 #[test]
 fn textio_writelines_consumes_user_iterables() {

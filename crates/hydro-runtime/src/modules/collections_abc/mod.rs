@@ -317,6 +317,39 @@ fn class_for(name: &str) -> i64 {
     class
 }
 
+/// Virtual-subclass edges CPython installs when `_collections_abc` is
+/// imported: the builtin sequence/mapping/set types are registered under the
+/// ABCs they structurally satisfy, so `isinstance([], Sequence)` and
+/// `isinstance({}, Mapping)` answer `True` without an explicit
+/// `MutableSequence.register(list)` by user code.
+///
+/// The cache key lives in the per-heap globals registry, so a new heap
+/// generation installs the edges again. The key is published before the
+/// registrations to keep a re-entrant `constant()` from repeating them.
+fn register_builtin_edges() {
+    const KEY: &str = "collections.abc.builtin_edges";
+    if globals::registry_get(KEY).is_some() {
+        return;
+    }
+    globals::registry_set(KEY, value::TRUE);
+    let edges: &[(&str, &[&str])] = &[
+        ("Sequence", &["tuple", "str", "range", "memoryview"]),
+        ("ByteString", &["bytes", "bytearray"]),
+        ("MutableSequence", &["list", "bytearray"]),
+        ("Mapping", &["dict"]),
+        ("MutableMapping", &["dict"]),
+        ("Set", &["set", "frozenset"]),
+        ("MutableSet", &["set"]),
+    ];
+    for &(abc_name, builtins) in edges {
+        let abc = class_for(abc_name);
+        for &builtin in builtins {
+            let class = value::native_class(builtin);
+            abc::register_from_method(&[abc, class]);
+        }
+    }
+}
+
 /// The method name (`(method, native body)`) pairs installed on `name`.
 fn mixin_methods(name: &str) -> &'static [(&'static str, &'static str)] {
     match name {
@@ -2146,6 +2179,7 @@ fn probe_init_set(args: &[i64]) -> i64 {
 /// Materialises a `collections.abc` / `_collections_abc` constant.
 pub(crate) fn constant(name: &str) -> i64 {
     if is_abc(name) {
+        register_builtin_edges();
         return class_for(name);
     }
     exc::raise_with_message(

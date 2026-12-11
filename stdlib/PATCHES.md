@@ -26,10 +26,13 @@ identical to the CPython 3.14.9 `LICENSE`.
 | `enum.py` | `EnumDict` is a composition-backed mapping instead of a `dict` subclass (Hydro cannot subclass native containers); `_is_descriptor` recognises Python functions and `staticmethod`/`classmethod`; member creation avoids unsupported `object.__new__` paths. | `Lib/enum.py` |
 | `hmac.py` | CPython-behaviour fix: one `_select_blocksize()` helper with the correct warning `stacklevel` for both `HMAC` and `digest()`, carrying the upstream 3.14.10 refactor. | `Lib/hmac.py` |
 | `http/cookiejar.py` | CPython-behaviour fix: reject cookies with a negative `version` attribute instead of silently skipping domain checks. | `Lib/http/cookiejar.py` |
-| `symtable.py` | Wrapper for Hydro's pure-Python `_symtable` scanner instead of the parser-backed builtin: plain identity-keyed memo cache and an explicit flag-name table. | `Lib/symtable.py` |
+| `doctest.py` | The example parser is a line-based equivalent of `_EXAMPLE_RE` without look-around assertions, and the other look-around-dependent regexes (`_indent`, `_INDENT_RE`, the blank-line marker in `OutputChecker.output_difference`) are rewritten without look-around: Hydro's regex engine does not implement look-around, so the stripped assertions merged consecutive examples and prefixed every reported output line with `<BLANKLINE>`. | `Lib/doctest.py` |
+| `traceback.py` | `_get_code_position()` tolerates Hydro's code objects: `co_positions()` is a plain sequence and may be empty, and `itertools.islice()` returns a sequence rather than an iterator, so a traceback carrying a non-negative `tb_lasti` reports unknown positions instead of raising. | `Lib/traceback.py` |
+| `test/support/__init__.py` | Imports in modules compiled at runtime (doctest examples, `exec()`) cannot call `float.__getformat__`, which Hydro only exposes through statically lowered attribute access, so `requires_IEEE_754` falls back to `sys.float_info`. Builtin and extension objects carry no docstrings while `check_impl_detail()` is false for non-CPython implementations, so `HAVE_DOCSTRINGS` also probes `print.__doc__`. | `Lib/test/support/__init__.py` |
+| `symtable.py` | Wrapper for Hydro's pure-Python `_symtable` scanner instead of the parser-backed builtin: a plain `(table.id, filename)`-keyed memo cache (object identity is not stable for every runtime), an explicit flag-name table, `Class.get_methods()` recognition of methods declared through a PEP 695 type-parameter scope, and a CLI that spells table types from the raw type constants and writes through `sys.stdout` so captured output works. | `Lib/symtable.py` |
 | `tracemalloc.py` | Object model without `__slots__`/`collections.abc.Sequence` inheritance (native-container and identity-`hash` limitations) over the Hydro `_tracemalloc` state shim; snapshots serialise via a plain mapping. | `Lib/tracemalloc.py` |
 | `turtle.py` | Hydro reimplementation of the public API; CPython's file generates source at import time and requires `tkinter`, which Hydro does not provide. | `Lib/turtle.py` |
-| `_symtable.py` | Hydro-only pure-Python source scanner producing the symbol-table hierarchy that `symtable` consumes. | none (CPython C extension) |
+| `_symtable.py` | Hydro-only pure-Python source scanner producing the complete symbol-table hierarchy that `symtable` consumes, including PEP 649 `__annotate__` blocks, PEP 695 type-parameter/type-alias/type-variable scopes, inlined list/set/dict comprehensions and their cells, PEP 263 decoding for bytes sources, and `SyntaxError`s carrying the compile filename and source position. | none (CPython C extension) |
 | `_tracemalloc.py` | Hydro-only pure-Python `_tracemalloc` state shim; the heap exposes no allocation hooks. | none (CPython C extension) |
 
 ## Notes
@@ -42,5 +45,7 @@ identical to the CPython 3.14.9 `LICENSE`.
   CPython-3.14-shaped.
 * `enum` works around native-container subclassing.
 * `hmac` and `http/cookiejar` carry CPython-behaviour fixes.
+* `doctest` replaces the look-around-dependent example regex with an equivalent line-based splitter and rewrites the remaining look-around regexes without look-around; the public `DocTestParser` API and output are unchanged.
+* `traceback` keeps CPython's position lookup and only degrades to unknown positions when a code object publishes none; it does not invent line or column data.
 * `_symtable.py` and `_tracemalloc.py` are Hydro-only shims with no upstream
   `Lib/` file.

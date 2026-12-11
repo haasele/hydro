@@ -650,6 +650,7 @@ fn contextlib_call(function: &str, args: &[i64]) -> i64 {
                 "_GeneratorContextManager.__call__() takes exactly 2 arguments",
             ),
         },
+        "_contextmanager_init" => contextmanager_init(args),
         "_contextmanager_enter" => contextmanager_enter(args[0]),
         "_contextmanager_exit" => contextmanager_exit(args[0], args[1], args[2], args[3]),
         "closing" => closing_new(args[0]),
@@ -1586,31 +1587,14 @@ fn contextlib_copy_function_metadata(source: i64, target: i64) {
 /// non-generator result is wrapped anyway; `__enter__` reports the `TypeError`
 /// at the point CPython does.
 fn contextmanager_wrap(function: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    // Keep the operands rooted for `_recreate_cm`'s stored copies while the
+    // manager class and instance below may allocate (and collect).
     let mut rooted: Vec<i64> = Vec::with_capacity(args.len() + keywords.len() + 1);
     rooted.push(function);
     rooted.extend_from_slice(args);
     rooted.extend(keywords.iter().map(|(_, value)| *value));
     let roots = heap::root_values(&rooted);
-    // Route through the keyword binder even without keywords: a generated
-    // generator function stores its parameter metadata on the value, and the
-    // binder validates the arguments at call time (CPython raises `TypeError`
-    // for a bad `woohoo()` call, not at the first `next()`).
-    let generator = if keywords.is_empty() {
-        crate::core::builtins::call_kw(function, args.len(), args.as_ptr(), 0, std::ptr::null())
-    } else {
-        let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
-        for (name, value) in keywords {
-            pairs.push(value::str_alloc(name.clone()));
-            pairs.push(*value);
-        }
-        crate::core::builtins::call_kw(
-            function,
-            args.len(),
-            args.as_ptr(),
-            keywords.len(),
-            pairs.as_ptr(),
-        )
-    };
+    let generator = contextmanager_invoke(function, args, keywords);
     if exc::pending() {
         heap::release_roots(roots);
         return NONE;
@@ -1646,6 +1630,127 @@ fn contextmanager_wrap(function: i64, args: &[i64], keywords: &[(String, i64)]) 
     heap::release_roots(generator_roots);
     heap::release_roots(roots);
     manager
+}
+
+/// Calls the decorated function with the stored operands, expanding `args`
+/// positionally and `keywords` by name (`func(*args, **keywords)`).
+///
+/// The call is routed through the keyword binder even without keywords: a
+/// generated generator function stores its parameter metadata on the value,
+/// and the binder validates the arguments at call time (CPython raises
+/// `TypeError` for a bad `woohoo()` call, not at the first `next()`).
+fn contextmanager_invoke(function: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    let mut rooted: Vec<i64> = Vec::with_capacity(args.len() + keywords.len() + 1);
+    rooted.push(function);
+    rooted.extend_from_slice(args);
+    rooted.extend(keywords.iter().map(|(_, value)| *value));
+    let roots = heap::root_values(&rooted);
+    let result = if keywords.is_empty() {
+        crate::core::builtins::call_kw(function, args.len(), args.as_ptr(), 0, std::ptr::null())
+    } else {
+        let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
+        for (name, value) in keywords {
+            pairs.push(value::str_alloc(name.clone()));
+            pairs.push(*value);
+        }
+        crate::core::builtins::call_kw(
+            function,
+            args.len(),
+            args.as_ptr(),
+            keywords.len(),
+            pairs.as_ptr(),
+        )
+    };
+    heap::release_roots(roots);
+    result
+}
+
+/// `_GeneratorContextManager.__init__(func, args, kwds)`.
+///
+/// CPython's `_GeneratorContextManagerBase.__init__` keeps the call operands
+/// for `_recreate_cm`, and `_GeneratorContextManager.__init__` calls
+/// `func(*args, **kwds)` and stores the generator it returns. Registering the
+/// body as the class's `__init__` lets a user subclass
+/// `class Mock(_GeneratorContextManager): def __init__(self, *args):
+/// super().__init__(*args)` reach it.
+fn contextmanager_init(args: &[i64]) -> i64 {
+    let [manager, function, call_args, call_kwds] = args else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "_GeneratorContextManager.__init__() takes exactly 4 arguments",
+        );
+    };
+    let (manager, function, call_args, call_kwds) = (*manager, *function, *call_args, *call_kwds);
+    if !value::truthy(crate::core::builtins::callable(function)) {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "_GeneratorContextManager.__init__() argument 'func' must be callable, not '{}'",
+                value::type_name(function)
+            ),
+        );
+    }
+    let Some(positional) = value::as_tuple(call_args) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "_GeneratorContextManager.__init__() argument 'args' must be a tuple, not '{}'",
+                value::type_name(call_args)
+            ),
+        );
+    };
+    let positional = positional.to_vec();
+    let Some(mapping) = value::as_dict(call_kwds) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "_GeneratorContextManager.__init__() argument 'kwds' must be a dict, not '{}'",
+                value::type_name(call_kwds)
+            ),
+        );
+    };
+    let mut keywords: Vec<(String, i64)> = Vec::with_capacity(mapping.len());
+    for (name, item) in mapping {
+        let Some(name) = value::as_str(*name) else {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                "_GeneratorContextManager.__init__() keyword names must be strings",
+            );
+        };
+        keywords.push((name.to_string(), *item));
+    }
+    let mut rooted = Vec::with_capacity(4 + positional.len() + keywords.len());
+    rooted.extend([manager, function, call_args, call_kwds]);
+    rooted.extend_from_slice(&positional);
+    rooted.extend(keywords.iter().map(|(_, value)| *value));
+    let roots = heap::root_values(&rooted);
+    let generator = contextmanager_invoke(function, &positional, &keywords);
+    if exc::pending() {
+        heap::release_roots(roots);
+        return NONE;
+    }
+    let generator_roots = heap::root_values(&[generator]);
+    value::instance_setattr(manager, "gen".to_string(), generator);
+    // `_GeneratorContextManagerBase.__init__` keeps the operands for
+    // `_recreate_cm`; `_GeneratorContextManager.__init__` also gives the
+    // instance the decorated function's docstring (falling back to the
+    // manager class's own doc).
+    value::instance_setattr(manager, "func".to_string(), function);
+    value::instance_setattr(manager, "args".to_string(), call_args);
+    value::instance_setattr(manager, "kwds".to_string(), call_kwds);
+    let mut doc = value::function_doc(function);
+    if doc == NONE {
+        doc = value::instance_class_value(manager)
+            .and_then(|class| match value::class_lookup(class, "__doc__") {
+                Some(value::ClassEntry::Attr(doc)) => Some(doc),
+                _ => None,
+            })
+            .unwrap_or(NONE);
+    }
+    value::instance_setattr(manager, "__doc__".to_string(), doc);
+    heap::release_roots(generator_roots);
+    heap::release_roots(roots);
+    NONE
 }
 
 /// Recreates a manager used as a decorator (`ContextDecorator.__call__`).
@@ -1724,12 +1829,14 @@ fn context_manager_class() -> i64 {
     let enter = value::native_function_new("contextlib", "_contextmanager_enter", 1);
     let exit = value::native_function_new("contextlib", "_contextmanager_exit", 4);
     let call = value::native_function_new("contextlib", "_contextmanager_decorate", 2);
+    let init = value::native_function_new("contextlib", "_contextmanager_init", 4);
     let methods = vec![
+        ("__init__".to_string(), init),
         ("__enter__".to_string(), enter),
         ("__exit__".to_string(), exit),
         ("__call__".to_string(), call),
     ];
-    let method_roots = heap::root_values(&[enter, exit, call]);
+    let method_roots = heap::root_values(&[init, enter, exit, call]);
     let class = value::class_new("_GeneratorContextManager".to_string(), NONE, methods);
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     crate::core::globals::registry_set(KEY, class);
@@ -2310,7 +2417,7 @@ fn async_manager_close(generator: i64) {
     if crate::fiber::is_done(generator) {
         return;
     }
-    let _ = crate::fiber::aclose_value(generator);
+    let _ = crate::fiber::await_value(crate::fiber::aclose_value(generator));
     if exc::pending() {
         let _ = exc::clear();
     }
@@ -2367,7 +2474,7 @@ fn async_manager_exit(manager: i64, exc_type: i64, exception: i64, traceback: i6
         heap::release_roots(roots);
         return exc::raise_with_message(RUNTIME_ERROR, "generator didn't stop");
     }
-    let _ = crate::fiber::athrow_value(generator, exception);
+    let _ = crate::fiber::await_value(crate::fiber::athrow_value(generator, exception));
     if !exc::pending() {
         async_manager_close(generator);
         heap::release_roots(roots);

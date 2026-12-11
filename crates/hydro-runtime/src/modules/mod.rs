@@ -33,6 +33,7 @@ use num_bigint::{BigInt, Sign};
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::core::globals;
+use crate::core::trace;
 
 pub(crate) mod extension;
 // Generated registry for directory-owned modules (`modules/*/module.toml`);
@@ -865,13 +866,23 @@ pub(crate) fn module_dict(module: &str) -> i64 {
     }
     let dict = value::dict_new(Vec::new());
     globals::registry_set(&cache_key, dict);
+    if module == "builtins" {
+        crate::modules::testinternalcapi::note_builtins_namespace(dict);
+    }
     let roots = crate::heap::root_values(&[dict]);
     insert_namespace_entry(dict, "__name__", value::str_alloc(module.to_string()));
     let Some(spec) = stdlib::module(module) else {
         crate::heap::release_roots(roots);
         return dict;
     };
-    let mut names: Vec<&'static str> = spec.functions.iter().map(|f| f.name).collect();
+    // Dotted spec names are internal dispatch spellings (`Class.method`,
+    // `handle.add_argument`), never Python attributes of the module.
+    let mut names: Vec<&'static str> = spec
+        .functions
+        .iter()
+        .map(|f| f.name)
+        .filter(|name| !name.contains('.'))
+        .collect();
     names.extend(spec.constants.iter().map(|c| c.name));
     if let Some(definition) = registry::lookup(module) {
         if let Some(extra) = definition.names {
@@ -894,6 +905,7 @@ pub(crate) fn module_dict(module: &str) -> i64 {
         .functions
         .iter()
         .map(|function| function.name)
+        .filter(|name| !name.contains('.'))
         .chain(spec.constants.iter().map(|constant| constant.name));
     for name in spec_names {
         let present = value::as_dict(dict).is_some_and(|pairs| {
@@ -1012,7 +1024,40 @@ fn call_native_at(
         // SAFETY: ABI contract: `argv..argv+argc` is readable; length checked above.
         unsafe { std::slice::from_raw_parts(argv, argc) }
     };
-    dispatch(module_name, function_name, args)
+    // CPython profiles a call of a C function object but not construction
+    // through the `tp_call` slot of a type, so the builtin type spellings
+    // dispatched here (`builtins.list`, `builtins.object`, ...) stay silent.
+    if native_name_is_type(module_name, function_name) {
+        return dispatch(module_name, function_name, args);
+    }
+    trace::c_call_event(NONE);
+    let result = dispatch(module_name, function_name, args);
+    if exc::pending() {
+        trace::c_exception_event(NONE);
+    } else {
+        trace::c_return_event(NONE);
+    }
+    result
+}
+
+/// Whether a native function name denotes a callable type rather than a C
+/// function.
+///
+/// Every `builtins` member that spells a type answers through the module
+/// dispatcher, but CPython profiles only `builtin_function_or_method` calls;
+/// `list()` or `object()` raise no `c_call`. The set is the type spellings in
+/// `builtins` that have no [`hydro_ir::Builtin`] variant of their own plus the
+/// callable types that do.
+fn native_name_is_type(module: &str, function: &str) -> bool {
+    if module != "builtins" {
+        return false;
+    }
+    match function {
+        "object" | "super" | "reversed" | "enumerate" | "zip" | "map" | "filter"
+        | "classmethod" | "staticmethod" | "property" | "slice" | "complex" => true,
+        _ => hydro_ir::Builtin::from_name(function)
+            .is_some_and(|builtin| value::is_builtin_type(&builtin)),
+    }
 }
 
 /// Keyword variant of [`call_native`] for a native function value.
@@ -1467,6 +1512,127 @@ pub(crate) fn module_del_attr(module: &value::ModuleState, name: &str) -> i64 {
     )
 }
 
+/// Name of a source module whose value is a plain namespace object.
+///
+/// A module materialised by `module_from_spec` (a pure-Python source module
+/// discovered at runtime, a namespace package placeholder, ...) is represented
+/// by a namespace value carrying the loader metadata as pairs; the body then
+/// runs against the live `globals()` view. Attribute reads and writes resolve
+/// the module by the `__name__` pair. When a program deletes that pair the
+/// object is still the `sys.modules` entry, so recover the name by identity;
+/// the other module metadata gates that scan, keeping ordinary namespaces
+/// (`argparse.Namespace`, `shutil.disk_usage`, ...) out of the module path.
+pub(crate) fn namespace_module_name(namespace: i64) -> Option<String> {
+    let pairs = value::as_namespace(namespace)?;
+    let mut module_like = false;
+    for (name, item) in pairs {
+        match name.as_str() {
+            "__name__" => {
+                if let Some(module) = value::as_str(*item) {
+                    return Some(module.to_string());
+                }
+            }
+            "__spec__" | "__loader__" | "__file__" | "__package__" => module_like = true,
+            _ => {}
+        }
+    }
+    if !module_like {
+        return None;
+    }
+    // The identity scan may materialise `sys.modules`; root the namespace so a
+    // collection triggered by that allocation cannot free it mid-scan.
+    let roots = crate::heap::root_values(&[namespace]);
+    let modules = sys_modules();
+    let found = value::as_dict(modules).and_then(|entries| {
+        entries.iter().find_map(|(key, module)| {
+            (*module == namespace)
+                .then(|| value::as_str(*key).map(str::to_string))
+                .flatten()
+        })
+    });
+    crate::heap::release_roots(roots);
+    found
+}
+
+/// `module.name = value` for a namespace-backed source module.
+///
+/// The module body executes against the live `globals()` view, so the binding
+/// is written there (and into the runtime global store, where static reads and
+/// `getattr` resolve it), and the namespace pairs are kept in step for
+/// introspection. Creating a name is allowed, exactly like assigning to a
+/// module's `__dict__` (`mock.patch(..., create=True)`).
+///
+/// Returns `false` when `namespace` is not a module namespace, in which case
+/// the caller keeps its normal attribute protocol.
+pub(crate) fn namespace_module_set_attr(namespace: i64, name: &str, new_value: i64) -> bool {
+    let Some(module) = namespace_module_name(namespace) else {
+        return false;
+    };
+    // The key allocations below may collect; the receiver and the new value
+    // are not otherwise reachable from runtime roots yet.
+    let roots = crate::heap::root_values(&[namespace, new_value]);
+    globals::set(&module, name, new_value);
+    globals::set_in_view(&module, name, new_value);
+    // The `__name__` pair is this representation's identity key, not just
+    // another attribute: keeping it stable means patching a module's
+    // `__name__` only changes the visible attribute, never which module's
+    // globals the object resolves through.
+    if name != "__name__" {
+        if let Some(mut pairs) = value::namespace_pairs_mut(namespace) {
+            if let Some((_, slot)) = pairs
+                .pairs
+                .iter_mut()
+                .find(|(existing, _)| existing.as_str() == name)
+            {
+                *slot = new_value;
+            } else {
+                pairs.pairs.push((name.to_string(), new_value));
+            }
+        }
+    }
+    crate::heap::write_barrier_edge(namespace, new_value);
+    crate::heap::release_roots(roots);
+    true
+}
+
+/// Raises CPython's `AttributeError` for a name a namespace-backed source
+/// module no longer (or never did) bind, using the module identity rather than
+/// the `Namespace` value's own type name.
+pub(crate) fn namespace_module_missing_attr(module: &str, name: &str) -> i64 {
+    exc::raise_with_message(
+        ATTRIBUTE_ERROR,
+        &format!("module '{module}' has no attribute '{name}'"),
+    )
+}
+
+/// `del module.name` for a namespace-backed source module.
+///
+/// Drops the binding from the runtime global store, the live `globals()` view
+/// and the namespace pairs; a missing name reports CPython's module
+/// `AttributeError`. `None` means `namespace` is not a module namespace.
+pub(crate) fn namespace_module_del_attr(namespace: i64, name: &str) -> Option<i64> {
+    let module = namespace_module_name(namespace)?;
+    // The namespace key allocation inside `globals::remove` may collect; keep
+    // the receiver rooted until the pair list is updated too.
+    let roots = crate::heap::root_values(&[namespace]);
+    let mut removed = globals::remove(&module, name);
+    if let Some(mut pairs) = value::namespace_pairs_mut(namespace) {
+        if let Some(index) = pairs
+            .pairs
+            .iter()
+            .position(|(existing, _)| existing.as_str() == name)
+        {
+            pairs.pairs.remove(index);
+            removed = true;
+        }
+    }
+    crate::heap::release_roots(roots);
+    if removed {
+        return Some(NONE);
+    }
+    Some(namespace_module_missing_attr(&module, name))
+}
+
 /// The cached namespace mapping of a native module, if `vars(module)` or
 /// `module.__dict__` materialised one.
 fn cached_module_dict(module: &str) -> Option<i64> {
@@ -1789,7 +1955,7 @@ pub(crate) fn installation_prefix() -> String {
 #[allow(unused_assignments)]
 mod tests {
     use super::*;
-    use crate::exc::{ATTRIBUTE_ERROR, IMPORT_ERROR, TYPE_ERROR, VALUE_ERROR};
+    use crate::exc::{ATTRIBUTE_ERROR, IMPORT_ERROR, RUNTIME_ERROR, TYPE_ERROR, VALUE_ERROR};
     use crate::value::{encode_int, FALSE, TRUE};
 
     fn int(n: i64) -> i64 {
@@ -2120,11 +2286,21 @@ mod tests {
         assert_eq!(as_float(items[0]), 1.0);
         assert_eq!(as_float(items[2]), 3.0);
 
-        // Native function as a filter predicate (`operator.truth`).
+        // Native function as a filter predicate (`operator.truth`). `filter`
+        // is lazy, so drain its iterator.
         let truth = get("operator", "truth");
         let candidates = value::list_new(vec![int(0), int(2), NONE, string("x")]);
         let filtered = crate::builtins::filter(truth, candidates);
-        let items = value::as_list(crate::core::builtins::list_from(filtered)).expect("list");
+        let mut items = Vec::new();
+        let mut item = NONE;
+        loop {
+            let status = crate::core::iter::iter_next(filtered, &mut item);
+            assert!(!crate::exc::pending());
+            if status == 0 {
+                break;
+            }
+            items.push(item);
+        }
         assert_eq!(items.len(), 2);
     }
     #[test]
@@ -2417,6 +2593,109 @@ mod tests {
     }
 
     #[test]
+    fn native_calls_emit_c_profile_events() {
+        thread_local! {
+            static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        extern "C" fn recorder(argv: *const i64) -> i64 {
+            if argv.is_null() {
+                return NONE;
+            }
+            // SAFETY: the profile ABI passes `(frame, event, arg)`.
+            let args = unsafe { std::slice::from_raw_parts(argv, 3) };
+            let event = value::as_str(args[1]).unwrap_or("?").to_string();
+            EVENTS.with(|events| events.borrow_mut().push(event));
+            NONE
+        }
+        let events = || EVENTS.with(|events| events.borrow().clone());
+
+        exc::init();
+        EVENTS.with(|events| events.borrow_mut().clear());
+        let hook = value::function_new(recorder as *const () as usize, 3, "hook".to_string());
+        assert_eq!(crate::core::trace::setprofile(hook), NONE);
+        exc::frame_enter_ptr(b"profiled".as_ptr(), 8);
+        exc::frame_bind(
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+            1,
+        );
+
+        // A C function reports the pair around its dispatch.
+        assert_eq!(as_float(call("math", "sqrt", &[int(36)])), 6.0);
+        // A native call that raises reports `c_exception` instead of
+        // `c_return`.
+        assert_eq!(call("math", "sqrt", &[int(-1)]), NONE);
+        exc::clear();
+        // Constructing through a type stays silent, exactly like CPython.
+        assert!(value::as_list(call("builtins", "list", &[])).is_some());
+        // First-class builtin functions take the same wrapper.
+        let repr = value::builtin_function_new(hydro_ir::Builtin::Repr);
+        assert_eq!(value::to_string(call_value(repr, &[int(5)])), "5");
+
+        exc::frame_leave();
+        assert_eq!(crate::core::trace::setprofile(NONE), NONE);
+        assert_eq!(
+            events(),
+            [
+                "call",
+                "c_call",
+                "c_return",
+                "c_call",
+                "c_exception",
+                "c_call",
+                "c_return",
+                "return",
+            ]
+        );
+        exc::init();
+    }
+
+    #[test]
+    fn first_class_globals_recovers_the_frame_module() {
+        // The global store is process-wide; serialise with the tests that
+        // reset it (they take the same guard).
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        // A frame registered by generated code or the tree-walk interpreter
+        // carries its module key; `globals` used as a value has no hidden
+        // module argument, so it reads the innermost frame's key.
+        let module = b"hydro_frame_module_test";
+        globals::set(
+            std::str::from_utf8(module).expect("utf-8"),
+            "answer",
+            int(42),
+        );
+        exc::frame_enter_ptr(b"globals_probe".as_ptr(), 13);
+        exc::frame_bind(
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            module.as_ptr(),
+            module.len(),
+            1,
+        );
+        let globals_fn = value::builtin_function_new(hydro_ir::Builtin::Globals);
+        let view = call_value(globals_fn, &[]);
+        let answer = value::as_dict(view).and_then(|pairs| {
+            pairs
+                .iter()
+                .find_map(|(key, item)| (value::as_str(*key) == Some("answer")).then_some(*item))
+        });
+        assert_eq!(answer, Some(int(42)));
+        exc::frame_leave();
+        exc::init();
+    }
+
+    #[test]
     fn native_functions_survive_gc_in_containers() {
         exc::init();
         let sqrt = get("math", "sqrt");
@@ -2518,6 +2797,183 @@ mod tests {
         // and no pluggable policy API.
         assert_eq!(get("asyncio.events", "_event_loop_policy"), NONE);
         assert!(!exc::pending());
+        // Clearing the policy is accepted and has no observable effect.
+        assert_eq!(
+            call("asyncio.events", "_set_event_loop_policy", &[NONE]),
+            NONE
+        );
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn asyncio_event_loop_handles_install_and_close_the_loop() {
+        exc::init();
+        // Isolate the process-wide current-handle slot from other tests.
+        assert_eq!(call("asyncio", "set_event_loop", &[NONE]), NONE);
+        let loop_handle = call("asyncio", "new_event_loop", &[]);
+        assert!(!exc::pending());
+        assert!(value::instance_class_value(loop_handle).is_some());
+
+        // A fresh loop is not installed as the current loop.
+        exc::init();
+        assert_eq!(call("asyncio", "get_event_loop", &[]), NONE);
+        assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
+
+        // `get_running_loop()` still raises outside a running loop.
+        exc::init();
+        assert_eq!(call("asyncio", "get_running_loop", &[]), NONE);
+        assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
+
+        exc::init();
+        assert_eq!(call("asyncio", "set_event_loop", &[loop_handle]), NONE);
+        assert!(!exc::pending());
+        assert_eq!(call("asyncio", "get_event_loop", &[]), loop_handle);
+
+        // `run_until_complete` over an already-complete value returns it: the
+        // eager await model leaves nothing to drive.
+        let completed = int(7);
+        let result = crate::core::methods::call(
+            loop_handle,
+            b"run_until_complete".as_ptr(),
+            "run_until_complete".len(),
+            1,
+            &completed as *const i64,
+        );
+        assert_eq!(result, int(7));
+        assert!(!exc::pending());
+        assert_eq!(
+            crate::core::methods::call(
+                loop_handle,
+                b"is_closed".as_ptr(),
+                "is_closed".len(),
+                0,
+                std::ptr::null(),
+            ),
+            FALSE
+        );
+
+        // Closing the handle drops the loop state; further work fails.
+        exc::init();
+        assert_eq!(
+            crate::core::methods::call(
+                loop_handle,
+                b"close".as_ptr(),
+                "close".len(),
+                0,
+                std::ptr::null(),
+            ),
+            NONE
+        );
+        assert!(!exc::pending());
+        assert_eq!(
+            crate::core::methods::call(
+                loop_handle,
+                b"is_closed".as_ptr(),
+                "is_closed".len(),
+                0,
+                std::ptr::null(),
+            ),
+            TRUE
+        );
+        exc::init();
+        assert_eq!(
+            crate::core::methods::call(
+                loop_handle,
+                b"run_until_complete".as_ptr(),
+                "run_until_complete".len(),
+                1,
+                &completed as *const i64,
+            ),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
+
+        // `set_event_loop(None)` clears the current handle, and non-loop
+        // values are rejected like CPython's policy type check.
+        exc::init();
+        assert_eq!(call("asyncio", "set_event_loop", &[NONE]), NONE);
+        assert!(!exc::pending());
+        exc::init();
+        assert_eq!(call("asyncio", "get_event_loop", &[]), NONE);
+        assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
+        exc::init();
+        assert_eq!(call("asyncio", "set_event_loop", &[int(1)]), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    }
+
+    /// Entry of an async generator that is never resumed by these tests.
+    extern "C" fn unstarted_asyncgen_entry(_argv: *const i64) -> i64 {
+        NONE
+    }
+
+    #[test]
+    fn async_generator_aclose_before_start_is_an_awaitable_coroutine() {
+        exc::init();
+        let agen = value::fiber_async_generator_new(
+            unstarted_asyncgen_entry as *const () as usize,
+            "gen".to_string(),
+            Vec::new(),
+        )
+        .expect("async generator fiber");
+        let coroutine = crate::core::methods::call(
+            agen,
+            b"aclose".as_ptr(),
+            "aclose".len(),
+            0,
+            std::ptr::null(),
+        );
+        assert!(!exc::pending());
+        let class = value::instance_class_value(coroutine).expect("method coroutine");
+        assert_eq!(
+            value::class_display_name(class),
+            Some("async_generator_athrow")
+        );
+
+        // Awaiting consumes the coroutine and completes with `None`.
+        assert_eq!(crate::fiber::await_value(coroutine), NONE);
+        assert!(!exc::pending());
+
+        // A not-yet-awaited coroutine reports completion through
+        // `send(None)` and refuses a second resume.
+        let other = value::fiber_async_generator_new(
+            unstarted_asyncgen_entry as *const () as usize,
+            "gen".to_string(),
+            Vec::new(),
+        )
+        .expect("async generator fiber");
+        let pending = crate::core::methods::call(
+            other,
+            b"aclose".as_ptr(),
+            "aclose".len(),
+            0,
+            std::ptr::null(),
+        );
+        assert!(!exc::pending());
+        let none_argument = NONE;
+        exc::init();
+        assert_eq!(
+            crate::core::methods::call(
+                pending,
+                b"send".as_ptr(),
+                "send".len(),
+                1,
+                &none_argument as *const i64,
+            ),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), crate::exc::STOP_ITERATION as i64);
+        exc::init();
+        assert_eq!(
+            crate::core::methods::call(
+                pending,
+                b"send".as_ptr(),
+                "send".len(),
+                1,
+                &none_argument as *const i64,
+            ),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
     }
 
     fn text_at(surface: &str, v: i64) -> String {
@@ -2962,6 +3418,108 @@ mod tests {
         assert_eq!(delete_attr(app, "missing"), NONE);
         assert_eq!(exc::pending_tag(), i64::from(ATTRIBUTE_ERROR));
         assert_eq!(message(), "module 'app' has no attribute 'missing'");
+        exc::clear();
+    }
+
+    #[test]
+    fn namespace_module_attributes_create_patch_and_delete() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        globals::reset();
+        exc::init();
+        // The shape `module_from_spec` produces for a pure-Python source
+        // module discovered at runtime: loader metadata pairs plus a live
+        // `globals()` view the body executes against.
+        let namespace = value::namespace_new(vec![
+            (
+                "__name__".to_string(),
+                value::str_alloc("patched_mod".to_string()),
+            ),
+            ("__spec__".to_string(), NONE),
+            ("__package__".to_string(), value::str_alloc(String::new())),
+            ("__doc__".to_string(), NONE),
+        ]);
+        publish_module("patched_mod", namespace);
+        globals::set("patched_mod", "existing", int(1));
+        assert_eq!(attribute(namespace, "existing"), int(1));
+
+        // `mock.patch(..., create=True)` assigns a name the module never had.
+        // The binding is visible to attribute reads, the runtime global store
+        // and `module.__dict__`.
+        let replacement = value::native_function_new("math", "fabs", 1);
+        assert_eq!(set_attr(namespace, "input", replacement), NONE);
+        assert!(!exc::pending());
+        assert_eq!(attribute(namespace, "input"), replacement);
+        assert_eq!(
+            crate::core::methods::hasattr(namespace, b"input".as_ptr(), b"input".len()),
+            TRUE
+        );
+        assert_eq!(globals::try_get("patched_mod", "input"), Some(replacement));
+        let dict = attribute(namespace, "__dict__");
+        assert_eq!(registry_value(dict, "input"), Some(replacement));
+
+        // Reassigning an existing module global patches it in place.
+        assert_eq!(set_attr(namespace, "existing", int(5)), NONE);
+        assert_eq!(attribute(namespace, "existing"), int(5));
+        assert_eq!(
+            registry_value(attribute(namespace, "__dict__"), "existing"),
+            Some(int(5))
+        );
+
+        // Deleting a created name removes it from every view; a second
+        // deletion is CPython's module `AttributeError`.
+        assert_eq!(delete_attr(namespace, "input"), NONE);
+        assert_eq!(attribute(namespace, "input"), NONE);
+        assert_eq!(exc::pending_tag(), i64::from(ATTRIBUTE_ERROR));
+        assert_eq!(message(), "module 'patched_mod' has no attribute 'input'");
+        exc::clear();
+        assert_eq!(globals::try_get("patched_mod", "input"), None);
+        assert_eq!(
+            registry_value(attribute(namespace, "__dict__"), "input"),
+            None
+        );
+        assert_eq!(
+            crate::core::methods::hasattr(namespace, b"input".as_ptr(), b"input".len()),
+            FALSE
+        );
+        assert_eq!(delete_attr(namespace, "missing"), NONE);
+        assert_eq!(exc::pending_tag(), i64::from(ATTRIBUTE_ERROR));
+        assert_eq!(message(), "module 'patched_mod' has no attribute 'missing'");
+        exc::clear();
+
+        // Patching `__name__` changes only the visible attribute: the module
+        // keeps resolving its globals through its stable identity.
+        assert_eq!(
+            set_attr(
+                namespace,
+                "__name__",
+                value::str_alloc("renamed".to_string())
+            ),
+            NONE
+        );
+        assert_eq!(
+            value::as_str(attribute(namespace, "__name__")),
+            Some("renamed")
+        );
+        assert_eq!(attribute(namespace, "existing"), int(5));
+
+        // Metadata pairs are ordinary module attributes too.
+        assert_eq!(delete_attr(namespace, "__package__"), NONE);
+        assert!(!exc::pending());
+
+        // Deleting `__name__` leaves the object as its `sys.modules` entry, so
+        // the remaining module globals still resolve by identity.
+        assert_eq!(delete_attr(namespace, "__name__"), NONE);
+        assert!(!exc::pending());
+        assert_eq!(attribute(namespace, "existing"), int(5));
+        assert_eq!(set_attr(namespace, "late", int(9)), NONE);
+        assert_eq!(attribute(namespace, "late"), int(9));
+
+        // A namespace that names no module keeps its own (read-only)
+        // attribute protocol instead of writing to a module store.
+        let plain = value::namespace_new(vec![("field".to_string(), int(3))]);
+        assert_eq!(set_attr(plain, "field", int(4)), NONE);
+        assert_eq!(exc::pending_tag(), i64::from(ATTRIBUTE_ERROR));
+        assert_eq!(message(), "'Namespace' object has no attribute 'field'");
         exc::clear();
     }
 
