@@ -4530,6 +4530,7 @@ module decimal
   const Rounded ty=Any
   const Subnormal ty=Any
   const Clamped ty=Any
+  const FloatOperation ty=Any
   const ConversionSyntax ty=Any
   const ROUND_CEILING ty=Str
   const ROUND_DOWN ty=Str
@@ -4597,6 +4598,7 @@ module _decimal
   const Rounded ty=Any
   const Subnormal ty=Any
   const Clamped ty=Any
+  const FloatOperation ty=Any
   const ConversionSyntax ty=Any
   const ROUND_CEILING ty=Str
   const ROUND_DOWN ty=Str

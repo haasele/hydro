@@ -3451,6 +3451,59 @@ fn functools_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>)
             }
             lru_cache_new(&bound)
         }
+        // `wraps(wrapped, assigned=..., updated=...)` and
+        // `update_wrapper(wrapper, wrapped, assigned=..., updated=...)`: bind
+        // the named optional lists into their positional slots. A missing list
+        // keeps the CPython default.
+        "wraps" | "update_wrapper" => {
+            let names: &[&str] = if function == "wraps" {
+                &["wrapped", "assigned", "updated"]
+            } else {
+                &["wrapper", "wrapped", "assigned", "updated"]
+            };
+            let mut slots = args.to_vec();
+            for (name, item) in keywords {
+                let Some(index) = names.iter().position(|candidate| *candidate == name) else {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("{function}() got an unexpected keyword argument '{name}'"),
+                    );
+                };
+                if index < slots.len() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("{function}() got multiple values for argument '{name}'"),
+                    );
+                }
+                while slots.len() < index {
+                    slots.push(NONE);
+                }
+                slots.push(item);
+            }
+            if function == "wraps" {
+                let Some(&wrapped) = slots.first() else {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "wraps() missing required argument 'wrapped'",
+                    );
+                };
+                wraps_decorator(wrapped, slots.get(1).copied(), slots.get(2).copied())
+            } else {
+                match slots.as_slice() {
+                    [wrapper, wrapped] => update_wrapper(*wrapper, *wrapped, None, None),
+                    [wrapper, wrapped, assigned] => {
+                        update_wrapper(*wrapper, *wrapped, Some(*assigned), None)
+                    }
+                    [wrapper, wrapped, assigned, updated] => {
+                        update_wrapper(*wrapper, *wrapped, Some(*assigned), Some(*updated))
+                    }
+                    _ => exc::raise_with_message(
+                        TYPE_ERROR,
+                        "update_wrapper() takes 2 to 4 arguments",
+                    ),
+                }
+            }
+        }
         "partial" => value::partial_new_with_keywords(args[0], args[1..].to_vec(), keywords),
         "partialmethod" => new_partialmethod(args, &keywords),
         "cached_property" => new_cached_property(args, &keywords),

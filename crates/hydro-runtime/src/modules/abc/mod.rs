@@ -489,6 +489,13 @@ pub(crate) fn register_from_method(args: &[i64]) -> i64 {
 /// still recognised: the class cache is thread-local, the class objects are
 /// not.
 fn is_abc_class(class: i64) -> bool {
+    // The `io` base classes are ABCs in CPython, but their cached native
+    // classes carry no explicit `ABCMeta` metaclass. `_pyio` registers its
+    // pure-Python classes through `io.IOBase.register(...)` (and the other
+    // bases), so the runtime treats the whole family as registrable.
+    if value::class_display_name(class).is_some_and(|name| name.ends_with("IOBase")) {
+        return true;
+    }
     let metaclass = value::class_metaclass(class);
     if metaclass == NONE {
         return false;

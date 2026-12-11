@@ -881,6 +881,51 @@ fn optional_import_accepts_every_import_error_handler_spelling() {
 }
 
 #[test]
+fn handler_import_after_a_failed_optional_import_binds_the_name() {
+    // `try: import absent` followed by the fallback import in the handler:
+    // the failed runtime import must not claim the module-level binding, or
+    // the handler's `import ... as absent` would be dropped
+    // (`test.support.hypothesis_helper` relies on this shape).
+    let source = "try:\n    import absent_platform_module\nexcept ImportError:\n    from . import stub as absent_platform_module\n";
+    let mut infer = Infer::new();
+    let mut lowerer = Lowerer::new(source, "pkg/__init__.py", &mut infer);
+    lowerer.set_dunder_name("pkg");
+    lowerer.set_package("pkg");
+    lowerer.set_mirror_all_globals(true);
+    lowerer.set_user_modules(HashMap::from([(
+        "pkg.stub".to_string(),
+        UserModule {
+            name: "pkg.stub".to_string(),
+            exports: HashMap::new(),
+            all: None,
+            dynamic_globals: false,
+            extension_stars: Vec::new(),
+            module_getattr: false,
+        },
+    )]));
+    let hir = lowerer.lower_module(&parse(source));
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    assert!(diags.is_empty(), "{diags:?}");
+
+    let bound = hir.functions[0].body.iter().any(|stmt| {
+        matches!(
+            &stmt.kind,
+            HStmtKind::Try { handlers, .. }
+                if handlers.iter().any(|handler| handler.body.iter().any(|inner| matches!(
+                    &inner.kind,
+                    HStmtKind::GlobalSet { name, .. } if name == "absent_platform_module"
+                )))
+        )
+    });
+    assert!(
+        bound,
+        "the handler must bind the fallback module: {:?}",
+        hir.functions[0].body
+    );
+}
+
+#[test]
 fn unrelated_handler_keeps_the_missing_member_error() {
     // A handler that cannot catch `ImportError` does not make the import
     // optional: the missing native member stays a compile-time diagnostic
@@ -3799,15 +3844,13 @@ fn open_keywords_are_reordered_into_module_args() {
         panic!("expected io.open");
     };
     assert_eq!((module.as_str(), function.as_str()), ("io", "open"));
-    assert_eq!(args.len(), 8);
+    // `encoding` is the last supplied slot, so the omitted slots after it are
+    // left out; the slots before it are still padded with `None`.
+    assert_eq!(args.len(), 4);
     assert!(matches!(&args[0].kind, HExprKind::Const(Const::Str(s)) if s == "x"));
     assert!(matches!(&args[1].kind, HExprKind::Const(Const::Str(s)) if s == "r"));
     assert!(matches!(&args[2].kind, HExprKind::Const(Const::None)));
     assert!(matches!(&args[3].kind, HExprKind::Const(Const::Str(s)) if s == "utf-8"));
-    assert!(matches!(&args[4].kind, HExprKind::Const(Const::None)));
-    assert!(matches!(&args[5].kind, HExprKind::Const(Const::None)));
-    assert!(matches!(&args[6].kind, HExprKind::Const(Const::None)));
-    assert!(matches!(&args[7].kind, HExprKind::Const(Const::None)));
 }
 
 #[test]
@@ -8110,12 +8153,11 @@ fn native_constructor_keywords_are_reordered() {
         ("threading", "Thread")
     );
     // `Thread(target=None, args=(), name=None, daemon=None, kwargs=None,
-    // context=None)`: all six parameter slots are positional after the
-    // keyword reordering.
-    assert_eq!(args.len(), 6);
+    // context=None)`: the supplied keywords keep their positional slots and
+    // the omitted trailing slots (`daemon`, `kwargs`, `context`) drop off.
+    assert_eq!(args.len(), 3);
     assert!(matches!(args[1].kind, HExprKind::Tuple { .. }));
     assert!(matches!(&args[2].kind, HExprKind::Const(Const::Str(s)) if s == "w"));
-    assert!(matches!(args[3].kind, HExprKind::Const(Const::None)));
 }
 
 #[test]
@@ -8128,12 +8170,10 @@ fn imported_native_constructor_keywords_are_reordered() {
     let HExprKind::ModuleCall { args, .. } = &value.kind else {
         panic!("expected a module call");
     };
-    // `target` plus the filled `args`, `name`, `daemon`, `kwargs` and
-    // `context` slots.
-    assert_eq!(args.len(), 6);
-    assert!(matches!(args[1].kind, HExprKind::Const(Const::None)));
-    assert!(matches!(args[2].kind, HExprKind::Const(Const::None)));
-    assert!(matches!(args[3].kind, HExprKind::Const(Const::None)));
+    // Only `target` was supplied, so the five omitted trailing slots (`args`,
+    // `name`, `daemon`, `kwargs`, `context`) drop off.
+    assert_eq!(args.len(), 1);
+    assert!(matches!(args[0].kind, HExprKind::FunctionRef(_)));
 }
 
 #[test]

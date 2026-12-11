@@ -5177,11 +5177,13 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         {
             return value::bound_method_new(obj, attr.to_string());
         }
-        // `float.fromhex('0x1p3')` is the `float` type's classmethod.
+        // `float.fromhex('0x1p3')` is the `float` type's classmethod; `hex`
+        // and `__getformat__` are the unbound descriptors CPython exposes on
+        // the type (`toHex = float.hex`, `float.__getformat__("double")`).
         if matches!(
             &function.body,
             value::FunctionBody::Builtin(hydro_ir::Builtin::Float)
-        ) && attr == "fromhex"
+        ) && matches!(attr, "fromhex" | "hex" | "__getformat__")
         {
             return value::bound_method_new(obj, attr.to_string());
         }
@@ -6216,7 +6218,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         return match attr {
             "format" => value::str_alloc(view.format.to_string()),
             "itemsize" => ops::int_result(memoryview_element_size(view) as i64),
-            "ndim" => ops::int_result(1),
+            "ndim" => ops::int_result(view.ndim as i64),
             "shape" => {
                 value::tuple_new(vec![ops::int_result(memoryview_element_count(view) as i64)])
             }
@@ -8472,6 +8474,26 @@ fn int_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i
 /// Instance methods of integer values.
 fn int_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     match method {
+        // `(2).__float__()`: an explicit conversion to the nearest `f64`; a
+        // magnitude beyond the `f64` range raises `OverflowError`.
+        "__float__" => {
+            if let Some(err) = check_arity("int", method, args.len(), 0, 0) {
+                return err;
+            }
+            if !keywords.is_empty() {
+                return type_error("__float__() takes no keyword arguments".to_string());
+            }
+            if let Some(number) = value::as_integer(obj) {
+                return value::float_new(number as f64);
+            }
+            match value::to_bigint(obj).and_then(|n| value::bigint_to_f64(&n)) {
+                Some(number) => value::float_new(number),
+                None => crate::exc::raise_with_message(
+                    crate::exc::OVERFLOW_ERROR,
+                    "int too large to convert to float",
+                ),
+            }
+        }
         "to_bytes" => int_to_bytes(obj, args, keywords),
         "bit_length" => int_bit_length(obj, args, keywords),
         "__index__" => int_index(obj, args, keywords),
@@ -9084,10 +9106,54 @@ fn is_title_case(text: &str) -> bool {
     cased
 }
 
+/// CPython's `float.hex()` spelling: sign, `0x`, the lead digit, the 13
+/// mantissa hex digits, and a signed decimal exponent.
+fn float_hex_text(number: f64) -> String {
+    if number.is_nan() {
+        return "nan".to_string();
+    }
+    if number.is_infinite() {
+        return if number < 0.0 { "-inf" } else { "inf" }.to_string();
+    }
+    let sign = if number.is_sign_negative() { "-" } else { "" };
+    if number == 0.0 {
+        return format!("{sign}0x0.0p+0");
+    }
+    let bits = number.to_bits();
+    let exponent_field = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (lead, exponent) = if exponent_field == 0 {
+        (0u64, -1022)
+    } else {
+        (1u64, exponent_field - 1023)
+    };
+    let mantissa = format!("{fraction:013x}");
+    let exponent_sign = if exponent < 0 { '-' } else { '+' };
+    format!(
+        "{sign}0x{lead}.{mantissa}p{exponent_sign}{}",
+        exponent.abs()
+    )
+}
+
 /// Methods of native `float` values: rounding, conjugation, integrality and
 /// pickling support.
 fn float_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     match method {
+        "hex" => {
+            if let Some(err) = check_arity("float", method, args.len(), 0, 0) {
+                return err;
+            }
+            let Some(number) = value::as_float(obj) else {
+                return type_error("descriptor 'hex' requires a 'float' object".to_string());
+            };
+            value::str_alloc(float_hex_text(number))
+        }
+        "__float__" => {
+            if let Some(err) = check_arity("float", method, args.len(), 0, 0) {
+                return err;
+            }
+            obj
+        }
         "__round__" => {
             if let Some(err) = check_arity("float", method, args.len(), 0, 1) {
                 return err;
@@ -10701,6 +10767,17 @@ fn bytes_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String,
 /// [`builtins::float_fromhex`].
 fn float_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     match method {
+        // `float.hex(x)` is the unbound descriptor: the receiver is the first
+        // positional argument, exactly like a C method descriptor.
+        "hex" => {
+            if !keywords.is_empty() {
+                return type_error("hex() takes no keyword arguments".to_string());
+            }
+            let Some((&receiver, rest)) = args.split_first() else {
+                return type_error("unbound method float.hex() needs an argument".to_string());
+            };
+            float_method(receiver, method, rest)
+        }
         "fromhex" => {
             if !keywords.is_empty() {
                 return type_error("fromhex() takes no keyword arguments".to_string());
@@ -11731,6 +11808,7 @@ fn memoryview_cast(view: &value::MemoryViewState, args: &[i64]) -> i64 {
         return type_error("memoryview: cannot cast between two non-byte formats".to_string());
     }
     let nbytes = view.nbytes();
+    let mut ndim = 1usize;
     if let Some(shape) = args.get(1) {
         // CPython rejects any explicit shape on an empty view before it looks
         // at the shape's contents.
@@ -11746,6 +11824,7 @@ fn memoryview_cast(view: &value::MemoryViewState, args: &[i64]) -> i64 {
         } else {
             return type_error("shape must be a list or a tuple".to_string());
         };
+        ndim = dimensions.len();
         let mut product: usize = 1;
         for dimension in dimensions {
             let Some(dimension) = value::as_integer(dimension) else {
@@ -11779,7 +11858,7 @@ fn memoryview_cast(view: &value::MemoryViewState, args: &[i64]) -> i64 {
     } else if !nbytes.is_multiple_of(itemsize) {
         return type_error("memoryview: length is not a multiple of itemsize".to_string());
     }
-    value::memoryview_with_window(view.buffer, view.offset, view.len(), 1, code)
+    value::memoryview_with_window(view.buffer, view.offset, view.len(), 1, code, ndim)
 }
 
 /// Methods and data attributes of a `memoryview`.

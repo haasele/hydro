@@ -488,6 +488,36 @@ fn binary_seek_and_tell_count_bytes() {
 }
 
 #[test]
+fn write_only_seek_moves_the_descriptor() {
+    hydro_runtime_init();
+    let temp = TempFile::new("write-seek");
+
+    // A `wb` file can be repositioned even though it cannot be read back;
+    // `test_largefile` proves >2 GiB support exactly this way.
+    let file = open(temp.value(), "wb");
+    method(file, "seek", &[hydro_int(4)]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_int(method(file, "tell", &[]), 4);
+    assert_int(method(file, "write", &[bytes(b"x")]), 1);
+    assert_int(method(file, "tell", &[]), 5);
+    close(file);
+    assert_eq!(
+        std::fs::read(&temp.path).expect("read raw file"),
+        b"\0\0\0\0x"
+    );
+
+    // The text write layer reports the same byte cookie.
+    let file = open(temp.value(), "w");
+    method(file, "write", &[text("hi")]);
+    method(file, "seek", &[hydro_int(0)]);
+    assert_int(method(file, "tell", &[]), 0);
+    method(file, "write", &[text("yo")]);
+    assert_int(method(file, "tell", &[]), 2);
+    close(file);
+    assert_eq!(std::fs::read(&temp.path).expect("read raw file"), b"yo");
+}
+
+#[test]
 fn binary_mode_rejects_text_options() {
     hydro_runtime_init();
     let temp = TempFile::new("binary-options");
