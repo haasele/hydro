@@ -194,7 +194,6 @@ const ORDER: &[&str] = &[
     "_BLAKE2",
     "_HMAC",
     "_UUID",
-    "UUID",
     "_BZ2",
     "_LZMA",
     "PYEXPAT",

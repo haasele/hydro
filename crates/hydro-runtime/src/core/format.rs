@@ -241,7 +241,8 @@ fn format_template(
                 i += 1; // closing '}'
 
                 let (name, conversion, spec_text) = split_field(&field)?;
-                let index = if name.is_empty() {
+                let (base, accessors) = split_access(&name)?;
+                let arg = if base.is_empty() {
                     if used_manual {
                         return Err(FormatError::value_error(
                             "cannot switch from manual field specification to automatic field numbering",
@@ -250,30 +251,36 @@ fn format_template(
                     used_auto = true;
                     let index = next_auto;
                     next_auto += 1;
-                    index
-                } else if name.chars().all(|c| c.is_ascii_digit()) {
+                    let Some(arg) = args.get(index).copied() else {
+                        return Err(FormatError::index_error(format!(
+                            "Replacement index {index} out of range for positional args tuple"
+                        )));
+                    };
+                    arg
+                } else if base.chars().all(|c| c.is_ascii_digit()) {
                     if used_auto {
                         return Err(FormatError::value_error(
                             "cannot switch from automatic field numbering to manual field specification",
                         ));
                     }
                     used_manual = true;
-                    name.parse().unwrap_or(usize::MAX)
-                } else {
-                    let Some((_, value)) = named.iter().find(|(key, _)| key == &name) else {
-                        return Err(FormatError::key_error(format!(
-                            "str.format() missing named field '{name}'"
+                    let index: usize = base.parse().unwrap_or(usize::MAX);
+                    let Some(arg) = args.get(index).copied() else {
+                        return Err(FormatError::index_error(format!(
+                            "Replacement index {index} out of range for positional args tuple"
                         )));
                     };
-                    out.push_str(&format_value(*value, &spec_text, conversion)?);
-                    continue;
+                    arg
+                } else {
+                    let Some((_, value)) = named.iter().find(|(key, _)| key == &base) else {
+                        return Err(FormatError::key_error(format!(
+                            "str.format() missing named field '{base}'"
+                        )));
+                    };
+                    *value
                 };
 
-                let Some(arg) = args.get(index).copied() else {
-                    return Err(FormatError::index_error(format!(
-                        "Replacement index {index} out of range for positional args tuple"
-                    )));
-                };
+                let arg = apply_accessors(arg, &accessors)?;
                 out.push_str(&format_value(arg, &spec_text, conversion)?);
             }
             '}' => {
@@ -304,9 +311,20 @@ fn split_field(field: &str) -> Result<(String, u8, String), FormatError> {
     let chars: Vec<char> = field.chars().collect();
     let mut i = 0;
     let mut byte_index = 0usize;
+    let mut in_bracket = false;
     while i < chars.len() {
         match chars[i] {
-            '!' => {
+            '[' if !in_bracket => {
+                in_bracket = true;
+                i += 1;
+                byte_index += 1;
+            }
+            ']' if in_bracket => {
+                in_bracket = false;
+                i += 1;
+                byte_index += 1;
+            }
+            '!' if !in_bracket => {
                 name_end = byte_index;
                 let conversion_char = chars.get(i + 1).copied().ok_or_else(|| {
                     FormatError::value_error("end of string while looking for conversion specifier")
@@ -332,7 +350,7 @@ fn split_field(field: &str) -> Result<(String, u8, String), FormatError> {
                 }
                 break;
             }
-            ':' => {
+            ':' if !in_bracket => {
                 name_end = byte_index;
                 spec_start = Some(byte_index + 1);
                 break;
@@ -363,6 +381,124 @@ fn split_field(field: &str) -> Result<(String, u8, String), FormatError> {
         None => String::new(),
     };
     Ok((name, conversion, spec))
+}
+
+/// One `.attr` or `[index]` step in a `str.format` field name.
+#[derive(Clone, Debug)]
+enum Accessor {
+    Attr(String),
+    Index(String),
+}
+
+/// Splits an argument name into its base and trailing attribute/item steps.
+///
+/// CPython's grammar is `arg_name ("." attribute_name | "[" element_index "]")*`:
+/// `{0[0]}` selects item `0` of positional argument `0`, while `{user.name}`
+/// looks up a named argument and then its `name` attribute.
+fn split_access(name: &str) -> Result<(String, Vec<Accessor>), FormatError> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < chars.len() && chars[i] != '.' && chars[i] != '[' {
+        i += 1;
+    }
+    let base: String = chars[..i].iter().collect();
+    let mut accessors = Vec::new();
+    while i < chars.len() {
+        match chars[i] {
+            '.' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != '.' && chars[i] != '[' {
+                    i += 1;
+                }
+                if i == start {
+                    return Err(FormatError::value_error("Empty attribute in format string"));
+                }
+                accessors.push(Accessor::Attr(chars[start..i].iter().collect()));
+            }
+            '[' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return Err(FormatError::value_error("Missing ']' in format string"));
+                }
+                if i == start {
+                    return Err(FormatError::value_error("Empty attribute in format string"));
+                }
+                accessors.push(Accessor::Index(chars[start..i].iter().collect()));
+                i += 1;
+            }
+            _ => {
+                return Err(FormatError::value_error(
+                    "Only '.' or '[' may follow ']' in format field specifier",
+                ));
+            }
+        }
+    }
+    Ok((base, accessors))
+}
+
+/// Applies the `.attr`/`[index]` steps parsed by [`split_access`].
+fn apply_accessors(value: i64, accessors: &[Accessor]) -> Result<i64, FormatError> {
+    let mut current = value;
+    for accessor in accessors {
+        current = match accessor {
+            Accessor::Attr(name) => field_getattr(current, name)?,
+            Accessor::Index(text) => {
+                // A run of digits is an integer subscript; anything else is a
+                // string key (`{0[name]}`), matching CPython's grammar.
+                let key = if text.chars().all(|c| c.is_ascii_digit()) {
+                    match text.parse::<i64>() {
+                        Ok(index) => value::encode_int(index).ok_or_else(|| {
+                            FormatError::index_error("format field index out of range")
+                        })?,
+                        Err(_) => value::str_alloc(text.clone()),
+                    }
+                } else {
+                    value::str_alloc(text.clone())
+                };
+                field_subscript(current, key)?
+            }
+        };
+    }
+    Ok(current)
+}
+
+/// Turns a pending exception from an attribute/item lookup into a
+/// [`FormatError`], preserving the original exception tag and message.
+fn capture_error<T>(before: i64, result: T) -> Result<T, FormatError> {
+    let after = crate::exc::pending_value();
+    if after == before {
+        return Ok(result);
+    }
+    let error = match value::exception_data(after) {
+        Some(data) => FormatError {
+            tag: data.tag,
+            message: data.msg.clone(),
+        },
+        None => FormatError::value_error("invalid format operation"),
+    };
+    crate::exc::clear();
+    Err(error)
+}
+
+fn field_getattr(obj: i64, name: &str) -> Result<i64, FormatError> {
+    let before = crate::exc::pending_value();
+    let roots = crate::heap::root_values(&[obj]);
+    let result = crate::core::methods::getattr(obj, name.as_ptr(), name.len());
+    crate::heap::release_roots(roots);
+    capture_error(before, result)
+}
+
+fn field_subscript(obj: i64, key: i64) -> Result<i64, FormatError> {
+    let before = crate::exc::pending_value();
+    let roots = crate::heap::root_values(&[obj, key]);
+    let result = crate::container::subscript(obj, key);
+    crate::heap::release_roots(roots);
+    capture_error(before, result)
 }
 
 /// `"template" % rhs`.
@@ -1772,6 +1908,35 @@ mod tests {
             crate::exc::VALUE_ERROR
         );
         assert_eq!(error_tag(call_format("{", &[])), crate::exc::VALUE_ERROR);
+    }
+
+    #[test]
+    fn str_format_item_access() {
+        // `{0[0]}` indexes the positional argument before formatting it, the
+        // shape CPython's own stdlib uses (`"...".format(self.delimiters)`).
+        let delimiters = tuple(&[string(":"), string(";")]);
+        assert_eq!(text(call_format("foo{0[0]}bar", &[delimiters])), "foo:bar");
+        assert_eq!(text(call_format("{0[1]}", &[delimiters])), ";");
+        assert_eq!(text(call_format("{0[0]:>3}", &[delimiters])), "  :");
+        assert_eq!(
+            text(call_format("{[0]}", &[delimiters])),
+            ":",
+            "an automatic field may be indexed too"
+        );
+        let mapping = dict(&[(string("k"), string("v"))]);
+        assert_eq!(text(call_format("{0[k]}", &[mapping])), "v");
+        assert_eq!(
+            text(call_format_kw(
+                "{x[0]}",
+                &[],
+                &[("x".to_string(), delimiters)]
+            )),
+            ":"
+        );
+        assert_eq!(
+            error_tag(call_format("{0[9]}", &[delimiters])),
+            crate::exc::INDEX_ERROR
+        );
     }
 
     #[test]

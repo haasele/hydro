@@ -5934,8 +5934,79 @@ pub(crate) fn std_stream_new(fd: i32) -> i64 {
         KIND_STD_STREAM,
         ObjData::StdStream(StdStreamState {
             fd,
-            errors: std::sync::Mutex::new("strict".to_string()),
+            errors: std::sync::Mutex::new(default_stdio_errors(fd)),
         }),
+    )
+}
+
+/// CPython's default `errors` handler for a standard stream (`create_stdio`).
+///
+/// stderr is always `backslashreplace`. stdin/stdout use the configured
+/// `stdio_errors`: `surrogateescape` in UTF-8 mode and the legacy C/POSIX
+/// locales (including CPython's `C.UTF-8` coercion targets), `strict`
+/// otherwise. `PYTHONIOENCODING` overrides both, using `strict` when it names
+/// an encoding without an explicit handler.
+fn default_stdio_errors(fd: i32) -> String {
+    if fd == 2 {
+        return "backslashreplace".to_string();
+    }
+    if let Some(errors) = pythonioencoding_errors() {
+        return errors;
+    }
+    if cfg!(windows) || utf8_mode_enabled() || is_legacy_locale(&effective_locale()) {
+        return "surrogateescape".to_string();
+    }
+    "strict".to_string()
+}
+
+/// The `errors` part of `PYTHONIOENCODING`, or `strict` when only an encoding
+/// is named. `None` means the variable is absent or empty.
+fn pythonioencoding_errors() -> Option<String> {
+    let raw = std::env::var_os("PYTHONIOENCODING")?;
+    let raw = raw.to_string_lossy();
+    let (encoding, errors) = match raw.split_once(':') {
+        Some((encoding, errors)) => (encoding, Some(errors)),
+        None => (raw.as_ref(), None),
+    };
+    if let Some(errors) = errors {
+        if !errors.is_empty() {
+            return Some(errors.to_string());
+        }
+    }
+    if encoding.is_empty() {
+        None
+    } else {
+        Some("strict".to_string())
+    }
+}
+
+fn utf8_mode_enabled() -> bool {
+    match std::env::var("PYTHONUTF8") {
+        Ok(value) => !value.is_empty() && value != "0",
+        Err(_) => false,
+    }
+}
+
+/// The locale `setlocale(LC_CTYPE, NULL)` would report, honouring
+/// `LC_ALL` > `LC_CTYPE` > `LANG` and defaulting to `C`.
+fn effective_locale() -> String {
+    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                return value;
+            }
+        }
+    }
+    "C".to_string()
+}
+
+/// Whether CPython's `config_get_stdio_errors` selects `surrogateescape` for
+/// this locale: the legacy C/POSIX locales and the C-with-UTF-8 coercion
+/// targets.
+fn is_legacy_locale(locale: &str) -> bool {
+    matches!(
+        locale,
+        "C" | "POSIX" | "C.UTF-8" | "C.utf8" | "C.UTF8" | "UTF-8"
     )
 }
 

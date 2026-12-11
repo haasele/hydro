@@ -902,3 +902,53 @@ fn bytes_patterns_expand_simple_backreferences() {
     );
     exc::init();
 }
+
+#[test]
+fn verbose_mode_strips_comments_before_bracket_normalization() {
+    exc::init();
+    // A `[` inside a `#` comment used to be mistaken for a character class,
+    // corrupting the rest of the pattern. This is configparser's SECTCRE.
+    let section = compile_source(
+        r"
+        \[                                 # [
+        (?P<header>.+)                     # very permissive!
+        \]                                 # ]
+        ",
+        VERBOSE,
+    )
+    .expect("verbose pattern compiles");
+    assert!(section.is_match("[one]"));
+
+    // CPython allows a comment to end at end-of-pattern, without a newline.
+    let trailing = compile_source("a  # trailing comment", VERBOSE).expect("compiles");
+    assert!(trailing.is_match("a"));
+
+    // `match`/`fullmatch` wrap the source; the wrapper must not be swallowed
+    // by a trailing comment.
+    let anchored =
+        compile_source(&anchored_pattern("a  # trailing comment", true, VERBOSE), VERBOSE)
+            .expect("compiles");
+    assert!(anchored.is_match("a"));
+
+    // `#` inside a character class stays literal in verbose mode.
+    let class_hash = compile_source("[#]", VERBOSE).expect("compiles");
+    assert!(class_hash.is_match("#"));
+    exc::init();
+}
+
+#[test]
+fn match_group_accepts_multiple_indices() {
+    exc::init();
+    let compiled = call("compile", &[text(r"(?P<key>\w+)=(\w+)")]);
+    let found = call("match", &[compiled, text("key=value")]);
+    let groups = match_method(found, "group", &[text("key"), int(2)]);
+    let items = value::as_tuple(groups).expect("group() returns a tuple");
+    assert_eq!(value::as_str(items[0]), Some("key"));
+    assert_eq!(value::as_str(items[1]), Some("value"));
+
+    // An unknown name among several still reports IndexError.
+    let missing = match_method(found, "group", &[text("key"), text("nope")]);
+    assert!(value::as_tuple(missing).is_none());
+    assert_eq!(exc::pending_tag(), i64::from(INDEX_ERROR));
+    exc::init();
+}
