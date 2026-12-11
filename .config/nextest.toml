@@ -1,0 +1,4 @@
+# A single runaway test (unbounded allocation or an endless loop) must never
+# outlive the gate: one such process once held 38 GB for over ten hours.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
