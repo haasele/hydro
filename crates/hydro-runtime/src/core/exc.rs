@@ -11,10 +11,11 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::value::{self, NONE};
+use hydro_ir::MethodKind;
 
 #[path = "exception_impl.rs"]
 mod exception_impl;
@@ -484,10 +485,58 @@ pub(crate) fn exception_class(tag: u32) -> i64 {
         Some(&parent) => exception_class(parent),
         None => NONE,
     };
-    let methods = vec![(
-        "__init__".to_string(),
-        value::native_function_new("builtins", "__exception_init__", usize::MAX),
-    )];
+    // `__init__` accepts any positional arguments (it stores them as `args`);
+    // `__new__` is the allocator a user subclass's `super().__new__(...)` and
+    // an explicit `OSError.__new__` call resolve to. Both are native slots, so
+    // the generated-function binder ignores them during ordinary class calls.
+    let mut methods = vec![
+        (
+            "__init__".to_string(),
+            value::native_function_new("builtins", "__exception_init__", usize::MAX),
+            MethodKind::Normal,
+        ),
+        (
+            "__new__".to_string(),
+            value::native_function_new("builtins", "__exception_new__", usize::MAX),
+            MethodKind::Staticmethod,
+        ),
+    ];
+    // `BaseExceptionGroup` exposes real `derive`/`split`/`subgroup` methods.
+    // Direct instance access is synthesised by [`exception_attr`], but
+    // `super().split(matcher)` inside a subclass override resolves through the
+    // class namespace, so the native implementations must live there too.
+    if is_group_tag(tag) {
+        let methods_with_entries: [(&str, extern "C" fn(*const i64) -> i64); 3] = [
+            ("derive", exception_group_derive_entry),
+            ("split", exception_group_split_entry),
+            ("subgroup", exception_group_subgroup_entry),
+        ];
+        for (name, entry) in methods_with_entries {
+            // The wrapper receives the bound receiver plus the single matcher
+            // or `excs` operand.
+            methods.push((
+                name.to_string(),
+                value::function_new(entry as *const () as usize, 2, name.to_string()),
+                MethodKind::Normal,
+            ));
+        }
+        if tag == BASE_EXCEPTION_GROUP {
+            // CPython's `BaseExceptionGroup.__class_getitem__` builds a
+            // `types.GenericAlias`: `ExceptionGroup[OSError]`. The slot is only
+            // needed on the root group class; `ExceptionGroup` and user
+            // subclasses inherit it (binding the class they were looked up
+            // through).
+            methods.push((
+                "__class_getitem__".to_string(),
+                value::function_new(
+                    exception_group_class_getitem_entry as *const () as usize,
+                    2,
+                    "__class_getitem__".to_string(),
+                ),
+                MethodKind::Classmethod,
+            ));
+        }
+    }
     // `exception_class` is called lazily while a handler is evaluating an
     // exception (for example `except struct.error:`), so a pending exception
     // may be active. Native class creation stops early when `pending()` is
@@ -497,10 +546,10 @@ pub(crate) fn exception_class(tag: u32) -> i64 {
         clear();
     }
     let saved_roots = saved.map(|exception| crate::heap::root_values(&[exception]));
-    let class = value::class_new(tag_name(tag).to_string(), base, methods);
+    let class = value::class_new_full(tag_name(tag).to_string(), base, methods, Vec::new());
     if let Some(exception) = saved {
         if class != NONE && !pending() {
-            publish(exception);
+            restore_pending(exception);
         }
         if let Some(roots) = saved_roots {
             crate::heap::release_roots(roots);
@@ -529,6 +578,72 @@ pub(crate) fn exception_tag_of_class(class: i64) -> Option<u32> {
             .find(|(_, cached)| **cached == class)
             .map(|(tag, _)| *tag)
     })
+}
+
+/// CPython 3.14 built-in exception classes that have no `ExcKind` tag in the
+/// frozen taxonomy (~`hydro_ir::ExcKind` predates them): each is an ordinary
+/// subclass of an existing tagged class, created once and cached in the
+/// globals registry.
+///
+/// Being real class values, they support `issubclass`/`isinstance`, appear in
+/// `builtins.__dict__`, and `raise`/`except` treat instances exactly like a
+/// user subclass of the tag they derive from.
+const DYNAMIC_EXCEPTIONS: &[(&str, u32)] = &[
+    // 3.13: raised when finalization allocates objects at interpreter exit.
+    ("PythonFinalizationError", RUNTIME_ERROR),
+    // 3.14: `compile()` reports an unfinished source as this private
+    // `SyntaxError` subclass (the `codeop` module catches it).
+    ("_IncompleteInputError", SYNTAX_ERROR),
+];
+
+/// Tag of the built-in class `name` if it is one of the CPython 3.14 additions
+/// without an `ExcKind`, or `None` for every other name.
+pub(crate) fn dynamic_exception_base(name: &str) -> Option<u32> {
+    DYNAMIC_EXCEPTIONS
+        .iter()
+        .find(|(candidate, _)| *candidate == name)
+        .map(|(_, tag)| *tag)
+}
+
+/// Cached class value of the CPython 3.14 addition `name`, or `None` when the
+/// name is not one of them.
+///
+/// The class derives from the tag's cached native class, so the member
+/// surface (`args`, `__str__`, `__new__`, ...) and the exception hierarchy
+/// match a regular subclass. A pending exception is parked across the class
+/// allocation like [`exception_class`] does.
+pub(crate) fn dynamic_exception_class(name: &str) -> Option<i64> {
+    let base_tag = dynamic_exception_base(name)?;
+    let key = format!("builtins.{name}");
+    if let Some(cached) = crate::core::globals::registry_get(&key) {
+        return Some(cached);
+    }
+    let base = exception_class(base_tag);
+    if base == NONE && pending() {
+        return None;
+    }
+    let saved = pending().then(pending_value);
+    if saved.is_some() {
+        clear();
+    }
+    let saved_roots = saved.map(|exception| crate::heap::root_values(&[exception]));
+    let class = value::class_new(name.to_string(), base, Vec::new());
+    if let Some(exception) = saved {
+        if class != NONE && !pending() {
+            restore_pending(exception);
+        }
+        if let Some(roots) = saved_roots {
+            crate::heap::release_roots(roots);
+        }
+        if class == NONE {
+            return None;
+        }
+    }
+    // The registry stores tagged values without rooting them; the class cache
+    // pattern (`exception_class`) makes the value a permanent thread root.
+    crate::heap::add_thread_root(class);
+    crate::core::globals::registry_set(&key, class);
+    Some(class)
 }
 
 /// CPython's `OSError.__str__` for the positional constructor payload.
@@ -1066,6 +1181,214 @@ pub(crate) fn exception_value_from_os_call(
     exception_value_with_keywords(tag, &message, rendered, keywords)
 }
 
+/// CPython's `errno`-to-subclass map (PEP 3151) used by `OSError(errno, ...)`.
+///
+/// The table is ordered; aliases (`EAGAIN`/`EWOULDBLOCK`, `EACCES`/`EPERM`)
+/// simply list their own entries so the first numeric match wins.
+#[cfg(unix)]
+fn os_error_tag_for_errno_or_base(errno: i64) -> u32 {
+    const MAP: &[(i32, u32)] = &[
+        (libc::EAGAIN, BLOCKING_IO_ERROR),
+        (libc::EALREADY, BLOCKING_IO_ERROR),
+        (libc::EWOULDBLOCK, BLOCKING_IO_ERROR),
+        (libc::EINPROGRESS, BLOCKING_IO_ERROR),
+        (libc::ECHILD, CHILD_PROCESS_ERROR),
+        (libc::EPIPE, BROKEN_PIPE_ERROR),
+        (libc::ESHUTDOWN, BROKEN_PIPE_ERROR),
+        (libc::ECONNABORTED, CONNECTION_ABORTED_ERROR),
+        (libc::ECONNREFUSED, CONNECTION_REFUSED_ERROR),
+        (libc::ECONNRESET, CONNECTION_RESET_ERROR),
+        (libc::EEXIST, FILE_EXISTS_ERROR),
+        (libc::ENOENT, FILE_NOT_FOUND_ERROR),
+        (libc::EINTR, INTERRUPTED_ERROR),
+        (libc::EISDIR, IS_A_DIRECTORY_ERROR),
+        (libc::ENOTDIR, NOT_A_DIRECTORY_ERROR),
+        (libc::EACCES, PERMISSION_ERROR),
+        (libc::EPERM, PERMISSION_ERROR),
+        (libc::ESRCH, PROCESS_LOOKUP_ERROR),
+        (libc::ETIMEDOUT, TIMEOUT_ERROR),
+    ];
+    MAP.iter()
+        .find(|(code, _)| i64::from(*code) == errno)
+        .map(|(_, tag)| *tag)
+        .unwrap_or(OS_ERROR)
+}
+
+#[cfg(not(unix))]
+fn os_error_tag_for_errno_or_base(_errno: i64) -> u32 {
+    OS_ERROR
+}
+
+/// Parsed payload of CPython's `OSError(errno, strerror[, filename[, winerror
+/// [, filename2]]])` form (POSIX ignores `winerror`).
+struct OsErrorFields {
+    /// Trimmed `args`, exactly what `e.args` exposes.
+    args: Vec<i64>,
+    /// `str(e)`'s `[Errno N] ...` rendering.
+    message: String,
+    /// Member values (`errno`, `strerror`, `filename`, `filename2`, and
+    /// `characters_written` for `BlockingIOError`).
+    keywords: Vec<(String, i64)>,
+}
+
+/// CPython's `oserror_parse_args` + `oserror_init` for 2..=5 arguments.
+///
+/// `None` means the argument count is outside that range, in which case CPython
+/// keeps every argument and sets no member (the plain `BaseException` payload).
+fn parse_os_error_fields(tag: u32, values: &[i64]) -> Option<OsErrorFields> {
+    if !(2..=5).contains(&values.len()) {
+        return None;
+    }
+    let errno = values[0];
+    let strerror = values[1];
+    // `OSError.__init__` unpacks `(errno, strerror, filename, winerror,
+    // filename2)`; the Windows-only `winerror` slot is ignored here.
+    let filename = values.get(2).copied().unwrap_or(NONE);
+    let filename2 = values.get(4).copied().unwrap_or(NONE);
+    // `BlockingIOError`'s third argument can be the number of characters
+    // written instead of a file name (`PyNumber_Check`).
+    let written = tag == BLOCKING_IO_ERROR && filename != NONE && is_number(filename);
+    let mut keywords = vec![
+        (OS_ERRNO_KEY.to_string(), errno),
+        (OS_STRERROR_KEY.to_string(), strerror),
+    ];
+    let mut args = values.to_vec();
+    if filename != NONE {
+        if written {
+            keywords.push(("characters_written".to_string(), filename));
+        } else {
+            keywords.push((OS_FILENAME_KEY.to_string(), filename));
+            if filename2 != NONE {
+                keywords.push(("filename2".to_string(), filename2));
+            }
+            // A real filename is removed from `args` (CPython keeps only the
+            // first two entries).
+            args.truncate(2);
+        }
+    }
+    // OSError_str: the filename (or errno/strerror) form, `%S` rendering.
+    let message = if filename != NONE && !written {
+        let mut message = format!(
+            "[Errno {}] {}: {}",
+            value::to_string(errno),
+            value::to_string(strerror),
+            value::repr(filename)
+        );
+        if filename2 != NONE {
+            message.push_str(" -> ");
+            message.push_str(&value::repr(filename2));
+        }
+        message
+    } else {
+        format!(
+            "[Errno {}] {}",
+            value::to_string(errno),
+            value::to_string(strerror)
+        )
+    };
+    Some(OsErrorFields {
+        args,
+        message,
+        keywords,
+    })
+}
+
+/// Whether `value` is a number, matching CPython's `PyNumber_Check` use for
+/// `BlockingIOError`'s third argument.
+fn is_number(value: i64) -> bool {
+    value::as_integer(value).is_some() || value::as_float(value).is_some()
+}
+
+/// Builds the payload of an `OSError` family constructor call
+/// (`OSError(errno, strerror[, filename...])`), applying CPython's errno
+/// mapping when the constructed class is exactly `OSError`.
+///
+/// `map_errno` stays off for user subclasses: CPython only maps the errno when
+/// `type is OSError`, so `class E(OSError)` keeps its own identity.
+pub(crate) fn os_error_from_call(tag: u32, values: &[i64], keywords: &[(String, i64)]) -> i64 {
+    os_error_payload(tag_name(tag), tag, values, keywords, true)
+}
+
+/// [`os_error_from_call`] for a user subclass of `OSError`: the same member
+/// parsing without the errno-to-subclass mapping and without keyword support
+/// (the subclass's `__init__` handles those).
+pub(crate) fn os_error_from_subclass_call(tag: u32, values: &[i64]) -> i64 {
+    os_error_payload(tag_name(tag), tag, values, &[], false)
+}
+
+fn os_error_payload(
+    name: &str,
+    tag: u32,
+    values: &[i64],
+    keywords: &[(String, i64)],
+    map_errno: bool,
+) -> i64 {
+    if !keywords.is_empty() {
+        // `OSError_new` calls `_PyArg_NoKeywords`; the class name comes from
+        // the type being constructed.
+        return raise_with_message(TYPE_ERROR, &format!("{name}() takes no keyword arguments"));
+    }
+    let Some(fields) = parse_os_error_fields(tag, values) else {
+        // Fewer than two or more than five arguments: no member is set and
+        // `args` keeps every argument.
+        return exception_value_from_call(tag, values, &[]);
+    };
+    let mapped = if map_errno && tag == OS_ERROR {
+        value::as_integer(values[0])
+            .map(os_error_tag_for_errno_or_base)
+            .unwrap_or(tag)
+    } else {
+        tag
+    };
+    let rendered: Vec<String> = fields
+        .args
+        .iter()
+        .map(|&item| value::to_string(item))
+        .collect();
+    let reprs: Vec<String> = fields.args.iter().map(|&item| value::repr(item)).collect();
+    exception_value_with_arguments(
+        mapped,
+        &fields.message,
+        rendered,
+        reprs,
+        fields.args,
+        fields.keywords,
+    )
+}
+
+/// CPython's `SyntaxError.__str__`: `msg (basename, line N)` when the
+/// filename/lineno members are set, `msg` alone otherwise.
+///
+/// The `filename` member is reduced to its basename and used only when it is
+/// a `str`; `lineno` must be an exact `int` (CPython's `PyLong_CheckExact`).
+/// `text`/`offset` do not participate: the caret block belongs to
+/// `traceback`'s `format_exception_only`.
+fn syntax_error_str(data: &ExcData) -> String {
+    let message = keyword_value(data, "msg")
+        .and_then(value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| data.msg.clone());
+    let filename = keyword_value(data, "filename")
+        .and_then(value::as_str)
+        .map(|name| {
+            #[cfg(windows)]
+            const SEPARATOR: char = '\\';
+            #[cfg(not(windows))]
+            const SEPARATOR: char = '/';
+            name.rsplit_once(SEPARATOR)
+                .map_or_else(|| name.to_string(), |(_, base)| base.to_string())
+        });
+    let lineno = keyword_value(data, "lineno")
+        .filter(|&item| value::as_integer(item).is_some() && value::type_name(item) != "bool")
+        .and_then(value::as_integer);
+    match (filename, lineno) {
+        (Some(filename), Some(line)) => format!("{message} ({filename}, line {line})"),
+        (Some(filename), None) => format!("{message} ({filename})"),
+        (None, Some(line)) => format!("{message} (line {line})"),
+        (None, None) => message,
+    }
+}
+
 /// CPython's `repr(exception)`: `ClassName(repr(arg), ...)`, or `ClassName()`
 /// when the exception has no arguments.
 ///
@@ -1079,8 +1402,13 @@ pub(crate) fn exception_repr(data: &ExcData) -> String {
 ///
 /// User-defined exception subclasses are stored as a payload plus their
 /// Python class; the class name (not the tag's native name) is what CPython
-/// prints.
+/// prints. Exception groups render their stored `message` and exceptions
+/// instead of the generic argument list, so a reassigned `args` cannot corrupt
+/// them.
 pub(crate) fn exception_repr_named(name: &str, data: &ExcData) -> String {
+    if is_group_tag(data.tag) {
+        return group_repr_named(name, data);
+    }
     let mut out = String::with_capacity(name.len() + 2);
     out.push_str(name);
     out.push('(');
@@ -1092,6 +1420,29 @@ pub(crate) fn exception_repr_named(name: &str, data: &ExcData) -> String {
     }
     out.push(')');
     out
+}
+
+/// CPython's `BaseExceptionGroup.__repr__`: `Name(message_repr, exceptions)`.
+///
+/// A custom constructor sequence keeps the `repr()` captured when the group
+/// was built; native sequences follow `args[1]`: a list renders as a list of
+/// the current members, anything else as the members tuple. The stored
+/// members (not `args`) decide the content, so mutating the original list or
+/// assigning `e.args` cannot desynchronise the rendering.
+fn group_repr_named(name: &str, data: &ExcData) -> String {
+    let message = keyword_value(data, GROUP_MESSAGE_KEY).unwrap_or(NONE);
+    let exceptions = if let Some(saved) = keyword_value(data, GROUP_EXCEPTIONS_REPR_KEY) {
+        value::to_string(saved)
+    } else {
+        let children = group_children(data).unwrap_or_default();
+        let list_form = data.arg_values.len() == 2 && value::as_list(data.arg_values[1]).is_some();
+        if list_form {
+            value::repr(value::list_new(children))
+        } else {
+            value::repr(value::tuple_new(children))
+        }
+    };
+    format!("{name}({}, {exceptions})", value::repr(message))
 }
 
 /// `repr()` of every stored argument, in `args` order.
@@ -1161,6 +1512,10 @@ pub(crate) struct Activation {
     params: usize,
     flags: u32,
     line: u32,
+    /// First body line published by `hydro_frame_bind`, kept for
+    /// `inspect.getsourcelines(frame)` and reported as the frame's
+    /// `f_code.co_firstlineno` (the frame ABI carries no separate `def`
+    /// line).
     first_line: u32,
     /// Introspection record, built on first observation and then shared with
     /// every frame object materialised for this activation.
@@ -1179,6 +1534,8 @@ impl Activation {
             flags: AtomicU32::new(self.flags),
             argcount: AtomicUsize::new(self.params),
             trace: Mutex::new(NONE),
+            trace_lines: AtomicBool::new(true),
+            trace_opcodes: AtomicBool::new(false),
             parent,
             locals: FrameLocals {
                 base: AtomicUsize::new(self.base as usize),
@@ -1186,6 +1543,7 @@ impl Activation {
                 names: decode_names(self.names, self.names_len),
                 snapshot: Mutex::new(None),
             },
+            object: Mutex::new((0, NONE)),
         }
     }
 }
@@ -1213,8 +1571,22 @@ pub(crate) struct FrameData {
     /// lives outside the collector's graph, so an assigned value is retained as
     /// a process-wide root (see [`frame_setattr`]).
     pub(crate) trace: Mutex<i64>,
+    /// `frame.f_trace_lines`: whether the local trace function receives
+    /// `line` events for this frame (CPython's default is on).
+    pub(crate) trace_lines: AtomicBool,
+    /// `frame.f_trace_opcodes`: whether the local trace function receives
+    /// `opcode` events. Hydro has no bytecode, so the flag is observable but
+    /// no opcode event can be produced.
+    pub(crate) trace_opcodes: AtomicBool,
     pub(crate) parent: Option<Arc<FrameData>>,
     pub(crate) locals: FrameLocals,
+    /// Identity-stable frame object for this activation: `(heap generation,
+    /// tagged frame)`. `sys._getframe()` and a traceback's `tb_frame` are the
+    /// same object in CPython, so both materialise through [`frame_object`]
+    /// and share this slot. The cached value is a permanent thread root
+    /// (Rust-side state the collector cannot see) and is validated against the
+    /// heap generation, so a reset never hands out a dangling pointer.
+    pub(crate) object: Mutex<(u64, i64)>,
 }
 
 impl FrameData {
@@ -1261,6 +1633,10 @@ impl FrameData {
 struct State {
     file: Arc<String>,
     line: u32,
+    /// Synthetic frame name for raises with no generated activation (the
+    /// runtime-compiled interpreter). Generated code overrides it through the
+    /// activation stack.
+    frame: String,
     /// Active call activations, innermost last.
     frames: Vec<Activation>,
     /// Tagged heap pointer to the pending exception object, if any.
@@ -1330,10 +1706,39 @@ pub(crate) fn frame_depth() -> usize {
 
 pub(crate) fn set_file_ptr(ptr: *const u8, len: usize) {
     let file = Arc::new(decode_bytes(ptr, len));
-    STATE.with(|s| s.borrow_mut().file = file);
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        state.file = file;
+        // A generated frame is authoritative again; drop any interpreter
+        // name published by an earlier `exec` on this thread.
+        state.frame.clear();
+    });
+}
+
+/// Publishes a location for interpreter-executed code.
+///
+/// Unlike [`set_line`] this never touches the running activation: the
+/// interpreter's statements are not generated frames, so an enclosing compiled
+/// frame keeps its own line and the synthetic name stays authoritative until
+/// generated code reports a line again (see [`set_line`]).
+pub(crate) fn set_synthetic_location(file: &str, frame: &str, line: u32) {
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        if state.file.as_str() != file {
+            state.file = Arc::new(file.to_string());
+        }
+        if state.frame != frame {
+            state.frame.clear();
+            state.frame.push_str(frame);
+        }
+        state.line = line;
+    });
 }
 
 pub(crate) fn set_line(line: u32) {
+    // Generated code is about to run: the activation name is authoritative
+    // again, so an interpreter frame visited earlier cannot leak in.
+    STATE.with(|s| s.borrow_mut().frame.clear());
     STATE.with(|s| s.borrow_mut().line = line);
     with_frames(|frames| {
         if let Some(frame) = frames.last_mut() {
@@ -1343,6 +1748,18 @@ pub(crate) fn set_line(line: u32) {
             }
         }
     });
+    // Generated code reports a new source line before executing it, which is
+    // exactly when CPython raises a trace `line` event.
+    crate::core::trace::line_event();
+}
+
+/// Source line last published for the statement being executed by generated
+/// code or the IR interpreter, or `0` when no line has been reported yet.
+///
+/// A `def` statement runs with this set to the definition line, so the function
+/// value can record its `co_firstlineno` at creation.
+pub(crate) fn source_line() -> u32 {
+    STATE.with(|state| state.borrow().line)
 }
 
 /// Pushes one activation. The record captures the current file and line; the
@@ -1399,9 +1816,9 @@ pub(crate) fn frame_bind(
     // Everything is stored as-is; decoding and heap work happen only if the
     // activation is later materialised. An already materialised record (the
     // binding ran after an observation) is refreshed in place without a lock.
-    with_frames(|frames| {
+    let bound = with_frames(|frames| {
         let Some(activation) = frames.last_mut() else {
-            return;
+            return false;
         };
         activation.base = if slots == 0 { ptr::null_mut() } else { base };
         activation.slots = if slots == 0 { 0 } else { slots };
@@ -1412,6 +1829,8 @@ pub(crate) fn frame_bind(
             activation.module_len = module_len;
         }
         if first_line != 0 {
+            // The first body line is the position a freshly entered frame
+            // reports until generated code publishes a new source line.
             activation.line = first_line;
             if let Some(cached) = &activation.cached {
                 cached.line.store(first_line, Ordering::Relaxed);
@@ -1433,13 +1852,29 @@ pub(crate) fn frame_bind(
                 .slots
                 .store(activation.slots, Ordering::Relaxed);
         }
+        true
     });
+    if bound {
+        // The activation now carries its code metadata and its live locals, so
+        // a trace/profile callback observes the same `f_code`/`f_locals`
+        // CPython exposes for a `call` event.
+        crate::core::trace::call_event();
+    }
 }
 
 /// Pops the innermost call frame. A frame object may outlive it, so the live
 /// slot view is replaced by a rooted snapshot when any frame object (or a
 /// retained child record) still references the activation.
 pub(crate) fn frame_leave() {
+    // The activation is still on the chain: a return event reports this
+    // frame, including while an exception unwinds through it.
+    crate::core::trace::return_event(NONE);
+    // While an exception unwinds, this is the only point that observes each
+    // intermediate frame; prepend its traceback entry before the activation is
+    // popped.
+    if pending() {
+        record_unwinding_traceback();
+    }
     let popped = with_frames(|frames| frames.pop());
     let Some(mut activation) = popped else {
         return;
@@ -1532,13 +1967,107 @@ pub(crate) fn frame_at(depth: usize) -> Option<Arc<FrameData>> {
     })
 }
 
+/// Materialises exactly the innermost activation on this thread's chain.
+///
+/// Trace/profile dispatch runs on every call and line, so it must not build
+/// the whole `f_back` chain the way [`frame_at`] does for frame introspection.
+/// A callback that needs the caller chain still gets it through
+/// `sys._getframe()`/`f_back`, which materialise the parent records on demand.
+pub(crate) fn top_frame() -> Option<Arc<FrameData>> {
+    with_frames(|frames| top_frame_in(frames))
+}
+
+/// [`top_frame`] for an explicit activation chain (a suspended fiber's own
+/// records).
+pub(crate) fn top_frame_in(frames: &mut [Activation]) -> Option<Arc<FrameData>> {
+    let index = frames.len().checked_sub(1)?;
+    if frames[index].cached.is_none() {
+        let parent = if index == 0 {
+            None
+        } else {
+            frames[index - 1].cached.clone()
+        };
+        let data = frames[index].materialize(parent);
+        frames[index].cached = Some(Arc::new(data));
+    }
+    frames[index].cached.clone()
+}
+
+/// The `(filename, line, function)` triples of the innermost `limit`
+/// activations, most recent first: a coroutine's `cr_origin`.
+///
+/// The function name is the same `co_name` a frame reports (the bare function
+/// name without the module prefix), so origin entries match
+/// `inspect.getframeinfo` output.
+pub(crate) fn origin_frames(limit: usize) -> Vec<(String, u32, String)> {
+    with_frames(|frames| {
+        frames
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|activation| {
+                (
+                    (*activation.file).clone(),
+                    activation.line,
+                    origin_function_name(activation),
+                )
+            })
+            .collect()
+    })
+}
+
+/// The bare function name of an activation, without materialising it.
+fn origin_function_name(activation: &Activation) -> String {
+    let name = decode_bytes(activation.name, activation.name_len);
+    let module = if activation.module.is_null() || activation.module_len == 0 {
+        String::new()
+    } else {
+        decode_bytes(activation.module, activation.module_len)
+    };
+    let qualname = name
+        .strip_prefix(module.as_str())
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(name.as_str());
+    qualname.rsplit('.').next().unwrap_or(qualname).to_string()
+}
+
 /// `sys._getframe(depth)`: materialises the frame object at `depth`, or raises
 /// CPython's `ValueError` when the stack is shallower.
 pub(crate) fn getframe(depth: usize) -> i64 {
     match frame_at(depth) {
-        Some(data) => value::frame_new(data),
+        Some(data) => frame_object(data),
         None => raise_with_message(VALUE_ERROR, "call stack is not deep enough"),
     }
+}
+
+/// The identity-stable frame object of one activation record.
+///
+/// CPython's frame objects are singletons per activation (`sys._getframe() is
+/// tb.tb_frame`), so every materialisation of the same record returns the same
+/// heap value. The cache lives in the record itself and is validated against
+/// the heap generation, which is what a runtime reset changes; the value is
+/// rooted permanently because that Rust-side slot is invisible to the
+/// collector.
+pub(crate) fn frame_object(data: Arc<FrameData>) -> i64 {
+    let generation = crate::heap::generation();
+    {
+        let cache = data
+            .object
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (cached_generation, cached) = *cache;
+        if cached_generation == generation && cached != NONE {
+            crate::heap::add_thread_root(cached);
+            return cached;
+        }
+    }
+    let frame = value::frame_new(data.clone());
+    crate::heap::add_thread_root(frame);
+    *data
+        .object
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = (generation, frame);
+    frame
 }
 
 /// `inspect.currentframe()`: the innermost active Hydro activation.
@@ -1582,7 +2111,10 @@ pub(crate) fn frame_attr(frame: i64, name: &str) -> Option<i64> {
     let data = &state.data;
     match name {
         "f_back" => Some(match &data.parent {
-            Some(parent) => value::frame_new(parent.clone()),
+            // Every materialisation of a parent record returns its one cached
+            // frame object: `frame.f_back is frame.f_back`, which `bdb` relies
+            // on (it keys lifecycle dictionaries by frame identity).
+            Some(parent) => frame_object(parent.clone()),
             None => value::NONE,
         }),
         "f_code" => Some(frame_code(data)),
@@ -1596,6 +2128,10 @@ pub(crate) fn frame_attr(frame: i64, name: &str) -> Option<i64> {
         // bytecode, so the conventional "no instruction" value is truthful.
         "f_lasti" => Some(value::encode_int(-1).expect("fits")),
         "f_trace" => Some(*data.trace.lock().unwrap_or_else(|p| p.into_inner())),
+        "f_trace_lines" => Some(value::bool_value(data.trace_lines.load(Ordering::Relaxed))),
+        "f_trace_opcodes" => Some(value::bool_value(
+            data.trace_opcodes.load(Ordering::Relaxed),
+        )),
         "__class__" => Some(value::frame_class()),
         _ => None,
     }
@@ -1625,12 +2161,100 @@ pub(crate) fn frame_setattr(frame: i64, name: &str, new_value: i64) -> Option<i6
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_value;
             Some(NONE)
         }
-        // CPython allows this only while a trace function drives the frame; the
-        // runtime has no tracing hooks, so the precise error is the truthful
-        // answer instead of silently moving the reported line.
-        "f_lineno" => Some(raise_with_message(
-            VALUE_ERROR,
-            "f_lineno can only be set in a trace function",
+        "f_trace_lines" => {
+            state
+                .data
+                .trace_lines
+                .store(value::truthy(new_value), Ordering::Relaxed);
+            Some(NONE)
+        }
+        "f_trace_opcodes" => {
+            state
+                .data
+                .trace_opcodes
+                .store(value::truthy(new_value), Ordering::Relaxed);
+            Some(NONE)
+        }
+        // CPython allows this only while a trace function drives the frame.
+        // Hydro's compiled activations have no movable instruction pointer, so
+        // the assigned line becomes the line the frame reports (and the next
+        // reconstructed traceback entry uses); it cannot redirect execution to
+        // another statement, which is what CPython's jump semantics need. The
+        // code object carries no end line, so a line past the block cannot be
+        // rejected here.
+        "f_lineno" => {
+            // CPython validates the value type before consulting the trace
+            // state, and only a trace function that is currently running may
+            // move the line; an attached `f_trace` value alone is not enough.
+            let Some(line) = value::as_integer(new_value) else {
+                return Some(raise_with_message(VALUE_ERROR, "lineno must be an integer"));
+            };
+            if !crate::core::trace::hook_active() {
+                return Some(raise_with_message(
+                    VALUE_ERROR,
+                    "f_lineno can only be set in a trace function",
+                ));
+            }
+            if line < 1 {
+                return Some(raise_with_message(
+                    VALUE_ERROR,
+                    &format!("line {line} comes before the current code block"),
+                ));
+            }
+            let line = u32::try_from(line).unwrap_or(u32::MAX);
+            state.data.line.store(line, Ordering::Relaxed);
+            // Keep a previously materialised activation in step: the trace
+            // event for the relocated line reads this record, and `f_lineno`
+            // on the frame object is the same value.
+            with_frames(|frames| {
+                for activation in frames {
+                    if activation
+                        .cached
+                        .as_ref()
+                        .is_some_and(|cached| Arc::ptr_eq(cached, &state.data))
+                    {
+                        activation.line = line;
+                    }
+                }
+            });
+            Some(NONE)
+        }
+        "f_back" | "f_code" | "f_globals" | "f_locals" | "f_lasti" | "f_builtins" => {
+            Some(raise_with_message(
+                ATTRIBUTE_ERROR,
+                &format!("attribute '{name}' of 'frame' objects is not writable"),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Deletion of a frame attribute (`del frame.f_trace`), CPython's frame
+/// `__delattr__` slots.
+///
+/// Only `f_trace` is deletable (it resets to `None`, which `bdb` relies on
+/// when it stops tracing a frame); `f_trace_lines` reports CPython's
+/// numeric/char deletion error and the remaining fixed slots report either
+/// "cannot be deleted" or "is not writable". `None` means the name is not a
+/// frame attribute at all, so the caller raises the generic `AttributeError`.
+fn frame_delattr(frame: i64, name: &str) -> Option<i64> {
+    let state = value::as_frame(frame)?;
+    match name {
+        "f_trace" => {
+            *state
+                .data
+                .trace
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = NONE;
+            Some(NONE)
+        }
+        "f_trace_lines" => Some(raise_with_message(
+            TYPE_ERROR,
+            "can't delete numeric/char attribute",
+        )),
+        "f_trace_opcodes" | "f_lineno" => Some(raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("attribute '{name}' of 'frame' objects cannot be deleted"),
         )),
         "f_back" | "f_code" | "f_globals" | "f_locals" | "f_lasti" | "f_builtins" => {
             Some(raise_with_message(
@@ -1702,7 +2326,7 @@ pub(crate) fn current_frames() -> i64 {
     let dict_root = crate::heap::root_values(&[dict]);
     let ident = value::encode_int(crate::heap::current_thread_id())
         .expect("thread identifiers fit in a tagged integer");
-    let frame = value::frame_new(data);
+    let frame = frame_object(data);
     let entry_root = crate::heap::root_values(&[ident, frame]);
     crate::container::dict_set(dict, ident, frame);
     crate::heap::release_roots(entry_root);
@@ -1712,54 +2336,224 @@ pub(crate) fn current_frames() -> i64 {
 
 // Traceback objects
 
-/// Cached native `traceback` class.
+/// Reserved payload keyword holding an exception's side-table identity.
 ///
-/// Hydro records one raise location per exception payload instead of a live
-/// `PyTracebackObject` chain, so a traceback is materialised on demand as a
-/// native instance carrying the standard `tb_frame`/`tb_lineno`/`tb_lasti`/
-/// `tb_next` surface. The shared native class gives every traceback the
-/// Python-visible type name CPython reports
-/// (`type(tb).__name__ == "traceback"`) and is invalidated with the rest of
-/// the type-class cache when a program run resets the heap.
-fn traceback_class() -> i64 {
-    value::native_class("traceback")
+/// Notes and tracebacks live outside the payload (the collector only traces
+/// the payload's `cause`, `context`, `keywords` and `arg_values`), so the side
+/// tables need a key that cannot be observed by a later exception allocated at
+/// the same heap address. The keyword stores a small tagged integer; immediates
+/// need no collector marking even for a user subclass instance whose payload
+/// keywords are not traced.
+const EXC_SIDE_ID_KEY: &str = "$exc_id";
+
+/// Next exception side id. Global (not thread-local) so ids stay unique when
+/// an exception object is observed from another thread; the side tables are
+/// per-thread, but a foreign id can then never alias a local entry.
+static NEXT_SIDE_ID: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// `__traceback__` values assigned explicitly (`with_traceback(...)` or
+    /// `e.__traceback__ = tb`) or materialised while the exception unwinds.
+    /// CPython stores the traceback on the exception; Hydro's payload keeps
+    /// only the raise location, so the chain lives in this side table keyed by
+    /// the exception's [`EXC_SIDE_ID_KEY`] identity. Keying by the tagged value
+    /// (a reused heap address) would let an unrelated exception observe a
+    /// stale entry. Every entry is a permanent thread root (the table is
+    /// Rust-side state the collector cannot see) and the table is cleared by
+    /// [`init`].
+    static TRACEBACKS: RefCell<HashMap<i64, i64>> = RefCell::new(HashMap::new());
+
+    /// The cached `traceback` class together with the heap generation it
+    /// belongs to.
+    static TRACEBACK_CLASS_CACHE: RefCell<Option<(u64, i64)>> = const { RefCell::new(None) };
 }
 
-/// Whether `v` is a traceback object materialised by [`traceback_new`].
+/// The cached native `traceback` class, also exposed as `types.TracebackType`.
+///
+/// Hydro records the raise location per exception payload and materialises one
+/// `PyTracebackObject`-shaped entry per frame on demand. The class carries the
+/// native methods that validate CPython's surface: `__init__` (the four-argument
+/// constructor), `__setattr__`/`__delattr__` (only `tb_next` is writable, with
+/// the loop check) and `__eq__` (two lazily materialised views of the same raise
+/// location compare equal; CPython compares the shared object by identity).
+///
+/// The cache is validated against the heap generation so a runtime reset never
+/// hands out a class from the freed heap.
+pub(crate) fn traceback_class() -> i64 {
+    let generation = crate::heap::generation();
+    if let Some((cached_generation, class)) = TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow()) {
+        if cached_generation == generation && value::as_class(class).is_some() {
+            crate::heap::add_thread_root(class);
+            return class;
+        }
+        TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow_mut() = None);
+    }
+    let methods = vec![
+        (
+            "__init__".to_string(),
+            value::native_function_new("types", "TracebackType.__init__", 5),
+            MethodKind::Normal,
+        ),
+        (
+            "__setattr__".to_string(),
+            value::native_function_new("types", "TracebackType.__setattr__", 3),
+            MethodKind::Normal,
+        ),
+        (
+            "__delattr__".to_string(),
+            value::native_function_new("types", "TracebackType.__delattr__", 2),
+            MethodKind::Normal,
+        ),
+        (
+            "__eq__".to_string(),
+            value::native_function_new("types", "TracebackType.__eq__", 2),
+            MethodKind::Normal,
+        ),
+    ];
+    // This is an internal runtime type: build it through the bare allocator so
+    // the metaclass `__prepare__`/`__new__`/`__init__` hooks do not run (they
+    // are unnecessary here and are not available before builtins initialise).
+    //
+    // Tracebacks are materialised lazily while an exception is pending, so
+    // park the pending exception around the allocation exactly like
+    // [`exception_class`] does and restore it afterwards.
+    let saved = pending().then(pending_value);
+    if saved.is_some() {
+        clear();
+    }
+    let saved_roots = saved.map(|exception| crate::heap::root_values(&[exception]));
+    let class = value::class_new_multi_without_hooks(
+        "traceback".to_string(),
+        Vec::new(),
+        NONE,
+        methods,
+        Vec::new(),
+    );
+    if let Some(exception) = saved {
+        if class != NONE && !pending() {
+            restore_pending(exception);
+        }
+        if let Some(roots) = saved_roots {
+            crate::heap::release_roots(roots);
+        }
+        if class == NONE {
+            return NONE;
+        }
+    }
+    crate::heap::add_thread_root(class);
+    TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow_mut() = Some((generation, class)));
+    class
+}
+
+/// Whether `v` is a traceback object materialised by this module.
 pub(crate) fn is_traceback(v: i64) -> bool {
     value::as_instance(v)
         .and_then(|state| value::as_class(state.class))
         .is_some_and(|class| class.name == "traceback")
 }
 
-/// Builds a traceback for one exception payload.
+/// The side-table identity of `exception`, creating one on first use.
 ///
-/// The single frame comes from the location recorded at raise time (file,
-/// 1-based line and activation name), never from the current stack: reading
-/// `e.__traceback__` after the frame returned must still report where the
-/// exception was raised. Payloads with no recorded activation (an exception
-/// constructed but not raised through source, or a runtime raise outside any
-/// frame) have no traceback, which is the honest `None`.
-pub(crate) fn traceback_new(data: &ExcData) -> Option<i64> {
-    if data.frame.is_empty() {
-        return None;
+/// The id is stored as a reserved payload keyword so every side table can
+/// distinguish the live exception from a later one allocated at the same
+/// tagged address. Returns `None` for values that are not exception payloads.
+fn ensure_exception_side_id(exception: i64) -> Option<i64> {
+    if let Some(id) = exception_side_id(exception) {
+        return Some(id);
     }
+    let next = NEXT_SIDE_ID.fetch_add(1, Ordering::Relaxed);
+    let id = value::encode_int(i64::try_from(next).ok()?)?;
+    let data = exception_data_mut(exception)?;
+    set_exception_keyword(data, EXC_SIDE_ID_KEY, id);
+    Some(id)
+}
+
+/// The side-table identity of `exception`, if one was ever handed out.
+fn exception_side_id(exception: i64) -> Option<i64> {
+    value::exception_data(exception).and_then(|data| keyword_value(data, EXC_SIDE_ID_KEY))
+}
+
+/// The explicitly assigned `__traceback__` of `exception`, if any.
+///
+/// `Some(NONE)` records an explicit clear (`e.__traceback__ = None`), which
+/// differs from "never assigned": a payload that records a raise location would
+/// otherwise report a synthesised chain again.
+fn explicit_traceback(exception: i64) -> Option<i64> {
+    let id = exception_side_id(exception)?;
+    TRACEBACKS.with(|tracebacks| tracebacks.borrow().get(&id).copied())
+}
+
+/// Stores (or clears, with `None`) the explicitly assigned `__traceback__` of
+/// `exception`. The `None` value is remembered so an explicit clear hides the
+/// synthesised raise-location chain.
+pub(crate) fn set_exception_traceback(exception: i64, traceback: i64) {
+    let Some(id) = ensure_exception_side_id(exception) else {
+        return;
+    };
+    if traceback != NONE {
+        crate::heap::add_thread_root(traceback);
+    }
+    TRACEBACKS.with(|tracebacks| {
+        tracebacks.borrow_mut().insert(id, traceback);
+    });
+}
+
+/// Drops an explicit "no traceback" marker when the exception is raised again:
+/// the new raise records a location, so the synthesised chain applies again.
+fn clear_explicit_none(exception: i64) {
+    if explicit_traceback(exception) == Some(NONE) {
+        if let Some(id) = exception_side_id(exception) {
+            TRACEBACKS.with(|tracebacks| {
+                tracebacks.borrow_mut().remove(&id);
+            });
+        }
+    }
+}
+
+/// Builds a one-entry traceback link: `tb_frame`/`tb_lineno`/`tb_lasti` with
+/// `next` as `tb_next`.
+fn traceback_entry(next: i64, frame: i64, lineno: u32) -> i64 {
     let class = traceback_class();
     if class == NONE {
-        return None;
+        return next;
     }
-    let frame = value::frame_new(std::sync::Arc::new(FrameData {
-        name: data.frame.clone(),
+    let roots = crate::heap::root_values(&[class, frame, next]);
+    let traceback = value::instance_new(class);
+    let traceback_roots = crate::heap::root_values(&[traceback]);
+    let line = value::encode_int(i64::from(lineno)).unwrap_or(NONE);
+    let lasti = value::encode_int(-1).expect("-1 fits in a tagged int");
+    value::instance_setattr(traceback, "tb_frame".to_string(), frame);
+    value::instance_setattr(traceback, "tb_lineno".to_string(), line);
+    value::instance_setattr(traceback, "tb_lasti".to_string(), lasti);
+    value::instance_setattr(traceback, "tb_next".to_string(), next);
+    crate::heap::release_roots(traceback_roots);
+    crate::heap::release_roots(roots);
+    traceback
+}
+
+/// A synthetic frame record for one recorded raise location.
+///
+/// The payload records the activation name, file and 1-based line of the raise;
+/// the definition line and code metadata are unknown, so `co_firstlineno` stays
+/// 0 rather than inventing one.
+fn traceback_site_frame(data: &ExcData) -> i64 {
+    value::frame_new(Arc::new(FrameData {
+        // Runtime-compiled module code has no generated activation name;
+        // CPython reports its module frame as `<module>`.
+        name: if data.frame.is_empty() {
+            "<module>".to_string()
+        } else {
+            data.frame.clone()
+        },
         module: Mutex::new(String::new()),
         file: data.file.clone(),
-        // The payload records the current line, not the function's definition
-        // line; `co_firstlineno` stays 0 ("unknown") rather than inventing one.
         first_line: AtomicU32::new(0),
         line: AtomicU32::new(data.line),
-        // A raise location carries no code flags or parameter metadata.
         flags: AtomicU32::new(0),
         argcount: AtomicUsize::new(0),
         trace: Mutex::new(NONE),
+        trace_lines: AtomicBool::new(true),
+        trace_opcodes: AtomicBool::new(false),
         parent: None,
         locals: FrameLocals {
             base: AtomicUsize::new(0),
@@ -1767,19 +2561,253 @@ pub(crate) fn traceback_new(data: &ExcData) -> Option<i64> {
             names: Vec::new(),
             snapshot: Mutex::new(None),
         },
-    }));
-    let roots = crate::heap::root_values(&[class, frame]);
-    let traceback = value::instance_new(class);
-    let traceback_roots = crate::heap::root_values(&[traceback]);
-    let lineno = value::encode_int(i64::from(data.line)).expect("a u32 line fits in a tagged int");
-    let lasti = value::encode_int(-1).expect("-1 fits in a tagged int");
-    value::instance_setattr(traceback, "tb_frame".to_string(), frame);
-    value::instance_setattr(traceback, "tb_lineno".to_string(), lineno);
-    value::instance_setattr(traceback, "tb_lasti".to_string(), lasti);
-    value::instance_setattr(traceback, "tb_next".to_string(), NONE);
-    crate::heap::release_roots(traceback_roots);
+        object: Mutex::new((0, NONE)),
+    }))
+}
+
+/// Whether `frame` is the activation recorded as `data`'s raise site.
+///
+/// The payload stores the activation name and the 1-based line of the raise;
+/// both must agree, so a recursive invocation that happens to share the name
+/// is not mistaken for the site.
+fn frame_is_raise_site(frame: &FrameData, data: &ExcData) -> bool {
+    frame.name == data.frame && frame.current_line() == data.line
+}
+
+/// Whether `chain`'s first entry already describes `frame` at `line`.
+fn traceback_head_matches(chain: i64, frame: i64, line: u32) -> bool {
+    is_traceback(chain)
+        && value::instance_attr(chain, "tb_frame") == Some(frame)
+        && traceback_lineno(chain) == Some(line)
+}
+
+/// Whether `chain`'s first entry belongs to `frame`, at any line.
+///
+/// A frame that raised (or re-raised) already owns its entry: catching the
+/// exception in that same frame adds no second entry, and neither does the
+/// frame returning. Re-raises still add one entry per raise site, which
+/// [`traceback_head_matches`] distinguishes by line.
+fn traceback_head_is_frame(chain: i64, frame: i64) -> bool {
+    is_traceback(chain) && value::instance_attr(chain, "tb_frame") == Some(frame)
+}
+
+/// `value.__traceback__`: the traceback chain visible from the current frame.
+///
+/// While an exception unwinds, [`record_unwinding_traceback`] prepends one
+/// entry per frame that returns, so the common read observes the full chain
+/// CPython builds. This lazy path remains for a payload that was never caught
+/// by a handler (or whose explicit arc was cleared): it reconstructs
+/// `[current frame, raise site]`, skipping the current frame when it is the
+/// raise site. Payloads with no recorded raise location (an exception
+/// constructed but never raised) report only an explicitly assigned traceback,
+/// or `None`.
+fn traceback_of(exception: i64, data: &ExcData) -> i64 {
+    // A pinned/assigned traceback is returned as-is: CPython fixes the chain
+    // at handler entry, and later reads must observe the same object.
+    if let Some(traceback) = explicit_traceback(exception) {
+        return traceback;
+    }
+    if data.frame.is_empty() && data.file.is_empty() && data.line == 0 {
+        return NONE;
+    }
+    let mut next = NONE;
+    let Some(current) = frame_at(0) else {
+        return traceback_entry(next, traceback_site_frame(data), data.line);
+    };
+    let line = current.current_line();
+    if !frame_is_raise_site(&current, data) {
+        next = traceback_entry(next, traceback_site_frame(data), data.line);
+    }
+    traceback_entry(next, frame_object(current), line)
+}
+
+/// Records one traceback link for the activation that is returning while
+/// `exception` unwinds.
+///
+/// CPython prepends an entry for every frame the exception passes through;
+/// generated code (and the interpreter) returns through [`frame_leave`] with
+/// the exception still pending, which is the only observable point for an
+/// intermediate frame. The recorded chain is stored as the exception's explicit
+/// traceback, so later reads and derived exception groups see one stable chain
+/// (`e.__traceback__` must not change with the reading frame).
+///
+/// The first pop seeds the chain. If the popping activation *is* the recorded
+/// raise site, the seed is that real frame at the raise line; otherwise a
+/// synthetic site entry is seeded and the popping frame is prepended. A head
+/// that already describes this activation is left alone, so a re-raise entry
+/// written by [`prepend_reraise_traceback`] is not duplicated while unwinding.
+fn record_unwinding_traceback() {
+    let exception = pending_value();
+    if exception == NONE {
+        return;
+    }
+    let Some(data) = value::exception_data(exception) else {
+        return;
+    };
+    let has_location = !data.frame.is_empty() || !data.file.is_empty() || data.line != 0;
+    let explicit = explicit_traceback(exception).filter(|traceback| *traceback != NONE);
+    if explicit.is_none() && !has_location {
+        return;
+    }
+    let Some(current) = top_frame() else {
+        return;
+    };
+    let site = frame_is_raise_site(&current, data);
+    // Root the exception before materialising frames: that allocates, and a
+    // collection must not reclaim the value being unwound.
+    let roots = crate::heap::root_values(std::slice::from_ref(&exception));
+    let frame = frame_object(current.clone());
+    let line = current.current_line();
+    match explicit {
+        Some(traceback) => {
+            if !site && !traceback_head_is_frame(traceback, frame) {
+                let extended = traceback_entry(traceback, frame, line);
+                set_exception_traceback(exception, extended);
+            }
+        }
+        None if site => {
+            // The raise site is represented by its real frame; no separate
+            // entry is needed for this activation.
+            let seeded = traceback_entry(NONE, frame, data.line);
+            set_exception_traceback(exception, seeded);
+        }
+        None => {
+            let seeded = traceback_entry(NONE, traceback_site_frame(data), data.line);
+            let extended = if traceback_head_is_frame(seeded, frame) {
+                seeded
+            } else {
+                traceback_entry(seeded, frame, line)
+            };
+            set_exception_traceback(exception, extended);
+        }
+    }
     crate::heap::release_roots(roots);
-    Some(traceback)
+}
+
+/// Materialises `exception`'s traceback when it reaches a handler.
+///
+/// CPython fixes `__traceback__` while the exception unwinds to the `except`
+/// arm. Unwinding frames have already been recorded by
+/// [`record_unwinding_traceback`]; the remaining entry is the catching
+/// activation itself, whose line is the call that propagated the exception.
+/// When the exception was raised and caught in the same activation (no frame
+/// returned in between) the chain is just the raise site.
+///
+/// The result is stored as the explicit traceback so later reads return the
+/// same object — `e.__traceback__` must not change with the reading frame, and
+/// [`group_subset`] shares the original group's object with its parts.
+///
+/// A chain that is already pinned or assigned (`with_traceback`, a subset that
+/// copied its original's chain) keeps its entries; only the catching frame is
+/// prepended when it is not already described by the head. A payload that was
+/// never raised has no file location and stays traceback-less.
+fn attach_handling_traceback(exception: i64) {
+    let Some(data) = value::exception_data(exception) else {
+        return;
+    };
+    let has_location = !data.frame.is_empty() || !data.file.is_empty() || data.line != 0;
+    let explicit = explicit_traceback(exception).filter(|traceback| *traceback != NONE);
+    if explicit.is_none() && !has_location {
+        return;
+    }
+    let Some(current) = frame_at(0) else {
+        if explicit.is_none() {
+            let site = traceback_entry(NONE, traceback_site_frame(data), data.line);
+            set_exception_traceback(exception, site);
+        }
+        return;
+    };
+    let site = frame_is_raise_site(&current, data);
+    let roots = crate::heap::root_values(std::slice::from_ref(&exception));
+    let frame = frame_object(current.clone());
+    let line = current.current_line();
+    match explicit {
+        Some(traceback) => {
+            if !site && !traceback_head_is_frame(traceback, frame) {
+                let extended = traceback_entry(traceback, frame, line);
+                set_exception_traceback(exception, extended);
+            }
+        }
+        None if site => {
+            let seeded = traceback_entry(NONE, frame, data.line);
+            set_exception_traceback(exception, seeded);
+        }
+        None => {
+            let seeded = traceback_entry(NONE, traceback_site_frame(data), data.line);
+            let extended = if traceback_head_is_frame(seeded, frame) {
+                seeded
+            } else {
+                traceback_entry(seeded, frame, line)
+            };
+            set_exception_traceback(exception, extended);
+        }
+    }
+    crate::heap::release_roots(roots);
+}
+
+thread_local! {
+    /// Exception whose traceback must survive the implicit `except*` re-raise
+    /// unchanged: CPython's `RERAISE` of the remainder adds no traceback entry,
+    /// so the re-raised group keeps the original's chain (and derived parts
+    /// compare equal by identity). Consumed by
+    /// [`prepend_reraise_traceback`] on the immediately following raise.
+    static PRESERVED_RERAISE: RefCell<Option<i64>> = const { RefCell::new(None) };
+}
+
+/// Marks `exception` as the implicit `except*` remainder: the next raise must
+/// not prepend another entry to its traceback.
+fn preserve_reraise_traceback(exception: i64) {
+    PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = Some(exception));
+}
+
+/// Whether `exception` was marked by [`preserve_reraise_traceback`], clearing
+/// the marker either way (it only ever guards one raise).
+fn take_preserved_reraise(exception: i64) -> bool {
+    PRESERVED_RERAISE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if *slot == Some(exception) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Prepends one traceback entry for a `raise` statement that re-raises an
+/// exception already carrying a chain.
+///
+/// CPython records the raise site at the raise statement, so the new entry's
+/// `tb_next` is the exception's previous chain, whose object identity is
+/// preserved. Generated code maps both `raise value` and a bare `raise` onto
+/// this path; CPython's bare re-raise adds no entry, which is observable as the
+/// currently handled exception, so that object is left untouched. An
+/// `except*` remainder is re-raised implicitly by the runtime, which likewise
+/// adds no entry (see [`preserve_reraise_traceback`]).
+fn prepend_reraise_traceback(exception: i64) {
+    if take_preserved_reraise(exception) {
+        return;
+    }
+    if explicit_traceback(exception).is_none_or(|traceback| traceback == NONE)
+        || handled() == Some(exception)
+    {
+        return;
+    }
+    // Root the exception before materialising the frame: that allocates and a
+    // collection must not reclaim the value being raised.
+    let roots = crate::heap::root_values(&[exception]);
+    let Some(current) = frame_at(0) else {
+        crate::heap::release_roots(roots);
+        return;
+    };
+    let previous = explicit_traceback(exception).unwrap_or(NONE);
+    let line = current.current_line();
+    let frame = frame_object(current);
+    if !traceback_head_matches(previous, frame, line) {
+        let entry = traceback_entry(previous, frame, line);
+        set_exception_traceback(exception, entry);
+    }
+    crate::heap::release_roots(roots);
 }
 
 /// The frame record behind a traceback object, or `None` for any other value.
@@ -1800,10 +2828,221 @@ pub(crate) fn traceback_lineno(traceback: i64) -> Option<u32> {
     u32::try_from(value::as_integer(lineno)?).ok()
 }
 
-/// `value.__traceback__`: the lazily materialised traceback, or `None` when the
-/// payload records no raise location.
-fn traceback_of(data: &ExcData) -> i64 {
-    traceback_new(data).unwrap_or(NONE)
+/// Type name used by the traceback surface's error messages.
+fn traceback_argument_type(value: i64) -> String {
+    if value == NONE {
+        "None".to_string()
+    } else {
+        value::type_name(value).to_string()
+    }
+}
+
+/// `TracebackType.__init__(self, tb_next, tb_frame, tb_lasti, tb_lineno)`.
+///
+/// CPython's constructor stores the four values after validating them; the
+/// parameters are mandatory, `tb_next` accepts a traceback or `None`.
+pub(crate) fn traceback_init(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return raise_with_message(TYPE_ERROR, "TracebackType.__init__ missing self");
+    };
+    let tb_next = args.get(1).copied().unwrap_or(NONE);
+    if tb_next != NONE && !is_traceback(tb_next) {
+        return raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "expected traceback object or None, got '{}'",
+                traceback_argument_type(tb_next)
+            ),
+        );
+    }
+    let frame = args.get(2).copied().unwrap_or(NONE);
+    if value::as_frame(frame).is_none() {
+        return raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "traceback() argument 'tb_frame' must be frame, not {}",
+                traceback_argument_type(frame)
+            ),
+        );
+    }
+    let Some(lasti) = args.get(3).copied().and_then(value::as_integer) else {
+        let given = args.get(3).copied().unwrap_or(NONE);
+        return raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "'{}' object cannot be interpreted as an integer",
+                traceback_argument_type(given)
+            ),
+        );
+    };
+    let Some(lineno) = args.get(4).copied().and_then(value::as_integer) else {
+        let given = args.get(4).copied().unwrap_or(NONE);
+        return raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "'{}' object cannot be interpreted as an integer",
+                traceback_argument_type(given)
+            ),
+        );
+    };
+    store_traceback_fields(instance, tb_next, frame, lasti, lineno)
+}
+
+/// Stores the traceback's four members directly, bypassing `__setattr__` (the
+/// constructor and `__setattr__` share this path).
+fn store_traceback_fields(instance: i64, tb_next: i64, frame: i64, lasti: i64, lineno: i64) -> i64 {
+    let lasti_value = value::encode_int(lasti).unwrap_or(NONE);
+    let lineno_value = value::encode_int(lineno).unwrap_or(NONE);
+    let roots = crate::heap::root_values(&[tb_next, frame, lasti_value, lineno_value]);
+    value::instance_setattr(instance, "tb_next".to_string(), tb_next);
+    value::instance_setattr(instance, "tb_frame".to_string(), frame);
+    value::instance_setattr(instance, "tb_lasti".to_string(), lasti_value);
+    value::instance_setattr(instance, "tb_lineno".to_string(), lineno_value);
+    crate::heap::release_roots(roots);
+    NONE
+}
+
+/// Whether `needle` is reachable from `start` through `tb_next` links.
+fn traceback_chain_contains(start: i64, needle: i64) -> bool {
+    let mut node = start;
+    let mut steps = 0usize;
+    while node != NONE && steps < 1_000_000 {
+        if node == needle {
+            return true;
+        }
+        node = value::instance_attr(node, "tb_next").unwrap_or(NONE);
+        steps += 1;
+    }
+    false
+}
+
+/// `traceback.tb_next = value`: the only writable member.
+pub(crate) fn traceback_setattr(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return raise_with_message(TYPE_ERROR, "traceback.__setattr__ missing self");
+    };
+    let Some(name) = args.get(1).copied().and_then(value::as_str) else {
+        return raise_with_message(TYPE_ERROR, "attribute name must be string");
+    };
+    let new_value = args.get(2).copied().unwrap_or(NONE);
+    match name {
+        "tb_next" => {
+            if new_value != NONE && !is_traceback(new_value) {
+                return raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "expected traceback object, got '{}'",
+                        traceback_argument_type(new_value)
+                    ),
+                );
+            }
+            if new_value != NONE && traceback_chain_contains(new_value, instance) {
+                return raise_with_message(VALUE_ERROR, "traceback loop detected");
+            }
+            value::instance_setattr(instance, "tb_next".to_string(), new_value);
+            NONE
+        }
+        "tb_frame" | "tb_lasti" => raise_with_message(ATTRIBUTE_ERROR, "readonly attribute"),
+        "tb_lineno" => raise_with_message(
+            ATTRIBUTE_ERROR,
+            "attribute 'tb_lineno' of 'traceback' objects is not writable",
+        ),
+        other => raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!(
+                "'traceback' object has no attribute '{other}' and no __dict__ for setting new attributes"
+            ),
+        ),
+    }
+}
+
+/// `del traceback.<member>`.
+pub(crate) fn traceback_delattr(args: &[i64]) -> i64 {
+    let Some(name) = args.get(1).copied().and_then(value::as_str) else {
+        return raise_with_message(TYPE_ERROR, "attribute name must be string");
+    };
+    match name {
+        "tb_next" => raise_with_message(TYPE_ERROR, "can't delete tb_next attribute"),
+        "tb_frame" | "tb_lasti" => raise_with_message(ATTRIBUTE_ERROR, "readonly attribute"),
+        "tb_lineno" => raise_with_message(
+            ATTRIBUTE_ERROR,
+            "attribute 'tb_lineno' of 'traceback' objects is not writable",
+        ),
+        other => raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("'traceback' object has no attribute '{other}'"),
+        ),
+    }
+}
+
+/// Whether two frame values describe the same activation.
+///
+/// Materialised live frames are cached per record, so the common case is value
+/// identity. Synthetic raise-site records are rebuilt for every materialisation,
+/// so their identity is compared by content (`co_name`, file and line).
+fn traceback_frames_equal(left: i64, right: i64) -> bool {
+    if left == right {
+        return true;
+    }
+    let (Some(left), Some(right)) = (value::as_frame(left), value::as_frame(right)) else {
+        return false;
+    };
+    left.data.name == right.data.name
+        && left.data.file == right.data.file
+        && left.data.current_line() == right.data.current_line()
+}
+
+/// Structural equality of two traceback chains: `None == None`, and every link
+/// compares `tb_frame`, `tb_lasti`, `tb_lineno` and `tb_next`.
+fn tracebacks_equal(left: i64, right: i64) -> bool {
+    let mut left = left;
+    let mut right = right;
+    let mut steps = 0usize;
+    loop {
+        if left == right {
+            return true;
+        }
+        if !is_traceback(left) || !is_traceback(right) || steps >= 1_000_000 {
+            return false;
+        }
+        let Some(left_lineno) = traceback_lineno(left) else {
+            return false;
+        };
+        let Some(right_lineno) = traceback_lineno(right) else {
+            return false;
+        };
+        if left_lineno != right_lineno {
+            return false;
+        }
+        let left_lasti = value::instance_attr(left, "tb_lasti")
+            .and_then(value::as_integer)
+            .unwrap_or(-1);
+        let right_lasti = value::instance_attr(right, "tb_lasti")
+            .and_then(value::as_integer)
+            .unwrap_or(-1);
+        if left_lasti != right_lasti {
+            return false;
+        }
+        let left_frame = value::instance_attr(left, "tb_frame").unwrap_or(NONE);
+        let right_frame = value::instance_attr(right, "tb_frame").unwrap_or(NONE);
+        if !traceback_frames_equal(left_frame, right_frame) {
+            return false;
+        }
+        left = value::instance_attr(left, "tb_next").unwrap_or(NONE);
+        right = value::instance_attr(right, "tb_next").unwrap_or(NONE);
+        steps += 1;
+    }
+}
+
+/// `traceback.__eq__(self, other)`: structural chain equality.
+///
+/// CPython tracebacks compare by identity; Hydro materialises the chain from the
+/// stored raise location on every access, so two views of the same location are
+/// equal exactly when their frames and lines agree.
+pub(crate) fn traceback_eq(args: &[i64]) -> i64 {
+    let left = args.first().copied().unwrap_or(NONE);
+    let right = args.get(1).copied().unwrap_or(NONE);
+    value::bool_value(tracebacks_equal(left, right))
 }
 
 /// Attribute lookup on a code object.
@@ -1826,10 +3065,11 @@ pub(crate) fn code_attr(code: i64, name: &str) -> Option<i64> {
         "co_freevars" | "co_cellvars" | "co_names" | "co_consts" => {
             Some(value::tuple_new(Vec::new()))
         }
-        // Hydro keeps no bytecode. The truthful synthetic surface is empty
-        // instruction/line/exception tables, zero stack usage and empty
-        // position iterables, so `dis`/`inspect` observe a code object with no
-        // instructions instead of an `AttributeError`.
+        // Hydro keeps no bytecode, so it has no per-instruction line table:
+        // `co_linetable` cannot encode positions and `co_lines()` has no
+        // offsets to describe. Reporting the empty table, rather than invented
+        // ranges for imaginary instructions, is the truthful surface; only
+        // `co_firstlineno` has a real value.
         "co_code" | "co_linetable" | "co_exceptiontable" => Some(value::bytes_new(Vec::new())),
         "co_stacksize" => Some(int(0)),
         "co_lines" | "co_positions" => Some(value::list_new(Vec::new())),
@@ -1863,6 +3103,10 @@ fn frame_code(data: &Arc<FrameData>) -> i64 {
         name: data.code_name(),
         qualname: data.code_qualname(),
         filename: data.file.clone(),
+        // The frame ABI publishes the first body line the activation executes
+        // (`hydro_frame_bind`), not the `def` line; report that line rather
+        // than inventing the definition. A synthetic traceback frame has no
+        // binding at all and keeps the unknown `0`.
         first_line: data.first_line.load(Ordering::Relaxed),
         argcount: data.argcount.load(Ordering::Relaxed),
         // The frame ABI records only the positional count (`co_argcount`) and
@@ -1932,6 +3176,26 @@ pub(crate) fn pending_value() -> i64 {
     STATE.with(|s| s.borrow().pending.unwrap_or(NONE))
 }
 
+/// Removes and returns the pending exception (or `None`).
+///
+/// Trace/profile callbacks run with their own exception state; the caller
+/// parks the in-flight exception here, roots the returned value, and restores
+/// it with [`restore_pending_value`] after the hook returns.
+pub(crate) fn take_pending_value() -> i64 {
+    let pending = STATE.with(|s| s.borrow_mut().pending.take().unwrap_or(NONE));
+    crate::heap::set_pending_mirror(value::NONE);
+    pending
+}
+
+/// Reinstalls an exception parked by [`take_pending_value`].
+pub(crate) fn restore_pending_value(exception: i64) {
+    if exception == NONE {
+        return;
+    }
+    STATE.with(|s| s.borrow_mut().pending = Some(exception));
+    crate::heap::set_pending_mirror(exception);
+}
+
 pub(crate) fn clear() -> i64 {
     STATE.with(|s| s.borrow_mut().pending = None);
     // Keep the collector's mirror in sync: the exception object is no longer
@@ -1942,6 +3206,10 @@ pub(crate) fn clear() -> i64 {
 
 pub(crate) fn init() {
     STATE.with(|s| *s.borrow_mut() = State::default());
+    // Trace/profile callbacks and the coroutine origin depth belong to the
+    // thread state that is being torn down; their values point into the heap
+    // this reset frees.
+    crate::core::trace::reset();
     // The cached class objects belong to the heap that `hydro_runtime_init`
     // frees right after this call; dropping the cache prevents a later run
     // from handing out a dangling pointer.
@@ -1950,6 +3218,10 @@ pub(crate) fn init() {
     // heap that is about to be freed.
     STAR_SESSIONS.with(|sessions| sessions.borrow_mut().clear());
     NOTES.with(|notes| notes.borrow_mut().clear());
+    TRACEBACKS.with(|tracebacks| tracebacks.borrow_mut().clear());
+    NEXT_SIDE_ID.store(0, Ordering::Relaxed);
+    PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = None);
+    TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow_mut() = None);
     value::clear_type_class_cache();
     crate::heap::set_pending_mirror(value::NONE);
     crate::heap::set_handled_mirror(&[]);
@@ -1958,7 +3230,16 @@ pub(crate) fn init() {
 /// Pushes `value` (a tagged exception or `None`) as the active handler
 /// context. `None` marks a `finally` body entered without an in-flight
 /// exception, so outer handlers are not shadowed by a stale value.
+///
+/// An exception reaching a handler gets its traceback materialised here: the
+/// catching frame is current, which is the last point that can reconstruct
+/// the chain CPython builds while unwinding. Keeping the result as the
+/// explicit traceback makes `e.__traceback__` stable across later reads and
+/// lets a derived group share the original's traceback object.
 pub(crate) fn handler_push(value: i64) -> i64 {
+    if value != NONE {
+        attach_handling_traceback(value);
+    }
     STATE.with(|s| s.borrow_mut().handled.push(value));
     refresh_handled_mirror();
     NONE
@@ -2089,11 +3370,22 @@ fn refresh_handled_mirror() {
 pub(crate) fn exc_info() -> i64 {
     match handled() {
         Some(exception) => {
-            let traceback = value::exception_data(exception).map_or(NONE, traceback_of);
+            let traceback =
+                value::exception_data(exception).map_or(NONE, |data| traceback_of(exception, data));
             value::tuple_new(vec![exception_type(exception), exception, traceback])
         }
         None => value::tuple_new(vec![NONE, NONE, NONE]),
     }
+}
+
+/// The exception whose handler is active, or `None`.
+///
+/// This is CPython's `tstate->exc_info->exc_value` view (including parked
+/// caller stacks): a bare `raise` without a lexical handler context re-raises
+/// it, which is why a helper function called from an `except` arm can re-raise
+/// the caller's exception.
+pub(crate) fn handled_value() -> i64 {
+    handled().unwrap_or(NONE)
 }
 
 /// Class value reported as the first element of [`exc_info`].
@@ -2112,10 +3404,54 @@ fn exception_type(exception: i64) -> i64 {
     }
 }
 
-/// Renders the traceback text CPython's default `sys.excepthook` prints for
-/// `value`: every exception in the cause/context chain, deepest first, each
-/// with its raise location. Returns `None` when `value` is not an exception
-/// object.
+/// Reports `exception` through `sys.unraisablehook`, then clears the pending
+/// exception slot (CPython's `PyErr_WriteUnraisable`/`PyErr_FormatUnraisable`).
+///
+/// `object` is the victim CPython passes in `UnraisableHookArgs.object` (a
+/// finalized `__del__` receiver, a weakref callback's reference) and
+/// `err_msg` the optional context line; `""` maps to `None`. The hook's own
+/// failure is swallowed: an unraisable report must never become the outcome of
+/// the finalizer/callback that produced it.
+pub(crate) fn report_unraisable(exception: i64, object: i64, err_msg: &str) {
+    // The values below outlive the pending slot: root them before clearing.
+    let roots = crate::heap::root_values(&[exception, object]);
+    let _ = clear();
+    let hook = crate::modules::module_get_by_name("sys", "unraisablehook");
+    if pending() {
+        // The module lookup itself failed; drop its error and the handler.
+        let _ = clear();
+        crate::heap::release_roots(roots);
+        return;
+    }
+    if hook == NONE {
+        crate::heap::release_roots(roots);
+        return;
+    }
+    let traceback =
+        value::exception_data(exception).map_or(NONE, |data| traceback_of(exception, data));
+    let message = if err_msg.is_empty() {
+        NONE
+    } else {
+        value::str_alloc(err_msg.to_string())
+    };
+    let unraisable = value::namespace_new(vec![
+        ("exc_type".to_string(), exception_type(exception)),
+        ("exc_value".to_string(), exception),
+        ("exc_traceback".to_string(), traceback),
+        ("err_msg".to_string(), message),
+        ("object".to_string(), object),
+    ]);
+    crate::heap::root_values(std::slice::from_ref(&unraisable));
+    let arguments = [unraisable];
+    let _ = crate::core::builtins::call(hook, 1, arguments.as_ptr());
+    if pending() {
+        let _ = clear();
+    }
+    crate::heap::release_roots(roots);
+}
+
+/// Full text of an exception (message plus traceback/chain) when `value` is
+/// an exception payload; `None` for any other value.
 pub(crate) fn render_exception(value: i64) -> Option<String> {
     value::exception_clone(value).map(|data| render_chain(value, &data))
 }
@@ -2202,7 +3538,7 @@ pub(crate) fn raise_os_error_with_members(
     strerror: &str,
     filename: Option<&str>,
 ) -> i64 {
-    let tag = os_error_tag_for_errno(errno).unwrap_or(OS_ERROR);
+    let tag = os_error_tag_for_errno_or_base(errno);
     let errno_value = value::encode_int(errno).unwrap_or(NONE);
     let strerror_value = value::str_from_bytes(strerror.as_bytes());
     // The allocated `strerror` is only reachable through this Rust local while
@@ -2252,11 +3588,21 @@ fn current_location() -> (String, u32, String) {
         let state = s.borrow();
         ((*state.file).clone(), state.line)
     });
-    let frame = with_frames(|frames| {
+    let activation_frame = with_frames(|frames| {
         frames.last().map_or_else(String::new, |activation| {
             decode_bytes(activation.name, activation.name_len)
         })
     });
+    // The interpreter's published name wins: while `exec`/`compile` code runs
+    // there may still be an enclosing generated activation on the stack, and
+    // attributing the raise to that caller would misname the frame (and make
+    // the handler think the raise and the catch share an activation).
+    let synthetic = STATE.with(|s| s.borrow().frame.clone());
+    let frame = if synthetic.is_empty() {
+        activation_frame
+    } else {
+        synthetic
+    };
     (file, line, frame)
 }
 
@@ -2422,6 +3768,7 @@ pub(crate) fn raise_injected(v: i64, context: Option<i64>) -> i64 {
             let context = context.filter(|&handled| handled != v);
             match context {
                 Some(context) if data.context.is_none() => {
+                    break_context_cycle(v, context);
                     let mut data = data.clone();
                     data.context = Some(context);
                     publish(value::exception_with_data(v, data))
@@ -2529,18 +3876,237 @@ pub(crate) fn raise_exit(code: i64) -> i64 {
 /// GC registration so a collector stopping the world at a safepoint also
 /// marks it. Returns the ABI dummy value (`None`).
 fn publish(exc: i64) -> i64 {
+    // The implicit `except*` re-raise marker only guards the traceback prepend
+    // of one raise; publishing an exception (including through a path that
+    // never prepends) consumes it so it cannot leak to a later, unrelated
+    // raise of the same object.
+    PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = None);
+    STATE.with(|s| s.borrow_mut().pending = Some(exc));
+    crate::heap::set_pending_mirror(exc);
+    // CPython raises the `exception` trace event at the raising instruction,
+    // before the handler runs, so a `sys.settrace` callback observes an
+    // exception caught in the very same frame. `exception_event_once` keeps
+    // `in_hook`, the installed trace function and the per-frame dedupe in one
+    // place; profile hooks never see exception events. The call is cheap when
+    // no trace hook is installed.
+    crate::core::trace::exception_event_once(exc);
+    NONE
+}
+
+/// Reinstalls a pending exception that was parked across a runtime allocation
+/// (class materialisation). Unlike [`publish`] this is not a raise, so it must
+/// not deliver a fresh `exception` trace event.
+fn restore_pending(exc: i64) -> i64 {
     STATE.with(|s| s.borrow_mut().pending = Some(exc));
     crate::heap::set_pending_mirror(exc);
     NONE
 }
 
-/// Normalises the ABI `cause` argument: `None` suppresses the cause
-/// (`raise ... from None`), any other tagged value is stored as the cause.
-fn cause_of(cause: i64) -> Option<i64> {
-    if cause == NONE {
-        None
+/// Instantiates an exception class for `raise X` (or a class used as a cause),
+/// honouring a Python `__new__` override.
+///
+/// CPython's `raise X` calls `X()` and then checks that the result is a
+/// `BaseException` instance. Hydro's exception constructor path builds the
+/// payload directly, so a class with a compiled `__new__` has to run that
+/// allocator here — `class E(Exception): def __new__(cls): return object()`
+/// must yield the `object()`, not an `E` payload.
+fn instantiate_exception_class(class: i64) -> i64 {
+    if let Some(result) = custom_exception_new(class) {
+        return result;
+    }
+    crate::core::builtins::call(class, 0, std::ptr::null())
+}
+
+/// Runs a compiled `__new__` override (and the matching `__init__`) for an
+/// exception class call. `None` means the class uses the runtime's default
+/// exception allocator and the caller should use the normal class call.
+fn custom_exception_new(class: i64) -> Option<i64> {
+    let (_kind, new) = value::class_member(class, "__new__")?;
+    if value::function_signature(new).is_empty() || value::function_full_entry(new) == 0 {
+        return None;
+    }
+    // The native allocator slots installed on builtin classes are defaults,
+    // not user hooks.
+    if value::class_lookup_owner(class, "__new__").is_some_and(value::is_cached_type_class) {
+        return None;
+    }
+    let owner = value::class_lookup_owner(class, "__new__");
+    let result = {
+        let _guard = owner.map(crate::core::methods::DefiningClassGuard::enter);
+        crate::core::methods::call_user_method(
+            class,
+            class,
+            MethodKind::Normal,
+            new,
+            "__new__",
+            &[],
+            &[],
+        )
+    };
+    if pending() {
+        return Some(NONE);
+    }
+    // `type.__call__` runs `__init__` on the allocator's result when it is an
+    // instance of the class.
+    if value::truthy(crate::core::builtins::isinstance(result, class)) {
+        if let Some((init_kind, init)) = value::class_member(class, "__init__") {
+            if !value::function_signature(init).is_empty() && value::function_full_entry(init) != 0
+            {
+                let _guard = value::class_lookup_owner(class, "__init__")
+                    .map(crate::core::methods::DefiningClassGuard::enter);
+                let _ = crate::core::methods::call_user_method(
+                    result,
+                    class,
+                    init_kind,
+                    init,
+                    "__init__",
+                    &[],
+                    &[],
+                );
+                if pending() {
+                    return Some(NONE);
+                }
+            }
+        }
+    }
+    Some(result)
+}
+
+/// Reports CPython's `TypeError` when a class call produced something that is
+/// not a `BaseException` instance, and returns the value unchanged otherwise.
+fn require_exception_instance(value: i64, class: i64) -> i64 {
+    if is_exception_instance(value) {
+        return value;
+    }
+    raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "calling {} should have returned an instance of BaseException, not {}",
+            value::repr(class),
+            value::repr(value::type_class(value))
+        ),
+    );
+    NONE
+}
+
+/// Implements `BaseException.__new__(cls[, *args])`, the allocator a user
+/// exception subclass reaches through `super().__new__(...)`.
+///
+/// A built-in class builds the same payload its constructor would (including
+/// `OSError`'s errno members), while a user subclass is wrapped so the
+/// instance keeps its Python class identity. Keywords follow the class
+/// constructor; a class that takes none reports CPython's `TypeError`.
+pub(crate) fn exception_new_from_class(
+    class: i64,
+    args: &[i64],
+    keywords: &[(String, i64)],
+) -> i64 {
+    if value::as_class(class).is_none() {
+        return raise_with_message(
+            TYPE_ERROR,
+            "BaseException.__new__(X): X is not a type object",
+        );
+    }
+    let native = exception_tag_of_class(class);
+    let Some(tag) = native.or_else(|| value::exception_tag_of_derived_class(class)) else {
+        return raise_with_message(
+            TYPE_ERROR,
+            &format!("{} is not a BaseException subclass", value::repr(class)),
+        );
+    };
+    let name = value::class_display_name(class)
+        .unwrap_or("BaseException")
+        .to_string();
+    // Exact `OSError` maps its errno argument to a subclass; a user subclass
+    // keeps its own identity (CPython's `type is PyExc_OSError` test). A group
+    // subclass validates nesting against its own class and names itself in the
+    // error, so it gets the class-aware constructor.
+    let payload = if is_group_tag(tag) {
+        group_from_call_named(tag, Some(class), args, keywords)
+    } else if is_os_error_tag(tag) {
+        os_error_payload(&name, tag, args, keywords, native.is_some())
     } else {
-        Some(cause)
+        exception_value_from_call(tag, args, keywords)
+    };
+    if pending() {
+        return NONE;
+    }
+    if native.is_some() {
+        return payload;
+    }
+    let Some(data) = value::exception_clone(payload) else {
+        return payload;
+    };
+    value::exc_instance_new(class, data)
+}
+
+/// Raises one of the CPython 3.14 dynamic built-in exceptions by name (see
+/// [`DYNAMIC_EXCEPTIONS`]) with a single string argument.
+///
+/// Used by `compile()`, whose unfinished-source report is the private
+/// `_IncompleteInputError` (a `SyntaxError` subclass).
+pub(crate) fn raise_dynamic_exception(name: &str, message: &str) -> i64 {
+    let Some(class) = dynamic_exception_class(name) else {
+        return raise_with_message(RUNTIME_ERROR, &format!("unknown exception {name}"));
+    };
+    let text = value::str_alloc(message.to_string());
+    let roots = crate::heap::root_values(&[class, text]);
+    let instance = exception_new_from_class(class, &[text], &[]);
+    crate::heap::release_roots(roots);
+    if pending() {
+        return NONE;
+    }
+    raise_value(instance)
+}
+
+/// Normalises the operand of `raise ... from`: `None` suppresses the cause, an
+/// exception instance is stored as-is, and an exception class is instantiated
+/// first (CPython's `_PyErr_ChainExceptions`). Any other value reports
+/// CPython's "exception causes must derive from BaseException" and leaves the
+/// pending exception set.
+fn exception_cause(cause: i64) -> Result<Option<i64>, ()> {
+    if cause == NONE {
+        return Ok(None);
+    }
+    if is_exception_instance(cause) {
+        return Ok(Some(cause));
+    }
+    if value::as_class(cause).is_some() {
+        let instance = instantiate_exception_class(cause);
+        if pending() {
+            return Err(());
+        }
+        let instance = require_exception_instance(instance, cause);
+        if pending() {
+            return Err(());
+        }
+        return Ok(Some(instance));
+    }
+    raise_with_message(
+        TYPE_ERROR,
+        "exception causes must derive from BaseException",
+    );
+    Err(())
+}
+
+/// Breaks an implicit-chaining cycle the way CPython's `_PyErr_ChainExceptions1`
+/// does: when `context`'s chain already reaches `value`, the link that closes
+/// the cycle is cleared before `value.__context__` is set.
+fn break_context_cycle(value: i64, context: i64) {
+    let mut node = context;
+    // A pre-existing foreign cycle must not hang the runtime; a bound is
+    // enough to find every realistic chain.
+    for _ in 0..1_000_000 {
+        let Some(next) = value::exception_data(node).and_then(|data| data.context) else {
+            return;
+        };
+        if next == value {
+            if let Some(data) = exception_data_mut(node) {
+                data.context = None;
+            }
+            return;
+        }
+        node = next;
     }
 }
 
@@ -2642,14 +4208,20 @@ pub(crate) fn raise_msg_ptr(tag: u32, ptr: *const u8, len: usize) -> i64 {
 /// `TypeError: exceptions must derive from BaseException`.
 pub(crate) fn raise_value(v: i64) -> i64 {
     // `raise SomeExceptionClass` instantiates the class with no arguments,
-    // exactly like CPython; only the resulting instance is published.
+    // exactly like CPython; only the resulting instance is published. A class
+    // whose `__new__` returns something other than a `BaseException` instance
+    // is rejected here, not by the class call itself.
     if value::as_class(v).is_some() {
-        let instance = crate::core::builtins::call(v, 0, std::ptr::null());
+        let instance = instantiate_exception_class(v);
         if pending() {
             return NONE;
         }
         if instance == v {
             return raise_with_message(TYPE_ERROR, "exceptions must derive from BaseException");
+        }
+        let instance = require_exception_instance(instance, v);
+        if pending() {
+            return NONE;
         }
         return raise_value(instance);
     }
@@ -2669,11 +4241,20 @@ pub(crate) fn raise_value(v: i64) -> i64 {
     if let Some(data) = exception_data_mut(v) {
         record_raise_location(data);
     }
+    // An explicit `__traceback__ = None` only held until the next raise, which
+    // records a fresh location.
+    clear_explicit_none(v);
+    // CPython's raise statement prepends one entry for this site; an older
+    // chain (assigned with `with_traceback`, pinned at an earlier handler, or
+    // copied into a derived group part) stays linked as `tb_next`, so its
+    // object identity is preserved.
+    prepend_reraise_traceback(v);
     // CPython's `PyException_SetContext` mutates the re-raised object, so
     // `raise` through an outer handler preserves its identity.
     let needs_context = value::exception_data(v).is_some_and(|data| data.context.is_none());
     if needs_context {
         if let Some(context) = handled().filter(|&h| h != v) {
+            break_context_cycle(v, context);
             if !set_exception_context(v, context) {
                 // No exclusive payload (should not happen for a checked
                 // exception); fall back to a copy that keeps the class.
@@ -2709,12 +4290,23 @@ pub(crate) fn exception_message(data: &ExcData) -> String {
         Some(object) => {
             let text = value::ext_object_str(object);
             if text.is_empty() {
-                data.msg.clone()
+                syntax_error_or_message(data)
             } else {
                 text
             }
         }
-        None => data.msg.clone(),
+        None => syntax_error_or_message(data),
+    }
+}
+
+/// `str(exception)` for a native payload: the `SyntaxError` family renders its
+/// filename/line members (CPython's `SyntaxError_str`), every other class uses
+/// the stored message.
+fn syntax_error_or_message(data: &ExcData) -> String {
+    if is_syntax_tag(data.tag) {
+        syntax_error_str(data)
+    } else {
+        data.msg.clone()
     }
 }
 
@@ -2731,7 +4323,11 @@ pub(crate) fn raise_extension(object: i64, tag: u32, message: &str) -> i64 {
 
 /// [`raise_extension`] with an explicit `raise ... from` cause.
 pub(crate) fn raise_extension_from(object: i64, tag: u32, message: &str, cause: i64) -> i64 {
-    raise_extension_with(object, tag, message, cause_of(cause), true)
+    let cause = match exception_cause(cause) {
+        Ok(cause) => cause,
+        Err(()) => return NONE,
+    };
+    raise_extension_with(object, tag, message, cause, true)
 }
 
 fn raise_extension_with(
@@ -2783,8 +4379,14 @@ pub(crate) fn raise_from(tag: u32, msg: i64, cause: i64) -> i64 {
     if tag == SYSTEM_EXIT {
         return raise_exit(msg);
     }
+    // A class cause is instantiated before the new exception is built, so an
+    // invalid or failing cause replaces it (CPython's `_PyErr_ChainExceptions`).
+    let cause = match exception_cause(cause) {
+        Ok(cause) => cause,
+        Err(()) => return NONE,
+    };
     let (text, args, reprs, values) = raise_payload(tag, msg);
-    raise_with_message_cause(tag, &text, args, reprs, values, cause_of(cause), true)
+    raise_with_message_cause(tag, &text, args, reprs, values, cause, true)
 }
 
 /// `hydro_raise_value_from`: `raise value from cause` for an existing exception
@@ -2797,26 +4399,54 @@ pub(crate) fn raise_from(tag: u32, msg: i64, cause: i64) -> i64 {
 /// [`raise_value`].
 pub(crate) fn raise_value_from(v: i64, cause: i64) -> i64 {
     if value::as_class(v).is_some() {
-        let instance = crate::core::builtins::call(v, 0, std::ptr::null());
+        let instance = instantiate_exception_class(v);
         if pending() {
             return NONE;
         }
         if instance == v {
             return raise_with_message(TYPE_ERROR, "exceptions must derive from BaseException");
         }
+        let instance = require_exception_instance(instance, v);
+        if pending() {
+            return NONE;
+        }
         return raise_value_from(instance, cause);
     }
     match value::exception_data(v) {
         Some(data) => {
+            let cause = match exception_cause(cause) {
+                Ok(cause) => cause,
+                Err(()) => return NONE,
+            };
             let mut data = data.clone();
             record_raise_location(&mut data);
-            data.cause = cause_of(cause);
+            data.cause = cause;
             data.suppress_context = true;
             if let Some(context) = handled().filter(|&h| h != v) {
+                break_context_cycle(v, context);
                 data.context = Some(context);
             }
             // Keep a user-defined exception's Python class identity.
-            publish(value::exception_with_data(v, data))
+            let published = value::exception_with_data(v, data);
+            // The copy replaces the object the traceback table is keyed by, so
+            // an explicitly assigned chain follows the exception. Raising it
+            // again prepends this site's entry, keeping the older chain as
+            // `tb_next` (see [`prepend_reraise_traceback`]).
+            if let Some(traceback) = explicit_traceback(v) {
+                if traceback != NONE {
+                    let roots = crate::heap::root_values(&[published]);
+                    let traceback = match frame_at(0) {
+                        Some(current) if handled() != Some(v) => {
+                            let line = current.current_line();
+                            traceback_entry(traceback, frame_object(current), line)
+                        }
+                        _ => traceback,
+                    };
+                    set_exception_traceback(published, traceback);
+                    crate::heap::release_roots(roots);
+                }
+            }
+            publish(published)
         }
         None if value::is_ext_exception(v) => raise_extension_from(v, RUNTIME_ERROR, "", cause),
         None => raise_with_message(TYPE_ERROR, "exceptions must derive from BaseException"),
@@ -2953,12 +4583,6 @@ pub(crate) fn is_exception_class(candidate: i64) -> bool {
 /// payload copies `raise` makes for implicit chaining.
 const GROUP_EXCEPTIONS_KEY: &str = "$exceptions";
 const GROUP_MESSAGE_KEY: &str = "$message";
-/// Identity of the group an `except*` clause split this one from. Kept on
-/// every derived group so the final re-raise can merge re-raised parts back
-/// into the original nesting (CPython compares traceback/cause/context
-/// identity; Hydro materialises tracebacks from the stored raise site and
-/// copies the payload on re-raise, so an explicit origin marker is exact).
-const GROUP_STAR_ROOT_KEY: &str = "$star_root";
 
 /// Whether `tag` is `BaseExceptionGroup` or `ExceptionGroup`.
 pub(crate) fn is_group_tag(tag: u32) -> bool {
@@ -3000,34 +4624,51 @@ enum GroupSource {
     Exact(i64),
 }
 
+/// The saved `repr()` of a non-list/tuple exceptions sequence.
+///
+/// CPython captures it in `BaseExceptionGroup.__new__` so mutating a custom
+/// sequence (a `deque`, an ABC implementation) cannot change the group's
+/// `repr()` afterwards.
+const GROUP_EXCEPTIONS_REPR_KEY: &str = "$exceptions_repr";
+
 /// Builds a group payload with CPython's `BaseExceptionGroup` fields.
 ///
-/// `message` must be a `str` value. `children` must be a validated, non-empty
+/// `message` must be a `str` value, `tag` is the concrete group tag selected
+/// by [`selected_group_tag`], and `children` must be a validated, non-empty
 /// list of exception instances; they are rooted while the payload allocates.
-fn group_value(requested: u32, message: i64, children: &[i64], source: GroupSource) -> i64 {
+/// `saved_repr` is the already-computed `repr()` of a custom sequence source.
+fn group_value(
+    tag: u32,
+    message: i64,
+    children: &[i64],
+    source: GroupSource,
+    saved_repr: Option<i64>,
+) -> i64 {
     let roots = crate::heap::root_values(children);
     crate::heap::root_values(std::slice::from_ref(&message));
-    let tag = if requested == EXCEPTION_GROUP
-        || children.iter().all(|&child| is_nonbase_exception(child))
-    {
-        EXCEPTION_GROUP
-    } else {
-        BASE_EXCEPTION_GROUP
-    };
     let source_value = match source {
         GroupSource::List => value::list_new(children.to_vec()),
         GroupSource::Tuple => value::tuple_new(children.to_vec()),
         GroupSource::Exact(v) => v,
     };
     crate::heap::root_values(std::slice::from_ref(&source_value));
-    let exceptions = match value::as_tuple(source_value) {
-        Some(_) => source_value,
-        None => value::tuple_new(children.to_vec()),
-    };
+    let exceptions = value::tuple_new(children.to_vec());
     let message_text = value::to_string(message);
     let count = children.len();
     let plural = if count > 1 { "s" } else { "" };
     let msg = format!("{message_text} ({count} sub-exception{plural})");
+    let mut keywords = vec![
+        (GROUP_EXCEPTIONS_KEY.to_string(), exceptions),
+        (GROUP_MESSAGE_KEY.to_string(), message),
+    ];
+    if let Some(saved) = saved_repr {
+        crate::heap::root_values(std::slice::from_ref(&saved));
+        keywords.push((GROUP_EXCEPTIONS_REPR_KEY.to_string(), saved));
+    }
+    // `args` is `(message, exceptions)`, but the exceptions tuple must not be
+    // rendered here: it can nest thousands of groups deep, and CPython keeps
+    // the object itself. `arg_reprs` stays empty so `repr(exception)`
+    // materialises the argument representations lazily (and only when asked).
     let data = ExcData {
         tag,
         name: tag_name(tag),
@@ -3039,13 +4680,10 @@ fn group_value(requested: u32, message: i64, children: &[i64], source: GroupSour
         context: None,
         suppress_context: false,
         exit_code: None,
-        args: vec![message_text, value::to_string(source_value)],
+        args: vec![message_text, String::new()],
         arg_values: vec![message, source_value],
-        arg_reprs: vec![value::repr(message), value::repr(source_value)],
-        keywords: vec![
-            (GROUP_EXCEPTIONS_KEY.to_string(), exceptions),
-            (GROUP_MESSAGE_KEY.to_string(), message),
-        ],
+        arg_reprs: Vec::new(),
+        keywords,
         object: None,
     };
     let result = value::exception_new(data);
@@ -3053,18 +4691,185 @@ fn group_value(requested: u32, message: i64, children: &[i64], source: GroupSour
     result
 }
 
+/// Concrete tag of a constructed group.
+///
+/// The exact native `BaseExceptionGroup` downgrades to `ExceptionGroup` when
+/// every member is an ordinary exception; a user subclass keeps its own
+/// ancestry (an `Exception`-derived subclass stays handler-compatible with
+/// `except Exception`, a plain `BaseExceptionGroup` subclass does not).
+fn selected_group_tag(
+    requested: u32,
+    exact: bool,
+    exception_derived: bool,
+    children: &[i64],
+) -> u32 {
+    if !exact {
+        return if exception_derived {
+            EXCEPTION_GROUP
+        } else {
+            BASE_EXCEPTION_GROUP
+        };
+    }
+    if requested == EXCEPTION_GROUP || children.iter().all(|&child| is_nonbase_exception(child)) {
+        EXCEPTION_GROUP
+    } else {
+        BASE_EXCEPTION_GROUP
+    }
+}
+
+/// Whether `v` provides the sequence protocol for the group constructor's
+/// second argument (CPython's `PySequence_Check`): `sq_item` is present, which
+/// excludes sets, mappings, iterators and generators.
+fn is_group_sequence(v: i64) -> bool {
+    value::as_list(v).is_some()
+        || value::as_tuple(v).is_some()
+        || value::as_str(v).is_some()
+        || value::as_bytes(v).is_some()
+        || value::as_range(v).is_some()
+        || value::as_memoryview(v).is_some()
+        || value::as_instance(v).is_some_and(|state| {
+            !value::is_subclass_of(state.class, value::dict_class())
+                && value::class_lookup(state.class, "__getitem__").is_some()
+        })
+}
+
+/// Converts a sequence into its items, like CPython's `PySequence_Tuple`.
+///
+/// Native containers are indexed directly; a user sequence is walked through
+/// `__getitem__` until `IndexError` (the ABC `Sequence` mixin has no runtime
+/// `__iter__` here). Items are pushed as scoped roots because the `Vec` lives
+/// outside the collector's scan; the returned marker must be released by the
+/// caller after it hands the items to [`group_value`].
+fn group_sequence_items(source: i64) -> Result<Option<(Vec<i64>, usize)>, ()> {
+    let roots = crate::heap::root_values(&[]);
+    let mut items: Vec<i64> = Vec::new();
+    let push = |items: &mut Vec<i64>, item: i64| {
+        crate::heap::push_scoped_root(item);
+        items.push(item);
+    };
+    if let Some(values) = value::as_list(source) {
+        for &item in values {
+            push(&mut items, item);
+        }
+    } else if let Some(values) = value::as_tuple(source) {
+        for &item in values {
+            push(&mut items, item);
+        }
+    } else if let Some(text) = value::as_str(source) {
+        for ch in text.chars() {
+            let item = value::str_alloc(ch.to_string());
+            push(&mut items, item);
+        }
+    } else if let Some(bytes) = value::as_bytes(source) {
+        for byte in bytes {
+            let item = crate::ops::int_result(i64::from(*byte));
+            push(&mut items, item);
+        }
+    } else if value::as_range(source).is_some() || value::as_memoryview(source).is_some() {
+        let iterator = crate::iter::iter_of(source);
+        if pending() {
+            crate::heap::release_roots(roots);
+            return Err(());
+        }
+        loop {
+            let mut item = NONE;
+            let status = crate::iter::iter_next(iterator, &mut item);
+            if pending() {
+                crate::heap::release_roots(roots);
+                return Err(());
+            }
+            if status == 0 {
+                break;
+            }
+            push(&mut items, item);
+        }
+    } else if value::as_instance(source).is_some() {
+        if !is_group_sequence(source) {
+            crate::heap::release_roots(roots);
+            return Ok(None);
+        }
+        let mut index: i64 = 0;
+        loop {
+            let key = value::encode_int(index).unwrap_or(NONE);
+            let item = crate::container::subscript(source, key);
+            if pending() {
+                if pending_tag() == i64::from(INDEX_ERROR) {
+                    clear();
+                    break;
+                }
+                crate::heap::release_roots(roots);
+                return Err(());
+            }
+            push(&mut items, item);
+            index += 1;
+        }
+    } else {
+        crate::heap::release_roots(roots);
+        return Ok(None);
+    }
+    Ok(Some((items, roots)))
+}
+
+/// `repr()` of a custom exceptions sequence, as a `str` tagged value.
+///
+/// CPython evaluates `PyObject_Repr` in the constructor, so a user `__repr__`
+/// that returns a non-string reports `TypeError: __repr__ returned non-string`
+/// and one that raises propagates that exception.
+fn group_source_repr(source: i64) -> i64 {
+    if let Some(state) = value::as_instance(source) {
+        if let Some(value::ClassEntry::Method(kind, function)) =
+            value::class_lookup(state.class, "__repr__")
+        {
+            // Only a compiled Python `__repr__` needs this path: the native
+            // renderer already handles the builtin containers and the
+            // inherited `object.__repr__`.
+            if !value::function_signature(function).is_empty()
+                && value::function_full_entry(function) != 0
+            {
+                let result = crate::core::methods::call_user_method(
+                    source,
+                    state.class,
+                    kind,
+                    function,
+                    "__repr__",
+                    &[],
+                    &[],
+                );
+                if pending() {
+                    return NONE;
+                }
+                if let Some(text) = value::as_str(result) {
+                    return value::str_alloc(text.to_string());
+                }
+                return raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "__repr__ returned non-string (type {})",
+                        value::type_name(result)
+                    ),
+                );
+            }
+        }
+    }
+    value::str_alloc(value::repr(source))
+}
+
 /// Validates the `(message, exceptions)` constructor arguments CPython's
 /// `BaseExceptionGroup.__new__` requires and builds the group payload.
-fn group_from_call(tag: u32, values: &[i64], keywords: &[(String, i64)]) -> i64 {
-    let name = tag_name(tag);
-    if !keywords.is_empty() {
-        return raise_with_message(TYPE_ERROR, &format!("{name}() takes no keyword arguments"));
-    }
+///
+/// `class` is the constructed class for a user subclass call (or
+/// `super().__new__`); `None` means the exact native class named by `tag`.
+fn group_from_call_named(
+    tag: u32,
+    class: Option<i64>,
+    values: &[i64],
+    keywords: &[(String, i64)],
+) -> i64 {
     if values.len() != 2 {
         return raise_with_message(
             TYPE_ERROR,
             &format!(
-                "{name}() takes exactly 2 arguments ({} given)",
+                "BaseExceptionGroup.__new__() takes exactly 2 arguments ({} given)",
                 values.len()
             ),
         );
@@ -3074,22 +4879,55 @@ fn group_from_call(tag: u32, values: &[i64], keywords: &[(String, i64)]) -> i64 
         return raise_with_message(
             TYPE_ERROR,
             &format!(
-                "{name}() argument 1 must be str, not {}",
+                "BaseExceptionGroup.__new__() argument 1 must be str, not {}",
                 value::type_name(message)
             ),
         );
     }
     let source = values[1];
-    let children: Vec<i64> = if let Some(items) = value::as_list(source) {
-        items.to_vec()
-    } else if let Some(items) = value::as_tuple(source) {
-        items.to_vec()
-    } else {
+    if !is_group_sequence(source) {
         return raise_with_message(
             TYPE_ERROR,
             "second argument (exceptions) must be a sequence",
         );
+    }
+    // CPython saves the custom sequence's repr before converting it, so a
+    // mutation cannot change the finished group's rendering.
+    let saved_repr = if value::as_list(source).is_some() || value::as_tuple(source).is_some() {
+        None
+    } else {
+        let rendered = group_source_repr(source);
+        if pending() {
+            return NONE;
+        }
+        Some(rendered)
     };
+    let (children, roots) = match group_sequence_items(source) {
+        Ok(Some(items)) => items,
+        Ok(None) => {
+            return raise_with_message(
+                TYPE_ERROR,
+                "second argument (exceptions) must be a sequence",
+            )
+        }
+        Err(()) => return NONE,
+    };
+    let result =
+        finish_group_construction(tag, class, message, source, &children, saved_repr, keywords);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// Validates the converted children and builds the group.
+fn finish_group_construction(
+    tag: u32,
+    class: Option<i64>,
+    message: i64,
+    source: i64,
+    children: &[i64],
+    saved_repr: Option<i64>,
+    keywords: &[(String, i64)],
+) -> i64 {
     if children.is_empty() {
         return raise_with_message(
             VALUE_ERROR,
@@ -3104,14 +4942,89 @@ fn group_from_call(tag: u32, values: &[i64], keywords: &[(String, i64)]) -> i64 
             );
         }
     }
+    let exact = class.is_none_or(|class| exception_tag_of_class(class).is_some());
+    let native_tag = class.is_some_and(|class| exception_tag_of_class(class).is_some());
+    let class_name: Option<String> = match class {
+        Some(class) if !native_tag => Some(
+            value::class_display_name(class)
+                .unwrap_or("BaseExceptionGroup")
+                .to_string(),
+        ),
+        Some(_) => Some(tag_name(tag).to_string()),
+        None => None,
+    };
+    let exception_derived = if exact {
+        tag == EXCEPTION_GROUP
+    } else {
+        tag == EXCEPTION_GROUP
+            || class.is_some_and(|class| value::is_subclass_of(class, exception_class(EXCEPTION)))
+    };
     let nested_base = children.iter().any(|&child| !is_nonbase_exception(child));
-    if tag == EXCEPTION_GROUP && nested_base {
-        return raise_with_message(
-            TYPE_ERROR,
-            "Cannot nest BaseExceptions in an ExceptionGroup",
-        );
+    if nested_base {
+        if exact && tag == EXCEPTION_GROUP {
+            return raise_with_message(
+                TYPE_ERROR,
+                "Cannot nest BaseExceptions in an ExceptionGroup",
+            );
+        }
+        if !exact && exception_derived {
+            return raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "Cannot nest BaseExceptions in '{}'",
+                    class_name.as_deref().unwrap_or("BaseExceptionGroup")
+                ),
+            );
+        }
     }
-    group_value(tag, message, &children, GroupSource::Exact(source))
+    let selected = selected_group_tag(tag, exact, exception_derived, children);
+    if !keywords.is_empty() {
+        let name = if exact {
+            tag_name(selected).to_string()
+        } else {
+            class_name
+                .clone()
+                .unwrap_or_else(|| tag_name(selected).to_string())
+        };
+        return raise_with_message(TYPE_ERROR, &format!("{name}() takes no keyword arguments"));
+    }
+    group_value(
+        selected,
+        message,
+        children,
+        GroupSource::Exact(source),
+        saved_repr,
+    )
+}
+
+/// Validates the `(message, exceptions)` pair for the exact native class named
+/// by `tag`.
+fn group_from_call(tag: u32, values: &[i64], keywords: &[(String, i64)]) -> i64 {
+    group_from_call_named(tag, None, values, keywords)
+}
+
+/// Instantiates a user-defined subclass of a built-in exception class.
+///
+/// Unlike [`exception_value_from_call`] this knows `class`, so a group
+/// subclass validates nesting against its own ancestry and names itself in the
+/// errors, and an `OSError` subclass keeps its identity without errno
+/// remapping or keyword parsing.
+pub(crate) fn exception_value_from_subclass_call(
+    class: i64,
+    tag: u32,
+    values: &[i64],
+    keywords: &[(String, i64)],
+) -> i64 {
+    if is_group_tag(tag) {
+        return group_from_call_named(tag, Some(class), values, keywords);
+    }
+    if is_os_error_tag(tag) {
+        let name = value::class_display_name(class)
+            .unwrap_or("OSError")
+            .to_string();
+        return os_error_payload(&name, tag, values, keywords, false);
+    }
+    exception_value_from_call(tag, values, keywords)
 }
 
 /// Matcher operand of `split`/`subgroup`/`except*`: an exception class, a
@@ -3186,11 +5099,22 @@ fn classify_matcher(matcher: i64, star: bool) -> Result<GroupMatcher, ()> {
 /// pending exception is already installed.
 fn matcher_matches(exc: i64, matcher: &GroupMatcher) -> Result<bool, ()> {
     match matcher {
-        GroupMatcher::Types(types) => Ok(value::exception_data(exc).is_some_and(|data| {
-            types
-                .iter()
-                .any(|&class| class_tag(class).is_some_and(|tag| tag_is_subclass(data.tag, tag)))
-        })),
+        GroupMatcher::Types(types) => {
+            // A user subclass instance carries its real class; matching by tag
+            // alone would let a sibling subclass (`class MyEG(ExceptionGroup)`)
+            // catch every other exception group. Native payloads have no class
+            // beyond their tag, so a user class can never match them.
+            if let Some(state) = value::as_exc_instance(exc) {
+                return Ok(types
+                    .iter()
+                    .any(|&class| value::is_subclass_of(state.class, class)));
+            }
+            Ok(value::exception_data(exc).is_some_and(|data| {
+                types.iter().any(|&class| {
+                    exception_tag_of_class(class).is_some_and(|tag| tag_is_subclass(data.tag, tag))
+                })
+            }))
+        }
         GroupMatcher::Predicate(predicate) => {
             let argv = [exc];
             let result = crate::builtins::call(*predicate, 1, argv.as_ptr());
@@ -3202,33 +5126,151 @@ fn matcher_matches(exc: i64, matcher: &GroupMatcher) -> Result<bool, ()> {
     }
 }
 
+/// Implicitly chains `exception` to `context`, matching the
+/// `_PyErr_SetObject` overwrite that runs while a handled exception is active.
+///
+/// The `except*` machinery calls user `split`/`derive` while the caught group
+/// is the handled exception, so an error raised there observes that group as
+/// its `__context__` (and an explicit context is replaced, not kept).
+fn chain_context(exception: i64, context: i64) {
+    if exception == context || exception == NONE {
+        return;
+    }
+    if let Some(data) = exception_data_mut(exception) {
+        data.context = Some(context);
+    }
+}
+
+/// Raises `tag(message)` and chains it to `context` immediately.
+fn raise_with_context(context: i64, tag: u32, message: &str) {
+    raise_with_message(tag, message);
+    chain_context(pending_value(), context);
+}
+
+/// Whether two exceptions carry the same metadata, CPython's
+/// `is_same_exception_metadata`: notes identity, traceback identity, cause and
+/// context. Hydro materialises tracebacks lazily, so a payload without an
+/// explicitly assigned traceback compares its recorded raise location instead.
+fn same_exception_metadata(left: i64, right: i64) -> bool {
+    let (Some(a), Some(b)) = (value::exception_data(left), value::exception_data(right)) else {
+        return false;
+    };
+    // CPython compares `__notes__` with `PyObject_RichCompareBool`: a split
+    // part owns a shallow copy, so identity would wrongly distinguish it from
+    // the group it came from.
+    let notes_match = match (notes_of(left), notes_of(right)) {
+        (None, None) => true,
+        (Some(first), Some(second)) => {
+            if first == second {
+                true
+            } else {
+                let equal = crate::container::equals(first, second);
+                if pending() {
+                    // A user `__eq__` failure must not leak into the split
+                    // machinery; treat the notes as different.
+                    clear();
+                    false
+                } else {
+                    equal
+                }
+            }
+        }
+        _ => false,
+    };
+    if !notes_match {
+        return false;
+    }
+    let tracebacks_match = match (explicit_traceback(left), explicit_traceback(right)) {
+        (Some(first), Some(second)) => first == second,
+        (None, None) => a.file == b.file && a.line == b.line && a.frame == b.frame,
+        _ => false,
+    };
+    tracebacks_match && a.cause == b.cause && a.context == b.context
+}
+
 /// `exceptiongroup_subset`: derives a group holding `children` with `orig`'s
 /// message, cause, context and notes. `None` for an empty subset.
+///
+/// CPython calls `orig.derive(excs)`, which a subclass may override to keep
+/// its own class (and extra fields such as `EG.code`); the native default
+/// builds a plain `BaseExceptionGroup`/`ExceptionGroup`.
 fn group_subset(orig: i64, children: &[i64]) -> Option<i64> {
     if children.is_empty() {
         return None;
     }
-    let data = value::exception_data(orig)?.clone();
-    let message =
-        keyword_value(&data, GROUP_MESSAGE_KEY).unwrap_or_else(|| value::str_alloc(String::new()));
     let roots = crate::heap::root_values(children);
-    crate::heap::root_values(std::slice::from_ref(&message));
-    let group = group_value(BASE_EXCEPTION_GROUP, message, children, GroupSource::List);
+    crate::heap::root_values(std::slice::from_ref(&orig));
+    let list = value::list_new(children.to_vec());
+    crate::heap::root_values(std::slice::from_ref(&list));
+    let derive = crate::core::methods::getattr(orig, b"derive".as_ptr(), b"derive".len());
+    if pending() {
+        chain_context(pending_value(), orig);
+        crate::heap::release_roots(roots);
+        return None;
+    }
+    crate::heap::root_values(std::slice::from_ref(&derive));
+    let arguments = [list];
+    let derived = crate::core::builtins::call(derive, 1, arguments.as_ptr());
+    if pending() {
+        chain_context(pending_value(), orig);
+        crate::heap::release_roots(roots);
+        return None;
+    }
+    if !is_group_value(derived) {
+        raise_with_context(
+            orig,
+            TYPE_ERROR,
+            "derive must return an instance of BaseExceptionGroup",
+        );
+        crate::heap::release_roots(roots);
+        return None;
+    }
+    crate::heap::root_values(std::slice::from_ref(&derived));
+    let Some(source) = value::exception_data(orig) else {
+        crate::heap::release_roots(roots);
+        return None;
+    };
+    // Read the metadata before taking the mutable borrow: a user `derive`
+    // may return `orig` itself.
+    let cause = source.cause;
+    let context = source.context;
+    let file = source.file.clone();
+    let line = source.line;
+    let frame = source.frame.clone();
+    let Some(group_data) = exception_data_mut(derived) else {
+        crate::heap::release_roots(roots);
+        return None;
+    };
+    // CPython mutates the object `derive` returned (and keeps its identity,
+    // class and instance attributes) instead of building a second group.
+    group_data.cause = cause;
+    group_data.context = context;
+    // `PyException_SetCause` always sets `__suppress_context__`, even for a
+    // missing cause; CPython's subset calls it unconditionally.
+    group_data.suppress_context = true;
+    // CPython's derived group keeps the original's traceback: the subset is a
+    // view of the same raise, and `assertMetadataEqual(orig, subset)` compares
+    // `__traceback__`. Hydro stores the raise location (not a live chain), so
+    // copying file/line/frame reproduces the same chain.
+    group_data.file = file;
+    group_data.line = line;
+    group_data.frame = frame;
+    let group = derived;
     crate::heap::root_values(std::slice::from_ref(&group));
-    let mut group_data = value::exception_data(group)?.clone();
-    group_data.cause = data.cause;
-    group_data.context = data.context;
-    let root = keyword_value(&data, GROUP_STAR_ROOT_KEY).unwrap_or(orig);
-    group_data
-        .keywords
-        .retain(|(key, _)| key != GROUP_STAR_ROOT_KEY);
-    group_data
-        .keywords
-        .push((GROUP_STAR_ROOT_KEY.to_string(), root));
-    let group = value::exception_with_data(group, group_data);
+    if let Some(traceback) = explicit_traceback(orig) {
+        // An explicit `None` is a marker too: the derived part reports no
+        // traceback exactly like the original.
+        set_exception_traceback(group, traceback);
+    }
     if let Some(notes) = notes_of(orig) {
-        if let Some(items) = value::as_list(notes) {
-            let copy = value::list_new(items.to_vec());
+        // CPython shallow-copies a sequence `__notes__` so the parts own
+        // independent lists; a non-sequence value (a user error) is ignored
+        // rather than reported from `split`.
+        let items = value::as_list(notes)
+            .map(|items| items.to_vec())
+            .or_else(|| value::as_tuple(notes).map(|items| items.to_vec()));
+        if let Some(items) = items {
+            let copy = value::list_new(items);
             set_notes(group, copy);
         }
     }
@@ -3242,7 +5284,15 @@ fn split_recursive(
     exc: i64,
     matcher: &GroupMatcher,
     construct_rest: bool,
+    depth: usize,
 ) -> Result<(Option<i64>, Option<i64>), ()> {
+    // CPython's C recursion guard raises `RecursionError` at the configured
+    // limit instead of exhausting the machine stack; the deep-group tests
+    // build 150k levels and expect exactly that.
+    if depth >= crate::modules::recursion_limit() {
+        raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
+        return Err(());
+    }
     if matcher_matches(exc, matcher)? {
         return Ok((Some(exc), None));
     }
@@ -3257,7 +5307,7 @@ fn split_recursive(
     let mut matched: Vec<i64> = Vec::new();
     let mut rest: Vec<i64> = Vec::new();
     for child in children {
-        let (child_match, child_rest) = split_recursive(child, matcher, construct_rest)?;
+        let (child_match, child_rest) = split_recursive(child, matcher, construct_rest, depth + 1)?;
         if let Some(child) = child_match {
             crate::heap::push_scoped_root(child);
             matched.push(child);
@@ -3301,7 +5351,7 @@ fn group_split(object: i64, args: &[i64], keep_rest: bool) -> i64 {
         Err(()) => return NONE,
     };
     let roots = crate::heap::root_values(&[object]);
-    let (matched, rest) = match split_recursive(object, &matcher, keep_rest) {
+    let (matched, rest) = match split_recursive(object, &matcher, keep_rest, 0) {
         Ok(pair) => pair,
         Err(()) => {
             crate::heap::release_roots(roots);
@@ -3357,30 +5407,124 @@ fn group_derive(object: i64, args: &[i64]) -> i64 {
             );
         }
     }
+    // CPython's default `derive` calls the exact `BaseExceptionGroup`
+    // constructor, which selects `ExceptionGroup` when every member is an
+    // ordinary exception.
+    let selected = selected_group_tag(BASE_EXCEPTION_GROUP, true, false, &children);
     group_value(
-        BASE_EXCEPTION_GROUP,
+        selected,
         message,
         &children,
         GroupSource::Exact(source),
+        None,
     )
 }
 
+/// Class-namespace wrapper for `BaseExceptionGroup.derive(excs)`: the wrapper
+/// ABI receives the bound receiver followed by the single operand.
+extern "C" fn exception_group_derive_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return raise_with_message(TYPE_ERROR, "derive() requires an exception group");
+    }
+    // SAFETY: the wrapper is called with its checked arity (2 values).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    group_derive(args[0], &args[1..])
+}
+
+/// Class-namespace wrapper for `BaseExceptionGroup.split(matcher)`.
+extern "C" fn exception_group_split_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return raise_with_message(TYPE_ERROR, "split() requires an exception group");
+    }
+    // SAFETY: the wrapper is called with its checked arity (2 values).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    group_split(args[0], &args[1..], true)
+}
+
+/// Class-namespace wrapper for `BaseExceptionGroup.subgroup(matcher)`.
+extern "C" fn exception_group_subgroup_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return raise_with_message(TYPE_ERROR, "subgroup() requires an exception group");
+    }
+    // SAFETY: the wrapper is called with its checked arity (2 values).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    group_split(args[0], &args[1..], false)
+}
+
+/// Class-namespace wrapper for `BaseExceptionGroup.__class_getitem__`.
+extern "C" fn exception_group_class_getitem_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return raise_with_message(
+            TYPE_ERROR,
+            "BaseExceptionGroup.__class_getitem__ missing arguments",
+        );
+    }
+    // SAFETY: the wrapper is called with its checked arity (2 values).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    exception_group_class_getitem(args[0], args[1])
+}
+
+/// `BaseExceptionGroup[parameters]` / `ExceptionGroup[parameters]`: a
+/// `types.GenericAlias` whose origin is the group class.
+///
+/// `parameters` follows CPython's `__class_getitem__`: a tuple becomes the
+/// alias's argument tuple and any other value a one-element tuple. The class
+/// subscription path (`container::subscript`) should call this helper directly
+/// for a group-class operand, or reach it through the `__class_getitem__`
+/// classmethod slot installed by [`exception_class`] (both have the signature
+/// `(origin_class, parameters) -> alias`).
+pub(crate) fn exception_group_class_getitem(origin: i64, parameters: i64) -> i64 {
+    let class = crate::modules::types::constant("GenericAlias");
+    if pending() || class == NONE {
+        return NONE;
+    }
+    let items = match value::as_tuple(parameters) {
+        Some(items) => items.to_vec(),
+        None => vec![parameters],
+    };
+    let roots = crate::heap::root_values(&[origin, parameters, class]);
+    let arguments = value::tuple_new(items);
+    let empty = value::tuple_new(Vec::new());
+    let inner_roots = crate::heap::root_values(&[arguments, empty]);
+    let alias = value::instance_new(class);
+    let alias_roots = crate::heap::root_values(&[alias]);
+    value::instance_setattr(alias, "__origin__".to_string(), origin);
+    value::instance_setattr(alias, "__args__".to_string(), arguments);
+    value::instance_setattr(alias, "__parameters__".to_string(), empty);
+    crate::heap::release_roots(alias_roots);
+    crate::heap::release_roots(inner_roots);
+    crate::heap::release_roots(roots);
+    alias
+}
+
 // `BaseException.__notes__` storage. Hydro's exception payload is immutable,
-// so notes live in a thread-local side table keyed by the exception value;
-// each list is a permanent thread root and the table is cleared by `init`.
+// so notes live in a thread-local side table keyed by the exception's
+// [`EXC_SIDE_ID_KEY`] identity; each list is a permanent thread root and the
+// table is cleared by `init`.
 thread_local! {
     static NOTES: RefCell<HashMap<i64, i64>> = RefCell::new(HashMap::new());
 }
 
 fn notes_of(object: i64) -> Option<i64> {
-    NOTES.with(|notes| notes.borrow().get(&object).copied())
+    let id = exception_side_id(object)?;
+    NOTES.with(|notes| notes.borrow().get(&id).copied())
 }
 
 fn set_notes(object: i64, list: i64) {
+    let Some(id) = ensure_exception_side_id(object) else {
+        return;
+    };
     crate::heap::add_thread_root(list);
     NOTES.with(|notes| {
-        notes.borrow_mut().insert(object, list);
+        notes.borrow_mut().insert(id, list);
     });
+}
+
+/// Drops `object`'s notes (CPython's `del e.__notes__`), returning the removed
+/// value when there was one.
+fn remove_notes(object: i64) -> Option<i64> {
+    let id = exception_side_id(object)?;
+    NOTES.with(|notes| notes.borrow_mut().remove(&id))
 }
 
 /// `BaseException.add_note(note)`: appends to `__notes__`, creating the list on
@@ -3404,10 +5548,19 @@ fn add_note(object: i64, args: &[i64]) -> i64 {
             list
         }
     };
-    if let Some(mut items) = value::list_items_mut(list) {
-        items.push(note);
-        crate::heap::write_barrier_edge(list, note);
-    }
+    let Some(mut items) = value::list_items_mut(list) else {
+        // CPython stores whatever `__notes__` was assigned and `add_note`
+        // appends to it, so a non-list value reports the append failure.
+        return raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!(
+                "'{}' object has no attribute 'append'",
+                value::type_name(list)
+            ),
+        );
+    };
+    items.push(note);
+    crate::heap::write_barrier_edge(list, note);
     NONE
 }
 
@@ -3479,13 +5632,23 @@ fn projection_recursive(exc: i64, leaves: &[i64]) -> Option<i64> {
     result
 }
 
+/// Whether `entry` is a part of `orig` re-raised by an `except*` clause.
+///
+/// CPython compares exception metadata (`is_same_exception_metadata`): a part
+/// returned by `split`/`derive` copies the original's traceback, cause and
+/// context, so re-raising it is distinguishable from an exception constructed
+/// in the clause body.
+fn is_reraised_part(entry: i64, orig: i64) -> bool {
+    entry == orig || same_exception_metadata(entry, orig)
+}
+
 /// `_PyExc_PrepReraiseStar`: computes the exception to raise after the last
 /// `except*` clause.
 ///
-/// Re-raised parts (groups derived from `orig`, identified by the origin
-/// marker) are merged back into their original nesting; exceptions raised by
-/// clause bodies are collected into a new `ExceptionGroup("")` together with
-/// the projection, or returned directly when it is the only entry.
+/// Re-raised parts (derived from `orig`, identified by matching metadata) are
+/// merged back into their original nesting; exceptions raised by clause bodies
+/// are collected into a new `ExceptionGroup("")` together with the projection,
+/// or returned directly when it is the only entry.
 fn prep_reraise_star(orig: i64, results: &[i64]) -> i64 {
     let present: Vec<i64> = results.iter().copied().filter(|&v| v != NONE).collect();
     if present.is_empty() {
@@ -3500,10 +5663,7 @@ fn prep_reraise_star(orig: i64, results: &[i64]) -> i64 {
     let mut raised = Vec::new();
     let mut reraised = Vec::new();
     for &entry in &present {
-        let is_reraise = value::exception_data(entry).is_some_and(|data| {
-            is_group_tag(data.tag) && keyword_value(data, GROUP_STAR_ROOT_KEY) == Some(orig)
-        });
-        if is_reraise {
+        if is_reraised_part(entry, orig) {
             reraised.push(entry);
         } else {
             crate::heap::push_scoped_root(entry);
@@ -3532,7 +5692,8 @@ fn prep_reraise_star(orig: i64, results: &[i64]) -> i64 {
         if raised.len() > 1 {
             raised.retain(|&entry| entry != NONE);
             let empty = value::str_alloc(String::new());
-            group_value(BASE_EXCEPTION_GROUP, empty, &raised, GroupSource::List)
+            let selected = selected_group_tag(BASE_EXCEPTION_GROUP, true, false, &raised);
+            group_value(selected, empty, &raised, GroupSource::List, None)
         } else {
             raised[0]
         }
@@ -3567,8 +5728,14 @@ fn star_index(token: i64) -> Option<usize> {
 }
 
 /// Opens an `except*` split session and returns its tagged token.
+///
+/// The caught group's traceback is fixed here, exactly when CPython reaches the
+/// `except*` dispatch (before any `split`/`derive` runs), so the parts produced
+/// by splitting copy the same object and `part.__traceback__` keeps the
+/// original's identity.
 pub(crate) fn star_begin(orig: i64) -> i64 {
     let roots = crate::heap::root_values(&[orig]);
+    attach_handling_traceback(orig);
     STAR_SESSIONS.with(|sessions| {
         let mut sessions = sessions.borrow_mut();
         sessions.push(StarSession {
@@ -3581,16 +5748,117 @@ pub(crate) fn star_begin(orig: i64) -> i64 {
     })
 }
 
+/// Validates the pair returned by a `split` override, reporting CPython's
+/// exact `TypeError` (chained to `orig`) when it is not a 2-tuple.
+fn validate_split_pair(object: i64, orig: i64, pair: i64) -> Result<(i64, i64), ()> {
+    // CPython requires an exact tuple (`PyTuple_CheckExact`); a tuple
+    // subclass instance is rejected like any other object.
+    let items = if value::as_instance(pair).is_none() {
+        value::as_tuple(pair)
+    } else {
+        None
+    };
+    let Some(items) = items else {
+        raise_with_context(
+            orig,
+            TYPE_ERROR,
+            &format!(
+                "{}.split must return a tuple, not {}",
+                value::type_name_of(object),
+                value::type_name_of(pair)
+            ),
+        );
+        return Err(());
+    };
+    if items.len() < 2 {
+        raise_with_context(
+            orig,
+            TYPE_ERROR,
+            &format!(
+                "{}.split must return a 2-tuple, got tuple of size {}",
+                value::type_name_of(object),
+                items.len()
+            ),
+        );
+        return Err(());
+    }
+    Ok((items[0], items[1]))
+}
+
+/// Calls `object.split(matcher)` for a partial `except*` match and validates
+/// the returned pair exactly like CPython's `_PyEval_ExceptionGroupMatch`.
+///
+/// Going through the method (instead of the internal splitter) honours a
+/// subclass override, including its error reporting; a returned pair that is
+/// not an exact tuple or has fewer than two entries is converted into
+/// CPython's `TypeError`, chained to the original group.
+fn split_pair(object: i64, matcher_value: i64, orig: i64) -> Result<(i64, i64), ()> {
+    let roots = crate::heap::root_values(&[object, matcher_value, orig]);
+    let method = crate::core::methods::getattr(object, b"split".as_ptr(), b"split".len());
+    if pending() {
+        chain_context(pending_value(), orig);
+        crate::heap::release_roots(roots);
+        return Err(());
+    }
+    crate::heap::root_values(std::slice::from_ref(&method));
+    let arguments = [matcher_value];
+    let pair = crate::core::builtins::call(method, 1, arguments.as_ptr());
+    if pending() {
+        chain_context(pending_value(), orig);
+        crate::heap::release_roots(roots);
+        return Err(());
+    }
+    crate::heap::root_values(std::slice::from_ref(&pair));
+    let Ok((matched, rest)) = validate_split_pair(object, orig, pair) else {
+        crate::heap::release_roots(roots);
+        return Err(());
+    };
+    crate::heap::release_roots(roots);
+    crate::heap::push_scoped_root(matched);
+    if rest != NONE {
+        crate::heap::push_scoped_root(rest);
+    }
+    Ok((matched, rest))
+}
+
+/// Drops an `except*` session whose dispatch is being aborted by an error.
+///
+/// CPython's generated cleanup pops the try block and reraises; Hydro's session
+/// lives outside the machine stack, so the runtime has to release it (and its
+/// roots) when matching fails and the caller will never reach `star_finish`.
+fn abort_star_session(index: usize) {
+    let session = STAR_SESSIONS.with(|sessions| {
+        let mut sessions = sessions.borrow_mut();
+        if index + 1 == sessions.len() {
+            sessions.pop()
+        } else {
+            None
+        }
+    });
+    if let Some(session) = session {
+        crate::heap::release_roots(session.roots);
+    }
+}
+
 /// `except*` handler matching (`_PyEval_ExceptionGroupMatch`): returns the
 /// subset of the current remainder selected by `matcher`, or `None`.
 pub(crate) fn star_match(token: i64, matcher_value: i64) -> i64 {
     let Some(index) = star_index(token) else {
         return NONE;
     };
-    let rest = STAR_SESSIONS.with(|sessions| sessions.borrow()[index].rest);
+    let (rest, orig) = STAR_SESSIONS.with(|sessions| {
+        let sessions = sessions.borrow();
+        (sessions[index].rest, sessions[index].orig)
+    });
     let matcher = match classify_matcher(matcher_value, true) {
         Ok(matcher) => matcher,
-        Err(()) => return NONE,
+        Err(()) => {
+            // CPython evaluates the matcher while the caught group is the
+            // handled exception, so an invalid operand chains to it.
+            chain_context(pending_value(), orig);
+            abort_star_session(index);
+            return NONE;
+        }
     };
     let matched;
     let new_rest;
@@ -3606,27 +5874,31 @@ pub(crate) fn star_match(token: i64, matcher_value: i64) -> i64 {
                 } else {
                     // A naked exception is wrapped in a one-element group.
                     let empty = value::str_alloc(String::new());
-                    let wrapped = group_value(EXCEPTION_GROUP, empty, &[rest], GroupSource::List);
+                    let wrapped =
+                        group_value(EXCEPTION_GROUP, empty, &[rest], GroupSource::List, None);
                     matched = wrapped;
                     new_rest = NONE;
                 }
             }
-            Ok(false) if is_group_value(rest) => match split_recursive(rest, &matcher, true) {
-                Ok((Some(part), remainder)) => {
+            Ok(false) if is_group_value(rest) => match split_pair(rest, matcher_value, orig) {
+                Ok((part, remainder)) => {
                     matched = part;
-                    new_rest = remainder.unwrap_or(NONE);
+                    new_rest = remainder;
                 }
-                Ok((None, remainder)) => {
-                    matched = NONE;
-                    new_rest = remainder.unwrap_or(NONE);
+                Err(()) => {
+                    abort_star_session(index);
+                    return NONE;
                 }
-                Err(()) => return NONE,
             },
             Ok(false) => {
                 matched = NONE;
                 new_rest = rest;
             }
-            Err(()) => return NONE,
+            Err(()) => {
+                chain_context(pending_value(), orig);
+                abort_star_session(index);
+                return NONE;
+            }
         }
     }
     if matched != NONE {
@@ -3675,6 +5947,11 @@ pub(crate) fn star_finish(token: i64) -> i64 {
         results.push(session.rest);
     }
     let result = prep_reraise_star(session.orig, &results);
+    if result != NONE {
+        // CPython re-raises the merged remainder with `RERAISE`, which adds no
+        // traceback entry; the derived group keeps the original's chain.
+        preserve_reraise_traceback(result);
+    }
     crate::heap::release_roots(session.roots);
     result
 }
@@ -3742,7 +6019,7 @@ pub(crate) fn exception_attr(object: i64, name: &str) -> Option<i64> {
         "__cause__" => data.cause.unwrap_or(NONE),
         "__context__" => data.context.unwrap_or(NONE),
         "__suppress_context__" => value::bool_value(data.suppress_context),
-        "__traceback__" => traceback_of(data),
+        "__traceback__" => traceback_of(object, data),
         // `StopIteration.value`: the generator return value. CPython stores it
         // as a mutable member initialised from the first positional argument;
         // a subclass instance that assigned the name keeps its attribute.
@@ -3778,11 +6055,21 @@ pub(crate) fn exception_attr(object: i64, name: &str) -> Option<i64> {
         {
             value::bound_method_new(object, name.to_string())
         }
+        // `OSError` members. `errno`/`strerror`/`filename`/`filename2` are
+        // writable members that default to `None`; `characters_written` is a
+        // getset whose getter reports `AttributeError` until a value is set
+        // (`BlockingIOError(errno, strerror, n)` sets it on construction).
+        "errno" | "strerror" | "filename" | "filename2" if is_os_error_tag(data.tag) => {
+            keyword_value(data, name).unwrap_or(NONE)
+        }
+        "characters_written" if is_os_error_tag(data.tag) => keyword_value(data, name)?,
         // `SyntaxError.msg` is the exception's message. The remaining members
         // (`filename`, `lineno`, `offset`, `text`, `end_lineno`, `end_offset`)
         // are keyword-backed and default to `None`, exactly like CPython's
         // member descriptors for an error built without source info.
-        "msg" if is_syntax_tag(data.tag) => value::str_alloc(data.msg.clone()),
+        "msg" if is_syntax_tag(data.tag) => {
+            keyword_value(data, "msg").unwrap_or_else(|| value::str_alloc(data.msg.clone()))
+        }
         _ => {
             if !exception_keyword_names(data.tag).contains(&name) {
                 return None;
@@ -3804,6 +6091,54 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
     let exception_instance =
         |v: i64| value::exception_data(v).is_some() || value::is_ext_exception(v);
     match name {
+        // `BaseException.args` is a real writable member: CPython's setter
+        // runs the value through `PySequence_Tuple`, so `e.args = [1, 2]`
+        // stores `(1, 2)`. The rendered message follows the new arguments for
+        // every class whose `str()` reads `args`; `OSError` (members), the
+        // `SyntaxError` family (keywords) and groups (`message` + `exceptions`)
+        // keep their dedicated rendering.
+        "args" => {
+            let (items, roots) = match iteration_items(new_value) {
+                Ok(items) => items,
+                Err(()) => return Some(NONE),
+            };
+            let mut rendered = Vec::with_capacity(items.len());
+            let mut reprs = Vec::with_capacity(items.len());
+            for &item in &items {
+                rendered.push(value::to_string(item));
+                reprs.push(value::repr(item));
+            }
+            let message = (!is_group_tag(tag) && !is_os_error_tag(tag) && !is_syntax_tag(tag))
+                .then(|| message_from_args(tag, &rendered, &reprs));
+            let Some(data) = exception_data_mut(object) else {
+                crate::heap::release_roots(roots);
+                return Some(NONE);
+            };
+            data.arg_values = items;
+            data.args = rendered;
+            data.arg_reprs = reprs;
+            if let Some(message) = message {
+                data.msg = message;
+            }
+            crate::heap::release_roots(roots);
+            Some(NONE)
+        }
+        // `__notes__` is an ordinary writable attribute in CPython (stored in
+        // the instance dict); `add_note`/`split` validate it themselves.
+        "__notes__" => {
+            set_notes(object, new_value);
+            Some(NONE)
+        }
+        // `message` and `exceptions` are read-only member descriptors on
+        // groups; a user subclass instance must not gain them as plain
+        // attributes.
+        "message" | "exceptions" if is_group_tag(tag) => Some(raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!(
+                "attribute '{name}' of '{}' objects is not writable",
+                tag_name(tag)
+            ),
+        )),
         "value" if tag == STOP_ITERATION => {
             let data = exception_data_mut(object)?;
             // The member starts as `args[0]`; assignment replaces it while
@@ -3852,44 +6187,108 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             data.suppress_context = true;
             Some(NONE)
         }
+        // `__traceback__` is a writable getset in CPython; the value must be a
+        // traceback or `None`, and assignment replaces the chain a later raise
+        // prepends to.
+        "__traceback__" => {
+            if new_value != NONE && !is_traceback(new_value) {
+                return Some(raise_with_message(
+                    TYPE_ERROR,
+                    "__traceback__ must be a traceback or None",
+                ));
+            }
+            set_exception_traceback(object, new_value);
+            Some(NONE)
+        }
         "__suppress_context__" => {
             let data = exception_data_mut(object)?;
             data.suppress_context = value::truthy(new_value);
             Some(NONE)
         }
-        // PEP 678: `e.__notes__ = value` installs the member, exactly like
-        // CPython's writable getset (any object is accepted).
-        "__notes__" => {
-            set_notes(object, new_value);
+        // CPython's `OSError` member descriptors are writable.
+        "errno" | "strerror" | "filename" if is_os_error_tag(tag) => {
+            let data = exception_data_mut(object)?;
+            set_exception_keyword(data, os_error_member_key(name), new_value);
+            Some(NONE)
+        }
+        "filename2" if is_os_error_tag(tag) => {
+            let data = exception_data_mut(object)?;
+            set_exception_keyword(data, name, new_value);
+            Some(NONE)
+        }
+        // `characters_written` is stored as a number (`PyNumber_AsSsize_t`);
+        // the getter reports `AttributeError` until an assignment happens.
+        "characters_written" if is_os_error_tag(tag) => {
+            let Some(number) = value::as_integer(new_value) else {
+                return Some(raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        value::type_name(new_value)
+                    ),
+                ));
+            };
+            let stored = value::encode_int(number).unwrap_or(NONE);
+            let data = exception_data_mut(object)?;
+            set_exception_keyword(data, name, stored);
             Some(NONE)
         }
         _ => None,
     }
 }
 
-/// Deletion of a key-backed `BaseException` member (`del e.__notes__`).
-///
-/// `None` means the name is not part of the deletion surface; a missing
-/// `__notes__` reports CPython's `AttributeError`.
-pub(crate) fn exception_delattr(object: i64, name: &str) -> Option<i64> {
-    value::exception_data(object)?;
+/// Storage key of a writable `OSError` member descriptor.
+fn os_error_member_key(name: &str) -> &'static str {
     match name {
-        "__notes__" => {
-            let removed = NOTES.with(|notes| notes.borrow_mut().remove(&object).is_some());
-            if removed {
-                Some(NONE)
-            } else {
-                Some(raise_with_message(
-                    ATTRIBUTE_ERROR,
-                    &format!(
-                        "'{}' object has no attribute '__notes__'",
-                        value::type_name_of(object)
-                    ),
-                ))
-            }
-        }
-        _ => None,
+        "errno" => OS_ERRNO_KEY,
+        "strerror" => OS_STRERROR_KEY,
+        _ => OS_FILENAME_KEY,
     }
+}
+
+/// Stores (or replaces) one keyword-backed exception member.
+fn set_exception_keyword(data: &mut ExcData, name: &str, value: i64) {
+    if let Some(slot) = data
+        .keywords
+        .iter_mut()
+        .find(|(keyword, _)| keyword == name)
+    {
+        slot.1 = value;
+        return;
+    }
+    data.keywords.push((name.to_string(), value));
+}
+
+/// Removes a writable exception attribute (`del e.name`).
+///
+/// Returns `None` when `name` is not a deletable exception member, so the
+/// caller reports its own `AttributeError`; the only deletable member is
+/// `OSError.characters_written` (CPython's getset delete resets it, and
+/// deleting an unset value reports `AttributeError`).
+pub(crate) fn exception_delattr(object: i64, name: &str) -> Option<i64> {
+    // Frames have a `__delattr__` surface of their own (`bdb` clears a local
+    // trace function with `del frame.f_trace`); route it here, where the
+    // generic deletion path already lands for every object.
+    if value::as_frame(object).is_some() {
+        return frame_delattr(object, name);
+    }
+    if name == "__notes__" {
+        return remove_notes(object).map(|_| NONE);
+    }
+    let tag = value::exception_data(object)?.tag;
+    if name != "characters_written" || !is_os_error_tag(tag) {
+        return None;
+    }
+    let was_set = value::exception_data(object)?
+        .keywords
+        .iter()
+        .any(|(keyword, _)| keyword == name);
+    if !was_set {
+        return None;
+    }
+    let data = exception_data_mut(object)?;
+    data.keywords.retain(|(keyword, _)| keyword != name);
+    Some(NONE)
 }
 
 /// Whether the receiver's Python class defines `name` itself. Used to keep a
@@ -3932,7 +6331,7 @@ pub(crate) fn exception_method_call(object: i64, method: &str, args: &[i64]) -> 
         "with_traceback" => exception_impl::with_traceback(object, args),
         // `BaseException.__init__` resets `args`; Hydro's payload is immutable,
         // so it validates the call and keeps the construction-time `args`.
-        "__init__" => exception_impl::init(object, data, args),
+        "__init__" => exception_impl::init(object, args),
         "add_note" => add_note(object, args),
         // A user subclass that overrides one of these keeps its own method;
         // returning `None` lets the instance dispatch find it.
@@ -3970,6 +6369,35 @@ fn keyword_value(data: &ExcData, name: &str) -> Option<i64> {
         .iter()
         .find(|(keyword, _)| keyword == name)
         .map(|(_, value)| *value)
+}
+
+/// Collects any iterable into a `Vec`, like CPython's `PySequence_Tuple`
+/// fallback to the iterator protocol (`e.args = "ab"` gives `('a', 'b')`).
+///
+/// Items are scoped roots because the `Vec` lives outside the collector's
+/// scan; the marker is released by the caller.
+fn iteration_items(source: i64) -> Result<(Vec<i64>, usize), ()> {
+    let roots = crate::heap::root_values(&[]);
+    let iterator = crate::iter::iter_of(source);
+    if pending() {
+        crate::heap::release_roots(roots);
+        return Err(());
+    }
+    let mut items = Vec::new();
+    loop {
+        let mut item = NONE;
+        let status = crate::iter::iter_next(iterator, &mut item);
+        if pending() {
+            crate::heap::release_roots(roots);
+            return Err(());
+        }
+        if status == 0 {
+            break;
+        }
+        crate::heap::push_scoped_root(item);
+        items.push(item);
+    }
+    Ok((items, roots))
 }
 
 /// Builds the `args` tuple for [`exception_attr`].
@@ -4037,6 +6465,18 @@ pub(crate) fn uncaught() -> i64 {
         keywords: Vec::new(),
         object: None,
     });
+
+    // A `pytest.skip()`/`unittest.SkipTest` escaping the module body is the
+    // runner's "this test module skipped itself" signal: CPython's unittest
+    // reports `Skipped: <reason>` and exits successfully instead of failing.
+    if data.tag == SKIPPED {
+        let stderr = std::io::stderr();
+        let mut stderr = stderr.lock();
+        let _ = writeln!(stderr, "Skipped: {}", data.msg);
+        let _ = stderr.flush();
+        clear();
+        return 0;
+    }
 
     // `SystemExit` never renders a traceback. An integer code becomes the
     // process status (masked to the byte the OS sees); a message is printed
@@ -4367,6 +6807,149 @@ mod tests {
         assert_eq!(frame.file, "test.py");
         assert_eq!(frame.current_line(), 11);
         assert_eq!(frame.code_name(), "main");
+        init();
+    }
+
+    #[test]
+    fn traceback_class_is_shared_with_types() {
+        init();
+        let class = traceback_class();
+        assert_eq!(crate::modules::types::constant("TracebackType"), class);
+        let state = value::as_class(class).expect("traceback class object");
+        assert_eq!(state.name, "traceback");
+        init();
+    }
+
+    #[test]
+    fn traceback_constructor_stores_members_and_validates() {
+        init();
+        set_file_ptr(b"test.py".as_ptr(), 7);
+        set_line(4);
+        frame_enter_ptr(b"main".as_ptr(), 4);
+        let frame = getframe(0);
+        let class = traceback_class();
+        let traceback = value::instance_new(class);
+        let lasti = value::encode_int(7).expect("tagged int");
+        let lineno = value::encode_int(9).expect("tagged int");
+        assert_eq!(
+            traceback_init(&[traceback, NONE, frame, lasti, lineno]),
+            NONE
+        );
+        assert!(is_traceback(traceback));
+        assert_eq!(value::instance_attr(traceback, "tb_frame"), Some(frame));
+        assert_eq!(traceback_lineno(traceback), Some(9));
+
+        // The members are validated like CPython's constructor.
+        let other = value::instance_new(class);
+        let wrong_next = value::encode_int(1).expect("tagged int");
+        assert_eq!(
+            traceback_init(&[other, wrong_next, frame, lasti, lineno]),
+            NONE
+        );
+        assert_eq!(pending_tag(), TYPE_ERROR as i64);
+        clear();
+        let wrong_frame = value::str_alloc("not a frame".to_string());
+        assert_eq!(
+            traceback_init(&[other, NONE, wrong_frame, lasti, lineno]),
+            NONE
+        );
+        assert_eq!(pending_tag(), TYPE_ERROR as i64);
+        clear();
+
+        // Only `tb_next` is writable, and the assignment rejects non-tracebacks
+        // and cycles.
+        let next_name = value::str_alloc("tb_next".to_string());
+        assert_eq!(traceback_setattr(&[traceback, next_name, other]), NONE);
+        assert_eq!(value::instance_attr(traceback, "tb_next"), Some(other));
+        let invalid = value::encode_int(1).expect("tagged int");
+        traceback_setattr(&[traceback, next_name, invalid]);
+        assert_eq!(pending_tag(), TYPE_ERROR as i64);
+        clear();
+        traceback_setattr(&[other, next_name, traceback]);
+        assert_eq!(pending_tag(), VALUE_ERROR as i64);
+        clear();
+        frame_leave();
+        init();
+    }
+
+    #[test]
+    fn with_traceback_accepts_tracebacks_and_none() {
+        init();
+        set_file_ptr(b"test.py".as_ptr(), 7);
+        set_line(4);
+        frame_enter_ptr(b"main".as_ptr(), 4);
+        let frame = getframe(0);
+        let traceback = value::instance_new(traceback_class());
+        let lasti = value::encode_int(1).expect("tagged int");
+        let lineno = value::encode_int(2).expect("tagged int");
+        traceback_init(&[traceback, NONE, frame, lasti, lineno]);
+
+        let exception = exception_value(VALUE_ERROR, "boom", Vec::new());
+        assert_eq!(exception_attr(exception, "__traceback__"), Some(NONE));
+        assert_eq!(
+            exception_method_call(exception, "with_traceback", &[traceback]),
+            Some(exception)
+        );
+        assert_eq!(exception_attr(exception, "__traceback__"), Some(traceback));
+
+        let invalid = value::encode_int(1).expect("tagged int");
+        assert_eq!(
+            exception_method_call(exception, "with_traceback", &[invalid]),
+            Some(NONE)
+        );
+        assert_eq!(pending_tag(), TYPE_ERROR as i64);
+        clear();
+        frame_leave();
+        init();
+    }
+
+    #[test]
+    fn class_cause_is_instantiated_and_validated() {
+        init();
+        set_file_ptr(b"test.py".as_ptr(), 7);
+        set_line(3);
+        frame_enter_ptr(b"main".as_ptr(), 4);
+        raise_from(INDEX_ERROR, NONE, exception_class(KEY_ERROR));
+        assert!(pending());
+        let data = value::exception_data(pending_value()).expect("exception object");
+        let cause = data.cause.expect("explicit cause");
+        assert!(is_exception_instance(cause));
+        assert_eq!(
+            value::exception_data(cause).map(|cause| cause.tag),
+            Some(KEY_ERROR)
+        );
+        clear();
+
+        let invalid = value::encode_int(5).expect("tagged int");
+        raise_from(INDEX_ERROR, NONE, invalid);
+        assert_eq!(pending_tag(), TYPE_ERROR as i64);
+        assert!(value::to_string(pending_value()).contains("exception cause"));
+        clear();
+        frame_leave();
+        init();
+    }
+
+    #[test]
+    fn reraising_breaks_a_context_cycle() {
+        init();
+        let first = value::exception_new(test_data(NAME_ERROR, "first", 1, "f", None));
+        let second = value::exception_new(test_data(ZERO_DIVISION_ERROR, "second", 2, "f", None));
+        // `second` was raised while `first` was handled; re-raising `first`
+        // closes the loop first -> second -> first, which CPython breaks.
+        if let Some(data) = exception_data_mut(second) {
+            data.context = Some(first);
+        }
+        assert_eq!(handler_push(second), NONE);
+        assert_eq!(raise_value(first), NONE);
+        assert_eq!(
+            value::exception_data(first).and_then(|data| data.context),
+            Some(second)
+        );
+        assert_eq!(
+            value::exception_data(second).and_then(|data| data.context),
+            None
+        );
+        handler_pop();
         init();
     }
 
@@ -5485,6 +8068,165 @@ mod tests {
     }
 
     #[test]
+    fn handler_entry_pins_the_traceback_object() {
+        init();
+        let error = value::exception_new(test_data(VALUE_ERROR, "boom", 4, "f", None));
+        handler_push(error);
+        handler_pop();
+        // `handler_push` materialises the chain while the catching frame is
+        // current; later reads must return that same object, which is what
+        // makes a group and its derived parts share `__traceback__`.
+        let first = exception_attr(error, "__traceback__").expect("__traceback__");
+        let second = exception_attr(error, "__traceback__").expect("__traceback__");
+        assert_ne!(first, NONE);
+        assert_eq!(first, second);
+        let frame = traceback_frame(first).expect("traceback frame");
+        assert_eq!(frame.file, "test.py");
+        assert_eq!(frame.current_line(), 4);
+        assert_eq!(frame.code_name(), "f");
+        init();
+    }
+
+    #[test]
+    fn reraise_prepends_the_new_site_keeping_the_old_chain() {
+        init();
+        set_file_ptr(b"test.py".as_ptr(), 7);
+        set_line(4);
+        frame_enter_ptr(b"main".as_ptr(), 4);
+        let error = value::exception_new(test_data(VALUE_ERROR, "boom", 4, "main", None));
+        handler_push(error);
+        handler_pop();
+        let first = exception_attr(error, "__traceback__").expect("__traceback__");
+        assert_ne!(first, NONE);
+
+        // A later `raise error` records the new raise site and keeps the
+        // pinned chain as `tb_next`, so its identity survives.
+        set_line(9);
+        raise_value(error);
+        clear();
+        let raised = exception_attr(error, "__traceback__").expect("__traceback__");
+        assert_ne!(raised, first);
+        assert_eq!(value::instance_attr(raised, "tb_next"), Some(first));
+        assert_eq!(traceback_lineno(raised), Some(9));
+
+        frame_leave();
+        init();
+    }
+
+    #[test]
+    fn bare_reraise_keeps_the_pinned_chain() {
+        init();
+        set_file_ptr(b"test.py".as_ptr(), 7);
+        set_line(4);
+        frame_enter_ptr(b"main".as_ptr(), 4);
+        let error = value::exception_new(test_data(VALUE_ERROR, "boom", 4, "main", None));
+        handler_push(error);
+        let first = exception_attr(error, "__traceback__").expect("__traceback__");
+        assert_ne!(first, NONE);
+
+        // A bare `raise` re-raises the handled object; CPython adds no
+        // traceback entry for it, and neither does the runtime.
+        set_line(9);
+        raise_value(error);
+        clear();
+        assert_eq!(exception_attr(error, "__traceback__"), Some(first));
+
+        handler_pop();
+        frame_leave();
+        init();
+    }
+
+    #[test]
+    fn code_objects_report_the_definition_line_and_no_line_table() {
+        init();
+        set_line(42);
+        let function = value::function_new(1, 0, "f".to_string());
+        let code = value::code_new(value::function_code_state(function));
+        assert_eq!(
+            code_attr(code, "co_firstlineno").and_then(value::as_integer),
+            Some(42)
+        );
+        // The code object describes no instructions, so `co_lines()` has no
+        // offsets to map and stays empty instead of inventing ranges.
+        assert_eq!(
+            code_attr(code, "co_lines")
+                .and_then(value::as_list)
+                .map(<[i64]>::len),
+            Some(0)
+        );
+        init();
+    }
+
+    #[test]
+    fn frame_code_reports_the_published_body_line() {
+        init();
+        set_file_ptr(b"test.py".as_ptr(), 7);
+        set_line(9);
+        frame_enter_ptr(b"main".as_ptr(), 4);
+        frame_bind(
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+            12,
+        );
+        let frame = getframe(0);
+        let code = frame_attr(frame, "f_code").expect("f_code");
+        assert_eq!(
+            code_attr(code, "co_firstlineno").and_then(value::as_integer),
+            Some(12)
+        );
+        frame_leave();
+        init();
+    }
+
+    #[test]
+    fn frame_f_lineno_moves_only_while_tracing() {
+        init();
+        set_file_ptr(b"test.py".as_ptr(), 7);
+        set_line(4);
+        frame_enter_ptr(b"main".as_ptr(), 4);
+        let frame = getframe(0);
+        let seven = value::encode_int(7).expect("representable");
+
+        // Outside a trace function CPython refuses to move the line.
+        assert_eq!(frame_setattr(frame, "f_lineno", seven), Some(NONE));
+        assert_eq!(pending_tag(), VALUE_ERROR as i64);
+        clear();
+
+        // Once a trace callback is running the assignment moves the reported
+        // line, which is the line the next trace event observes.
+        let _hook = crate::core::trace::test_hook_guard();
+        let state = value::as_frame(frame).expect("frame object");
+        *state
+            .data
+            .trace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = value::TRUE;
+        assert_eq!(frame_setattr(frame, "f_lineno", seven), Some(NONE));
+        assert_eq!(
+            frame_attr(frame, "f_lineno").and_then(value::as_integer),
+            Some(7)
+        );
+
+        // Non-integers use CPython's precise ValueError.
+        let not_an_int = value::str_from_bytes(b"7");
+        assert_eq!(frame_setattr(frame, "f_lineno", not_an_int), Some(NONE));
+        assert_eq!(pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(
+            value::to_string(pending_value()),
+            "lineno must be an integer"
+        );
+        clear();
+        frame_leave();
+        init();
+    }
+
+    #[test]
     fn excepthook_renders_traceback_and_ignores_none_type() {
         init();
         let error = value::exception_new(test_data(VALUE_ERROR, "boom", 4, "f", None));
@@ -5634,15 +8376,18 @@ mod tests {
         crate::heap::reset();
         let outer = raise_chain_with_context();
         assert!(pending());
-        assert_eq!(crate::heap::objects(), 2, "inner and outer were allocated");
+        let allocated = crate::heap::objects();
+        assert!(
+            allocated >= 2,
+            "inner, outer and the handler-pinned traceback were allocated"
+        );
 
         scrub_stack();
-        let freed = crate::heap::collect();
-        assert_eq!(
-            freed, 0,
+        let _freed = crate::heap::collect();
+        assert!(
+            crate::heap::objects() >= 2,
             "the pending exception and its context must stay reachable"
         );
-        assert_eq!(crate::heap::objects(), 2);
 
         let data = value::exception_data(outer).expect("exception object");
         let context = data.context.expect("context edge");
@@ -5966,6 +8711,350 @@ mod tests {
         assert!(data.args.is_empty());
         assert_eq!(exception_message(data), "division by zero");
         assert_eq!(exception_repr(data), "ZeroDivisionError()");
+        init();
+    }
+
+    #[test]
+    fn dynamic_exception_classes_derive_from_their_tag() {
+        init();
+        let finalization =
+            dynamic_exception_class("PythonFinalizationError").expect("dynamic class");
+        let runtime = exception_class(RUNTIME_ERROR);
+        assert_eq!(
+            value::class_display_name(finalization),
+            Some("PythonFinalizationError")
+        );
+        assert_eq!(
+            value::as_class(finalization).expect("class").base,
+            runtime,
+            "PythonFinalizationError derives from RuntimeError"
+        );
+        assert!(is_exception_class(finalization));
+        assert!(is_exception_class(
+            dynamic_exception_class("_IncompleteInputError").expect("dynamic class")
+        ));
+        assert_eq!(
+            dynamic_exception_class("PythonFinalizationError"),
+            Some(finalization),
+            "the class is cached"
+        );
+        assert_eq!(dynamic_exception_class("NotAnException"), None);
+
+        // `PythonFinalizationError('x')` keeps the class identity while the
+        // RuntimeError tag keeps `except RuntimeError` working.
+        let message = value::str_from_bytes(b"boom");
+        let roots = crate::heap::root_values(&[finalization, message]);
+        let instance = exception_new_from_class(finalization, &[message], &[]);
+        assert!(!pending());
+        assert_eq!(
+            value::class_display_name(value::type_class(instance)),
+            Some("PythonFinalizationError")
+        );
+        assert_eq!(
+            value::exception_data(instance).expect("payload").tag,
+            RUNTIME_ERROR
+        );
+        assert_eq!(crate::builtins::isinstance(instance, runtime), value::TRUE);
+        raise_value(instance);
+        assert_eq!(matches_handler(RUNTIME_ERROR), 1);
+        assert_eq!(matches_handler(VALUE_ERROR), 0);
+        crate::heap::release_roots(roots);
+        init();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oserror_constructor_maps_errno_and_stores_members() {
+        init();
+        let errno = value::encode_int(i64::from(libc::EEXIST)).expect("representable");
+        let text = value::str_from_bytes(b"File exists");
+        let filename = value::str_from_bytes(b"foo.txt");
+        let roots = crate::heap::root_values(&[errno, text, filename]);
+        let exception = os_error_from_call(OS_ERROR, &[errno, text, filename], &[]);
+        crate::heap::release_roots(roots);
+        let data = value::exception_data(exception).expect("payload");
+        assert_eq!(
+            data.tag, FILE_EXISTS_ERROR,
+            "EEXIST maps to FileExistsError"
+        );
+        assert_eq!(
+            value::class_display_name(value::type_class(exception)),
+            Some("FileExistsError")
+        );
+        // A real filename is removed from `args` (CPython keeps two entries).
+        assert_eq!(data.args.len(), 2);
+        assert_eq!(exception_attr(exception, "errno"), Some(errno));
+        assert_eq!(exception_attr(exception, "strerror"), Some(text));
+        assert_eq!(exception_attr(exception, "filename"), Some(filename));
+        assert_eq!(exception_attr(exception, "filename2"), Some(NONE));
+        assert_eq!(exception_message(data), "[Errno 17] File exists: 'foo.txt'");
+
+        // A user subclass parses the members but never remaps the errno.
+        let subclass = os_error_from_subclass_call(OS_ERROR, &[errno, text]);
+        assert_eq!(
+            value::exception_data(subclass).expect("payload").tag,
+            OS_ERROR
+        );
+
+        // `BlockingIOError(errno, strerror, n)` stores characters_written.
+        let three = value::encode_int(3).expect("representable");
+        let written = os_error_from_call(BLOCKING_IO_ERROR, &[text, text, three], &[]);
+        assert_eq!(exception_attr(written, "characters_written"), Some(three));
+        assert_eq!(exception_delattr(written, "characters_written"), Some(NONE));
+        assert_eq!(exception_attr(written, "characters_written"), None);
+        assert_eq!(exception_delattr(written, "characters_written"), None);
+        init();
+    }
+
+    #[test]
+    fn syntax_error_str_renders_filename_and_line() {
+        init();
+        let filename = value::str_from_bytes(b"/tmp/example.py");
+        let line = value::encode_int(2).expect("representable");
+        let roots = crate::heap::root_values(&[filename, line]);
+        let exception = exception_value_with_keywords(
+            SYNTAX_ERROR,
+            "invalid syntax",
+            vec!["invalid syntax".to_string()],
+            vec![
+                ("filename".to_string(), filename),
+                ("lineno".to_string(), line),
+            ],
+        );
+        crate::heap::release_roots(roots);
+        let data = value::exception_data(exception).expect("payload");
+        assert_eq!(
+            exception_message(data),
+            "invalid syntax (example.py, line 2)"
+        );
+        // Without the members `str()` is the bare message.
+        let plain = exception_value(
+            SYNTAX_ERROR,
+            "invalid syntax",
+            vec!["invalid syntax".to_string()],
+        );
+        assert_eq!(
+            exception_message(value::exception_data(plain).expect("payload")),
+            "invalid syntax"
+        );
+        init();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exception_init_replaces_args_and_oserror_members() {
+        init();
+        let old = value::str_from_bytes(b"old");
+        let exception = exception_value_from_call(VALUE_ERROR, &[old], &[]);
+        let new_text = value::str_from_bytes(b"new");
+        let number = value::encode_int(7).expect("representable");
+        let roots = crate::heap::root_values(&[new_text, number]);
+        assert_eq!(
+            exception_method_call(exception, "__init__", &[new_text, number]),
+            Some(NONE)
+        );
+        crate::heap::release_roots(roots);
+        let data = value::exception_data(exception).expect("payload");
+        assert_eq!(data.args.len(), 2, "the arguments replace the old ones");
+        assert_eq!(exception_repr(data), "ValueError('new', 7)");
+        assert_eq!(exception_message(data), "('new', 7)");
+
+        // `OSError.__init__` parses the member descriptors.
+        let errno = value::encode_int(i64::from(libc::EEXIST)).expect("representable");
+        let text = value::str_from_bytes(b"File exists");
+        let filename = value::str_from_bytes(b"foo.txt");
+        let roots = crate::heap::root_values(&[errno, text, filename]);
+        let os_error = exception_value(OS_ERROR, "", Vec::new());
+        assert_eq!(
+            exception_method_call(os_error, "__init__", &[errno, text, filename]),
+            Some(NONE)
+        );
+        crate::heap::release_roots(roots);
+        assert_eq!(exception_attr(os_error, "errno"), Some(errno));
+        assert_eq!(exception_attr(os_error, "filename"), Some(filename));
+        assert_eq!(
+            value::exception_data(os_error).expect("payload").args.len(),
+            2
+        );
+        init();
+    }
+
+    #[test]
+    fn except_star_split_preserves_children_and_reports_remainder() {
+        init();
+        let message = value::str_from_bytes(b"eg");
+        let forty_two = value::encode_int(42).expect("representable");
+        let value_error = exception_value_from_call(VALUE_ERROR, &[forty_two], &[]);
+        let type_error = exception_value_from_call(TYPE_ERROR, &[forty_two], &[]);
+        let children = value::list_new(vec![value_error, type_error]);
+        let roots = crate::heap::root_values(&[message, children]);
+        let group = exception_value_from_call(EXCEPTION_GROUP, &[message, children], &[]);
+        crate::heap::root_values(std::slice::from_ref(&group));
+
+        let token = star_begin(group);
+        let matched = star_match(token, exception_class(VALUE_ERROR));
+        assert!(is_group_value(matched), "the matched part is a group");
+        let matched_children =
+            group_children(value::exception_data(matched).expect("group")).expect("children");
+        assert_eq!(matched_children, vec![value_error]);
+
+        // The split parts keep the original child objects, so `args` still
+        // exposes the constructor argument (42) instead of its rendered text.
+        let args = args_tuple(value::exception_data(value_error).expect("child"));
+        let items = value::as_tuple(args).expect("args tuple");
+        assert_eq!(value::as_integer(items[0]), Some(42));
+
+        let remainder = star_finish(token);
+        assert!(is_group_value(remainder), "the unhandled part is a group");
+        let rest_children =
+            group_children(value::exception_data(remainder).expect("group")).expect("children");
+        assert_eq!(rest_children, vec![type_error]);
+        crate::heap::release_roots(roots);
+        init();
+    }
+
+    #[test]
+    fn except_star_split_shares_the_pinned_traceback() {
+        init();
+        set_file_ptr(b"test.py".as_ptr(), 7);
+        set_line(7);
+        frame_enter_ptr(b"test".as_ptr(), 4);
+        let message = value::str_from_bytes(b"eg");
+        let forty_two = value::encode_int(42).expect("representable");
+        let value_error = exception_value_from_call(VALUE_ERROR, &[forty_two], &[]);
+        let type_error = exception_value_from_call(TYPE_ERROR, &[forty_two], &[]);
+        let children = value::list_new(vec![value_error, type_error]);
+        let roots = crate::heap::root_values(&[message, children]);
+        let group = exception_value_from_call(EXCEPTION_GROUP, &[message, children], &[]);
+        crate::heap::root_values(std::slice::from_ref(&group));
+        raise_value(group);
+        clear();
+
+        // Reaching the `except*` dispatch fixes the group's chain before any
+        // `split`/`derive` runs; every part copies that same object, which is
+        // what CPython's metadata comparison (`part.__traceback__ is
+        // group.__traceback__`) observes.
+        let token = star_begin(group);
+        let pinned = exception_attr(group, "__traceback__").expect("__traceback__");
+        assert_ne!(pinned, NONE);
+        let matched = star_match(token, exception_class(VALUE_ERROR));
+        assert!(is_group_value(matched), "the matched part is a group");
+        assert_eq!(exception_attr(matched, "__traceback__"), Some(pinned));
+        star_finish(token);
+
+        crate::heap::release_roots(roots);
+        frame_leave();
+        init();
+    }
+
+    #[test]
+    fn except_star_collects_a_raised_exception() {
+        init();
+        let message = value::str_from_bytes(b"eg");
+        let value_error = exception_value_from_call(VALUE_ERROR, &[], &[]);
+        let type_error = exception_value_from_call(TYPE_ERROR, &[], &[]);
+        let children = value::list_new(vec![value_error, type_error]);
+        let roots = crate::heap::root_values(&[message, children]);
+        let group = exception_value_from_call(EXCEPTION_GROUP, &[message, children], &[]);
+        crate::heap::root_values(std::slice::from_ref(&group));
+
+        // Mark the group as raised so its metadata differs from the exception
+        // the clause body raises below.
+        frame_enter_ptr(b"test".as_ptr(), 4);
+        set_line(1);
+        raise_value(group);
+        clear();
+        set_line(2);
+
+        let token = star_begin(group);
+        let matched = star_match(token, exception_class(EXCEPTION));
+        assert_eq!(matched, group, "Exception matches the group itself");
+        raise_with_message(SYNTAX_ERROR, "3");
+        star_raised(token);
+        let remainder = star_finish(token);
+        assert_ne!(remainder, NONE, "the clause-body exception is reraised");
+        assert_eq!(
+            value::exception_data(remainder).expect("payload").tag,
+            SYNTAX_ERROR
+        );
+        assert!(!pending());
+        frame_leave();
+        crate::heap::release_roots(roots);
+        init();
+    }
+
+    #[test]
+    fn except_star_rejects_a_malformed_split_result() {
+        init();
+        let message = value::str_from_bytes(b"eg");
+        let child = exception_value_from_call(VALUE_ERROR, &[], &[]);
+        let children = value::list_new(vec![child]);
+        let roots = crate::heap::root_values(&[message, children]);
+        let group = exception_value_from_call(EXCEPTION_GROUP, &[message, children], &[]);
+        crate::heap::root_values(std::slice::from_ref(&group));
+
+        let not_a_tuple = value::str_from_bytes(b"NOT A 2-TUPLE!");
+        crate::heap::root_values(std::slice::from_ref(&not_a_tuple));
+        assert!(validate_split_pair(group, group, not_a_tuple).is_err());
+        assert_eq!(pending_tag(), i64::from(TYPE_ERROR));
+        let data = value::exception_data(pending_value()).expect("payload");
+        assert_eq!(
+            exception_message(data),
+            "ExceptionGroup.split must return a tuple, not str"
+        );
+        assert_eq!(
+            data.context,
+            Some(group),
+            "the split failure chains the caught group"
+        );
+        clear();
+
+        let one = value::tuple_new(vec![not_a_tuple]);
+        crate::heap::root_values(std::slice::from_ref(&one));
+        assert!(validate_split_pair(group, group, one).is_err());
+        assert_eq!(
+            exception_message(value::exception_data(pending_value()).expect("payload")),
+            "ExceptionGroup.split must return a 2-tuple, got tuple of size 1"
+        );
+        clear();
+        crate::heap::release_roots(roots);
+        init();
+    }
+
+    extern "C" fn always_false_entry(_argv: *const i64) -> i64 {
+        value::FALSE
+    }
+
+    #[test]
+    fn exception_subclass_bool_override_controls_truthiness() {
+        init();
+        let base = exception_class(EXCEPTION);
+        let methods = vec![(
+            "__bool__".to_string(),
+            value::function_new(
+                always_false_entry as *const () as usize,
+                1,
+                "__bool__".to_string(),
+            ),
+            MethodKind::Normal,
+        )];
+        let class = value::class_new_full("Falsy".to_string(), base, methods, Vec::new());
+        let instance = value::exc_instance_new(class, test_data(EXCEPTION, "eg", 0, "", None));
+        assert!(
+            !value::truthy(instance),
+            "a falsy exception subclass overrides truthiness"
+        );
+
+        let message = value::str_from_bytes(b"eg");
+        let child = exception_value_from_call(VALUE_ERROR, &[], &[]);
+        let children = value::list_new(vec![child]);
+        let roots = crate::heap::root_values(&[message, children]);
+        let group = exception_value_from_call(EXCEPTION_GROUP, &[message, children], &[]);
+        assert!(
+            value::truthy(group),
+            "a native group has no __bool__ and stays truthy"
+        );
+        crate::heap::release_roots(roots);
         init();
     }
 }

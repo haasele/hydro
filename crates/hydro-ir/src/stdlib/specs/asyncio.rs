@@ -9,14 +9,23 @@ use super::super::prelude::*;
 /// schedules a concurrent task, `current_task()` reports the running task and
 /// `gather(*awaitables)` returns the results in input order.
 /// `TaskGroup` is a native class whose instances wait for and cancel their
-/// tasks at `async with` exit. Unsupported APIs surface as `AttributeError`
-/// from the runtime.
-pub(crate) static ASYNCIO_FUNCTIONS: [FunctionSpec; 9] = [
+/// tasks at `async with` exit. `new_event_loop()` returns a native loop object
+/// whose `run_until_complete(coro)` drives the thread's loop, and
+/// `set_event_loop`/`get_event_loop`/`get_running_loop` manage the current and
+/// running loop handles. Unsupported APIs surface as `AttributeError` from the
+/// runtime.
+pub(crate) static ASYNCIO_FUNCTIONS: [FunctionSpec; 13] = [
         f("run", 1, 1, Type::Any),
         f("sleep", 1, 1, Type::None),
         f("gather", 0, usize::MAX, Type::List),
         f("create_task", 1, 1, Type::Any),
         f("current_task", 0, 0, Type::Any),
+        // Event-loop handles. Each thread owns one native loop; the loop
+        // objects are handles on it.
+        f("new_event_loop", 0, 0, Type::Any),
+        f("set_event_loop", 1, 1, Type::None),
+        f("get_event_loop", 0, 0, Type::Any),
+        f("get_running_loop", 0, 0, Type::Any),
         // `TaskGroup` is a native class; the frontend types module members
         // uniformly as functions, so expose the constructor as one. The
         // runtime dispatch arm returns a TaskGroup instance, keeping

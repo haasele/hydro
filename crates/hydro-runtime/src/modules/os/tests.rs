@@ -734,7 +734,7 @@ use crate::modules::helpers::test_support::*;
         assert!(file_type.is_fifo());
 
         // Creating over an existing path surfaces the kernel errno as an
-        // OSError instead of silently succeeding.
+        // OSError subclass instead of silently succeeding.
         exc::init();
         assert_eq!(
             call(
@@ -849,7 +849,8 @@ use crate::modules::helpers::test_support::*;
         assert_eq!(call("os", "get_terminal_size", &[int(fd)]), NONE);
         assert_eq!(exc::pending_tag(), crate::exc::OS_ERROR as i64);
         let text = message();
-        assert!(text.starts_with("get_terminal_size: [Errno"), "{text}");
+        assert!(text.starts_with("[Errno"), "{text}");
+        assert!(text.contains("Inappropriate ioctl"), "{text}");
 
         exc::init();
         assert_eq!(call("os", "get_terminal_size", &[string("fd")]), NONE);
@@ -883,7 +884,8 @@ use crate::modules::helpers::test_support::*;
             crate::exc::FILE_NOT_FOUND_ERROR as i64
         );
         let text = message();
-        assert!(text.starts_with("open: [Errno 2]"), "{text}");
+        assert!(text.starts_with("[Errno 2]"), "{text}");
+        assert!(text.contains("/nonexistent/hydro-open-test"), "{text}");
 
         exc::init();
         assert_eq!(call("os", "open", &[int(1), int(0)]), NONE);
@@ -1772,6 +1774,55 @@ use crate::modules::helpers::test_support::*;
     }
 
     #[test]
+    fn os_unlink_missing_path_raises_file_not_found() {
+        exc::init();
+        let root = temp_root("unlink-enoent");
+        let missing = root.join("missing.txt");
+        let text = missing.to_string_lossy().into_owned();
+        assert_eq!(call("os", "unlink", &[string(&text)]), NONE);
+        assert_eq!(exc::pending_tag(), exc::FILE_NOT_FOUND_ERROR as i64);
+        let pending = exc::pending_value();
+        assert_eq!(as_int(attribute(pending, "errno")), i64::from(libc::ENOENT));
+        assert_eq!(
+            value::as_str(attribute(pending, "filename")),
+            Some(text.as_str())
+        );
+        let rendered = message();
+        assert!(
+            rendered.contains(&format!("[Errno {}]", libc::ENOENT))
+                && rendered.contains("No such file or directory")
+                && rendered.contains(text.as_str()),
+            "{rendered}"
+        );
+        exc::clear();
+        std::fs::remove_dir_all(&root).expect("remove scratch directory");
+    }
+
+    #[test]
+    fn os_unlink_through_regular_file_raises_not_a_directory() {
+        exc::init();
+        let root = temp_root("unlink-enotdir");
+        let file = root.join("plain");
+        std::fs::write(&file, b"x").expect("write scratch file");
+        let nested = file.join("child");
+        let text = nested.to_string_lossy().into_owned();
+        assert_eq!(call("os", "unlink", &[string(&text)]), NONE);
+        assert_eq!(exc::pending_tag(), exc::NOT_A_DIRECTORY_ERROR as i64);
+        assert_eq!(
+            as_int(attribute(exc::pending_value(), "errno")),
+            i64::from(libc::ENOTDIR)
+        );
+        let rendered = message();
+        assert!(
+            rendered.contains(&format!("[Errno {}]", libc::ENOTDIR))
+                && rendered.contains("Not a directory"),
+            "{rendered}"
+        );
+        exc::clear();
+        std::fs::remove_dir_all(&root).expect("remove scratch directory");
+    }
+
+    #[test]
     fn os_get_exec_path_uses_environment_and_mapping_path() {
         exc::init();
         let default = call("os", "get_exec_path", &[]);
@@ -1844,6 +1895,29 @@ use crate::modules::helpers::test_support::*;
         assert_eq!(call("os", "WIFSTOPPED", &[int(-1)]), NONE);
         assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
         assert_eq!(message(), "invalid wait status");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_waitpid_echild_raises_child_process_error() {
+        exc::init();
+        // nextest runs every test in its own process, so no child is
+        // outstanding and the kernel reports ECHILD.
+        assert_eq!(
+            call("os", "waitpid", &[int(-1), int(i64::from(libc::WNOHANG))]),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), exc::CHILD_PROCESS_ERROR as i64);
+        assert_eq!(
+            as_int(attribute(exc::pending_value(), "errno")),
+            i64::from(libc::ECHILD)
+        );
+        let rendered = message();
+        assert!(
+            rendered.contains(&format!("[Errno {}]", libc::ECHILD))
+                && rendered.contains("No child processes"),
+            "{rendered}"
+        );
     }
 
     #[cfg(unix)]

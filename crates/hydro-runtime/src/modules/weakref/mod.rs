@@ -69,7 +69,7 @@ use std::cell::RefCell;
 
 use hydro_ir::MethodKind;
 
-use crate::exc::{self, ATTRIBUTE_ERROR, NOT_IMPLEMENTED_ERROR, REFERENCE_ERROR, TYPE_ERROR};
+use crate::exc::{self, ATTRIBUTE_ERROR, REFERENCE_ERROR, TYPE_ERROR};
 use crate::heap;
 use crate::value::{self, NONE};
 
@@ -134,6 +134,10 @@ fn build_classes(generation: u64) -> ClassCache {
             rooted_method("__eq__", "_weakref_proxy_eq", 2),
             rooted_method("__ne__", "_weakref_proxy_ne", 2),
             rooted_method("__repr__", "_weakref_proxy_repr", 1),
+            // CPython proxies forward the full object protocol; iteration is
+            // the operation the standard library relies on most
+            // (`weakref.proxy(generator)` in doctests).
+            rooted_method("__iter__", "_weakref_proxy_iter", 1),
         ],
         Vec::new(),
     );
@@ -234,6 +238,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "_weakref_proxy_eq" => proxy_identity_eq(args, false),
         "_weakref_proxy_ne" => proxy_identity_eq(args, true),
         "_weakref_proxy_repr" => proxy_repr(args),
+        "_weakref_proxy_iter" => proxy_iter(args),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module 'weakref' has no attribute '{function}'"),
@@ -452,13 +457,12 @@ fn module_proxy(args: &[i64]) -> i64 {
     if !validate_target(target) {
         return NONE;
     }
-    if !is_callable(target) {
-        return exc::raise_with_message(
-            NOT_IMPLEMENTED_ERROR,
-            "weakref.proxy of a non-callable object is not supported by this runtime",
-        );
-    }
-    let proxy = value::instance_new(callable_proxy_class());
+    let callable = is_callable(target);
+    let proxy = value::instance_new(if callable {
+        callable_proxy_class()
+    } else {
+        proxy_class()
+    });
     // `ProxyType.__init__` returns None: the module function returns the new
     // proxy instance, and reports a failed initialisation with its exception.
     let result = proxy_init(&[proxy, target, callback]);
@@ -484,12 +488,6 @@ fn proxy_init(args: &[i64]) -> i64 {
     let target = args[1];
     if !validate_target(target) {
         return NONE;
-    }
-    if !is_callable(target) {
-        return exc::raise_with_message(
-            NOT_IMPLEMENTED_ERROR,
-            "weakref.proxy of a non-callable object is not supported by this runtime",
-        );
     }
     if !heap::weakref_register_with_callback(args[0], target, callback) {
         return exc::raise_with_message(TYPE_ERROR, "cannot create weak proxy");
@@ -551,6 +549,21 @@ fn proxy_repr(args: &[i64]) -> i64 {
         None => "<weakproxy uninitialized>".to_string(),
     };
     value::str_alloc(text)
+}
+
+/// `ProxyType.__iter__`: iteration forwards to the live target.
+fn proxy_iter(args: &[i64]) -> i64 {
+    let Some(&proxy) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "__iter__() requires a proxy");
+    };
+    let target = heap::weakref_target(proxy);
+    if target == NONE {
+        return exc::raise_with_message(
+            REFERENCE_ERROR,
+            "weakly-referenced object no longer exists",
+        );
+    }
+    crate::core::iter::iter_of(target)
 }
 
 fn getweakrefcount(args: &[i64]) -> i64 {

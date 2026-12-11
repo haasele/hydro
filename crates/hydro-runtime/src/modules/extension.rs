@@ -50,6 +50,8 @@ use std::ffi::{CString, OsStr};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
+use num_traits::ToPrimitive;
+
 use crate::capi::{self, OwnedShimObject, ShimAttr, ShimValue, MAX_CONVERSION_DEPTH};
 use crate::exc::{
     self, ARITHMETIC_ERROR, ASSERTION_ERROR, ATTRIBUTE_ERROR, BASE_EXCEPTION, BASE_EXCEPTION_GROUP,
@@ -678,13 +680,14 @@ fn value_to_shim_at(
     if value::is_int(value_arg) {
         return Ok(ShimValue::Int(value_arg >> 3));
     }
-    // An arbitrary-precision integer that fits C's `long` crosses as a plain
-    // integer (for example `sys.maxsize`, which is `i64::MAX` and therefore
-    // does not fit the tagged scalar).
+    // A value outside the tagged range is a heap `BigInt` (`sys.maxsize` is
+    // one). The C contract carries integers as `int64`, so a value that fits
+    // crosses unchanged; a larger one has no representation here.
     if let Some(integer) = value::as_bigint(value_arg) {
-        if let Ok(integer) = i64::try_from(integer) {
-            return Ok(ShimValue::Int(integer));
-        }
+        return integer
+            .to_i64()
+            .map(ShimValue::Int)
+            .ok_or_else(|| format!("integer {integer} is outside the C extension int64 range"));
     }
     if let Some(f) = value::as_float(value_arg) {
         return Ok(ShimValue::Float(f));

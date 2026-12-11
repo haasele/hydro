@@ -136,7 +136,7 @@ fn intern_returns_one_object_per_text() {
         assert_eq!(as_int(hydro_info[2]), 0);
         assert_eq!(value::as_str(hydro_info[3]), Some("dev"));
         assert_eq!(as_int(hydro_info[4]), 0);
-        assert_eq!(as_big(get("sys", "maxsize")), BigInt::from(i64::MAX));
+        assert_eq!(as_int(get("sys", "maxsize")), i64::MAX);
         assert!(value::as_list(get("sys", "path")).is_some());
         assert!(value::as_dict(get("sys", "modules")).is_some());
         let builtin_names = value::as_tuple(get("sys", "builtin_module_names")).expect("tuple");
@@ -1207,7 +1207,7 @@ fn intern_returns_one_object_per_text() {
         exc::handler_pop();
         exc::handler_pop();
         assert_eq!(call("sys", "exception", &[]), NONE);
-        // The installers are declared no-ops in this runtime.
+        // Clearing the hooks is a no-op that leaves no callback installed.
         assert_eq!(call("sys", "settrace", &[NONE]), NONE);
         assert_eq!(call("sys", "setprofile", &[NONE]), NONE);
     }
@@ -1244,14 +1244,29 @@ fn intern_returns_one_object_per_text() {
     #[test]
     fn sys_trace_getters_and_saved_displayhook() {
         exc::init();
-        // `settrace` cannot install a callback, so the getters report that no
-        // hook is installed and the installers stay harmless no-ops.
+        // The installers store the callback per thread and the getters report
+        // it back; clearing with `None` leaves no hook installed.
         assert_eq!(call("sys", "gettrace", &[]), NONE);
         assert_eq!(call("sys", "getprofile", &[]), NONE);
-        assert_eq!(call("sys", "settrace", &[NONE]), NONE);
-        assert_eq!(call("sys", "setprofile", &[NONE]), NONE);
+        let callback = value::native_function_new("sys", "displayhook", 1);
+        assert_eq!(call("sys", "settrace", &[callback]), NONE);
         assert!(!exc::pending());
+        assert_eq!(call("sys", "gettrace", &[]), callback);
+        assert_eq!(call("sys", "settrace", &[NONE]), NONE);
         assert_eq!(call("sys", "gettrace", &[]), NONE);
+        assert_eq!(call("sys", "setprofile", &[callback]), NONE);
+        assert_eq!(call("sys", "getprofile", &[]), callback);
+        assert_eq!(call("sys", "setprofile", &[NONE]), NONE);
+        assert_eq!(call("sys", "getprofile", &[]), NONE);
+        assert!(!exc::pending());
+        // A non-callable argument is rejected like CPython and leaves the
+        // installed hook untouched.
+        assert_eq!(call("sys", "settrace", &[callback]), NONE);
+        call("sys", "settrace", &[int(1)]);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        exc::clear();
+        assert_eq!(call("sys", "gettrace", &[]), callback);
+        assert_eq!(call("sys", "settrace", &[NONE]), NONE);
 
         // `sys.__displayhook__` is the saved original hook: it prints nothing
         // for `None` and enforces the same single-argument signature.
@@ -1261,6 +1276,104 @@ fn intern_returns_one_object_per_text() {
         assert!(!exc::pending());
         assert_eq!(call_value(hook, &[]), NONE);
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    }
+
+    #[test]
+    fn coroutine_origin_depth_is_per_thread_state() {
+        exc::init();
+        // The initial depth is zero, and the setter round-trips an integer.
+        assert_eq!(call("sys", "get_coroutine_origin_tracking_depth", &[]), int(0));
+        assert_eq!(
+            call("sys", "set_coroutine_origin_tracking_depth", &[int(2)]),
+            NONE
+        );
+        assert!(!exc::pending(), "{}", message());
+        assert_eq!(
+            as_int(call("sys", "get_coroutine_origin_tracking_depth", &[])),
+            2
+        );
+
+        // A negative depth is a ValueError and leaves the previous value.
+        call("sys", "set_coroutine_origin_tracking_depth", &[int(-1)]);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "depth must be >= 0");
+        exc::clear();
+        assert_eq!(
+            as_int(call("sys", "get_coroutine_origin_tracking_depth", &[])),
+            2
+        );
+
+        // Non-integers are rejected with the C-int conversion errors.
+        call(
+            "sys",
+            "set_coroutine_origin_tracking_depth",
+            &[value::str_alloc("2".to_string())],
+        );
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "'str' object cannot be interpreted as an integer"
+        );
+        exc::clear();
+        call(
+            "sys",
+            "set_coroutine_origin_tracking_depth",
+            &[value::bigint_new(
+                num_bigint::BigInt::from(i64::MAX) * num_bigint::BigInt::from(i64::MAX),
+            )],
+        );
+        assert_eq!(exc::pending_tag(), OVERFLOW_ERROR as i64);
+        assert_eq!(message(), "Python int too large to convert to C int");
+        exc::clear();
+
+        // The spec and the runtime dispatch agree on the exported names.
+        for name in [
+            "get_coroutine_origin_tracking_depth",
+            "set_coroutine_origin_tracking_depth",
+        ] {
+            assert!(stdlib::function("sys", name).is_some(), "{name}");
+            assert_ne!(get("sys", name), NONE, "{name}");
+        }
+    }
+
+    #[test]
+    fn coroutine_origin_captures_creating_frames() {
+        exc::init();
+        // A fake activation with a known file/line/function name is all the
+        // capture path needs: it walks the live activation chain.
+        crate::abi::hydro_set_file(b"origin_probe.py".as_ptr(), 15);
+        crate::abi::hydro_set_line(7);
+        crate::abi::hydro_frame_enter(b"probe".as_ptr(), 5);
+
+        assert_eq!(
+            call("sys", "set_coroutine_origin_tracking_depth", &[int(1)]),
+            NONE
+        );
+        let tracked = value::fiber_coroutine_new(0x1000, "coro".to_string(), Vec::new())
+            .expect("coroutine allocation");
+        let origin = crate::fiber::origin_value(tracked);
+        let entries = value::as_tuple(origin).expect("cr_origin tuple");
+        assert_eq!(entries.len(), 1);
+        let entry = value::as_tuple(entries[0]).expect("origin entry");
+        assert_eq!(
+            value::as_str(entry[0]).expect("filename"),
+            "origin_probe.py"
+        );
+        assert_eq!(as_int(entry[1]), 7);
+        assert_eq!(value::as_str(entry[2]).expect("function name"), "probe");
+        // Repeated reads share the cached tuple.
+        assert_eq!(crate::fiber::origin_value(tracked), origin);
+
+        // Disabling tracking reports the truthful `None` for a new coroutine.
+        assert_eq!(
+            call("sys", "set_coroutine_origin_tracking_depth", &[int(0)]),
+            NONE
+        );
+        let untracked = value::fiber_coroutine_new(0x1000, "coro".to_string(), Vec::new())
+            .expect("coroutine allocation");
+        assert_eq!(crate::fiber::origin_value(untracked), NONE);
+
+        crate::abi::hydro_frame_leave();
     }
 
 #[test]
@@ -1294,6 +1407,21 @@ fn frame_trace_setter_and_clear_follow_cpython() {
     );
     assert!(!exc::pending());
     assert_eq!(frame_attr(frame, "f_trace"), int(7));
+
+    // `f_trace_lines` starts enabled and `f_trace_opcodes` disabled; both are
+    // writable bool flags like CPython's frame slots.
+    assert_eq!(frame_attr(frame, "f_trace_lines"), value::TRUE);
+    assert_eq!(frame_attr(frame, "f_trace_opcodes"), value::FALSE);
+    assert_eq!(
+        crate::methods::setattr(frame, b"f_trace_lines".as_ptr(), 13, int(0)),
+        NONE
+    );
+    assert_eq!(
+        crate::methods::setattr(frame, b"f_trace_opcodes".as_ptr(), 15, value::TRUE),
+        NONE
+    );
+    assert_eq!(frame_attr(frame, "f_trace_lines"), value::FALSE);
+    assert_eq!(frame_attr(frame, "f_trace_opcodes"), value::TRUE);
 
     // The remaining slots report CPython's precise errors.
     crate::methods::setattr(frame, b"f_code".as_ptr(), 6, NONE);

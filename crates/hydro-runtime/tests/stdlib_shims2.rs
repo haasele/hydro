@@ -354,9 +354,9 @@ fn collections_abc_classes_and_inheritance_checks() {
     assert_true(module("builtins", "issubclass", &[my_map, mapping]));
     assert_false(module("builtins", "issubclass", &[my_map, sequence]));
 
-    // Materialising `Mapping` records CPython's native virtual-subclass
-    // edges (`Mapping.register(dict)`), so a dict is a Mapping while a list
-    // is not; the runtime never infers structure from `keys`/`__getitem__`.
+    // `_collections_abc` registers the builtin containers on import, so a
+    // dict is already a `Mapping`; the runtime still does not infer structure
+    // from `keys`/`__getitem__` (an unrelated list stays out).
     let dict = empty_dict();
     assert_true(module("builtins", "isinstance", &[dict, mapping]));
     assert_false(module(
@@ -367,14 +367,14 @@ fn collections_abc_classes_and_inheritance_checks() {
 
     // `Mapping.register(dict)` records a real virtual-subclass edge for the
     // native `dict` spelling, exactly like CPython's `_collections_abc`.
-    // Materialising `Mapping` already installed that edge, so the explicit
-    // registration is idempotent and the ABC cache token does not move.
-    let token = hydro_to_int(module("abc", "get_cache_token", &[])) >> 3;
+    // Re-registering an existing edge is idempotent; the baseline token
+    // already includes the edges installed on import.
+    let base_token = module("abc", "get_cache_token", &[]);
     let dict_builtin = hydro_builtin_function(b"dict".as_ptr(), 4);
     let args = [dict_builtin];
     let result = hydro_method(mapping, b"register".as_ptr(), 8, 1, args.as_ptr());
     assert_same(result, dict_builtin);
-    assert_int(module("abc", "get_cache_token", &[]), token);
+    assert_same(module("abc", "get_cache_token", &[]), base_token);
     assert_true(module("builtins", "isinstance", &[dict, mapping]));
     // An unregistered value still does not match.
     assert_false(module(
@@ -394,6 +394,8 @@ fn collections_abc_classes_and_inheritance_checks() {
         hydro_method(mapping, b"register".as_ptr(), 8, 1, args.as_ptr()),
         virtual_cls,
     );
+    // A new edge bumps the ABC cache token (tagged int: +1 is +8).
+    assert_same(module("abc", "get_cache_token", &[]), base_token + 8);
     // Registering the same class again is idempotent and returns it unchanged.
     let args = [virtual_cls];
     assert_same(

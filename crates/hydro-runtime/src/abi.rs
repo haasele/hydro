@@ -571,13 +571,42 @@ pub extern "C" fn hydro_bind_class_kwargs(
     } else {
         None
     };
-    for (key, value) in entries {
-        let Some(name) = value::as_str(key) else {
+    // Empty parameter names mark the leading positional-only run (PEP 570),
+    // matching the C-API argument parser's convention. The names themselves
+    // are not transmitted, so an unmatched keyword on such a signature is
+    // reported as the positional-only conflict CPython raises.
+    let mut posonly_count = 0usize;
+    for index in 0..name_count {
+        // SAFETY: `2 * name_count` readable words; NULL checked above.
+        let len = unsafe { *names_ptr.add(index * 2 + 1) } as usize;
+        if len != 0 {
+            break;
+        }
+        posonly_count += 1;
+    }
+    // Whether `name` matches a non-empty (bindable) parameter name.
+    let matches_parameter = |name: &str| {
+        for index in 0..name_count {
+            // SAFETY: ABI contract: `2 * name_count` readable words; empty names skipped.
+            let ptr = unsafe { *names_ptr.add(index * 2) } as *const c_uchar;
+            let len = unsafe { *names_ptr.add(index * 2 + 1) } as usize;
+            if len == 0 || ptr.is_null() || len > isize::MAX as usize {
+                continue;
+            }
+            let candidate = unsafe { std::slice::from_raw_parts(ptr, len) };
+            if candidate == name.as_bytes() {
+                return true;
+            }
+        }
+        false
+    };
+    for (key, value) in &entries {
+        let Some(name) = value::as_str(*key) else {
             return exc::raise_with_message(
                 exc::TYPE_ERROR,
                 &format!(
                     "class constructor keywords must be strings, not '{}'",
-                    value::type_name(key)
+                    value::type_name(*key)
                 ),
             );
         };
@@ -603,19 +632,37 @@ pub extern "C" fn hydro_bind_class_kwargs(
         }
         if let Some(index) = matched {
             // SAFETY: `name_count` slots were checked above.
-            unsafe { *slots.add(index) = value };
+            unsafe { *slots.add(index) = *value };
             if let Some(kwargs_ptr) = kwargs {
                 let kwargs_dict = unsafe { *kwargs_ptr };
                 if value::as_dict_data(kwargs_dict)
-                    .and_then(|data| data.find(key))
+                    .and_then(|data| data.find(*key))
                     .is_some()
                 {
-                    let _ = crate::core::container::delete_subscript(kwargs_dict, key);
+                    let _ = crate::core::container::delete_subscript(kwargs_dict, *key);
                 }
             }
         } else if let Some(kwargs_ptr) = kwargs {
             let kwargs_dict = unsafe { *kwargs_ptr };
-            crate::core::container::dict_set(kwargs_dict, key, value);
+            crate::core::container::dict_set(kwargs_dict, *key, *value);
+        } else if posonly_count > 0 {
+            // Report every mapping key that binds no parameter as the
+            // positional-only conflict CPython raises for `name=`.
+            let mut conflicts: Vec<String> = Vec::new();
+            for (other, _) in &entries {
+                if let Some(other) = value::as_str(*other) {
+                    if !matches_parameter(other) {
+                        conflicts.push(format!("'{other}'"));
+                    }
+                }
+            }
+            return exc::raise_with_message(
+                exc::TYPE_ERROR,
+                &format!(
+                    "{class}() got some positional-only arguments passed as keyword arguments: {}",
+                    conflicts.join(", ")
+                ),
+            );
         } else {
             return exc::raise_with_message(
                 exc::TYPE_ERROR,
@@ -1083,7 +1130,9 @@ pub extern "C" fn hydro_call(function: i64, argc: usize, argv: *const i64) -> i6
 /// responsibility (callee, then `args`, then `star`).
 #[no_mangle]
 pub extern "C" fn hydro_call_star(function: i64, argc: usize, argv: *const i64, star: i64) -> i64 {
-    builtins::call_star(function, argc, argv, star)
+    // CPython 3.14 profiles `CALL_FUNCTION_EX` before unpacking the callable,
+    // so the callee's own `c_*` events are not reported for a starred call.
+    crate::core::trace::without_c_events(|| builtins::call_star(function, argc, argv, star))
 }
 
 /// `f(args..., name=value...)` for a function value.
@@ -1116,7 +1165,11 @@ pub extern "C" fn hydro_call_star_kw(
     kw_argv: *const i64,
     star_map: i64,
 ) -> i64 {
-    crate::core::builtins::call_star_kw(function, argc, argv, star, kwargc, kw_argv, star_map)
+    // Same `CALL_FUNCTION_EX` rule as [`hydro_call_star`]: the starred
+    // dispatch does not report the callee's own `c_*` events.
+    crate::core::trace::without_c_events(|| {
+        crate::core::builtins::call_star_kw(function, argc, argv, star, kwargc, kw_argv, star_map)
+    })
 }
 
 /// A call whose operands the frontend could not bind: the runtime callable has
@@ -1176,7 +1229,7 @@ pub extern "C" fn hydro_map_many(argc: u64, argv: *const i64) -> i64 {
     builtins::map_many(arguments[0], &arguments[1..])
 }
 
-/// `filter(function_or_none, iterable)`: materialised filtered list.
+/// `filter(function_or_none, iterable)`: lazy iterator over the kept items.
 #[no_mangle]
 pub extern "C" fn hydro_filter(function: i64, iterable: i64) -> i64 {
     builtins::filter(function, iterable)
@@ -1693,6 +1746,14 @@ pub extern "C" fn hydro_binop(op: u32, a: i64, b: i64) -> i64 {
     ops::binop(op, a, b)
 }
 
+/// Augmented-assignment operator entry point: tries the left operand's
+/// `__i<op>__` method first, then falls back to the ordinary binary operator
+/// (which performs the reflected-method and native paths).
+#[no_mangle]
+pub extern "C" fn hydro_inplace_binop(op: u32, a: i64, b: i64) -> i64 {
+    ops::inplace_binop(op, a, b)
+}
+
 #[no_mangle]
 pub extern "C" fn hydro_unop(op: u32, a: i64) -> i64 {
     ops::unop(op, a)
@@ -1883,6 +1944,16 @@ pub extern "C" fn hydro_exc_tag() -> i64 {
 #[no_mangle]
 pub extern "C" fn hydro_exc_value() -> i64 {
     exc::pending_value()
+}
+
+/// The exception whose handler is currently active, or `None`.
+///
+/// A bare `raise` with no lexical handler/finally context re-raises this
+/// value, matching CPython's thread exception state (which is also visible
+/// from a function called inside an `except` arm).
+#[no_mangle]
+pub extern "C" fn hydro_exc_handled() -> i64 {
+    exc::handled_value()
 }
 
 #[no_mangle]
@@ -2403,6 +2474,17 @@ pub extern "C" fn hydro_runtime_init() {
     // call it: it frees the whole heap (including objects other threads
     // may still reach) and resets the shared-heap switch.
     crate::process::reset_start_method();
+    // CPython ignores `SIGPIPE` for the whole process, so writing to a closed
+    // pipe reports `BrokenPipeError` instead of killing the interpreter
+    // (subprocess-pipeline tests rely on it).
+    #[cfg(unix)]
+    {
+        // SAFETY: `signal` with a valid signal number and disposition cannot
+        // fail in a way that affects this process' memory.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+    }
     exc::init();
     heap::reset();
     // AOT binaries have no CLI front end; fill `sys.argv` from the process
@@ -2633,6 +2715,50 @@ mod tests {
     unsafe extern "C" fn counted_module_body() -> i64 {
         MODULE_INIT_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         value::NONE
+    }
+
+    #[test]
+    fn class_kwargs_binder_reports_positional_only_conflicts() {
+        test_init();
+        exc::clear();
+        let class = b"C";
+        let bindable = b"b";
+        // Leading empty names mark the positional-only run (PEP 570).
+        let names = [0i64, 0, bindable.as_ptr() as i64, bindable.len() as i64];
+        let mut slots = [value::NONE; 2];
+        let mapping = value::dict_new(vec![(value::str_from_bytes(b"a"), value::TRUE)]);
+        let result = hydro_bind_class_kwargs(
+            mapping,
+            names.as_ptr(),
+            names.len() / 2,
+            slots.as_mut_ptr(),
+            -1,
+            class.as_ptr(),
+            class.len(),
+        );
+        assert_eq!(result, value::NONE);
+        assert_eq!(exc::pending_tag(), exc::TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "C() got some positional-only arguments passed as keyword arguments: 'a'"
+        );
+
+        // A bindable name still routes into its slot normally.
+        exc::clear();
+        let mut slots = [value::FALSE; 2];
+        let mapping = value::dict_new(vec![(value::str_from_bytes(b"b"), value::TRUE)]);
+        let result = hydro_bind_class_kwargs(
+            mapping,
+            names.as_ptr(),
+            names.len() / 2,
+            slots.as_mut_ptr(),
+            -1,
+            class.as_ptr(),
+            class.len(),
+        );
+        assert_eq!(result, value::NONE);
+        assert!(!exc::pending());
+        assert_eq!(slots[1], value::TRUE);
     }
 
     #[test]
@@ -3715,6 +3841,18 @@ mod tests {
         hydro_function_new(wrapper as *const u8, arity, name.as_ptr(), name.len(), 0)
     }
 
+    /// Drains an iterator into the string forms of its items, like
+    /// `value::to_string` on the list the old eager `filter` returned.
+    fn collect_iter(iter: i64) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut item = 0i64;
+        while hydro_iter_next(iter, &mut item) == 1 {
+            out.push(value::to_string(item));
+        }
+        assert_eq!(hydro_exc_pending(), 0);
+        out
+    }
+
     #[test]
     fn function_values_and_indirect_calls() {
         test_init();
@@ -3883,10 +4021,8 @@ mod tests {
             value::to_string(hydro_list_from(hydro_map(double, r5))),
             "[0, 2, 4, 6, 8]"
         );
-        assert_eq!(
-            value::to_string(hydro_list_from(hydro_filter(even, r8))),
-            "[0, 2, 4, 6]"
-        );
+        // `filter` is lazy: its result is an iterator, not a materialised list.
+        assert_eq!(collect_iter(hydro_filter(even, r8)), ["0", "2", "4", "6"]);
         assert_eq!(hydro_exc_pending(), 0);
 
         // filter(None, ...) uses item truthiness.
@@ -3901,7 +4037,7 @@ mod tests {
             [zero, one, empty_string, x, empty_list, one_list].as_ptr(),
         );
         let filtered = hydro_filter(hydro_none(), source);
-        assert_eq!(value::to_string(hydro_list_from(filtered)), "[1, 'x', [1]]");
+        assert_eq!(collect_iter(filtered), ["1", "x", "[1]"]);
         assert_eq!(hydro_exc_pending(), 0);
 
         // map accepts any iterable, e.g. a list.
@@ -3999,8 +4135,11 @@ mod tests {
         assert_eq!(value::to_string(hydro_exc_value()), "boom");
         hydro_exc_clear();
 
+        // `filter` is lazy: the predicate's exception surfaces on iteration.
         let filtered = hydro_filter(fail, source);
-        let _ = hydro_list_from(filtered);
+        assert_eq!(hydro_exc_pending(), 0);
+        let mut out = 0i64;
+        assert_eq!(hydro_iter_next(filtered, &mut out), 0);
         assert_eq!(hydro_exc_pending(), 1);
         assert_eq!(value::to_string(hydro_exc_value()), "boom");
         hydro_exc_clear();

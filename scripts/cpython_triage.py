@@ -1034,7 +1034,20 @@ def env_for_runs(source: Path) -> tuple[dict[str, str], dict[str, str]]:
     # The helper root supplies only the source tree's ``test.test_<x>`` helper
     # modules; ``test.support``/``test.libregrtest`` come from the vendored
     # tree.
-    hydro_env["PYTHONPATH"] = str(compat.test_helper_root(source))
+    helper = compat.test_helper_root(source)
+    # CPython's ``test.test_tools`` derives the source root by walking up from
+    # its ``__file__`` (``test/test_tools/__init__.py`` -> ``test`` -> ``Lib``
+    # -> source root) and then looks for ``Tools``. The helper root flattens
+    # ``Lib/test`` to ``test``, so add a ``Lib`` view (a symlink to the helper
+    # root itself) and expose the source tree's ``Tools``. The package is then
+    # imported through ``<helper>/Lib/test`` exactly like CPython's ``Lib``.
+    lib_view = helper / "Lib"
+    if not lib_view.exists():
+        os.symlink(".", lib_view)
+        tools = source / "Tools"
+        if tools.is_dir():
+            os.symlink(tools, helper / "Tools")
+    hydro_env["PYTHONPATH"] = str(lib_view)
     # Official CPython tests assert that statically-known-invalid operations
     # (`None in 'abc'`, `range()`, `'a' < 1`) raise their runtime TypeError.
     # Compile them to the dynamic operation instead of failing the build;

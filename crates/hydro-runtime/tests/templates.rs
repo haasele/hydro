@@ -9,8 +9,9 @@
 
 use hydro_runtime::abi::{
     hydro_binop, hydro_exc_clear, hydro_exc_pending, hydro_false, hydro_gc_collect, hydro_getattr,
-    hydro_int, hydro_interpolation_new, hydro_len, hydro_method, hydro_none, hydro_runtime_init,
-    hydro_str_new, hydro_subscript, hydro_template_new, hydro_to_repr, hydro_to_str, hydro_true,
+    hydro_int, hydro_interpolation_new, hydro_iter, hydro_iter_next, hydro_len, hydro_method,
+    hydro_none, hydro_runtime_init, hydro_str_new, hydro_subscript, hydro_template_new,
+    hydro_to_repr, hydro_to_str, hydro_true,
 };
 
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -93,10 +94,10 @@ fn simple_template_str_and_repr() {
     let repr = hydro_to_repr(template);
     assert_str(
         repr,
-        "Template(strings=('answer: ', ''), interpolations=(Interpolation('x', 42, None, None),))",
+        "Template(strings=('answer: ', ''), interpolations=(Interpolation(42, 'x', None, ''),))",
     );
     let repr = hydro_to_repr(interp);
-    assert_str(repr, "Interpolation('x', 42, None, None)");
+    assert_str(repr, "Interpolation(42, 'x', None, '')");
     assert_str(interp, "42");
 }
 
@@ -166,7 +167,7 @@ fn attributes_expose_structure() {
     assert_str(attr(first, "expression"), "a");
     assert_str(attr(second, "conversion"), "r");
     assert_eq!(attr(first, "conversion"), hydro_none());
-    assert_eq!(attr(first, "format_spec"), hydro_none());
+    assert_str(attr(first, "format_spec"), "");
     assert_eq!(attr(first, "value"), hydro_int(1));
     assert_eq!(attr(first, "self_documenting"), hydro_false());
 }
@@ -226,4 +227,42 @@ fn malformed_templates_raise_without_panicking() {
     assert_eq!(result, hydro_none());
     assert_ne!(hydro_exc_pending(), 0);
     hydro_exc_clear();
+}
+
+#[test]
+fn templates_iterate_and_concatenate() {
+    let _guard = test_guard();
+    hydro_runtime_init();
+    let first = interpolation(hydro_int(1), "a", 0, hydro_none());
+    let second = interpolation(text("b"), "b", 0, hydro_none());
+    // t"x{a}{b}y": adjacent interpolations have an empty literal between them,
+    // which the iterator skips.
+    let sample = template(&["x", "", "y"], &[first, second]);
+    let iterator = hydro_iter(sample);
+    assert_no_error();
+    let mut items = Vec::new();
+    loop {
+        let mut out = hydro_none();
+        if hydro_iter_next(iterator, &mut out) == 0 {
+            break;
+        }
+        items.push(out);
+    }
+    assert_no_error();
+    assert_eq!(items.len(), 4);
+    assert_str(items[0], "x");
+    assert_eq!(items[1], first);
+    assert_eq!(items[2], second);
+    assert_str(items[3], "y");
+
+    // Template + Template merges the touching literal parts.
+    let left = template(&["Hello, ", ""], &[first]);
+    let right = template(&["world"], &[]);
+    let combined = hydro_binop(hydro_ir::BinOp::Add.code(), left, right);
+    assert_no_error();
+    assert_str(combined, "Hello, 1world");
+    let strings = attr(combined, "strings");
+    assert_eq!(tuple_len(strings), 2);
+    assert_str(hydro_subscript(strings, hydro_int(0)), "Hello, ");
+    assert_str(hydro_subscript(strings, hydro_int(1)), "world");
 }

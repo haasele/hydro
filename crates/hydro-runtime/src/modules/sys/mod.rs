@@ -255,6 +255,21 @@ fn call_module(_module: &str, function: &str, args: &[i64]) -> i64 {
     sys_call(function, args)
 }
 
+/// The interpreter path `sys.executable`/`sys._base_executable` report.
+///
+/// A harness that drives Hydro as a drop-in CPython may need both attributes to
+/// name a wrapper that accepts CPython's command-line flags instead of the
+/// current process image. `HYDRO_PYTHON_EXECUTABLE` supplies that path; when it
+/// is unset or empty the real executable is reported exactly as before.
+fn executable_path() -> String {
+    match std::env::var_os("HYDRO_PYTHON_EXECUTABLE") {
+        Some(path) if !path.is_empty() => path.to_string_lossy().into_owned(),
+        _ => std::env::current_exe()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
+}
+
 /// Constants and runtime-computed attributes of `sys`.
 ///
 /// Mirrors the `sys` arms of `runtime_extra_constant` and `constant_value`:
@@ -284,14 +299,12 @@ fn constant(name: &str) -> Option<i64> {
         // as they do in an unmodified CPython installation).
         "prefix" => Some(value::str_alloc(crate::modules::installation_prefix())),
         "base_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
-        "exec_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
         "base_exec_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
+        "exec_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
+        // Linux installs platform libraries in `lib`; this is the value the
+        // pinned CPython build reports on the verified target.
         "platlibdir" => Some(value::str_alloc("lib".to_string())),
-        "executable" | "_base_executable" => Some(value::str_alloc(
-            std::env::current_exe()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        )),
+        "executable" | "_base_executable" => Some(value::str_alloc(executable_path())),
         "__excepthook__" => Some(value::native_function_new("sys", "excepthook", 3)),
         // The original display hook, saved so a program can restore it after
         // replacing `sys.displayhook`. This runtime never rebinds the
@@ -403,6 +416,22 @@ fn getattr(name: &str) -> Option<i64> {
         "_current_frames" => Some(value::native_function_new("sys", "_current_frames", 0)),
         "exception" => Some(value::native_function_new("sys", "exception", 0)),
         "thread_info" => Some(thread_info()),
+        // `sys.int_info`: the bigint implementation parameters of this build.
+        "int_info" => Some(value::namespace_new(vec![
+            (
+                "bits_per_digit".to_string(),
+                crate::modules::encode_int(30),
+            ),
+            ("sizeof_digit".to_string(), crate::modules::encode_int(4)),
+            (
+                "default_max_str_digits".to_string(),
+                crate::modules::encode_int(4300),
+            ),
+            (
+                "str_digits_check_threshold".to_string(),
+                crate::modules::encode_int(640),
+            ),
+        ])),
         _ => None,
     }
 }
@@ -975,17 +1004,22 @@ fn sys_call(function: &str, args: &[i64]) -> i64 {
             None => NONE,
         },
         "excepthook" => sys_excepthook(args),
-        // `sys.settrace`/`sys.setprofile` install per-thread callbacks in
-        // CPython. Hydro's compiled frames have no interpreted callback hooks,
-        // so installing one would silently never fire; the names are declared
-        // for imports (the `threading`/`unittest` bootstraps call them) and
-        // report `None` like CPython's installers.
-        "settrace" | "setprofile" => NONE,
-        // `gettrace`/`getprofile` report the callback those installers put in
-        // place. Hydro has no trace callbacks (see above), so the truthful
-        // answer is `None` rather than a fabricated function; `doctest` saves
-        // and restores this value around each example.
-        "gettrace" | "getprofile" => NONE,
+        // `sys.settrace`/`sys.setprofile` install per-thread callbacks. The
+        // runtime dispatches the call/line/return events its activation and
+        // line boundaries can observe, and the getters below report exactly
+        // the installed callback (`None` after a clear).
+        "settrace" => crate::core::trace::settrace(args.first().copied().unwrap_or(NONE)),
+        "setprofile" => crate::core::trace::setprofile(args.first().copied().unwrap_or(NONE)),
+        // `gettrace`/`getprofile` return the callback the installers put in
+        // place for this thread; `doctest` saves and restores this value
+        // around each example.
+        "gettrace" => crate::core::trace::gettrace(),
+        "getprofile" => crate::core::trace::getprofile(),
+        // Per-thread coroutine origin tracking (`cr_origin`).
+        "get_coroutine_origin_tracking_depth" => crate::core::trace::coroutine_origin_depth(),
+        "set_coroutine_origin_tracking_depth" => {
+            crate::core::trace::set_coroutine_origin_depth(args.first().copied().unwrap_or(NONE))
+        }
         "getrecursionlimit" => sys_getrecursionlimit(),
         "getsizeof" => sys_getsizeof(args),
         "getrefcount" => sys_getrefcount(args),
@@ -1093,10 +1127,11 @@ fn sys_displayhook(args: &[i64]) -> i64 {
 
 /// `sys.call_tracing(func, args)`: calls `func(*args)`.
 ///
-/// CPython temporarily re-enables tracing around the call. Hydro's runtime has
-/// no trace callbacks (see `sys.settrace`), so there is no tracing state to
-/// toggle and the call is dispatched directly; that is also exactly what the
-/// callee observes in CPython. `func` must be callable and `args` a tuple.
+/// CPython temporarily re-enables tracing around the call. Hydro's tracing
+/// callbacks stay installed while the call runs, so the callee's activation
+/// reports the same call/line/return events a directly nested call does; no
+/// extra toggle is observable from the callee. `func` must be callable and
+/// `args` a tuple.
 fn sys_call_tracing(args: &[i64]) -> i64 {
     let function = args.first().copied().unwrap_or(NONE);
     let function_args = args.get(1).copied().unwrap_or(NONE);
@@ -1653,10 +1688,10 @@ static INT_MAX_STR_DIGITS: AtomicI64 = AtomicI64::new(0);
 /// `sys.set_int_max_str_digits(maxdigits)`: validates and records the limit.
 ///
 /// The accepted range is CPython's: `0` (no limit) or at least 640 decimal
-/// digits. The value layer does not consult the limit for its int↔str
-/// conversions, so the setting is recorded rather than enforced;
-/// `get_int_max_str_digits` reports it back, which keeps the save/restore
-/// sequences programs such as `test.support` use consistent.
+/// digits. The limit is forwarded to the parser crate, which enforces it when
+/// a decimal integer literal is tokenized; `get_int_max_str_digits` reports
+/// the same value back, which keeps the save/restore sequences programs such
+/// as `test.support` use consistent.
 fn sys_set_int_max_str_digits(args: &[i64]) -> i64 {
     let argument = args.first().copied().unwrap_or(NONE);
     let Some(number) = value::to_bigint(argument) else {
@@ -1675,6 +1710,7 @@ fn sys_set_int_max_str_digits(args: &[i64]) -> i64 {
         return exc::raise_with_message(VALUE_ERROR, "maxdigits must be 0 or larger than 640");
     }
     INT_MAX_STR_DIGITS.store(maxdigits, Ordering::Release);
+    rustpython_parser::set_int_max_str_digits(maxdigits as usize);
     NONE
 }
 

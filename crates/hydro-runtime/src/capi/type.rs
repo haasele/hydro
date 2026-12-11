@@ -4772,12 +4772,12 @@ fn builtin_number_binary(
         34 => match (left, right) {
             (BuiltinNumber::Int(a), BuiltinNumber::Int(b)) => match builtin_remainder_int(a, b) {
                 Some(value) => builtin_int_object(value),
-                None => builtin_zero_division("integer modulo by zero"),
+                None => builtin_zero_division("division by zero"),
             },
             _ => {
                 let divisor = right.to_f64();
                 if divisor == 0.0 {
-                    builtin_zero_division("float modulo")
+                    builtin_zero_division("division by zero")
                 } else {
                     let dividend = left.to_f64();
                     builtin_float_object(dividend - (dividend / divisor).floor() * divisor)
@@ -4788,7 +4788,7 @@ fn builtin_number_binary(
         10 => match (left, right) {
             (BuiltinNumber::Int(a), BuiltinNumber::Int(b)) => {
                 let Some(quotient) = builtin_floor_div_int(a, b) else {
-                    return Some(builtin_zero_division("integer division or modulo by zero"));
+                    return Some(builtin_zero_division("division by zero"));
                 };
                 let remainder = builtin_remainder_int(a, b).unwrap_or(0);
                 let tuple = super::PyTuple_New(2);
@@ -4848,12 +4848,12 @@ fn builtin_number_binary(
         12 => match (left, right) {
             (BuiltinNumber::Int(a), BuiltinNumber::Int(b)) => match builtin_floor_div_int(a, b) {
                 Some(value) => builtin_int_object(value),
-                None => builtin_zero_division("integer division or modulo by zero"),
+                None => builtin_zero_division("division by zero"),
             },
             _ => {
                 let divisor = right.to_f64();
                 if divisor == 0.0 {
-                    builtin_zero_division("float floor division by zero")
+                    builtin_zero_division("division by zero")
                 } else {
                     builtin_float_object((left.to_f64() / divisor).floor())
                 }

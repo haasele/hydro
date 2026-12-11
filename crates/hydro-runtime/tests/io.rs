@@ -299,7 +299,7 @@ fn missing_file_raises_oserror() {
     let temp = TempFile::new("missing");
     let file = call("io", "open", &[temp.value(), text("r")]);
     assert_eq!(file, hydro_none());
-    // FileNotFoundError (ENOENT).
+    // ENOENT maps to FileNotFoundError (tag 15), CPython's PEP 3151 class.
     assert_eq!(error_tag(), 15);
     assert_error_text(
         error_message(),
@@ -581,7 +581,7 @@ fn exclusive_binary_and_text_modes() {
 
     // `x` refuses an existing path, in binary and text mode alike.
     call("io", "open", &[temp.value(), text("xb")]);
-    // FileExistsError (EEXIST).
+    // EEXIST maps to FileExistsError (tag 61).
     assert_eq!(error_tag(), 61);
     clear_error();
 
@@ -879,7 +879,7 @@ fn os_remove_and_rename_use_oserror() {
     assert!(!renamed.exists());
 
     call("os", "remove", &[renamed_value]);
-    // FileNotFoundError (ENOENT).
+    // ENOENT maps to FileNotFoundError (tag 15).
     assert_eq!(error_tag(), 15);
     clear_error();
 }

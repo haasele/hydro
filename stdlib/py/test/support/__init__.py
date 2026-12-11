@@ -520,8 +520,18 @@ PIPE_MAX_SIZE = 4 * 1024 * 1024 + 1
 SOCK_MAX_SIZE = 16 * 1024 * 1024 + 1
 
 # decorator for skipping tests on non-IEEE 754 platforms
+try:
+    _double_format = float.__getformat__("double")
+except AttributeError:
+    # Hydro: `float` is a builtin callable whose type methods are only
+    # reachable through statically lowered attribute access.  Fall back to
+    # `sys.float_info` when the module is compiled at runtime (e.g. when a
+    # doctest imports `test.support`).
+    _double_format = ("IEEE" if (sys.float_info.radix == 2 and
+                                sys.float_info.mant_dig == 53 and
+                                sys.float_info.max_exp == 1024) else "unknown")
 requires_IEEE_754 = unittest.skipUnless(
-    float.__getformat__("double").startswith("IEEE"),
+    _double_format.startswith("IEEE"),
     "test requires IEEE 754 doubles")
 
 def requires_zlib(reason='requires zlib'):
@@ -1402,7 +1412,13 @@ MISSING_C_DOCSTRINGS = (check_impl_detail() and
                         not sysconfig.get_config_var('WITH_DOC_STRINGS'))
 
 HAVE_PY_DOCSTRINGS = _check_docstrings.__doc__ is not None
-HAVE_DOCSTRINGS = (HAVE_PY_DOCSTRINGS and not MISSING_C_DOCSTRINGS)
+# Hydro: builtin and extension objects do not expose docstrings, while
+# `check_impl_detail()` is false for non-CPython implementations, so the
+# upstream computation would report C docstrings as available.  Probe an
+# actual builtin as well.
+HAVE_C_DOCSTRINGS = print.__doc__ is not None
+HAVE_DOCSTRINGS = (HAVE_PY_DOCSTRINGS and not MISSING_C_DOCSTRINGS and
+                   HAVE_C_DOCSTRINGS)
 
 requires_docstrings = unittest.skipUnless(HAVE_DOCSTRINGS,
                                           "test requires docstrings")

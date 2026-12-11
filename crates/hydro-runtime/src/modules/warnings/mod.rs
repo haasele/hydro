@@ -270,19 +270,24 @@ fn value_error(message: &str) -> i64 {
 
 /// The warning tag of `category` (a class, possibly a user subclass of a
 /// built-in warning), or `None` when `category` is not a class at all.
+///
+/// A user class is accepted when any class in its C3 linearization is a
+/// native exception class: `class MyWarning(Mixin, Warning)` is a real
+/// `Warning` subclass even though its first base is not the warning base,
+/// so validation may not follow only `ClassState::base`. The nearest native
+/// ancestor's tag is what filter matching and escalation use (filters store
+/// tags, not class values).
 fn category_tag(category: i64) -> Option<u32> {
-    let mut current = category;
-    for _ in 0..1024 {
-        if let Some(tag) = exc::exception_tag_of_class(current) {
-            return Some(tag);
-        }
-        let state = value::as_class(current)?;
-        if state.base == NONE {
-            return None;
-        }
-        current = state.base;
+    // Hydro spells some native types as builtin function values; accept that
+    // spelling wherever a class is expected, matching `issubclass`.
+    let category = value::builtin_type_class(category).unwrap_or(category);
+    if let Some(tag) = exc::exception_tag_of_class(category) {
+        return Some(tag);
     }
-    None
+    if value::as_class(category).is_none() {
+        return None;
+    }
+    value::exception_tag_of_derived_class(category)
 }
 
 /// Validates a `category` argument and returns the cached native class for its
@@ -980,6 +985,28 @@ fn install_filter(
     let Some(action) = Action::parse(action_text) else {
         return value_error(&format!("invalid action: {action_text:?}"));
     };
+    // `simplefilter`/`filterwarnings` accept a tuple (or list) of categories;
+    // store one filter per element. Reverse order keeps the first tuple
+    // element first in the filter chain after consecutive front inserts.
+    let categories = value::as_tuple(category_arg)
+        .or_else(|| value::as_list(category_arg))
+        .map(|items| items.to_vec());
+    if let Some(items) = categories {
+        for item in items.into_iter().rev() {
+            let result = install_filter(
+                action_text,
+                message.clone(),
+                item,
+                module.clone(),
+                lineno,
+                append,
+            );
+            if exc::pending() {
+                return result;
+            }
+        }
+        return NONE;
+    }
     let Some(tag) = warning_category(category_arg, WARNING) else {
         return type_error("category must be a Warning subclass");
     };

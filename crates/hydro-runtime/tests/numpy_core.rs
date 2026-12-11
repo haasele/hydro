@@ -81,13 +81,24 @@ fn assert_str(actual: i64, expected: &str) {
 ///
 /// `assert_str` cannot be used here: it asserts that no exception is pending,
 /// which is exactly the state under test.
+/// Projects a tagged `str` to Rust text for diagnostics.
+fn rust_text(value: i64) -> String {
+    let mut needed = 0u64;
+    hydro_str_copy(value, std::ptr::null_mut(), 0, &mut needed);
+    let mut buffer = vec![0u8; needed as usize];
+    let mut written = 0u64;
+    hydro_str_copy(value, buffer.as_mut_ptr(), needed, &mut written);
+    String::from_utf8_lossy(&buffer[..written as usize]).into_owned()
+}
+
 fn assert_pending_message(expected: &str) {
     assert_eq!(hydro_exc_pending(), 1, "expected a pending exception");
     let message = hydro_to_str(hydro_exc_value());
     assert_eq!(
         hydro_binop(OP_EQ, message, text(expected)),
         hydro_true(),
-        "wrong exception message"
+        "wrong exception message: expected {expected:?}, got {:?}",
+        rust_text(message)
     );
     hydro_exc_clear();
 }
@@ -144,7 +155,7 @@ fn unpreloaded_core_reports_the_exact_dotted_name() {
     let _ = deferred("numpy._core", None);
     assert_eq!(hydro_exc_pending(), 1, "missing package must raise");
     assert_eq!(hydro_exc_tag(), MODULE_NOT_FOUND_ERROR);
-    assert_pending_message("No module named 'numpy._core'");
+    assert_pending_message("No module named 'numpy._core'; 'numpy' is not a package");
 
     // The `from numpy import _core` spelling reports the same dotted name.
     let _ = deferred("numpy", Some("_core"));

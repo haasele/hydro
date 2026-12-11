@@ -225,11 +225,11 @@ fn process_data_attributes() {
 fn unknown_attributes_raise_attribute_error() {
     hydro_runtime_init();
 
-    // A method name read without a call is not a data attribute.
-    getattr(path("a"), "exists");
-    assert_eq!(error_tag(), 9);
-    assert_error_text(error_message(), "'Path' object has no attribute 'exists'");
-    clear_error();
+    // Method names are real bound-method attributes, as in CPython; a name the
+    // class does not provide is still an AttributeError.
+    let exists = getattr(path("a"), "exists");
+    assert_no_error();
+    assert_ne!(exists, hydro_none());
 
     getattr(path("a"), "nope");
     assert_eq!(error_tag(), 9);

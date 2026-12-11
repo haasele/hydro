@@ -59,7 +59,10 @@ pub static BUILTINS: ModuleSpec = ModuleSpec {
         // name.
         kw("enumerate", 1, 2, Type::Any, &["iterable", "start"]),
         f("zip", 0, usize::MAX, Type::Any),
-        f("map", 2, usize::MAX, Type::Any),
+        // `map(function, iterable, *iterables, strict=False)`: CPython 3.14
+        // added the keyword-only `strict` flag. The name is preserved for the
+        // runtime keyword dispatcher; every other keyword is rejected there.
+        kw_dynamic("map", 2, usize::MAX, Type::Any, &[]),
         f("filter", 2, 2, Type::Any),
         f("bytes", 0, 3, Type::Bytes),
         f("bytearray", 0, 3, Type::Any),
@@ -162,8 +165,12 @@ pub static BUILTINS: ModuleSpec = ModuleSpec {
         // classes. They are not part of CPython's builtins namespace, but the
         // module dispatcher must be able to resolve a bound method value.
         f("__object_new__", 0, 1, Type::Any),
-        f("__object_init__", 0, 1, Type::None),
+        // `object.__init__` tolerates the constructor arguments only when the
+        // receiver's type overrides `object.__new__`; the runtime dispatch
+        // decides, so the ABI accepts any count.
+        f("__object_init__", 0, usize::MAX, Type::None),
         f("__exception_init__", 0, usize::MAX, Type::None),
+        f("__exception_new__", 1, usize::MAX, Type::Any),
         f("__object_str__", 1, 1, Type::Str),
         f("__object_repr__", 1, 1, Type::Str),
         f("__object_format__", 1, 2, Type::Str),
@@ -181,8 +188,11 @@ pub static BUILTINS: ModuleSpec = ModuleSpec {
         f("__scalar_str__", 1, 1, Type::Str),
     ],
     constants: &[
-        // Every exception class the runtime taxonomy knows (plus the IOError
-        // alias of OSError). The names resolve to the cached native classes.
+        // Every exception class CPython exposes in `builtins` (plus the
+        // IOError alias of OSError). Runtime-internal `CancelledError`,
+        // `Skipped` and `XFailed` tags are deliberately absent: `asyncio` and
+        // `unittest` expose their own spellings, so `builtins.__dict__` stays
+        // CPython-compatible. The names resolve to the cached native classes.
         c("BaseException", Type::Any),
         c("Exception", Type::Any),
         c("ArithmeticError", Type::Any),
@@ -193,7 +203,6 @@ pub static BUILTINS: ModuleSpec = ModuleSpec {
         c("BrokenPipeError", Type::Any),
         c("BufferError", Type::Any),
         c("BytesWarning", Type::Any),
-        c("CancelledError", Type::Any),
         c("ChildProcessError", Type::Any),
         c("ConnectionAbortedError", Type::Any),
         c("ConnectionError", Type::Any),
@@ -234,11 +243,15 @@ pub static BUILTINS: ModuleSpec = ModuleSpec {
         c("ReferenceError", Type::Any),
         c("ResourceWarning", Type::Any),
         c("RuntimeError", Type::Any),
+        // 3.13: raised when finalization allocates objects at interpreter exit.
+        c("PythonFinalizationError", Type::Any),
         c("RuntimeWarning", Type::Any),
-        c("Skipped", Type::Any),
         c("StopAsyncIteration", Type::Any),
         c("StopIteration", Type::Any),
         c("SyntaxError", Type::Any),
+        // 3.14: `compile()`'s private SyntaxError subclass for unfinished
+        // source; `codeop` catches it as a bare builtins name.
+        c("_IncompleteInputError", Type::Any),
         c("SyntaxWarning", Type::Any),
         c("SystemError", Type::Any),
         c("SystemExit", Type::Any),
@@ -253,7 +266,6 @@ pub static BUILTINS: ModuleSpec = ModuleSpec {
         c("UserWarning", Type::Any),
         c("ValueError", Type::Any),
         c("Warning", Type::Any),
-        c("XFailed", Type::Any),
         c("ZeroDivisionError", Type::Any),
         // Singleton values.
         c("None", Type::None),

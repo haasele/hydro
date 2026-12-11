@@ -14,5 +14,7 @@ pub(crate) mod globals;
 pub(crate) mod iter;
 pub(crate) mod methods;
 pub(crate) mod ops;
+pub(crate) mod sort;
 pub(crate) mod template;
+pub(crate) mod trace;
 pub(crate) mod value;

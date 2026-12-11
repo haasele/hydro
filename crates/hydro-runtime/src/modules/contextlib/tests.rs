@@ -260,6 +260,46 @@ fn contextlib_contextmanager_rejects_a_non_generator_result() {
     assert_eq!(message(), "'int' object is not a generator");
 }
 
+#[test]
+fn contextlib_generator_context_manager_subclass_initializes_through_super() {
+    exc::init();
+    // `class MockContextManager(_GeneratorContextManager): def __init__(self,
+    // *args): super().__init__(*args)`. The subclass declares no initializer
+    // of its own, so construction resolves the base's native `__init__`, the
+    // same body `super().__init__(func, args, kwds)` reaches.
+    let base = context_manager_class();
+    let subclass = value::class_new("MockContextManager".to_string(), base, Vec::new());
+    let function = generator_function(cm_yield_once, 0, "once");
+    let no_args = value::tuple_new(Vec::new());
+    let no_kwds = value::dict_new(Vec::new());
+    let roots = crate::heap::root_values(&[subclass, function, no_args, no_kwds]);
+
+    let manager = call_value(subclass, &[function, no_args, no_kwds]);
+    assert!(!exc::pending());
+    assert_eq!(attribute(manager, "func"), function);
+    assert_eq!(attribute(manager, "args"), no_args);
+    assert_eq!(attribute(manager, "kwds"), no_kwds);
+    assert_eq!(as_int(method(manager, "__enter__", &[])), 1);
+    assert!(!exc::pending());
+    assert_eq!(method(manager, "__exit__", &[NONE, NONE, NONE]), FALSE);
+    assert!(!exc::pending());
+
+    // Explicit `super().__init__(func, args, kwds)` on a subclass instance
+    // dispatches to the same inherited initializer.
+    let manual = value::instance_new(subclass);
+    let manual_roots = crate::heap::root_values(&[manual]);
+    assert_eq!(
+        method(manual, "__init__", &[function, no_args, no_kwds]),
+        NONE
+    );
+    assert!(!exc::pending());
+    assert_eq!(as_int(method(manual, "__enter__", &[])), 1);
+    assert_eq!(method(manual, "__exit__", &[NONE, NONE, NONE]), FALSE);
+    assert!(!exc::pending());
+    crate::heap::release_roots(manual_roots);
+    crate::heap::release_roots(roots);
+}
+
 // Fixtures for the `closing`/`ExitStack` tests. The native methods stand
 // in for Python methods: the bound call prepends the receiver, so
 // `__exit__` receives `[self, exc_type, exc, tb]`.

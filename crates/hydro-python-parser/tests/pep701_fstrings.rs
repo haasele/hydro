@@ -106,3 +106,345 @@ fn format_spec_with_nested_expression_and_reused_quotes() {
     assert_eq!(joined.values.len(), 1);
     assert!(matches!(&joined.values[0], Expr::FormattedValue(_)));
 }
+
+#[test]
+fn three_level_format_spec_nesting() {
+    // CPython's MAX_EXPR_NESTING is 3: the outer field plus two fields nested
+    // in its format spec. See test_fstring.test_format_specifier_expressions.
+    let expr = parse_expr(r#"f'result: {value:{width:{0}}.{precision:1}}'"#);
+    let Expr::JoinedStr(joined) = &expr else {
+        panic!("expected JoinedStr, got {expr:?}");
+    };
+    let value = joined
+        .values
+        .iter()
+        .find_map(|value| match value {
+            Expr::FormattedValue(value) => Some(value),
+            _ => None,
+        })
+        .expect("outer interpolation");
+    let spec = value.format_spec.as_ref().expect("outer format spec");
+    let Expr::JoinedStr(spec) = spec.as_ref() else {
+        panic!("expected JoinedStr format spec, got {spec:?}");
+    };
+    let nested: Vec<_> = spec
+        .values
+        .iter()
+        .filter_map(|value| match value {
+            Expr::FormattedValue(value) => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nested.len(), 2, "expected two nested spec fields: {spec:?}");
+    let inner_spec = nested[0]
+        .format_spec
+        .as_ref()
+        .expect("nested field's own format spec");
+    let Expr::JoinedStr(inner_spec) = inner_spec.as_ref() else {
+        panic!("expected JoinedStr format spec, got {inner_spec:?}");
+    };
+    assert!(
+        inner_spec
+            .values
+            .iter()
+            .any(|value| matches!(value, Expr::FormattedValue(_))),
+        "expected `{{0}}` inside the nested format spec: {inner_spec:?}"
+    );
+}
+
+#[test]
+fn fourth_level_format_spec_nesting_is_rejected() {
+    assert!(
+        Expr::parse(r#"f'{a:{b:{c:{d}}}}'"#, "<test>").is_err(),
+        "a fourth nested replacement field must be a syntax error"
+    );
+}
+
+#[test]
+fn newline_inside_single_quoted_replacement_field() {
+    // PEP 701 allows newlines inside a replacement field expression even when
+    // the enclosing literal is single quoted (test_grammar.test_complex_lambda).
+    let source = "f\"{test1(\n    foo=lambda: 1,\n    bar=lambda: 2,\n)}\"";
+    let expr = parse_expr(source);
+    assert!(matches!(expr, Expr::JoinedStr(_)));
+}
+
+#[test]
+fn newline_in_single_quoted_format_spec_is_rejected() {
+    let err = Expr::parse("f'{1:d\n}'", "<test>")
+        .expect_err("a newline in a single-quoted format spec must fail");
+    let message = err.to_string();
+    assert!(
+        message.contains("newlines are not allowed in format specifiers"),
+        "unexpected error: {message}"
+    );
+}
+
+#[test]
+fn non_ascii_literal_inside_multiline_fstring() {
+    // Regression test for test_grammar.test_complex_lambda: multi-byte
+    // characters must not confuse the literal scanner's position handling.
+    let source = "f\"{test1(\n    foo=lambda: '、、、、、、、、、、、、、、、、、',\n    bar=lambda: 'abcdefghijklmnopqrstuvwxyz 123456789 123456789',\n)}\"";
+    let expr = parse_expr(source);
+    assert!(matches!(expr, Expr::JoinedStr(_)));
+}
+
+#[test]
+fn unterminated_replacement_field_reports_expecting_rbrace() {
+    let err =
+        Expr::parse("f'{'", "<test>").expect_err("an unterminated replacement field must fail");
+    let message = err.to_string();
+    assert!(
+        message.contains("f-string: expecting '}'"),
+        "unexpected error: {message}"
+    );
+}
+
+#[test]
+fn non_ascii_literals_in_raw_and_triple_quoted_strings() {
+    // Byte offsets are tracked across multi-byte source characters; every
+    // literal flavour must scan to its real closing quote.
+    for source in [
+        "r'、、、、'",
+        "'''、、、、'''",
+        "r'''、、、、'''",
+        "rf'、、{x}、、'",
+        "f'''{x}、、'''",
+    ] {
+        let _ = parse_expr(source);
+    }
+}
+
+#[test]
+fn conversion_flag_allows_trailing_whitespace() {
+    // `test_fstring.test_conversions` accepts whitespace after a conversion:
+    // CPython tokenizes the conversion as a NAME token, so the spaces are
+    // skipped before the format spec or the closing brace.
+    let expr = parse_expr("f\"{3!s  }\"");
+    let value = single_formatted_value(&expr);
+    assert_eq!(value.conversion, ast::ConversionFlag::Str);
+    assert!(value.format_spec.is_none());
+    assert!(matches!(value.value.as_ref(), Expr::Constant(_)));
+
+    let expr = parse_expr("f'{1.25!s  :10.10}'");
+    let value = single_formatted_value(&expr);
+    assert_eq!(value.conversion, ast::ConversionFlag::Str);
+    assert!(value.format_spec.is_some());
+}
+
+#[test]
+fn conversion_flag_is_an_identifier_token() {
+    // `f'{3!ss}'` reports the whole identifier, exactly like CPython's
+    // `_PyPegen_check_fstring_conversion`.
+    let err = Expr::parse("f'{3!ss}'", "<test>").expect_err("`!ss` is not a conversion");
+    let message = err.to_string();
+    assert!(
+        message.contains("invalid conversion character 'ss': expected 's', 'r', or 'a'"),
+        "unexpected error: {message}"
+    );
+
+    // A conversion that is not adjacent to its `!` is a distinct error.
+    let err = Expr::parse("f'{3! s}'", "<test>").expect_err("`! s` is not a conversion");
+    let message = err.to_string();
+    assert!(
+        message.contains("conversion type must come right after the exclamation mark"),
+        "unexpected error: {message}"
+    );
+
+    // `!}` has no conversion character at all.
+    let err = Expr::parse("f'{3!}'", "<test>").expect_err("`!}` is missing a conversion");
+    let message = err.to_string();
+    assert!(
+        message.contains("missing conversion character"),
+        "unexpected error: {message}"
+    );
+}
+
+#[test]
+fn debug_expression_preserves_tab_whitespace() {
+    // `f'{1 =\t}'` is valid: whitespace after the debug `=` is preserved in
+    // the reconstructed source text, so the parser must not reject a tab or
+    // newline there (test_fstring's commented-out tab cases rely on this).
+    let expr = parse_expr("f'''{1 =\t}'''");
+    let Expr::JoinedStr(joined) = &expr else {
+        panic!("expected JoinedStr, got {expr:?}");
+    };
+    assert_eq!(
+        joined.values.len(),
+        2,
+        "expected debug source text: {joined:?}"
+    );
+    assert!(
+        joined.values.iter().any(|value| matches!(
+            value,
+            Expr::Constant(constant)
+                if matches!(&constant.value, ast::Constant::Str(text) if text.as_str() == "1 =\t")
+        )),
+        "expected the tab to be part of the debug text: {joined:?}"
+    );
+}
+
+/// CPython-compatible f-string diagnostics (test_fstring's error cases).
+#[test]
+fn cpython_fstring_diagnostics() {
+    let cases: &[(&str, &str)] = &[
+        // Delimiter balance inside replacement fields.
+        (r"f'{)'", "f-string: unmatched ')'"),
+        (r"f'{)#}'", "f-string: unmatched ')'"),
+        (r"f'{]}'", "f-string: unmatched ']'"),
+        (
+            r"f'{(}'",
+            "closing parenthesis '}' does not match opening parenthesis '('",
+        ),
+        (
+            r"f'{a[4)}'",
+            "closing parenthesis ')' does not match opening parenthesis '['",
+        ),
+        (
+            r"f'{a(4]}'",
+            "closing parenthesis ']' does not match opening parenthesis '('",
+        ),
+        (
+            r"f'{a[4}'",
+            "closing parenthesis '}' does not match opening parenthesis '['",
+        ),
+        // Unterminated replacement fields and format specs.
+        (r"f'{x'", "f-string: expecting '}'"),
+        (r"f'{1!s'", "f-string: expecting '}'"),
+        (r"f'{1:'", "f-string: expecting '}', or format specs"),
+        (r"f'{3!s:'", "f-string: expecting '}', or format specs"),
+        (r"f'''{1:'''", "f-string: expecting '}', or format specs"),
+        // Malformed replacement-field expressions.
+        (r"f'{1;'", "f-string: expecting '=', or '!', or ':', or '}'"),
+        (
+            r"f'{1;}'",
+            "f-string: expecting '=', or '!', or ':', or '}'",
+        ),
+        (
+            r"f'{a $ b}'",
+            "f-string: expecting '=', or '!', or ':', or '}'",
+        ),
+        (
+            r"f'{;'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (
+            r"f'{,}'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (
+            r"f'{.}'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (
+            r"f'{3:{{>10}'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (
+            r"f'{lambda x:x}'",
+            "f-string: lambda expressions are not allowed without parentheses",
+        ),
+        (
+            r"f'{1, lambda:x}'",
+            "f-string: lambda expressions are not allowed without parentheses",
+        ),
+        (
+            r"f'{+ lambda:None}'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (r"f'{*a}'", "can't use starred expression here"),
+        (
+            r"f'{**a}'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        (
+            r"f'{\}'",
+            "unexpected character after line continuation character",
+        ),
+        // An earlier field does not change the later one's diagnostic.
+        (
+            r"f'{1=}{1;'",
+            "f-string: expecting '=', or '!', or ':', or '}'",
+        ),
+        (
+            r"f'{1=}{;'",
+            r"f-string: expecting a valid expression after '{'",
+        ),
+        // Literal and format-spec diagnostics.
+        (
+            "f'{1:d\n}'",
+            "newlines are not allowed in format specifiers",
+        ),
+        (r"f'{{}'", "f-string: single '}' is not allowed"),
+        (r"f'{3:}}>10}'", "f-string: single '}' is not allowed"),
+        ("f'''{\u{a0}}'''", "invalid non-printable character U+00A0"),
+        (r"f'\N'", "malformed \\N character escape"),
+        (r"f'\N{'", "malformed \\N character escape"),
+        (r"f'\N{NOT A NAME}'", "unknown Unicode character name"),
+    ];
+    for (source, expected) in cases {
+        let Err(error) = Expr::parse(source, "<test>") else {
+            panic!("expected {source:?} to be rejected");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains(expected),
+            "expected {expected:?} for {source:?}, got {message:?}"
+        );
+    }
+}
+
+/// PEP 701 quote reuse must keep working: the closing quote of a nested string
+/// is only the enclosing literal's delimiter when the nested literal cannot be
+/// terminated.
+#[test]
+fn nested_string_may_reuse_enclosing_quote() {
+    for source in [
+        r"f'{'a'}'",
+        r"f'{'a'+'b'}'",
+        r"f'''{'''x'''}'''",
+        r"f'{f'{1}'}'",
+    ] {
+        let _ = parse_expr(source);
+    }
+}
+
+/// Format-spec literal text is escape-decoded for non-raw f-strings and kept
+/// verbatim for raw ones (test_fstring.test_raw_fstring_format_spec and
+/// test_custom_format_specifier).
+#[test]
+fn format_spec_text_decodes_escapes_unless_raw() {
+    fn spec_constant(source: &str) -> String {
+        let expr = parse_expr(source);
+        let Expr::JoinedStr(joined) = expr else {
+            panic!("expected JoinedStr for {source:?}");
+        };
+        let value = joined
+            .values
+            .iter()
+            .find_map(|value| match value {
+                Expr::FormattedValue(value) => Some(value),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no interpolation in {source:?}"));
+        let Expr::JoinedStr(spec) = value
+            .format_spec
+            .as_ref()
+            .unwrap_or_else(|| panic!("no format spec in {source:?}"))
+            .as_ref()
+        else {
+            panic!("expected JoinedStr format spec in {source:?}");
+        };
+        match spec.values.first() {
+            Some(Expr::Constant(constant)) => match &constant.value {
+                ast::Constant::Str(text) => text.clone(),
+                other => panic!("unexpected constant {other:?} in {source:?}"),
+            },
+            other => panic!("unexpected format spec value {other:?} in {source:?}"),
+        }
+    }
+
+    assert_eq!(spec_constant(r"f'{x:\n}'"), "\n");
+    assert_eq!(spec_constant(r"f'{x:\x41}'"), "A");
+    assert_eq!(spec_constant(r"rf'{x:\n}'"), "\\n");
+}

@@ -1,0 +1,1529 @@
+{
+  "backlog": {
+    "by_error": [
+      {
+        "by_status": {
+          "hydro_fail": 3
+        },
+        "count": 3,
+        "key": "FAILED <_SubTest testMethod=>: TypeError: unsupported operand type(s) for -: 'NoneType' and 'int'",
+        "tests": [
+          "test_dictcomps.py",
+          "test_setcomps.py",
+          "test_with.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: 'Path' object has no attribute 'resolve'",
+        "tests": [
+          "test_generated_cases.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: 'Signature' object has no attribute 'empty'",
+        "tests": [
+          "test_clinic.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <_SubTest testMethod=>: AssertionError: \"t-string: expecting '}'\" does not match \"f-string: expecting '}' (<string>, line 1)\"",
+        "tests": [
+          "test_tstring.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <_SubTest testMethod=>: AssertionError: First list contains 1 additional elements.",
+        "tests": [
+          "test_unparse.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <_SubTest testMethod=>: AssertionError: No exception raised for invalid code",
+        "tests": [
+          "test_codeop.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.AsyncGenAsyncioTest testMethod=test_async_gen_asyncio_gc_aclose_09>: AssertionError: 0 != 1",
+        "tests": [
+          "test_asyncgen.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.BreakpointTestCase testMethod=test_bp_after_last_statement>: AssertionError: expect_set list exhausted, cannot pop item 2",
+        "tests": [
+          "test_bdb.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.CodeTest testMethod=test_invalid_bytecode>: AssertionError: SystemError not raised",
+        "tests": [
+          "test_code.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.CoroutineTest testMethod=test_await_1>: AssertionError:",
+        "tests": [
+          "test_coroutines.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.DirectCfgOptimizerTests testMethod=test_build_empty_tuple>: NotImplementedError: this runtime does not execute CPython bytecode; instruction sequences cannot be compiled, optimized or assembled into code objects",
+        "tests": [
+          "test_peepholer.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.FinalizationTest testMethod=test_frame_resurrect>: AssertionError: <generator object gen at 0x0> is not None",
+        "tests": [
+          "test_generators.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.GrammarTests testMethod=test_assert_syntax_warnings>: AssertionError: 0 != 1 : []",
+        "tests": [
+          "test_grammar.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.JumpTestCase testMethod=test_jump_across_async_with>: AssertionError:",
+        "tests": [
+          "test_sys_settrace.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.ListComprehensionTest testMethod=test_class_scope_free_var_with_class_cell>: + [4, 4, 4, 4, 4]",
+        "tests": [
+          "test_listcomps.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.NamedExpressionScopeTest testMethod=test_named_expression_scope_in_genexp>: AssertionError: 'c' unexpectedly found in {'self': <__main__.NamedExpressionScopeTest testMethod=test_named_expression_scope_in_genexp>, 'a': 1, 'b': [1, 2, 3, 4], 'genexp': <generator object> at 0x0, 'idx':",
+        "tests": [
+          "test_named_expressions.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.NestedExceptionGroupBasicsTest testMethod=test_iteration_full_tracebacks>: + [620, 607, 605]",
+        "tests": [
+          "test_exception_group.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.PositionalOnlyTestCase testMethod=test_annotations_constant_fold>: StopIteration:",
+        "tests": [
+          "test_positional_only_arg.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.ScopeTests testMethod=testCellIsArgAndEscapes>: AssertionError: unexpectedly identical: 42",
+        "tests": [
+          "test_scope.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.SyntaxErrorTestCase testMethod=test_error_parenthesis>: AssertionError: SyntaxError did not contain ' was never closed'",
+        "tests": [
+          "test_syntax.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.TestEdgeCases testMethod=test_method_with_c_function>: 'c_call'",
+        "tests": [
+          "test_sys_setprofile.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.TestExceptStarExceptionGroupSubclass testMethod=test_except_star_EG_subclass>: AssertionError: <traceback object> != <traceback object>",
+        "tests": [
+          "test_except_star.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.TestImportStar testMethod=test_all_exports_everything_but_modules>: 'RawTextHelpFormatter'",
+        "tests": [
+          "test_argparse.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.TestInteractiveConsole testMethod=test_banner>: NameError: name 'MagicMock' is not defined",
+        "tests": [
+          "test_code_module.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED <__main__.TestSpecifics testMethod=test_bad_single_statement>: AssertionError: SyntaxError not raised by compile_single",
+        "tests": [
+          "test_compile.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED doctests (__main__.__test__):     NameError: name 'HAVE_DOCSTRINGS' is not defined",
+        "tests": [
+          "test_genexps.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "FAILED doctests (__main__.__test__):     SyntaxError: invalid syntax. Got unexpected token '='",
+        "tests": [
+          "test_pep646_syntax.py"
+        ]
+      },
+      {
+        "by_status": {
+          "timeout": 1
+        },
+        "count": 1,
+        "key": "Hydro timed out after 120s",
+        "tests": [
+          "test_fstring.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "IndexError: tuple index out of range",
+        "tests": [
+          "test_dis.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "NameError: name 'MagicMock' is not defined",
+        "tests": [
+          "test_builtin.py"
+        ]
+      }
+    ],
+    "by_module": [
+      {
+        "by_status": {
+          "hydro_fail": 31,
+          "timeout": 1
+        },
+        "count": 32,
+        "key": "(unclassified)",
+        "tests": [
+          "test_argparse.py",
+          "test_asyncgen.py",
+          "test_bdb.py",
+          "test_builtin.py",
+          "test_clinic.py",
+          "test_code.py",
+          "test_code_module.py",
+          "test_codeop.py",
+          "test_compile.py",
+          "test_coroutines.py",
+          "test_dictcomps.py",
+          "test_dis.py",
+          "test_except_star.py",
+          "test_exception_group.py",
+          "test_fstring.py",
+          "test_generated_cases.py",
+          "test_generators.py",
+          "test_genexps.py",
+          "test_grammar.py",
+          "test_listcomps.py",
+          "test_named_expressions.py",
+          "test_peepholer.py",
+          "test_pep646_syntax.py",
+          "test_positional_only_arg.py",
+          "test_scope.py",
+          "test_setcomps.py",
+          "test_syntax.py",
+          "test_sys_setprofile.py",
+          "test_sys_settrace.py",
+          "test_tstring.py",
+          "test_unparse.py",
+          "test_with.py"
+        ]
+      }
+    ]
+  },
+  "meta": {
+    "checkpoint": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/results.jsonl",
+    "complete": true,
+    "cpython": {
+      "path": "/home/lh/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/bin/python3.14",
+      "version": "3.14.9"
+    },
+    "cwd": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro",
+    "date": "2026-12-11T01:38:53Z",
+    "elapsed_seconds": 177.4,
+    "hydro": {
+      "path": "/home/lh/Documents/GitHub/private/haasele/lanes/1/tea/target/release/tea",
+      "version": "tea 0.1.0"
+    },
+    "interrupted": false,
+    "json_path": "tests/orch/c4-triage4.json",
+    "log_dir": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official",
+    "md_path": "tests/orch/c4-triage4.md",
+    "options": {
+      "limit": null,
+      "min_avail_mb": 1500,
+      "only": [
+        "test_annotationlib",
+        "test_argparse",
+        "test_asyncgen",
+        "test_augassign",
+        "test_baseexception",
+        "test_bdb",
+        "test_builtin",
+        "test_clinic",
+        "test_code",
+        "test_code_module",
+        "test_codeop",
+        "test_compile",
+        "test_compiler_assemble",
+        "test_compiler_codegen",
+        "test_coroutines",
+        "test_dictcomps",
+        "test_dis",
+        "test_except_star",
+        "test_exception_group",
+        "test_exception_hierarchy",
+        "test_flufl",
+        "test_fstring",
+        "test_generated_cases",
+        "test_generators",
+        "test_genexps",
+        "test_grammar",
+        "test_keywordonlyarg",
+        "test_listcomps",
+        "test_named_expressions",
+        "test_opcodes",
+        "test_optimizer",
+        "test_peepholer",
+        "test_pep646_syntax",
+        "test_positional_only_arg",
+        "test_raise",
+        "test_scope",
+        "test_setcomps",
+        "test_sort",
+        "test_symtable",
+        "test_syntax",
+        "test_sys_setprofile",
+        "test_sys_settrace",
+        "test_tstring",
+        "test_unparse",
+        "test_with"
+      ],
+      "oracle_cache": true,
+      "relevant": false,
+      "resume": false,
+      "timeout": 120.0,
+      "workers": 2
+    },
+    "python_target": "3.14.9",
+    "skipped_irrelevant": [],
+    "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9"
+  },
+  "summary": {
+    "backlog": 32,
+    "by_status": {
+      "cpython_fail": 0,
+      "error": 0,
+      "expected_fail": 0,
+      "hydro_fail": 31,
+      "hydro_pass": 13,
+      "memkill": 0,
+      "timeout": 1,
+      "zero_tests": 0
+    },
+    "completed": 45,
+    "failed": 32,
+    "passed": 13,
+    "selected": 45
+  },
+  "tests": [
+    {
+      "cpython": {
+        "duration_ms": 250.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": null,
+      "generated": "2026-12-11T01:36:02Z",
+      "hydro": {
+        "duration_ms": 7258.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_annotationlib.log",
+      "min_avail_mb": 1500,
+      "module": "(no error captured)",
+      "name": "test_annotationlib.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 1751.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.TestImportStar testMethod=test_all_exports_everything_but_modules>: 'RawTextHelpFormatter'",
+      "generated": "2026-12-11T01:36:09Z",
+      "hydro": {
+        "duration_ms": 14265.0,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_argparse.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_argparse.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 1001.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.AsyncGenAsyncioTest testMethod=test_async_gen_asyncio_gc_aclose_09>: AssertionError: 0 != 1",
+      "generated": "2026-12-11T01:36:12Z",
+      "hydro": {
+        "duration_ms": 9259.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_asyncgen.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_asyncgen.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 7 test(s)",
+      "generated": "2026-12-11T01:36:10Z",
+      "hydro": {
+        "duration_ms": 251.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_augassign.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_augassign.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 11 test(s)",
+      "generated": "2026-12-11T01:36:10Z",
+      "hydro": {
+        "duration_ms": 251.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_baseexception.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_baseexception.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.BreakpointTestCase testMethod=test_bp_after_last_statement>: AssertionError: expect_set list exhausted, cannot pop item 2",
+      "generated": "2026-12-11T01:36:16Z",
+      "hydro": {
+        "duration_ms": 6506.0,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_bdb.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_bdb.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 500.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "NameError: name 'MagicMock' is not defined",
+      "generated": "2026-12-11T01:36:20Z",
+      "hydro": {
+        "duration_ms": 8508.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_builtin.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_builtin.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 500.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: 'Signature' object has no attribute 'empty'",
+      "generated": "2026-12-11T01:36:27Z",
+      "hydro": {
+        "duration_ms": 10759.0,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_clinic.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_clinic.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 1002.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.CodeTest testMethod=test_invalid_bytecode>: AssertionError: SystemError not raised",
+      "generated": "2026-12-11T01:36:30Z",
+      "hydro": {
+        "duration_ms": 9759.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_code.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_code.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 503.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.TestInteractiveConsole testMethod=test_banner>: NameError: name 'MagicMock' is not defined",
+      "generated": "2026-12-11T01:36:32Z",
+      "hydro": {
+        "duration_ms": 4504.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_code_module.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_code_module.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <_SubTest testMethod=>: AssertionError: No exception raised for invalid code",
+      "generated": "2026-12-11T01:36:33Z",
+      "hydro": {
+        "duration_ms": 2752.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_codeop.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_codeop.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 2502.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.TestSpecifics testMethod=test_bad_single_statement>: AssertionError: SyntaxError not raised by compile_single",
+      "generated": "2026-12-11T01:36:40Z",
+      "hydro": {
+        "duration_ms": 8007.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_compile.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_compile.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": null,
+      "generated": "2026-12-11T01:36:36Z",
+      "hydro": {
+        "duration_ms": 3503.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_compiler_assemble.log",
+      "min_avail_mb": 1500,
+      "module": "(no error captured)",
+      "name": "test_compiler_assemble.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": null,
+      "generated": "2026-12-11T01:36:39Z",
+      "hydro": {
+        "duration_ms": 2752.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_compiler_codegen.log",
+      "min_avail_mb": 1500,
+      "module": "(no error captured)",
+      "name": "test_compiler_codegen.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 500.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.CoroutineTest testMethod=test_await_1>: AssertionError:",
+      "generated": "2026-12-11T01:36:50Z",
+      "hydro": {
+        "duration_ms": 11009.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_coroutines.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_coroutines.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <_SubTest testMethod=>: TypeError: unsupported operand type(s) for -: 'NoneType' and 'int'",
+      "generated": "2026-12-11T01:36:42Z",
+      "hydro": {
+        "duration_ms": 2753.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_dictcomps.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_dictcomps.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 500.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "IndexError: tuple index out of range",
+      "generated": "2026-12-11T01:36:48Z",
+      "hydro": {
+        "duration_ms": 5505.8,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_dis.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_dis.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.TestExceptStarExceptionGroupSubclass testMethod=test_except_star_EG_subclass>: AssertionError: <traceback object> != <traceback object>",
+      "generated": "2026-12-11T01:36:52Z",
+      "hydro": {
+        "duration_ms": 4004.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_except_star.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_except_star.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.NestedExceptionGroupBasicsTest testMethod=test_iteration_full_tracebacks>: + [620, 607, 605]",
+      "generated": "2026-12-11T01:37:01Z",
+      "hydro": {
+        "duration_ms": 10509.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_exception_group.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_exception_group.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 16 test(s)",
+      "generated": "2026-12-11T01:36:52Z",
+      "hydro": {
+        "duration_ms": 251.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_exception_hierarchy.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_exception_hierarchy.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 4 test(s)",
+      "generated": "2026-12-11T01:36:53Z",
+      "hydro": {
+        "duration_ms": 251.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_flufl.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_flufl.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Hydro timed out after 120s",
+      "generated": "2026-12-11T01:38:53Z",
+      "hydro": {
+        "duration_ms": 120007.5,
+        "exit": -15,
+        "mem_killed": false,
+        "timed_out": true
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_fstring.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_fstring.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "timeout",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: 'Path' object has no attribute 'resolve'",
+      "generated": "2026-12-11T01:37:05Z",
+      "hydro": {
+        "duration_ms": 4003.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_generated_cases.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_generated_cases.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 500.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.FinalizationTest testMethod=test_frame_resurrect>: AssertionError: <generator object gen at 0x0> is not None",
+      "generated": "2026-12-11T01:37:17Z",
+      "hydro": {
+        "duration_ms": 12259.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_generators.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_generators.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED doctests (__main__.__test__):     NameError: name 'HAVE_DOCSTRINGS' is not defined",
+      "generated": "2026-12-11T01:37:21Z",
+      "hydro": {
+        "duration_ms": 4254.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_genexps.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_genexps.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.GrammarTests testMethod=test_assert_syntax_warnings>: AssertionError: 0 != 1 : []",
+      "generated": "2026-12-11T01:37:26Z",
+      "hydro": {
+        "duration_ms": 4504.0,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_grammar.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_grammar.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 11 test(s)",
+      "generated": "2026-12-11T01:37:26Z",
+      "hydro": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_keywordonlyarg.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_keywordonlyarg.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.ListComprehensionTest testMethod=test_class_scope_free_var_with_class_cell>: + [4, 4, 4, 4, 4]",
+      "generated": "2026-12-11T01:37:31Z",
+      "hydro": {
+        "duration_ms": 5505.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_listcomps.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_listcomps.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.NamedExpressionScopeTest testMethod=test_named_expression_scope_in_genexp>: AssertionError: 'c' unexpectedly found in {'self': <__main__.NamedExpressionScopeTest testMethod=test_named_expression_scope_in_genexp>, 'a': 1, 'b': [1, 2, 3, 4], 'genexp': <generator object> at 0x0, 'idx':",
+      "generated": "2026-12-11T01:37:33Z",
+      "hydro": {
+        "duration_ms": 1502.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_named_expressions.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_named_expressions.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 8 test(s)",
+      "generated": "2026-12-11T01:37:35Z",
+      "hydro": {
+        "duration_ms": 2002.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_opcodes.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_opcodes.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 6 test(s)",
+      "generated": "2026-12-11T01:37:38Z",
+      "hydro": {
+        "duration_ms": 3253.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_optimizer.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_optimizer.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.DirectCfgOptimizerTests testMethod=test_build_empty_tuple>: NotImplementedError: this runtime does not execute CPython bytecode; instruction sequences cannot be compiled, optimized or assembled into code objects",
+      "generated": "2026-12-11T01:37:43Z",
+      "hydro": {
+        "duration_ms": 5005.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_peepholer.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_peepholer.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED doctests (__main__.__test__):     SyntaxError: invalid syntax. Got unexpected token '='",
+      "generated": "2026-12-11T01:37:48Z",
+      "hydro": {
+        "duration_ms": 5254.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_pep646_syntax.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_pep646_syntax.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.PositionalOnlyTestCase testMethod=test_annotations_constant_fold>: StopIteration:",
+      "generated": "2026-12-11T01:37:51Z",
+      "hydro": {
+        "duration_ms": 2752.8,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_positional_only_arg.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_positional_only_arg.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 37 test(s)",
+      "generated": "2026-12-11T01:37:53Z",
+      "hydro": {
+        "duration_ms": 2252.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_raise.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_raise.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.ScopeTests testMethod=testCellIsArgAndEscapes>: AssertionError: unexpectedly identical: 42",
+      "generated": "2026-12-11T01:37:56Z",
+      "hydro": {
+        "duration_ms": 2252.7,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_scope.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_scope.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <_SubTest testMethod=>: TypeError: unsupported operand type(s) for -: 'NoneType' and 'int'",
+      "generated": "2026-12-11T01:38:01Z",
+      "hydro": {
+        "duration_ms": 5004.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_setcomps.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_setcomps.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 21 test(s)",
+      "generated": "2026-12-11T01:38:03Z",
+      "hydro": {
+        "duration_ms": 2753.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_sort.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_sort.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 32 test(s)",
+      "generated": "2026-12-11T01:38:07Z",
+      "hydro": {
+        "duration_ms": 4004.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_symtable.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_symtable.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.SyntaxErrorTestCase testMethod=test_error_parenthesis>: AssertionError: SyntaxError did not contain ' was never closed'",
+      "generated": "2026-12-11T01:38:17Z",
+      "hydro": {
+        "duration_ms": 9758.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_syntax.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_syntax.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.TestEdgeCases testMethod=test_method_with_c_function>: 'c_call'",
+      "generated": "2026-12-11T01:38:17Z",
+      "hydro": {
+        "duration_ms": 250.7,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_sys_setprofile.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_sys_setprofile.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 1251.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <__main__.JumpTestCase testMethod=test_jump_across_async_with>: AssertionError:",
+      "generated": "2026-12-11T01:38:25Z",
+      "hydro": {
+        "duration_ms": 8007.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_sys_settrace.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_sys_settrace.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 500.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <_SubTest testMethod=>: AssertionError: \"t-string: expecting '}'\" does not match \"f-string: expecting '}' (<string>, line 1)\"",
+      "generated": "2026-12-11T01:38:30Z",
+      "hydro": {
+        "duration_ms": 4254.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_tstring.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_tstring.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 9007.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <_SubTest testMethod=>: AssertionError: First list contains 1 additional elements.",
+      "generated": "2026-12-11T01:38:48Z",
+      "hydro": {
+        "duration_ms": 18515.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_unparse.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_unparse.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "FAILED <_SubTest testMethod=>: TypeError: unsupported operand type(s) for -: 'NoneType' and 'int'",
+      "generated": "2026-12-11T01:38:51Z",
+      "hydro": {
+        "duration_ms": 2502.7,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_with.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_with.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "timeout": 120.0
+    }
+  ]
+}

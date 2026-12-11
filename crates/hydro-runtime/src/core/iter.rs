@@ -17,6 +17,11 @@
 //! result equals the sentinel (`==`), or once the callable raises
 //! `StopIteration`.
 //!
+//! A user class with no `__iter__` but a `__getitem__` is iterated through the
+//! legacy sequence protocol: each step calls `__getitem__(0)`, `__getitem__(1)`,
+//! ... and iteration stops at `IndexError`. `__len__` is not consulted, so a
+//! class defining only `__getitem__` is iterable too.
+//!
 //! The lazy combinators ([`iter_new_filter`], [`iter_new_map`],
 //! [`iter_new_zip`], [`iter_new_zip_longest`], [`iter_new_chain`], ...) keep
 //! their state in the iterator's `target` list, so an infinite source is
@@ -46,8 +51,9 @@ fn iterator_result_type_name(value: i64) -> &'static str {
     value::instance_class_name(value).unwrap_or_else(|| value::type_name(value))
 }
 
-/// Whether `obj` implements the iteration protocol. A failed `__iter__`
-/// lookup is cleared so callers can fall back to their own operator error.
+/// Whether `obj` implements the iteration protocol, including the legacy
+/// `__getitem__` sequence protocol. A failed lookup is cleared so callers can
+/// fall back to their own operator error.
 pub(crate) fn is_iterable(obj: i64) -> bool {
     let _ = iter_new(obj);
     if exc::pending() {
@@ -205,6 +211,7 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
         || value::as_file(obj).is_some()
         || value::as_std_stream(obj).is_some()
         || value::as_csv_reader(obj).is_some()
+        || value::as_template(obj).is_some()
         || generator
     {
         // Dicts, sets and dict views are temporarily immutable during
@@ -635,7 +642,7 @@ fn mutation_error(kind: usize) -> i64 {
 /// return `None`.
 pub(crate) fn length_hint(iter: i64) -> Option<usize> {
     let state = value::as_iter(iter)?;
-    if state.from_callable {
+    if state.from_callable || state.from_filter {
         return None;
     }
     if state.exhausted {
@@ -969,10 +976,12 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
             };
         }
     }
-    let (target, from_callable, exhausted, mutation_kind) = match value::as_iter(iter) {
+    let (target, from_callable, from_filter, exhausted, mutation_kind) = match value::as_iter(iter)
+    {
         Some(state) => (
             state.target,
             state.from_callable,
+            state.from_filter,
             state.exhausted,
             state.mutation_kind,
         ),
@@ -986,6 +995,9 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     };
     if from_callable {
         return callable_next(iter, target, exhausted, out);
+    }
+    if from_filter {
+        return filter_next(iter, target, out);
     }
     // Legacy sequence iterators and the lazy combinators share one stepping
     // entry point; both own their state and run user code, so no iterator
@@ -1171,6 +1183,12 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     } else if value::as_csv_reader(target).is_some() {
         // The snapshot is native; a fresh list/dict is built per yielded row.
         crate::csv::reader_item(target)
+    } else if let Some(template) = value::as_template(target) {
+        // A template iterates its literal parts and interpolations in source
+        // order, skipping empty literal parts (CPython's template iterator).
+        usize::try_from(state.index)
+            .ok()
+            .and_then(|index| crate::core::template::template_item(template, index))
     } else if value::as_instance(target).is_some() {
         // A wrapper around a user iterator delegates to its `__next__`, with
         // the same exhaustion/exception rules as the direct instance path. A
@@ -1299,6 +1317,57 @@ fn callable_next(iter: i64, pair: i64, exhausted: bool, out: *mut i64) -> i64 {
     1
 }
 
+/// Steps a lazy `filter` iterator: advances the source until the predicate is
+/// truthy, then yields that item. The predicate call and the source step run
+/// with the iterator, its `(predicate, source)` pair and the candidate item
+/// rooted, because both may allocate or collect user objects.
+fn filter_next(iter: i64, pair: i64, out: *mut i64) -> i64 {
+    let Some(items) = value::as_tuple(pair) else {
+        exc::raise_with_message(TYPE_ERROR, "'filter' object is not an iterator");
+        return 0;
+    };
+    let (Some(&predicate), Some(&source)) = (items.first(), items.get(1)) else {
+        exc::raise_with_message(TYPE_ERROR, "'filter' object is not an iterator");
+        return 0;
+    };
+    loop {
+        let roots = crate::heap::root_values(&[iter, pair, predicate, source]);
+        let mut item = value::NONE;
+        let status = iter_next(source, &mut item);
+        if exc::pending() {
+            crate::heap::release_roots(roots);
+            return 0;
+        }
+        if status == 0 {
+            crate::heap::release_roots(roots);
+            return 0;
+        }
+        let item_roots = crate::heap::root_values(&[item]);
+        let keep = if predicate == value::NONE {
+            value::truthy(item)
+        } else {
+            let verdict = crate::core::builtins::call(predicate, 1, &item);
+            if exc::pending() {
+                crate::heap::release_roots(item_roots);
+                crate::heap::release_roots(roots);
+                return 0;
+            }
+            let verdict_roots = crate::heap::root_values(&[verdict]);
+            let keep = value::truthy(verdict);
+            crate::heap::release_roots(verdict_roots);
+            keep
+        };
+        crate::heap::release_roots(item_roots);
+        crate::heap::release_roots(roots);
+        if keep {
+            // SAFETY: the caller supplied a writable `i64` slot (checked by
+            // `iter_next`).
+            unsafe { *out = item };
+            return 1;
+        }
+    }
+}
+
 /// Resumes a generator object for `for` loops. The yielded value becomes the
 /// next element; a finished generator ends iteration; a pending exception
 /// inside the body is re-raised to the caller.
@@ -1370,6 +1439,11 @@ pub(crate) fn iter_new_filter(predicate: i64, iterable: i64, invert: bool) -> i6
 /// The callable and the iterators are obtained eagerly (CPython's `map_new`),
 /// but no item is consumed until the first `next`.
 pub(crate) fn iter_new_map(function: i64, iterables: &[i64]) -> i64 {
+    iter_new_map_strict(function, iterables, false)
+}
+
+/// [`iter_new_map`] with CPython 3.14's `strict=` length checking.
+pub(crate) fn iter_new_map_strict(function: i64, iterables: &[i64], strict: bool) -> i64 {
     if !is_callable(function) {
         return exc::raise_with_message(TYPE_ERROR, "map() argument 1 must be callable");
     }
@@ -1383,7 +1457,10 @@ pub(crate) fn iter_new_map(function: i64, iterables: &[i64]) -> i64 {
         }
         push_state_item(iterators, iterator);
     }
-    let result = new_native_iterator(TRACK_MAP, vec![function, iterators]);
+    let result = new_native_iterator(
+        TRACK_MAP,
+        vec![function, iterators, value::bool_value(strict)],
+    );
     crate::heap::release_roots(roots);
     result
 }
@@ -1821,17 +1898,31 @@ fn filter_step(state: i64) -> Step {
 fn map_step(state: i64) -> Step {
     let function = state_slot(state, 0);
     let iterators = state_slot(state, 1);
+    let strict = state_slot(state, 2) == value::TRUE;
+    let sources = state_items(iterators);
     let arguments = value::list_new(Vec::new());
     let roots = crate::heap::root_values(&[arguments, iterators]);
-    for iterator in state_items(iterators) {
+    for (position, &iterator) in sources.iter().enumerate() {
         let mut item = value::NONE;
         if iter_next(iterator, &mut item) == 0 {
+            let failed = exc::pending();
+            if failed {
+                crate::heap::release_roots(roots);
+                return Step::Failed;
+            }
+            if strict {
+                map_strict_ended(&sources, position);
+                crate::heap::release_roots(roots);
+                // The probe either raised (a length mismatch) or confirmed
+                // that every remaining source is exhausted too.
+                return if exc::pending() {
+                    Step::Failed
+                } else {
+                    Step::Exhausted
+                };
+            }
             crate::heap::release_roots(roots);
-            return if exc::pending() {
-                Step::Failed
-            } else {
-                Step::Exhausted
-            };
+            return Step::Exhausted;
         }
         push_state_item(arguments, item);
     }
@@ -1843,6 +1934,45 @@ fn map_step(state: i64) -> Step {
     } else {
         Step::Item(result)
     }
+}
+
+/// The strict `map` end-of-row check (CPython's `map_next` `check:` block).
+///
+/// A source that ran out after an earlier one produced an element is reported
+/// as shorter; only when the first source ended are the remaining ones probed
+/// for an extra element, which reports that source as longer.
+fn map_strict_ended(sources: &[i64], ended: usize) {
+    if ended > 0 {
+        map_strict_length_error("shorter", ended);
+        return;
+    }
+    for (position, &iterator) in sources.iter().enumerate().skip(1) {
+        let mut item = value::NONE;
+        let status = iter_next(iterator, &mut item);
+        if exc::pending() {
+            return;
+        }
+        if status != 0 {
+            map_strict_length_error("longer", position);
+            return;
+        }
+    }
+}
+
+/// Raise CPython's `map()` strict length `ValueError`.
+///
+/// `index` is zero-based: `map() argument 2 is shorter than argument 1`,
+/// `map() argument 3 is shorter than arguments 1-2`, and likewise for the
+/// "longer" spelling.
+fn map_strict_length_error(order: &str, index: usize) {
+    let plural = if index == 1 { " " } else { "s 1-" };
+    exc::raise_with_message(
+        exc::VALUE_ERROR,
+        &format!(
+            "map() argument {} is {order} than argument{plural}{index}",
+            index + 1
+        ),
+    );
 }
 
 fn zip_step(state: i64) -> Step {
@@ -2911,6 +3041,181 @@ mod tests {
         assert_eq!(value::to_string(exc::pending_value()), "boom");
     }
 
+    static GETITEM_LIMIT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    static GETITEM_RECEIVER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    static GETITEM_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// `__getitem__` serving `0..limit` and raising `IndexError` past the end,
+    /// recording that the receiver arrived in slot 0 and the index in slot 1.
+    extern "C" fn head_sequence_getitem_entry(argv: *const i64) -> i64 {
+        // SAFETY: a `MethodKind::Normal` method receives the receiver first,
+        // then the explicit index argument.
+        let receiver = unsafe { *argv };
+        let index = value::as_integer(unsafe { *argv.add(1) }).expect("integer index");
+        if receiver == GETITEM_RECEIVER.load(std::sync::atomic::Ordering::SeqCst) {
+            GETITEM_BOUND.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if index < GETITEM_LIMIT.load(std::sync::atomic::Ordering::SeqCst) {
+            int(index)
+        } else {
+            exc::raise_with_message(crate::exc::INDEX_ERROR, "sequence index out of range")
+        }
+    }
+
+    /// A two-argument wrapper for `__getitem__(self, index)`.
+    fn getitem_method(entry: extern "C" fn(*const i64) -> i64, name: &str) -> i64 {
+        value::function_new(entry as *const () as usize, 2, name.to_string())
+    }
+
+    #[test]
+    fn sequence_protocol_iterates_getitem_without_len() {
+        use std::sync::atomic::Ordering;
+        exc::init();
+        GETITEM_LIMIT.store(3, Ordering::SeqCst);
+        GETITEM_BOUND.store(false, Ordering::SeqCst);
+        // The class defines `__getitem__` only: `__len__` is not required.
+        let class = value::class_new(
+            "GetItemOnly".to_string(),
+            value::NONE,
+            vec![(
+                "__getitem__".to_string(),
+                getitem_method(head_sequence_getitem_entry, "__getitem__"),
+            )],
+        );
+        let instance = value::instance_new(class);
+        GETITEM_RECEIVER.store(instance, Ordering::SeqCst);
+
+        assert!(is_iterable(instance));
+        let iterator = iter_new(instance);
+        assert_eq!(value::type_name(iterator), "iterator");
+        // The sequence iterator behaves like every other iterator.
+        assert_eq!(iter_of(iterator), iterator);
+        assert_eq!(iter_new(iterator), iterator);
+        assert!(!exc::pending());
+        assert_eq!(take_all(iterator), vec![int(0), int(1), int(2)]);
+        assert!(!exc::pending());
+        assert!(GETITEM_BOUND.load(Ordering::SeqCst));
+
+        // `next()` uses the same sequence iterator; the terminating
+        // `IndexError` surfaces as `StopIteration`.
+        let iterator = iter_of(instance);
+        assert_eq!(next_value(iterator, value::NONE, false), int(0));
+        assert_eq!(next_value(iterator, value::NONE, false), int(1));
+        assert_eq!(next_value(iterator, value::NONE, false), int(2));
+        assert_eq!(next_value(iterator, value::NONE, false), value::NONE);
+        assert_eq!(exc::pending_tag(), crate::exc::STOP_ITERATION as i64);
+        exc::clear();
+
+        // A default swallows the end-of-sequence StopIteration.
+        assert_eq!(next_value(iterator, int(-1), true), int(-1));
+        assert!(!exc::pending());
+    }
+
+    static SQUARES_LIMIT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    /// `Squares.__getitem__`, as in `test_grammar.GrammarTests.test_for`.
+    extern "C" fn squares_getitem_entry(argv: *const i64) -> i64 {
+        let index = value::as_integer(unsafe { *argv.add(1) }).expect("integer index");
+        if index < SQUARES_LIMIT.load(std::sync::atomic::Ordering::SeqCst) {
+            int(index * index)
+        } else {
+            exc::raise_with_message(crate::exc::INDEX_ERROR, "sequence index out of range")
+        }
+    }
+
+    /// `Squares.__len__`, present but not consulted by iteration.
+    extern "C" fn squares_len_entry(_argv: *const i64) -> i64 {
+        int(SQUARES_LIMIT.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    fn sequence_protocol_with_len_matches_for_loop() {
+        use std::sync::atomic::Ordering;
+        exc::init();
+        SQUARES_LIMIT.store(3, Ordering::SeqCst);
+        let class = value::class_new(
+            "Squares".to_string(),
+            value::NONE,
+            vec![
+                (
+                    "__len__".to_string(),
+                    user_method(squares_len_entry, "__len__"),
+                ),
+                (
+                    "__getitem__".to_string(),
+                    getitem_method(squares_getitem_entry, "__getitem__"),
+                ),
+            ],
+        );
+        let instance = value::instance_new(class);
+        let iterator = iter_new(instance);
+        assert_eq!(take_all(iterator), vec![int(0), int(1), int(4)]);
+        assert!(!exc::pending());
+    }
+
+    static PRECEDENCE_GETITEM_CALLED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    extern "C" fn precedence_getitem_entry(_argv: *const i64) -> i64 {
+        PRECEDENCE_GETITEM_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+        exc::raise_with_message(crate::exc::INDEX_ERROR, "")
+    }
+
+    /// `__iter__` returning a native list iterator.
+    extern "C" fn precedence_iter_entry(_argv: *const i64) -> i64 {
+        value::iter_new(value::list_new(vec![int(42)]))
+    }
+
+    #[test]
+    fn iter_prefers_iter_over_getitem() {
+        use std::sync::atomic::Ordering;
+        exc::init();
+        PRECEDENCE_GETITEM_CALLED.store(false, Ordering::SeqCst);
+        let class = value::class_new(
+            "IterWins".to_string(),
+            value::NONE,
+            vec![
+                (
+                    "__iter__".to_string(),
+                    user_method(precedence_iter_entry, "__iter__"),
+                ),
+                (
+                    "__getitem__".to_string(),
+                    getitem_method(precedence_getitem_entry, "__getitem__"),
+                ),
+            ],
+        );
+        let instance = value::instance_new(class);
+        assert_eq!(take_all(iter_new(instance)), vec![int(42)]);
+        assert!(!PRECEDENCE_GETITEM_CALLED.load(Ordering::SeqCst));
+        assert!(!exc::pending());
+    }
+
+    extern "C" fn failing_getitem_entry(_argv: *const i64) -> i64 {
+        exc::raise_with_message(crate::exc::VALUE_ERROR, "boom")
+    }
+
+    #[test]
+    fn sequence_protocol_propagates_non_index_error() {
+        exc::init();
+        let class = value::class_new(
+            "FailingSequence".to_string(),
+            value::NONE,
+            vec![(
+                "__getitem__".to_string(),
+                getitem_method(failing_getitem_entry, "__getitem__"),
+            )],
+        );
+        let instance = value::instance_new(class);
+        let iterator = iter_new(instance);
+        assert!(!exc::pending());
+        let mut out = int(-1);
+        assert_eq!(iter_next(iterator, &mut out), 0);
+        // Only `IndexError` ends a sequence iterator.
+        assert_eq!(exc::pending_tag(), crate::exc::VALUE_ERROR as i64);
+        assert_eq!(value::to_string(exc::pending_value()), "boom");
+        assert_eq!(out, int(-1));
+    }
     // Legacy sequence protocol (`SequenceClass` in test_iter).
 
     extern "C" fn sequence_getitem_entry(argv: *const i64) -> i64 {

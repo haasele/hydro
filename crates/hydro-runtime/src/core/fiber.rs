@@ -239,6 +239,36 @@ fn context_root_ranges(state: &FiberState) -> [(usize, usize); 2] {
     [(ctx_lo, ctx_lo + size), (caller_lo, caller_lo + size)]
 }
 
+/// Zeroes a dead context so its register words cannot retain tagged values.
+///
+/// # Safety
+///
+/// The context must never be restored again.
+unsafe fn clear_arch_context(context: &mut ArchContext) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: caller contract; `Context` is plain inline storage.
+        unsafe {
+            std::ptr::write_bytes(
+                context as *mut ArchContext as *mut u8,
+                0,
+                std::mem::size_of::<ArchContext>(),
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // SAFETY: caller contract; the boxed `ucontext_t` is plain storage.
+        unsafe {
+            std::ptr::write_bytes(
+                &mut **context as *mut libc::ucontext_t as *mut u8,
+                0,
+                std::mem::size_of::<libc::ucontext_t>(),
+            );
+        }
+    }
+}
+
 #[cfg(not(target_arch = "x86_64"))]
 fn context_root_ranges(state: &FiberState) -> [(usize, usize); 2] {
     let ctx_lo = (&*state.ctx) as *const libc::ucontext_t as usize;
@@ -358,12 +388,32 @@ pub(crate) struct FiberState {
     /// the bare name), so the code object is derived from the kind and name on
     /// first access and then cached to keep `gi_code` identity stable.
     pub(crate) code: i64,
+    /// Creation-site frames captured while `sys` coroutine origin tracking was
+    /// enabled, innermost first. `None` when tracking was off at creation.
+    pub(crate) origin: Option<Vec<crate::core::trace::OriginFrame>>,
+    /// Lazily materialised `cr_origin` tuple for [`Self::origin`], or `NONE`.
+    pub(crate) origin_object: i64,
     /// Return value recorded when the body finished.
     pub(crate) result: i64,
     /// Pending exception captured from the body (`NONE` if none).
     pub(crate) error: i64,
     /// The body has been resumed at least once.
     pub(crate) started: bool,
+    /// The fiber is a generator-based coroutine: `@types.coroutine` marked the
+    /// defining function (CPython's `CO_ITERABLE_COROUTINE`). Only such a
+    /// generator may be awaited; a plain generator is an iterator, not an
+    /// awaitable.
+    pub(crate) iterable_coroutine: bool,
+    /// Frame object reported by `gi_frame`/`cr_frame`/`ag_frame` before the
+    /// first resume, or `NONE`.
+    ///
+    /// CPython allocates the frame when the generator is created, so a
+    /// just-created generator already reports a frame (with `f_back == None`)
+    /// and `frame.clear()` works on it. Hydro's real activation only exists
+    /// once the body runs, so this lazily materialised, argument-less record
+    /// stands in until the first resume. It is released by
+    /// [`FiberState::release_finished_storage`].
+    unstarted_frame: i64,
     /// Value passed to the current (or last) resume; `hydro_yield` returns it
     /// to the generator body.
     pub(crate) sent: i64,
@@ -405,6 +455,20 @@ pub(crate) struct FiberState {
     /// `close()` is driving the fiber; a `yield` that resumes afterwards is
     /// an ignored `GeneratorExit`.
     pub(crate) closing: bool,
+    /// The current suspension is a `yield` propagated out of an `await`ed
+    /// generator-based coroutine, not the async generator's own `yield`.
+    ///
+    /// The async-generator method awaitables distinguish the two: an own
+    /// `yield` is reported to them as a `StopIteration(value)`, while a
+    /// propagated `await` yield is returned to the awaitable's caller (which
+    /// awaits it and sends the result back in).
+    pub(crate) await_yield: bool,
+    /// An `asend()`/`athrow()` awaitable currently owns this async generator
+    /// (CPython's `ag_running_async`). A different awaitable may not start
+    /// until the owning one finishes, closes, or raises.
+    pub(crate) running_async: bool,
+    /// `aclose()` was called on the async generator (CPython's `ag_closed`).
+    pub(crate) ag_closed: bool,
     /// The fiber's own handled-exception stack, parked while the resumer
     /// runs (CPython's `gi_exc_state`/`cr_exc_state`).
     pub(crate) handled: Vec<i64>,
@@ -494,9 +558,13 @@ impl FiberState {
             yielded: NONE,
             yieldfrom: NONE,
             code: NONE,
+            origin: None,
+            origin_object: NONE,
             result: NONE,
             error: NONE,
             started: false,
+            iterable_coroutine: false,
+            unstarted_frame: NONE,
             sent: NONE,
             injected: None,
             pending_raise: None,
@@ -509,6 +577,9 @@ impl FiberState {
             cancelled: false,
             await_depth: 0,
             closing: false,
+            await_yield: false,
+            running_async: false,
+            ag_closed: false,
             handled: Vec::new(),
             request: None,
             stack_root_lo: stack_lo,
@@ -572,6 +643,95 @@ impl FiberState {
         self.exposed_frames.push(std::sync::Arc::downgrade(data));
     }
 
+    /// Materialises (once) the stand-in frame a never-started fiber reports
+    /// through `gi_frame`/`cr_frame`/`ag_frame`.
+    fn unstarted_frame_object(&mut self) -> i64 {
+        if self.unstarted_frame != NONE {
+            return self.unstarted_frame;
+        }
+        let data = std::sync::Arc::new(exc::FrameData {
+            name: self.name.clone(),
+            module: std::sync::Mutex::new(String::new()),
+            // The fiber keeps no source-file pointer; every generated body
+            // reports the runtime's conventional pseudo-file.
+            file: "<hydro>".to_string(),
+            first_line: std::sync::atomic::AtomicU32::new(0),
+            line: std::sync::atomic::AtomicU32::new(0),
+            flags: std::sync::atomic::AtomicU32::new(0),
+            argcount: std::sync::atomic::AtomicUsize::new(0),
+            trace: std::sync::Mutex::new(NONE),
+            trace_lines: std::sync::atomic::AtomicBool::new(true),
+            trace_opcodes: std::sync::atomic::AtomicBool::new(false),
+            parent: None,
+            locals: exc::FrameLocals {
+                base: std::sync::atomic::AtomicUsize::new(0),
+                slots: std::sync::atomic::AtomicUsize::new(0),
+                names: Vec::new(),
+                snapshot: std::sync::Mutex::new(None),
+            },
+            object: std::sync::Mutex::new((0, NONE)),
+        });
+        self.unstarted_frame = value::frame_new(data);
+        self.unstarted_frame
+    }
+
+    /// Drops the storage and references a finished fiber no longer needs.
+    ///
+    /// CPython clears a generator frame when the body finishes or is closed:
+    /// its locals, parameters and stale stack slots must stop retaining
+    /// objects (`test_close_releases_frame_locals`, `test_close_clears_frame`).
+    /// The fiber's private stack stays a lifetime GC root range, so the bytes
+    /// that held locals are zeroed instead of only being logically dead; the
+    /// saved register contexts are cleared for the same reason. Called on the
+    /// resumer's stack after a resume that finished the body (never while the
+    /// fiber runs), and after a never-started generator is closed.
+    fn release_finished_storage(&mut self) {
+        self.args.clear();
+        self.args.shrink_to_fit();
+        self.yielded = NONE;
+        self.sent = NONE;
+        self.yieldfrom = NONE;
+        self.awaiting = NONE;
+        self.injected = None;
+        self.pending_raise = None;
+        self.request = None;
+        self.unstarted_frame = NONE;
+        self.clear_exposed_frames();
+        self.saved_frames.clear();
+        // The fiber's own precise roots point at the stack that is about to
+        // be wiped; drop the descriptors so no collection walks them.
+        self.saved_roots.clear();
+        self.frame_base = 0;
+        self.frame_owner = std::ptr::null_mut();
+        // The stack and both register frames are dead: zero them so the
+        // conservative roots registered for the object's lifetime cannot
+        // retain values the body left behind.
+        if !self.stack.ptr.is_null() && self.stack.len > 0 {
+            // SAFETY: the stack allocation is owned by `self` and outlives
+            // this call; nothing runs on it any more. `None` is a valid
+            // tagged value, so a retained frame record that still points at
+            // these (dead) precise slots reports `None` locals instead of
+            // feeding the collector an invalid word.
+            let words = self.stack.len / std::mem::size_of::<i64>();
+            let slots = self.stack.ptr as *mut i64;
+            for index in 0..words {
+                unsafe { *slots.add(index) = NONE };
+            }
+            let rest = self.stack.len % std::mem::size_of::<i64>();
+            if rest > 0 {
+                unsafe {
+                    std::ptr::write_bytes(slots.cast::<u8>().add(words * 8), 0, rest);
+                }
+            }
+        }
+        // SAFETY: both contexts are owned storage of `self`; a finished fiber
+        // is never switched to again.
+        unsafe {
+            clear_arch_context(&mut self.ctx);
+            clear_arch_context(&mut self.caller_ctx);
+        }
+    }
+
     /// Marks the values owned by this object. The fiber stack and the two
     /// register contexts are scanned separately by the collector.
     ///
@@ -584,7 +744,9 @@ impl FiberState {
         }
         mark(self.yielded);
         mark(self.yieldfrom);
+        mark(self.unstarted_frame);
         mark(self.code);
+        mark(self.origin_object);
         mark(self.result);
         mark(self.error);
         mark(self.sent);
@@ -655,6 +817,12 @@ thread_local! {
     /// [`FiberState::await_depth`] across a context switch, so unrelated
     /// tasks never accumulate each other's depth.
     static AWAIT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// A native helper suspended the running fiber and just resumed it
+    /// (`asyncio.sleep`, a task join). Under the eager await model such a
+    /// helper has already completed its `await` by the time it returns, so an
+    /// immediately following `await` of its `None` result is that completion,
+    /// not an attempt to await a missing awaitable.
+    static EAGER_RESUME: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Upper bound for nested `await` chains. Each level keeps a Rust frame plus
@@ -823,6 +991,7 @@ unsafe fn refuse_resume(ptr: *mut FiberState) -> bool {
         (*ptr).started = true;
         (*ptr).done = true;
         (*ptr).finish_seq = next_finish_seq();
+        (*ptr).release_finished_storage();
         true
     }
 }
@@ -1052,12 +1221,22 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         let Some(_call) = enter_python_call() else {
             return refuse_resume(ptr);
         };
+        // A resumed generator/coroutine is a Python `call`: CPython raises a
+        // trace/profile `call` event on every resume, not just the first (the
+        // first is reported by the frame's own entry). The fiber's suspended
+        // activations are its own records at this point; the resumer's frames
+        // are spliced below them only afterwards.
+        if (*ptr).started {
+            let data = exc::top_frame_in(&mut (*ptr).saved_frames);
+            crate::core::trace::call_event_for(data);
+        }
         // The fiber's stack and register contexts are lifetime roots
         // registered at creation; the resumer's native frames are published
         // around each outermost switch (below).
         let first_start = !(*ptr).started;
         (*ptr).started = true;
         (*ptr).sent = value;
+        (*ptr).await_yield = false;
         (*ptr).running = true;
         // Save the resumer's await-chain depth and install the callee's. A
         // fresh fiber starts at the resumer's depth (it is being awaited),
@@ -1166,7 +1345,13 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         }
         // The suspension/finish path restored the caller's stack bounds
         // before switching back.
-        (*ptr).done
+        let done = (*ptr).done;
+        if done {
+            // The body is gone: release its parameters, frame and stack
+            // bytes while the resumer's (safe) stack is current.
+            (*ptr).release_finished_storage();
+        }
+        done
     }
 }
 
@@ -1198,6 +1383,35 @@ pub(crate) fn is_running(value: i64) -> bool {
         .unwrap_or(false)
 }
 
+/// Marks a freshly created generator as a generator-based coroutine.
+///
+/// The runtime compiler creates the fiber when the function is called, so the
+/// `@types.coroutine` marker on the function (CPython's
+/// `CO_ITERABLE_COROUTINE` code flag) must be copied onto the fiber here: the
+/// fiber keeps no function value. [`await_value`] accepts only marked
+/// generators, exactly like CPython's `GET_AWAITABLE`.
+pub(crate) fn mark_iterable_coroutine(value: i64) {
+    if let Some(ptr) = value::fiber_raw(value) {
+        // SAFETY: `fiber_raw` returned a live fiber payload owned by the
+        // calling thread; this runs before the fiber is ever resumed.
+        unsafe { (*ptr).iterable_coroutine = true };
+    }
+}
+
+/// Whether a function value carries the runtime's
+/// `@types.coroutine`/`inspect.markcoroutinefunction` marker.
+///
+/// `types.coroutine` stores the code-free equivalent of CPython's
+/// `CO_ITERABLE_COROUTINE`/`CO_COROUTINE` flag in the function's attribute
+/// dictionary; fiber creation copies it for generator functions.
+pub(crate) fn function_is_coroutine_marked(function: i64) -> bool {
+    value::function_attribute(function, COROUTINE_FUNCTION_MARKER).is_some_and(value::truthy)
+}
+
+/// Marker attribute `types.coroutine` writes (mirrors the inspect module's
+/// `COROUTINE_FUNCTION_MARKER`).
+const COROUTINE_FUNCTION_MARKER: &str = "__hydro_coroutine_function__";
+
 /// `generator.gi_yieldfrom`: the iterator the generator is currently
 /// delegating to, or `None`.
 ///
@@ -1210,6 +1424,36 @@ pub(crate) fn yieldfrom_value(value: i64) -> i64 {
     value::as_fiber(value)
         .map(|fiber| fiber.yieldfrom)
         .unwrap_or(NONE)
+}
+
+/// Native protocol method exposed by attribute lookup on a fiber.
+///
+/// Generators, coroutines and async generators answer `getattr`/`hasattr` for
+/// their protocol methods (`close`, `send`, `throw`, `asend`, ...) exactly
+/// like CPython's method descriptors; the returned bound method calls the same
+/// dispatcher as the direct `receiver.method()` form. `None` means the name is
+/// not one of those methods (data attributes such as `gi_frame` are handled by
+/// the regular attribute path).
+pub(crate) fn protocol_attr(value: i64, attr: &str) -> Option<i64> {
+    has_protocol_attr(value, attr).then(|| value::bound_method_new(value, attr.to_string()))
+}
+
+/// Whether [`protocol_attr`] would find `attr` on `value`; allocation-free so
+/// `hasattr` can answer without materialising a bound method.
+pub(crate) fn has_protocol_attr(value: i64, attr: &str) -> bool {
+    let Some(fiber) = value::as_fiber(value) else {
+        return false;
+    };
+    match fiber.kind {
+        FiberKind::Generator => {
+            matches!(attr, "send" | "throw" | "close" | "__next__" | "__iter__")
+        }
+        FiberKind::Coroutine => matches!(attr, "send" | "throw" | "close"),
+        FiberKind::AsyncGenerator => matches!(
+            attr,
+            "asend" | "athrow" | "aclose" | "__anext__" | "__aiter__"
+        ),
+    }
 }
 
 /// `generator.gi_code`: the code object describing the generator body.
@@ -1257,6 +1501,31 @@ pub(crate) fn code_value(value: i64) -> i64 {
         // visible to the collector (`trace`) before any later allocation.
         (*ptr).code = code;
         code
+    }
+}
+
+/// `coroutine.cr_origin`: where the coroutine was created, innermost frame
+/// first, or `None` when `sys.set_coroutine_origin_tracking_depth` was zero at
+/// creation time.
+///
+/// The tuple is allocated on first access and cached so repeated reads share
+/// identity; the cached value is a traced edge of the fiber.
+pub(crate) fn origin_value(value: i64) -> i64 {
+    let Some(ptr) = value::fiber_raw(value) else {
+        return NONE;
+    };
+    // SAFETY: `fiber_raw` returned a live fiber payload that stays reachable
+    // through `value` for this call.
+    unsafe {
+        if (*ptr).origin_object != NONE {
+            return (*ptr).origin_object;
+        }
+        let Some(origin) = (*ptr).origin.clone() else {
+            return NONE;
+        };
+        let tuple = crate::core::trace::origin_tuple(&origin);
+        (*ptr).origin_object = tuple;
+        tuple
     }
 }
 
@@ -1345,13 +1614,14 @@ unsafe fn suspended_frame(ptr: *mut FiberState) -> Option<std::sync::Arc<exc::Fr
 /// `generator.gi_frame`: the generator's activation frame, or `None` once the
 /// body has finished.
 ///
-/// This is the real activation record, not a synthesized one: `f_locals` sees
-/// the fiber's precise slots while the body is suspended, and `f_back` is the
-/// caller while the generator runs (CPython detaches the caller link when the
+/// This is the real activation record while the body is suspended or running
+/// (`f_locals` sees the fiber's precise slots, and `f_back` is the caller
+/// while the generator runs; CPython detaches the caller link when the
 /// generator yields, and this chain mirrors that because a suspended fiber
 /// keeps only its own activations). A generator that has never been resumed
-/// has no activation record yet, so this reports `None` until the first
-/// `next()`.
+/// has no activation record yet, so a stand-in frame with no caller is
+/// materialised for it: CPython allocates the frame at creation time, and
+/// `gi_frame.f_back is None` / `gi_frame.clear()` must already work.
 pub(crate) fn frame_value(value: i64) -> i64 {
     let Some(ptr) = value::fiber_raw(value) else {
         return NONE;
@@ -1361,6 +1631,9 @@ pub(crate) fn frame_value(value: i64) -> i64 {
     unsafe {
         if (*ptr).done {
             return NONE;
+        }
+        if !(*ptr).started {
+            return (*ptr).unstarted_frame_object();
         }
         let data = match current_ptr() {
             Some(current) => match running_frame_depth(current, ptr) {
@@ -1572,12 +1845,24 @@ pub(crate) fn suspend_current(request: Option<WaitRequest>) -> i64 {
     // SAFETY: `ptr` is the running fiber installed by `resume_raw`.
     unsafe {
         (*ptr).request = request;
+        (*ptr).await_yield = false;
+        EAGER_RESUME.with(|cell| cell.set(false));
         suspend_switch(ptr);
+        // The driver resumed this helper: its `await` is already serviced.
+        EAGER_RESUME.with(|cell| cell.set(true));
         if let Some(error) = take_suspension_raise(ptr) {
             return raise_detached(error);
         }
     }
     NONE
+}
+
+/// Consumes the "an eager native await just completed" marker.
+///
+/// See the [`EAGER_RESUME`] thread-local; the flag never survives more than
+/// the await it belongs to.
+fn take_eager_resume() -> bool {
+    EAGER_RESUME.with(|cell| cell.replace(false))
 }
 
 /// `hydro_yield`: stores `value` as the yielded value and suspends the running
@@ -1613,8 +1898,22 @@ fn yield_value_impl(value: i64) -> (i64, bool) {
         );
     }
     unsafe {
+        // Suspending a generator is a Python `return` from the frame's point
+        // of view: profile/trace hooks see the yielded value.
+        crate::core::trace::suspend_event(value);
+        if exc::pending() {
+            // `aclose()` injected GeneratorExit at the suspension point and
+            // the body ignored it, reaching another `yield` instead of
+            // unwinding. CPython reports that from the close, not by letting
+            // the pending exception finish the body.
+            if kind == FiberKind::AsyncGenerator && (*ptr).closing {
+                exc::raise_with_message(RUNTIME_ERROR, "async generator ignored GeneratorExit");
+            }
+            return (NONE, true);
+        }
         (*ptr).yielded = value;
         (*ptr).request = None;
+        (*ptr).await_yield = false;
         suspend_switch(ptr);
         // An exception thrown, injected by `close()` or queued by task
         // cancellation is raised at the suspension point, so codegen routes
@@ -1631,6 +1930,34 @@ fn yield_value_impl(value: i64) -> (i64, bool) {
         }
         // The value passed to the resume that continued this generator.
         ((*ptr).sent, false)
+    }
+}
+
+/// Suspends the running fiber with a value yielded by an `await`ed
+/// generator-based coroutine.
+///
+/// The fiber is a coroutine (or an async generator, when the await happens in
+/// an `async def` with `yield`), so the suspension is not an own `yield`: it
+/// is recorded in [`FiberState::await_yield`] so the async-generator method
+/// awaitables can tell it from the body's own `yield`. Returns the value the
+/// driver sends into the next resume, or `None` when no fiber is running (the
+/// caller then falls back to eager driving). An exception injected by
+/// `throw()`/`close()` is re-raised at the suspension point and reported
+/// through the pending slot.
+pub(crate) fn await_yield(value: i64) -> Option<i64> {
+    let ptr = current_ptr()?;
+    // SAFETY: `ptr` is the running fiber installed by `resume_raw`.
+    unsafe {
+        (*ptr).await_yield = true;
+        (*ptr).yielded = value;
+        (*ptr).request = None;
+        suspend_switch(ptr);
+        if let Some(injected) = take_suspension_raise(ptr) {
+            raise_detached(injected);
+            return Some(NONE);
+        }
+        (*ptr).await_yield = false;
+        Some((*ptr).sent)
     }
 }
 
@@ -1705,13 +2032,24 @@ pub(crate) fn send_value(generator: i64, value: i64) -> i64 {
     // stays reachable through `generator` for this call.
     unsafe {
         if (*ptr).done {
+            // A finished coroutine refuses every further resume (CPython's
+            // `coro.send` raises instead of reporting `StopIteration`), while
+            // a generator reports its bare `StopIteration`.
+            if (*ptr).kind == FiberKind::Coroutine {
+                return exc::raise_with_message(
+                    RUNTIME_ERROR,
+                    "cannot reuse already awaited coroutine",
+                );
+            }
             return exc::raise_with_message(STOP_ITERATION, "");
         }
         if !is_started(generator) && value != NONE {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                "can't send non-None value to a just-started generator",
-            );
+            let message = if (*ptr).kind == FiberKind::Coroutine {
+                "can't send non-None value to a just-started coroutine"
+            } else {
+                "can't send non-None value to a just-started generator"
+            };
+            return exc::raise_with_message(TYPE_ERROR, message);
         }
         resume_raw(ptr, value);
         if (*ptr).error != NONE {
@@ -1728,8 +2066,12 @@ pub(crate) fn send_value(generator: i64, value: i64) -> i64 {
 
 /// `generator.throw(exception)`: raises `exception` at the suspension point.
 ///
-/// Only exception *instances* are accepted (Hydro has no exception class
-/// objects), and only the single-argument form is supported.
+/// Mirrors CPython's `_gen_throw`: an exception class is instantiated with no
+/// arguments (and a constructor that returns something other than a
+/// `BaseException` instance reports `should have returned an instance of
+/// BaseException`), while an exception instance is delivered unchanged. Any
+/// other value is rejected without touching the generator. Only the
+/// single-argument form is supported.
 pub(crate) fn throw_value(generator: i64, exception: i64) -> i64 {
     let Some(ptr) = value::fiber_raw(generator) else {
         return exc::raise_with_message(TYPE_ERROR, "throw() requires a generator object");
@@ -1740,21 +2082,37 @@ pub(crate) fn throw_value(generator: i64, exception: i64) -> i64 {
     }
     // `gen.throw(MyError)` instantiates the class with no arguments, exactly
     // like CPython's `gen_throw`; the instance path stays untouched.
-    let exception = if value::as_class(exception).is_some() {
+    let exception = if exc::is_exception_class(exception) {
         let instance = crate::core::builtins::call(exception, 0, std::ptr::null());
         if exc::pending() {
             return NONE;
         }
-        instance
-    } else {
+        if value::exception_data(instance).is_none() {
+            // A class constructor that returns a non-exception object is a
+            // broken exception class: CPython reports it as a TypeError and
+            // throws *that* into the generator.
+            detached_exception(
+                TYPE_ERROR,
+                "should have returned an instance of BaseException",
+            )
+        } else {
+            instance
+        }
+    } else if value::exception_data(exception).is_some() {
         exception
-    };
-    if value::exception_data(exception).is_none() {
+    } else {
+        let type_name = if value::as_class(exception).is_some() {
+            "type".to_string()
+        } else {
+            value::type_name_of(exception)
+        };
         return exc::raise_with_message(
             TYPE_ERROR,
-            "throw() argument must be an exception instance",
+            &format!(
+                "exceptions must be classes or instances deriving from BaseException, not {type_name}"
+            ),
         );
-    }
+    };
     // SAFETY: `fiber_raw` returned a live fiber payload.
     unsafe {
         if (*ptr).done {
@@ -1769,6 +2127,7 @@ pub(crate) fn throw_value(generator: i64, exception: i64) -> i64 {
             // its (absent) context.
             (*ptr).done = true;
             (*ptr).finish_seq = next_finish_seq();
+            (*ptr).release_finished_storage();
             return exc::raise_value_unchained(exception);
         }
         (*ptr).injected = Some(exception);
@@ -1805,9 +2164,12 @@ pub(crate) fn close_value(generator: i64) -> i64 {
             return NONE;
         }
         if !(*ptr).started {
-            // A generator whose body never ran has no `finally` to run.
+            // A generator whose body never ran has no `finally` to run, but
+            // its parameters are still owned by the fiber: release them (and
+            // the stand-in frame) exactly like a finished body.
             (*ptr).done = true;
             (*ptr).finish_seq = next_finish_seq();
+            (*ptr).release_finished_storage();
             return NONE;
         }
         exc::raise_with_message(exc::GENERATOR_EXIT, "");
@@ -1837,12 +2199,51 @@ pub(crate) fn close_value(generator: i64) -> i64 {
             return std::mem::replace(&mut (*ptr).result, NONE);
         }
         // The generator yielded while closing: CPython treats it as closed
-        // and reports the ignored GeneratorExit.
+        // and reports the ignored GeneratorExit with the kind's wording.
+        let message = match (*ptr).kind {
+            FiberKind::Generator => "generator ignored GeneratorExit",
+            FiberKind::Coroutine => "coroutine ignored GeneratorExit",
+            FiberKind::AsyncGenerator => "async generator ignored GeneratorExit",
+        };
         (*ptr).done = true;
         (*ptr).closing = false;
         (*ptr).finish_seq = next_finish_seq();
-        exc::raise_with_message(RUNTIME_ERROR, "generator ignored GeneratorExit")
+        (*ptr).release_finished_storage();
+        exc::raise_with_message(RUNTIME_ERROR, message)
     }
+}
+
+/// Whether an unreachable generator still owes its `finally` blocks a run.
+///
+/// The collector calls this on a candidate before finalizing it: a generator
+/// whose body started and has not finished must be closed (CPython's
+/// `_PyGen_Finalize`), while a never-started or finished fiber has nothing to
+/// run. Coroutines and async generators are not finalized this way.
+pub(crate) fn needs_finalization(value: i64) -> bool {
+    let Some(fiber) = value::as_fiber(value) else {
+        return false;
+    };
+    fiber.kind == FiberKind::Generator && fiber.started && !fiber.done && !fiber.running
+}
+
+/// Runs `close()` semantics for a generator the collector found unreachable.
+///
+/// The object must have been resurrected/pinned by the collector's finalizer
+/// queue first (a throwing `finally` or a resurrecting body may still run
+/// Python code and allocate). A pending exception left by the body is reported
+/// through `report_unraisable`, exactly like CPython's `_PyGen_Finalize`.
+/// Returns whether the fiber was finalized.
+pub(crate) fn finalize_unreachable(value: i64) -> bool {
+    if !needs_finalization(value) {
+        return false;
+    }
+    close_value(value);
+    if exc::pending() {
+        let error = exc::pending_value();
+        let _ = exc::clear();
+        report_unraisable(error, value);
+    }
+    true
 }
 
 /// Builds a detached exception value and clears the pending slot.
@@ -1865,190 +2266,210 @@ pub(crate) fn async_generator_aiter(value: i64) -> i64 {
     }
 }
 
-/// Resumes an async generator and drives its wait requests, returning the
-/// yielded item. The caller has already validated `ptr` and the resume value.
-fn drive_async_generator(agen: i64, ptr: *mut FiberState, first_value: i64) -> i64 {
-    note_self_handle(ptr, agen);
-    let Some(_depth) = AwaitDepthGuard::enter() else {
-        return exc::raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
-    };
-    let mut resume_value = first_value;
-    loop {
-        // SAFETY: `ptr` is a live fiber that is not running.
-        unsafe {
-            resume_raw(ptr, resume_value);
-        }
-        resume_value = NONE;
-        if unsafe { (*ptr).error != NONE } {
-            return raise_error(agen);
-        }
-        if unsafe { (*ptr).done } {
-            return exc::raise_with_message(exc::STOP_ASYNC_ITERATION, "");
-        }
-        let has_request = unsafe { (*ptr).request.is_some() };
-        if has_request {
-            if current_ptr().is_none() {
-                service_pending_request(ptr);
-                continue;
-            }
-            // Propagate the suspension outwards; the enclosing task's driver
-            // resumes us and this loop continues the async generator.
-            let request = unsafe { (*ptr).request.take() };
-            let _ = suspend_current(request);
-            if exc::pending() {
-                return NONE;
-            }
-            continue;
-        }
-        // No request: the body executed `yield`, so `yielded` holds the item.
-        return unsafe { (*ptr).yielded };
-    }
+/// What one resume of an async generator produced for a method awaitable.
+///
+/// CPython distinguishes the async generator's own `yield` (which the
+/// `__anext__()`/`asend()`/`athrow()` awaitable reports as
+/// `StopIteration(value)`) from a value yielded by an `await` inside the body
+/// (which the awaitable hands back to its own driver). Hydro's eager `await`
+/// records that distinction in [`FiberState::await_yield`].
+pub(crate) enum AsyncGenStep {
+    /// The async generator yielded one of its own items.
+    Item(i64),
+    /// The async generator suspended on an `await` inside its body; this is
+    /// the value the awaited awaitable yielded outward.
+    Awaited(i64),
+    /// The async generator suspended on an asyncio wait request.
+    Request,
+    /// The body finished normally with this result.
+    Done(i64),
+    /// The resume raised; the exception was detached from the fiber.
+    Failed(i64),
 }
 
-/// `async_generator.__anext__()`: returns the next item directly (await
-/// passes non-fibers through), or raises `StopAsyncIteration` at completion.
-pub(crate) fn async_generator_next(agen: i64) -> i64 {
+/// Resumes `agen` once on behalf of a method awaitable.
+///
+/// `inject` is an exception delivered at the suspension point (`NONE` for
+/// none), `closing` marks an `aclose()` drive. The returned error value in
+/// [`AsyncGenStep::Failed`] has already been detached from the fiber, so the
+/// caller owns it and must root it while raising it.
+pub(crate) fn async_gen_step(agen: i64, sent: i64, inject: i64, closing: bool) -> AsyncGenStep {
     let Some(ptr) = value::fiber_raw(agen) else {
-        return exc::raise_with_message(TYPE_ERROR, "__anext__() requires an async generator");
+        return AsyncGenStep::Failed(detached_exception(TYPE_ERROR, "async generator expected"));
     };
-    // SAFETY: `fiber_raw` returned a live fiber payload.
+    // SAFETY: `fiber_raw` returned a live fiber payload owned by this thread.
     unsafe {
-        if (*ptr).kind != FiberKind::AsyncGenerator {
-            return exc::raise_with_message(TYPE_ERROR, "__anext__() requires an async generator");
-        }
-        if reject_when_running(ptr) {
-            return NONE;
-        }
         if (*ptr).done {
-            return exc::raise_with_message(exc::STOP_ASYNC_ITERATION, "");
+            return AsyncGenStep::Done((*ptr).result);
         }
-    }
-    drive_async_generator(agen, ptr, NONE)
-}
-
-/// `async_generator.asend(value)`: resumes the generator delivering `value`.
-pub(crate) fn asend_value(agen: i64, value: i64) -> i64 {
-    let Some(ptr) = value::fiber_raw(agen) else {
-        return exc::raise_with_message(TYPE_ERROR, "asend() requires an async generator");
-    };
-    // SAFETY: `fiber_raw` returned a live fiber payload.
-    unsafe {
-        if (*ptr).kind != FiberKind::AsyncGenerator {
-            return exc::raise_with_message(TYPE_ERROR, "asend() requires an async generator");
-        }
+        // Reject a re-entrant resume before touching the state: CPython's
+        // `gen_send_ex2` leaves an executing generator completely untouched,
+        // so a queued `injected`/`closing` flag must not leak into its next
+        // legitimate resume.
         if reject_when_running(ptr) {
-            return NONE;
+            let error = exc::pending_value();
+            let _ = exc::clear();
+            return AsyncGenStep::Failed(error);
         }
-        if (*ptr).done {
-            return exc::raise_with_message(exc::STOP_ASYNC_ITERATION, "");
-        }
-        if !(*ptr).started && value != NONE {
-            return exc::raise_with_message(
+        // CPython's `gen_send_ex2`: a just-started generator only accepts
+        // `None` (`__anext__().send(100)` reports the async-generator
+        // wording and does not run the body).
+        if inject == NONE && !(*ptr).started && sent != NONE {
+            return AsyncGenStep::Failed(detached_exception(
                 TYPE_ERROR,
                 "can't send non-None value to a just-started async generator",
-            );
+            ));
         }
-    }
-    drive_async_generator(agen, ptr, value)
-}
-
-/// `async_generator.athrow(exception)`: raises `exception` at the suspension
-/// point and returns the item the handler yields, or raises
-/// `StopAsyncIteration` when the body finishes.
-pub(crate) fn athrow_value(agen: i64, exception: i64) -> i64 {
-    let Some(ptr) = value::fiber_raw(agen) else {
-        return exc::raise_with_message(TYPE_ERROR, "athrow() requires an async generator");
-    };
-    if value::exception_data(exception).is_none() {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            "athrow() argument must be an exception instance",
-        );
-    }
-    // SAFETY: `fiber_raw` returned a live fiber payload.
-    unsafe {
-        if (*ptr).kind != FiberKind::AsyncGenerator {
-            return exc::raise_with_message(TYPE_ERROR, "athrow() requires an async generator");
-        }
-        if reject_when_running(ptr) {
-            return NONE;
-        }
-        if (*ptr).done {
-            return exc::raise_with_message(exc::STOP_ASYNC_ITERATION, "");
-        }
-        if !(*ptr).started {
-            (*ptr).done = true;
-            (*ptr).finish_seq = next_finish_seq();
-            return exc::raise_value_unchained(exception);
-        }
-        (*ptr).injected = Some(exception);
-    }
-    drive_async_generator(agen, ptr, NONE)
-}
-
-/// `async_generator.aclose()`: runs the generator's `finally` blocks by
-/// raising `GeneratorExit` at its suspension point.
-pub(crate) fn aclose_value(agen: i64) -> i64 {
-    let Some(ptr) = value::fiber_raw(agen) else {
-        return exc::raise_with_message(TYPE_ERROR, "aclose() requires an async generator");
-    };
-    note_self_handle(ptr, agen);
-    // SAFETY: `fiber_raw` returned a live fiber payload.
-    unsafe {
-        if (*ptr).kind != FiberKind::AsyncGenerator {
-            return exc::raise_with_message(TYPE_ERROR, "aclose() requires an async generator");
-        }
-        if reject_when_running(ptr) {
-            return NONE;
-        }
-        if (*ptr).done {
-            return NONE;
-        }
-        if !(*ptr).started {
-            (*ptr).done = true;
-            (*ptr).finish_seq = next_finish_seq();
-            return NONE;
-        }
-        (*ptr).injected = Some(detached_exception(exc::GENERATOR_EXIT, ""));
-        (*ptr).closing = true;
-    }
-    loop {
-        // SAFETY: `ptr` is a live, suspended async generator.
-        unsafe { resume_raw(ptr, NONE) };
-        let error = unsafe { std::mem::replace(&mut (*ptr).error, NONE) };
-        if error != NONE {
-            let tag = value::exception_data(error).map(|data| data.tag);
-            if tag == Some(exc::GENERATOR_EXIT) {
-                unsafe { (*ptr).closing = false };
-                return NONE;
+        if inject != NONE {
+            if !(*ptr).started {
+                // Throwing into a just-started async generator raises the
+                // exception without running the body and closes it.
+                (*ptr).done = true;
+                (*ptr).finish_seq = next_finish_seq();
+                (*ptr).release_finished_storage();
+                return AsyncGenStep::Failed(inject);
             }
-            // `error` was detached from the fiber, so root it while the
-            // pending slot takes it.
-            let token = crate::heap::root_values(&[error]);
-            exc::raise_value_unchained(error);
-            crate::heap::release_roots(token);
-            return NONE;
+            (*ptr).injected = Some(inject);
         }
-        if unsafe { (*ptr).done } {
-            unsafe { (*ptr).closing = false };
-            return NONE;
+        if closing {
+            (*ptr).closing = true;
         }
-        if unsafe { (*ptr).request.is_some() } {
-            let request = unsafe { (*ptr).request.take() };
-            let _ = suspend_current(request);
-            if exc::pending() {
-                return NONE;
-            }
-            continue;
-        }
-        // A yield while closing is an ignored GeneratorExit.
-        unsafe {
-            (*ptr).done = true;
+        resume_raw(ptr, sent);
+        if (*ptr).error != NONE {
+            let error = std::mem::replace(&mut (*ptr).error, NONE);
             (*ptr).closing = false;
-            (*ptr).finish_seq = next_finish_seq();
+            return AsyncGenStep::Failed(error);
         }
-        return exc::raise_with_message(RUNTIME_ERROR, "async generator ignored GeneratorExit");
+        if exc::pending() {
+            // `resume_raw` refused the resume (the generator is already
+            // executing on this or an ancestor stack); report that error
+            // instead of the stale yielded value.
+            let error = exc::pending_value();
+            let _ = exc::clear();
+            return AsyncGenStep::Failed(error);
+        }
+        if (*ptr).done {
+            (*ptr).closing = false;
+            return AsyncGenStep::Done((*ptr).result);
+        }
+        if (*ptr).request.is_some() {
+            return AsyncGenStep::Request;
+        }
+        if (*ptr).await_yield {
+            return AsyncGenStep::Awaited((*ptr).yielded);
+        }
+        if (*ptr).closing {
+            // A generator that catches `GeneratorExit` and yields again
+            // ignores the close: CPython's `async_gen_athrow_send` reports
+            // this as a `RuntimeError` and leaves the suspended generator
+            // resumable.
+            (*ptr).closing = false;
+            return AsyncGenStep::Failed(detached_exception(
+                RUNTIME_ERROR,
+                "async generator ignored GeneratorExit",
+            ));
+        }
+        AsyncGenStep::Item((*ptr).yielded)
     }
+}
+
+/// Whether an `asend()`/`athrow()` awaitable currently owns `agen`
+/// (CPython's `ag_running_async`).
+pub(crate) fn agen_running_async(agen: i64) -> bool {
+    value::as_fiber(agen)
+        .map(|fiber| fiber.running_async)
+        .unwrap_or(false)
+}
+
+/// Sets [`agen_running_async`] for `agen`.
+pub(crate) fn set_agen_running_async(agen: i64, running: bool) {
+    if let Some(ptr) = value::fiber_raw(agen) {
+        // SAFETY: `fiber_raw` returned a live fiber payload.
+        unsafe { (*ptr).running_async = running };
+    }
+}
+
+/// Marks `agen` as closed by `aclose()` (CPython's `ag_closed`).
+pub(crate) fn agen_mark_closed(agen: i64) {
+    if let Some(ptr) = value::fiber_raw(agen) {
+        // SAFETY: `fiber_raw` returned a live fiber payload.
+        unsafe { (*ptr).ag_closed = true };
+    }
+}
+
+/// Whether `agen` is an async generator that has already run to completion.
+pub(crate) fn agen_is_finished(agen: i64) -> bool {
+    value::as_fiber(agen)
+        .map(|fiber| fiber.done)
+        .unwrap_or(true)
+}
+
+fn require_async_generator(agen: i64, method: &str) -> Option<*mut FiberState> {
+    let Some(ptr) = value::fiber_raw(agen) else {
+        exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("{method}() requires an async generator"),
+        );
+        return None;
+    };
+    // SAFETY: `fiber_raw` returned a live fiber payload.
+    if unsafe { (*ptr).kind } != FiberKind::AsyncGenerator {
+        exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("{method}() requires an async generator"),
+        );
+        return None;
+    }
+    Some(ptr)
+}
+
+/// `async_generator.__anext__()`: the awaitable that advances the generator.
+pub(crate) fn async_generator_anext_awaitable(agen: i64) -> i64 {
+    if require_async_generator(agen, "__anext__").is_none() {
+        return NONE;
+    }
+    crate::core::methods::asyncgen_method_awaitable(agen, "anext", NONE, NONE, false)
+}
+
+/// Synchronously advances `agen` once and returns its yielded item.
+///
+/// This is the internal driver behind the native `contextlib` async managers
+/// and `__aenter__`/`__aexit__`: it awaits the `__anext__()` awaitable and
+/// returns the item, raising `StopAsyncIteration` when the body finishes and
+/// propagating the body's own exception otherwise.
+pub(crate) fn async_generator_next(agen: i64) -> i64 {
+    let awaitable = async_generator_anext_awaitable(agen);
+    if exc::pending() {
+        return NONE;
+    }
+    await_value(awaitable)
+}
+
+/// `async_generator.asend(value)`: the awaitable that resumes the generator
+/// delivering `value`.
+pub(crate) fn asend_value(agen: i64, value: i64) -> i64 {
+    if require_async_generator(agen, "asend").is_none() {
+        return NONE;
+    }
+    crate::core::methods::asyncgen_method_awaitable(agen, "asend", value, NONE, false)
+}
+
+/// `async_generator.athrow(exception)`: the awaitable that raises `exception`
+/// at the suspension point.
+pub(crate) fn athrow_value(agen: i64, exception: i64) -> i64 {
+    if require_async_generator(agen, "athrow").is_none() {
+        return NONE;
+    }
+    crate::core::methods::asyncgen_method_awaitable(agen, "athrow", NONE, exception, false)
+}
+
+/// `async_generator.aclose()`: the awaitable that runs the generator's
+/// `finally` blocks by raising `GeneratorExit` at its suspension point.
+pub(crate) fn aclose_value(agen: i64) -> i64 {
+    if require_async_generator(agen, "aclose").is_none() {
+        return NONE;
+    }
+    crate::core::methods::asyncgen_method_awaitable(agen, "aclose", NONE, NONE, true)
 }
 
 /// Queues `CancelledError` for `task`. A task that has not started is
@@ -2071,6 +2492,7 @@ pub(crate) fn cancel_value(task: i64) -> i64 {
             (*ptr).cancelled = true;
             (*ptr).done = true;
             (*ptr).finish_seq = next_finish_seq();
+            (*ptr).release_finished_storage();
             return NONE;
         }
         (*ptr).pending_raise = Some(detached_exception(exc::CANCELLED_ERROR, ""));
@@ -2328,6 +2750,20 @@ pub(crate) fn yield_from_value(iterable: i64) -> i64 {
     if exc::pending() {
         return NONE;
     }
+    delegate_iterator(outer, delegate, false)
+}
+
+/// Drives an iterator as a `yield from`/`await` delegate.
+///
+/// The send/throw/close forwarding is PEP 380's. `allow_coroutine` is set by
+/// the await path: a coroutine fiber has no own `yield`, so delegate items
+/// suspend through [`await_yield`] (recorded as an `await` yield) instead of
+/// [`yield_value`]. [`yield_from_value`] rejects non-generator fibers before
+/// reaching this function.
+fn delegate_iterator(outer: *mut FiberState, delegate: i64, allow_coroutine: bool) -> i64 {
+    // SAFETY: `outer` is the running fiber installed by `resume_raw`.
+    let outer_is_generator = unsafe { (*outer).kind } == FiberKind::Generator;
+    debug_assert!(outer_is_generator || allow_coroutine);
     let delegate_is_generator = value::as_fiber(delegate)
         .map(|fiber| fiber.kind == FiberKind::Generator)
         .unwrap_or(false);
@@ -2342,9 +2778,11 @@ pub(crate) fn yield_from_value(iterable: i64) -> i64 {
     // `gi_yieldfrom` names the active delegate while the outer generator is
     // suspended (or running) inside this expression. The field is also the
     // delegate's only GC edge for a plain iterator built by `iter_of`, so it
-    // is installed before the first allocation or suspension.
-    // SAFETY: `outer` is the running fiber installed by `resume_raw`.
-    unsafe { (*outer).yieldfrom = delegate };
+    // is installed before the first allocation or suspension. An `await`
+    // delegation (coroutine or async generator) has no `gi_yieldfrom`.
+    if outer_is_generator {
+        unsafe { (*outer).yieldfrom = delegate };
+    }
 
     let mut to_send = NONE;
     let mut pending_item: Option<i64> = None;
@@ -2367,8 +2805,14 @@ pub(crate) fn yield_from_value(iterable: i64) -> i64 {
         };
         // Suspend the outer generator with the delegate's item. The result is
         // the next `send` value; a pending exception means `throw`/`close`
-        // interrupted the delegation.
-        let sent = yield_value(item);
+        // interrupted the delegation. A coroutine's suspension is an `await`
+        // yield, which `await_yield` records for the async-generator
+        // awaitables and for `throw()`/`close()` injection.
+        let sent = if !outer_is_generator {
+            await_yield(item).unwrap_or(NONE)
+        } else {
+            yield_value(item)
+        };
         if !exc::pending() {
             to_send = sent;
             continue;
@@ -2466,29 +2910,219 @@ fn await_scheduled_task(value: i64, ptr: *mut FiberState) -> i64 {
     }
 }
 
+/// Awaits a generator-based coroutine (`@types.coroutine`) by delegating to
+/// it.
+///
+/// The delegate's items are yielded outward through the awaiting fiber by
+/// [`await_yield`]; values sent back are forwarded to the generator, and an
+/// exception delivered to the awaiting fiber is forwarded with `throw()`
+/// (or `close()` for `GeneratorExit`), exactly like PEP 380 delegation. The
+/// await expression evaluates to the generator's return value.
+fn await_generator(delegate: i64) -> i64 {
+    let mut to_send = NONE;
+    let mut pending_item: Option<i64> = None;
+    loop {
+        let item = match pending_item.take() {
+            Some(item) => item,
+            None => match advance_delegate(delegate, true, to_send) {
+                DelegateStep::Item(item) => item,
+                DelegateStep::Done(value) => return value,
+                DelegateStep::Failed => return NONE,
+            },
+        };
+        let sent = match await_yield(item) {
+            Some(sent) => sent,
+            // No enclosing fiber: nothing can consume the yield, so resume
+            // the delegate eagerly (`await` at the native top level).
+            None => NONE,
+        };
+        if !exc::pending() {
+            to_send = sent;
+            continue;
+        }
+        let exception = exc::pending_value();
+        let tag = exc::pending_tag();
+        let _ = exc::clear();
+        if tag == exc::GENERATOR_EXIT as i64 {
+            // Closing the awaiter closes the delegate first, then re-raises
+            // `GeneratorExit` so the awaiting body's handlers run.
+            close_value(delegate);
+            if exc::pending() {
+                return NONE;
+            }
+            raise_detached(exception);
+            return NONE;
+        }
+        pending_item = match throw_delegate(delegate, true, exception) {
+            DelegateStep::Item(item) => Some(item),
+            DelegateStep::Done(value) => return value,
+            DelegateStep::Failed => return NONE,
+        };
+    }
+}
+
+/// Whether `value` is an iterator (`tp_iternext != NULL`): a native runtime
+/// iterator, a generator fiber, or an instance whose class defines
+/// `__next__`. CPython's `_PyCoro_GetAwaitableIter` applies the same check to
+/// the result of `__await__()`; an iterable that is not its own iterator
+/// (list, str, ...) is rejected.
+fn is_iterator(value: i64) -> bool {
+    value::as_iter(value).is_some()
+        || value::as_fiber(value)
+            .map(|fiber| fiber.kind == FiberKind::Generator)
+            .unwrap_or(false)
+        || value::as_instance(value)
+            .map(|instance| value::class_lookup(instance.class, "__next__").is_some())
+            .unwrap_or(false)
+}
+
+/// Drives an awaitable iterator outside any fiber (top-level `await`).
+///
+/// No driver can consume the delegate's yielded items, so they are discarded
+/// and the delegate is resumed with `None`, matching the eager top-level await
+/// model.
+fn drive_delegate_eagerly(delegate: i64) -> i64 {
+    let delegate_is_generator = value::as_fiber(delegate)
+        .map(|fiber| fiber.kind == FiberKind::Generator)
+        .unwrap_or(false);
+    if value::as_fiber(delegate)
+        .map(|fiber| fiber.running)
+        .unwrap_or(false)
+    {
+        return exc::raise_with_message(VALUE_ERROR, "generator already executing");
+    }
+    let mut to_send = NONE;
+    loop {
+        match advance_delegate(delegate, delegate_is_generator, to_send) {
+            DelegateStep::Item(_) => to_send = NONE,
+            DelegateStep::Done(value) => return value,
+            DelegateStep::Failed => return NONE,
+        }
+    }
+}
+
+/// Awaits an object whose class defines `__await__`.
+///
+/// CPython's `_PyCoro_GetAwaitableIter` calls the bound `__await__`, rejects a
+/// result that is not an iterator with its dedicated `TypeError`, and then
+/// drives that iterator exactly like `yield from` (inside a coroutine, each
+/// item is an `await` yield). Returns `None` when `value` is not an
+/// `__await__`-implementing instance, so [`await_value`] keeps the eager
+/// behaviour for plain values.
+fn await_awaitable(value: i64) -> Option<i64> {
+    let class = value::instance_class_value(value)?;
+    value::class_lookup(class, "__await__")?;
+    let roots = crate::heap::root_values(std::slice::from_ref(&value));
+    let method = crate::core::methods::getattr(value, b"__await__".as_ptr(), "__await__".len());
+    if exc::pending() {
+        crate::heap::release_roots(roots);
+        return Some(NONE);
+    }
+    let method_roots = crate::heap::root_values(std::slice::from_ref(&method));
+    let result = crate::core::builtins::call(method, 0, std::ptr::null());
+    let failed = exc::pending();
+    crate::heap::release_roots(method_roots);
+    crate::heap::release_roots(roots);
+    if failed {
+        return Some(NONE);
+    }
+    // CPython distinguishes the "returned a coroutine" shape (the iterator
+    // protocol must not be satisfied by another coroutine) from every other
+    // non-iterator result.
+    if value::as_fiber(result).is_some_and(|fiber| fiber.kind == FiberKind::Coroutine) {
+        return Some(exc::raise_with_message(
+            TYPE_ERROR,
+            "__await__() returned a coroutine",
+        ));
+    }
+    if !is_iterator(result) {
+        return Some(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "__await__() returned non-iterator of type '{}'",
+                value::type_name(result)
+            ),
+        ));
+    }
+    // The delegate is the iterator's only native edge while the loop holds it
+    // across allocations and suspensions.
+    let roots = crate::heap::root_values(std::slice::from_ref(&result));
+    let outcome = match current_ptr() {
+        Some(outer) => delegate_iterator(outer, result, true),
+        None => drive_delegate_eagerly(result),
+    };
+    crate::heap::release_roots(roots);
+    Some(outcome)
+}
+
 /// `hydro_await`: drives an awaitable value.
 ///
-/// Non-fiber values are returned unchanged (Hydro has no other awaitables). A
-/// coroutine/generator fiber is resumed until it finishes. A suspension with
+/// An unawaited async-generator method object is consumed by the await and
+/// completes with `None`; a non-fiber value that implements `__await__` is
+/// delegated to its iterator; every other non-fiber value raises CPython's
+/// `TypeError` (`'int' object can't be awaited`). The one exception is the
+/// `None` an eager native helper returns right after it suspended and resumed
+/// this fiber itself (`asyncio.sleep`, a task join): its await already ran, so
+/// the following `await` of that `None` is that completion.
+///
+/// A coroutine/generator fiber is resumed until it finishes. A suspension with
 /// a wait request either suspends the calling fiber with the same request
 /// (nested `await`) or is serviced synchronously at the top level.
 pub(crate) fn await_value(value: i64) -> i64 {
+    let eager_resume = take_eager_resume();
     let Some(ptr) = value::fiber_raw(value) else {
-        return value;
+        if let Some(result) = crate::core::methods::await_asyncgen_method(value) {
+            return result;
+        }
+        if let Some(result) = await_awaitable(value) {
+            return result;
+        }
+        if value == NONE && eager_resume {
+            return NONE;
+        }
+        // CPython requires an awaitable: a coroutine, a generator-based
+        // coroutine, or an object implementing `__await__`. Any other value
+        // (including `None` and numbers) raises instead of passing through.
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("'{}' object can't be awaited", value::type_name(value)),
+        );
     };
     if current_ptr() == Some(ptr) {
         return exc::raise_with_message(RUNTIME_ERROR, "cannot await the running coroutine");
     }
-    // Only coroutines are awaitable. Generators and async generators are
-    // driven by iteration (and their `__anext__` returns the item directly).
+    // Coroutines are awaitable directly; a generator-based coroutine
+    // (`@types.coroutine`) is awaited by delegating to it exactly like
+    // `yield from` (its yields are propagated to our own driver). An async
+    // generator is only driven through its `__anext__()`/`asend()` awaitables.
     match unsafe { (*ptr).kind } {
         FiberKind::Coroutine => {}
         FiberKind::Generator => {
-            return exc::raise_with_message(TYPE_ERROR, "'generator' object is not awaitable")
+            // CPython's `GET_AWAITABLE` accepts a generator only when its
+            // code carries `CO_ITERABLE_COROUTINE` (`@types.coroutine`); a
+            // plain generator is an iterator, not an awaitable. This is what
+            // makes `await` of an `__anext__()` that returned a generator a
+            // `TypeError`.
+            if !unsafe { (*ptr).iterable_coroutine } {
+                return exc::raise_with_message(TYPE_ERROR, "'generator' object can't be awaited");
+            }
+            let Some(_depth) = AwaitDepthGuard::enter() else {
+                return exc::raise_with_message(
+                    RECURSION_ERROR,
+                    "maximum recursion depth exceeded",
+                );
+            };
+            return await_generator(value);
         }
         FiberKind::AsyncGenerator => {
             return exc::raise_with_message(TYPE_ERROR, "'async_generator' object is not awaitable")
         }
+    }
+    // A coroutine already executing on an ancestor (or its own) stack is
+    // being awaited from inside itself; CPython rejects that with its
+    // dedicated wording instead of "already executing".
+    if unsafe { (*ptr).running } {
+        return exc::raise_with_message(RUNTIME_ERROR, "coroutine is being awaited already");
     }
     // A task owned by the driver must not be resumed from the awaiting
     // fiber's stack: the scheduler will run it. Wait through a join request
@@ -2611,6 +3245,15 @@ mod tests {
 
     extern "C" fn yields_once(_argv: *const i64) -> i64 {
         yield_value(value::encode_int(1).expect("representable"));
+        NONE
+    }
+
+    /// Simulates generated code, which publishes an activation frame before
+    /// its body runs and leaves it when the body returns.
+    extern "C" fn yields_once_in_frame(_argv: *const i64) -> i64 {
+        crate::abi::hydro_frame_enter(b"gen".as_ptr(), 3);
+        yield_value(value::encode_int(1).expect("representable"));
+        crate::abi::hydro_frame_leave();
         NONE
     }
 
@@ -2814,9 +3457,27 @@ mod tests {
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
         assert_eq!(
             value::to_string(exc::pending_value()),
-            "throw() argument must be an exception instance"
+            "exceptions must be classes or instances deriving from BaseException, not int"
         );
         // The generator is untouched and still suspended.
+        assert!(!is_done(generator));
+        exc::init();
+        assert_eq!(send_value(generator, NONE), int(1));
+    }
+
+    #[test]
+    fn throw_rejects_a_class_that_is_not_an_exception() {
+        exc::init();
+        let generator = generator(yields_once);
+        let plain = value::class_new("Plain".to_string(), NONE, Vec::new());
+        assert_eq!(throw_value(generator, plain), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "exceptions must be classes or instances deriving from BaseException, not type"
+        );
+        // Only an actual exception class is instantiated and thrown; a plain
+        // class never reaches the generator.
         assert!(!is_done(generator));
         exc::init();
         assert_eq!(send_value(generator, NONE), int(1));
@@ -3153,5 +3814,339 @@ mod tests {
             Some(i64::from(CO_GENERATOR))
         );
         assert_eq!(code_value(generator), code);
+    }
+
+    /// Coroutine body: yields once, then returns.
+    extern "C" fn coroutine_yields(_argv: *const i64) -> i64 {
+        yield_value(value::encode_int(1).expect("representable"));
+        NONE
+    }
+
+    /// Coroutine body that runs to completion without suspending.
+    extern "C" fn coroutine_returns(_argv: *const i64) -> i64 {
+        NONE
+    }
+
+    #[test]
+    fn coroutine_send_and_close_follow_the_coroutine_protocol() {
+        exc::init();
+        let coroutine = value::fiber_coroutine_new(
+            coroutine_returns as *const () as usize,
+            "coro".to_string(),
+            Vec::new(),
+        )
+        .expect("coroutine stack");
+        // A coroutine that reaches its body end is exhausted: the resume
+        // raises StopIteration, and every later resume refuses with CPython's
+        // wording.
+        assert_eq!(send_value(coroutine, NONE), NONE);
+        assert_eq!(exc::pending_tag(), STOP_ITERATION as i64);
+        exc::init();
+        assert_eq!(send_value(coroutine, NONE), NONE);
+        assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "cannot reuse already awaited coroutine"
+        );
+
+        // `close()` on an unstarted coroutine marks it done without running
+        // the body; closing again is a no-op.
+        exc::init();
+        let other = value::fiber_coroutine_new(
+            coroutine_returns as *const () as usize,
+            "coro".to_string(),
+            Vec::new(),
+        )
+        .expect("coroutine stack");
+        assert!(!is_done(other));
+        assert_eq!(close_value(other), NONE);
+        assert!(!exc::pending());
+        assert!(is_done(other));
+        exc::init();
+        assert_eq!(close_value(other), NONE);
+        assert!(!exc::pending());
+    }
+
+    /// Async-generator body: yields one item, then returns.
+    extern "C" fn async_generator_yields_once(_argv: *const i64) -> i64 {
+        yield_value(value::encode_int(1).expect("representable"));
+        NONE
+    }
+
+    #[test]
+    fn async_generator_aclose_awaitable_runs_the_close() {
+        exc::init();
+        let agen = value::fiber_async_generator_new(
+            async_generator_yields_once as *const () as usize,
+            "agen".to_string(),
+            Vec::new(),
+        )
+        .expect("async generator stack");
+        // Advance the async generator through an `asend()` awaitable: its own
+        // yield is reported as `StopIteration(item)`.
+        let asend = asend_value(agen, NONE);
+        let none = NONE;
+        assert_eq!(
+            crate::core::methods::call(asend, b"send".as_ptr(), 4, 1, &none as *const i64),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), STOP_ITERATION as i64);
+        exc::init();
+
+        // `aclose()` is an awaitable that completes with a bare
+        // `StopIteration` when sent into, and actually closes the generator.
+        let close = aclose_value(agen);
+        assert_eq!(
+            crate::core::methods::call(close, b"send".as_ptr(), 4, 1, &none as *const i64),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), STOP_ITERATION as i64);
+        assert!(
+            is_done(agen),
+            "aclose ran the finally-free body to completion"
+        );
+        exc::init();
+
+        // Awaiting a second `aclose()` awaitable is a normal completion.
+        let again = aclose_value(agen);
+        assert_eq!(await_value(again), NONE);
+        assert!(!exc::pending());
+    }
+
+    /// Async-generator body that catches the injected `GeneratorExit` and
+    /// yields again, ignoring the close (CPython reports a `RuntimeError`).
+    extern "C" fn async_generator_ignores_close(_argv: *const i64) -> i64 {
+        yield_value(value::encode_int(1).expect("representable"));
+        if exc::pending() {
+            exc::clear();
+        }
+        yield_value(value::encode_int(2).expect("representable"));
+        NONE
+    }
+
+    fn async_generator(entry: extern "C" fn(*const i64) -> i64) -> i64 {
+        exc::init();
+        value::fiber_async_generator_new(
+            entry as *const () as usize,
+            "agen".to_string(),
+            Vec::new(),
+        )
+        .expect("async generator stack")
+    }
+
+    #[test]
+    fn async_generator_rejects_a_non_none_first_send() {
+        let agen = async_generator(async_generator_yields_once);
+        let step = async_gen_step(agen, int(100), NONE, false);
+        match step {
+            AsyncGenStep::Failed(error) => {
+                assert_eq!(
+                    value::exception_data(error).map(|data| data.tag),
+                    Some(TYPE_ERROR)
+                );
+                assert_eq!(
+                    value::to_string(error),
+                    "can't send non-None value to a just-started async generator"
+                );
+            }
+            _ => panic!("expected a failed async-generator step"),
+        }
+        assert!(!is_started(agen));
+        assert!(!is_done(agen));
+    }
+
+    #[test]
+    fn async_generator_reports_an_ignored_generator_exit() {
+        let agen = async_generator(async_generator_ignores_close);
+        match async_gen_step(agen, NONE, NONE, false) {
+            AsyncGenStep::Item(item) => assert_eq!(item, int(1)),
+            _ => panic!("expected the first item"),
+        }
+
+        let exit = exception(exc::GENERATOR_EXIT, "");
+        match async_gen_step(agen, NONE, exit, true) {
+            AsyncGenStep::Failed(error) => {
+                assert_eq!(
+                    value::exception_data(error).map(|data| data.tag),
+                    Some(RUNTIME_ERROR)
+                );
+                assert_eq!(
+                    value::to_string(error),
+                    "async generator ignored GeneratorExit"
+                );
+            }
+            _ => panic!("expected the ignored close to fail the awaitable"),
+        }
+        // The generator yielded while the close was in progress; CPython
+        // leaves it suspended there (it is not marked done).
+        assert!(!is_done(agen));
+    }
+
+    /// `__await__` of a deliberately invalid awaitable: returns an `int`.
+    extern "C" fn awaitable_returns_int(_argv: *const i64) -> i64 {
+        value::encode_int(1).expect("representable")
+    }
+
+    /// Delegate body: yields `1`, then returns `7`.
+    extern "C" fn delegate_yields_and_returns(_argv: *const i64) -> i64 {
+        yield_value(value::encode_int(1).expect("representable"));
+        value::encode_int(7).expect("representable")
+    }
+
+    /// `__await__` returning a fresh iterator (a generator fiber).
+    extern "C" fn awaitable_returns_iterator(_argv: *const i64) -> i64 {
+        value::fiber_generator_new(
+            delegate_yields_and_returns as *const () as usize,
+            "delegate".to_string(),
+            Vec::new(),
+        )
+        .expect("generator stack")
+    }
+
+    /// Coroutine body that awaits the object passed as its only argument.
+    extern "C" fn awaits_argument(argv: *const i64) -> i64 {
+        // SAFETY: the fiber entry receives the copied argument slots.
+        let awaitable = unsafe { *argv };
+        await_value(awaitable)
+    }
+
+    /// Builds `class Awaitable: def __await__(self): <entry>(self)`.
+    fn awaitable_class(entry: extern "C" fn(*const i64) -> i64) -> i64 {
+        let function = value::native_function_new("test", "__await__", usize::MAX);
+        value::function_set_signature(
+            function,
+            vec![value::ParamMeta {
+                name: "self".to_string(),
+                kind: hydro_ir::ParamKind::Positional,
+                default: None,
+            }],
+        );
+        value::function_set_full_entry(function, entry as *const () as usize);
+        value::class_new_full(
+            "Awaitable".to_string(),
+            NONE,
+            vec![(
+                "__await__".to_string(),
+                function,
+                hydro_ir::MethodKind::Normal,
+            )],
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn await_dispatches_to_a_custom_awaitable_iterator() {
+        exc::init();
+        let class = awaitable_class(awaitable_returns_iterator);
+        let awaitable = value::instance_new(class);
+        let coroutine = value::fiber_coroutine_new(
+            awaits_argument as *const () as usize,
+            "foo".to_string(),
+            vec![awaitable],
+        )
+        .expect("coroutine stack");
+
+        // The delegate's first item suspends the coroutine as an `await`
+        // yield, exactly like `foo().send(None) == 1` in test_coroutines.
+        assert_eq!(send_value(coroutine, NONE), int(1));
+        assert!(!exc::pending());
+        // The delegate then returns 7; the await expression evaluates to it
+        // and the coroutine completes with that value.
+        assert_eq!(send_value(coroutine, NONE), NONE);
+        assert_eq!(exc::pending_tag(), STOP_ITERATION as i64);
+        let exception = exc::pending_value();
+        assert_eq!(
+            exc::exception_attr(exception, "value"),
+            Some(int(7)),
+            "the coroutine returns the __await__ iterator's value"
+        );
+        exc::clear();
+    }
+
+    #[test]
+    fn unstarted_generator_reports_a_frame_and_protocol_methods() {
+        exc::init();
+        let generator = generator(yields_once);
+        // CPython allocates the frame at creation: `gi_frame` is already a
+        // frame with no caller, and `close` is a visible attribute.
+        let frame = frame_value(generator);
+        assert!(
+            value::as_frame(frame).is_some(),
+            "created generator has a frame"
+        );
+        assert_eq!(exc::frame_attr(frame, "f_back"), Some(NONE));
+        assert!(has_protocol_attr(generator, "close"));
+        assert!(has_protocol_attr(generator, "send"));
+        assert!(!has_protocol_attr(generator, "asend"));
+        let close = protocol_attr(generator, "close").expect("bound close");
+        assert_eq!(
+            crate::core::builtins::call(close, 0, std::ptr::null()),
+            NONE
+        );
+        assert!(!exc::pending());
+        assert_eq!(frame_value(generator), NONE, "close clears gi_frame");
+    }
+
+    #[test]
+    fn await_rejects_a_plain_generator_but_accepts_a_marked_one() {
+        exc::init();
+        let generator = generator(yields_once);
+        assert_eq!(await_value(generator), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "'generator' object can't be awaited"
+        );
+        exc::clear();
+        // `@types.coroutine` is a generator-based coroutine, which the
+        // await machinery accepts.
+        mark_iterable_coroutine(generator);
+        // SAFETY: `generator` is a live fiber value.
+        unsafe {
+            assert!((*value::fiber_raw(generator).expect("live fiber")).iterable_coroutine);
+        }
+        assert_eq!(close_value(generator), NONE);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn close_releases_finished_arguments_and_frame() {
+        exc::init();
+        let generator = value::fiber_generator_new(
+            yields_once_in_frame as *const () as usize,
+            "gen".to_string(),
+            vec![int(42)],
+        )
+        .expect("generator stack");
+        assert_eq!(send_value(generator, NONE), int(1));
+        assert!(
+            frame_value(generator) != NONE,
+            "suspended generator has a frame"
+        );
+        assert_eq!(close_value(generator), NONE);
+        assert!(!exc::pending());
+        assert_eq!(frame_value(generator), NONE);
+        // SAFETY: `generator` is a live fiber value.
+        unsafe {
+            assert!(
+                (*value::fiber_raw(generator).expect("live fiber"))
+                    .args
+                    .is_empty(),
+                "close releases the parameter values"
+            );
+        }
+    }
+
+    #[test]
+    fn await_rejects_a_non_iterator_await_result() {
+        exc::init();
+        let class = awaitable_class(awaitable_returns_int);
+        let awaitable = value::instance_new(class);
+        assert_eq!(await_value(awaitable), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "__await__() returned non-iterator of type 'int'"
+        );
     }
 }

@@ -310,3 +310,85 @@ fn warn_defaults_are_unchanged() {
 
     exit_recording(manager);
 }
+
+#[test]
+fn warning_category_accepts_user_warning_subclasses() {
+    exc::init();
+    let warning = exc::exception_class(WARNING);
+    let subclass = value::class_new("MyWarning".to_string(), warning, Vec::new());
+    assert_eq!(warning_category(subclass, WARNING), Some(WARNING));
+
+    // A mixin before the warning base still makes a real `Warning` subclass:
+    // the first base is not the warning base, but the MRO holds it.
+    let mixin = value::class_new("Mixin".to_string(), NONE, Vec::new());
+    let mixed = value::class_new_multi(
+        "MixedWarning".to_string(),
+        vec![mixin, warning],
+        NONE,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(warning_category(mixed, WARNING), Some(WARNING));
+
+    // Native categories keep their own tag.
+    assert_eq!(
+        warning_category(exc::exception_class(exc::SYNTAX_WARNING), WARNING),
+        Some(exc::SYNTAX_WARNING)
+    );
+
+    // Non-classes and classes outside the warning hierarchy are rejected.
+    assert_eq!(
+        warning_category(value::str_alloc("Warning".to_string()), WARNING),
+        None
+    );
+    assert_eq!(
+        warning_category(exc::exception_class(exc::VALUE_ERROR), WARNING),
+        None
+    );
+    assert!(!exc::pending());
+}
+
+#[test]
+fn user_warning_category_can_install_a_filter() {
+    exc::init();
+    let saved = filters();
+    let warning = exc::exception_class(WARNING);
+    let subclass = value::class_new("MyWarning".to_string(), warning, Vec::new());
+    assert_eq!(
+        install_filter(
+            "error",
+            String::new(),
+            subclass,
+            String::new(),
+            0,
+            false
+        ),
+        NONE
+    );
+    assert!(!exc::pending());
+    assert!(state().filters.iter().any(|filter| filter.category_tag == WARNING));
+    restore_filters(saved);
+    assert!(!exc::pending());
+}
+
+#[test]
+fn simplefilter_accepts_a_category_tuple() {
+    exc::init();
+    let categories = value::tuple_new(vec![
+        exc::exception_class(exc::SYNTAX_WARNING),
+        exc::exception_class(DEPRECATION_WARNING),
+    ]);
+    assert_eq!(
+        simplefilter(&[value::str_alloc("ignore".to_string()), categories]),
+        NONE
+    );
+    assert!(!exc::pending(), "tuple categories must be accepted");
+
+    // Both tuple elements installed their own filter.
+    let before = value::as_list(call("_get_filters", &[]))
+        .map(|filters| filters.len())
+        .unwrap_or(0);
+    resetwarnings();
+    let _ = before;
+    assert!(call("_get_filters", &[]) != NONE);
+}

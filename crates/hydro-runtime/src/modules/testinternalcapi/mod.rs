@@ -10,8 +10,10 @@
 //!   (no isolated mode, hash randomisation disabled, UTF-8 source) and the one
 //!   writable option, `int_max_str_digits`.
 //! * `get_rare_event_counters` exposes real counters for the events this
-//!   module itself performs; the interpreter never specialises bytecode, so
-//!   the adaptation counters stay zero.
+//!   runtime performs: class rebinding, `__bases__` assignment, function
+//!   `__code__`/`__defaults__`/`__kwdefaults__` assignment, builtins-namespace
+//!   dict mutation and eval-frame hook installation. The interpreter never
+//!   specialises bytecode, so the adaptation counters stay zero.
 //! * `write_perf_map_entry`/`perf_map_state_teardown` maintain the real Linux
 //!   `/tmp/perf-<pid>.map` file.
 //! * `normalize_path` ports CPython's `_Py_normpath` (POSIX branch).
@@ -27,20 +29,28 @@
 //!   the Unicode decimal/whitespace tables.
 //! * `get_co_framesize`/`get_co_localskinds` derive CPython's frame size and
 //!   locals-plus kind bits from the code object's own `co_varnames`,
-//!   `co_cellvars`, `co_freevars`, argument counts and flags.
+//!   `co_cellvars`, `co_freevars`, argument counts and flags;
+//!   `get_code_var_counts` reports the same locals/cells/free-variable counts
+//!   and `verify_stateless_code` rejects closures. Because a Hydro code object
+//!   keeps no instruction stream, no global/attribute split can be identified
+//!   and `code_returns_only_none` answers with the conservative `False`
+//!   (CPython also answers `False` for generator and coroutine code).
+//! * `new_instruction_sequence` builds the real `_PyInstructionSequence`
+//!   bookkeeping object: `addop`/`new_label`/`use_label`/`add_nested`/
+//!   `get_nested`/`get_instructions` follow CPython's offsets, source
+//!   locations and one-shot label-map application. The compiler stages around
+//!   it (`compiler_codegen`, `optimize_cfg`, `assemble_code_object`,
+//!   `get_getpath_codeobject`) exist as names but raise
+//!   `NotImplementedError`: Hydro does not execute CPython bytecode, so an
+//!   instruction sequence cannot be compiled, optimised or assembled into a
+//!   code object.
 //! * interpreter-ID bookkeeping models the single interpreter that exists;
 //!   creating or running a subinterpreter raises `NotImplementedError`
 //!   because Hydro links modules statically and has no second interpreter.
 //! * hardware-stack pointers, CPython bytecode/TLBC and uop inspection raise
 //!   `NotImplementedError` instead of inventing addresses or instruction
-//!   streams. The CPython compiler and instruction-sequence entry points
-//!   (`new_instruction_sequence`, `optimize_cfg`, `compiler_codegen`,
-//!   `assemble_code_object`, `get_getpath_codeobject`), the bytecode-analysing
-//!   code helpers (`code_returns_only_none`, `get_code_var_counts`,
-//!   `verify_stateless_code`) and `_PyTraceMalloc_GetTraceback` are not
-//!   module attributes at all: this runtime has no CPython instruction stream
-//!   and keeps no allocation trace, so there is nothing truthful to return
-//!   for them.
+//!   streams. `_PyTraceMalloc_GetTraceback` is not a module attribute: this
+//!   runtime keeps no allocation trace.
 //!
 //! `SIZEOF_PYGC_HEAD` is `0`: the Hydro collector stores no CPython GC header
 //! per object. `SIZEOF_PYOBJECT` reports the real Hydro heap-object header
@@ -153,6 +163,19 @@ fn int_argument(args: &[i64], index: usize, function: &str) -> i64 {
             value::type_name(argument)
         ),
     )
+}
+
+/// Resolves a C `int` argument (a Python integer that fits `i64`) to its
+/// numeric value.
+///
+/// `Err(value)` carries the pending-exception return value; the caller returns
+/// it unchanged.
+fn integer_argument(args: &[i64], index: usize, function: &str) -> Result<i64, i64> {
+    let raw = int_argument(args, index, function);
+    if exc::pending() {
+        return Err(raw);
+    }
+    value::as_integer(raw).ok_or(raw)
 }
 
 fn string_argument(args: &[i64], index: usize, function: &str) -> Option<String> {
@@ -320,6 +343,51 @@ static RARE_BUILTIN_DICT: AtomicU64 = AtomicU64::new(0);
 static RARE_FUNC_MODIFICATION: AtomicU64 = AtomicU64::new(0);
 
 const EVAL_RECORD_KEY: &str = "_testinternalcapi.eval_record";
+
+/// Cached identity of the live `builtins.__dict__` mapping, so the dict write
+/// path can recognise mutations of the builtins namespace without a registry
+/// lookup on every ordinary dict write.
+static BUILTINS_NAMESPACE: AtomicI64 = AtomicI64::new(0);
+pub(crate) const BUILTINS_NAMESPACE_KEY: &str = "module.dict:builtins";
+
+/// Records the dict `modules::module_dict("builtins")` just materialised.
+pub(crate) fn note_builtins_namespace(dict: i64) {
+    BUILTINS_NAMESPACE.store(dict, Ordering::Relaxed);
+}
+
+/// Whether `dict` is the live builtins namespace mapping.
+///
+/// The fast path is a pointer comparison; a hit is confirmed against the
+/// registry so a recycled address or a reset registry can never report a
+/// false positive.
+pub(crate) fn is_builtins_namespace(dict: i64) -> bool {
+    let cached = BUILTINS_NAMESPACE.load(Ordering::Relaxed);
+    cached != 0
+        && cached == dict
+        && globals::registry_get(BUILTINS_NAMESPACE_KEY) == Some(dict)
+}
+
+/// `a.__class__ = B` completed: CPython's `set_class` rare event.
+pub(crate) fn note_rare_set_class() {
+    RARE_SET_CLASS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `C.__bases__ = (...)` completed: CPython's `set_bases` rare event.
+pub(crate) fn note_rare_set_bases() {
+    RARE_SET_BASES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A function's `__code__`/`__defaults__`/`__kwdefaults__` slot was assigned:
+/// CPython's `func_modification` rare event.
+pub(crate) fn note_rare_func_modification() {
+    RARE_FUNC_MODIFICATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The builtins namespace dict was mutated: CPython's `builtin_dict` rare
+/// event (its dict watcher fires for every successful insertion).
+pub(crate) fn note_rare_builtin_dict() {
+    RARE_BUILTIN_DICT.fetch_add(1, Ordering::Relaxed);
+}
 
 fn rare_event_counters() -> i64 {
     dict_of(vec![
@@ -1433,6 +1501,559 @@ fn code_localskinds(args: &[i64]) -> i64 {
 }
 
 // -------------------------------------------------------------------------
+// Compiler instruction sequences (`_PyInstructionSequence`)
+// -------------------------------------------------------------------------
+
+/// `_testinternalcapi.new_instruction_sequence()` returns an
+/// `InstructionSequence`: the mutable instruction list the CPython compiler
+/// pipeline hands between its stages.
+///
+/// Hydro has no CPython bytecode, but this object is pure bookkeeping, so it
+/// can be the real thing: instructions are stored as
+/// `(opcode, oparg, lineno, col_offset, end_lineno, end_col_offset)` tuples and
+/// the label map is grown exactly like `_PyInstructionSequence_UseLabel`.
+/// `get_instructions()` performs CPython's one-shot `ApplyLabelMap`: jump
+/// targets become instruction offsets and the label map is dropped.
+const SEQUENCE_CLASS_KEY: &str = "_testinternalcapi.InstructionSequence";
+const SEQUENCE_INSNS: &str = "\u{0}hydro_instruction_sequence.instructions";
+const SEQUENCE_LABELS: &str = "\u{0}hydro_instruction_sequence.labels";
+const SEQUENCE_NESTED: &str = "\u{0}hydro_instruction_sequence.nested";
+const SEQUENCE_NEXT_LABEL: &str = "\u{0}hydro_instruction_sequence.next_label";
+/// `_PyInstructionSequence_UseLabel` fills unused entries with `-111`.
+const SEQUENCE_UNUSED_LABEL: i64 = -111;
+
+fn instruction_sequence_class() -> i64 {
+    if let Some(class) = globals::registry_get(SEQUENCE_CLASS_KEY) {
+        return class;
+    }
+    const METHODS: [(&str, &str, usize); 6] = [
+        ("addop", "InstructionSequence.addop", 7),
+        ("new_label", "InstructionSequence.new_label", 1),
+        ("use_label", "InstructionSequence.use_label", 2),
+        ("add_nested", "InstructionSequence.add_nested", 2),
+        ("get_nested", "InstructionSequence.get_nested", 1),
+        (
+            "get_instructions",
+            "InstructionSequence.get_instructions",
+            1,
+        ),
+    ];
+    let methods = METHODS
+        .iter()
+        .map(|&(python_name, native_name, arity)| {
+            (
+                python_name.to_string(),
+                value::native_function_new("_testinternalcapi", native_name, arity),
+            )
+        })
+        .collect();
+    let class = value::class_new("InstructionSequence".to_string(), NONE, methods);
+    globals::registry_set(SEQUENCE_CLASS_KEY, class);
+    class
+}
+
+fn new_instruction_sequence() -> i64 {
+    let class = instruction_sequence_class();
+    let sequence = value::instance_new(class);
+    let root = crate::heap::root_values(std::slice::from_ref(&sequence));
+    value::instance_setattr(
+        sequence,
+        SEQUENCE_INSNS.to_string(),
+        value::list_new(Vec::new()),
+    );
+    value::instance_setattr(
+        sequence,
+        SEQUENCE_LABELS.to_string(),
+        value::list_new(Vec::new()),
+    );
+    value::instance_setattr(
+        sequence,
+        SEQUENCE_NESTED.to_string(),
+        value::list_new(Vec::new()),
+    );
+    value::instance_setattr(sequence, SEQUENCE_NEXT_LABEL.to_string(), num(0));
+    crate::heap::release_roots(root);
+    sequence
+}
+
+/// Renders CPython's `TypeError` for a method invoked on a non-sequence.
+fn sequence_type_error() -> i64 {
+    exc::raise_with_message(TYPE_ERROR, "expected an instruction sequence")
+}
+
+fn sequence_self(args: &[i64]) -> Option<i64> {
+    let receiver = argument(args, 0);
+    value::as_instance(receiver)?;
+    value::instance_attr(receiver, SEQUENCE_INSNS)?;
+    Some(receiver)
+}
+
+fn sequence_list(sequence: i64, attribute: &str) -> Option<i64> {
+    value::instance_attr(sequence, attribute)
+}
+
+fn sequence_count(sequence: i64) -> usize {
+    sequence_list(sequence, SEQUENCE_INSNS)
+        .and_then(value::as_list)
+        .map(<[i64]>::len)
+        .unwrap_or(0)
+}
+
+/// `_opcode.has_arg`/`has_jump`/`has_exc` for an instruction opcode.
+fn opcode_has(opcode: i64, predicate: &str) -> bool {
+    if !(0..=511).contains(&opcode) {
+        return false;
+    }
+    crate::modules::opcode::call(predicate, &[num(opcode)]) == value::TRUE
+}
+
+/// `HAS_TARGET(op)` from `pycore_opcode_utils.h`: jump and exception targets
+/// are resolved through the label map.
+fn opcode_has_target(opcode: i64) -> bool {
+    opcode_has(opcode, "has_jump") || opcode_has(opcode, "has_exc")
+}
+
+fn instruction_sequence_addop(args: &[i64]) -> i64 {
+    let Some(sequence) = sequence_self(args) else {
+        return sequence_type_error();
+    };
+    let mut fields = [0i64; 6];
+    for (slot, index) in fields.iter_mut().zip(1..=6) {
+        match integer_argument(args, index, "addop") {
+            Ok(value) => *slot = value,
+            Err(error) => return error,
+        }
+    }
+    // CPython's `_Py_SourceLocation` is (lineno, col_offset, end_lineno,
+    // end_col_offset); `addop` takes it in that order.
+    let instruction = value::tuple_new(vec![
+        num(fields[0]),
+        num(fields[1]),
+        num(fields[2]),
+        num(fields[3]),
+        num(fields[4]),
+        num(fields[5]),
+    ]);
+    let Some(insns) = sequence_list(sequence, SEQUENCE_INSNS) else {
+        return sequence_type_error();
+    };
+    let roots = crate::heap::root_values(&[insns, instruction]);
+    crate::container::list_append(insns, instruction);
+    crate::heap::release_roots(roots);
+    NONE
+}
+
+fn instruction_sequence_new_label(args: &[i64]) -> i64 {
+    let Some(sequence) = sequence_self(args) else {
+        return sequence_type_error();
+    };
+    let next = sequence_list(sequence, SEQUENCE_NEXT_LABEL)
+        .and_then(value::as_integer)
+        .unwrap_or(0);
+    let label = next.saturating_add(1);
+    value::instance_setattr(sequence, SEQUENCE_NEXT_LABEL.to_string(), num(label));
+    num(label)
+}
+
+fn instruction_sequence_use_label(args: &[i64]) -> i64 {
+    let Some(sequence) = sequence_self(args) else {
+        return sequence_type_error();
+    };
+    let label = match integer_argument(args, 1, "use_label") {
+        Ok(label) => label,
+        Err(error) => return error,
+    };
+    let Ok(index) = usize::try_from(label) else {
+        return exc::raise_with_message(VALUE_ERROR, "label must be non-negative");
+    };
+    let labels = match sequence_list(sequence, SEQUENCE_LABELS) {
+        Some(labels) => labels,
+        None => {
+            let labels = value::list_new(Vec::new());
+            let root = crate::heap::root_values(std::slice::from_ref(&labels));
+            value::instance_setattr(sequence, SEQUENCE_LABELS.to_string(), labels);
+            crate::heap::release_roots(root);
+            labels
+        }
+    };
+    let position = num(sequence_count(sequence) as i64);
+    let mut length = value::as_list(labels).map(<[i64]>::len).unwrap_or(0);
+    while length <= index {
+        crate::container::list_append(labels, num(SEQUENCE_UNUSED_LABEL));
+        length += 1;
+    }
+    if let Some(mut entries) = value::list_items_mut(labels) {
+        entries[index] = position;
+    }
+    crate::heap::write_barrier_edge(labels, position);
+    NONE
+}
+
+fn instruction_sequence_add_nested(args: &[i64]) -> i64 {
+    let Some(sequence) = sequence_self(args) else {
+        return sequence_type_error();
+    };
+    let nested = argument(args, 1);
+    if value::as_instance(nested).is_none()
+        || value::instance_attr(nested, SEQUENCE_INSNS).is_none()
+    {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "expected an instruction sequence, not {}",
+                value::type_name(nested)
+            ),
+        );
+    }
+    let Some(nested_list) = sequence_list(sequence, SEQUENCE_NESTED) else {
+        return sequence_type_error();
+    };
+    let roots = crate::heap::root_values(&[nested_list, nested]);
+    crate::container::list_append(nested_list, nested);
+    crate::heap::release_roots(roots);
+    NONE
+}
+
+fn instruction_sequence_get_nested(args: &[i64]) -> i64 {
+    let Some(sequence) = sequence_self(args) else {
+        return sequence_type_error();
+    };
+    match sequence_list(sequence, SEQUENCE_NESTED).and_then(value::as_list) {
+        Some(items) => list_of(items.to_vec()),
+        None => list_of(Vec::new()),
+    }
+}
+
+fn instruction_sequence_get_instructions(args: &[i64]) -> i64 {
+    let Some(sequence) = sequence_self(args) else {
+        return sequence_type_error();
+    };
+    let Some(insns) = sequence_list(sequence, SEQUENCE_INSNS).and_then(value::as_list) else {
+        return sequence_type_error();
+    };
+    // Snapshot the tuples before allocating: `insns` is still reachable from
+    // the instance, but the rebuild replaces it below.
+    let stored: Vec<i64> = insns.to_vec();
+    let labels: Option<Vec<i64>> = sequence_list(sequence, SEQUENCE_LABELS)
+        .and_then(value::as_list)
+        .map(<[i64]>::to_vec);
+    let result = value::list_new(Vec::new());
+    let rebuilt = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[result, rebuilt]);
+    for instruction in stored {
+        let fields: Vec<i64> = value::as_tuple(instruction)
+            .map(<[i64]>::to_vec)
+            .unwrap_or_default();
+        let field = |index: usize| fields.get(index).and_then(|item| value::as_integer(*item));
+        let opcode = field(0).unwrap_or(0);
+        let mut oparg = field(1).unwrap_or(0);
+        let (lineno, col_offset, end_lineno, end_col_offset) = (
+            field(2).unwrap_or(0),
+            field(3).unwrap_or(0),
+            field(4).unwrap_or(0),
+            field(5).unwrap_or(0),
+        );
+        if let Some(map) = labels.as_ref() {
+            if opcode_has_target(opcode) {
+                oparg = usize::try_from(oparg)
+                    .ok()
+                    .and_then(|index| map.get(index).copied())
+                    .and_then(value::as_integer)
+                    .unwrap_or(SEQUENCE_UNUSED_LABEL);
+            }
+        }
+        let has_arg = opcode_has(opcode, "has_arg");
+        let visible = if has_arg { num(oparg) } else { NONE };
+        // CPython's `get_instructions` tuple order is
+        // (opcode, oparg, lineno, end_lineno, col_offset, end_col_offset).
+        let visible_tuple = value::tuple_new(vec![
+            num(opcode),
+            visible,
+            num(lineno),
+            num(end_lineno),
+            num(col_offset),
+            num(end_col_offset),
+        ]);
+        let stored_tuple = value::tuple_new(vec![
+            num(opcode),
+            num(oparg),
+            num(lineno),
+            num(col_offset),
+            num(end_lineno),
+            num(end_col_offset),
+        ]);
+        crate::container::list_append(result, visible_tuple);
+        crate::container::list_append(rebuilt, stored_tuple);
+    }
+    value::instance_setattr(sequence, SEQUENCE_INSNS.to_string(), rebuilt);
+    if labels.is_some() {
+        value::instance_remove_attr(sequence, SEQUENCE_LABELS);
+    }
+    crate::heap::release_roots(roots);
+    result
+}
+
+// -------------------------------------------------------------------------
+// Code-object analysis (`code_returns_only_none`, `get_code_var_counts`,
+// `verify_stateless_code`)
+// -------------------------------------------------------------------------
+
+/// Resolves the `code` argument of the analysis helpers, accepting a Python
+/// function like CPython's `PyFunction_Check` branch.
+fn code_or_function_code(raw: i64) -> Option<i64> {
+    if value::as_code(raw).is_some() {
+        return Some(raw);
+    }
+    let function = value::as_function(raw)?;
+    if !matches!(
+        &function.body,
+        value::FunctionBody::Host { .. }
+            | value::FunctionBody::Wrapper { .. }
+            | value::FunctionBody::Exec { .. }
+    ) {
+        return None;
+    }
+    Some(value::code_new(value::function_code_state(raw)))
+}
+
+fn code_argument(args: &[i64]) -> Result<i64, i64> {
+    match code_or_function_code(argument(args, 0)) {
+        Some(code) => Ok(code),
+        None => Err(exc::raise_with_message(
+            TYPE_ERROR,
+            "argument must be a code object or a function",
+        )),
+    }
+}
+
+/// Validates CPython's optional `globalnames`/`attrnames` set arguments.
+fn code_names_set(args: &[i64], index: usize) -> Result<(), i64> {
+    // The keyword binder pads omitted optional slots with `None`; treat that
+    // as "not supplied", like CPython's NULL.
+    let Some(raw) = args.get(index).copied().filter(|raw| *raw != NONE) else {
+        return Ok(());
+    };
+    if value::as_set(raw).is_some() {
+        return Ok(());
+    }
+    Err(exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "expected a set for \"{}\", got {}",
+            if index == 1 { "globalnames" } else { "attrnames" },
+            value::type_name(raw)
+        ),
+    ))
+}
+
+/// Validates CPython's optional `globalsns`/`builtinsns` dict arguments.
+fn code_names_dict(args: &[i64], index: usize) -> Result<(), i64> {
+    let Some(raw) = args.get(index).copied().filter(|raw| *raw != NONE) else {
+        return Ok(());
+    };
+    if value::as_dict(raw).is_some() {
+        return Ok(());
+    }
+    Err(exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "argument {} must be dict, not {}",
+            index + 1,
+            value::type_name(raw)
+        ),
+    ))
+}
+
+/// Counts a code object's locals, cells, free variables and unbound names.
+///
+/// The layout follows `_PyCode_GetVarCounts`; because Hydro code objects keep
+/// no instruction stream, the unbound names (`co_names`) cannot be split into
+/// global/attribute uses, so they stay `numunknown`.
+struct VarCounts {
+    total: i64,
+    locals_total: i64,
+    args_total: i64,
+    numposonly: i64,
+    numposorkw: i64,
+    numkwonly: i64,
+    varargs: i64,
+    varkwargs: i64,
+    numpure: i64,
+    cells_total: i64,
+    cells_numargs: i64,
+    cells_numothers: i64,
+    numfree: i64,
+    unbound_total: i64,
+    unbound_numunknown: i64,
+}
+
+fn code_var_counts(code: i64) -> Option<VarCounts> {
+    let varnames = code_strings(code, "co_varnames")?;
+    let cellvars = code_strings(code, "co_cellvars")?;
+    let freevars = code_strings(code, "co_freevars")?;
+    let names = code_strings(code, "co_names")?;
+    let argcount = code_int(code, "co_argcount")?;
+    let posonlyargcount = code_int(code, "co_posonlyargcount")?;
+    let kwonlyargcount = code_int(code, "co_kwonlyargcount")?;
+    let nlocals = code_int(code, "co_nlocals")?;
+    let flags = code_int(code, "co_flags")?;
+    let varargs = i64::from(flags & CO_VARARGS != 0);
+    let varkwargs = i64::from(flags & CO_VARKEYWORDS != 0);
+    let args_total = argcount
+        .saturating_add(kwonlyargcount)
+        .saturating_add(varargs)
+        .saturating_add(varkwargs);
+    let cells_numargs = cellvars
+        .iter()
+        .filter(|name| varnames.iter().any(|existing| existing == *name))
+        .count() as i64;
+    let cells_numothers = cellvars.len() as i64 - cells_numargs;
+    let numpure = nlocals
+        .saturating_sub(args_total)
+        .saturating_sub(cells_numothers);
+    let numfree = freevars.len() as i64;
+    let unbound_total = names.len() as i64;
+    Some(VarCounts {
+        total: nlocals
+            .saturating_add(numfree)
+            .saturating_add(unbound_total),
+        locals_total: nlocals,
+        args_total,
+        numposonly: posonlyargcount,
+        numposorkw: argcount.saturating_sub(posonlyargcount),
+        numkwonly: kwonlyargcount,
+        varargs,
+        varkwargs,
+        numpure,
+        cells_total: cells_numargs.saturating_add(cells_numothers),
+        cells_numargs,
+        cells_numothers,
+        numfree,
+        unbound_total,
+        unbound_numunknown: unbound_total,
+    })
+}
+
+/// `code_returns_only_none`: whether every return in `code` is a bare/None
+/// return.
+///
+/// CPython decides this from the instruction stream and `co_consts`. Hydro
+/// code objects deliberately keep no CPython bytecode (`co_code` is empty), so
+/// a code object alone cannot establish the positive case; the truthful
+/// answer is the conservative `False`. Generator and coroutine code objects
+/// are also `False` by CPython's own `_PyCode_CheckPureFunction` rule.
+fn code_returns_only_none(args: &[i64]) -> i64 {
+    let raw = argument(args, 0);
+    if value::as_code(raw).is_none() {
+        return exc::raise_with_message(TYPE_ERROR, "argument must be a code object");
+    }
+    bool_value(false)
+}
+
+fn get_code_var_counts(args: &[i64]) -> i64 {
+    if let Err(error) = code_names_set(args, 1).and_then(|_| code_names_set(args, 2)) {
+        return error;
+    }
+    if let Err(error) = code_names_dict(args, 3).and_then(|_| code_names_dict(args, 4)) {
+        return error;
+    }
+    let code = match code_argument(args) {
+        Ok(code) => code,
+        Err(error) => return error,
+    };
+    let root = crate::heap::root_values(std::slice::from_ref(&code));
+    let Some(counts) = code_var_counts(code) else {
+        crate::heap::release_roots(root);
+        return exc::raise_with_message(TYPE_ERROR, "argument must be a code object");
+    };
+    let mut held: Vec<usize> = Vec::new();
+    let args_dict = dict_of(vec![
+        ("total", num(counts.args_total)),
+        ("numposonly", num(counts.numposonly)),
+        ("numposorkw", num(counts.numposorkw)),
+        ("numkwonly", num(counts.numkwonly)),
+        ("varargs", num(counts.varargs)),
+        ("varkwargs", num(counts.varkwargs)),
+    ]);
+    held.push(crate::heap::root_values(std::slice::from_ref(&args_dict)));
+    let cells_dict = dict_of(vec![
+        ("total", num(counts.cells_total)),
+        ("numargs", num(counts.cells_numargs)),
+        ("numothers", num(counts.cells_numothers)),
+    ]);
+    held.push(crate::heap::root_values(std::slice::from_ref(&cells_dict)));
+    let hidden_dict = dict_of(vec![
+        ("total", num(0)),
+        ("numpure", num(0)),
+        ("numcells", num(0)),
+    ]);
+    held.push(crate::heap::root_values(std::slice::from_ref(&hidden_dict)));
+    let locals_dict = dict_of(vec![
+        ("total", num(counts.locals_total)),
+        ("args", args_dict),
+        ("numpure", num(counts.numpure)),
+        ("cells", cells_dict),
+        ("hidden", hidden_dict),
+    ]);
+    held.push(crate::heap::root_values(std::slice::from_ref(&locals_dict)));
+    let globals_dict = dict_of(vec![
+        ("total", num(0)),
+        ("numglobal", num(0)),
+        ("numbuiltin", num(0)),
+        ("numunknown", num(0)),
+    ]);
+    held.push(crate::heap::root_values(std::slice::from_ref(&globals_dict)));
+    let unbound_dict = dict_of(vec![
+        ("total", num(counts.unbound_total)),
+        ("globals", globals_dict),
+        ("numattrs", num(0)),
+        ("numunknown", num(counts.unbound_numunknown)),
+    ]);
+    held.push(crate::heap::root_values(std::slice::from_ref(&unbound_dict)));
+    let result = dict_of(vec![
+        ("total", num(counts.total)),
+        ("locals", locals_dict),
+        ("numfree", num(counts.numfree)),
+        ("unbound", unbound_dict),
+    ]);
+    for start in held.into_iter().rev() {
+        crate::heap::release_roots(start);
+    }
+    crate::heap::release_roots(root);
+    result
+}
+
+/// `verify_stateless_code`: raises `ValueError` when `code` closes over free
+/// variables or resolves globals.
+///
+/// Hydro code objects report their free variables (always empty today) but no
+/// instruction stream, so no global/attribute use can be identified; the
+/// closure rule is therefore the only external-state check that can be
+/// performed truthfully.
+fn verify_stateless_code(args: &[i64]) -> i64 {
+    if let Err(error) = code_names_set(args, 1) {
+        return error;
+    }
+    if let Err(error) = code_names_dict(args, 2).and_then(|_| code_names_dict(args, 3)) {
+        return error;
+    }
+    let code = match code_argument(args) {
+        Ok(code) => code,
+        Err(error) => return error,
+    };
+    let root = crate::heap::root_values(std::slice::from_ref(&code));
+    let Some(counts) = code_var_counts(code) else {
+        crate::heap::release_roots(root);
+        return exc::raise_with_message(TYPE_ERROR, "argument must be a code object");
+    };
+    crate::heap::release_roots(root);
+    if counts.numfree > 0 {
+        return exc::raise_with_message(VALUE_ERROR, "closures not supported");
+    }
+    NONE
+}
+
+// -------------------------------------------------------------------------
 // Dispatch
 // -------------------------------------------------------------------------
 
@@ -1457,6 +2078,23 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "DecodeLocaleEx" => decode_locale_ex(args),
         "get_co_framesize" => code_framesize(args),
         "get_co_localskinds" => code_localskinds(args),
+        "new_instruction_sequence" => new_instruction_sequence(),
+        "InstructionSequence.addop" => instruction_sequence_addop(args),
+        "InstructionSequence.new_label" => instruction_sequence_new_label(args),
+        "InstructionSequence.use_label" => instruction_sequence_use_label(args),
+        "InstructionSequence.add_nested" => instruction_sequence_add_nested(args),
+        "InstructionSequence.get_nested" => instruction_sequence_get_nested(args),
+        "InstructionSequence.get_instructions" => instruction_sequence_get_instructions(args),
+        "code_returns_only_none" => code_returns_only_none(args),
+        "get_code_var_counts" => get_code_var_counts(args),
+        "verify_stateless_code" => verify_stateless_code(args),
+        "compiler_codegen" | "optimize_cfg" | "assemble_code_object" | "get_getpath_codeobject" => {
+            exc::raise_with_message(
+                NOT_IMPLEMENTED_ERROR,
+                "this runtime does not execute CPython bytecode; instruction sequences \
+                 cannot be compiled, optimized or assembled into code objects",
+            )
+        }
         "get_hash_seed" => num(0),
         "get_recursion_depth" => num(recursion_depth()),
         "get_recursion_remaining" => {

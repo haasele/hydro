@@ -2376,15 +2376,30 @@ impl ModuleLoader {
                             }
                             continue;
                         }
-                        // Inside module-level control flow an absent submodule
-                        // may simply be a branch that does not run here. Record
-                        // the name so the lowerer binds it late instead of
-                        // rejecting the program; `X.member` attribute imports
-                        // from a module that *was* linked never take this path.
+                        // Inside module-level control flow an absent module
+                        // may simply be a branch that does not run here.
+                        // Record the real base module and member so the
+                        // lowerer binds `from base import member` late
+                        // instead of rejecting the program: the runtime
+                        // imports the base (executing it in its own namespace)
+                        // and then reads the attribute. Recording the
+                        // synthetic `base.member` module path instead would
+                        // make the runtime look for an unrelated submodule
+                        // and fail with "`base` is not a package".
+                        //
+                        // The package's own `from . import name` is the
+                        // exception: the lowerer gates that binding on the
+                        // dotted submodule record, so keep it to preserve the
+                        // late-bound (runtime) behavior for a name this
+                        // `__init__.py` may only define conditionally.
                         if conditional
                             && (module_name == current || !self.by_name.contains_key(&module_name))
                         {
-                            scan.record_deferred(&full, Some(alias.name.as_str()));
+                            if module_name == current {
+                                scan.record_deferred(&full, None);
+                            } else {
+                                scan.record_deferred(&module_name, Some(alias.name.as_str()));
+                            }
                         }
                     }
                     if module_name != current
@@ -2925,49 +2940,6 @@ fn module_search_roots(importer_dir: &Path, module_root: &Path) -> Vec<PathBuf> 
         conda_prefix.as_deref(),
         bundled_stdlib.as_deref(),
     )
-}
-
-/// Roots searched to decide whether a module has a Python source
-/// implementation: `<root>/<dotted path>.py` or
-/// `<root>/<dotted path>/__init__.py`.
-///
-/// This is the standard-library tail of [`module_search_roots_from`] without
-/// the importing file's directory and package root (a native module spec has
-/// no source location of its own): `HYDRO_SITE_PACKAGES`, the site-packages
-/// directories of `VIRTUAL_ENV` and `CONDA_PREFIX`, `PYTHONPATH`, and the
-/// vendored `stdlib/py` tree ([`bundled_stdlib_root`]). Missing and
-/// non-directory entries are dropped and duplicates are searched only once
-/// (compared after canonicalization), so a symlinked tree is represented
-/// exactly like the module loader sees it.
-pub(crate) fn python_source_roots() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(list) = std::env::var_os("HYDRO_SITE_PACKAGES") {
-        roots.extend(std::env::split_paths(&list));
-    }
-    for prefix in [
-        std::env::var_os("VIRTUAL_ENV").map(PathBuf::from),
-        std::env::var_os("CONDA_PREFIX").map(PathBuf::from),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        roots.extend(lower::prefix_site_packages(&prefix));
-    }
-    if let Some(list) = std::env::var_os("PYTHONPATH") {
-        roots.extend(std::env::split_paths(&list));
-    }
-    if let Some(root) = bundled_stdlib_root() {
-        roots.push(root);
-    }
-    let mut seen = HashSet::new();
-    roots.retain(|root| {
-        if root.as_os_str().is_empty() || !root.is_dir() {
-            return false;
-        }
-        let key = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        seen.insert(key)
-    });
-    roots
 }
 
 /// Directory of the pure-Python standard library modules vendored with Hydro
@@ -4659,6 +4631,75 @@ pub(crate) fn unit_initializer_order(
     order
 }
 
+/// Whether an entry unit is driven by the unittest protocol.
+///
+/// CPython's module namespace is complete, and the protocol reads it through
+/// `sys.modules['__main__']`: `doctest.DocTestSuite()` takes its tests and
+/// globals from `__test__` and the other module attributes, and
+/// `TestLoader.loadTestsFromModule` inspects the namespace. A source file that
+/// defines a module-level `load_tests(loader, tests, pattern)` hook or calls
+/// `unittest.main()` is therefore a unittest module even when it is the entry
+/// program, and must publish the same namespace an imported module does.
+///
+/// Only module-level control flow is inspected: a `unittest.main()` call
+/// inside a function or class body belongs to that object, not to the module
+/// driver.
+fn entry_unit_is_unittest_module(body: &[ast::Stmt]) -> bool {
+    body.iter().any(|stmt| match stmt {
+        ast::Stmt::FunctionDef(s) => s.name.as_str() == "load_tests",
+        ast::Stmt::AsyncFunctionDef(s) => s.name.as_str() == "load_tests",
+        ast::Stmt::Expr(s) => {
+            matches!(&*s.value, ast::Expr::Call(call)
+            if matches!(
+                &*call.func,
+                ast::Expr::Attribute(attribute)
+                    if attribute.attr.as_str() == "main"
+                        && matches!(
+                            &*attribute.value,
+                            ast::Expr::Name(name) if name.id.as_str() == "unittest"
+                        )
+            ))
+        }
+        ast::Stmt::If(s) => {
+            entry_unit_is_unittest_module(&s.body) || entry_unit_is_unittest_module(&s.orelse)
+        }
+        ast::Stmt::For(s) => {
+            entry_unit_is_unittest_module(&s.body) || entry_unit_is_unittest_module(&s.orelse)
+        }
+        ast::Stmt::AsyncFor(s) => {
+            entry_unit_is_unittest_module(&s.body) || entry_unit_is_unittest_module(&s.orelse)
+        }
+        ast::Stmt::While(s) => {
+            entry_unit_is_unittest_module(&s.body) || entry_unit_is_unittest_module(&s.orelse)
+        }
+        ast::Stmt::With(s) => entry_unit_is_unittest_module(&s.body),
+        ast::Stmt::AsyncWith(s) => entry_unit_is_unittest_module(&s.body),
+        ast::Stmt::Match(s) => s
+            .cases
+            .iter()
+            .any(|case| entry_unit_is_unittest_module(&case.body)),
+        ast::Stmt::Try(s) => {
+            entry_unit_is_unittest_module(&s.body)
+                || s.handlers.iter().any(|handler| {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    entry_unit_is_unittest_module(&handler.body)
+                })
+                || entry_unit_is_unittest_module(&s.orelse)
+                || entry_unit_is_unittest_module(&s.finalbody)
+        }
+        ast::Stmt::TryStar(s) => {
+            entry_unit_is_unittest_module(&s.body)
+                || s.handlers.iter().any(|handler| {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    entry_unit_is_unittest_module(&handler.body)
+                })
+                || entry_unit_is_unittest_module(&s.orelse)
+                || entry_unit_is_unittest_module(&s.finalbody)
+        }
+        _ => false,
+    })
+}
+
 /// Lowers every loaded module in dependency order and links the results.
 ///
 /// The module bodies of imported units become [`Program::initializers`] and run
@@ -4723,8 +4764,13 @@ fn lower_modules(
         // binding. The entry module has no importers: mirroring every
         // assignment would add a global store to every loop iteration, so it
         // mirrors only the names its own functions read (see
-        // `Lowerer::collect_function_read_globals`).
-        lowerer.set_mirror_all_globals(index != entry_index);
+        // `Lowerer::collect_function_read_globals`). The exception is a
+        // unittest entry unit (`load_tests`/`unittest.main()`): the protocol
+        // introspects the complete `sys.modules['__main__']` namespace, which
+        // doctest reads for `__test__` and the doctest globals.
+        lowerer.set_mirror_all_globals(
+            index != entry_index || entry_unit_is_unittest_module(&unit.module.body),
+        );
         // Imported units can be monkeypatched through their module object, so
         // their module-level function bindings resolve through the runtime
         // global table at use time. The entry module keeps static linking.
@@ -4800,7 +4846,9 @@ fn lower_modules(
         // their export tables are not computed yet.
         lowerer.set_pending_modules(pending_modules);
         // Modules imported only from nested blocks: the scan recorded them
-        // without loading them, so their names bind to the runtime stub.
+        // without loading them, so their names bind to the runtime stub. An
+        // unresolved `from base import member` records the real base module
+        // (with its member), never a synthetic `base.member` submodule path.
         lowerer.set_deferred_imports(
             unit.deferred
                 .iter()
@@ -7550,6 +7598,49 @@ def __getattr__(name):
             }
         }
         assert!(found, "__name__ must be initialized to '__main__'");
+    }
+
+    #[test]
+    fn unittest_entry_publishes_its_module_namespace() {
+        // A `load_tests` hook (or `unittest.main()`) makes the entry unit a
+        // unittest module: doctest reads `__test__` and the other bindings
+        // through `sys.modules['__main__'].__dict__`, so they must be
+        // mirrored even though no function of the unit reads them.
+        let dir = TestDir::new("unittest-entry-namespace");
+        let main = dir.write(
+            "main.py",
+            "__test__ = {'doctests': '>>> 1 + 1\\n2'}\n\
+             def load_tests(loader, tests, pattern):\n    return tests\n",
+        );
+        let load_tests_program = program(&main);
+        use hydro_ir::StmtKind;
+        let published = |program: &Program| {
+            program.main_function().body.iter().any(|stmt| {
+                matches!(
+                    &stmt.kind,
+                    StmtKind::GlobalSet { module, name, .. }
+                        if module == "__main__" && name == "__test__"
+                )
+            })
+        };
+        assert!(
+            published(&load_tests_program),
+            "a load_tests entry unit must publish its module namespace"
+        );
+
+        let plain = dir.write("plain.py", "value = 1\n");
+        let plain_program = program(&plain);
+        let publishes_unread = plain_program.main_function().body.iter().any(|stmt| {
+            matches!(
+                &stmt.kind,
+                StmtKind::GlobalSet { module, name, .. }
+                    if module == "__main__" && name == "value"
+            )
+        });
+        assert!(
+            !publishes_unread,
+            "a normal entry unit keeps the narrow global mirroring"
+        );
     }
 
     #[test]

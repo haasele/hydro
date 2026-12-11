@@ -43,7 +43,8 @@ pub(crate) struct InterpolationState {
     pub(crate) expression: String,
     /// `0` none, `1` `!s`, `2` `!r`, `3` `!a`.
     pub(crate) conversion: u8,
-    /// Tagged `str` with the evaluated format spec, or `None`.
+    /// Tagged `str` with the evaluated format spec. Absent specs are stored
+    /// as the empty string, like CPython's `Interpolation.format_spec`.
     pub(crate) format_spec: i64,
     /// Whether the source used the `=` debug specifier.
     pub(crate) self_documenting: bool,
@@ -92,7 +93,10 @@ pub(crate) fn template_to_string(state: &TemplateState) -> String {
     out
 }
 
-/// `repr(interpolation)`: `Interpolation('x', 1, None, None)`.
+/// `repr(interpolation)`: `Interpolation('x', 1, None, '')`.
+///
+/// The argument order is CPython's: value, expression, conversion,
+/// format_spec. The format spec is always a `str` (empty when absent).
 pub(crate) fn interpolation_repr(state: &InterpolationState) -> String {
     let conversion = match state.conversion {
         1 => "'s'".to_string(),
@@ -100,18 +104,92 @@ pub(crate) fn interpolation_repr(state: &InterpolationState) -> String {
         3 => "'a'".to_string(),
         _ => "None".to_string(),
     };
-    let spec = if state.format_spec == value::NONE {
-        "None".to_string()
-    } else {
-        value::quote_str(value::as_str(state.format_spec).unwrap_or(""))
-    };
+    let spec = value::quote_str(value::as_str(state.format_spec).unwrap_or(""));
     format!(
         "Interpolation({}, {}, {}, {})",
-        value::quote_str(&state.expression),
         value::repr(state.value),
+        value::quote_str(&state.expression),
         conversion,
         spec
     )
+}
+
+/// One element of `iter(template)`: the literal parts and interpolations
+/// interleaved in source order, with empty literal parts skipped.
+///
+/// CPython's template iterator yields a string only when it is non-empty, so
+/// `list(t"a{b}{c}d")` is `['a', interpolation, interpolation, 'd']` while
+/// `list(t"")` is empty.
+pub(crate) fn template_item(state: &TemplateState, index: usize) -> Option<i64> {
+    let mut position = 0usize;
+    for (slot, interpolation) in state.interpolations.iter().enumerate() {
+        if let Some(string) = state.strings.get(slot) {
+            if value::as_str(*string).is_none_or(|text| !text.is_empty()) {
+                if position == index {
+                    return Some(*string);
+                }
+                position += 1;
+            }
+        }
+        if position == index {
+            return Some(*interpolation);
+        }
+        position += 1;
+    }
+    let last = *state.strings.get(state.interpolations.len())?;
+    if value::as_str(last).is_none_or(|text| !text.is_empty()) && position == index {
+        return Some(last);
+    }
+    None
+}
+
+/// `left + right` for two templates: the touching literal parts are merged
+/// and the interpolations concatenated, like CPython's `template_concat`.
+pub(crate) fn concat(left: &TemplateState, right: &TemplateState) -> i64 {
+    let Some(keep) = left.strings.len().checked_sub(1) else {
+        return exc::raise_with_message(exc::TYPE_ERROR, "invalid template payload");
+    };
+    let mut strings = Vec::with_capacity(left.strings.len() + right.strings.len());
+    strings.extend_from_slice(&left.strings[..keep]);
+    let mut joined = value::as_str(left.strings[keep]).unwrap_or("").to_string();
+    joined.push_str(
+        value::as_str(right.strings.first().copied().unwrap_or(value::NONE)).unwrap_or(""),
+    );
+    strings.push(value::str_alloc(joined));
+    strings.extend_from_slice(right.strings.get(1..).unwrap_or_default());
+    let mut interpolations =
+        Vec::with_capacity(left.interpolations.len() + right.interpolations.len());
+    interpolations.extend_from_slice(&left.interpolations);
+    interpolations.extend_from_slice(&right.interpolations);
+    value::template_alloc(strings, interpolations)
+}
+
+/// The `TypeError` for `left + right` when exactly one side is a template.
+///
+/// Returns `None` when neither side is a template so the caller keeps its
+/// ordinary "unsupported operand type(s)" error.
+pub(crate) fn concat_mismatch(left: i64, right: i64) -> Option<i64> {
+    if value::as_template(left).is_some() {
+        return Some(exc::raise_with_message(
+            exc::TYPE_ERROR,
+            &format!(
+                "can only concatenate string.templatelib.Template (not \"{}\") to string.templatelib.Template",
+                value::type_name(right)
+            ),
+        ));
+    }
+    if value::as_template(right).is_some() {
+        let name = value::type_name(left);
+        if matches!(name, "str" | "bytes" | "bytearray" | "list") {
+            return Some(exc::raise_with_message(
+                exc::TYPE_ERROR,
+                &format!(
+                    "can only concatenate {name} (not \"string.templatelib.Template\") to {name}"
+                ),
+            ));
+        }
+    }
+    None
 }
 
 /// `repr(template)`: `Template(strings=(...), interpolations=(...))`.
@@ -246,6 +324,14 @@ pub(crate) fn interpolation_new(
     let Some(expression) = decode_text(expression, expression_len) else {
         return exc::raise_with_message(exc::TYPE_ERROR, "invalid interpolation expression buffer");
     };
+    // CPython stores the format spec as a string and defaults it to `""`;
+    // `None` only exists in the ABI because generated code omits the operand
+    // when the source had no `:` spec.
+    let format_spec = if format_spec == value::NONE {
+        value::str_alloc(String::new())
+    } else {
+        format_spec
+    };
     value::interpolation_alloc(
         value,
         expression,
@@ -327,13 +413,100 @@ mod tests {
     fn str_and_repr_follow_cpython() {
         let spec = value::str_alloc("04d".to_string());
         let interp = interpolation(value::normalize_int(42), "x", 0, spec);
-        let template = template(&["value: ", ""], &[interp]);
-        assert_eq!(value::to_string(template), "value: 0042");
+        let rendered = template(&["value: ", ""], &[interp]);
+        assert_eq!(value::to_string(rendered), "value: 0042");
         assert_eq!(
-            value::repr(template),
-            "Template(strings=('value: ', ''), interpolations=(Interpolation('x', 42, None, '04d'),))"
+            value::repr(rendered),
+            "Template(strings=('value: ', ''), interpolations=(Interpolation(42, 'x', None, '04d'),))"
         );
-        assert_eq!(value::repr(interp), "Interpolation('x', 42, None, '04d')");
+        assert_eq!(value::repr(interp), "Interpolation(42, 'x', None, '04d')");
+        // An absent format spec is the empty string, never `None`.
+        let plain = interpolation(
+            value::str_alloc("Python".to_string()),
+            "name",
+            0,
+            value::NONE,
+        );
+        assert_eq!(
+            value::repr(plain),
+            "Interpolation('Python', 'name', None, '')"
+        );
+        assert_eq!(
+            value::repr(template(&["Hello, ", ""], &[plain])),
+            "Template(strings=('Hello, ', ''), interpolations=(Interpolation('Python', 'name', None, ''),))"
+        );
+    }
+
+    #[test]
+    fn iteration_interleaves_strings_and_interpolations() {
+        let first = interpolation(value::normalize_int(1), "a", 0, value::NONE);
+        let second = interpolation(value::normalize_int(2), "b", 0, value::NONE);
+        // `t"a{x}{y}b"`: no empty parts between adjacent interpolations.
+        let rendered = template(&["a", "", "b"], &[first, second]);
+        let state = value::as_template(rendered).expect("template");
+        let items: Vec<i64> = (0..)
+            .map_while(|index| template_item(state, index))
+            .collect();
+        assert_eq!(items.len(), 4);
+        assert_eq!(value::as_str(items[0]), Some("a"));
+        assert_eq!(items[1], first);
+        assert_eq!(items[2], second);
+        assert_eq!(value::as_str(items[3]), Some("b"));
+
+        // A template with only empty literals and no interpolations is empty.
+        let empty = template(&[""], &[]);
+        let state = value::as_template(empty).expect("template");
+        assert_eq!(template_item(state, 0), None);
+    }
+
+    #[test]
+    fn concatenation_merges_touching_literals() {
+        let name = interpolation(
+            value::str_alloc("Python".to_string()),
+            "name",
+            0,
+            value::NONE,
+        );
+        let left = template(&["Hello, ", ""], &[name]);
+        let right = template(&["world"], &[]);
+        let left_state = value::as_template(left).expect("template");
+        let right_state = value::as_template(right).expect("template");
+        let combined = concat(left_state, right_state);
+        assert!(!exc::pending());
+        assert_eq!(value::to_string(combined), "Hello, Pythonworld");
+        let state = value::as_template(combined).expect("template");
+        assert_eq!(state.strings.len(), 2);
+        assert_eq!(value::as_str(state.strings[0]), Some("Hello, "));
+        assert_eq!(value::as_str(state.strings[1]), Some("world"));
+        assert_eq!(state.interpolations.len(), 1);
+
+        // `t"Hello, " + t"{name}"` keeps the left literal and both edges.
+        let named = template(&["", ""], &[name]);
+        let plain_left = template(&["Hello, "], &[]);
+        let combined = concat(
+            value::as_template(plain_left).expect("template"),
+            value::as_template(named).expect("template"),
+        );
+        let state = value::as_template(combined).expect("template");
+        assert_eq!(state.strings.len(), 2);
+        assert_eq!(value::as_str(state.strings[0]), Some("Hello, "));
+        assert_eq!(value::as_str(state.strings[1]), Some(""));
+        assert_eq!(state.interpolations, vec![name]);
+    }
+
+    #[test]
+    fn concatenation_mismatch_reports_cpython_message() {
+        let template = template(&["a"], &[]);
+        let text = value::str_alloc("x".to_string());
+        // `Template + str` is a TypeError (message checked end-to-end in the
+        // ABI tests); `str + Template` takes str's own concat error path.
+        assert_eq!(concat_mismatch(template, text), Some(value::NONE));
+        assert!(exc::pending());
+        exc::clear();
+        assert_eq!(concat_mismatch(text, template), Some(value::NONE));
+        assert!(exc::pending());
+        exc::clear();
+        assert!(concat_mismatch(text, value::normalize_int(1)).is_none());
     }
 
     #[test]
@@ -354,6 +527,8 @@ mod tests {
         assert_eq!(value::as_str(conversion), Some("r"));
         let expression = getattr(interp, "expression").expect("expression");
         assert_eq!(value::as_str(expression), Some("n"));
+        let format_spec = getattr(interp, "format_spec").expect("format_spec");
+        assert_eq!(value::as_str(format_spec), Some(""));
     }
 
     #[test]

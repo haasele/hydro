@@ -6,6 +6,8 @@
 //! family, `assertWarns`/`assertWarnsRegex`, `assertLogs`/`assertNoLogs` and
 //! the deprecated `fail*` aliases. Everything else returns `None` so the caller
 //! can fall back to the existing dispatch (no method is implemented twice).
+//! The public assertions are declared in `unittest::test_case`'s native method
+//! table so `self` binds; this module only implements their dispatch.
 //!
 //! Dispatch contract
 //! -----------------
