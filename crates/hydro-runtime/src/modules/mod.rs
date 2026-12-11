@@ -80,7 +80,7 @@ pub(crate) use math::floor_sqrt_int;
 #[allow(unused_imports)]
 pub(crate) use pathlib::pathlib_instantiate;
 #[allow(unused_imports)]
-pub(crate) use random::random_method;
+pub(crate) use random::{random_method, random_method_kw};
 #[allow(unused_imports)]
 pub(crate) use sys::{python_hexversion, recursion_limit};
 pub(crate) use threading::THREAD_STACK_SIZE;
@@ -606,7 +606,10 @@ fn alias_target(module: &str) -> Option<&'static str> {
         "_statistics" => "statistics",
         "_queue" => "queue",
         "_bisect" => "bisect",
-        "_heapq" => "heapq",
+        // `_heapq` is deliberately absent: `_heapq.heapify.__module__` must be
+        // `_heapq` (test_heapq checks the accelerator's own spelling), and the
+        // `_heapq` spec already dispatches into the shared heapq
+        // implementation.
         "_struct" => "struct",
         "_asyncio" => "asyncio",
         "_multiprocessing" => "multiprocessing",
@@ -681,7 +684,7 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     // `ntpath` member keeps sharing `os.path`'s platform behaviour through
     // the alias below).
     if module == "ntpath" && name == "splitroot" {
-        return value::native_function_new("ntpath", "splitroot", 1);
+        return value::native_function_cached("ntpath", "splitroot", 1);
     }
     // Accelerator and platform alias modules (`_abc`, `_types`, `posix`,
     // `posixpath`, `_frozen_importlib_external`, ...) expose the members of
@@ -723,7 +726,7 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     }
     if let Some(spec) = stdlib::function(module, name) {
         let module_name = stdlib::module(module).map(|m| m.name).unwrap_or("<module>");
-        return value::native_function_new(module_name, spec.name, spec.max_args);
+        return value::native_function_cached(module_name, spec.name, spec.max_args);
     }
     if stdlib::constant(module, name).is_some() {
         return constant_value(module, name);

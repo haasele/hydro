@@ -5964,6 +5964,29 @@ fn lambda_bare_star_keyword_only_default() {
 }
 
 #[test]
+fn lambda_with_yield_is_a_generator_function() {
+    let source = "g = lambda: (yield)\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let lambda = function(&hir, "<lambda>");
+    assert!(lambda.is_generator, "a lambda with a yield is a generator");
+    let HStmtKind::Return(Some(body)) = &lambda.body[0].kind else {
+        panic!("expected the lambda return statement");
+    };
+    assert!(matches!(&body.kind, HExprKind::Yield { .. }));
+    // A nested lambda's yield belongs to the nested function only.
+    let source = "outer = lambda: (lambda: (yield))\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let outer = function(&hir, "<lambda>");
+    assert!(!outer.is_generator);
+    assert!(hir
+        .functions
+        .iter()
+        .any(|function| function.name == "<lambda>" && function.is_generator));
+}
+
+#[test]
 fn lambda_keyword_only_follows_positional_and_varargs() {
     let source = "f = lambda x, *args, key=0: (x, args, key)\n";
     let (hir, _, diags) = lower_source(source, &parse(source));
@@ -7146,9 +7169,10 @@ fn native_constructor_keywords_are_reordered() {
         (module.as_str(), function.as_str()),
         ("threading", "Thread")
     );
-    // `Thread(target=None, args=(), name=None, *, daemon=None, kwargs=None)`:
-    // all five parameter slots are positional after the keyword reordering.
-    assert_eq!(args.len(), 5);
+    // `Thread(target=None, args=(), name=None, *, daemon=None, kwargs=None,
+    // context=None)`: all six parameter slots are positional after the
+    // keyword reordering.
+    assert_eq!(args.len(), 6);
     assert!(matches!(args[1].kind, HExprKind::Tuple { .. }));
     assert!(matches!(&args[2].kind, HExprKind::Const(Const::Str(s)) if s == "w"));
     assert!(matches!(args[3].kind, HExprKind::Const(Const::None)));
@@ -7164,8 +7188,9 @@ fn imported_native_constructor_keywords_are_reordered() {
     let HExprKind::ModuleCall { args, .. } = &value.kind else {
         panic!("expected a module call");
     };
-    // `target` plus the filled `args`, `name`, `daemon` and `kwargs` slots.
-    assert_eq!(args.len(), 5);
+    // `target` plus the filled `args`, `name`, `daemon`, `kwargs` and
+    // `context` slots.
+    assert_eq!(args.len(), 6);
     assert!(matches!(args[1].kind, HExprKind::Const(Const::None)));
     assert!(matches!(args[2].kind, HExprKind::Const(Const::None)));
     assert!(matches!(args[3].kind, HExprKind::Const(Const::None)));
@@ -13524,6 +13549,121 @@ fn sorted_rejects_conflicting_or_unsupported_keywords() {
             diags[0].message
         );
     }
+}
+
+#[test]
+fn unsupported_builtin_keywords_lower_to_the_runtime_binder() {
+    // CPython accepts these calls syntactically and raises `TypeError` from
+    // the builtin at runtime; the lowering therefore keeps the names for
+    // `hydro_call_kw` instead of rejecting the call.
+    let source = "\
+a = bool(x=10)
+b = float(x='1')
+c = list(sequence=[])
+d = tuple(sequence=())
+e = memoryview(object=b'')
+";
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    for name in ["a", "b", "c", "d", "e"] {
+        let value = assigned(&hir, name);
+        let HExprKind::CallKw {
+            callee,
+            args,
+            keywords,
+        } = &value.kind
+        else {
+            panic!("expected a keyword call for {name}, got {:?}", value.kind);
+        };
+        assert!(
+            matches!(&callee.kind, HExprKind::BuiltinRef(_)),
+            "{name}: {:?}",
+            callee.kind
+        );
+        assert!(args.is_empty(), "{name}");
+        assert_eq!(keywords.len(), 1, "{name}");
+    }
+    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
+}
+
+#[test]
+fn int_and_round_keywords_lower_to_the_runtime_binder() {
+    // `int` and `round` implement their real signatures in the runtime binder:
+    // `base`/`ndigits` by name, and `int(x=...)` is rejected there because `x`
+    // is positional-only in CPython.
+    let source = "\
+a = int('10', base=2)
+b = round(1.23, ndigits=1)
+c = int(x=1.2)
+";
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    for (name, expected, positional, keyword) in [
+        ("a", Builtin::Int, 1, "base"),
+        ("b", Builtin::Round, 1, "ndigits"),
+        ("c", Builtin::Int, 0, "x"),
+    ] {
+        let value = assigned(&hir, name);
+        let HExprKind::CallKw {
+            callee,
+            args,
+            keywords,
+        } = &value.kind
+        else {
+            panic!("expected a keyword call for {name}, got {:?}", value.kind);
+        };
+        assert!(
+            matches!(&callee.kind, HExprKind::BuiltinRef(builtin) if *builtin == expected),
+            "{name}: {:?}",
+            callee.kind
+        );
+        assert_eq!(args.len(), positional, "{name}");
+        let names: Vec<&str> = keywords.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, [keyword], "{name}");
+    }
+    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
+}
+
+#[test]
+fn partialmethod_forwards_extra_keywords_to_the_wrapped_callable() {
+    // `func` is positional-only in CPython's `partialmethod(func, /, *args,
+    // **keywords)`, so `self=`/`func=` are stored on the descriptor and
+    // forwarded to the wrapped callable at call time.
+    let source = "\
+import functools
+def capture(*args, **kwargs):
+    return None
+p = functools.partialmethod(capture, self=1, func=2)
+q = functools.partialmethod(capture, 10)
+";
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let HExprKind::ModuleCall {
+        module,
+        function,
+        args,
+        keywords,
+    } = &assigned(&hir, "p").kind
+    else {
+        panic!(
+            "expected a partialmethod module call, got {:?}",
+            assigned(&hir, "p").kind
+        );
+    };
+    assert_eq!(module, "functools");
+    assert_eq!(function, "partialmethod");
+    assert_eq!(args.len(), 1, "the wrapped callable stays positional");
+    let names: Vec<&str> = keywords.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["self", "func"]);
+    let HExprKind::ModuleCall { args, keywords, .. } = &assigned(&hir, "q").kind else {
+        panic!(
+            "expected a partialmethod module call, got {:?}",
+            assigned(&hir, "q").kind
+        );
+    };
+    assert_eq!(args.len(), 2, "plain positional operands are preserved");
+    assert!(keywords.is_empty());
+    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
 }
 
 #[test]

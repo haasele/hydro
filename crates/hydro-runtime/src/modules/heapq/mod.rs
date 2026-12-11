@@ -75,7 +75,71 @@ fn heap_less(a: &Entry, b: &Entry, kind: HeapKind) -> Result<bool, i64> {
     }
 }
 
-fn sift_down(
+/// Heap ordering for the ordinary operations: `true` when `a` belongs closer
+/// to the root than `b`. `Max` reverses the comparison, matching CPython's
+/// `_siftdown_max`/`_siftup_max` (`parent < newitem`).
+fn order_less(a: i64, b: i64, kind: HeapKind) -> Result<bool, i64> {
+    match kind {
+        HeapKind::Min => compare(ops::OP_LT, a, b),
+        HeapKind::Max => compare(ops::OP_LT, b, a),
+    }
+}
+
+/// The Python list a heap operation mutates.
+///
+/// CPython's Python implementation reads and writes `heap[i]` step by step, so
+/// a user comparison that clears the list makes the next indexed access raise
+/// `IndexError`. Working on a copy would hide that mutation; every access here
+/// goes through the live list instead, with the borrow released before any
+/// user code can run.
+struct HeapList {
+    value: i64,
+}
+
+impl HeapList {
+    fn len(&self) -> usize {
+        value::as_list(self.value).map_or(0, |items| items.len())
+    }
+
+    fn get(&self, index: usize) -> Result<i64, i64> {
+        value::as_list(self.value)
+            .and_then(|items| items.get(index))
+            .copied()
+            .ok_or_else(index_error)
+    }
+
+    fn set(&self, index: usize, item: i64) -> Result<(), i64> {
+        let Some(mut items) = value::list_items_mut(self.value) else {
+            return Err(type_error("heap argument must be a list"));
+        };
+        if index >= items.len() {
+            return Err(index_error());
+        }
+        items[index] = item;
+        gc::write_barrier_edge(self.value, item);
+        Ok(())
+    }
+
+    fn push(&self, item: i64) -> Result<(), i64> {
+        let Some(mut items) = value::list_items_mut(self.value) else {
+            return Err(type_error("heap argument must be a list"));
+        };
+        items.push(item);
+        gc::write_barrier_edge(self.value, item);
+        Ok(())
+    }
+
+    fn pop(&self) -> Result<i64, i64> {
+        let Some(mut items) = value::list_items_mut(self.value) else {
+            return Err(type_error("heap argument must be a list"));
+        };
+        items.pop().ok_or_else(index_error)
+    }
+}
+
+/// Entry-array sift used by the bounded heaps of `nlargest`/`nsmallest`.
+/// These heaps are private copies, so mutation detection is unnecessary.
+fn entry_sift_down(
     entries: &mut [Entry],
     start: usize,
     mut pos: usize,
@@ -95,7 +159,7 @@ fn sift_down(
     Ok(())
 }
 
-fn sift_up(entries: &mut [Entry], pos: usize, kind: HeapKind) -> Result<(), i64> {
+fn entry_sift_up(entries: &mut [Entry], pos: usize, kind: HeapKind) -> Result<(), i64> {
     let end = entries.len();
     let start = pos;
     let new_item = entries[pos];
@@ -111,98 +175,115 @@ fn sift_up(entries: &mut [Entry], pos: usize, kind: HeapKind) -> Result<(), i64>
         child = 2 * pos + 1;
     }
     entries[pos] = new_item;
-    sift_down(entries, start, pos, kind)
+    entry_sift_down(entries, start, pos, kind)
 }
 
-fn heap_push(entries: &mut Vec<Entry>, item: Entry, kind: HeapKind) -> Result<(), i64> {
-    entries.push(item);
-    let pos = entries.len() - 1;
-    sift_down(entries, 0, pos, kind)
-}
-
-fn heap_pop(entries: &mut Vec<Entry>, kind: HeapKind) -> Result<Entry, i64> {
-    let Some(last) = entries.pop() else {
-        return Err(index_error());
-    };
-    if entries.is_empty() {
-        return Ok(last);
+fn entry_heapify(entries: &mut [Entry], kind: HeapKind) -> Result<(), i64> {
+    for pos in (0..entries.len() / 2).rev() {
+        entry_sift_up(entries, pos, kind)?;
     }
-    let result = entries[0];
-    entries[0] = last;
-    sift_up(entries, 0, kind)?;
-    Ok(result)
+    Ok(())
 }
 
-fn heap_replace(entries: &mut [Entry], item: Entry, kind: HeapKind) -> Result<Entry, i64> {
+fn entry_heap_replace(entries: &mut [Entry], item: Entry, kind: HeapKind) -> Result<Entry, i64> {
     if entries.is_empty() {
         return Err(index_error());
     }
     let result = entries[0];
     entries[0] = item;
-    sift_up(entries, 0, kind)?;
+    entry_sift_up(entries, 0, kind)?;
     Ok(result)
 }
 
-fn heap_pushpop(entries: &mut [Entry], item: Entry, kind: HeapKind) -> Result<Entry, i64> {
-    if !entries.is_empty() && heap_less(&entries[0], &item, kind)? {
-        let result = entries[0];
-        entries[0] = item;
-        sift_up(entries, 0, kind)?;
+fn sift_down(heap: &HeapList, start: usize, mut pos: usize, kind: HeapKind) -> Result<(), i64> {
+    let new_item = heap.get(pos)?;
+    while pos > start {
+        let parent_pos = (pos - 1) / 2;
+        let parent = heap.get(parent_pos)?;
+        if order_less(new_item, parent, kind)? {
+            heap.set(pos, parent)?;
+            pos = parent_pos;
+        } else {
+            break;
+        }
+    }
+    heap.set(pos, new_item)
+}
+
+fn sift_up(heap: &HeapList, pos: usize, kind: HeapKind) -> Result<(), i64> {
+    let end = heap.len();
+    let start = pos;
+    let new_item = heap.get(pos)?;
+    let mut pos = pos;
+    let mut child = 2 * pos + 1;
+    while child < end {
+        let right = child + 1;
+        if right < end {
+            let left_item = heap.get(child)?;
+            let right_item = heap.get(right)?;
+            if !order_less(left_item, right_item, kind)? {
+                child = right;
+            }
+        }
+        let moved = heap.get(child)?;
+        heap.set(pos, moved)?;
+        pos = child;
+        child = 2 * pos + 1;
+    }
+    heap.set(pos, new_item)?;
+    sift_down(heap, start, pos, kind)
+}
+
+fn heap_push(heap: &HeapList, item: i64, kind: HeapKind) -> Result<(), i64> {
+    heap.push(item)?;
+    sift_down(heap, 0, heap.len() - 1, kind)
+}
+
+fn heap_pop(heap: &HeapList, kind: HeapKind) -> Result<i64, i64> {
+    let last = heap.pop()?;
+    if heap.len() == 0 {
+        return Ok(last);
+    }
+    let result = heap.get(0)?;
+    heap.set(0, last)?;
+    sift_up(heap, 0, kind)?;
+    Ok(result)
+}
+
+fn heap_replace(heap: &HeapList, item: i64, kind: HeapKind) -> Result<i64, i64> {
+    let result = heap.get(0)?;
+    heap.set(0, item)?;
+    sift_up(heap, 0, kind)?;
+    Ok(result)
+}
+
+fn heap_pushpop(heap: &HeapList, item: i64, kind: HeapKind) -> Result<i64, i64> {
+    if heap.len() > 0 && order_less(heap.get(0)?, item, kind)? {
+        let result = heap.get(0)?;
+        heap.set(0, item)?;
+        sift_up(heap, 0, kind)?;
         Ok(result)
     } else {
         Ok(item)
     }
 }
 
-fn heapify(entries: &mut [Entry], kind: HeapKind) -> Result<(), i64> {
-    for pos in (0..entries.len() / 2).rev() {
-        sift_up(entries, pos, kind)?;
+fn heapify(heap: &HeapList, kind: HeapKind) -> Result<(), i64> {
+    for pos in (0..heap.len() / 2).rev() {
+        sift_up(heap, pos, kind)?;
     }
     Ok(())
-}
-
-/// Copies the list argument into heap entries.
-fn heap_argument(argument: i64) -> Result<Vec<Entry>, i64> {
-    let Some(items) = value::as_list(argument) else {
-        return Err(type_error("heap argument must be a list"));
-    };
-    Ok(items
-        .iter()
-        .map(|&item| Entry {
-            key: item,
-            order: 0,
-            item,
-        })
-        .collect())
-}
-
-/// Writes the entries back into the Python list, publishing new edges.
-fn store(heap_value: i64, entries: &[Entry]) -> i64 {
-    let Some(mut items) = value::list_items_mut(heap_value) else {
-        return type_error("heap argument must be a list");
-    };
-    items.clear();
-    items.extend(entries.iter().map(|entry| entry.item));
-    for entry in entries {
-        gc::write_barrier_edge(heap_value, entry.item);
-    }
-    NONE
 }
 
 fn heap_operation(function: &str, args: &[i64]) -> i64 {
     let Some(&heap_value) = args.first() else {
         return type_error("heap argument must be a list");
     };
+    if value::as_list(heap_value).is_none() {
+        return type_error("heap argument must be a list");
+    }
     let item = args.get(1).copied().unwrap_or(NONE);
-    let mut entries = match heap_argument(heap_value) {
-        Ok(entries) => entries,
-        Err(error) => return error,
-    };
-    let entry = Entry {
-        key: item,
-        order: 0,
-        item,
-    };
+    let heap = HeapList { value: heap_value };
     // Python 3.14 adds the max-heap spellings: `heappush_max` and friends are
     // the ordinary operations on a max-heap (`HeapKind::Max`), while
     // `heapify_max`/`heappop_max` keep their single-argument shape.
@@ -212,27 +293,29 @@ fn heap_operation(function: &str, args: &[i64]) -> i64 {
         HeapKind::Min
     };
     let base = function.strip_suffix("_max").unwrap_or(function);
-    let result = match base {
-        "heappush" => heap_push(&mut entries, entry, kind).map(|()| NONE),
-        "heappop" => heap_pop(&mut entries, kind).map(|entry| entry.item),
-        "heapify" => heapify(&mut entries, kind).map(|()| NONE),
-        "heappushpop" => heap_pushpop(&mut entries, entry, kind).map(|entry| entry.item),
-        "heapreplace" => heap_replace(&mut entries, entry, kind).map(|entry| entry.item),
-        _ => Err(type_error(&format!(
-            "module 'heapq' has no attribute '{function}'"
-        ))),
-    };
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => return error,
-    };
-    // `heappop`/`heappushpop`/`heapreplace` also mutate the list; `heapify`
-    // rewrites it. `heappush` wrote `entries` through `heap_push`.
-    let stored = store(heap_value, &entries);
-    if exc::pending() {
-        return stored;
+    match base {
+        "heappush" => match heap_push(&heap, item, kind) {
+            Ok(()) => NONE,
+            Err(error) => error,
+        },
+        "heappop" => match heap_pop(&heap, kind) {
+            Ok(item) => item,
+            Err(error) => error,
+        },
+        "heapify" => match heapify(&heap, kind) {
+            Ok(()) => NONE,
+            Err(error) => error,
+        },
+        "heappushpop" => match heap_pushpop(&heap, item, kind) {
+            Ok(item) => item,
+            Err(error) => error,
+        },
+        "heapreplace" => match heap_replace(&heap, item, kind) {
+            Ok(item) => item,
+            Err(error) => error,
+        },
+        _ => type_error(&format!("module 'heapq' has no attribute '{function}'")),
     }
-    result
 }
 
 /// Validates the optional `key` argument.
@@ -400,7 +483,7 @@ fn nlargest_nsmallest(args: &[i64], largest: bool) -> i64 {
     };
     if n < entries.len() {
         let mut bounded = entries[..n].to_vec();
-        if let Err(error) = heapify(&mut bounded, kind) {
+        if let Err(error) = entry_heapify(&mut bounded, kind) {
             return error;
         }
         for &candidate in &entries[n..] {
@@ -409,7 +492,7 @@ fn nlargest_nsmallest(args: &[i64], largest: bool) -> i64 {
                 Err(error) => return error,
             };
             if replace {
-                if let Err(error) = heap_replace(&mut bounded, candidate, kind) {
+                if let Err(error) = entry_heap_replace(&mut bounded, candidate, kind) {
                     return error;
                 }
             }
@@ -470,9 +553,19 @@ fn merge(args: &[i64], key: i64, reverse: bool) -> i64 {
                 best = Some(index);
                 continue;
             };
-            let keys = value::as_list(keys_list).unwrap_or_default();
-            let left = keys.get(positions[index]).copied().unwrap_or(NONE);
-            let right = keys.get(positions[current]).copied().unwrap_or(NONE);
+            // Each source has its own key list; read the candidate from this
+            // source and the incumbent from `current`'s list. Mixing the two
+            // lists compared an element against the `None` fallback whenever
+            // the incumbent's position was past the candidate's length.
+            let left = value::as_list(keys_list)
+                .and_then(|keys| keys.get(positions[index]))
+                .copied()
+                .unwrap_or(NONE);
+            let current_keys = value::as_list(sources[current].1).unwrap_or_default();
+            let right = current_keys
+                .get(positions[current])
+                .copied()
+                .unwrap_or(NONE);
             let less = if reverse {
                 compare(ops::OP_LT, right, left)
             } else {

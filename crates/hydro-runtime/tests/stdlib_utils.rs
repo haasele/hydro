@@ -163,8 +163,13 @@ fn random_module_seed_accepts_float_and_none() {
     assert_no_error();
     assert!((0..10).contains(&value));
 
+    // CPython seeds from `str`/`bytes` too; reseeding replays the stream.
     module("random", "seed", &[text("no")]);
-    expect_error(TYPE_ERROR);
+    assert_no_error();
+    let from_text = raw(module("random", "randrange", &[int(100)]));
+    module("random", "seed", &[text("no")]);
+    assert_no_error();
+    assert_eq!(raw(module("random", "randrange", &[int(100)])), from_text);
 }
 
 #[test]
@@ -397,8 +402,9 @@ fn random_object_seed_and_independent_states() {
     // Constructor and method validation.
     assert_eq!(hydro_truthy(module("random", "Random", &[])), 1);
     assert_no_error();
-    module("random", "Random", &[text("bad")]);
-    expect_error(TYPE_ERROR);
+    // A str seed is accepted (CPython seeds from `str`/`bytes`).
+    assert_eq!(hydro_truthy(module("random", "Random", &[text("bad")])), 1);
+    assert_no_error();
     method(rng, "randint", &[int(1)]);
     expect_error(TYPE_ERROR);
     method(rng, "bogus", &[]);

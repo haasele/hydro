@@ -477,6 +477,100 @@ fn io_binary_classes_are_real_and_isinstance_follows_stream_state() {
 }
 
 #[test]
+fn buffered_random_bytesio_round_trips_binary_data() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let class = get("io", "BufferedRandom");
+    assert!(value::as_class(class).is_some());
+    assert_eq!(class, get("_io", "BufferedRandom"));
+    let raw = call("io", "BytesIO", &[]);
+    let file = call_kw(
+        "io",
+        "BufferedRandom",
+        &[raw],
+        &[("buffer_size", int(16))],
+    );
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(value::type_class(file), class);
+    assert_eq!(value::type_name_of(file), "BufferedRandom");
+    assert_eq!(crate::builtins::isinstance(file, class), TRUE);
+    assert_eq!(
+        crate::builtins::isinstance(file, get("io", "BufferedIOBase")),
+        TRUE
+    );
+    assert_eq!(
+        crate::builtins::isinstance(file, get("io", "BytesIO")),
+        FALSE
+    );
+    assert_eq!(
+        as_int(method(file, "write", &[value::bytes_new(b"abc".to_vec())])),
+        3
+    );
+    assert_eq!(as_int(method(file, "tell", &[])), 3);
+    assert_eq!(as_int(method(file, "seek", &[int(0)])), 0);
+    assert_eq!(
+        value::as_bytes(method(file, "read", &[])),
+        Some(&b"abc"[..])
+    );
+    method(file, "seek", &[int(0)]);
+    assert_eq!(
+        value::as_bytes(method(file, "readline", &[])),
+        Some(&b"abc"[..])
+    );
+    // `truncate()` defaults to the current position and never extends.
+    method(file, "seek", &[int(1)]);
+    assert_eq!(as_int(method(file, "truncate", &[])), 1);
+    assert_eq!(as_int(method(file, "tell", &[])), 1);
+    method(file, "seek", &[int(0)]);
+    assert_eq!(value::as_bytes(method(file, "read", &[])), Some(&b"a"[..]));
+    method(file, "flush", &[]);
+    method(file, "close", &[]);
+    assert_eq!(attribute(file, "closed"), TRUE);
+    assert_eq!(attribute(raw, "closed"), TRUE);
+}
+
+#[test]
+fn buffered_random_wraps_a_read_write_file_object() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let dir = temp_root("io-buffered-random");
+    let path = dir.join("rw.bin");
+    std::fs::write(&path, b"abcdef").unwrap();
+    let name = path.to_string_lossy().into_owned();
+
+    let raw = call("io", "open", &[string(&name), string("r+b")]);
+    assert!(!exc::pending(), "{}", message());
+    let file = call("io", "BufferedRandom", &[raw]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(value::type_name_of(file), "BufferedRandom");
+    assert_eq!(value::type_class(file), get("io", "BufferedRandom"));
+    assert_eq!(
+        value::as_file(file).expect("file value").class(),
+        value::FileClass::BufferedRandom
+    );
+    assert_eq!(
+        as_int(method(file, "write", &[value::bytes_new(b"XY".to_vec())])),
+        2
+    );
+    method(file, "seek", &[int(0)]);
+    assert_eq!(
+        value::as_bytes(method(file, "read", &[])),
+        Some(&b"XYcdef"[..])
+    );
+    // Both views share the body, so closing one closes the other.
+    method(file, "close", &[]);
+    assert_eq!(attribute(raw, "closed"), TRUE);
+
+    // A one-way stream cannot back a reader/writer pair.
+    exc::init();
+    let raw = call("io", "open", &[string(&name), string("rb")]);
+    assert_eq!(call("io", "BufferedRandom", &[raw]), NONE);
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    assert_eq!(message(), "underlying stream is not writable");
+    method(raw, "close", &[]);
+}
+
+#[test]
 fn io_open_keyword_binding_places_encoding_after_buffering() {
     exc::init();
     let root = temp_root("io-keywords");

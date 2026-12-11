@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_FUNCTIONS: [FunctionSpec; 102] = [
+pub(crate) static OS_FUNCTIONS: [FunctionSpec; 105] = [
         f("getpid", 0, 0, Type::Int),
         f("getppid", 0, 0, Type::Int),
         f("cpu_count", 0, 0, Type::Int),
@@ -167,6 +167,16 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 102] = [
         f("geteuid", 0, 0, Type::Int),
         f("getgid", 0, 0, Type::Int),
         f("getegid", 0, 0, Type::Int),
+        // `os.times()`: the process, children and elapsed times as a
+        // `times_result` struct sequence.
+        f("times", 0, 0, Type::Any),
+        // The shared struct-sequence replacement hook (`copy.replace`). It
+        // receives the instance positionally and the field names as keywords.
+        kw_dynamic("structseq.__replace__", 1, 1, Type::Any, &[]),
+        // `times_result(sequence)` / `times_result(user, system,
+        // children_user, children_system, elapsed)`: the receiver plus either
+        // one sequence or the five values.
+        f("times_result.__init__", 1, 6, Type::Any),
         // `abort()`: terminate the process immediately.
         f("abort", 0, 0, Type::None),
         // `getenvb(name, default=None)`: a raw-bytes environment lookup.
@@ -298,7 +308,7 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 102] = [
         ),
 ];
 
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 52] = [
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 53] = [
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
@@ -358,6 +368,8 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 52] = [
         // The `os.stat` result type and the `dir_fd`/fd/`follow_symlinks`
         // support sets CPython derives from `os.supports_*`.
         c("stat_result", Type::Any),
+        // `os.times()` returns the five-field `times_result` struct sequence.
+        c("times_result", Type::Any),
         c("statvfs_result", Type::Any),
         c("supports_dir_fd", Type::Set),
         c("supports_fd", Type::Set),
@@ -392,6 +404,18 @@ mod tests {
         assert!(
             listdir.dynamic_keywords,
             "listdir(path=...) is accepted by CPython's Python wrapper"
+        );
+    }
+
+    #[test]
+    fn os_times_and_times_result_specs_are_registered() {
+        let times = function("os", "times").expect("os.times");
+        assert_eq!((times.min_args, times.max_args), (0, 0));
+        assert_eq!(times.ret, Type::Any);
+        assert!(times.params.is_empty(), "times() is positional-only");
+        assert_eq!(
+            constant("os", "times_result").expect("os.times_result").ty,
+            Type::Any
         );
     }
 }

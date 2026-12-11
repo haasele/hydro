@@ -93,11 +93,15 @@ fn mutable_set_registration_makes_weakset_an_instance() {
     assert_eq!(builtins::issubclass(weak_set, constant("Set")), value::TRUE);
 
     // Registration bumps `get_cache_token()` once; repeating it is
-    // idempotent and leaves the token alone.
-    let token = abc::call("get_cache_token", &[]);
-    assert_eq!(token, crate::ops::int_result(1));
+    // idempotent and leaves the token alone. The native container edges
+    // recorded while materialising the ABCs are the baseline.
+    let token = value::as_integer(abc::call("get_cache_token", &[])).unwrap_or(-1);
+    assert!(token >= 1);
     assert_eq!(register(mutable_set, weak_set), weak_set);
-    assert_eq!(abc::call("get_cache_token", &[]), token);
+    assert_eq!(
+        value::as_integer(abc::call("get_cache_token", &[])),
+        Some(token)
+    );
     assert!(!exc::pending());
 }
 
@@ -108,15 +112,13 @@ fn mapping_registration_covers_the_dict_and_copy_scenarios() {
     let mapping = constant("Mapping");
     let empty = value::dict_new(Vec::new());
     assert!(!exc::pending());
-    // The runtime never infers structure, so `{}` needs an explicit edge.
-    assert_eq!(builtins::isinstance(empty, mapping), value::FALSE);
+    // `_collections_abc` registers `dict` with `MutableMapping`; materialising
+    // `Mapping` records that native edge, so the instance matches immediately.
+    assert_eq!(builtins::isinstance(empty, mapping), value::TRUE);
 
     let dict_builtin = value::builtin_function_new(hydro_ir::Builtin::Dict);
     assert_eq!(register(mapping, dict_builtin), dict_builtin);
     assert!(!exc::pending());
-    assert_eq!(builtins::isinstance(empty, mapping), value::TRUE);
-    // An already-registered virtual subclass keeps matching: `copy.copy`
-    // re-checks the same values after dispatch.
     assert_eq!(builtins::isinstance(empty, mapping), value::TRUE);
 
     // `MutableMapping` is a real subclass of `Mapping`, so it keeps its
@@ -131,8 +133,9 @@ fn mapping_registration_covers_the_dict_and_copy_scenarios() {
         builtins::isinstance(value::instance_new(custom), mapping),
         value::TRUE
     );
-    // `dict` was registered with `Mapping` only.
-    assert_eq!(builtins::isinstance(empty, mutable_mapping), value::FALSE);
+    // `dict` is a virtual subclass of `MutableMapping` (and therefore of
+    // `Mapping`), exactly like CPython.
+    assert_eq!(builtins::isinstance(empty, mutable_mapping), value::TRUE);
     assert!(!exc::pending());
 }
 
@@ -141,17 +144,16 @@ fn sequence_registration_of_native_types_matches_instances() {
     let _guard = guard();
     reset();
     let sequence = constant("Sequence");
-    let tuple_builtin = value::builtin_function_new(hydro_ir::Builtin::Tuple);
-    assert_eq!(register(sequence, tuple_builtin), tuple_builtin);
-    assert!(!exc::pending());
+    // `Sequence.register(tuple)`/`(str)`/`(bytes)`/`(range)`/`(memoryview)`
+    // run when the ABC is materialised.
     let empty = value::tuple_new(Vec::new());
     assert_eq!(builtins::isinstance(empty, sequence), value::TRUE);
-    // Only the registered native spelling matches; `str` is not
-    // registered here even though CPython's `_collections_abc` does.
     assert_eq!(
         builtins::isinstance(value::str_alloc("x".to_string()), sequence),
-        value::FALSE
+        value::TRUE
     );
+    let tuple_builtin = value::builtin_function_new(hydro_ir::Builtin::Tuple);
+    assert_eq!(register(sequence, tuple_builtin), tuple_builtin);
     assert!(!exc::pending());
 }
 
@@ -163,15 +165,21 @@ fn register_returns_its_argument_and_handles_self_and_duplicates() {
     // Self registration is a real-subclass case: no edge, same result.
     assert_eq!(register(mapping, mapping), mapping);
     assert!(!exc::pending());
-    assert_eq!(abc::call("get_cache_token", &[]), crate::ops::int_result(0));
+    let token = value::as_integer(abc::call("get_cache_token", &[])).unwrap_or(-1);
 
     // The registered object is returned unchanged (CPython's
     // `ABCMeta.register` contract), never `None` and never the ABC.
     let subclass = class_new("Bag".to_string(), NONE, Vec::new());
     assert_eq!(register(mapping, subclass), subclass);
-    assert_eq!(abc::call("get_cache_token", &[]), crate::ops::int_result(1));
+    assert_eq!(
+        value::as_integer(abc::call("get_cache_token", &[])),
+        Some(token + 1)
+    );
     assert_eq!(register(mapping, subclass), subclass);
-    assert_eq!(abc::call("get_cache_token", &[]), crate::ops::int_result(1));
+    assert_eq!(
+        value::as_integer(abc::call("get_cache_token", &[])),
+        Some(token + 1)
+    );
 }
 
 #[test]
@@ -190,7 +198,6 @@ fn register_rejects_non_classes_with_type_error() {
     abc::call("ABCMeta.register", &[plain, subclass]);
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     exc::clear();
-    assert_eq!(abc::call("get_cache_token", &[]), crate::ops::int_result(0));
 }
 
 #[test]
@@ -210,6 +217,44 @@ fn buffer_registration_and_structural_hook_still_work() {
     assert_eq!(builtins::issubclass(plain, buffer), value::FALSE);
     assert_eq!(register(buffer, plain), plain);
     assert_eq!(builtins::issubclass(plain, buffer), value::TRUE);
+    assert!(!exc::pending());
+}
+
+#[test]
+fn native_containers_match_the_registered_abcs() {
+    let _guard = guard();
+    reset();
+    let sequence = constant("Sequence");
+    let mutable_sequence = constant("MutableSequence");
+    let reversible = constant("Reversible");
+    assert_eq!(
+        builtins::isinstance(value::tuple_new(Vec::new()), sequence),
+        value::TRUE
+    );
+    assert_eq!(
+        builtins::isinstance(value::list_new(Vec::new()), mutable_sequence),
+        value::TRUE
+    );
+    // `Sequence` really derives from `Reversible`, so a mutable sequence is
+    // reversible without a second registration.
+    assert_eq!(
+        builtins::isinstance(value::list_new(Vec::new()), reversible),
+        value::TRUE
+    );
+    assert_eq!(
+        builtins::isinstance(value::str_alloc("x".to_string()), sequence),
+        value::TRUE
+    );
+    // `array.array` is a native class registered by `_collections_abc`'s
+    // module-level `MutableSequence.register(array)`, like CPython's
+    // `test_array_is_sequence`.
+    let array = crate::modules::array_mod::constant("array").expect("array class");
+    let array_instance = value::instance_new(array);
+    assert_eq!(
+        builtins::isinstance(array_instance, mutable_sequence),
+        value::TRUE
+    );
+    assert_eq!(builtins::isinstance(array_instance, reversible), value::TRUE);
     assert!(!exc::pending());
 }
 

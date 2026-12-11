@@ -2145,6 +2145,32 @@ pub(crate) fn raise_with_message(tag: u32, message: &str) -> i64 {
     raise_with_message_cause(tag, message, args, Vec::new(), Vec::new(), None, false)
 }
 
+/// Raises `KeyError` with `key` as its single positional argument.
+///
+/// CPython's mapping lookups raise with the original key object
+/// (`PyErr_SetObject(PyExc_KeyError, key)`), so `e.args == (key,)` and both
+/// `str(e)` and `repr(e)` render the key's representation. Raising the
+/// pre-rendered repr as text instead would store the string (`e.args ==
+/// ("(1,)",)`) and lose the object.
+pub(crate) fn raise_key_error(key: i64) -> i64 {
+    // Both renderings allocate, so root the key before either one; the
+    // exception payload then keeps it alive through `arg_values`.
+    let start = crate::heap::root_values(&[key]);
+    let message = value::repr(key);
+    let text = value::to_string(key);
+    let exception = raise_with_message_cause(
+        KEY_ERROR,
+        &message,
+        vec![text],
+        vec![message.clone()],
+        vec![key],
+        None,
+        false,
+    );
+    crate::heap::release_roots(start);
+    exception
+}
+
 /// Raises an OSError-family exception with a preformatted message and
 /// structured errno/strerror/filename members, selecting CPython's
 /// subclass for `errno`.
@@ -5619,6 +5645,30 @@ mod tests {
 
         // `OSError`-family construction is not routed here; the tag-only
         // payload still renders consistently.
+        init();
+    }
+
+    #[test]
+    fn runtime_key_error_keeps_the_key_object() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        init();
+        crate::heap::reset();
+        // `d[(1,)]`: the KeyError carries the tuple itself, so `e.args` is
+        // `((1,),)` and `str(e)` is the tuple's repr instead of the text
+        // `"(1,)"`.
+        let one = value::encode_int(1).expect("representable");
+        let key = value::tuple_new(vec![one]);
+        assert_eq!(raise_key_error(key), NONE);
+        assert!(pending());
+        assert_eq!(pending_tag(), KEY_ERROR as i64);
+        let exception = pending_value();
+        let data = value::exception_data(exception).expect("exception object");
+        assert_eq!(data.msg, "(1,)");
+        assert_eq!(data.arg_values, vec![key]);
+        assert_eq!(data.arg_reprs, vec!["(1,)".to_string()]);
+        assert_eq!(args_text(exception), vec!["(1,)".to_string()]);
+        assert_eq!(value::to_string(exception), "(1,)");
+        assert_eq!(exception_repr(data), "KeyError((1,))");
         init();
     }
 

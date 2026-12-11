@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use crate::exc::{self, INDEX_ERROR, KEY_ERROR, TYPE_ERROR, VALUE_ERROR};
+use crate::exc::{self, INDEX_ERROR, TYPE_ERROR, VALUE_ERROR};
 use crate::value::{self, Num, NONE};
 
 // Literals
@@ -90,21 +90,72 @@ pub(crate) fn set_from(iterable: i64) -> i64 {
         return NONE;
     }
     let result = value::set_new(Vec::new());
+    // The result lives in a Rust local while the loop runs, so the collector
+    // cannot see it; root it (and every element before it is hashed).
+    let result_root = crate::heap::root_values(&[result]);
+    let mut index: HashMap<u64, Vec<u32>> = HashMap::new();
     loop {
         let mut item = NONE;
         let status = crate::iter::iter_next(iterator, &mut item);
         if exc::pending() {
+            crate::heap::release_roots(result_root);
             return NONE;
         }
         if status == 0 {
             break;
         }
         if unhashable_name(item).is_some() {
+            crate::heap::release_roots(result_root);
             return type_error(set_element_unhashable_message(item));
         }
-        insert_set_item(result, item);
+        // `key_hash`/`equals` may allocate or run a user `__hash__`/`__eq__`,
+        // which can collect; keep the item reachable for that window.
+        let item_root = crate::heap::root_values(&[item]);
+        let ok = set_insert_indexed(result, &mut index, item);
+        crate::heap::release_roots(item_root);
+        if !ok {
+            crate::heap::release_roots(result_root);
+            return NONE;
+        }
     }
+    crate::heap::release_roots(result_root);
     result
+}
+
+/// Appends `item` to a freshly built `set` unless an equal element was already
+/// appended, using a hash index over the positions appended so far.
+///
+/// The caller roots `item` before the call, because `key_hash`/`equals` may
+/// allocate or raise. Returns `false` when they raised a pending exception.
+/// `index` must describe only elements this builder appended to `set`, so the
+/// recorded positions match the set's first-occurrence order.
+fn set_insert_indexed(set: i64, index: &mut HashMap<u64, Vec<u32>>, item: i64) -> bool {
+    let hash = key_hash(item);
+    if exc::pending() {
+        return false;
+    }
+    if let Some(bucket) = index.get(&hash) {
+        let items = value::as_set(set).unwrap_or(&[]);
+        for &position in bucket {
+            if equals(items[position as usize], item) {
+                return true;
+            }
+            if exc::pending() {
+                return false;
+            }
+        }
+    }
+    if exc::pending() {
+        return false;
+    }
+    if let Some(mut items) = value::set_items_mut(set) {
+        let position = items.len() as u32;
+        items.push(item);
+        crate::heap::write_barrier_edge(set, item);
+        drop(items);
+        index.entry(hash).or_default().push(position);
+    }
+    true
 }
 
 /// Returns the pending-exception value for the first unhashable element.
@@ -122,10 +173,22 @@ fn build_set(items: Vec<i64>) -> i64 {
     if let Some(err) = hashability_error(&items) {
         return err;
     }
+    // Both the result and the candidate items live in Rust locals the
+    // collector cannot scan; root the candidates before allocating the result
+    // because hashing/equality may collect.
+    let items_root = crate::heap::root_values(&items);
     let result = value::set_new(Vec::new());
+    let result_root = crate::heap::root_values(&[result]);
+    let mut index: HashMap<u64, Vec<u32>> = HashMap::new();
     for item in items {
-        insert_set_item(result, item);
+        if !set_insert_indexed(result, &mut index, item) {
+            crate::heap::release_roots(result_root);
+            crate::heap::release_roots(items_root);
+            return NONE;
+        }
     }
+    crate::heap::release_roots(result_root);
+    crate::heap::release_roots(items_root);
     result
 }
 
@@ -165,8 +228,23 @@ pub(crate) fn insert_set_item(set: i64, item: i64) {
 }
 
 /// First position of `target` under Python equality.
+///
+/// A mutable `set` operand is converted to the equal `frozenset` form first,
+/// matching CPython's set lookups (`__contains__`, `discard`, `remove`), which
+/// freeze the operand before hashing it.
 pub(crate) fn set_find(items: &[i64], target: i64) -> Option<usize> {
-    items.iter().position(|&item| equals(item, target))
+    if !value::is_plain_set(target) {
+        return items.iter().position(|&item| equals(item, target));
+    }
+    // The conversion allocates, so keep the operand and its frozen form
+    // reachable while `equals` may allocate through a user `__eq__`.
+    let start = crate::heap::root_values(&[target]);
+    let frozen = value::frozenset_from_set(target);
+    let start_frozen = crate::heap::root_values(&[frozen]);
+    let found = items.iter().position(|&item| equals(item, frozen));
+    crate::heap::release_roots(start_frozen);
+    crate::heap::release_roots(start);
+    found
 }
 
 /// Membership under Python equality.
@@ -379,6 +457,11 @@ pub(crate) fn unpack_star(value: i64, before: usize, after: usize) -> i64 {
 pub(crate) struct DictData {
     entries: Vec<(i64, i64)>,
     index: HashMap<u64, Vec<u32>>,
+    /// Bumped whenever the set of keys changes (a new key is appended, a pair
+    /// is removed, or a non-empty dict is cleared). Value overwrites leave it
+    /// untouched, so a dict iterator can tell a safe overwrite from a key
+    /// insertion/removal (CPython's `dictionary changed keys` check).
+    epoch: u64,
 }
 
 impl DictData {
@@ -389,6 +472,7 @@ impl DictData {
         let mut data = DictData {
             entries: Vec::with_capacity(entries.len()),
             index: HashMap::with_capacity(entries.len()),
+            epoch: 0,
         };
         for (key, value) in entries {
             data.set(key, value);
@@ -431,6 +515,7 @@ impl DictData {
 
     /// Appends `key` (known to be absent) and indexes its position.
     fn push_entry(&mut self, hash: u64, key: i64, value: i64) {
+        self.epoch = self.epoch.wrapping_add(1);
         let position = self.entries.len() as u32;
         self.entries.push((key, value));
         self.index.entry(hash).or_default().push(position);
@@ -441,12 +526,16 @@ impl DictData {
     pub(crate) fn remove(&mut self, key: i64) -> Option<(i64, i64)> {
         let position = self.find(key)?;
         let pair = self.entries.remove(position);
+        self.epoch = self.epoch.wrapping_add(1);
         self.reindex();
         Some(pair)
     }
 
     /// Drops every entry and clears the index.
     pub(crate) fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         self.entries.clear();
         self.index.clear();
     }
@@ -460,6 +549,11 @@ impl DictData {
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Monotonic counter of key-set changes (see the private `epoch` field).
+    pub(crate) fn key_epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -738,6 +832,25 @@ pub(crate) fn dict_key_unhashable_message(key: i64) -> String {
     format!("cannot use '{outer}' as a dict key (unhashable type: '{inner}')")
 }
 
+/// Why `item` cannot be a set *lookup* operand (`in`, `discard`, `remove`), if
+/// it cannot.
+///
+/// Unlike insertion and hashing, CPython converts a mutable `set` operand to a
+/// `frozenset` before a membership lookup (`set_contains_key`, `set_discard`,
+/// `set_remove`), so `set() in {1}` answers `False` and `{1}.discard(set())`
+/// succeeds even though `hash(set())` raises. `set.add` keeps rejecting a
+/// mutable set. Every other unhashable value reports CPython 3.14's contextual
+/// `TypeError`.
+pub(crate) fn set_lookup_error(item: i64) -> Option<i64> {
+    if value::is_plain_set(item) {
+        // A mutable set only participates as the immutable form; equality
+        // already compares set and frozenset contents alike.
+        return None;
+    }
+    unhashable_name(item)
+        .map(|_| exc::raise_with_message(TYPE_ERROR, &set_element_unhashable_message(item)))
+}
+
 /// Number of entries a live `dict` view observes.
 pub(crate) fn dict_view_len(view: &value::DictViewState) -> usize {
     value::as_dict(view.dict).map_or(0, |pairs| pairs.len())
@@ -907,6 +1020,38 @@ pub(crate) fn set_inclusion(a: i64, b: i64, ordering: SetOrdering) -> Option<boo
 /// plain vectors used by `defaultdict`).
 pub(crate) fn dict_find<P: PairLookup + ?Sized>(pairs: &P, key: i64) -> Option<usize> {
     pairs.find_pair(key)
+}
+
+/// Number of entries a dict-like iteration target currently holds.
+///
+/// `dict`, `collections.defaultdict` and a live dict view qualify; everything
+/// else returns `None`. Used by dict iterators to detect a size change made
+/// during iteration.
+pub(crate) fn dict_like_len(v: i64) -> Option<usize> {
+    if let Some(pairs) = value::as_dict(v) {
+        Some(pairs.len())
+    } else if let Some((pairs, _)) = value::as_defaultdict(v) {
+        Some(pairs.len())
+    } else if let Some(view) = value::as_dict_view(v) {
+        value::as_dict(view.dict).map(|pairs| pairs.len())
+    } else {
+        None
+    }
+}
+
+/// Key-set change counter of a dict-like iteration target.
+///
+/// A dict answers its own [`DictData::key_epoch`]; a dict view answers the
+/// epoch of the dict it projects. `defaultdict` and non-dicts are not tracked
+/// and return `None`.
+pub(crate) fn dict_like_epoch(v: i64) -> Option<u64> {
+    if let Some(data) = value::as_dict_data(v) {
+        Some(data.key_epoch())
+    } else if let Some(view) = value::as_dict_view(v) {
+        value::as_dict_data(view.dict).map(|data| data.key_epoch())
+    } else {
+        None
+    }
 }
 
 /// Inserts or overwrites `key` while preserving its first insertion position
@@ -1144,8 +1289,9 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
         }
         return match dict.find(index) {
             Some(position) => dict.entries()[position].1,
-            // Python's `KeyError` message is the repr of the missing key.
-            None => exc::raise_with_message(KEY_ERROR, &value::repr(index)),
+            // CPython raises the key itself, so `e.args == (key,)` and the
+            // message is its repr.
+            None => exc::raise_key_error(index),
         };
     }
     if value::as_instance(obj).is_some() {
@@ -1369,10 +1515,11 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
         }
         return match dict.remove(index) {
             Some(_) => NONE,
-            // Python's `KeyError` message is the repr of the missing key.
+            // The guard must be released before the exception allocates; the
+            // KeyError keeps the key object itself, not its rendered repr.
             None => {
                 drop(dict);
-                exc::raise_with_message(KEY_ERROR, &value::repr(index))
+                exc::raise_key_error(index)
             }
         };
     }
@@ -2362,11 +2509,14 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
                 .iter()
                 .all(|x| ys.iter().any(|y| equals_depth(*x, *y, depth + 1)));
     }
-    if let (Some(xs), Some(ys)) = (value::as_dict(a), value::as_dict(b)) {
+    // Plain dicts carry a hash index: compare through it so equality of two
+    // large dicts is O(n), not one linear scan per key. `as_dict_data` is the
+    // same condition as `as_dict` (a borrowed slice from that payload).
+    if let (Some(xs), Some(ys)) = (value::as_dict_data(a), value::as_dict_data(b)) {
         return xs.len() == ys.len()
-            && xs.iter().all(|(key, val)| {
-                dict_find(ys, *key)
-                    .map(|pos| equals_depth(*val, ys[pos].1, depth + 1))
+            && xs.entries().iter().all(|(key, val)| {
+                ys.find(*key)
+                    .map(|pos| equals_depth(*val, ys.entries()[pos].1, depth + 1))
                     .unwrap_or(false)
             });
     }
@@ -2415,6 +2565,7 @@ fn int_float_eq(i: i64, f: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exc::KEY_ERROR;
     use crate::value::encode_int;
 
     fn int(n: i64) -> i64 {
@@ -2538,6 +2689,39 @@ mod tests {
             value::to_string(exc::pending_value()),
             "cannot use 'list' as a dict key (unhashable type: 'list')"
         );
+    }
+
+    #[test]
+    fn dict_key_error_args_keep_the_key_object() {
+        exc::init();
+        let d = dict_new(0, std::ptr::null(), std::ptr::null());
+        // The message stays the key's repr, but `args[0]` is the key itself.
+        let key = tuple(&[int(1)]);
+        let start = crate::heap::root_values(&[key]);
+        assert_eq!(subscript(d, key), NONE);
+        assert_eq!(exc::pending_tag(), KEY_ERROR as i64);
+        let exception = exc::pending_value();
+        assert_eq!(value::to_string(exception), "(1,)");
+        let args = value::as_tuple(exc::exception_attr(exception, "args").expect("args"))
+            .expect("args tuple");
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0], key);
+        exc::clear();
+
+        // The same rule holds for `del d[key]`.
+        let keys = [string("a")];
+        let values = [int(1)];
+        let filled = dict_new(1, keys.as_ptr(), values.as_ptr());
+        assert_eq!(delete_subscript(filled, key), NONE);
+        assert_eq!(exc::pending_tag(), KEY_ERROR as i64);
+        let exception = exc::pending_value();
+        assert_eq!(value::to_string(exception), "(1,)");
+        let args = value::as_tuple(exc::exception_attr(exception, "args").expect("args"))
+            .expect("args tuple");
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0], key);
+        crate::heap::release_roots(start);
+        exc::clear();
     }
 
     #[test]
@@ -3060,6 +3244,75 @@ mod tests {
     }
 
     #[test]
+    fn set_from_keeps_first_occurrence_order_and_length() {
+        exc::init();
+        // Repeated elements keep the position of their first occurrence.
+        let repeated = list(&[int(4), int(2), int(4), int(7), int(2), int(4)]);
+        let from_list = set_from(repeated);
+        assert_eq!(
+            value::as_set(from_list),
+            Some(&[int(4), int(2), int(7)][..])
+        );
+
+        // A range yields every distinct element once, in range order.
+        let from_range = set_from(value::range_new(5, 12, 3));
+        assert_eq!(
+            value::as_set(from_range),
+            Some(&[int(5), int(8), int(11)][..])
+        );
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn set_constructor_handles_thousands_of_elements() {
+        exc::init();
+        // 5000 candidate items with repeats collapsing to 2000. The indexed
+        // builder keeps this near-linear (a linear scan per insert would not
+        // finish in a reasonable time).
+        let items: Vec<i64> = (0..5000i64).map(|i| int(i % 2000)).collect();
+        let built = set_new(items.len(), items.as_ptr());
+        let set_items = value::as_set(built).expect("set");
+        assert_eq!(set_items.len(), 2000);
+        assert_eq!(set_items[0], int(0));
+        assert_eq!(set_items[1], int(1));
+        assert_eq!(set_items[1999], int(1999));
+
+        // `set(range(5000))` keeps all 5000 distinct elements.
+        let from_range = set_from(value::range_new(0, 5000, 1));
+        assert_eq!(
+            value::as_set(from_range).map(|items| items.len()),
+            Some(5000)
+        );
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn set_constructor_collapses_equal_values_in_a_hash_bucket() {
+        exc::init();
+        // `1 == True` and `key_hash(1) == key_hash(True)`: the indexed builder
+        // must still consult `equals` inside the bucket.
+        let with_true = [int(1), value::bool_value(true)];
+        let built = set_new(with_true.len(), with_true.as_ptr());
+        assert_eq!(value::as_set(built), Some(&[int(1)][..]));
+
+        // `1 == 1.0` shares the numeric hash bucket as well.
+        let with_float = [int(1), value::float_new(1.0)];
+        let built = set_new(with_float.len(), with_float.as_ptr());
+        assert_eq!(value::as_set(built), Some(&[int(1)][..]));
+
+        // Distinct values that merely collide keep both elements.
+        let distinct = [
+            int(1),
+            int(2),
+            value::float_new(1.0),
+            value::bool_value(true),
+        ];
+        let built = set_new(distinct.len(), distinct.as_ptr());
+        assert_eq!(value::as_set(built), Some(&[int(1), int(2)][..]));
+        assert!(!exc::pending());
+    }
+
+    #[test]
     fn set_equality_is_order_insensitive() {
         exc::init();
         let a = set_from(list(&[int(1), int(2), int(3)]));
@@ -3073,6 +3326,55 @@ mod tests {
         let with_true = set_from(list(&[value::TRUE]));
         let with_one = set_from(list(&[int(1)]));
         assert!(equals(with_true, with_one));
+    }
+
+    #[test]
+    fn set_find_freezes_mutable_set_operands() {
+        exc::init();
+        // A set holding a frozenset member: a mutable set with the same
+        // elements is a valid lookup operand (`set(range(3)) in {frozenset(...)}`).
+        let frozen = value::frozenset_new(vec![int(1), int(2)]);
+        let start = crate::heap::root_values(&[frozen]);
+        let items = [frozen];
+        let probe = value::set_new(vec![int(2), int(1)]);
+        let start_probe = crate::heap::root_values(&[probe]);
+        assert_eq!(set_find(&items, probe), Some(0));
+        assert!(set_contains(&items, probe));
+
+        let missing = value::set_new(vec![int(3)]);
+        crate::heap::root_values(&[missing]);
+        assert_eq!(set_find(&items, missing), None);
+        assert!(!set_contains(&items, missing));
+        assert!(!exc::pending());
+        crate::heap::release_roots(start_probe);
+        crate::heap::release_roots(start);
+    }
+
+    #[test]
+    fn set_lookup_accepts_mutable_sets_but_rejects_other_unhashables() {
+        exc::init();
+        // A mutable set is only rejected by insertion/hashing; a membership
+        // lookup freezes it instead (`set() in {1}` is `False`).
+        let mutable = value::set_new(vec![int(1)]);
+        assert_eq!(set_lookup_error(mutable), None);
+        assert!(!exc::pending());
+
+        let bad = list(&[int(1)]);
+        assert_eq!(set_lookup_error(bad), Some(NONE));
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "cannot use 'list' as a set element (unhashable type: 'list')"
+        );
+        exc::clear();
+
+        let nested = tuple(&[list(&[int(2)])]);
+        assert_eq!(set_lookup_error(nested), Some(NONE));
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "cannot use 'tuple' as a set element (unhashable type: 'list')"
+        );
+        exc::clear();
     }
 
     #[test]

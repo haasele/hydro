@@ -682,11 +682,10 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
         }
         container::dict_view_contains(view, left)
     } else if let Some(items) = value::as_set(right) {
-        if container::unhashable_name(left).is_some() {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &container::set_element_unhashable_message(left),
-            );
+        // A mutable set is accepted as a lookup key (CPython freezes it for
+        // the probe); every other unhashable keeps the set-element TypeError.
+        if let Some(err) = container::set_lookup_error(left) {
+            return err;
         }
         container::set_contains(items, left)
     } else if let Some((start, stop, step)) = value::as_range(right) {
@@ -1226,6 +1225,21 @@ fn modulo(a: i64, b: i64) -> i64 {
 }
 
 fn pow(a: i64, b: i64) -> i64 {
+    // `**` is a protocol hook first, like `+`: a user `__pow__` on the left
+    // operand, then `__rpow__` on the right one. This makes
+    // `None ** TestRpow()` invoke `TestRpow.__rpow__(None)` (test_pow's
+    // test_bug643260) instead of rejecting the operands outright.
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__pow__", "__rpow__") {
+            // Both dunders declined: Python's operator protocol raises instead
+            // of leaking the `NotImplemented` singleton to user code.
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("**", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if let Some(result) = complex_pow(a, b) {
         return result;
     }
@@ -2019,7 +2033,13 @@ pub(crate) fn unop(op: u32, a: i64) -> i64 {
             }
             unary_type_error("+", a)
         }
-        OP_NOT => value::bool_value(!value::truthy(a)),
+        // `not` uses the full instance protocol; a pending exception is
+        // reported as `None` and checked by the caller.
+        OP_NOT => match value::truthy_value(a) {
+            value::TRUE => value::FALSE,
+            value::FALSE => value::TRUE,
+            _ => value::NONE,
+        },
         // `~x == -x - 1`; `as_integer` also accepts `bool`, matching Python.
         OP_INVERT => {
             if let Some(n) = value::as_bigint(a) {
@@ -2269,6 +2289,122 @@ mod tests {
         exc::init();
         let v = binop(OP_POW, int(2), int(-1));
         assert_eq!(as_float(v), 0.5);
+    }
+
+    #[test]
+    fn big_exponent_power_keeps_all_bits() {
+        exc::init();
+        // test_pow.test_big_exp: `pow(2, 50000) == 1 << 50000`. The exponent
+        // is well beyond the tagged-integer product range, so the exact BigInt
+        // path must produce every bit instead of truncating or overflowing.
+        let result = binop(OP_POW, int(2), int(50000));
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(
+            value::to_bigint(result),
+            Some(BigInt::from(1) << 50000usize)
+        );
+
+        // A negative base keeps Python's sign rules across the promotion.
+        let negative = binop(OP_POW, int(-2), int(63));
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(
+            value::to_bigint(negative),
+            Some(-(BigInt::from(1) << 63usize))
+        );
+    }
+
+    /// `TestRpow.__rpow__` from test_pow.test_bug643260: records the reflected
+    /// operand and returns `None`.
+    static REFLECTED_OPERAND: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    static REFLECTED_RECEIVER_IS_INSTANCE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    extern "C" fn reflected_power(argv: *const i64) -> i64 {
+        // SAFETY: the binder passes `self` in slot 0 and the reflected left
+        // operand in slot 1. No assertion here: panicking across `extern "C"`
+        // is not allowed; the test body checks the recorded values.
+        let receiver = unsafe { *argv };
+        let operand = unsafe { *argv.add(1) };
+        REFLECTED_OPERAND.store(operand, std::sync::atomic::Ordering::SeqCst);
+        REFLECTED_RECEIVER_IS_INSTANCE.store(
+            value::as_instance(receiver).is_some(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        NONE
+    }
+
+    extern "C" fn declining_power(_argv: *const i64) -> i64 {
+        value::NOT_IMPLEMENTED
+    }
+
+    extern "C" fn accepting_reflected_power(_argv: *const i64) -> i64 {
+        int(7)
+    }
+
+    #[test]
+    fn power_dispatches_reflected_dunders() {
+        exc::init();
+        // `None ** TestRpow()` must invoke `TestRpow.__rpow__(None)` and
+        // return its result instead of rejecting the operands.
+        REFLECTED_OPERAND.store(0, std::sync::atomic::Ordering::SeqCst);
+        REFLECTED_RECEIVER_IS_INSTANCE.store(false, std::sync::atomic::Ordering::SeqCst);
+        let rpow_class = value::class_new(
+            "TestRpow".to_string(),
+            NONE,
+            vec![("__rpow__".to_string(), method(reflected_power, "__rpow__"))],
+        );
+        assert_eq!(binop(OP_POW, NONE, value::instance_new(rpow_class)), NONE);
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(
+            REFLECTED_OPERAND.load(std::sync::atomic::Ordering::SeqCst),
+            NONE
+        );
+        assert!(REFLECTED_RECEIVER_IS_INSTANCE.load(std::sync::atomic::Ordering::SeqCst));
+
+        // A left `__pow__` returning NotImplemented defers to `__rpow__`.
+        let declining_class = value::class_new(
+            "DecliningPow".to_string(),
+            NONE,
+            vec![("__pow__".to_string(), method(declining_power, "__pow__"))],
+        );
+        let accepting_class = value::class_new(
+            "AcceptingRpow".to_string(),
+            NONE,
+            vec![(
+                "__rpow__".to_string(),
+                method(accepting_reflected_power, "__rpow__"),
+            )],
+        );
+        assert_eq!(
+            binop(
+                OP_POW,
+                value::instance_new(declining_class),
+                value::instance_new(accepting_class)
+            ),
+            int(7)
+        );
+        assert!(!exc::pending(), "{}", pending_message());
+
+        // When every dunder declines, the operator raises TypeError instead
+        // of leaking the NotImplemented singleton to user code.
+        let both_class = value::class_new(
+            "BothDecline".to_string(),
+            NONE,
+            vec![
+                ("__pow__".to_string(), method(declining_power, "__pow__")),
+                ("__rpow__".to_string(), method(declining_power, "__rpow__")),
+            ],
+        );
+        exc::init();
+        assert_eq!(
+            binop(
+                OP_POW,
+                value::instance_new(both_class),
+                value::instance_new(both_class)
+            ),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     }
 
     #[test]

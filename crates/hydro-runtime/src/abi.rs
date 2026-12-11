@@ -1583,9 +1583,13 @@ pub extern "C" fn hydro_unop(op: u32, a: i64) -> i64 {
 
 /// Branch helper: returns `1` for truthy and `0` for falsy (C-style),
 /// unlike `hydro_bool`, which returns the tagged `True`/`False` values.
+///
+/// Evaluates the instance protocol (`__bool__`, then `__len__`). When it
+/// raises, the exception stays pending and the result is `0`; generated code
+/// polls `hydro_exc_pending` before using the branch.
 #[no_mangle]
 pub extern "C" fn hydro_truthy(v: i64) -> i64 {
-    if value::truthy(v) {
+    if value::truthy_value(v) == value::TRUE {
         1
     } else {
         0

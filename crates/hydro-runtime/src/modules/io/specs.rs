@@ -581,6 +581,149 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
             dynamic_keywords: false,
         },
     ),
+    (
+        "BufferedRandom.read",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.read",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::Bytes,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.readline",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.readline",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::Bytes,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.write",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.write",
+            min_args: 2,
+            max_args: 2,
+            ret: hydro_ir::Type::Int,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.seek",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.seek",
+            min_args: 2,
+            max_args: 3,
+            ret: hydro_ir::Type::Int,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.tell",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.tell",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Int,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.truncate",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.truncate",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::Int,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.flush",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.flush",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::None,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.close",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.close",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::None,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.readable",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.readable",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Bool,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.writable",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.writable",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Bool,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.seekable",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.seekable",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Bool,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.__enter__",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.__enter__",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRandom.__exit__",
+        stdlib::FunctionSpec {
+            name: "BufferedRandom.__exit__",
+            min_args: 4,
+            max_args: 4,
+            ret: hydro_ir::Type::Bool,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
 ];
 
 /// Resolves a supplemental entry by its module-prefixed suffix.
