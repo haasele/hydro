@@ -189,7 +189,11 @@ class PromptTests(unittest.TestCase):
             self.assertTrue(large.startswith("@"))
             self.assertTrue((task_dir / "prompt-fix1.txt").is_file())
             cmd_large = prepare_prompt_arg(make_task("cmd"), large_text, task_dir, 0)
-            self.assertEqual(cmd_large, large_text)
+            self.assertNotEqual(cmd_large, large_text)
+            self.assertIn("prompt.txt", cmd_large)
+            self.assertLess(len(cmd_large), 500)
+            cmd_small = prepare_prompt_arg(make_task("cmd"), "tiny", task_dir, 2)
+            self.assertEqual(cmd_small, "tiny")
 
 
 class HarnessOutputTests(unittest.TestCase):
@@ -338,3 +342,13 @@ class ModelFieldTest(unittest.TestCase):
         self.assertNotIn("--model", build_command(Task(**base), "p"))
         command = build_command(Task(model="meta/muse-ember-1.1:free", **base), "p")
         self.assertEqual(command[command.index("--model") + 1], "meta/muse-ember-1.1:free")
+
+
+class FixPromptLimitsTest(unittest.TestCase):
+    """The fix prompt must stay small even when a gate log has huge lines."""
+
+    def test_fix_prompt_log_is_capped(self):
+        from orchlib.harness import build_fix_prompt
+        out = build_fix_prompt(make_task("cmd"), "nextest", "x" * 500000, 1)
+        self.assertLess(len(out), 60000)
+        self.assertIn("truncated", out)

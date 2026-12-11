@@ -129,6 +129,10 @@ def harness_env(
     )
 
 
+FIX_LOG_CHAR_LIMIT = 20000
+CMD_ARG_LIMIT = 60000
+
+
 def build_fix_prompt(
     task: Task,
     stage: str,
@@ -138,6 +142,8 @@ def build_fix_prompt(
 ) -> str:
     """Build a prompt asking the harness to fix a failed gate stage."""
     tail = log_tail.strip() or "(the stage log is empty)"
+    if len(tail) > FIX_LOG_CHAR_LIMIT:
+        tail = "[...truncated...]\n" + tail[-FIX_LOG_CHAR_LIMIT:]
     head = (
         f"The gate stage '{stage}' failed during fix round {round_no} of task {task.id}.\n"
         "Continue from your previous changes and fix the failure. Do not hide it by\n"
@@ -196,6 +202,12 @@ def prepare_prompt_arg(task: Task, prompt: str, task_dir: Path, round_no: int) -
     path.write_text(prompt, encoding="utf-8")
     if task.harness == "omp" and len(prompt.encode("utf-8")) > PROMPT_FILE_LIMIT:
         return "@" + str(path.resolve())
+    if task.harness == "cmd" and len(prompt.encode("utf-8")) > CMD_ARG_LIMIT:
+        # argv entries are limited (~128 KiB on Linux): hand over by file.
+        return (
+            f"Read the file {path.resolve()} completely and carry out the "
+            "instructions in it exactly; it is your full task prompt."
+        )
     return prompt
 
 
