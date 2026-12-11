@@ -30,7 +30,7 @@ profiling flavors) and `tea brew`/`tea build` (AOT).
 ![Hydro compatibility progress: CPython 3.14.9 test suite and stdlib modules](docs/progress.svg)
 
 The chart is generated from the differential reports by
-`python3 scripts/progress.py`. The CPython row counts suites that pass under
+`python3 scripts/progress.py`. The CPython row counts relevant official test files that pass under
 both CPython 3.14.9 and Hydro; the stdlib rows count modules that import, split
 by implementation layer. Exact case lists live in
 [`docs/CPYTHON_TESTS.md`](docs/CPYTHON_TESTS.md) and
