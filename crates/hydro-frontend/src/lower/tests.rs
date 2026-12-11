@@ -1385,6 +1385,128 @@ fn relative_from_import_falls_back_to_a_late_package_attribute() {
 }
 
 #[test]
+fn function_local_relative_import_binds_a_linked_sibling_module() {
+    // The loader links a function-local *relative* import (the target is part
+    // of the importing package), so the binding is a static reference: the
+    // call links the sibling function directly and a `global` declaration
+    // publishes it through the module table instead of staying unbound.
+    let source = "def run():\n    from . import helper\n    from .helper import add\n    return helper, add(1, 2)\n";
+    let mut infer = Infer::new();
+    let mut lowerer = lower_package_submodule(
+        source,
+        &mut infer,
+        vec![user_module(
+            "pkg.helper",
+            &[("add", UserExport::Function(7))],
+        )],
+        &[],
+    );
+    let hir = lowerer.lower_module(&parse(source));
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = function_body(&hir, "run");
+    let HStmtKind::Return(Some(value)) = &body.last().expect("return").kind else {
+        panic!("expected the return: {body:?}");
+    };
+    let HExprKind::Tuple(elements) = &value.kind else {
+        panic!("expected a tuple, got {:?}", value.kind);
+    };
+    assert!(
+        matches!(&elements[0].kind, HExprKind::ModuleRef { module } if module == "pkg.helper"),
+        "`from . import helper` binds the sibling module: {:?}",
+        elements[0].kind
+    );
+    assert!(
+        matches!(
+            &elements[1].kind,
+            HExprKind::IndirectCall { callee, .. }
+                if matches!(&callee.kind, HExprKind::FunctionRef(7))
+        ),
+        "`from .helper import add` links the function: {:?}",
+        elements[1].kind
+    );
+
+    // The same import under a `global` declaration publishes the binding.
+    let source = "def run():\n    global add\n    from .helper import add\n    return add(1, 2)\n";
+    let mut infer = Infer::new();
+    let mut lowerer = lower_package_submodule(
+        source,
+        &mut infer,
+        vec![user_module(
+            "pkg.helper",
+            &[("add", UserExport::Function(7))],
+        )],
+        &[],
+    );
+    let hir = lowerer.lower_module(&parse(source));
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = function_body(&hir, "run");
+    assert!(
+        body.iter().any(|stmt| matches!(
+            &stmt.kind,
+            HStmtKind::GlobalSet { name, value, .. }
+                if name == "add"
+                    && matches!(&value.kind, HExprKind::FunctionRef(7))
+        )),
+        "the global import publishes the linked function: {body:?}"
+    );
+    let HStmtKind::Return(Some(value)) = &body.last().expect("return").kind else {
+        panic!("expected the return: {body:?}");
+    };
+    assert!(
+        matches!(
+            &value.kind,
+            HExprKind::IndirectCall { callee, .. }
+                if matches!(&callee.kind, HExprKind::GlobalGet { name, .. } if name == "add")
+        ),
+        "the return reads the global and calls it: {:?}",
+        value.kind
+    );
+}
+
+#[test]
+fn reexported_module_alias_binds_the_module_object() {
+    // `connection.py`'s `from .context import reduction` names a module that
+    // `context.py` re-exports with `from . import reduction`. The binding is
+    // the sibling module object itself (CPython keeps module identity), not a
+    // read of the source module's global table.
+    let source = "from .context import reduction\n_ForkingPickler = reduction.ForkingPickler\n";
+    let mut infer = Infer::new();
+    let mut lowerer = lower_package_submodule(
+        source,
+        &mut infer,
+        vec![
+            user_module("pkg.context", &[("reduction", UserExport::Global)]),
+            user_module("pkg.reduction", &[]),
+        ],
+        &[],
+    );
+    lowerer.set_imported_module_aliases(HashMap::from([(
+        "pkg.context".to_string(),
+        HashMap::from([("reduction".to_string(), "pkg.reduction".to_string())]),
+    )]));
+    let hir = lowerer.lower_module(&parse(source));
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    assert!(diags.is_empty(), "{diags:?}");
+    let HExprKind::GetAttr { object, name } = &assigned(&hir, "_ForkingPickler").kind else {
+        panic!(
+            "expected an attribute read, got {:?}",
+            assigned(&hir, "_ForkingPickler").kind
+        );
+    };
+    assert_eq!(name, "ForkingPickler");
+    assert!(
+        matches!(&object.kind, HExprKind::ModuleRef { module } if module == "pkg.reduction"),
+        "the re-exported module object is the binding: {:?}",
+        object.kind
+    );
+}
+
+#[test]
 fn native_star_import_expands_spec_functions_and_constants() {
     let source = "from math import *\nx = sqrt(9)\ny = pi\n";
     let (hir, _, diags) = lower_source(source, &parse(source));
@@ -21881,4 +22003,78 @@ def f():
         "the import must publish the declared global: {:#?}",
         f.body
     );
+}
+
+#[test]
+fn class_defined_in_a_function_is_a_cell_its_methods_close_over() {
+    // CPython's `test_iter.test_3720`: the class name is a local of the
+    // enclosing function, and a method that does `del C.attr` closes over it
+    // (the class scope is not a closure scope, the enclosing function is). The
+    // name must be a cell of the enclosing function and a captured local of
+    // the method, otherwise the method reads a missing global at runtime.
+    let source = "def make():\n    class C:\n        attr = 1\n        def m(self):\n            del C.attr\n    return C\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let make = function(&hir, "make");
+    assert!(
+        make.body.iter().any(|stmt| matches!(
+            &stmt.kind,
+            HStmtKind::CellInit { target, .. } if make.locals[*target as usize].name == "C"
+        )),
+        "the class name must be an owned cell of the enclosing function: {:#?}",
+        make.body
+    );
+    let method = function(&hir, "C.m");
+    assert_eq!(
+        method.capture_count, 1,
+        "the method must capture the class name: {method:?}"
+    );
+    // `del C.attr` evaluates `C` through the captured (cell) slot, not a
+    // global read.
+    let mut saw_deletion = false;
+    for stmt in &method.body {
+        let HStmtKind::Delete { targets } = &stmt.kind else {
+            continue;
+        };
+        for target in targets {
+            let HDeleteTarget::Attr { object, name } = target else {
+                continue;
+            };
+            if name != "attr" {
+                continue;
+            }
+            saw_deletion = true;
+            assert!(
+                matches!(&object.kind, HExprKind::CellGet(_)),
+                "the deletion must read the captured class: {:?}",
+                object.kind
+            );
+        }
+    }
+    assert!(saw_deletion, "expected `del C.attr`: {:#?}", method.body);
+}
+
+#[test]
+fn nested_class_statement_in_a_function_binds_through_its_cell() {
+    // A class defined inside a method/function and returned from it: the
+    // statement stores through the cell, not the raw local, so a method that
+    // ran during class creation observes the same binding.
+    let source = "def outer():\n    class Inner:\n        def value(self):\n            return Inner\n    return Inner\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let outer = function(&hir, "outer");
+    let inner_local = outer
+        .locals
+        .iter()
+        .position(|local| local.name == "Inner")
+        .expect("the class has a local slot");
+    assert!(
+        outer
+            .body
+            .iter()
+            .any(|stmt| matches!(&stmt.kind, HStmtKind::CellInit { target, .. } if *target as usize == inner_local)),
+        "the class local is a cell: {:#?}",
+        outer.body
+    );
+    assert_eq!(function(&hir, "Inner.value").capture_count, 1);
 }

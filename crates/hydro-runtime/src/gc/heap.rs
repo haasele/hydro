@@ -116,10 +116,11 @@
 //!   scan, so a stale precise slot cannot retain garbage. Rust-side frames
 //!   (runtime helpers, tests) are still scanned conservatively.
 //! * **strict** (`HYDRO_GC_PRECISE=1`): every conservative stack and register
-//!   scan is disabled. Only precise frames/ranges, pending/handled/thread
-//!   roots, suspended fiber `SavedRoots`, C-API shim roots, persistent roots
-//!   and process-wide global roots keep objects alive. Unregistered native
-//!   stacks must root their tagged locals explicitly with
+//!   scan is disabled. Only precise frames/ranges, the precise roots of the
+//!   running fiber chain (its resumer sets and tagged handles), pending/
+//!   handled/thread roots, suspended fiber `SavedRoots`, C-API shim roots,
+//!   persistent roots and process-wide global roots keep objects alive.
+//!   Unregistered native stacks must root their tagged locals explicitly with
 //!   [`crate::gc::roots::frame_push`] or a scope range.
 //!
 //! Persistent roots (`add_persistent_root`) belong to a thread registration
@@ -1377,6 +1378,24 @@ impl PendingFinalizer {
     }
 }
 
+/// Takes a drain's batch pins down when the drain ends, including on unwind.
+///
+/// The drain removes each pin as it finishes; this guard keeps the global
+/// bookkeeping consistent if the runtime panics between two finalizers (a
+/// leaked pin would keep a receiver alive forever).
+struct DrainPins(Vec<i64>);
+
+impl Drop for DrainPins {
+    fn drop(&mut self) {
+        let mut state = lock_finalizers();
+        for &instance in &self.0 {
+            if let Some(position) = state.draining.iter().position(|&value| value == instance) {
+                state.draining.swap_remove(position);
+            }
+        }
+    }
+}
+
 /// Bookkeeping for one instance whose `__del__` was queued.
 struct FinalizerRecord {
     /// Thread that owned the heap the address belongs to.
@@ -1409,9 +1428,17 @@ struct FinalizerRecord {
 struct FinalizerState {
     /// Finalizers waiting to run.
     pending: Vec<PendingFinalizer>,
-    /// Instances whose finalizer is running. Pinned as roots so the call and
-    /// any allocation it makes cannot free the receiver.
-    active: Vec<i64>,
+    /// Receivers of every drain currently in progress (any thread).
+    ///
+    /// The whole batch is pinned, not only the receiver being called: CPython
+    /// finalizes a collection's unreachable set as one batch and keeps every
+    /// peer intact while the others run, so `__del__` may walk the chain it
+    /// belongs to (PEP 442). A collection nested inside a finalizer (the body
+    /// allocates, or calls `gc.collect()`) must not reclaim a peer whose
+    /// finalizer has already run but which a later one still reads —
+    /// `test_finalization`'s chained receivers read their neighbours'
+    /// attributes in `check_sanity`.
+    draining: Vec<i64>,
     /// Every instance whose `__del__` was queued or has run.
     tracked: HashMap<usize, FinalizerRecord>,
 }
@@ -1558,11 +1585,12 @@ fn queue_finalizer(addr: usize, instance: i64, shared: bool, clear_weak: bool) -
 ///
 /// Called after a collection and from safepoints/thread exit: every such point
 /// holds no GC lock and the caller's live values are described by the roots
-/// the collector already knows. Each instance is moved from the pending queue
-/// into the pinned list under the finalizer lock, so a collection racing this
-/// drain keeps it (and, through it, its `__del__` method and attributes)
-/// alive. The method runs with no lock held. A raising finalizer is reported
-/// like CPython's unraisable output and cleared.
+/// the collector already knows. The whole drainable batch is moved from the
+/// pending queue into the pinned `draining` set under the finalizer lock, so a
+/// collection racing this drain (or one nested inside a finalizer) keeps every
+/// receiver — and, through it, its `__del__` method and attributes — alive
+/// until the drain finishes. The methods run with no lock held. A raising
+/// finalizer is reported like CPython's unraisable output and cleared.
 ///
 /// `gc.collect()` uses the return value to run one settling collection when
 /// finalizers ran: the receivers of acyclic finalizers were kept alive for the
@@ -1593,32 +1621,46 @@ pub(crate) fn run_pending_finalizers() -> bool {
     }
     let _guard = ResetGuard;
 
-    let mut ran_any = false;
     let owner = current_gc_token();
-    loop {
-        let item = {
-            let mut state = lock_finalizers();
-            // A private-heap instance must run on its owner thread; a shared
-            // one is reachable from the process-wide heap, so any thread may
-            // run it.
-            let Some(position) = state
-                .pending
-                .iter()
-                .position(|item| item.shared || item.owner == owner)
-            else {
-                break;
+    // A private-heap instance must run on its owner thread; a shared one is
+    // reachable from the process-wide heap, so any thread may run it. Taking
+    // the whole batch before the first call pins every peer for the rest of
+    // the drain (see `FinalizerState::draining`).
+    let batch: Vec<PendingFinalizer> = {
+        let mut state = lock_finalizers();
+        let mut batch = Vec::new();
+        let mut index = 0;
+        while index < state.pending.len() {
+            let runnable = {
+                let item = &state.pending[index];
+                item.shared || item.owner == owner
             };
-            let item = state.pending.remove(position);
-            PENDING_FINALIZERS.fetch_sub(1, Ordering::AcqRel);
-            ran_any = true;
-            // The queue no longer holds the instance: pin it before dropping
-            // the lock, so no collection can observe it unrooted.
-            state.active.push(item.instance);
+            if runnable {
+                let item = state.pending.remove(index);
+                PENDING_FINALIZERS.fetch_sub(1, Ordering::AcqRel);
+                batch.push(item);
+            } else {
+                index += 1;
+            }
+        }
+        state
+            .draining
+            .extend(batch.iter().map(|item| item.instance));
+        batch
+    };
+    if batch.is_empty() {
+        return false;
+    }
+    let _pins = DrainPins(batch.iter().map(|item| item.instance).collect::<Vec<i64>>());
+    for item in &batch {
+        {
+            // The exactly-once record marks the cell as finalized immediately
+            // before the call, like CPython's `slot_tp_finalize`.
+            let mut state = lock_finalizers();
             if let Some(record) = state.tracked.get_mut(&item.addr()) {
                 record.ran = true;
             }
-            item
-        };
+        }
         let function = finalizer_method(item.instance);
         if function != crate::value::NONE {
             call_finalizer(function, item.instance);
@@ -1634,16 +1676,8 @@ pub(crate) fn run_pending_finalizers() -> bool {
             }
             exc::clear();
         }
-        let mut state = lock_finalizers();
-        if let Some(position) = state
-            .active
-            .iter()
-            .position(|&value| value == item.instance)
-        {
-            state.active.swap_remove(position);
-        }
     }
-    ran_any
+    true
 }
 
 /// Addresses of every finalizer record of any thread or heap.
@@ -1963,7 +1997,7 @@ fn mark_finalizer_pins(addresses: &AddressSet) {
             mark_grey(item.addr());
         }
     }
-    for &instance in &state.active {
+    for &instance in &state.draining {
         let addr = (instance & !TAG_MASK) as usize;
         if addresses.contains(&addr) {
             mark_grey(addr);
@@ -2074,7 +2108,7 @@ fn finalizers_forget_thread(token: u64) {
 fn finalizers_reset() {
     let mut state = lock_finalizers();
     state.pending.clear();
-    state.active.clear();
+    state.draining.clear();
     state.tracked.clear();
     PENDING_FINALIZERS.store(0, Ordering::Release);
     TRACKED_FINALIZERS.store(0, Ordering::Release);
@@ -3039,6 +3073,57 @@ pub(crate) fn precise_enabled() -> bool {
         .unwrap_or(false)
 }
 
+thread_local! {
+    /// Set while `gc.collect()` runs on this thread.
+    ///
+    /// An explicit collection from Python must be exact: conservative scanning
+    /// below the innermost generated frame also sees stack words left over by
+    /// *returned* runtime calls, which retain garbage the program can no
+    /// longer reach (`gc.collect()` after a comprehension keeps the iterated
+    /// list alive in a debug build). Native callers keep the conservative
+    /// fallback; a program driving generated frames has precise roots for
+    /// every live value.
+    static EXPLICIT_COLLECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Starts an explicit collection: conservative scans are disabled while a
+/// generated frame is active on this thread (see [`EXPLICIT_COLLECT`]).
+pub(crate) fn enter_explicit_collect() -> bool {
+    EXPLICIT_COLLECT.with(|flag| flag.replace(true))
+}
+
+/// Restores the collection kind saved by [`enter_explicit_collect`].
+pub(crate) fn exit_explicit_collect(previous: bool) {
+    EXPLICIT_COLLECT.with(|flag| flag.set(previous));
+}
+
+/// Whether this collection must skip the conservative stack/register scan.
+/// Runs an explicit collection (`gc.collect()`): conservative scans are
+/// disabled while the calling thread is inside generated code.
+pub(crate) fn collect_explicit() -> i64 {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            exit_explicit_collect(self.0);
+        }
+    }
+    let _restore = Restore(enter_explicit_collect());
+    collect()
+}
+
+fn strict_scans() -> bool {
+    if precise_mode() {
+        return true;
+    }
+    if !EXPLICIT_COLLECT.with(std::cell::Cell::get) {
+        return false;
+    }
+    roots::snapshot_current()
+        .frames()
+        .iter()
+        .any(|frame| frame.sp != 0)
+}
+
 /// Allocates a heap object, registers it and returns its tagged value.
 ///
 /// In shared mode the caller first reaches a safepoint (so it can be parked
@@ -3763,7 +3848,7 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
     let stats = gc_stats_enabled();
     // Strict precise mode disables every conservative stack/register scan;
     // mixed mode keeps them but excludes the precise slot extents.
-    let strict = precise_mode();
+    let strict = strict_scans();
     let started = Instant::now();
 
     // A successful collection leaves the worklist empty and an aborted one
@@ -4229,7 +4314,7 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
         push_precise_extents(&precise, &mut extents);
         merge_extents(extents)
     };
-    let strict = precise_mode();
+    let strict = strict_scans();
     {
         let addresses = &heap.addresses;
 

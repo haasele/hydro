@@ -265,9 +265,10 @@ def _indent(s, indent=4):
     Add the given number of space characters to the beginning of
     every non-blank line in `s`, and return the result.
     """
-    # Prefix every non-blank line.  Hydro spells this without a look-around
-    # assertion (its `re` has no look-around); the split/join form indents
-    # exactly the same lines, keeping the newlines themselves untouched.
+    # Prefix every non-blank line.  Hydro's `re` drops look-around
+    # assertions instead of evaluating them, so the `(?!$)` test is spelled
+    # as a split/join: it indents exactly the same lines while leaving the
+    # newlines themselves untouched.
     return '\n'.join(indent*' ' + line if line else line
                      for line in s.split('\n'))
 
@@ -626,9 +627,16 @@ class DocTestParser:
             (?:\n           [ ]*  \.\.\. .*)*)  # PS2 lines
         \n?
         # Want consists of any non-blank lines that do not start with PS1.
-        # Hydro spells the two negative look-ahead assertions CPython uses
-        # here ("not a blank line", "not a line starting with PS1") as explicit
-        # alternatives, because its `re` does not support look-around.
+        # Hydro's `re` cannot evaluate look-around assertions; it drops them
+        # from the pattern when compiling, which would make this `want` group
+        # swallow every following PS1 line.  The two negative assertions
+        # CPython uses here ("not a blank line", "not a line starting with
+        # PS1") are therefore spelled out per line: anything that is not
+        # blank, except a line beginning with spaces followed by `>>>`.
+        # Lines beginning with `>` or `>>` are ordinary want lines, so each
+        # such prefix gets its own alternative.  `(?: \n | $ )` ends the
+        # line; the `$` arm only matters for a final line without a newline
+        # (the `\n` arm is tried first at every line ending).
         (?P<want> (?:
               [ ]* [^> \n] [^\n]* (?: \n | $ )  # first char isn't `>`
             | [ ]* >      [^>\n] [^\n]* (?: \n | $ )  # `>` then a non-`>`
@@ -661,9 +669,10 @@ class DocTestParser:
         """, re.VERBOSE | re.MULTILINE | re.DOTALL)
 
     # A callable returning a true value iff its argument is a blank line
-    # or contains a single comment. The optional trailing newline stands in
-    # for CPython's `$`, which also matches just before a final newline;
-    # Hydro's `re` only matches `$` at the very end of the string.
+    # or contains a single comment.  Without `re.MULTILINE`, CPython's `$`
+    # also matches just before a final newline, while Hydro's `$` matches
+    # only at the very end of the string; the optional trailing newline
+    # (with `fullmatch`) covers that final newline.
     _IS_BLANK_OR_COMMENT = re.compile(r'^[ ]*(#.*)?\n?').fullmatch
 
     def parse(self, string, name='<string>'):
@@ -814,7 +823,8 @@ class DocTestParser:
     # This regular expression finds the indentation of every non-blank
     # line in a string.
     # Consumes the line's first non-blank character as well; only the leading
-    # spaces (group 1) are used, and Hydro's `re` has no look-ahead.
+    # spaces (group 1) are used, and Hydro's `re` would drop the equivalent
+    # look-ahead.
     _INDENT_RE = re.compile(r'^([ ]*)\S', re.MULTILINE)
 
     def _min_indent(self, s):
@@ -1812,8 +1822,9 @@ class OutputChecker:
         # If <BLANKLINE>s are being used, then replace blank lines
         # with <BLANKLINE> in the actual output string.
         if not (optionflags & DONT_ACCEPT_BLANKLINE):
-            # Match the newline too and put it back: Hydro's `re` has no
-            # look-ahead, and this selection of blank lines is identical.
+            # Match the newline too and put it back: Hydro's `re` drops the
+            # look-ahead CPython uses, and selecting the same blank lines
+            # this way is identical.
             got = re.sub('(?m)^[ ]*\n', BLANKLINE_MARKER + '\n', got)
 
         # Check if we should use diff.

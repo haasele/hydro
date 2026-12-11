@@ -78,11 +78,8 @@ pub(crate) fn class_value(module: &str, name: &str) -> Option<i64> {
 /// Names exposed as empty native classes.
 const CLASSES: &[&str] = &[
     "AsyncGeneratorType",
-    "BuiltinFunctionType",
-    "BuiltinMethodType",
     // Python-2 compatibility alias kept for `six`'s guarded import path.
     "ClassType",
-    "ClassMethodDescriptorType",
     "CoroutineType",
     "EllipsisType",
     "GeneratorType",
@@ -90,10 +87,23 @@ const CLASSES: &[&str] = &[
     "LambdaType",
     "MappingProxyType",
     "MemberDescriptorType",
-    "MethodDescriptorType",
-    "MethodWrapperType",
     "NoneType",
     "TracebackType",
+];
+
+/// The `types` names whose module value is a callable *predicate* rather than a
+/// class.
+///
+/// CPython exposes these as real type objects; Hydro's builtin method values
+/// are native functions whose `type()` is not a distinct class, so the names
+/// are native functions the `isinstance` dispatcher recognises through
+/// [`type_check_target`].
+const DESCRIPTOR_PREDICATES: &[&str] = &[
+    "BuiltinFunctionType",
+    "BuiltinMethodType",
+    "ClassMethodDescriptorType",
+    "MethodDescriptorType",
+    "MethodWrapperType",
     "WrapperDescriptorType",
 ];
 
@@ -127,6 +137,7 @@ pub(crate) fn constant(name: &str) -> i64 {
         "GenericAlias" => crate::modules::typing::generic_alias_class_value(),
         "EllipsisType" => value::type_class(crate::modules::builtins::constant("Ellipsis")),
         "NotImplementedType" => value::type_class(value::NOT_IMPLEMENTED),
+        _ if DESCRIPTOR_PREDICATES.contains(&name) => descriptor_predicate(name),
         _ if CLASSES.contains(&name) => value::class_new(name.to_string(), NONE, Vec::new()),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
@@ -647,7 +658,18 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         return result;
     }
     match function {
-        "SimpleNamespace" => simple_namespace(args.first().copied().unwrap_or(NONE)),
+        "SimpleNamespace" => {
+            if args.len() > 1 {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "SimpleNamespace expected at most 1 argument, got {}",
+                        args.len()
+                    ),
+                );
+            }
+            simple_namespace(args.first().copied().unwrap_or(NONE))
+        }
         "prepare_class" => prepare_class(args),
         "CellType" => cell_type_new(args),
         // The mapping proxy is a read-only view; returning the mapping is
@@ -671,7 +693,29 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "coroutine" => coroutine_decorator(args.first().copied().unwrap_or(NONE)),
         "new_class" => new_class(args, &[]),
         "get_original_bases" => get_original_bases(args.first().copied().unwrap_or(NONE)),
-        "resolve_bases" => args.first().copied().unwrap_or(NONE),
+        "resolve_bases" => resolve_bases(args.first().copied().unwrap_or(NONE)),
+        // `SimpleNamespace`'s slot methods are unbound functions when read off
+        // the class (`types.SimpleNamespace.__repr__`), so a direct positional
+        // call arrives through the module dispatcher without the full-entry
+        // trampoline the bound-method path uses.
+        "_simple_namespace_repr" => simple_namespace_repr(args.as_ptr()),
+        "_simple_namespace_eq" => simple_namespace_eq(args.as_ptr()),
+        "_simple_namespace_ne" => simple_namespace_ne(args.as_ptr()),
+        "_simple_namespace_replace" => {
+            let instance = args.first().copied().unwrap_or(NONE);
+            let changes = args.get(1).copied().unwrap_or(NONE);
+            let argv = [instance, changes];
+            simple_namespace_replace(argv.as_ptr())
+        }
+        "SimpleNamespace.__init__" => {
+            let instance = args.first().copied().unwrap_or(NONE);
+            let mapping = args.get(1).copied().unwrap_or(NONE);
+            let argv = [instance, mapping, NONE];
+            simple_namespace_init(argv.as_ptr())
+        }
+        _ if wrapper_property_target(function).is_some() => {
+            wrapper_property_get(function, args)
+        }
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module 'types' has no attribute '{function}'"),
@@ -679,31 +723,149 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     }
 }
 
-/// `types.prepare_class(name, bases)`.
+/// `types.prepare_class(name, bases=(), kwds=None)`.
 ///
-/// CPython returns `(metaclass, namespace, kwds)` from the class-creation
-/// protocol. Hydro's class creation resolves the metaclass from the bases and
-/// has no separate `__prepare__` handoff for this API yet; return the resolved
-/// metaclass and empty mappings so generic-model code can build the namespace
-/// it expects.
+/// CPython's class-creation protocol: copy `kwds`, pop the explicit
+/// `metaclass` (or derive `type(bases[0])`, or `type` for no bases), compute
+/// the most derived metaclass, then call `meta.__prepare__(name, bases,
+/// **kwds)`. Returns `(metaclass, namespace, kwds_without_metaclass)`; the
+/// caller keeps ownership of the passed mapping because this copies it.
 fn prepare_class(args: &[i64]) -> i64 {
-    let bases = args.get(1).copied().unwrap_or(NONE);
-    let first = value::as_tuple(bases)
-        .and_then(|items| items.first().copied())
-        .unwrap_or(NONE);
-    let metaclass = value::class_metaclass(first);
-    let metaclass = if metaclass == NONE {
-        value::native_type_class()
-    } else {
-        metaclass
+    let name = args.first().copied().unwrap_or(NONE);
+    let bases = match args.get(1).copied() {
+        Some(value_arg) if value_arg != NONE => value_arg,
+        _ => value::tuple_new(Vec::new()),
     };
-    let namespace = value::dict_new(Vec::new());
-    let kwds = if args.len() > 2 {
-        args[2]
+    let kwds = args.get(2).copied().unwrap_or(NONE);
+    prepare_class_namespace(name, bases, kwds).unwrap_or(NONE)
+}
+
+/// Shared body of `prepare_class`/`new_class`: returns the
+/// `(metaclass, namespace, kwds)` tuple, or `NONE` with a pending exception.
+fn prepare_class_namespace(name: i64, bases: i64, kwds: i64) -> Option<i64> {
+    let base_items: Vec<i64> = if let Some(items) = value::as_tuple(bases) {
+        items.to_vec()
+    } else if let Some(items) = value::as_list(bases) {
+        items.to_vec()
     } else {
+        exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "prepare_class() argument 'bases' must be a tuple, not {}",
+                value::type_name(bases)
+            ),
+        );
+        return None;
+    };
+    // `dict(kwds)`: the caller's mapping is never mutated.
+    let kwd_pairs: Vec<(i64, i64)> = if kwds == NONE {
+        Vec::new()
+    } else if let Some(pairs) = value::as_dict(kwds) {
+        pairs.to_vec()
+    } else {
+        let copied = crate::builtins::dict_from(kwds);
+        if exc::pending() {
+            return None;
+        }
+        value::as_dict(copied).map(|pairs| pairs.to_vec()).unwrap_or_default()
+    };
+    let mut roots_source = vec![name, bases, kwds];
+    roots_source.extend(base_items.iter().copied());
+    let roots = heap::root_values(&roots_source);
+    let mut metaclass = NONE;
+    let mut forwarded: Vec<(i64, i64)> = Vec::with_capacity(kwd_pairs.len());
+    for (key, item) in kwd_pairs {
+        if value::as_str(key) == Some("metaclass") {
+            metaclass = item;
+        } else {
+            forwarded.push((key, item));
+        }
+    }
+    // `metaclass=` may arrive as the builtin `type` spelling.
+    metaclass = if metaclass == NONE {
+        if let Some(&first) = base_items.first() {
+            value::type_class(value::normalize_class_base(first))
+        } else {
+            value::native_type_class()
+        }
+    } else {
+        value::normalize_class_base(metaclass)
+    };
+    // `_calculate_meta`: the winner must be a (non-strict) subclass of every
+    // base's metaclass (and vice versa where it is more derived).
+    if value::as_class(metaclass).is_some() {
+        for &base in &base_items {
+            let base_meta = value::type_class(value::normalize_class_base(base));
+            if value::is_subclass_of(metaclass, base_meta) {
+                continue;
+            }
+            if value::is_subclass_of(base_meta, metaclass) {
+                metaclass = base_meta;
+                continue;
+            }
+            heap::release_roots(roots);
+            exc::raise_with_message(
+                TYPE_ERROR,
+                "metaclass conflict: the metaclass of a derived class must be a \
+                 (non-strict) subclass of the metaclasses of all its bases",
+            );
+            return None;
+        }
+    }
+    let namespace = if methods::hasattr(metaclass, b"__prepare__".as_ptr(), b"__prepare__".len()) == value::TRUE {
+        let prepare = methods::getattr(metaclass, b"__prepare__".as_ptr(), b"__prepare__".len());
+        if exc::pending() {
+            heap::release_roots(roots);
+            return None;
+        }
+        let prepare_roots = heap::root_values(&[prepare]);
+        let arguments = [name, bases];
+        // The keyword names are fresh heap strings; root them until the call.
+        let mark = heap::root_values(&[]);
+        let mut pairs: Vec<i64> = Vec::with_capacity(forwarded.len() * 2);
+        for (key, item) in &forwarded {
+            let Some(key_name) = value::as_str(*key) else {
+                heap::release_roots(mark);
+                heap::release_roots(prepare_roots);
+                heap::release_roots(roots);
+                exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+                return None;
+            };
+            let name_value = value::str_alloc(key_name.to_string());
+            heap::root_values(std::slice::from_ref(&name_value));
+            pairs.push(name_value);
+            pairs.push(*item);
+        }
+        let _defining = methods::DefiningClassGuard::enter(metaclass);
+        let prepared = crate::builtins::call_kw(
+            prepare,
+            arguments.len(),
+            arguments.as_ptr(),
+            forwarded.len(),
+            pairs.as_ptr(),
+        );
+        heap::release_roots(mark);
+        heap::release_roots(prepare_roots);
+        if exc::pending() {
+            heap::release_roots(roots);
+            return None;
+        }
+        prepared
+    } else {
+        if exc::pending() {
+            heap::release_roots(roots);
+            return None;
+        }
         value::dict_new(Vec::new())
     };
-    value::tuple_new(vec![metaclass, namespace, kwds])
+    let forwarded_roots = heap::root_values(&[namespace]);
+    let kwds_value = value::dict_new(forwarded);
+    heap::release_roots(forwarded_roots);
+    let result_roots = heap::root_values(&[metaclass, namespace, kwds_value]);
+    let result = value::tuple_new(vec![metaclass, namespace, kwds_value]);
+    heap::release_roots(result_roots);
+    heap::release_roots(roots);
+    Some(result)
 }
 
 /// Parameter names of `types.new_class` in declaration order.
@@ -778,15 +940,10 @@ fn new_class_impl(name: i64, bases: i64, kwds: i64, exec_body: i64) -> i64 {
         );
     };
     let name_text = name_text.to_string();
-    let bases: Vec<i64> = if bases == NONE {
-        Vec::new()
-    } else if let Some(items) = value::as_tuple(bases) {
-        items.to_vec()
-    } else if let Some(items) = value::as_list(bases) {
-        // CPython's `resolve_bases` converts the iterable to a list, so a
-        // list argument is accepted here even though `type()` itself is
-        // strict about tuples.
-        items.to_vec()
+    let bases_value = if bases == NONE {
+        value::tuple_new(Vec::new())
+    } else if value::as_tuple(bases).is_some() || value::as_list(bases).is_some() {
+        bases
     } else {
         return exc::raise_with_message(
             TYPE_ERROR,
@@ -796,64 +953,77 @@ fn new_class_impl(name: i64, bases: i64, kwds: i64, exec_body: i64) -> i64 {
             ),
         );
     };
-    let kwd_pairs: Vec<(i64, i64)> = if kwds == NONE {
-        Vec::new()
-    } else if let Some(pairs) = value::as_dict(kwds) {
-        pairs.to_vec()
-    } else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "new_class() argument 'kwds' must be a mapping, not {}",
-                value::type_name(kwds)
-            ),
-        );
+    // CPython: `resolved_bases = resolve_bases(bases)`.
+    let resolved = resolve_bases(bases_value);
+    if exc::pending() {
+        return NONE;
+    }
+    let setup_roots = heap::root_values(&[bases_value, resolved, name, kwds, exec_body]);
+    // CPython: `meta, ns, kwds = prepare_class(name, resolved_bases, kwds)`.
+    let Some(prepared) = prepare_class_namespace(name, resolved, kwds) else {
+        heap::release_roots(setup_roots);
+        return NONE;
     };
-    let mut metaclass = NONE;
-    let mut forwarded: Vec<(String, i64)> = Vec::with_capacity(kwd_pairs.len());
-    for (key, item) in kwd_pairs {
-        let Some(key_text) = value::as_str(key) else {
-            return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
-        };
-        if key_text == "metaclass" {
-            metaclass = item;
-        } else {
-            forwarded.push((key_text.to_string(), item));
+    let prepared_roots = heap::root_values(&[prepared]);
+    let parts = value::as_tuple(prepared)
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    let (metaclass, namespace, forwarded) = match parts.as_slice() {
+        [metaclass, namespace, forwarded] => (*metaclass, *namespace, *forwarded),
+        _ => {
+            heap::release_roots(prepared_roots);
+            heap::release_roots(setup_roots);
+            return exc::raise_with_message(TYPE_ERROR, "prepare_class() internal error");
         }
-    }
-    if metaclass != NONE {
-        // `metaclass=type` may arrive as the builtin `type` spelling.
-        metaclass = value::normalize_class_base(metaclass);
-    }
-    // Without an explicit metaclass the class allocator derives it from the
-    // (PEP 560-resolved) bases, which is exactly `type(bases[0])` for ordinary
-    // classes and `type` for an empty base list.
-
-    // CPython builds the namespace (through `__prepare__`) before running
-    // `exec_body`; the class allocator below runs `__prepare__` and then adds
-    // these entries, which is observationally equivalent for the namespace
-    // contents.
-    let namespace = value::dict_new(Vec::new());
-    let namespace_root = heap::root_values(std::slice::from_ref(&namespace));
+    };
     if exec_body != NONE {
         let _ = crate::builtins::call(exec_body, 1, &namespace as *const i64);
         if exc::pending() {
-            heap::release_roots(namespace_root);
+            heap::release_roots(prepared_roots);
+            heap::release_roots(setup_roots);
             return NONE;
         }
     }
-    let entries: Vec<(i64, i64)> = value::as_dict(namespace)
-        .map(|pairs| pairs.to_vec())
+    // `if resolved_bases is not bases: ns['__orig_bases__'] = bases`.
+    if resolved != bases_value {
+        let key = value::str_alloc("__orig_bases__".to_string());
+        let key_roots = heap::root_values(&[key]);
+        crate::container::dict_set(namespace, key, bases_value);
+        heap::release_roots(key_roots);
+        if exc::pending() {
+            heap::release_roots(prepared_roots);
+            heap::release_roots(setup_roots);
+            return NONE;
+        }
+    }
+    let forwarded_pairs: Vec<(String, i64)> = value::as_dict(forwarded)
+        .map(|pairs| {
+            pairs
+                .iter()
+                .filter_map(|(key, item)| value::as_str(*key).map(|name| (name.to_string(), *item)))
+                .collect()
+        })
         .unwrap_or_default();
-
-    // `NONE` means "no explicit metaclass": the allocator resolves it from the
-    // bases, so that is still the class-creation path.
+    let resolved_items: Vec<i64> = if let Some(items) = value::as_tuple(resolved) {
+        items.to_vec()
+    } else if let Some(items) = value::as_list(resolved) {
+        items.to_vec()
+    } else {
+        Vec::new()
+    };
+    // A class metaclass (including the default native `type`) builds the
+    // class through the runtime allocator; `type` itself is passed as `NONE`
+    // so the allocator derives it from the bases exactly like `type(...)`.
     if metaclass == NONE || value::as_class(metaclass).is_some() {
+        let entries = value::as_dict(namespace)
+            .map(|pairs| pairs.to_vec())
+            .unwrap_or_default();
         let mut methods: Vec<(String, i64, MethodKind)> = Vec::with_capacity(entries.len());
         let mut attrs: Vec<(String, i64)> = Vec::with_capacity(entries.len());
         for (key, item) in entries {
             let Some(attr) = value::as_str(key) else {
-                heap::release_roots(namespace_root);
+                heap::release_roots(prepared_roots);
+                heap::release_roots(setup_roots);
                 return exc::raise_with_message(
                     TYPE_ERROR,
                     "new_class() namespace keys must be strings",
@@ -865,14 +1035,33 @@ fn new_class_impl(name: i64, bases: i64, kwds: i64, exec_body: i64) -> i64 {
                 attrs.push((attr.to_string(), item));
             }
         }
-        let created =
-            value::class_new_multi_kw(name_text, bases, metaclass, methods, attrs, &forwarded);
-        heap::release_roots(namespace_root);
+        // `type('C', (), ns)` records `(object,)`; an empty tuple only
+        // reaches the allocator here (no `__mro_entries__` supplied an
+        // implicit base).
+        let mut class_bases = resolved_items;
+        if class_bases.is_empty() {
+            class_bases.push(value::object_class());
+        }
+        let explicit = if value::is_type_class(metaclass) {
+            NONE
+        } else {
+            metaclass
+        };
+        let created = value::class_new_multi_kw(
+            name_text,
+            class_bases,
+            explicit,
+            methods,
+            attrs,
+            &forwarded_pairs,
+        );
+        heap::release_roots(prepared_roots);
+        heap::release_roots(setup_roots);
         return created;
     }
-
     if !value::truthy(crate::builtins::callable(metaclass)) {
-        heap::release_roots(namespace_root);
+        heap::release_roots(prepared_roots);
+        heap::release_roots(setup_roots);
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -884,25 +1073,106 @@ fn new_class_impl(name: i64, bases: i64, kwds: i64, exec_body: i64) -> i64 {
     // Non-class metaclass: call it exactly like CPython's
     // `meta(name, resolved_bases, ns, **kwds)`.
     let name_value = value::str_alloc(name_text);
-    let bases_value = value::tuple_new(bases);
-    let call_args = [name_value, bases_value, namespace];
-    let mut pair_args: Vec<i64> = Vec::with_capacity(forwarded.len() * 2);
-    for (key, item) in &forwarded {
-        pair_args.push(value::str_alloc(key.clone()));
+    let call_args = [name_value, resolved, namespace];
+    let roots = heap::root_values(&call_args);
+    let mut pair_args: Vec<i64> = Vec::with_capacity(forwarded_pairs.len() * 2);
+    for (key, item) in &forwarded_pairs {
+        let key_value = value::str_alloc(key.clone());
+        heap::root_values(std::slice::from_ref(&key_value));
+        pair_args.push(key_value);
         pair_args.push(*item);
     }
-    let mut keep = call_args.to_vec();
-    keep.extend_from_slice(&pair_args);
-    let roots = heap::root_values(&keep);
     let result = crate::builtins::call_kw(
         metaclass,
         call_args.len(),
         call_args.as_ptr(),
-        forwarded.len(),
+        forwarded_pairs.len(),
         pair_args.as_ptr(),
     );
     heap::release_roots(roots);
-    heap::release_roots(namespace_root);
+    heap::release_roots(prepared_roots);
+    heap::release_roots(setup_roots);
+    result
+}
+
+/// `types.resolve_bases(bases)`: PEP 560 `__mro_entries__` resolution.
+///
+/// A base that is already a class (or a builtin type spelling) is kept. Any
+/// other value with a `__mro_entries__` hook is called with the *whole*
+/// original bases tuple and its result must be a tuple, which is spliced into
+/// the base list; `()` removes the base. When nothing changed, the original
+/// object is returned unchanged (`types.resolve_bases(x) is x`).
+fn resolve_bases(bases: i64) -> i64 {
+    let items: Vec<i64> = if bases == NONE {
+        Vec::new()
+    } else if let Some(items) = value::as_tuple(bases) {
+        items.to_vec()
+    } else if let Some(items) = value::as_list(bases) {
+        items.to_vec()
+    } else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("'{}' object is not iterable", value::type_name(bases)),
+        );
+    };
+    let mark = heap::root_values(&[]);
+    heap::root_values(&[bases]);
+    heap::root_values(&items);
+    let mut new_bases = items.clone();
+    let mut updated = false;
+    let mut shift: isize = 0;
+    for index in 0..items.len() {
+        let base = items[index];
+        if value::as_class(base).is_some() || value::builtin_type_class(base).is_some() {
+            continue;
+        }
+        let exists = methods::hasattr(
+            base,
+            b"__mro_entries__".as_ptr(),
+            b"__mro_entries__".len(),
+        );
+        if exc::pending() {
+            heap::release_roots(mark);
+            return NONE;
+        }
+        if exists != value::TRUE {
+            continue;
+        }
+        let hook = methods::getattr(
+            base,
+            b"__mro_entries__".as_ptr(),
+            b"__mro_entries__".len(),
+        );
+        if exc::pending() {
+            heap::release_roots(mark);
+            return NONE;
+        }
+        let hook_roots = heap::root_values(&[hook]);
+        let produced = crate::builtins::call(hook, 1, &bases as *const i64);
+        heap::release_roots(hook_roots);
+        if exc::pending() {
+            heap::release_roots(mark);
+            return NONE;
+        }
+        let Some(produced_items) = value::as_tuple(produced).map(|items| items.to_vec()) else {
+            heap::release_roots(mark);
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                "__mro_entries__ must return a tuple",
+            );
+        };
+        updated = true;
+        let start = usize::try_from(index as isize + shift).unwrap_or(0);
+        new_bases.splice(start..start.saturating_add(1), produced_items.iter().copied());
+        shift += produced_items.len() as isize - 1;
+        heap::root_values(&produced_items);
+    }
+    if !updated {
+        heap::release_roots(mark);
+        return bases;
+    }
+    let result = value::tuple_new(new_bases);
+    heap::release_roots(mark);
     result
 }
 
@@ -917,7 +1187,7 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) 
             return exc::raise_with_message(
                 TYPE_ERROR,
                 &format!(
-                    "SimpleNamespace() takes at most 1 positional argument ({} given)",
+                    "SimpleNamespace expected at most 1 argument, got {}",
                     args.len()
                 ),
             );
@@ -1040,25 +1310,50 @@ fn coroutine_decorator(func: i64) -> i64 {
     if !value::truthy(crate::builtins::callable(func)) {
         return exc::raise_with_message(TYPE_ERROR, "types.coroutine() expects a callable");
     }
-    for predicate in ["iscoroutinefunction", "isgeneratorfunction"] {
-        let result = crate::modules::inspect::call(predicate, &[func]);
+    let is_coroutine = crate::modules::inspect::call("iscoroutinefunction", &[func]);
+    if exc::pending() {
+        exc::clear();
+    } else if value::truthy(is_coroutine) {
+        crate::modules::inspect::mark_coroutine_function(func);
         if exc::pending() {
             exc::clear();
-            continue;
         }
-        if value::truthy(result) {
-            crate::modules::inspect::mark_coroutine_function(func);
-            if exc::pending() {
-                exc::clear();
-            }
-            return func;
-        }
+        return func;
+    }
+    let is_generator = crate::modules::inspect::call("isgeneratorfunction", &[func]);
+    if exc::pending() {
+        exc::clear();
+    } else if value::truthy(is_generator) {
+        // CPython keeps the generator function object and rewrites its code
+        // flags with `CO_ITERABLE_COROUTINE` (0x100). Hydro has no code flag
+        // setter on the function record, so installing a code object with that
+        // bit set is the observable equivalent: `func.__code__.co_flags`
+        // gains the bit while the identity and call behaviour stay unchanged.
+        // `CO_COROUTINE` stays clear, so `inspect.iscoroutinefunction` keeps
+        // reporting False exactly like CPython.
+        mark_iterable_coroutine_function(func);
+        return func;
     }
     let instance = value::instance_new(coroutine_decorator_class());
     let roots = heap::root_values(&[instance, func]);
     value::instance_setattr(instance, "__wrapped__".to_string(), func);
     heap::release_roots(roots);
     instance
+}
+
+/// `CO_ITERABLE_COROUTINE`: the code flag `types.coroutine` adds to a
+/// generator function.
+const CO_ITERABLE_COROUTINE: u32 = 0x100;
+
+/// Marks `func` as an iterable-coroutine generator function by installing a
+/// code object whose `co_flags` carry `CO_ITERABLE_COROUTINE`.
+fn mark_iterable_coroutine_function(func: i64) {
+    let mut state = value::function_code_state(func);
+    if state.flags & CO_ITERABLE_COROUTINE == 0 {
+        state.flags |= CO_ITERABLE_COROUTINE;
+        let code = value::code_new(state);
+        value::function_set_code(func, code);
+    }
 }
 
 /// The cached `types._CoroutineDecorator` class: a callable that forwards to
@@ -1175,8 +1470,13 @@ extern "C" fn coroutine_decorator_call(argv: *const i64) -> i64 {
 /// `CO_ITERABLE_COROUTINE` pass through unchanged; a duck generator is wrapped.
 fn coroutine_wrap_result(result: i64) -> i64 {
     let roots = heap::root_values(&[result]);
+    // Generator and coroutine objects are fibers, not class instances, so
+    // their kind comes from `type_name`, not `instance_class_name`.
+    let kind = value::type_name(result);
     let name = value::instance_class_name(result);
-    if matches!(name, Some("_GeneratorWrapper" | "coroutine" | "Coroutine")) {
+    if matches!(name, Some("_GeneratorWrapper" | "coroutine" | "Coroutine"))
+        || kind == "coroutine"
+    {
         heap::release_roots(roots);
         return result;
     }
@@ -1188,9 +1488,9 @@ fn coroutine_wrap_result(result: i64) -> i64 {
         .iter()
         .all(|name| try_getattr(result, &delegation_name(name)).is_some());
     // A plain generator object is wrapped unless it already carries the
-    // iterable-coroutine flag.
-    let already_iterable_coroutine = name == Some("generator")
-        && generator_is_iterable_coroutine(result);
+    // iterable-coroutine flag on its derived `gi_code`.
+    let already_iterable_coroutine =
+        kind == "generator" && generator_is_iterable_coroutine(result);
     let wrapped = if is_generator_like && !already_iterable_coroutine {
         generator_wrapper_new(result)
     } else {
@@ -1237,7 +1537,8 @@ fn generator_wrapper_new(gen: i64) -> i64 {
     let instance = value::instance_new(generator_wrapper_class());
     let roots = heap::root_values(&[instance, gen]);
     value::instance_setattr(instance, "__wrapped".to_string(), gen);
-    let is_generator = value::instance_class_name(gen) == Some("generator");
+    // Generator objects are fibers, so their kind comes from `type_name`.
+    let is_generator = value::type_name(gen) == "generator";
     value::instance_setattr(
         instance,
         "__isgen".to_string(),
@@ -1359,9 +1660,71 @@ fn generator_wrapper_class() -> i64 {
     );
     value::function_set_full_entry(throw, generator_wrapper_throw as *const () as usize);
     methods.push(("throw".to_string(), throw));
-    let class = value::class_new("_GeneratorWrapper".to_string(), NONE, methods);
+    // The vendored `Lib/types.py` wrapper exposes the generator introspection
+    // slots as properties delegating to the wrapped object. Registering them
+    // as properties keeps `dir(wrapper)` complete (`test_types` checks the
+    // documented set) while reads stay live.
+    let mut attrs = Vec::new();
+    for attribute in [
+        "gi_code",
+        "gi_frame",
+        "gi_running",
+        "gi_suspended",
+        "gi_yieldfrom",
+        "cr_code",
+        "cr_frame",
+        "cr_running",
+        "cr_suspended",
+        "cr_await",
+    ] {
+        let getter = value::native_function_new("types", wrapper_property_name(attribute), 1);
+        let getter_roots = heap::root_values(std::slice::from_ref(&getter));
+        let property = value::property_new(getter, NONE, NONE);
+        heap::release_roots(getter_roots);
+        attrs.push((attribute.to_string(), property));
+    }
+    let class = value::class_new_full(
+        "_GeneratorWrapper".to_string(),
+        NONE,
+        methods
+            .into_iter()
+            .map(|(name, function)| (name, function, MethodKind::Normal))
+            .collect(),
+        attrs,
+    );
     globals::registry_set("types._GeneratorWrapper", class);
     class
+}
+
+/// Native function name of one `_GeneratorWrapper` introspection property.
+fn wrapper_property_name(attribute: &str) -> &'static str {
+    match attribute {
+        "gi_code" => "_generator_wrapper_get_gi_code",
+        "gi_frame" => "_generator_wrapper_get_gi_frame",
+        "gi_running" => "_generator_wrapper_get_gi_running",
+        "gi_suspended" => "_generator_wrapper_get_gi_suspended",
+        "gi_yieldfrom" => "_generator_wrapper_get_gi_yieldfrom",
+        "cr_code" => "_generator_wrapper_get_cr_code",
+        "cr_frame" => "_generator_wrapper_get_cr_frame",
+        "cr_running" => "_generator_wrapper_get_cr_running",
+        "cr_suspended" => "_generator_wrapper_get_cr_suspended",
+        "cr_await" => "_generator_wrapper_get_cr_await",
+        _ => "_generator_wrapper_get_unknown",
+    }
+}
+
+/// The wrapped-generator attribute an introspection property delegates to.
+fn wrapper_property_target(function: &str) -> Option<&'static str> {
+    Some(match function {
+        "_generator_wrapper_get_gi_code" | "_generator_wrapper_get_cr_code" => "gi_code",
+        "_generator_wrapper_get_gi_frame" | "_generator_wrapper_get_cr_frame" => "gi_frame",
+        "_generator_wrapper_get_gi_running" | "_generator_wrapper_get_cr_running" => "gi_running",
+        "_generator_wrapper_get_gi_suspended" | "_generator_wrapper_get_cr_suspended" => {
+            "gi_suspended"
+        }
+        "_generator_wrapper_get_gi_yieldfrom" | "_generator_wrapper_get_cr_await" => "gi_yieldfrom",
+        _ => return None,
+    })
 }
 
 fn wrapper_method(name: &'static str, params: &[&str], entry: usize) -> i64 {
@@ -1381,6 +1744,27 @@ fn wrapper_method(name: &'static str, params: &[&str], entry: usize) -> i64 {
 
 fn wrapper_target(instance: i64) -> Option<i64> {
     value::instance_attr(instance, "__wrapped")
+}
+
+/// Reads one introspection property (`gi_code`, `cr_frame`, ...) off the
+/// wrapped generator object.
+fn wrapper_property_get(function: &str, args: &[i64]) -> i64 {
+    let Some(attribute) = wrapper_property_target(function) else {
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("module 'types' has no attribute '{function}'"),
+        );
+    };
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "_GeneratorWrapper property needs a receiver");
+    };
+    let Some(target) = wrapper_target(instance) else {
+        return exc::raise_with_message(ATTRIBUTE_ERROR, "wrapper has no target");
+    };
+    let roots = heap::root_values(&[target]);
+    let result = methods::getattr(target, attribute.as_ptr(), attribute.len());
+    heap::release_roots(roots);
+    result
 }
 
 fn wrapper_forward(instance: i64, method: &str, args: &[i64]) -> i64 {
@@ -1408,7 +1792,7 @@ extern "C" fn generator_wrapper_init(argv: *const i64) -> i64 {
     let gen = unsafe { *argv.add(1) };
     let roots = heap::root_values(&[instance, gen]);
     value::instance_setattr(instance, "__wrapped".to_string(), gen);
-    let is_generator = value::instance_class_name(gen) == Some("generator");
+    let is_generator = value::type_name(gen) == "generator";
     value::instance_setattr(
         instance,
         "__isgen".to_string(),
@@ -1516,6 +1900,9 @@ extern "C" fn generator_wrapper_getattr(argv: *const i64) -> i64 {
 /// still normalized to its origin before class creation, so it reports the
 /// origin unless the class namespace recorded the alias itself.)
 fn get_original_bases(class: i64) -> i64 {
+    // Builtin type spellings (`int`, `list`, ...) name the cached native
+    // class; `cls.__dict__`/`__bases__` are read from it, like CPython.
+    let class = value::normalize_class_base(class);
     let Some(state) = value::as_class(class) else {
         return exc::raise_with_message(
             TYPE_ERROR,
@@ -1881,12 +2268,179 @@ pub(crate) fn dynamic_class_attribute_method(function: &str, args: &[i64]) -> Op
     })
 }
 
+/// The cached predicate function a descriptor type name resolves to.
+///
+/// `types.BuiltinFunctionType` and `types.BuiltinMethodType` are the same
+/// object in CPython, so both spellings share one cache entry.
+fn descriptor_predicate(name: &str) -> i64 {
+    let (key, canonical) = match name {
+        "BuiltinFunctionType" => ("types.BuiltinMethodType.predicate", "BuiltinMethodType"),
+        "BuiltinMethodType" => ("types.BuiltinMethodType.predicate", "BuiltinMethodType"),
+        "ClassMethodDescriptorType" => (
+            "types.ClassMethodDescriptorType.predicate",
+            "ClassMethodDescriptorType",
+        ),
+        "MethodDescriptorType" => (
+            "types.MethodDescriptorType.predicate",
+            "MethodDescriptorType",
+        ),
+        "MethodWrapperType" => ("types.MethodWrapperType.predicate", "MethodWrapperType"),
+        "WrapperDescriptorType" => (
+            "types.WrapperDescriptorType.predicate",
+            "WrapperDescriptorType",
+        ),
+        other => {
+            // Every predicate name is one of the constants above; keep a
+            // defensive spelling for a program-level alias.
+            return exc::raise_with_message(
+                ATTRIBUTE_ERROR,
+                &format!("module 'types' has no attribute '{other}'"),
+            );
+        }
+    };
+    if let Some(cached) = globals::registry_get(key) {
+        return cached;
+    }
+    let function = value::native_function_new("types", canonical, 1);
+    let roots = heap::root_values(std::slice::from_ref(&function));
+    globals::registry_set(key, function);
+    heap::release_roots(roots);
+    function
+}
+
+/// How a builtin-bound callable is classified for `isinstance`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundCategory {
+    /// `str.join`, `list.append`: an unbound method of a builtin type.
+    MethodDescriptor,
+    /// `''.join`, `[].append`, `int.from_bytes`, `int.__new__`: a method bound
+    /// to an instance or a classmethod reached through its type.
+    BuiltinMethod,
+    /// `object().__str__`, `(42).__lt__`: a slot wrapper bound to an instance.
+    MethodWrapper,
+}
+
+/// The parameter names a builtin type exposes as classmethods/staticmethods
+/// rather than unbound method descriptors.
+fn is_type_level_classmethod(method: &str) -> bool {
+    matches!(
+        method,
+        "from_bytes" | "fromhex" | "fromkeys" | "maketrans" | "mro" | "__new__"
+    )
+}
+
+fn is_dunder(name: &str) -> bool {
+    name.len() > 4 && name.starts_with("__") && name.ends_with("__")
+}
+
+/// Whether a bound method delegates to a user-defined function.
+fn bound_method_is_user(receiver: i64, method: &str) -> bool {
+    methods::bound_method_function(receiver, method)
+        .and_then(value::as_function)
+        .is_some_and(|function| {
+            matches!(
+                &function.body,
+                value::FunctionBody::Wrapper { .. }
+                    | value::FunctionBody::Host { .. }
+                    | value::FunctionBody::Exec { .. }
+            )
+        })
+}
+
+/// Classifies a `FunctionBody::BoundMethod` value.
+fn bound_method_category(receiver: i64, method: &str) -> Option<BoundCategory> {
+    if bound_method_is_user(receiver, method) {
+        return None;
+    }
+    // Reached through a builtin type spelling (`str.join`) or a class value:
+    // CPython reports an unbound method descriptor, except for the attributes
+    // that are classmethods/staticmethods on the type.
+    if value::builtin_type_class(receiver).is_some() || value::as_class(receiver).is_some() {
+        return Some(if is_type_level_classmethod(method) {
+            BoundCategory::BuiltinMethod
+        } else {
+            BoundCategory::MethodDescriptor
+        });
+    }
+    // An instance of a Hydro class with a native slot (`object().__str__`).
+    if value::instance_class_value(receiver).is_some() {
+        return Some(if is_dunder(method) {
+            BoundCategory::MethodWrapper
+        } else {
+            BoundCategory::BuiltinMethod
+        });
+    }
+    // A scalar/container receiver (`''.join`, `(42).__lt__`).
+    Some(if is_dunder(method) {
+        BoundCategory::MethodWrapper
+    } else {
+        BoundCategory::BuiltinMethod
+    })
+}
+
+fn value_bound_category(value_arg: i64) -> Option<BoundCategory> {
+    let function = value::as_function(value_arg)?;
+    match &function.body {
+        value::FunctionBody::BoundMethod { receiver, method } => {
+            bound_method_category(*receiver, method)
+        }
+        _ => None,
+    }
+}
+
+/// `isinstance(v, types.<descriptor type>)` for the descriptor type names.
+fn descriptor_type_matches(value_arg: i64, name: &str) -> bool {
+    match name {
+        "MethodDescriptorType" => value_bound_category(value_arg)
+            == Some(BoundCategory::MethodDescriptor),
+        "BuiltinMethodType" | "BuiltinFunctionType" => match value_bound_category(value_arg) {
+            Some(BoundCategory::BuiltinMethod) => true,
+            None => value::as_function(value_arg).is_some_and(|function| {
+                matches!(
+                    &function.body,
+                    value::FunctionBody::Native { .. } | value::FunctionBody::Builtin(_)
+                )
+            }),
+            Some(_) => false,
+        },
+        "MethodWrapperType" => {
+            value_bound_category(value_arg) == Some(BoundCategory::MethodWrapper)
+        }
+        // `int.__dict__['from_bytes']`: a classmethod descriptor. The runtime
+        // binds it to the type it was read through, so both the class object
+        // and the builtin type spelling identify the same classmethod.
+        "ClassMethodDescriptorType" => match value_bound_category(value_arg) {
+            Some(BoundCategory::BuiltinMethod) => value::as_function(value_arg)
+                .and_then(|function| match &function.body {
+                    value::FunctionBody::BoundMethod { receiver, method } => Some(
+                        is_type_level_classmethod(method)
+                            && (value::as_class(*receiver).is_some()
+                                || value::builtin_type_class(*receiver).is_some()),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or(false),
+            _ => value::as_descriptor(value_arg).is_some_and(|descriptor| {
+                descriptor.kind == value::DescriptorKind::Classmethod
+            }),
+        },
+        // Hydro's wrapper descriptor values are native functions without a
+        // distinct class; answering `false` keeps the name a real predicate
+        // instead of matching every property object.
+        "WrapperDescriptorType" => false,
+        _ => false,
+    }
+}
+
 /// `isinstance` membership for the `types` names that are exposed as module
 /// functions (so the module value is the native function, not the class).
 pub(crate) fn type_check_target(value_arg: i64, name: &str) -> Option<bool> {
     match name {
         "FunctionType" => Some(value::as_function(value_arg).is_some()),
         "UnionType" => Some(is_union(value_arg)),
+        _ if DESCRIPTOR_PREDICATES.contains(&name) => {
+            Some(descriptor_type_matches(value_arg, name))
+        }
         _ => None,
     }
 }
@@ -2356,13 +2910,67 @@ pub(crate) fn simple_namespace_class() -> i64 {
     if let Some(cached) = globals::registry_get(KEY) {
         return cached;
     }
-    let repr = value::native_function_new("builtins", "repr", 1);
-    let roots = heap::root_values(std::slice::from_ref(&repr));
+    let init = namespace_method(
+        "SimpleNamespace.__init__",
+        vec![
+            self_parameter(),
+            value::ParamMeta {
+                name: "mapping".to_string(),
+                kind: ParamKind::Positional,
+                default: Some(NONE),
+            },
+            value::ParamMeta {
+                name: "kwargs".to_string(),
+                kind: ParamKind::KwArg,
+                default: Some(NONE),
+            },
+        ],
+        simple_namespace_init as *const () as usize,
+    );
+    let repr = namespace_method(
+        "_simple_namespace_repr",
+        vec![self_parameter()],
+        simple_namespace_repr as *const () as usize,
+    );
+    let eq = namespace_method(
+        "_simple_namespace_eq",
+        vec![self_parameter(), other_parameter()],
+        simple_namespace_eq as *const () as usize,
+    );
+    let ne = namespace_method(
+        "_simple_namespace_ne",
+        vec![self_parameter(), other_parameter()],
+        simple_namespace_ne as *const () as usize,
+    );
+    let replace = namespace_method(
+        "_simple_namespace_replace",
+        vec![
+            self_parameter(),
+            value::ParamMeta {
+                name: "changes".to_string(),
+                kind: ParamKind::KwArg,
+                default: Some(NONE),
+            },
+        ],
+        simple_namespace_replace as *const () as usize,
+    );
+    let roots = heap::root_values(&[init, repr, eq, ne, replace]);
     let class = value::class_new_full(
         "SimpleNamespace".to_string(),
         NONE,
-        Vec::new(),
-        vec![("__repr__".to_string(), repr)],
+        vec![
+            ("__init__".to_string(), init, MethodKind::Normal),
+            ("__repr__".to_string(), repr, MethodKind::Normal),
+            // `object.__str__` delegates to `__repr__`; make the slot explicit
+            // so `str(ns)` renders the same text without entering the default
+            // instance renderer.
+            ("__str__".to_string(), repr, MethodKind::Normal),
+            ("__eq__".to_string(), eq, MethodKind::Normal),
+            ("__ne__".to_string(), ne, MethodKind::Normal),
+            ("__replace__".to_string(), replace, MethodKind::Normal),
+        ],
+        // Defining `__eq__` makes the type unhashable in CPython.
+        vec![("__hash__".to_string(), NONE)],
     );
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     globals::registry_set(KEY, class);
@@ -2371,38 +2979,285 @@ pub(crate) fn simple_namespace_class() -> i64 {
     class
 }
 
-/// `SimpleNamespace(mapping=None)`: copies the mapping into a namespace.
-fn simple_namespace(mapping: i64) -> i64 {
-    if mapping == NONE {
-        return value::namespace_new(Vec::new());
+fn other_parameter() -> value::ParamMeta {
+    value::ParamMeta {
+        name: "other".to_string(),
+        kind: ParamKind::Positional,
+        default: None,
     }
-    let Some(pairs) = value::as_dict(mapping) else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "SimpleNamespace() argument must be a mapping, not {}",
-                value::type_name(mapping)
-            ),
+}
+
+fn namespace_method(name: &'static str, params: Vec<value::ParamMeta>, entry: usize) -> i64 {
+    let function = value::native_function_new("types", name, usize::MAX);
+    value::function_set_signature(function, params);
+    value::function_set_full_entry(function, entry);
+    function
+}
+
+/// `SimpleNamespace(mapping=None, /, **kwargs)`: constructs an instance of the
+/// cached class and copies the mapping into its live attribute dictionary.
+fn simple_namespace(mapping: i64) -> i64 {
+    let class = simple_namespace_class();
+    let roots = heap::root_values(&[class]);
+    let instance = value::instance_new(class);
+    let instance_roots = heap::root_values(std::slice::from_ref(&instance));
+    if mapping != NONE {
+        apply_namespace_mapping(instance, mapping);
+    }
+    heap::release_roots(instance_roots);
+    heap::release_roots(roots);
+    instance
+}
+
+/// Copies `mapping`'s items into `instance`'s attribute table.
+///
+/// The argument follows `dict`'s constructor contract (a mapping or an
+/// iterable of pairs); using the `dict` builtin keeps `UserDict`, `OrderedDict`
+/// and sequence forms uniform with CPython.
+fn apply_namespace_mapping(instance: i64, mapping: i64) {
+    // A non-dict argument goes through `dict(...)` so sequence-of-pairs and
+    // mapping-protocol forms follow CPython's constructor contract.
+    let converted = if value::as_dict(mapping).is_some() {
+        NONE
+    } else {
+        let converted = crate::core::builtins::call_builtin(
+            hydro_ir::Builtin::Dict,
+            1,
+            &mapping as *const i64,
         );
+        if exc::pending() {
+            return;
+        }
+        converted
     };
-    // The snapshot keeps the borrow independent of the allocations performed
-    // while decoding the attribute names; the values themselves stay reachable
-    // through the mapping argument.
-    let snapshot = pairs.to_vec();
-    let mut attributes = Vec::with_capacity(snapshot.len());
-    for (key, item) in snapshot {
+    let converted_roots = heap::root_values(&[converted]);
+    let source = if converted == NONE { mapping } else { converted };
+    let pairs = value::as_dict(source)
+        .map(|pairs| pairs.to_vec())
+        .unwrap_or_default();
+    for (key, item) in pairs {
         let Some(name) = value::as_str(key) else {
-            return exc::raise_with_message(
+            exc::raise_with_message(
                 TYPE_ERROR,
                 &format!(
                     "SimpleNamespace() attribute names must be str, not {}",
                     value::type_name(key)
                 ),
             );
+            break;
         };
-        attributes.push((name.to_string(), item));
+        let name = name.to_string();
+        let roots = heap::root_values(&[instance, item]);
+        value::instance_setattr(instance, name, item);
+        heap::release_roots(roots);
     }
-    value::namespace_new(attributes)
+    heap::release_roots(converted_roots);
+}
+
+extern "C" fn simple_namespace_init(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`, the optional mapping and the
+    // collected `**kwargs` dictionary.
+    let instance = unsafe { *argv };
+    let mapping = unsafe { *argv.add(1) };
+    let kwargs = unsafe { *argv.add(2) };
+    if mapping != NONE {
+        apply_namespace_mapping(instance, mapping);
+        if exc::pending() {
+            return NONE;
+        }
+    }
+    if let Some(pairs) = value::as_dict(kwargs) {
+        let snapshot = pairs.to_vec();
+        for (key, item) in snapshot {
+            let Some(name) = value::as_str(key) else {
+                return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+            };
+            let name = name.to_string();
+            let roots = heap::root_values(&[instance, item]);
+            value::instance_setattr(instance, name, item);
+            heap::release_roots(roots);
+        }
+    }
+    NONE
+}
+
+thread_local! {
+    /// `SimpleNamespace` instances whose `repr` is being rendered, so a
+    /// namespace that contains itself reports `namespace(...)` like CPython.
+    static NAMESPACE_REPR_DEPTH: std::cell::RefCell<std::collections::HashSet<i64>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+struct NamespaceReprGuard(i64);
+
+impl Drop for NamespaceReprGuard {
+    fn drop(&mut self) {
+        NAMESPACE_REPR_DEPTH.with(|active| {
+            active.borrow_mut().remove(&self.0);
+        });
+    }
+}
+
+extern "C" fn simple_namespace_repr(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self`.
+    let instance = unsafe { *argv };
+    let recursive = NAMESPACE_REPR_DEPTH.with(|active| !active.borrow_mut().insert(instance));
+    if recursive {
+        return value::str_alloc("namespace(...)".to_string());
+    }
+    let _guard = NamespaceReprGuard(instance);
+    let name = value::instance_class_value(instance)
+        .map(|class| {
+            if class == simple_namespace_class() {
+                "namespace".to_string()
+            } else {
+                value::class_display_name(class).unwrap_or("namespace").to_string()
+            }
+        })
+        .unwrap_or_else(|| "namespace".to_string());
+    let Some(attributes) = value::instance_attributes(instance) else {
+        return value::str_alloc(format!("{name}()"));
+    };
+    let pairs = attributes.snapshot();
+    let mut out = String::from(&name);
+    out.push('(');
+    let mut first = true;
+    for (attribute, item) in pairs {
+        if attribute.starts_with('\u{0}') {
+            continue;
+        }
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        out.push_str(&attribute);
+        out.push('=');
+        out.push_str(&value::repr(item));
+    }
+    out.push(')');
+    value::str_alloc(out)
+}
+
+/// True when `other` is a `types.SimpleNamespace` (or subclass) instance.
+fn is_simple_namespace_instance(other: i64) -> bool {
+    value::as_instance(other)
+        .is_some_and(|state| value::class_mro(state.class).contains(&simple_namespace_class()))
+}
+
+fn namespace_attributes_equal(left: i64, right: i64) -> bool {
+    let (Some(left_attrs), Some(right_attrs)) = (
+        value::instance_attributes(left),
+        value::instance_attributes(right),
+    ) else {
+        return false;
+    };
+    let left_pairs = left_attrs.snapshot();
+    let right_pairs = right_attrs.snapshot();
+    let visible = |pairs: &[(String, i64)]| -> Vec<(String, i64)> {
+        pairs
+            .iter()
+            .filter(|(name, _)| !name.starts_with('\u{0}'))
+            .cloned()
+            .collect()
+    };
+    let left_pairs = visible(&left_pairs);
+    let right_pairs = visible(&right_pairs);
+    if left_pairs.len() != right_pairs.len() {
+        return false;
+    }
+    left_pairs.iter().all(|(name, item)| {
+        right_pairs.iter().any(|(other_name, other_item)| {
+            other_name == name && crate::container::equals(*item, *other_item)
+        })
+    })
+}
+
+extern "C" fn simple_namespace_eq(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self` and `other`.
+    let instance = unsafe { *argv };
+    let other = unsafe { *argv.add(1) };
+    if !is_simple_namespace_instance(other) {
+        return value::NOT_IMPLEMENTED;
+    }
+    value::bool_value(namespace_attributes_equal(instance, other))
+}
+
+extern "C" fn simple_namespace_ne(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self` and `other`.
+    let instance = unsafe { *argv };
+    let other = unsafe { *argv.add(1) };
+    if !is_simple_namespace_instance(other) {
+        return value::NOT_IMPLEMENTED;
+    }
+    value::bool_value(!namespace_attributes_equal(instance, other))
+}
+
+/// `SimpleNamespace.__replace__(**changes)`: rebuilds the same class with the
+/// current attributes overlaid by `changes`, exactly like `copy.replace`.
+extern "C" fn simple_namespace_replace(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `self` and the collected `**changes` dict.
+    let instance = unsafe { *argv };
+    let changes = unsafe { *argv.add(1) };
+    let Some(class) = value::instance_class_value(instance) else {
+        return exc::raise_with_message(TYPE_ERROR, "SimpleNamespace has no class");
+    };
+    let mut merged: Vec<(String, i64)> = value::instance_attributes(instance)
+        .map(|attributes| {
+            attributes
+                .snapshot()
+                .into_iter()
+                .filter(|(name, _)| !name.starts_with('\u{0}'))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(pairs) = value::as_dict(changes) {
+        for (key, item) in pairs.to_vec() {
+            let Some(name) = value::as_str(key) else {
+                return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+            };
+            if let Some(existing) = merged.iter_mut().find(|(existing, _)| existing.as_str() == name) {
+                existing.1 = item;
+            } else {
+                merged.push((name.to_string(), item));
+            }
+        }
+    }
+    // Build the keyword buffer: name strings and values must stay rooted until
+    // the class call finishes.
+    let roots = heap::root_values(&[class, instance, changes]);
+    let mark = heap::root_values(&[]);
+    let mut pair_values: Vec<i64> = Vec::with_capacity(merged.len() * 2);
+    for (name, item) in &merged {
+        let key = value::str_alloc(name.clone());
+        heap::root_values(std::slice::from_ref(&key));
+        pair_values.push(key);
+        pair_values.push(*item);
+    }
+    let result = crate::builtins::call_kw(
+        class,
+        0,
+        std::ptr::null(),
+        merged.len(),
+        pair_values.as_ptr(),
+    );
+    heap::release_roots(mark);
+    heap::release_roots(roots);
+    if exc::pending() {
+        return NONE;
+    }
+    if !is_simple_namespace_instance(result) {
+        let qualname = value::class_qualname(class)
+            .unwrap_or_else(|| value::class_display_name(class).unwrap_or("SimpleNamespace"))
+            .to_string();
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "expect types.SimpleNamespace type, but {qualname}() returned '{}' object",
+                value::type_name(result)
+            ),
+        );
+    }
+    result
 }
 
 /// Entry points consumed by the shared dispatcher through the generated

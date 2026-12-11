@@ -102,9 +102,6 @@ pub(crate) fn call(
                     return builtins::call(function, argc, argv);
                 }
                 "getter" | "setter" | "deleter" => {
-                    let fget = state.fget();
-                    let fset = state.fset();
-                    let fdel = state.fdel();
                     let new_value = if argc == 0 {
                         NONE
                     } else {
@@ -114,12 +111,11 @@ pub(crate) fn call(
                             .copied()
                             .unwrap_or(NONE)
                     };
-                    let property = match method.as_str() {
-                        "getter" => value::property_new(new_value, fset, fdel),
-                        "setter" => value::property_new(fget, new_value, fdel),
-                        _ => value::property_new(fget, fset, new_value),
+                    return match method.as_str() {
+                        "getter" => property_copy_value(obj, new_value, NONE, NONE),
+                        "setter" => property_copy_value(obj, NONE, new_value, NONE),
+                        _ => property_copy_value(obj, NONE, NONE, new_value),
                     };
-                    return property;
                 }
                 _ => {}
             }
@@ -271,7 +267,7 @@ pub(crate) fn call(
         // Same rule as for strings: copy the payload out first.
         return bytes_method(obj, bytes.to_vec(), &method, &args);
     }
-    if value::as_range(obj).is_some() {
+    if value::range_bounds(obj).is_some() {
         return range_method(obj, &method, &args);
     }
     if value::as_list(obj).is_some() {
@@ -641,16 +637,52 @@ pub(crate) fn super_proxy(obj: i64, argc: usize, argv: *const i64) -> i64 {
     value::super_new(class, obj)
 }
 
+/// The class whose linearization a `super()` proxy delegates through.
+///
+/// CPython's `supercheck` picks this receiver class:
+/// - an instance uses its class (`super(C, obj)` searches `type(obj)`'s MRO);
+/// - a class object that derives from the start class keeps itself
+///   (`classmethod` bodies: `super(B, cls)` with `issubclass(cls, B)`);
+/// - any other class object uses its metatype, which is what makes
+///   `super().mro()` inside `class Meta(type)` reach `type.mro` (the new class
+///   is an instance of `Meta`, not a subclass of it);
+/// - every other object uses its type.
+fn super_owner(object: i64, start: i64) -> Option<i64> {
+    if let Some(class) = value::instance_class_value(object) {
+        return Some(class);
+    }
+    if value::as_class(object).is_some() {
+        if value::is_subclass_of(object, start) {
+            return Some(object);
+        }
+        let metaclass = value::class_metaclass(object);
+        return Some(if metaclass == NONE {
+            value::native_class("type")
+        } else {
+            metaclass
+        });
+    }
+    let class = value::type_class(object);
+    (class != NONE).then_some(class)
+}
+
+/// `super().__self_class__`: the receiver class `supercheck` computed.
+fn super_receiver_class(object: i64, start: i64) -> Option<i64> {
+    if value::as_class(object).is_some() {
+        return super_owner(object, start);
+    }
+    if let Some(class) = value::instance_class_value(object) {
+        return Some(class);
+    }
+    Some(value::type_class(object))
+}
+
 /// Calls `super(...).name(...)` through the proxy's MRO position.
 fn super_method(proxy: i64, method: &str, args: &[i64]) -> i64 {
     let Some(state) = value::as_super(proxy) else {
         return attribute_error(proxy, method);
     };
-    let owner = if let Some(class) = value::instance_class_value(state.object) {
-        class
-    } else if value::as_class(state.object).is_some() {
-        state.object
-    } else {
+    let Some(owner) = super_owner(state.object, state.class) else {
         return attribute_error(proxy, method);
     };
     let Some((entry_owner, entry)) = value::class_lookup_after_owner(owner, state.class, method)
@@ -686,20 +718,11 @@ fn super_getattr(proxy: i64, attr: &str) -> Option<i64> {
             if state.object == NONE {
                 return None;
             }
-            if value::as_class(state.object).is_some() {
-                return Some(state.object);
-            }
-            return value::instance_class_value(state.object);
+            return super_receiver_class(state.object, state.class);
         }
         _ => {}
     }
-    let owner = if let Some(class) = value::instance_class_value(state.object) {
-        class
-    } else if value::as_class(state.object).is_some() {
-        state.object
-    } else {
-        return None;
-    };
+    let owner = super_owner(state.object, state.class)?;
     let entry = value::class_lookup_after(owner, state.class, attr);
     if entry.is_none() && std::env::var_os("HYDRO_DEBUG_SUPER").is_some() {
         let mro: Vec<&str> = value::class_mro(owner)
@@ -1114,8 +1137,9 @@ fn bind_builtin_descriptor(
             let getter = state.fget();
             if getter == NONE {
                 // A blank `property()` has no `fget`: reading through it is an
-                // `AttributeError`, not a call of `None`.
-                return exc::raise_with_message(ATTRIBUTE_ERROR, "property has no getter");
+                // `AttributeError` naming the attribute and owner, not a call
+                // of `None`.
+                return property_missing_accessor(owner, state, "getter");
             }
             call_receiver_callable(getter, instance, owner, "property", &[])
         }
@@ -1198,6 +1222,102 @@ fn call_receiver_callable(
     builtins::call(target, call_args.len(), call_args.as_ptr())
 }
 
+/// CPython's `property_name`: the name recorded by `__set_name__` or an
+/// explicit `__name__` assignment, else the getter's own `__name__`.
+///
+/// `None` means the property has no name (the accessor-less message then
+/// names only the owning type). A non-`AttributeError` raised by the getter
+/// lookup propagates to the caller.
+fn property_recorded_name(state: &value::DescriptorState) -> Option<i64> {
+    if let Some(name) = state.attr("__name__") {
+        return Some(name);
+    }
+    let getter = state.fget();
+    if getter == NONE {
+        return None;
+    }
+    let name = getattr(getter, b"__name__".as_ptr(), 8);
+    if exc::pending() {
+        if exc::pending_tag() == i64::from(ATTRIBUTE_ERROR) {
+            exc::clear();
+            return None;
+        }
+        return Some(NONE);
+    }
+    (name != NONE).then_some(name)
+}
+
+/// `AttributeError` for a property access without the requested accessor.
+///
+/// CPython's `property_descr_get`/`property_descr_set` name the attribute
+/// (`prop_name`) and the owning type's *qualified* name:
+/// `property 'foo' of 'Outer.cls' object has no getter`.
+fn property_missing_accessor(owner: i64, state: &value::DescriptorState, verb: &str) -> i64 {
+    let name = property_recorded_name(state);
+    if exc::pending() {
+        return NONE;
+    }
+    let qualname = value::class_qualname(owner).map(str::to_string);
+    let message = match (name, qualname) {
+        (Some(name), Some(qualname)) => format!(
+            "property {} of {} object has no {verb}",
+            value::repr(name),
+            value::quote_str(&qualname)
+        ),
+        (None, Some(qualname)) => format!(
+            "property of {} object has no {verb}",
+            value::quote_str(&qualname)
+        ),
+        _ => format!("property has no {verb}"),
+    };
+    exc::raise_with_message(ATTRIBUTE_ERROR, &message)
+}
+
+/// `property.getter/setter/deleter`: CPython's `property_copy`.
+///
+/// The copy is of the receiver's own type (`class P(property)` keeps `P`), a
+/// `None` replacement keeps the old accessor, and the docstring follows
+/// `getter_doc`: a getter-derived docstring is re-derived from the new getter,
+/// while an explicit one is preserved. The recorded name is copied too.
+fn property_copy_value(obj: i64, get: i64, set: i64, del: i64) -> i64 {
+    let Some(state) = value::as_descriptor(obj) else {
+        return attribute_error(obj, "getter");
+    };
+    if value::as_instance(obj).is_some() {
+        // A Python subclass: construct the copy through its class, exactly
+        // like CPython's `PyObject_CallFunctionObjArgs(type, ...)`.
+        let Some(class) = value::instance_class_value(obj) else {
+            return attribute_error(obj, "getter");
+        };
+        let new_get = if get == NONE { state.fget() } else { get };
+        let new_set = if set == NONE { state.fset() } else { set };
+        let new_del = if del == NONE { state.fdel() } else { del };
+        let doc = if state.has_getter_doc() && new_get != NONE {
+            NONE
+        } else {
+            state.attr("__doc__").unwrap_or(NONE)
+        };
+        let arguments = [new_get, new_set, new_del, doc];
+        let roots = crate::heap::root_values(&arguments);
+        let copy = crate::core::builtins::call(class, 4, arguments.as_ptr());
+        if !exc::pending() {
+            if let Some(name) = state.attr("__name__") {
+                if let Some(copy_state) = value::as_descriptor(copy) {
+                    copy_state.set_attr(copy, "__name__".to_string(), name);
+                }
+            }
+        }
+        crate::heap::release_roots(roots);
+        return copy;
+    }
+    value::property_copy_native(
+        state,
+        (get != NONE).then_some(get),
+        (set != NONE).then_some(set),
+        (del != NONE).then_some(del),
+    )
+}
+
 /// Methods of a built-in descriptor value: `property.getter/setter/deleter`
 /// plus the descriptor protocol and `__set_name__`, and the
 /// `type.__annotations__` getset descriptor's `__get__`/`__set__`.
@@ -1222,9 +1342,9 @@ fn descriptor_value_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             match method {
-                "getter" => value::property_new(args[0], state.fset(), state.fdel()),
-                "setter" => value::property_new(fget, args[0], state.fdel()),
-                _ => value::property_new(fget, state.fset(), args[0]),
+                "getter" => property_copy_value(obj, args[0], NONE, NONE),
+                "setter" => property_copy_value(obj, NONE, args[0], NONE),
+                _ => property_copy_value(obj, NONE, NONE, args[0]),
             }
         }
         // `property.__get__(instance[, owner])`: class access returns the
@@ -1239,7 +1359,12 @@ fn descriptor_value_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return obj;
             }
             if fget == NONE {
-                return exc::raise_with_message(ATTRIBUTE_ERROR, "property has no getter");
+                let owner = if owner != NONE {
+                    owner
+                } else {
+                    value::type_class(instance)
+                };
+                return property_missing_accessor(owner, state, "getter");
             }
             call_receiver_callable(fget, instance, owner, "property", &[])
         }
@@ -1250,7 +1375,8 @@ fn descriptor_value_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             let setter = state.fset();
             if setter == NONE {
-                return exc::raise_with_message(ATTRIBUTE_ERROR, "property has no setter");
+                let owner = value::type_class(args[0]);
+                return property_missing_accessor(owner, state, "setter");
             }
             call_receiver_callable(setter, args[0], NONE, "property", &[args[1]])
         }
@@ -1261,7 +1387,8 @@ fn descriptor_value_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             let deleter = state.fdel();
             if deleter == NONE {
-                return exc::raise_with_message(ATTRIBUTE_ERROR, "property has no deleter");
+                let owner = value::type_class(args[0]);
+                return property_missing_accessor(owner, state, "deleter");
             }
             call_receiver_callable(deleter, args[0], NONE, "property", &[])
         }
@@ -1269,10 +1396,14 @@ fn descriptor_value_method(obj: i64, method: &str, args: &[i64]) -> i64 {
         // (used when the property has no getter-derived name) and gives the
         // containing ABC a chance to compute `__abstractmethods__`, which is
         // where CPython's `ABCMeta.__new__` evaluates each descriptor's
-        // `__isabstractmethod__`.
+        // `__isabstractmethod__`. A wrong argument count is CPython's
+        // `METH_VARARGS` arity error, naming two positional parameters.
         "__set_name__" => {
-            if let Some(err) = check_arity("property", method, args.len(), 2, 2) {
-                return err;
+            if args.len() != 2 {
+                return type_error(format!(
+                    "__set_name__() takes 2 positional arguments but {} were given",
+                    args.len()
+                ));
             }
             if value::as_str(args[1]).is_none() {
                 return type_error("attribute name must be string".to_string());
@@ -2044,7 +2175,10 @@ fn call_user_method_kw(
                 };
                 crate::heap::release_roots(roots);
                 return match created {
-                    Some(fiber) => fiber,
+                    Some(fiber) => {
+                        crate::core::builtins::attach_generator_code(function, fiber);
+                        fiber
+                    }
                     None => exc::raise_with_message(
                         RUNTIME_ERROR,
                         "cannot allocate a generator/coroutine stack",
@@ -3565,9 +3699,11 @@ pub(crate) extern "C" fn object_init_entry(argv: *const i64) -> i64 {
             "object.__init__() takes exactly one argument (the instance to initialize)".to_string(),
         );
     }
+    // CPython's `object_init` for a type that overrides neither slot: the
+    // class-name spelling names the inherited `__init__` slot.
     let name = value::class_display_name(class).unwrap_or("object");
     type_error(format!(
-        "{name}() takes exactly one argument ({count} given)"
+        "{name}.__init__() takes exactly one argument (the instance to initialize)"
     ))
 }
 
@@ -4085,8 +4221,27 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     {
         if let Some(class) = value::instance_class_value(obj) {
             if let Some(entry) = value::class_lookup(class, attr) {
+                // The instance dictionary wins over a non-data descriptor
+                // (CPython's namedtuple fields are `_tuplegetter`s whose
+                // value lives in the instance `__dict__`).
+                if !is_data_descriptor(&entry) {
+                    if let Some(attribute) = value::instance_attr(obj, attr) {
+                        return attribute;
+                    }
+                }
                 match entry {
-                    value::ClassEntry::Attr(item) => return item,
+                    value::ClassEntry::Attr(item) => {
+                        if is_descriptor_function(item) {
+                            return value::bound_method_new(obj, attr.to_string());
+                        }
+                        if let Some(result) = descriptor_get(item, obj, class) {
+                            return result;
+                        }
+                        return item;
+                    }
+                    value::ClassEntry::Method(hydro_ir::MethodKind::Property, function) => {
+                        return crate::builtins::call(function, 1, &obj as *const i64);
+                    }
                     value::ClassEntry::Method(kind, function) => {
                         return match kind {
                             hydro_ir::MethodKind::Normal => value::partial_new(function, vec![obj]),
@@ -4103,11 +4258,12 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             }
         }
     }
-    if attr == "__class__" {
+    if attr == "__class__" && value::instance_class_value(obj).is_none() {
         // A builtin type spelling (`int`, `str`, `object`, ...) is a function
         // value in the runtime but names a real class in Python, so its type
         // is the metaclass of that class, not `function`: `int.__class__` is
-        // `type` in CPython.
+        // `type` in CPython. Instances fall through to the instance branch,
+        // where a class-body `__class__` attribute shadows the descriptor.
         if let Some(class) = value::builtin_type_class(obj) {
             return value::type_class(class);
         }
@@ -4145,9 +4301,20 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         match fiber.kind {
             crate::fiber::FiberKind::Generator => match attr {
                 "gi_running" => return value::bool_value(crate::fiber::is_running(obj)),
+                // CPython 3.14: true while the generator is suspended at a
+                // `yield` (started, not finished, not running).
+                "gi_suspended" => {
+                    return value::bool_value(fiber.started && !fiber.done && !fiber.running)
+                }
                 "gi_yieldfrom" => return crate::fiber::yieldfrom_value(obj),
                 "gi_code" => return crate::fiber::code_value(obj),
                 "gi_frame" => return crate::fiber::frame_value(obj),
+                // The generator copies its creating function's name and
+                // qualname; a later `f.__name__` assignment only affects
+                // generators created afterwards. The values live on the
+                // attached code object (see `fiber_rename`).
+                "__name__" => return value::str_alloc(fiber_names(obj).0),
+                "__qualname__" => return value::str_alloc(fiber_names(obj).1),
                 "send" | "throw" | "close" | "__iter__" | "__next__" => {
                     return value::bound_method_new(obj, attr.to_string())
                 }
@@ -5256,13 +5423,14 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             _ => attribute_error(obj, attr),
         };
     }
-    if let Some((start, stop, step)) = value::as_range(obj) {
+    if let Some(bounds) = value::range_bounds(obj) {
         // `range.start`/`stop`/`step` are read-only data attributes on
         // CPython's range type; assignment falls through to AttributeError.
+        // They keep their exact value, so a big range exposes big ints.
         match attr {
-            "start" => return ops::int_result(start),
-            "stop" => return ops::int_result(stop),
-            "step" => return ops::int_result(step),
+            "start" => return value::bigint_new(bounds.start()),
+            "stop" => return value::bigint_new(bounds.stop()),
+            "step" => return value::bigint_new(bounds.step()),
             "__class__" => return value::type_class(obj),
             "count" | "index" | "__contains__" | "__getitem__" | "__iter__" | "__len__" => {
                 return value::bound_method_new(obj, attr.to_string())
@@ -5317,6 +5485,56 @@ pub(crate) fn hasattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
     NONE
 }
 
+/// The `(__name__, __qualname__)` a generator reports.
+///
+/// CPython copies both from the creating function at call time; Hydro records
+/// them on the code object attached to the fiber (see
+/// [`crate::core::builtins::attach_generator_code`]), so the generator keeps
+/// the values it was born with even after the function is renamed. A fiber
+/// without an attached code object (a raw generated fiber) falls back to its
+/// bare name for both.
+fn fiber_names(obj: i64) -> (String, String) {
+    let code = crate::fiber::code(obj);
+    if code != NONE {
+        if let Some(state) = value::as_code(code) {
+            return (state.name.clone(), state.qualname.clone());
+        }
+    }
+    let name = value::as_fiber(obj)
+        .map(|fiber| fiber.name.clone())
+        .unwrap_or_default();
+    (name.clone(), name)
+}
+
+/// `gen.__name__ = value` / `gen.__qualname__ = value`.
+///
+/// The generator owns its copies (CPython's `gi_name`/`gi_qualname`), so the
+/// assignment never touches the creating function's code object. Hydro stores
+/// them on the fiber's code object instead of adding fields to `FiberState`;
+/// replacing it keeps both values across later reads and leaves `gi_code`
+/// truthful about everything else.
+fn fiber_rename(obj: i64, attr: &str, text: &str) -> i64 {
+    let code = crate::fiber::code_value(obj);
+    let Some(base) = value::as_code(code) else {
+        return attribute_error(obj, attr);
+    };
+    let mut state = base.clone();
+    if attr == "__name__" {
+        state.name = text.to_string();
+    } else {
+        state.qualname = text.to_string();
+    }
+    let fresh = value::code_new(state);
+    let Some(fiber) = value::fiber_state_mut(obj) else {
+        return attribute_error(obj, attr);
+    };
+    fiber.code = fresh;
+    if attr == "__name__" {
+        fiber.name = text.to_string();
+    }
+    NONE
+}
+
 /// `obj.name = value` for modules, class instances and classes.
 ///
 /// Module assignment stores an override keyed by module name (the native spec
@@ -5364,6 +5582,35 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             return NONE;
         }
         return attribute_error(obj, attr);
+    }
+    // Generators copy their name slots from the creating function and allow
+    // rewriting them; the introspection slots are read-only getsets.
+    if let Some(fiber) = value::as_fiber(obj) {
+        if fiber.kind == crate::fiber::FiberKind::Generator {
+            match attr {
+                "__name__" | "__qualname__" => {
+                    let Some(text) = value::as_str(new_value) else {
+                        return type_error(format!("{attr} must be set to a string object"));
+                    };
+                    return fiber_rename(obj, attr, text);
+                }
+                "gi_running" | "gi_suspended" | "gi_code" | "gi_frame" | "gi_yieldfrom" => {
+                    return exc::raise_with_message(
+                        ATTRIBUTE_ERROR,
+                        &format!("attribute '{attr}' of 'generator' objects is not writable"),
+                    );
+                }
+                _ => {
+                    return exc::raise_with_message(
+                        ATTRIBUTE_ERROR,
+                        &format!(
+                            "'generator' object has no attribute '{attr}' and no __dict__ for \
+                             setting new attributes"
+                        ),
+                    )
+                }
+            }
+        }
     }
     // Exception members (`StopIteration.value`, `__context__`, `__cause__`,
     // `__suppress_context__`) are writable C-level slots, not instance-dict
@@ -5572,22 +5819,25 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
         if let Some(entry) = value::class_lookup(class, attr).filter(is_data_descriptor) {
             match &entry {
                 value::ClassEntry::Method(MethodKind::Property, _) => {
-                    let name = value::instance_class_name(obj).unwrap_or("object");
-                    return exc::raise_with_message(
-                        ATTRIBUTE_ERROR,
-                        &format!("property '{attr}' of '{name}' object has no setter"),
-                    );
+                    // A `@property`-decorated read-only method has no separate
+                    // descriptor payload; the owning class supplies the name.
+                    let qualname = value::class_qualname(class).map(str::to_string);
+                    let message = match qualname {
+                        Some(qualname) => format!(
+                            "property {} of {} object has no setter",
+                            value::quote_str(attr),
+                            value::quote_str(&qualname)
+                        ),
+                        None => format!("property {} has no setter", value::quote_str(attr)),
+                    };
+                    return exc::raise_with_message(ATTRIBUTE_ERROR, &message);
                 }
                 value::ClassEntry::Attr(descriptor) => {
                     if let Some(state) = value::as_descriptor(*descriptor) {
                         if state.kind == value::DescriptorKind::Property {
                             let setter = state.fset();
                             if setter == NONE {
-                                let name = value::instance_class_name(obj).unwrap_or("object");
-                                return exc::raise_with_message(
-                                    ATTRIBUTE_ERROR,
-                                    &format!("property '{attr}' of '{name}' object has no setter"),
-                                );
+                                return property_missing_accessor(class, state, "setter");
                             }
                             return call_receiver_callable(
                                 setter,
@@ -5936,6 +6186,29 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
     if let Some(result) = exc::exception_delattr(obj, attr) {
         return result;
     }
+    // A generator's name slots cannot be deleted; CPython reports the same
+    // TypeError its setter uses for a non-string assignment.
+    if value::as_fiber(obj).is_some_and(|fiber| fiber.kind == crate::fiber::FiberKind::Generator) {
+        if matches!(attr, "__name__" | "__qualname__") {
+            return type_error(format!("{attr} must be set to a string object"));
+        }
+        if matches!(
+            attr,
+            "gi_running" | "gi_suspended" | "gi_code" | "gi_frame" | "gi_yieldfrom"
+        ) {
+            return exc::raise_with_message(
+                ATTRIBUTE_ERROR,
+                &format!("attribute '{attr}' of 'generator' objects is not writable"),
+            );
+        }
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!(
+                "'generator' object has no attribute '{attr}' and no __dict__ for setting new \
+                 attributes"
+            ),
+        );
+    }
     if let Some(function) = value::as_function(obj) {
         if matches!(&function.body, value::FunctionBody::BoundMethod { .. }) {
             if attr == "__class__" {
@@ -6007,17 +6280,39 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
             }
             return NONE;
         }
-        if let Some(value::ClassEntry::Attr(descriptor)) = value::class_lookup(class, attr) {
-            if let Some(state) = value::as_descriptor(descriptor) {
-                let deleter = state.fdel();
-                if state.kind == value::DescriptorKind::Property && deleter != NONE {
-                    return call_receiver_callable(deleter, obj, class, "property", &[]);
+        if let Some(entry) = value::class_lookup(class, attr) {
+            match &entry {
+                value::ClassEntry::Attr(descriptor) => {
+                    if let Some(state) = value::as_descriptor(*descriptor) {
+                        if state.kind == value::DescriptorKind::Property {
+                            let deleter = state.fdel();
+                            if deleter == NONE {
+                                return property_missing_accessor(class, state, "deleter");
+                            }
+                            return call_receiver_callable(deleter, obj, class, "property", &[]);
+                        }
+                    }
+                    if descriptor_method(*descriptor, "__delete__").is_some() {
+                        if let Some(result) = descriptor_delete(*descriptor, obj, class) {
+                            return result;
+                        }
+                    }
                 }
-            }
-            if descriptor_method(descriptor, "__delete__").is_some() {
-                if let Some(result) = descriptor_delete(descriptor, obj, class) {
-                    return result;
+                value::ClassEntry::Method(MethodKind::Property, _) => {
+                    // A `@property`-decorated read-only method has no separate
+                    // descriptor payload; the owning class supplies the name.
+                    let qualname = value::class_qualname(class).map(str::to_string);
+                    let message = match qualname {
+                        Some(qualname) => format!(
+                            "property {} of {} object has no deleter",
+                            value::quote_str(attr),
+                            value::quote_str(&qualname)
+                        ),
+                        None => format!("property {} has no deleter", value::quote_str(attr)),
+                    };
+                    return exc::raise_with_message(ATTRIBUTE_ERROR, &message);
                 }
+                value::ClassEntry::Method(_, _) => {}
             }
         }
         if value::instance_remove_attr(obj, attr).is_some() {
@@ -7857,7 +8152,13 @@ fn iter_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             // A hint may exceed `Py_ssize_t` (a reversed range over
             // `range(i64::MIN, i64::MAX)` reports up to `2^64 - 1`), so spill
             // to a heap `BigInt` instead of wrapping the tagged integer.
-            let hint = crate::core::iter::length_hint(obj).unwrap_or(0);
+            let hint = crate::core::iter::length_hint(obj);
+            // `reversed(sequence)` re-reads `__len__` for its hint, so a user
+            // `__len__` error surfaces from `operator.length_hint` too.
+            if exc::pending() {
+                return NONE;
+            }
+            let hint = hint.unwrap_or(0);
             match i64::try_from(hint) {
                 Ok(hint) => ops::int_result(hint),
                 Err(_) => value::bigint_new(BigInt::from(hint as u128)),
@@ -7867,13 +8168,47 @@ fn iter_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("iterator", method, args.len(), 1, 1) {
                 return err;
             }
-            let Some(index) = value::as_integer(args[0]) else {
-                return type_error("an integer is required".to_string());
+            // CPython has three iterator kinds here. The legacy sequence and
+            // `i64`-bounded range iterators convert through `PyLong_AsSsize_t`
+            // (`PyLong_AsLong` for a fast range iterator), so a value beyond
+            // the machine word raises OverflowError; the arbitrary-precision
+            // range iterator accepts any exact int and clips to the length.
+            let target = value::as_iter(obj).map(|state| state.target);
+            let reversed_range = crate::core::iter::reversed_range_source(obj);
+            let range_source = reversed_range
+                .or_else(|| target.filter(|target| value::range_bounds(*target).is_some()));
+            let big_range = range_source.is_some_and(|range| value::as_range(range).is_none());
+            let index = if big_range {
+                match value::to_bigint(args[0]) {
+                    Some(n) if n.sign() == Sign::Minus => 0,
+                    Some(n) => u128::try_from(&n).unwrap_or(u128::MAX),
+                    None => {
+                        return type_error(format!(
+                            "state must be an int, not {}",
+                            value::type_name(args[0])
+                        ))
+                    }
+                }
+            } else {
+                let Some(n) = value::to_bigint(args[0]) else {
+                    return type_error(format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        value::type_name(args[0])
+                    ));
+                };
+                let Ok(n) = i64::try_from(&n) else {
+                    let message = if range_source.is_some() {
+                        "Python int too large to convert to C long"
+                    } else {
+                        "Python int too large to convert to C ssize_t"
+                    };
+                    return exc::raise_with_message(OVERFLOW_ERROR, message);
+                };
+                n.max(0) as u128
             };
             // CPython's `iterobject.c` clamps negative indices to 0 and
             // leaves an exhausted iterator exhausted: `setstate` is a no-op
             // once the iterator reported StopIteration.
-            let index = index.max(0) as usize;
             match value::iter_state_mut(obj) {
                 Some(state) => {
                     if !state.exhausted {
@@ -7888,28 +8223,10 @@ fn iter_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("iterator", method, args.len(), 0, 0) {
                 return err;
             }
-            let Some(state) = value::as_iter(obj) else {
-                return type_error("object is not an iterator".to_string());
-            };
-            let target = state.target;
-            let index = ops::int_result(state.index as i64);
-            // A reversed range iterator rebuilds through `reversed(range)`;
-            // `iter(target)` would rebuild the forward iterator over its
-            // internal state list instead.
-            if let Some(range) = crate::core::iter::reversed_range_source(obj) {
-                return value::tuple_new(vec![
-                    value::native_function_new("builtins", "reversed", 1),
-                    value::tuple_new(vec![range]),
-                    index,
-                ]);
-            }
-            // `(iter, (target,), state)`; `iter(target)` rebuilds the iterator
-            // and `__setstate__` restores the position.
-            value::tuple_new(vec![
-                value::native_function_new("builtins", "iter", 1),
-                value::tuple_new(vec![target]),
-                index,
-            ])
+            // The iterator reducer lives with the iterator state: it uses the
+            // canonical `iter`/`reversed` builtin values and honours the
+            // exhausted/completed state, like CPython's C reducers.
+            crate::core::iter::reduce_value(obj)
         }
         _ => attribute_error(obj, method),
     }
@@ -10199,26 +10516,20 @@ fn integer_from_u128(n: u128) -> i64 {
 /// the range is walked lazily so no members are materialised. `None` reports
 /// a pending exception raised by a user `__eq__`.
 fn range_search(
-    first: i64,
-    last: i64,
-    step: i64,
+    bounds: &value::RangeBounds,
     needle: i64,
     on_match: &mut dyn FnMut(u128) -> bool,
 ) -> Option<()> {
-    let length = value::range_length_u128(first, last, step);
+    let length = value::range_walk_len(bounds);
     let mut position: u128 = 0;
     while position < length {
-        let Ok(index) = usize::try_from(position) else {
+        let Some(item) = value::range_member_at(bounds, position) else {
             break;
         };
-        let Some(item) = value::range_item(first, last, step, index) else {
-            break;
-        };
-        // `range_item` returns the raw integer; tag it before the comparison
-        // or a raw 1/3/… collides with a special value. `ops::rich_equals` is
+        // `range_member_at` returns the tagged integer; `ops::rich_equals` is
         // `PyObject_RichCompareBool`, so an `int` subclass's overridden
         // `__eq__` decides membership exactly as in CPython.
-        if ops::rich_equals(ops::int_result(item), needle) && on_match(position) {
+        if ops::rich_equals(item, needle) && on_match(position) {
             return Some(());
         }
         if exc::pending() {
@@ -10238,7 +10549,7 @@ fn range_search(
 /// `==`, so `range(10).index(3.0)` reports position 3 and custom equality
 /// objects participate exactly as in CPython.
 fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
-    let Some((first, last, step)) = value::as_range(obj) else {
+    let Some(bounds) = value::range_bounds(obj) else {
         return attribute_error(obj, method);
     };
     match method {
@@ -10249,9 +10560,9 @@ fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             // `len(range(...))` converts the exact length to `Py_ssize_t`, so
             // a range longer than `sys.maxsize` raises; its members remain
             // reachable through indexing and slicing.
-            match i64::try_from(value::range_length_u128(first, last, step)) {
-                Ok(length) => ops::int_result(length),
-                Err(_) => exc::raise_with_message(
+            match value::range_length_i64(&bounds) {
+                Some(length) => ops::int_result(length),
+                None => exc::raise_with_message(
                     OVERFLOW_ERROR,
                     "Python int too large to convert to C ssize_t",
                 ),
@@ -10282,7 +10593,7 @@ fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             let needle = args[0];
             if !value::is_exact_integer(needle) {
                 let mut count: i64 = 0;
-                let done = range_search(first, last, step, needle, &mut |_: u128| {
+                let done = range_search(&bounds, needle, &mut |_: u128| {
                     count += 1;
                     false
                 });
@@ -10308,7 +10619,7 @@ fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 // not exact integers; equality only decides membership, and
                 // the reported result is the member's position.
                 let mut found: Option<u128> = None;
-                let done = range_search(first, last, step, needle, &mut |position: u128| {
+                let done = range_search(&bounds, needle, &mut |position: u128| {
                     found = Some(position);
                     true
                 });
@@ -10320,34 +10631,16 @@ fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                     None => range_sequence_index_error(),
                 };
             }
-            // An exact integer too large for `i64` cannot equal any member of
-            // an `i64`-bounded range.
-            let Some(number) = value::as_integer(needle) else {
+            // Exact integer: the value must lie on the progression, and its
+            // position is `(value - start) // step`, computed exactly so big
+            // ranges and big members work (CPython's `range_index`).
+            let Some(candidate) = value::to_bigint(needle) else {
                 return range_index_value_error();
             };
-            // Compare in `i128` so `value - first` cannot overflow the tagged
-            // integer width before the divisibility check.
-            let value_i = number as i128;
-            let first_i = first as i128;
-            let last_i = last as i128;
-            let step_i = step as i128;
-            if step_i == 0 {
+            if !bounds.contains(&candidate) {
                 return range_index_value_error();
             }
-            let inside = if step_i > 0 {
-                value_i >= first_i && value_i < last_i
-            } else {
-                value_i <= first_i && value_i > last_i
-            };
-            if !inside || (value_i - first_i) % step_i != 0 {
-                return range_index_value_error();
-            }
-            let position = (value_i - first_i) / step_i;
-            let length = value::range_length_u128(first, last, step) as i128;
-            if position < 0 || position >= length {
-                return range_index_value_error();
-            }
-            integer_from_u128(position as u128)
+            value::bigint_new(bounds.position_of(&candidate))
         }
         _ => attribute_error(obj, method),
     }
@@ -10754,6 +11047,17 @@ fn tuple_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 ops::OP_MUL
             };
             ops::binop(op, obj, args[0])
+        }
+        // `(1, 2).__getnewargs__()` is `((1, 2),)`, the constructor argument
+        // the default reduction hands back to `tuple.__new__`. A tuple
+        // subclass inherits it, so `copy`/`pickle` rebuild the contents.
+        "__getnewargs__" => {
+            if let Some(err) = check_arity("tuple", method, args.len(), 0, 0) {
+                return err;
+            }
+            value::tuple_new(vec![value::tuple_new(
+                value::as_tuple(obj).unwrap_or(&[]).to_vec(),
+            )])
         }
         "count" => {
             if let Some(err) = check_arity("tuple", method, args.len(), 1, 1) {
@@ -13541,6 +13845,7 @@ mod tests {
     use crate::container;
     use crate::value::{self, encode_int, FALSE, NONE, TRUE};
     use hydro_ir::{MethodKind, ParamKind};
+    use num_bigint::BigInt;
 
     fn int(n: i64) -> i64 {
         encode_int(n).expect("representable")
@@ -13881,6 +14186,60 @@ mod tests {
     extern "C" fn yields_join_int(_argv: *const i64) -> i64 {
         crate::fiber::yield_value(int(1));
         NONE
+    }
+
+    #[test]
+    fn generator_name_slots_are_writable_and_gi_suspended_reads_false() {
+        reset();
+        let generator = value::fiber_generator_new(
+            yields_join_parts as *const () as usize,
+            "join_parts".to_string(),
+            Vec::new(),
+        )
+        .expect("generator");
+        let roots = crate::heap::root_values(&[generator]);
+        assert_eq!(
+            text(getattr(generator, b"__name__".as_ptr(), 8)),
+            "join_parts"
+        );
+        assert_eq!(
+            text(getattr(generator, b"__qualname__".as_ptr(), 12)),
+            "join_parts"
+        );
+        // A started-but-not-resumed generator is not suspended either.
+        assert_eq!(getattr(generator, b"gi_suspended".as_ptr(), 12), FALSE);
+
+        // Assigning the name replaces the generator's own copy; the qualname
+        // stays as the generator was born with it.
+        assert_eq!(
+            setattr(generator, b"__name__".as_ptr(), 8, string("renamed")),
+            NONE
+        );
+        assert!(!crate::exc::pending());
+        assert_eq!(text(getattr(generator, b"__name__".as_ptr(), 8)), "renamed");
+        assert_eq!(
+            text(getattr(generator, b"__qualname__".as_ptr(), 12)),
+            "join_parts"
+        );
+
+        // Non-string assignments and deletion report the setter's TypeError.
+        assert_eq!(setattr(generator, b"__name__".as_ptr(), 8, int(1)), NONE);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        assert_eq!(message(), "__name__ must be set to a string object");
+        crate::exc::clear();
+        assert_eq!(delete_attr(generator, b"__name__".as_ptr(), 8), NONE);
+        assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
+        crate::exc::clear();
+
+        // The introspection slots are read-only getsets.
+        assert_eq!(setattr(generator, b"gi_running".as_ptr(), 10, int(1)), NONE);
+        assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "attribute 'gi_running' of 'generator' objects is not writable"
+        );
+        crate::exc::clear();
+        crate::heap::release_roots(roots);
     }
 
     #[test]
@@ -15966,6 +16325,50 @@ mod tests {
     }
 
     #[test]
+    fn super_of_a_metaclass_method_delegates_through_the_metatype() {
+        reset();
+        // `class Meta(type)` and `class A(metaclass=Meta)`: inside a method on
+        // `Meta`, zero-argument `super()` is `super(Meta, A)` where the
+        // receiver is an *instance* of the start class, so CPython searches
+        // the metatype's linearization (`Meta`, `type`, `object`).
+        let type_class = value::native_type_class();
+        let meta = value::class_new_multi(
+            "Meta".to_string(),
+            vec![type_class],
+            NONE,
+            Vec::new(),
+            Vec::new(),
+        );
+        let created =
+            value::class_new_multi("A".to_string(), Vec::new(), meta, Vec::new(), Vec::new());
+        let roots = crate::heap::root_values(&[meta, created]);
+        let proxy = value::super_new(meta, created);
+        let proxy_roots = crate::heap::root_values(&[proxy]);
+
+        assert_eq!(getattr(proxy, b"__thisclass__".as_ptr(), 13), meta);
+        assert_eq!(getattr(proxy, b"__self_class__".as_ptr(), 14), meta);
+        assert!(!crate::exc::pending(), "{}", message());
+
+        // `super().mro()` reaches `type.mro`, not `A`'s own (bases-only) MRO.
+        let mro = invoke(proxy, "mro", &[]);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(items(mro), value::class_mro(created));
+
+        // A class that *is* a subclass of the start class keeps itself as the
+        // receiver class (`classmethod` bodies): `super(B, D).__self_class__`
+        // is `D`.
+        let derived = value::class_new("D".to_string(), meta, Vec::new());
+        let derived_roots = crate::heap::root_values(&[derived]);
+        let class_mode = value::super_new(meta, derived);
+        assert_eq!(getattr(class_mode, b"__self_class__".as_ptr(), 14), derived);
+        assert!(!crate::exc::pending(), "{}", message());
+        crate::heap::release_roots(derived_roots);
+
+        crate::heap::release_roots(proxy_roots);
+        crate::heap::release_roots(roots);
+    }
+
+    #[test]
     fn super_reaches_the_object_protocol_slots() {
         reset();
         // `typing_extensions.sentinel` declares no base, so its linearization
@@ -17041,6 +17444,42 @@ mod tests {
     }
 
     #[test]
+    fn class_repr_uses_the_class_module_and_qualname() {
+        reset();
+        let module = string("pkg.mod");
+        let qualname = string("Outer.Inner");
+        let roots = crate::heap::root_values(&[module, qualname]);
+        let class = value::class_new_full(
+            "Inner".to_string(),
+            NONE,
+            Vec::new(),
+            vec![
+                ("__module__".to_string(), module),
+                ("__qualname__".to_string(), qualname),
+            ],
+        );
+        crate::heap::release_roots(roots);
+        let class_roots = crate::heap::root_values(&[class]);
+        assert_eq!(value::repr(class), "<class 'pkg.mod.Outer.Inner'>");
+        assert_eq!(value::to_string(class), "<class 'pkg.mod.Outer.Inner'>");
+
+        // A `builtins` module is suppressed, exactly like `type_repr`.
+        let module = string("builtins");
+        let roots = crate::heap::root_values(&[module]);
+        let builtin = value::class_new_full(
+            "Thing".to_string(),
+            NONE,
+            Vec::new(),
+            vec![("__module__".to_string(), module)],
+        );
+        crate::heap::release_roots(roots);
+        let builtin_roots = crate::heap::root_values(&[builtin]);
+        assert_eq!(value::repr(builtin), "<class 'Thing'>");
+        crate::heap::release_roots(builtin_roots);
+        crate::heap::release_roots(class_roots);
+    }
+
+    #[test]
     fn class_name_assignment_renames_the_class() {
         reset();
         // `_TypedDictMeta` allocates under the placeholder name and renames
@@ -17635,10 +18074,10 @@ mod tests {
         );
         invoke(r, "index", &[value::float_new(3.5)]);
         assert_eq!(error_tag(), crate::exc::VALUE_ERROR as i64);
-        assert_eq!(message(), "3.5 is not in range");
+        assert_eq!(message(), "sequence.index(x): x not in sequence");
         crate::exc::clear();
         invoke(r, "index", &[string("3")]);
-        assert_eq!(message(), "'3' is not in range");
+        assert_eq!(message(), "sequence.index(x): x not in sequence");
         crate::exc::clear();
 
         // CPython's `range.index` takes exactly one argument (`METH_O`).
@@ -17661,7 +18100,7 @@ mod tests {
             value::bigint_new(num_bigint::BigInt::from(i64::MAX) + num_bigint::BigInt::from(1));
         invoke(r, "index", &[huge]);
         assert_eq!(error_tag(), crate::exc::VALUE_ERROR as i64);
-        assert!(message().ends_with(" is not in range"));
+        assert_eq!(message(), "range.index(x): x not in range");
         crate::exc::clear();
 
         // The attribute is a bound method and can be read and called.
@@ -17678,7 +18117,7 @@ mod tests {
         assert_eq!(invoke(ascending, "index", &[int(4)]), int(4));
         invoke(ascending, "index", &[int(5)]);
         assert_eq!(error_tag(), crate::exc::VALUE_ERROR as i64);
-        assert_eq!(message(), "5 is not in range");
+        assert_eq!(message(), "range.index(x): x not in range");
 
         crate::exc::clear();
         let stepped = value::range_new(1, 10, 3);
@@ -17686,13 +18125,13 @@ mod tests {
         // Inside the bounds but off the progression: absent.
         invoke(stepped, "index", &[int(5)]);
         assert_eq!(error_tag(), crate::exc::VALUE_ERROR as i64);
-        assert_eq!(message(), "5 is not in range");
+        assert_eq!(message(), "range.index(x): x not in range");
 
         crate::exc::clear();
         let descending = value::range_new(1, -10, -3);
         assert_eq!(invoke(descending, "index", &[int(-5)]), int(2));
         invoke(descending, "index", &[int(-4)]);
-        assert_eq!(message(), "-4 is not in range");
+        assert_eq!(message(), "range.index(x): x not in range");
         crate::exc::clear();
         assert!(!crate::exc::pending());
     }
@@ -18438,6 +18877,31 @@ mod tests {
     }
 
     #[test]
+    fn big_range_count_and_index_are_exact() {
+        reset();
+        let start = BigInt::from(1) << 100usize;
+        let stop = &start + BigInt::from(10);
+        let range = crate::builtins::range_new(
+            value::bigint_new(start.clone()),
+            value::bigint_new(stop),
+            int(1),
+        );
+        let member = value::bigint_new(&start + BigInt::from(3));
+        assert_eq!(invoke(range, "count", &[member]), int(1));
+        assert_eq!(
+            value::as_integer(invoke(range, "index", &[member])),
+            Some(3)
+        );
+        // A value outside the progression is not a member.
+        let outside = value::bigint_new(start + BigInt::from(100));
+        assert_eq!(invoke(range, "count", &[outside]), int(0));
+        invoke(range, "index", &[outside]);
+        assert_eq!(error_tag(), crate::exc::VALUE_ERROR as i64);
+        assert_eq!(message(), "range.index(x): x not in range");
+        crate::exc::clear();
+    }
+
+    #[test]
     fn range_protocol_attributes_count_and_index() {
         reset();
         let range = value::range_new(-2, 3, 1);
@@ -18574,7 +19038,8 @@ mod tests {
         assert_ne!(items[4], NONE, "dict subclass contributes a dictiter");
         let pair = crate::iter::next_value(items[4], NONE, true);
         let pair = value::as_tuple(pair).expect("dict iterator yields pairs");
-        assert_eq!(pair, [string("k"), int(1)].as_slice());
+        assert_eq!(value::as_str(pair[0]), Some("k"));
+        assert_eq!(pair[1], int(1));
 
         // A `list` subclass keeps its elements in the reserved payload.
         let list_subclass = value::class_new(

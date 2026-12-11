@@ -86,10 +86,11 @@ const TAG_ITER: u8 = 18;
 /// Largest iterator mutation kind this format restores.
 ///
 /// Must cover every lazy native iterator kind, including
-/// `core::iter::TRACK_RANGE_REVERSED` (20); decoding reuses the recorded
-/// kind, position and target, so a `reversed(range(...))` iterator resumes
-/// lazily after a pickle round-trip without materialising its members.
-const MAX_ITER_KIND: u32 = 20;
+/// `core::iter::TRACK_REVERSED_SEQUENCE` (21); decoding reuses the recorded
+/// kind, position and target, so a `reversed(range(...))` or
+/// `reversed(sequence)` iterator resumes lazily after a pickle round-trip
+/// without materialising its members.
+const MAX_ITER_KIND: u32 = 21;
 /// A `super(type, obj)` proxy: the starting class and the receiver, each
 /// encoded recursively. CPython pickles supers through
 /// `super.__reduce__`/`__getstate__`; the runtime stores exactly those two
@@ -112,6 +113,18 @@ const TAG_REDUCED_NEW: u8 = 22;
 /// `__init__` and applies the state, the same shape the default
 /// `object.__reduce__` produces but without consulting the reduction hooks.
 const TAG_INSTANCE: u8 = 23;
+/// A `range` whose bounds do not fit `i64`: the three bounds follow as
+/// ordinary values (`TAG_INT` or `TAG_BIGINT`). Old streams keep using
+/// [`TAG_RANGE`] for representable ranges, so adding this tag does not change
+/// the decoding of previously written payloads.
+const TAG_BIGRANGE: u8 = 24;
+/// A class object by reference: defining module and qualified name as two
+/// length-prefixed strings, CPython's `save_global` form. Classes have no
+/// value encoding of their own; resolving the reference through the module
+/// registry preserves identity and keeps the payload importable across
+/// processes. Old streams never contain this tag, so decoding them is
+/// unchanged.
+const TAG_CLASS: u8 = 25;
 const ITER_FROM_CALLABLE: u8 = 1;
 const ITER_EXHAUSTED: u8 = 2;
 
@@ -306,6 +319,23 @@ fn encode_value(
         out.extend_from_slice(&step.to_le_bytes());
         return Ok(());
     }
+    // A range whose bounds exceed `i64` (`range(2**65, 2**65 + 2)`) keeps its
+    // exact bounds as ordinary integer values.
+    if let Some(bounds) = value::range_bounds(value) {
+        out.push(TAG_BIGRANGE);
+        let start = value::bigint_new(bounds.start());
+        let stop = value::bigint_new(bounds.stop());
+        let step = value::bigint_new(bounds.step());
+        let roots = crate::heap::root_values(&[start, stop, step]);
+        let result = (|| -> Result<(), PickleError> {
+            encode_value(start, depth + 1, spawn, memo, out)?;
+            encode_value(stop, depth + 1, spawn, memo, out)?;
+            encode_value(step, depth + 1, spawn, memo, out)?;
+            Ok(())
+        })();
+        crate::heap::release_roots(roots);
+        return result;
+    }
     // Iterators keep the position they reached, so an unpickled iterator
     // resumes where the original stopped (`pickle.dumps(iter(range(10)))` and
     // the legacy sequence iterator both round-trip).
@@ -375,6 +405,30 @@ fn encode_value(
             crate::heap::release_roots(roots);
             return result;
         }
+    }
+    // Classes are written by reference (CPython's `save_global`): the
+    // defining module and qualified name resolve back to the same class.
+    // Builtin type spellings (`int`, `str`, ...) are function values in the
+    // runtime, so `builtin_type_class` maps them to the class they name and
+    // the helper writes the `builtins.<name>` reference. Validation happens
+    // while dumping, matching CPython's `PicklingError` for local classes,
+    // unimportable modules and names bound to another object.
+    if value::as_class(value).is_some() || value::builtin_type_class(value).is_some() {
+        let (module, qualname) = match crate::modules::pickle::class_reference(value) {
+            Ok(reference) => reference,
+            // The helper raised CPython's exact `PicklingError`; propagate the
+            // failure while leaving that exception pending for `pickle_error`.
+            Err(_raised) => return Err(PickleError::Unsupported("class")),
+        };
+        if module.len() > MAX_NAME || qualname.len() > MAX_NAME {
+            return Err(PickleError::Unsupported("class"));
+        }
+        out.push(TAG_CLASS);
+        write_len(out, module.len())?;
+        out.extend_from_slice(module.as_bytes());
+        write_len(out, qualname.len())?;
+        out.extend_from_slice(qualname.as_bytes());
+        return Ok(());
     }
     if let Some(function) = value::as_function(value) {
         let wrapper = match &function.body {
@@ -818,6 +872,20 @@ fn decode_value(
             let step = reader.i64()?;
             Ok(value::range_new(start, stop, step))
         }
+        TAG_BIGRANGE => {
+            let start = decode_value(reader, depth + 1, spawn, memo)?;
+            let stop = decode_value(reader, depth + 1, spawn, memo)?;
+            let step = decode_value(reader, depth + 1, spawn, memo)?;
+            // `range_new` validates the arguments and picks the exact payload;
+            // the bounds were written as integers, so only a corrupt stream can
+            // make it raise (that error then becomes an invalid pickle).
+            let range = crate::core::builtins::range_new(start, stop, step);
+            if crate::exc::pending() {
+                crate::exc::clear();
+                return Err(PickleError::Corrupt);
+            }
+            Ok(range)
+        }
         TAG_SLICE => {
             let start = decode_value(reader, depth + 1, spawn, memo)?;
             let stop = decode_value(reader, depth + 1, spawn, memo)?;
@@ -872,6 +940,19 @@ fn decode_value(
             let proxy = value::super_new(class, object);
             crate::heap::release_roots(roots);
             Ok(proxy)
+        }
+        TAG_CLASS => {
+            let module_name = reader.string()?;
+            let qualname = reader.string()?;
+            // The resolver imports the module and walks the qualified name
+            // through the live registry, so the reference resolves to the
+            // registered class object (identity preserved). On failure it
+            // leaves CPython's `ModuleNotFoundError`/`AttributeError` pending;
+            // `pickle_error` keeps that specific exception and its wording.
+            match crate::modules::pickle::resolve_class_reference(&module_name, &qualname) {
+                Ok(class) => Ok(class),
+                Err(_raised) => Err(PickleError::Unsupported("class")),
+            }
         }
         TAG_FUNCTION => {
             if spawn {

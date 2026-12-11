@@ -10,16 +10,18 @@ use super::super::prelude::*;
 pub static MMAP: ModuleSpec = ModuleSpec {
     name: "mmap",
     functions: &[
+        // The Windows spelling accepts `tagname=` (the POSIX runtime ignores
+        // it); declaring it keeps cross-platform stdlib sources compilable.
         kw(
             "mmap",
             2,
-            7,
+            8,
             Type::Any,
             &[
-                "fileno", "length", "flags", "prot", "access", "offset", "trackfd",
+                "fileno", "length", "flags", "prot", "access", "offset", "trackfd", "tagname",
             ],
         ),
-        f("_mmap_init", 3, 8, Type::None),
+        f("_mmap_init", 3, 9, Type::None),
         f("_mmap_close", 1, 1, Type::None),
         f("_mmap_read", 1, 2, Type::Bytes),
         f("_mmap_read_byte", 1, 1, Type::Int),

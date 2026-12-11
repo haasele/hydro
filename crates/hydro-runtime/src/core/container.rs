@@ -619,18 +619,21 @@ pub(crate) fn key_hash(v: i64) -> u64 {
         }
         return hash;
     }
-    if let Some((start, stop, step)) = value::as_range(v) {
+    if let Some(bounds) = value::range_bounds(v) {
         // CPython hashes the canonical key `(len, start, step)`: the length of
         // a range is hashed always, the start only for a non-empty range and
         // the step only when there are at least two members. Equal ranges
         // therefore share a bucket even when their raw bounds differ
         // (`range(0, 5, 2)`/`range(0, 6, 2)`, `range(5, 6)`/`range(5, 6, 2)`).
-        let len = value::range_len(start, stop, step) as u64;
-        let mut hash = fnv_mix(HASH_RANGE, len);
-        if len > 0 {
-            hash = fnv_mix(hash, start as u64);
-            if len > 1 {
-                hash = fnv_mix(hash, step as u64);
+        // The `i64` and arbitrary-precision payloads hash the same key here, so
+        // `range(-2, 10, 2**100) == range(-2, -1)` (both one member) also
+        // lands in one bucket.
+        let len = bounds.length();
+        let mut hash = fnv_mix(HASH_RANGE, py_hash_bigint(&len) as u64);
+        if len.sign() != Sign::NoSign {
+            hash = fnv_mix(hash, py_hash_bigint(&bounds.start()) as u64);
+            if len != BigInt::from(1) {
+                hash = fnv_mix(hash, py_hash_bigint(&bounds.step()) as u64);
             }
         }
         return hash;
@@ -1242,7 +1245,7 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
             || value::as_str(obj).is_some()
             || value::as_bytes(obj).is_some()
             || value::as_tuple(obj).is_some()
-            || value::as_range(obj).is_some()
+            || value::range_bounds(obj).is_some()
         {
             return slice(obj, start, stop, step);
         }
@@ -1350,41 +1353,8 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
             None => exc::raise_with_message(INDEX_ERROR, "tuple index out of range"),
         };
     }
-    if let Some((start, stop, step)) = value::as_range(obj) {
-        // A range index may be any Python integer: CPython compares it with
-        // the arbitrary-precision length, so an index of `sys.maxsize + 1`
-        // still selects a member of a longer range. An integer too large for
-        // `i128` saturates far outside any range length, which keeps the
-        // `IndexError` decision exact.
-        let raw = match range_index_value(index) {
-            Ok(Some(raw)) => raw,
-            Ok(None) => {
-                return type_error(format!(
-                    "range indices must be integers or slices, not {}",
-                    value::type_name(index)
-                ))
-            }
-            // The `__index__` call itself failed; its exception is pending.
-            Err(()) => return NONE,
-        };
-        let length = value::range_length_u128(start, stop, step) as i128;
-        let position = if raw < 0 {
-            raw.checked_add(length)
-        } else {
-            Some(raw)
-        };
-        let Some(position) = position.filter(|position| *position >= 0 && *position < length)
-        else {
-            return exc::raise_with_message(INDEX_ERROR, "range object index out of range");
-        };
-        // A range element is `start + position * step`; `position < length`
-        // bounds the product by the range's own span, so the `i128`
-        // computation cannot overflow for `i64` bounds.
-        let element = start as i128 + position * step as i128;
-        return match i64::try_from(element) {
-            Ok(element) => crate::ops::int_result(element),
-            Err(_) => value::bigint_new(num_bigint::BigInt::from(element)),
-        };
+    if let Some(bounds) = value::range_bounds(obj) {
+        return range_subscript(&bounds, index);
     }
     if let Some(dict) = value::as_dict_data(obj) {
         if unhashable_name(index).is_some() {
@@ -1469,7 +1439,7 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
     }
     type_error(format!(
         "'{}' object is not subscriptable",
-        value::type_name(obj)
+        item_type_name(obj)
     ))
 }
 
@@ -1650,7 +1620,7 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
     }
     type_error(format!(
         "'{}' object does not support item assignment",
-        value::type_name(obj)
+        item_type_name(obj)
     ))
 }
 
@@ -1743,7 +1713,7 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
     }
     type_error(format!(
         "'{}' object does not support item deletion",
-        value::type_name(obj)
+        item_type_name(obj)
     ))
 }
 
@@ -1874,6 +1844,112 @@ fn range_index_value(v: i64) -> Result<Option<i128>, ()> {
     Err(())
 }
 
+/// `PyNumber_Index` with the exact arbitrary-precision result.
+///
+/// `Ok(None)` means the value is not indexable, so the caller keeps its own
+/// wording; `Err(())` means the conversion raised and its exception is
+/// pending. Exact `int`s (including `bool`, `int` subclasses and heap
+/// `BigInt`s) are used directly; anything else must provide `__index__`
+/// returning an exact integer.
+pub(crate) fn index_bigint(v: i64) -> Result<Option<BigInt>, ()> {
+    if let Some(n) = value::to_bigint(v) {
+        return Ok(Some(n));
+    }
+    if value::as_instance(v).is_none() && value::as_class(v).is_none() {
+        return Ok(None);
+    }
+    let result = crate::core::methods::call(
+        v,
+        b"__index__".as_ptr(),
+        "__index__".len(),
+        0,
+        std::ptr::null(),
+    );
+    if exc::pending() {
+        if exc::pending_tag() == exc::ATTRIBUTE_ERROR as i64 {
+            exc::clear();
+            return Ok(None);
+        }
+        return Err(());
+    }
+    match value::to_bigint(result) {
+        Some(n) => Ok(Some(n)),
+        None => {
+            exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "__index__ returned non-int (type {})",
+                    value::type_name_of(result)
+                ),
+            );
+            Err(())
+        }
+    }
+}
+
+/// `range[index]`, CPython's `range_subscript`.
+///
+/// The index may be any Python integer and is compared with the exact length;
+/// the selected member is `start + index * step` computed exactly. The `i64`
+/// bound triple keeps the allocation-free `i128` path, and the big payload
+/// does the full arbitrary-precision arithmetic.
+fn range_subscript(bounds: &value::RangeBounds, index: i64) -> i64 {
+    if let Some((start, stop, step)) = bounds.small() {
+        // An index of `sys.maxsize + 1` still selects a member of a longer
+        // range. An integer too large for `i128` saturates far outside any
+        // range length, which keeps the `IndexError` decision exact.
+        let raw = match range_index_value(index) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                return type_error(format!(
+                    "range indices must be integers or slices, not {}",
+                    value::type_name(index)
+                ))
+            }
+            // The `__index__` call itself failed; its exception is pending.
+            Err(()) => return NONE,
+        };
+        let length = value::range_length_u128(start, stop, step) as i128;
+        let position = if raw < 0 {
+            raw.checked_add(length)
+        } else {
+            Some(raw)
+        };
+        let Some(position) = position.filter(|position| *position >= 0 && *position < length)
+        else {
+            return exc::raise_with_message(INDEX_ERROR, "range object index out of range");
+        };
+        // A range element is `start + position * step`; `position < length`
+        // bounds the product by the range's own span, so the `i128`
+        // computation cannot overflow for `i64` bounds.
+        let element = start as i128 + position * step as i128;
+        return match i64::try_from(element) {
+            Ok(element) => crate::ops::int_result(element),
+            Err(_) => value::bigint_new(BigInt::from(element)),
+        };
+    }
+    let raw = match index_bigint(index) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => {
+            return type_error(format!(
+                "range indices must be integers or slices, not {}",
+                value::type_name(index)
+            ))
+        }
+        Err(()) => return NONE,
+    };
+    let length = bounds.length();
+    let position = if raw.sign() == Sign::Minus {
+        raw + &length
+    } else {
+        raw
+    };
+    if position.sign() == Sign::Minus || position >= length {
+        return exc::raise_with_message(INDEX_ERROR, "range object index out of range");
+    }
+    value::bigint_new(bounds.item(&position))
+}
+
 pub(crate) fn normalize_index(index: i64, len: usize) -> Option<usize> {
     let len = len as i64;
     let index = if index < 0 {
@@ -1920,7 +1996,8 @@ fn as_bytes_len(buffer: i64) -> usize {
 
 // Slicing
 
-enum SliceError {
+/// Why a slice's bounds could not be decoded.
+pub(crate) enum SliceError {
     /// A bound was neither an integer nor `None`.
     Type,
     /// `step == 0`.
@@ -1937,11 +2014,11 @@ enum SliceError {
 /// instance goes through its `__getitem__` with a real `slice` object, so the
 /// sequence protocol sees exactly what CPython passes.
 pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
-    if let Some((range_start, range_stop, range_step)) = value::as_range(obj) {
-        // A range length is exact (up to `2^64 - 1`) and a slice bound may be
-        // any Python integer, so the range path keeps `i128` arithmetic
-        // instead of the `usize`-bounded generic slicing below.
-        return range_slice(range_start, range_stop, range_step, start, stop, step);
+    if let Some(bounds) = value::range_bounds(obj) {
+        // A range stores arbitrary-precision bounds and its length can exceed
+        // `usize`, so the range path uses exact `BigInt` arithmetic instead of
+        // the `usize`-bounded generic slicing below.
+        return range_slice(&bounds, start, stop, step);
     }
     if let Some(items) = value::as_list(obj) {
         let len = items.len();
@@ -2048,7 +2125,7 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
     }
     type_error(format!(
         "'{}' object is not subscriptable",
-        value::type_name(obj)
+        item_type_name(obj)
     ))
 }
 
@@ -2099,6 +2176,38 @@ fn instance_slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i64
     crate::heap::release_roots(roots);
     crate::heap::release_roots(bounds);
     Some(result)
+}
+
+/// `del obj[start:stop:step]` for a user instance that defines `__delitem__`.
+///
+/// CPython's slice deletion is `mp_ass_subscript` with a `slice` key, so the
+/// class receives a real `slice` object through the same slot as
+/// `del obj[1]`. Returns `None` when `obj` is not an instance with a
+/// `__delitem__` method, letting [`delete_slice`] report its usual error.
+fn instance_slice_delete(obj: i64, start: i64, stop: i64, step: i64) -> Option<i64> {
+    let entry = value::as_instance(obj)
+        .and_then(|state| value::class_lookup(state.class, "__delitem__"))?;
+    if !matches!(entry, value::ClassEntry::Method(_, _)) {
+        return None;
+    }
+    // The slice object and its bounds must survive the user call, which may
+    // allocate and collect.
+    let bounds = crate::heap::root_values(&[start, stop, step]);
+    let index = crate::core::builtins::slice_new(&[start, stop, step]);
+    let roots = crate::heap::root_values(&[index]);
+    let args = [index];
+    let result =
+        crate::core::methods::call(obj, b"__delitem__".as_ptr(), 11, args.len(), args.as_ptr());
+    crate::heap::release_roots(roots);
+    crate::heap::release_roots(bounds);
+    Some(result)
+}
+
+/// The type name CPython uses in an item-protocol error: a user instance is
+/// named by its class (`'AllTests' object ...`), everything else by its
+/// builtin type (`'type'` for a class object, `'int'` for an integer).
+fn item_type_name(v: i64) -> &'static str {
+    value::instance_class_name(v).unwrap_or_else(|| value::type_name(v))
 }
 
 /// `object[start:stop:step] = value` for lists, `bytearray`, `memoryview` and
@@ -2337,13 +2446,19 @@ pub(crate) fn delete_slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
         }
         return NONE;
     }
+    // `del obj[slice]` is `obj.__delitem__(slice)` for a user class, exactly
+    // like the integer form in [`delete_subscript`] and the read/write slice
+    // protocols in [`instance_slice_get`]/[`instance_slice_set`].
+    if let Some(result) = instance_slice_delete(obj, start, stop, step) {
+        return result;
+    }
     if value::as_list(obj).is_none() {
         if value::as_dict(obj).is_some() || value::as_defaultdict(obj).is_some() {
             let _ = type_error(unhashable_message("slice"));
         } else {
             let _ = type_error(format!(
                 "'{}' object does not support item deletion",
-                value::type_name(obj)
+                item_type_name(obj)
             ));
         }
         return NONE;
@@ -2463,13 +2578,25 @@ fn slice_error(err: SliceError) -> i64 {
 
 /// Decodes one slice argument: `Ok(None)` for omitted (`None`), `Ok(Some(n))`
 /// for an integer (booleans included), `Err(())` for anything else.
-fn slice_bound(v: i64) -> Result<Option<i64>, ()> {
+///
+/// The exact value is not needed: CPython's `PySlice_Unpack` converts through
+/// `PyNumber_AsSsize_t(v, NULL)`, which clips a bound beyond `Py_ssize_t`
+/// instead of raising, and a real sequence length is far below `i128`. A
+/// `BigInt` (including an `int` subclass payload) therefore saturates here;
+/// the range path keeps the exact value instead.
+fn slice_bound(v: i64) -> Result<Option<i128>, ()> {
     if v == NONE {
         return Ok(None);
     }
-    match index_or_none(v) {
-        Some(n) => Ok(Some(n)),
-        None => Err(()),
+    if let Some(n) = value::as_integer(v) {
+        return Ok(Some(i128::from(n)));
+    }
+    if let Some(n) = value::as_bigint(v) {
+        return Ok(Some(value::bigint_to_i128_saturating(n)));
+    }
+    match index_bigint(v) {
+        Ok(Some(n)) => Ok(Some(value::bigint_to_i128_saturating(&n))),
+        Ok(None) | Err(()) => Err(()),
     }
 }
 
@@ -2481,30 +2608,22 @@ fn slice_indices(
     step: i64,
     len: usize,
 ) -> Result<(i64, i64, i64), SliceError> {
-    let len = len as i64;
+    let len = len as i128;
+    // A real sequence is far shorter than `i128`, and CPython clips a bound
+    // beyond `Py_ssize_t` instead of raising, so the saturated `i128` view
+    // preserves the clamped result exactly (`[1, 2, 3][0:2**100]`).
     let step = match slice_bound(step).map_err(|()| SliceError::Type)? {
         None => 1,
         Some(0) => return Err(SliceError::Step),
         Some(step) => step,
     };
-    let (lower, upper) = if step > 0 {
-        (0, len)
-    } else {
-        (-1, len.wrapping_sub(1))
-    };
+    let (lower, upper) = if step > 0 { (0, len) } else { (-1, len - 1) };
 
-    let clamp = |value: i64| {
+    let clamp = |value: i128| {
         if value < 0 {
-            let adjusted = value.saturating_add(len);
-            if adjusted < lower {
-                lower
-            } else {
-                adjusted
-            }
-        } else if value > upper {
-            upper
+            value.saturating_add(len).max(lower)
         } else {
-            value
+            value.min(upper)
         }
     };
 
@@ -2528,7 +2647,10 @@ fn slice_indices(
         }
         Some(value) => clamp(value),
     };
-    Ok((start, stop, step))
+    // The clamped bounds lie in `-1..=len` and the step is saturated like
+    // `PyNumber_AsSsize_t`, so every field fits the `i64` slicing arithmetic.
+    let narrow = |n: i128| i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX });
+    Ok((narrow(start), narrow(stop), narrow(step)))
 }
 
 /// Indices visited by `for i in range(start, stop, step)` with Python's
@@ -2568,115 +2690,114 @@ fn slice_positions(start: i64, stop: i64, step: i64) -> Vec<usize> {
 /// Every element of the source range is `range_start + i * range_step`, so the
 /// selected positions are re-based onto that arithmetic progression: the new
 /// step is `range_step * step` and the new bounds are the source origin plus
-/// the selected offsets. This is CPython's formula, which makes
+/// the selected offsets. This is CPython's `compute_slice`, which makes
 /// `range(10)[::-1]` equal `range(9, -1, -1)` and keeps an empty selection's
-/// computed bounds (`range(0)[::-1]` → `range(-1, -1, -1)`).
+/// computed bounds (`range(0)[::-1]` -> `range(-1, -1, -1)`).
 ///
-/// The source length is exact (up to `2^64 - 1`), and a slice bound may be an
-/// arbitrary Python integer: it is clamped into `-1..=length` before being
-/// re-based, so `range(10)[2**100:]` behaves like CPython instead of raising
-/// `OverflowError`.
+/// The source length and the slice bounds are arbitrary-precision integers, so
+/// `range(2**100)[2**99:]` and `range(10)[:2**100]` re-base exactly; the result
+/// is a range again, using the `i64` payload whenever the new bounds fit.
 fn range_slice(
-    range_start: i64,
-    range_stop: i64,
-    range_step: i64,
+    bounds: &value::RangeBounds,
     slice_start: i64,
     slice_stop: i64,
     slice_step: i64,
 ) -> i64 {
-    let length = value::range_length_u128(range_start, range_stop, range_step) as i128;
     let step = match range_slice_bound(slice_step) {
-        Ok(None) => 1,
-        Ok(Some(0)) => return slice_error(SliceError::Step),
-        Ok(Some(step)) => step,
+        Ok(None) => BigInt::from(1),
+        Ok(Some(step)) if step.sign() != Sign::NoSign => step,
+        Ok(Some(_)) => return slice_error(SliceError::Step),
         Err(()) => return slice_error(SliceError::Type),
     };
-    let (lower, upper) = if step > 0 {
-        (0, length)
-    } else {
-        (-1, length - 1)
-    };
-    let clamp = |value: i128| value.clamp(lower, upper);
-    let start = match range_slice_bound(slice_start) {
-        Ok(None) => {
-            if step < 0 {
-                upper
-            } else {
-                lower
-            }
-        }
-        Ok(Some(value)) => clamp(value),
+    let start_arg = match range_slice_bound(slice_start) {
+        Ok(bound) => bound,
         Err(()) => return slice_error(SliceError::Type),
     };
-    let stop = match range_slice_bound(slice_stop) {
-        Ok(None) => {
-            if step < 0 {
-                lower
-            } else {
-                upper
-            }
-        }
-        Ok(Some(value)) => clamp(value),
+    let stop_arg = match range_slice_bound(slice_stop) {
+        Ok(bound) => bound,
         Err(()) => return slice_error(SliceError::Type),
     };
-    // A full slice reproduces the source sequence; returning its own bounds
-    // avoids computing `start + length * step`, which can leave the tagged
-    // integer domain even though the source is representable
-    // (`range(i64::MAX - 3, i64::MAX, 4)[:]`).
-    if start == 0 && stop == length && step == 1 {
-        return value::range_new(range_start, range_stop, range_step);
-    }
-    // Each factor is bounded by the range's own span, so these products are
-    // exact in `i128`; only a re-based bound outside the tagged integer domain
-    // fails to convert.
-    let new_start = range_start as i128 + start * range_step as i128;
-    let new_stop = range_start as i128 + stop * range_step as i128;
-    let new_step = range_step as i128 * step;
-    let (Ok(new_start), Ok(new_stop), Ok(new_step)) = (
-        i64::try_from(new_start),
-        i64::try_from(new_stop),
-        i64::try_from(new_step),
-    ) else {
-        // A range stores its bounds as tagged integers, so an unrepresentable
-        // re-based bound cannot be returned as a range.
-        return exc::raise_with_message(exc::OVERFLOW_ERROR, "integer overflow");
-    };
-    value::range_new(new_start, new_stop, new_step)
+    let length = bounds.length();
+    let (start, stop, _) =
+        slice_long_indices(&length, start_arg.as_ref(), stop_arg.as_ref(), &step);
+    // CPython re-bases through the source origin, so even a full slice gets
+    // the computed stop (`range(0, 10, 3)[:]` is `range(0, 12, 3)`); the
+    // arbitrary-precision arithmetic keeps that exact.
+    let source_step = bounds.step();
+    let new_start = bounds.start() + &start * &source_step;
+    let new_stop = bounds.start() + &stop * &source_step;
+    let new_step = source_step * &step;
+    value::range_new_bounds(value::RangeBounds::new(new_start, new_stop, new_step))
 }
 
 /// One range slice bound: `Ok(None)` for omitted/`None`, otherwise its exact
 /// value. `Err(())` means it is not an index or `__index__` raised (a pending
 /// exception is preserved by [`slice_error`]).
-fn range_slice_bound(v: i64) -> Result<Option<i128>, ()> {
+fn range_slice_bound(v: i64) -> Result<Option<BigInt>, ()> {
     if v == NONE {
         return Ok(None);
     }
-    match range_index_value(v) {
+    match index_bigint(v) {
         Ok(Some(n)) => Ok(Some(n)),
         Ok(None) | Err(()) => Err(()),
     }
+}
+
+/// `_PySlice_GetLongIndices`: the clamped `(start, stop, step)` of a slice
+/// applied to a sequence of `length`, with exact arbitrary-precision
+/// arithmetic.
+///
+/// `step` must be non-zero (the caller validates it). A `None` bound means the
+/// omitted side: for a negative step the start defaults to `length - 1` and
+/// the stop to `-1`; for a positive step to `0` and `length`. Any other bound
+/// is clamped into those limits after a negative value is offset by `length`.
+pub(crate) fn slice_long_indices(
+    length: &BigInt,
+    start: Option<&BigInt>,
+    stop: Option<&BigInt>,
+    step: &BigInt,
+) -> (BigInt, BigInt, BigInt) {
+    let negative = step.sign() == Sign::Minus;
+    let lower = if negative {
+        BigInt::from(-1)
+    } else {
+        BigInt::from(0)
+    };
+    let upper = if negative {
+        length - BigInt::from(1)
+    } else {
+        length.clone()
+    };
+    let clamp = |bound: Option<&BigInt>, default: &BigInt| match bound {
+        None => default.clone(),
+        // `value` is a borrow; the borrowed-add keeps the arbitrary-precision
+        // arithmetic without moving out of the shared reference.
+        Some(value) if value.sign() == Sign::Minus => (value + length).max(lower.clone()),
+        Some(value) => value.clone().min(upper.clone()),
+    };
+    let start = clamp(start, if negative { &upper } else { &lower });
+    let stop = clamp(stop, if negative { &lower } else { &upper });
+    (start, stop, step.clone())
 }
 
 /// CPython's `range_equals`: two ranges are equal when their exact lengths
 /// agree, then (for a non-empty range) their starts, and (unless there is
 /// exactly one member) their steps. `range(0, 5, 2) == range(0, 6, 2)` and
 /// `range(5, 6) == range(5, 6, 2)` follow from this without materialising
-/// either range.
-fn range_equals(left: (i64, i64, i64), right: (i64, i64, i64)) -> bool {
-    let (left_len, right_len) = (
-        value::range_length_u128(left.0, left.1, left.2),
-        value::range_length_u128(right.0, right.1, right.2),
-    );
+/// either range; a big range and an `i64` range compare through the same key.
+fn range_equals(left: &value::RangeBounds, right: &value::RangeBounds) -> bool {
+    let left_len = left.length();
+    let right_len = right.length();
     if left_len != right_len {
         return false;
     }
-    if left_len == 0 {
+    if left_len.sign() == Sign::NoSign {
         return true;
     }
-    if left.0 != right.0 {
+    if left.start() != right.start() {
         return false;
     }
-    left_len == 1 || left.2 == right.2
+    left_len == BigInt::from(1) || left.step() == right.step()
 }
 
 /// Python `==` for the value subset (numeric cross-type equality, string
@@ -2692,7 +2813,7 @@ pub(crate) fn equals(a: i64, b: i64) -> bool {
 /// so the recursion budget of [`equals_depth`] cannot bound it and the native
 /// call stack would overflow; an unconverged comparison is reported as unequal
 /// instead.
-const MAX_EQ_DEPTH: usize = 64;
+const MAX_EQ_DEPTH: usize = 32;
 
 thread_local! {
     /// Nested user-`__eq__` dispatches in flight. A class that compares its
@@ -2818,8 +2939,8 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
     // Ranges compare as sequences without materialising their members
     // (CPython's `range_equals`): equal exact length, then the start of a
     // non-empty range, then the step unless the range has one member.
-    if let (Some(left), Some(right)) = (value::as_range(a), value::as_range(b)) {
-        return range_equals(left, right);
+    if let (Some(left), Some(right)) = (value::range_bounds(a), value::range_bounds(b)) {
+        return range_equals(&left, &right);
     }
     // `pathlib` values compare by their stored text, so paths nested in
     // tuples/lists/dicts follow the same equality rule as `==`.
@@ -3976,6 +4097,60 @@ mod tests {
         assert_eq!(value::as_list(zero), Some(&[int(1)][..]));
     }
 
+    /// `del instance[1]` and `del instance[:42]` dispatch `__delitem__` with
+    /// the key CPython passes (an integer or a real `slice`).
+    #[test]
+    fn delete_dispatches_delitem_on_instances() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static DELETED_KEY: AtomicI64 = AtomicI64::new(0);
+        extern "C" fn capture_delitem(argv: *const i64) -> i64 {
+            // SAFETY: the binder passes `(self, key)` for a 2-arity method.
+            let key = unsafe { *argv.add(1) };
+            DELETED_KEY.store(key, Ordering::Relaxed);
+            NONE
+        }
+        let class = value::class_new(
+            "Deleter".to_string(),
+            NONE,
+            vec![(
+                "__delitem__".to_string(),
+                value::function_new(
+                    capture_delitem as *const () as usize,
+                    2,
+                    "__delitem__".to_string(),
+                ),
+            )],
+        );
+        let instance = value::instance_new(class);
+
+        assert_eq!(delete_subscript(instance, int(1)), NONE);
+        assert!(!exc::pending());
+        assert_eq!(
+            value::as_integer(DELETED_KEY.load(Ordering::Relaxed)),
+            Some(1)
+        );
+
+        assert_eq!(delete_slice(instance, NONE, int(42), NONE), NONE);
+        assert!(!exc::pending());
+        let key = DELETED_KEY.load(Ordering::Relaxed);
+        assert_eq!(
+            crate::builtins::slice_bounds(key),
+            Some((NONE, int(42), NONE))
+        );
+
+        // A class without `__delitem__` is named in the TypeError, exactly as
+        // CPython reports it.
+        let plain = value::instance_new(value::class_new("Plain".to_string(), NONE, Vec::new()));
+        assert_eq!(delete_slice(plain, NONE, NONE, NONE), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "'Plain' object does not support item deletion"
+        );
+    }
+
     /// A native scalar subclass instance hashes and compares as the wrapped
     /// builtin value, so it can key a dict next to the plain value.
     #[test]
@@ -4217,6 +4392,50 @@ mod tests {
             Some((10, 10, 1))
         );
         assert!(!crate::exc::pending());
+    }
+
+    #[test]
+    fn big_range_subscript_and_slices_are_exact() {
+        exc::init();
+        let start = num_bigint::BigInt::from(1) << 100usize;
+        let stop = &start + num_bigint::BigInt::from(10);
+        let range = crate::builtins::range_new(
+            value::bigint_new(start.clone()),
+            value::bigint_new(stop.clone()),
+            int(1),
+        );
+        assert!(!exc::pending());
+
+        // A big index selects the exact member.
+        let member = subscript(
+            range,
+            value::bigint_new(&start + num_bigint::BigInt::from(3)),
+        );
+        assert_eq!(
+            value::as_bigint(member),
+            Some(&(&start + num_bigint::BigInt::from(3)))
+        );
+        // Negative indices resolve against the exact length.
+        let last = subscript(range, int(-1));
+        assert_eq!(
+            value::as_bigint(last),
+            Some(&(&start + num_bigint::BigInt::from(9)))
+        );
+        // The end of the range is exclusive, like CPython.
+        exc::init();
+        let _ = subscript(range, value::bigint_new(stop.clone()));
+        assert_eq!(exc::pending_tag(), INDEX_ERROR as i64);
+        exc::clear();
+
+        // A slice re-bases onto the same progression with exact bounds.
+        let two = value::bigint_new(&start + num_bigint::BigInt::from(2));
+        let four = value::bigint_new(&start + num_bigint::BigInt::from(4));
+        let sliced = slice(range, two, four, NONE);
+        let bounds = value::range_bounds(sliced).expect("range payload");
+        assert_eq!(bounds.start(), &start + num_bigint::BigInt::from(2));
+        assert_eq!(bounds.stop(), &start + num_bigint::BigInt::from(4));
+        assert_eq!(bounds.step(), num_bigint::BigInt::from(1));
+        assert!(!exc::pending());
     }
 
     #[test]

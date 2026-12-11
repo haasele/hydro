@@ -1060,6 +1060,8 @@ module os
   const pardir ty=Str
   const environ ty=Dict
   const PathLike ty=Any
+  const DirEntry ty=Any
+  const ScandirIterator ty=Any
   const devnull ty=Str
   const linesep ty=Str
   const O_BINARY ty=Int
@@ -3770,6 +3772,7 @@ module _collections_abc
   fn _abc_register min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn _abc_buffer min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _abc_buffer_subclasshook min=2 max=2 ret=Bool params=[] dynamic_keywords=false
+  fn _abc_collections_subclasshook min=2 max=2 ret=Any params=[] dynamic_keywords=false
   const Buffer ty=Any
   const Awaitable ty=Any
   const AsyncIterable ty=Any
@@ -4511,8 +4514,8 @@ module gzip
   const READ_BUFFER_SIZE ty=Int
   const __all__ ty=List
 module mmap
-  fn mmap min=2 max=7 ret=Any params=["fileno", "length", "flags", "prot", "access", "offset", "trackfd"] dynamic_keywords=false
-  fn _mmap_init min=3 max=8 ret=None params=[] dynamic_keywords=false
+  fn mmap min=2 max=8 ret=Any params=["fileno", "length", "flags", "prot", "access", "offset", "trackfd", "tagname"] dynamic_keywords=false
+  fn _mmap_init min=3 max=9 ret=None params=[] dynamic_keywords=false
   fn _mmap_close min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn _mmap_read min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
   fn _mmap_read_byte min=1 max=1 ret=Int params=[] dynamic_keywords=false
@@ -5151,6 +5154,8 @@ module posix
   const pardir ty=Str
   const environ ty=Dict
   const PathLike ty=Any
+  const DirEntry ty=Any
+  const ScandirIterator ty=Any
   const devnull ty=Str
   const linesep ty=Str
   const O_BINARY ty=Int

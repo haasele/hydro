@@ -105,12 +105,17 @@ fn parse_module(
 /// once per canonical path; missing files and incompatible
 /// extensions are reported as diagnostics. Import cycles bind the edge that
 /// reaches a module still being initialized late, through its runtime global
-/// table, so each unit is compiled and initialized exactly once. Imports
-/// nested inside functions and classes only run when that code does: they are
-/// recorded but never loaded, and reading a name they bind raises the runtime
-/// import error instead of failing compilation. The exception is a bundled
-/// standard-library source (`import copy` inside a function): Hydro ships it,
-/// so it can be compiled eagerly without changing any third-party laziness.
+/// table, so each unit is compiled and initialized exactly once. Absolute
+/// imports nested inside functions and classes only run when that code does:
+/// they are recorded but never loaded, and reading a name they bind raises the
+/// runtime import error instead of failing compilation. The exception is a
+/// bundled standard-library source (`import copy` inside a function): Hydro
+/// ships it, so it can be compiled eagerly without changing any third-party
+/// laziness. A *relative* nested import names a module of the importing
+/// package, which the program already ships, so it is linked like a
+/// module-level import (`from .thread import ThreadPoolExecutor` inside
+/// `concurrent.futures.__getattr__`); a target that cannot be compiled keeps
+/// its runtime stub.
 /// Imports inside module-level
 /// control flow (`if`/`for`/`while`/`with`) run while the module initializes,
 /// so a module found on the search path is linked like a top-level import
@@ -362,6 +367,11 @@ struct ImportScan {
     /// Compiled extensions imported at module level, as `(import name, shared
     /// object path)`.
     extensions: Vec<(String, String)>,
+    /// Dependencies linked from an import nested in a function or class body.
+    /// Their statement runs only when that code does, so the initializer may
+    /// stay after the importer even when the target reads the importer's
+    /// namespace at module level (see `unit_initializer_order`).
+    deferred_deps: Vec<usize>,
 }
 
 impl ImportScan {
@@ -515,7 +525,7 @@ impl ModuleLoader {
             module,
             templates,
             deps: scan.deps,
-            deferred_deps: Vec::new(),
+            deferred_deps: scan.deferred_deps,
             late: scan.late,
             deferred: scan.deferred,
             star_imports: scan.star_imports,
@@ -618,7 +628,7 @@ impl ModuleLoader {
             module,
             templates,
             deps: scan.deps,
-            deferred_deps: Vec::new(),
+            deferred_deps: scan.deferred_deps,
             late: scan.late,
             deferred: scan.deferred,
             star_imports: scan.star_imports,
@@ -1623,6 +1633,13 @@ impl ModuleLoader {
     /// Returns `false` for native modules (the caller's spec path handles
     /// them) and for every module outside the bundled tree, leaving
     /// third-party and project imports exactly as lazy as before.
+    ///
+    /// A linked target may read the module being scanned at *its* module level
+    /// (`test/support/script_helper.py` imports `test.support.import_helper`
+    /// while `import_helper` imports `script_helper` from a function). The
+    /// edge is recorded as a nested dependency, so the initializer order may
+    /// keep the importer first — the import statement only runs when the
+    /// enclosing function is called, after the importer's body finished.
     fn link_bundled_stdlib_import(
         &mut self,
         name: &str,
@@ -1647,41 +1664,121 @@ impl ModuleLoader {
         // module whose initializer is declarations and imports is preloaded,
         // and the load is transactional so an uncompilable source keeps its
         // deferred stub.
-        //
-        // A nested import may still name a module that imports the module
-        // being scanned at *its* module level (`weakref.py` imports `copy`
-        // from a function while `copy` imports `weakref` at module scope).
-        // Linking it would order the target's initializer before the importer
-        // that is still initializing, so the target reads a half-built module.
-        // The scan of the target records such a back edge as `late`; detect it
-        // and roll the transaction back, keeping the nested import lazy.
-        let importer = self.stack.last().map(|(_, name)| name.clone());
         let units_before = self.units.len();
-        let deps_before = scan.deps.len();
+        if !self.optional_import(name, importer_dir, module_root, scan) {
+            return false;
+        }
+        for index in units_before..self.units.len() {
+            if !scan.deferred_deps.contains(&index) {
+                scan.deferred_deps.push(index);
+            }
+        }
+        true
+    }
+
+    /// Links the target of a function-local relative import.
+    ///
+    /// The statement names a module inside the importing package, so the
+    /// compiler already has its source and can compile it like a module-level
+    /// import: the binding becomes a static module/global reference instead of
+    /// a runtime stub (Hydro has no runtime Python compiler, so a deferred
+    /// stub of a project or vendored-stdlib module can never succeed). Every
+    /// load is transactional: a target that does not exist, cannot parse or
+    /// fails to compile is rolled back and the statement keeps its deferred
+    /// stub, so a body that never runs cannot fail the program.
+    ///
+    /// Returns whether the whole statement was linked. `module_name` is the
+    /// resolved base module; the aliases that name real submodules
+    /// (`from . import sub`, `from .pkg import sub`) are loaded too.
+    fn link_nested_relative_import(
+        &mut self,
+        module_name: &str,
+        import: &ast::StmtImportFrom,
+        importer_dir: &Path,
+        root: &Path,
+        scan: &mut ImportScan,
+        current: &str,
+    ) -> bool {
+        if !self.link_relative_target(module_name, importer_dir, root, scan, Some(current)) {
+            return false;
+        }
+        for alias in &import.names {
+            if alias.name.as_str() == "*" {
+                continue;
+            }
+            let full = format!("{module_name}.{}", alias.name);
+            let exists = self.by_name.contains_key(&full)
+                || resolve_module(&module_search_roots(importer_dir, root), &full).is_some();
+            if exists && !self.link_relative_target(&full, importer_dir, root, scan, None) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Loads one module named by a function-local relative import, keeping the
+    /// runtime stub when the load fails (see
+    /// [`Self::link_nested_relative_import`]).
+    ///
+    /// `skip_if_initializing` names the importer's own package: its unit is
+    /// still being scanned, so it is available but must not become a
+    /// dependency (that would look like a cycle).
+    fn link_relative_target(
+        &mut self,
+        name: &str,
+        importer_dir: &Path,
+        root: &Path,
+        scan: &mut ImportScan,
+        skip_if_initializing: Option<&str>,
+    ) -> bool {
+        if hydro_ir::stdlib::module(name).is_some() {
+            return true;
+        }
+        if let Some(&index) = self.by_name.get(name) {
+            if !scan.deps.contains(&index) {
+                scan.deps.push(index);
+            }
+            if !scan.deferred_deps.contains(&index) {
+                scan.deferred_deps.push(index);
+            }
+            return true;
+        }
+        if self
+            .stack
+            .iter()
+            .any(|(_, frame)| frame.as_str() == name || skip_if_initializing == Some(name))
+        {
+            // The target is initializing right now (an ancestor package the
+            // importer belongs to): it exists in the program but is not a
+            // dependency edge.
+            return true;
+        }
+        let units_before = self.units.len();
         let diags_before = self.diags.len();
         let loaded_before: Vec<PathBuf> = self.loaded.keys().cloned().collect();
         let names_before: Vec<String> = self.by_name.keys().cloned().collect();
         let namespaces_before = self.namespaces.clone();
         let failed_before = self.failed.clone();
-        if !self.optional_import(name, importer_dir, module_root, scan) {
+        let loaded = self.load_named(name, importer_dir, root);
+        let succeeded = matches!(&loaded, NamedLoad::Loaded(_) | NamedLoad::InProgress)
+            && self.diags.len() == diags_before;
+        if !succeeded {
+            self.diags.truncate(diags_before);
+            self.units.truncate(units_before);
+            self.loaded.retain(|path, _| loaded_before.contains(path));
+            self.by_name.retain(|name, _| names_before.contains(name));
+            self.namespaces = namespaces_before;
+            self.failed = failed_before;
             return false;
         }
-        let cyclic = importer.is_some_and(|importer| {
-            self.units[units_before..]
-                .iter()
-                .any(|unit| unit.late.iter().any(|late| late == &importer))
-        });
-        if !cyclic {
-            return true;
+        if let NamedLoad::Loaded(loaded) = loaded {
+            for index in loaded {
+                if !scan.deps.contains(&index) {
+                    scan.deps.push(index);
+                }
+            }
         }
-        scan.deps.truncate(deps_before);
-        self.diags.truncate(diags_before);
-        self.units.truncate(units_before);
-        self.loaded.retain(|path, _| loaded_before.contains(path));
-        self.by_name.retain(|name, _| names_before.contains(name));
-        self.namespaces = namespaces_before;
-        self.failed = failed_before;
-        false
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1723,7 +1820,10 @@ impl ModuleLoader {
     /// `rich.pretty` and `rich.traceback` inside a function) out of the
     /// program unless their code is actually needed. A bundled
     /// standard-library source is the exception: Hydro ships it, so it is
-    /// compiled eagerly (see [`Self::link_bundled_stdlib_import`]).
+    /// compiled eagerly (see [`Self::link_bundled_stdlib_import`]). So is a
+    /// *relative* nested import, which can only name a module of the importing
+    /// package: it is linked eagerly too (see
+    /// [`Self::link_nested_relative_import`]).
     ///
     /// Module-level control flow (`if`/`for`/`while`/`with` in the module body)
     /// is *conditional*: its body runs while the module initializes, so an
@@ -1901,6 +2001,27 @@ impl ModuleLoader {
                                 self.optional_import(&module_name, importer_dir, root, scan);
                                 scan.record_deferred(&module_name, Some(alias.name.as_str()));
                             }
+                            continue;
+                        }
+                        // A function-local *relative* import names a module in
+                        // the importer's own package tree, which the compiler
+                        // ships with the program: link it like a module-level
+                        // import so the binding is static when the function
+                        // runs (`from .thread import ThreadPoolExecutor` in
+                        // `concurrent.futures.__getattr__`, `from .sub import
+                        // Sub` in a package hook). A target that cannot be
+                        // loaded here keeps the deferred runtime stub below,
+                        // so an unreachable body never fails compilation.
+                        if s.level.as_ref().map(|level| level.to_u32()).unwrap_or(0) > 0
+                            && self.link_nested_relative_import(
+                                &module_name,
+                                s,
+                                importer_dir,
+                                root,
+                                scan,
+                                current,
+                            )
+                        {
                             continue;
                         }
                         // A bundled stdlib source named only from this nested
@@ -3390,41 +3511,34 @@ fn collect_initializer_imports(
     }
 }
 
-/// Names a module body binds with a `def` statement.
+/// Names a module body binds to a compiled function handle.
 ///
-/// Such exports are compiled into callable handles that exist before the
-/// defining module's body runs; importing one does not require the defining
-/// module to have initialized. Every other export (a class, an assignment, a
-/// type alias, a re-export) is a value stored by the body and does.
-fn module_callable_names(module: &ast::ModModule, current: &str) -> HashSet<String> {
-    // Only definitions that always execute are callable handles before the
-    // body runs. A definition inside a loop, a `try` or an open branch may
-    // never execute, so it keeps the edge hard.
-    fn walk(stmts: &[ast::Stmt], current: &str, out: &mut HashSet<String>) {
-        for stmt in stmts {
-            match stmt {
-                ast::Stmt::FunctionDef(s) => {
-                    out.insert(s.name.to_string());
-                }
-                ast::Stmt::AsyncFunctionDef(s) => {
-                    out.insert(s.name.to_string());
-                }
-                ast::Stmt::If(s) => {
-                    let branch = lower::static_if_branch(&s.test, current);
-                    match branch {
-                        Some(true) => walk(&s.body, current, out),
-                        Some(false) => walk(&s.orelse, current, out),
-                        None => {}
-                    }
-                }
-                _ => {}
+/// Such exports exist as callable handles before the defining module's body
+/// runs; importing one does not require the defining module to have
+/// initialized. Every other export (a class, an assignment, a type alias, a
+/// re-export, a decorated function) is a value stored by the body and does.
+/// A decorated `def` rebinds the name to the decorator's result at runtime,
+/// and a `def` inside module-level control flow binds only when that block
+/// runs; the lowerer exports both through the module global table, so their
+/// edges must stay hard (see [`initializer_edge_is_soft`]).
+fn module_callable_names(module: &ast::ModModule) -> HashSet<String> {
+    module
+        .body
+        .iter()
+        .filter_map(|stmt| match stmt {
+            ast::Stmt::FunctionDef(s)
+                if lower::module_def_binds_function_handle(&s.decorator_list) =>
+            {
+                Some(s.name.to_string())
             }
-        }
-    }
-
-    let mut names = HashSet::new();
-    walk(&module.body, current, &mut names);
-    names
+            ast::Stmt::AsyncFunctionDef(s)
+                if lower::module_def_binds_function_handle(&s.decorator_list) =>
+            {
+                Some(s.name.to_string())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Callable exports of every unit, following explicit and star re-exports.
@@ -3433,8 +3547,9 @@ fn module_callable_names(module: &ast::ModModule, current: &str) -> HashSet<Stri
 /// (`numpy/linalg/__init__.py` does `from ._linalg import *`). Importing
 /// `matrix_power` from that package binds the same compiled function handle as
 /// importing it from `_linalg`, so the re-export must be recognized before an
-/// edge can be called soft. Only `def` names are propagated: classes and plain
-/// assignments stay values that need the defining body to have run.
+/// edge can be called soft. Only names bound to a compiled function handle are
+/// propagated (see [`module_callable_names`]): classes, decorated functions
+/// and plain assignments stay values that need the defining body to have run.
 fn initializer_callable_names(
     units: &[LoadedModule],
     by_name: &HashMap<String, usize>,
@@ -3453,7 +3568,7 @@ fn initializer_callable_names(
             return HashSet::new();
         }
         let unit = &units[index];
-        let mut names = module_callable_names(&unit.module, &unit.name);
+        let mut names = module_callable_names(&unit.module);
         let mut imports = Vec::new();
         collect_initializer_imports(&unit.module.body, &unit.name, &unit.package, &mut imports);
         for (module, kind) in imports {
@@ -3491,15 +3606,17 @@ fn initializer_callable_names(
 
 /// Whether the importer's module body can initialize before `dep`'s.
 ///
-/// Only a `from dep import name` where every imported `name` is a `def` in
-/// `dep` qualifies: the lowerer binds those to direct handles, so
-/// running the importer's body first cannot observe a missing value. A module
-/// alias, a star import, a submodule binding, an assignment/value export and
-/// every edge added by preload (extension support, deferred discovery) are
-/// conservative: the importer may read the target's namespace and must stay
-/// after it. The exception is an edge linked from a *nested* import: its
-/// statement runs only when the enclosing function does, never while the
-/// importer's body initializes, so it may be relaxed to break a cycle.
+/// Only a `from dep import name` where every imported `name` is a top-level,
+/// undecorated `def` in `dep` qualifies: the lowerer binds those to direct
+/// handles, so running the importer's body first cannot observe a missing
+/// value (see [`module_callable_names`]). A module alias, a star import, a
+/// submodule binding, an assignment/value export, a decorated function, a
+/// definition inside module-level control flow and every edge added by preload
+/// (extension support, deferred discovery) are conservative: the importer may
+/// read the target's namespace and must stay after it. The exception is an
+/// edge linked from a *nested* import: its statement runs only when the
+/// enclosing function does, never while the importer's body initializes, so it
+/// may be relaxed to break a cycle.
 fn initializer_edge_is_soft(
     units: &[LoadedModule],
     by_name: &HashMap<String, usize>,
@@ -4009,6 +4126,27 @@ pub(crate) fn unit_initializer_order(
             }
         }
     }
+    // A dependency linked from a nested import runs at call time in CPython,
+    // never while the importer's body initializes. When the target nevertheless
+    // reads the importer back at *its* module level (a lazy two-way pair such
+    // as `import_helper` -> `script_helper` -> `import_helper`, or
+    // `concurrent.futures` -> `thread` -> `concurrent.futures`), the importer
+    // must initialize first; the dependency edge is soft (it is listed in
+    // `deferred_deps`), so the ordering drops it and runs the target after the
+    // importer.
+    for (importer, unit) in units.iter().enumerate() {
+        for &dep in &unit.deferred_deps {
+            if dep >= count || dep == importer || dep == entry || importer == entry {
+                continue;
+            }
+            if !units[dep].late.iter().any(|late| late == &unit.name) {
+                continue;
+            }
+            if !constraints.contains(&(importer, dep)) {
+                constraints.push((importer, dep));
+            }
+        }
+    }
     if constraints.is_empty() {
         if debug {
             eprintln!("init-constraints: none");
@@ -4249,6 +4387,10 @@ fn lower_modules(
     // star-imported module); importers inherit them so unknown members bind to
     // lazy extension reads.
     let mut extension_star_units: Vec<Vec<String>> = vec![Vec::new(); units.len()];
+    // Module objects each unit re-exports under a module-level name
+    // (`from . import reduction` in a package submodule), so importers bind the
+    // module value itself instead of reading the source global table.
+    let mut module_alias_units: Vec<HashMap<String, String>> = vec![HashMap::new(); units.len()];
     // Module body of each unit, in unit (lowering) order. The initializer list
     // is derived separately because a package body can need a module that must
     // itself run after the package (see `unit_initializer_order`).
@@ -4301,10 +4443,14 @@ fn lower_modules(
             visible.push(dep_index);
             pending.extend_from_slice(&units[dep_index].deps);
         }
+        let mut visible_aliases: HashMap<String, HashMap<String, String>> = HashMap::new();
         for dep_index in visible {
             let dep = &units[dep_index];
             if dep_index >= index {
                 pending_modules.insert(dep.name.clone());
+            }
+            if !module_alias_units[dep_index].is_empty() {
+                visible_aliases.insert(dep.name.clone(), module_alias_units[dep_index].clone());
             }
             user_modules.insert(
                 dep.name.clone(),
@@ -4333,6 +4479,7 @@ fn lower_modules(
                 });
         }
         lowerer.set_user_modules(user_modules);
+        lowerer.set_imported_module_aliases(visible_aliases);
         // Modules this unit imports but cannot link (an initializing ancestor
         // package): their members are read late from the runtime global table.
         lowerer.set_late_modules(unit.late.iter().cloned().collect());
@@ -4367,6 +4514,7 @@ fn lower_modules(
         let dynamic_globals = lowerer.exports_dynamic_globals();
         let module_getattr = lowerer.exports_module_getattr();
         let extension_stars = lowerer.exported_extension_stars();
+        let module_aliases = lowerer.exported_module_aliases();
         let exported_classes = lowerer.exported_class_signatures();
         let exported_functions = lowerer.exported_function_signatures();
         let lower_diags = std::mem::take(&mut lowerer.diags);
@@ -4394,6 +4542,7 @@ fn lower_modules(
         dynamic_units[index] = dynamic_globals;
         getattr_units[index] = module_getattr;
         extension_star_units[index] = extension_stars;
+        module_alias_units[index] = module_aliases;
         if index != entry_index {
             // Imported units keep one identity per unit: the module body and
             // every nested function are namespaced by the dotted module name,
@@ -7174,8 +7323,13 @@ def __getattr__(name):
     }
 
     #[test]
-    fn function_local_relative_import_is_deferred() {
-        let dir = TestDir::new("deferred-relative");
+    fn function_local_relative_import_links_the_sibling_module() {
+        // A function-local relative import names a module of the importing
+        // package, which the compiler has on hand: it is linked like a
+        // module-level import, so the binding is static instead of a deferred
+        // runtime stub (Hydro has no runtime Python compiler, so the stub of a
+        // project module raises `ModuleNotFoundError` on every call).
+        let dir = TestDir::new("linked-relative");
         let pkg = dir.path.join("pkg");
         fs::create_dir_all(&pkg).expect("create package");
         fs::write(pkg.join("__init__.py"), "").expect("write package init");
@@ -7189,29 +7343,76 @@ def __getattr__(name):
         let main = dir.write("main.py", "from pkg.sub import run\nprint(run())\n");
         let program = program(&main);
 
+        let helper_add = function_id(&program, "pkg.helper.add");
         let run = function_id(&program, "pkg.sub.run");
         use hydro_ir::ExprKind;
-        let ExprKind::IndirectCall { callee, .. } = &returned_expression(&program, run).kind else {
+        let ExprKind::Call { callee, .. } = &returned_expression(&program, run).kind else {
             panic!(
-                "expected a deferred call, got {:?}",
+                "expected a linked call, got {:?}",
                 returned_expression(&program, run).kind
             );
         };
+        assert_eq!(
+            *callee,
+            hydro_ir::Callee::Function(helper_add),
+            "`from .helper import add` must link the sibling function"
+        );
+        let names = initializer_names(&program);
+        assert!(
+            names.contains(&"pkg.helper.<module>"),
+            "the sibling module initializes: {names:?}"
+        );
+    }
+
+    #[test]
+    fn function_local_relative_import_in_a_package_hook_binds_the_submodule() {
+        // `pkgx/__init__.py` provides an attribute from a function-local
+        // relative import, both plainly and through a `global` declaration
+        // (the `concurrent.futures.__getattr__` shape).
+        let dir = TestDir::new("hook-relative");
+        let pkg = dir.path.join("pkgx");
+        fs::create_dir_all(&pkg).expect("create package");
+        fs::write(
+            pkg.join("__init__.py"),
+            "def __getattr__(name):\n    global Sub\n    from .sub import Sub\n    return Sub\n",
+        )
+        .expect("write package init");
+        fs::write(pkg.join("sub.py"), "class Sub:\n    pass\n").expect("write submodule");
+        let main = dir.write("main.py", "import pkgx\nprint(pkgx.Sub)\n");
+        let program = program(&main);
+
+        use hydro_ir::{ExprKind, StmtKind};
+        let hook = function_id(&program, "pkgx.__getattr__");
+        let body = &program.function(hook).body;
+        let mut store = None;
+        for stmt in body {
+            let block: &[hydro_ir::Stmt] = match &stmt.kind {
+                StmtKind::If { then_body, .. } => then_body,
+                _ => std::slice::from_ref(stmt),
+            };
+            store = store.or_else(|| {
+                block.iter().find_map(|stmt| match &stmt.kind {
+                    StmtKind::GlobalSet { name, value, .. } if name == "Sub" => Some(value),
+                    _ => None,
+                })
+            });
+        }
+        let store = store.expect("the global declaration publishes the imported class");
         assert!(
             matches!(
-                &callee.kind,
-                ExprKind::DeferredImport { module, member, .. }
-                    if module == "pkg.helper" && member.as_deref() == Some("add")
+                &store.kind,
+                ExprKind::GlobalGet { module, name }
+                    if module == "pkgx.sub" && name == "Sub"
             ),
-            "`from .helper import add` must resolve against the package: {:?}",
-            callee.kind
+            "the store reads the linked submodule global: {:?}",
+            store.kind
         );
         assert!(
-            !program
+            program
                 .functions
                 .iter()
-                .any(|function| function.name == "pkg.helper.add"),
-            "pkg.helper must not be compiled"
+                .any(|function| function.name == "pkgx.sub.<module>"),
+            "pkgx.sub must be compiled"
         );
     }
 
@@ -7241,12 +7442,13 @@ def __getattr__(name):
     }
 
     #[test]
-    fn nested_stdlib_import_stays_deferred_when_it_would_initialize_before_its_importer() {
+    fn nested_stdlib_import_in_a_cycle_initializes_after_its_importer() {
         // `weakref.py` imports `copy` from a function body while `copy`
-        // imports `weakref` at module scope. Linking `copy` eagerly would run
-        // its initializer before the still-initializing `weakref`, so the
-        // nested import must keep its runtime stub. The acyclic shape (the
-        // target does not import the importer) still links eagerly.
+        // imports `weakref` at module scope. Both are bundled stdlib sources:
+        // the nested import is linked (a runtime stub could never import a
+        // source module), and the initializer order keeps the importer first
+        // because the target reads it back at module level. The acyclic shape
+        // links eagerly too.
         let _env = env_lock();
         let dir = TestDir::new("nested-stdlib-cycle");
         let weakref_source = "def weak_method():\n\
@@ -7272,20 +7474,24 @@ def __getattr__(name):
             let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
             let program = program(&main);
             let names = initializer_names(&program);
+            let weakref_at = names
+                .iter()
+                .position(|name| *name == "weakref.<module>")
+                .unwrap_or_else(|| panic!("the importer initializes: {names:?}"));
+            let copy_at = names
+                .iter()
+                .position(|name| *name == "copy.<module>")
+                .unwrap_or_else(|| panic!("the cyclic target links: {names:?}"));
             assert!(
-                names.contains(&"weakref.<module>"),
-                "the importer initializes: {names:?}"
+                weakref_at < copy_at,
+                "the importer must initialize before the target it is read back from: {names:?}"
             );
             assert!(
-                !names.contains(&"copy.<module>"),
-                "copy must not initialize before weakref: {names:?}"
-            );
-            assert!(
-                !program
+                program
                     .functions
                     .iter()
                     .any(|function| function.name == "copy.helper"),
-                "the cyclic target must stay deferred"
+                "the linked target compiles its body"
             );
         }
 
@@ -7318,6 +7524,143 @@ def __getattr__(name):
                 "the linked target compiles its body"
             );
         }
+    }
+
+    #[test]
+    fn nested_package_submodule_of_the_stdlib_links_across_a_lazy_cycle() {
+        // `test.support.import_helper.ready_to_import` does
+        // `from test.support import script_helper` from a function body, while
+        // `script_helper` imports `test.support.import_helper` at module
+        // scope. The submodule of a nested package is linked, and the importer
+        // initializes first so `script_helper` reads an initialized
+        // `import_helper` (its functions) instead of a half-built module.
+        let _env = env_lock();
+        let dir = TestDir::new("nested-package-submodule");
+        let stdlib = dir.path.join("stdlib");
+        fs::create_dir_all(stdlib.join("test/support")).expect("create stdlib tree");
+        fs::write(stdlib.join("test/__init__.py"), "").expect("write test package");
+        fs::write(stdlib.join("test/support/__init__.py"), "").expect("write support package");
+        fs::write(
+            stdlib.join("test/support/import_helper.py"),
+            "def ready_to_import():\n\
+             \x20   from test.support import script_helper\n\
+             \x20   return script_helper.make_script\n",
+        )
+        .expect("write import_helper");
+        fs::write(
+            stdlib.join("test/support/script_helper.py"),
+            "from test.support.import_helper import ready_to_import\n\n\
+             def make_script():\n    return 1\n",
+        )
+        .expect("write script_helper");
+        let main = dir.write(
+            "main.py",
+            "from test.support import import_helper\nresult = import_helper.ready_to_import\n",
+        );
+
+        let _stdlib = EnvVar::set("HYDRO_STDLIB_DIR", stdlib.as_os_str());
+        let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
+        let program = program(&main);
+        let names = initializer_names(&program);
+        let helper_at = names
+            .iter()
+            .position(|name| *name == "test.support.import_helper.<module>")
+            .unwrap_or_else(|| panic!("the importer initializes: {names:?}"));
+        let script_at = names
+            .iter()
+            .position(|name| *name == "test.support.script_helper.<module>")
+            .unwrap_or_else(|| panic!("the nested package submodule links: {names:?}"));
+        assert!(
+            helper_at < script_at,
+            "the importer must initialize before script_helper: {names:?}"
+        );
+        assert!(
+            program
+                .functions
+                .iter()
+                .any(|function| function.name == "test.support.script_helper.make_script"),
+            "the linked submodule compiles its body"
+        );
+        // The function-local import binds the module value statically, so the
+        // function returns `script_helper.make_script` rather than a deferred
+        // runtime stub that cannot import a source module.
+        use hydro_ir::ExprKind;
+        let ready = function_id(&program, "test.support.import_helper.ready_to_import");
+        let returned = returned_expression(&program, ready);
+        assert!(
+            !matches!(&returned.kind, ExprKind::DeferredImport { .. }),
+            "the nested submodule import must be linked: {:?}",
+            returned.kind
+        );
+    }
+
+    #[test]
+    fn nested_cycle_orders_a_decorated_value_before_its_importer() {
+        // Three-module cycle with the `test.support` shape: the package links
+        // `import_helper` from a function body, `import_helper` reads from
+        // `os_helper` at module level, and `os_helper` imports the still
+        // initializing package back. `temp_dir` is decorated, so it binds the
+        // decorator's result and is exported through the module global table,
+        // not as a compiled function handle. Treating the module-level
+        // `from .os_helper import unlink, temp_dir` as handle-only (soft) let
+        // the cycle breaker drop it instead of the function-local
+        // `pkg -> import_helper` edge; `import_helper` then initialized before
+        // `os_helper` and the from-import read a half-built module
+        // (`NameError: name 'temp_dir' is not defined`). The value import is a
+        // hard edge, while the function-local import stays the soft boundary.
+        let dir = TestDir::new("nested-value-cycle");
+        let pkg = dir.path.join("pkg");
+        fs::create_dir_all(&pkg).expect("create package");
+        fs::write(
+            pkg.join("__init__.py"),
+            "def helper():\n    from .import_helper import value\n    return value()\n",
+        )
+        .expect("write package init");
+        fs::write(
+            pkg.join("import_helper.py"),
+            "from .os_helper import unlink, temp_dir\n\n\
+             def value():\n    return unlink('x')\n",
+        )
+        .expect("write import_helper");
+        fs::write(
+            pkg.join("os_helper.py"),
+            "import pkg\n\n\
+             def passthrough(fn):\n    return fn\n\n\
+             def unlink(path):\n    return path\n\n\
+             @passthrough\n\
+             def temp_dir():\n    return 1\n",
+        )
+        .expect("write os_helper");
+        let main = dir.write("main.py", "import pkg\nprint(pkg.helper())\n");
+        let program = program(&main);
+
+        let names = initializer_names(&program);
+        let position = |name: &str| {
+            names
+                .iter()
+                .position(|current| *current == name)
+                .unwrap_or_else(|| panic!("missing initializer '{name}': {names:?}"))
+        };
+        let package = position("pkg.<module>");
+        let os_helper = position("pkg.os_helper.<module>");
+        let import_helper = position("pkg.import_helper.<module>");
+        assert!(
+            package < os_helper,
+            "the package initializes before the helper reading it back: {names:?}"
+        );
+        assert!(
+            os_helper < import_helper,
+            "the module-level from-import of the decorated `temp_dir` must wait for \
+             os_helper: {names:?}"
+        );
+        assert!(
+            program
+                .functions
+                .iter()
+                .any(|function| function.name == "pkg.os_helper.temp_dir"),
+            "the cyclic target compiles its decorated definition"
+        );
     }
 
     #[test]

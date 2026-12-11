@@ -20,6 +20,7 @@ fn checker<'a>(prog: &'a LHir, inf: &'a mut Infer) -> Checker<'a> {
         spans: HashMap::new(),
         narrow: HashMap::new(),
         widened: HashSet::new(),
+        deferred_returns: Vec::new(),
     }
 }
 
@@ -3217,6 +3218,49 @@ fn percent_formatting_result_keeps_the_format_string_type() {
         .find(|f| f.name == "error")
         .expect("function error");
     assert_eq!(function.ret_ty, Type::Str);
+}
+
+#[test]
+fn str_percent_with_a_tuple_operand_keeps_the_str_result() {
+    // `str % value_or_tuple` is printf-style formatting: every operand shape
+    // (tuple, dict, a single object) is accepted and the result is the format
+    // string's own type. `multiprocessing/connection.py` formats a tuple with
+    // `%d`/`%s` placeholders.
+    assert_eq!(
+        op_result(BinOp::Mod, Type::Str, Type::Tuple),
+        Some(Type::Str)
+    );
+    assert_eq!(
+        op_result(BinOp::Mod, Type::Str, Type::Dict),
+        Some(Type::Str)
+    );
+    assert_eq!(op_result(BinOp::Mod, Type::Str, Type::Int), Some(Type::Str));
+    assert!(check_errors("def f(a, b):\n    return '%d-%s' % (a, b)\n").is_empty());
+    assert!(check_errors("def f(mapping):\n    return '%(name)s' % mapping\n").is_empty());
+}
+
+#[test]
+fn mixed_inferred_returns_do_not_pin_an_operator_result() {
+    // `connection.arbitrary_address` returns a tuple on one branch and a
+    // `%`-formatted string on another. The inferred return type is the join of
+    // the branches, so the still-open `%` result must not be pinned to the
+    // earlier tuple (which reported "str result used where tuple is expected").
+    let source = "\
+def address(family):
+    if family == 'AF_INET':
+        return ('localhost', 0)
+    elif family == 'AF_UNIX':
+        return 'sock'
+    else:
+        return '%d-%s' % (1, 2)
+";
+    assert!(
+        check_errors(source).is_empty(),
+        "{:?}",
+        check_errors(source)
+    );
+    let program = crate::check_source(source, "test.py").expect("mixed returns are dynamic");
+    assert_eq!(program_function(&program, "address").ret_ty, Type::Any);
 }
 
 #[test]

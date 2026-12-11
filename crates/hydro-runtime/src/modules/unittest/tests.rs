@@ -616,3 +616,72 @@ fn util_module_attributes_bind_callable_native_functions() {
     heap::release_roots(result_roots);
     heap::release_roots(roots);
 }
+
+#[test]
+fn failure_report_preserves_a_multiline_assertion_message() {
+    let _guard = serial();
+    reset();
+    exc::init();
+
+    let result = new_test_result();
+    let class = value::class_new(
+        "MultilineCase".to_string(),
+        test_case(),
+        vec![(
+            "test_multi".to_string(),
+            value::native_function_new("unittest", "_case_marker", 1),
+        )],
+    );
+    let name = value::str_alloc("test_multi".to_string());
+    let instance = builtins::call(class, 1, std::slice::from_ref(&name).as_ptr());
+
+    // A doctest failure message: several lines, including the Expected/Got
+    // diff that the old last-line summary dropped.
+    let message = concat!(
+        "Failed doctest test for tut1\n",
+        "  File \"test_descrtut.py\", line 0, in tut1\n",
+        "\n",
+        "----------------------------------------------------------------------\n",
+        "Failed example:\n",
+        "    print(defaultdict)\n",
+        "Expected:\n",
+        "    <class '__main__.defaultdict'>\n",
+        "Got:\n",
+        "    <class 'defaultdict'>",
+    );
+    assert_eq!(raise_assertion(message.to_string()), NONE);
+    let error = error_tuple(exc::pending_value());
+    let roots = heap::root_values(&[result, class, instance, error]);
+    exc::clear();
+    let args = [result, instance, error];
+    assert_eq!(result_add_pair(&args, "failures"), NONE);
+
+    let report = failure_report(result);
+    // CPython's TextTestResult block: separator, `FAIL: description`,
+    // separator, then the complete recorded text.
+    assert!(report.starts_with("=".repeat(70).as_str()), "{report}");
+    let header = format!(
+        "FAIL: test_multi (MultilineCase.test_multi)\n{}\nTraceback (most recent call last):\n",
+        "-".repeat(70)
+    );
+    assert!(report.contains(header.as_str()), "{report}");
+    assert!(
+        report.contains("AssertionError: Failed doctest test for tut1\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Expected:\n    <class '__main__.defaultdict'>\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Got:\n    <class 'defaultdict'>\n"),
+        "{report}"
+    );
+    assert!(
+        report.trim_end().ends_with("Got:\n    <class 'defaultdict'>"),
+        "{report}"
+    );
+
+    heap::release_roots(roots);
+    reset();
+}

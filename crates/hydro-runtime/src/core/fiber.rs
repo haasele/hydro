@@ -29,11 +29,15 @@
 //! returned frame, and its stale tagged slots must not keep objects alive.
 //!
 //! Precise shadow-stack roots follow the switch: [`resume_raw`] detaches the
-//! resumer's root set into [`FiberState::caller_roots`] and installs the
+//! resumer's root set into [`FiberState::caller_roots_ptr`] and installs the
 //! fiber's own set ([`FiberState::saved_roots`]); [`suspend_switch`] and
 //! [`finish_switch`] do the reverse. Both sets stay inside the fiber object,
 //! so the collector can still scan them (`FiberState::trace` marks them) while
-//! the other context runs.
+//! the other context runs. The inactive resumer set is additionally appended
+//! to every root snapshot together with the fiber's tagged handle
+//! ([`running_fiber_roots`]): a running fiber is normally reachable *only*
+//! from the resumer's frame, and a precise collection must not break that
+//! cycle by reclaiming the cell whose native stack it is executing on.
 
 use std::alloc::{self, Layout};
 use std::cell::Cell;
@@ -373,6 +377,15 @@ pub(crate) struct FiberState {
     /// buffer; the target prologue clears the buffer once the arguments are in
     /// frame locals (the wrapper itself cannot clear it before loading).
     pub(crate) args_pending_release: bool,
+    /// Tagged handle of this fiber object, recorded by the resume helpers.
+    ///
+    /// The runtime drives a fiber through raw `FiberState` pointers (`CURRENT`,
+    /// `resume_raw`); the tagged value the program used may be held only by a
+    /// native local (a coroutine awaited from a native entry point, a generator
+    /// driven by `iter_next`), which a precise collection does not scan.
+    /// Recording the handle lets the collector keep the executing cell — and
+    /// therefore the native stack it runs on — alive for the whole resume.
+    pub(crate) self_tag: i64,
     /// Fiber this one is currently awaiting (`NONE` when none). Keeps the
     /// awaited object reachable while the awning fiber is suspended.
     pub(crate) awaiting: i64,
@@ -488,6 +501,7 @@ impl FiberState {
             injected: None,
             pending_raise: None,
             args_pending_release: false,
+            self_tag: NONE,
             awaiting: NONE,
             scheduled: false,
             owned: false,
@@ -1246,6 +1260,30 @@ pub(crate) fn code_value(value: i64) -> i64 {
     }
 }
 
+/// Installs the creating function's code object on a generator/coroutine
+/// fiber.
+///
+/// The fiber record stores no function value, so the identity of `gi_code`
+/// (and flags such as `CO_ITERABLE_COROUTINE` set by `types.coroutine`) is
+/// carried by the code object the creator attaches here. The edge becomes
+/// visible to the collector through [`FiberState::trace`].
+pub(crate) fn set_code(value: i64, code: i64) {
+    let Some(ptr) = value::fiber_raw(value) else {
+        return;
+    };
+    // SAFETY: `fiber_raw` returned a live fiber payload reachable through
+    // `value`; the code value is a tagged object the caller owns.
+    unsafe { (*ptr).code = code };
+}
+
+/// The code object attached to a fiber, or [`NONE`] when none was recorded
+/// yet (see [`set_code`]; [`code_value`] materialises a default on demand).
+pub(crate) fn code(value: i64) -> i64 {
+    value::as_fiber(value)
+        .map(|fiber| fiber.code)
+        .unwrap_or(NONE)
+}
+
 /// Depth from the top of `current`'s spliced activation chain of `target`'s
 /// outermost own activation.
 ///
@@ -1423,6 +1461,73 @@ pub(crate) fn current_ptr() -> Option<*mut FiberState> {
     CURRENT.with(Cell::get).map(|current| current.ptr)
 }
 
+/// Records the tagged handle of the fiber object `ptr` before it runs.
+///
+/// `tagged` must be the registered heap handle of that same fiber. The resume
+/// helpers call this for every fiber they drive, so the collector can keep the
+/// executing cell alive even when the handle lives only in a native local.
+fn note_self_handle(ptr: *mut FiberState, tagged: i64) {
+    debug_assert_eq!(
+        tagged & value::TAG_MASK,
+        value::TAG_HEAP,
+        "fiber handle is not tagged"
+    );
+    // SAFETY: `ptr` names a live fiber payload and `tagged` is a registered
+    // handle to that same object, kept alive by the caller for the resume.
+    unsafe { (*ptr).self_tag = tagged };
+}
+
+/// Parked caller root sets and tagged handles of the fibers executing on this
+/// thread, innermost first.
+///
+/// A fiber runs on its own native stack, so the resumer's precise frames are
+/// inactive while it runs: they are not part of the active root set
+/// ([`roots::snapshot_current`] sees only the running context), and the fiber
+/// object itself is normally reachable *only* from them (the resumer's frame
+/// holds the generator it resumed). A collection inside a fiber must therefore
+/// mark both explicitly, otherwise the running fiber — the cell owning the
+/// very native stack the collector is executing on — can be swept mid-resume.
+///
+/// The returned pointers name the resumer root sets of the running fiber
+/// chain; they stay valid until the innermost resume returns, which cannot
+/// happen while the collector runs on this thread. Only the owning thread may
+/// call this.
+pub(crate) fn running_fiber_roots() -> (Vec<*const SavedRoots>, Vec<i64>) {
+    let mut sets: Vec<*const SavedRoots> = Vec::new();
+    let mut handles: Vec<i64> = Vec::new();
+    let Some(mut current) = CURRENT.with(Cell::get) else {
+        return (sets, handles);
+    };
+    // The chain of *running* fibers: the innermost first, then the resumer of
+    // each nested resume. `frame_owner` is non-null exactly while another
+    // fiber is blocked in `resume_raw` below this one; a fiber resumed from the
+    // thread's own stack terminates the chain.
+    for _ in 0..(1usize << 20) {
+        // SAFETY: every pointer in the chain names a running fiber on this
+        // thread. `resume_raw` keeps the resumer alive for the whole switch and
+        // clears `frame_owner` before suspending, so a null terminates the
+        // walk.
+        unsafe {
+            if (*current.ptr).self_tag != NONE {
+                handles.push((*current.ptr).self_tag);
+            }
+            let caller = (*current.ptr).caller_roots_ptr;
+            if !caller.is_null() {
+                sets.push(caller);
+            }
+            let owner = (*current.ptr).frame_owner;
+            if owner.is_null() {
+                break;
+            }
+            current = CurrentFiber {
+                ptr: owner,
+                value: NONE,
+            };
+        }
+    }
+    (sets, handles)
+}
+
 /// Re-raises an exception injected at the fiber's suspension point.
 ///
 /// CPython's `gen_send_ex2` swaps to the generator's exception state and calls
@@ -1586,6 +1691,7 @@ pub(crate) fn send_value(generator: i64, value: i64) -> i64 {
     let Some(ptr) = value::fiber_raw(generator) else {
         return exc::raise_with_message(TYPE_ERROR, "send() requires a generator object");
     };
+    note_self_handle(ptr, generator);
     if reject_when_running(ptr) {
         return NONE;
     }
@@ -1622,6 +1728,7 @@ pub(crate) fn throw_value(generator: i64, exception: i64) -> i64 {
     let Some(ptr) = value::fiber_raw(generator) else {
         return exc::raise_with_message(TYPE_ERROR, "throw() requires a generator object");
     };
+    note_self_handle(ptr, generator);
     if reject_when_running(ptr) {
         return NONE;
     }
@@ -1682,6 +1789,7 @@ pub(crate) fn close_value(generator: i64) -> i64 {
     let Some(ptr) = value::fiber_raw(generator) else {
         return exc::raise_with_message(TYPE_ERROR, "close() requires a generator object");
     };
+    note_self_handle(ptr, generator);
     if reject_when_running(ptr) {
         return NONE;
     }
@@ -1754,6 +1862,7 @@ pub(crate) fn async_generator_aiter(value: i64) -> i64 {
 /// Resumes an async generator and drives its wait requests, returning the
 /// yielded item. The caller has already validated `ptr` and the resume value.
 fn drive_async_generator(agen: i64, ptr: *mut FiberState, first_value: i64) -> i64 {
+    note_self_handle(ptr, agen);
     let Some(_depth) = AwaitDepthGuard::enter() else {
         return exc::raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
     };
@@ -1877,6 +1986,7 @@ pub(crate) fn aclose_value(agen: i64) -> i64 {
     let Some(ptr) = value::fiber_raw(agen) else {
         return exc::raise_with_message(TYPE_ERROR, "aclose() requires an async generator");
     };
+    note_self_handle(ptr, agen);
     // SAFETY: `fiber_raw` returned a live fiber payload.
     unsafe {
         if (*ptr).kind != FiberKind::AsyncGenerator {
@@ -2314,6 +2424,7 @@ pub(crate) fn yield_from_value(iterable: i64) -> i64 {
 /// Resume a fiber by tagged value; `None` if `value` is not a fiber.
 pub(crate) fn resume_value(value: i64) -> Option<bool> {
     let ptr = value::fiber_raw(value)?;
+    note_self_handle(ptr, value);
     // Iteration and `await` deliver `None`; only `send()` passes a value.
     // SAFETY: `fiber_raw` returned the address of a live fiber payload.
     Some(unsafe { resume_raw(ptr, NONE) })
@@ -2380,6 +2491,7 @@ pub(crate) fn await_value(value: i64) -> i64 {
     if unsafe { (*ptr).owned } {
         return await_scheduled_task(value, ptr);
     }
+    note_self_handle(ptr, value);
     let Some(_depth) = AwaitDepthGuard::enter() else {
         return exc::raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
     };
@@ -2608,6 +2720,46 @@ mod tests {
         .expect("generator stack");
         assert_eq!(send_value(generator, NONE), int(1));
         assert!(!exc::pending());
+    }
+
+    /// Entry that reports whether the root set captured while it runs contains
+    /// the fiber's own tagged handle and the caller frame that holds it.
+    extern "C" fn reports_running_fiber_roots(_argv: *const i64) -> i64 {
+        let snapshot = crate::gc::roots::snapshot_current();
+        let handle = current_ptr()
+            .map(|ptr| unsafe { (*ptr).self_tag })
+            .unwrap_or(NONE);
+        let in_caller_frame = snapshot.frames().iter().any(|frame| {
+            (0..frame.used.min(frame.capacity)).any(|index| {
+                // SAFETY: `frame_push` registered these slots for the frame's
+                // whole lifetime, which includes this entry.
+                let slot = unsafe { *frame.base.add(index) };
+                slot == handle
+            })
+        });
+        let ok = handle != NONE && in_caller_frame && snapshot.handles().contains(&handle);
+        yield_value(value::encode_int(if ok { 1 } else { 0 }).expect("representable"));
+        NONE
+    }
+
+    #[test]
+    fn a_running_fiber_is_a_root_of_its_handle_and_caller_frame() {
+        exc::init();
+        let generator = value::fiber_generator_new(
+            reports_running_fiber_roots as *const () as usize,
+            "gen".to_string(),
+            Vec::new(),
+        )
+        .expect("generator stack");
+        // The generated resumer holds the only reference to the fiber while
+        // its body runs; `frame_push` publishes that slot precisely.
+        let mut caller_slots = [NONE; 2];
+        let token = crate::gc::roots::frame_push(caller_slots.as_mut_ptr(), caller_slots.len());
+        caller_slots[0] = generator;
+        assert_eq!(resume_value(generator), Some(false));
+        roots::frame_pop(token);
+        assert!(!exc::pending());
+        assert_eq!(yielded_value(generator), int(1));
     }
 
     #[test]

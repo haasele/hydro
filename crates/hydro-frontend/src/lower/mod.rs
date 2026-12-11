@@ -2525,6 +2525,17 @@ pub struct Lowerer<'a> {
     imported_extension_members: HashMap<String, (String, String)>,
     /// User modules visible to this unit, keyed by the name in the import.
     user_modules: HashMap<String, UserModule>,
+    /// Module-level names each visible module re-exports as *another module
+    /// object* (`from . import reduction` in a package submodule), keyed by the
+    /// exporting module's dotted name and then by the exported binding.
+    ///
+    /// CPython exposes the module object through the exporting module's
+    /// namespace, so `from <module> import <name>` binds that same module
+    /// value. Binding the registry value keeps module identity and does not
+    /// depend on the exporter's global-table publication order, which matters
+    /// for a package attribute re-exported by one module and read by another
+    /// (`multiprocessing.connection` reads `context.reduction.ForkingPickler`).
+    imported_module_aliases: HashMap<String, HashMap<String, String>>,
     /// `from X import f [as g]` bindings of user functions: name -> function id.
     imported_user_functions: HashMap<String, FunctionId>,
     /// Linked function bindings whose module-level `try`/`except ImportError`
@@ -3267,6 +3278,7 @@ impl<'a> Lowerer<'a> {
             extension_aliases: HashMap::new(),
             imported_extension_members: HashMap::new(),
             user_modules: HashMap::new(),
+            imported_module_aliases: HashMap::new(),
             imported_user_functions: HashMap::new(),
             infallible_import_functions: HashMap::new(),
             imported_user_globals: HashMap::new(),
@@ -3461,6 +3473,15 @@ impl<'a> Lowerer<'a> {
         self.user_modules = modules;
     }
 
+    /// Declares which module object each visible module re-exports under a
+    /// module-level name (see [`Self::imported_module_aliases`]).
+    pub fn set_imported_module_aliases(
+        &mut self,
+        aliases: HashMap<String, HashMap<String, String>>,
+    ) {
+        self.imported_module_aliases = aliases;
+    }
+
     /// Names user modules this unit imports without a direct link because they
     /// are still initializing (the loader records them). Their members are
     /// bound late, through the runtime global table of the module; when the
@@ -3584,6 +3605,21 @@ impl<'a> Lowerer<'a> {
     /// that are absent from [`Self::exported_names`] as lazy extension reads.
     pub fn exported_extension_stars(&self) -> Vec<String> {
         self.extension_stars.clone()
+    }
+
+    /// Names this unit exports to importers as *module objects*: top-level
+    /// import bindings that name a submodule (`from . import reduction`,
+    /// `from . import sub as s`). Importers bind these to the module value
+    /// itself instead of reading this unit's global table.
+    pub fn exported_module_aliases(&self) -> HashMap<String, String> {
+        self.top_level_imports
+            .iter()
+            .filter_map(|name| {
+                self.user_module_aliases
+                    .get(name)
+                    .map(|module| (name.clone(), module.clone()))
+            })
+            .collect()
     }
 
     /// Names this unit exports to importers: top-level functions plus every
@@ -6616,6 +6652,23 @@ impl<'a> Lowerer<'a> {
                     }
                     ExtensionLookup::Missing => {}
                 }
+                // The source unit bound this name to *another module object*
+                // (`from . import reduction` in `context.py`): the attribute
+                // is that module, so bind the module value itself. Reading the
+                // source unit's global table would depend on its initializer
+                // having published the binding before this read runs.
+                let reexported_module = if self_package {
+                    self.user_module_aliases.get(member).cloned()
+                } else {
+                    self.imported_module_aliases
+                        .get(imported)
+                        .and_then(|aliases| aliases.get(member))
+                        .cloned()
+                };
+                if let Some(module) = reexported_module {
+                    self.user_module_aliases.insert(binding.to_string(), module);
+                    continue;
+                }
                 let export = if self_package {
                     self.self_export(member)
                 } else {
@@ -7113,6 +7166,22 @@ impl<'a> Lowerer<'a> {
                     });
                 continue;
             }
+            if let Some(module) = self
+                .imported_module_aliases
+                .get(module_name)
+                .and_then(|aliases| aliases.get(&name))
+                .cloned()
+            {
+                // The source exported a module object it imported; the star
+                // binding is that module itself.
+                self.user_module_aliases
+                    .insert(name.clone(), module.clone());
+                self.star_bindings
+                    .entry(statement)
+                    .or_default()
+                    .push(StarBinding::Module { name, module });
+                continue;
+            }
             match module.exports.get(&name).copied() {
                 Some(UserExport::Function(id)) => {
                     self.imported_user_functions.insert(name.clone(), id);
@@ -7176,6 +7245,18 @@ impl<'a> Lowerer<'a> {
                     continue;
                 }
                 self.imported_user_getattrs.remove(&name);
+                if let Some(module) = self.user_module_aliases.get(&name).cloned() {
+                    // The package's own namespace re-exports a submodule
+                    // object; the star binding is that module.
+                    self.star_bindings
+                        .entry(statement)
+                        .or_default()
+                        .push(StarBinding::Module {
+                            name: name.clone(),
+                            module,
+                        });
+                    continue;
+                }
                 match self.self_export(&name) {
                     Some(UserExport::Function(id)) => {
                         self.imported_user_functions.insert(name.clone(), id);
@@ -7235,6 +7316,12 @@ impl<'a> Lowerer<'a> {
     fn resolve_self_imports(&mut self) {
         for (binding, member, range) in std::mem::take(&mut self.pending_self_imports) {
             self.imported_user_getattrs.remove(&binding);
+            if let Some(module) = self.user_module_aliases.get(&member).cloned() {
+                // The package re-exported a submodule object it imported
+                // earlier; `from . import name` binds that module.
+                self.user_module_aliases.insert(binding, module);
+                continue;
+            }
             match self.self_export(&member) {
                 Some(UserExport::Function(id)) => {
                     self.imported_user_functions.insert(binding, id);
@@ -20714,6 +20801,16 @@ impl<'a> Lowerer<'a> {
                 if let Some(module) = self.resolve_user_module(&a.value, fs) {
                     let member = a.attr.as_str();
                     let (member_line, member_col) = self.span(a.range);
+                    if let Some(module_name) = self
+                        .imported_module_aliases
+                        .get(&module.name)
+                        .and_then(|aliases| aliases.get(member))
+                        .cloned()
+                    {
+                        // The attribute is a module object the source
+                        // re-exported; bind that module value.
+                        return self.module_ref_expr(&module_name, line, col);
+                    }
                     return match module.exports.get(member) {
                         Some(UserExport::Function(id)) => HExpr {
                             kind: HExprKind::FunctionRef(*id),
@@ -26410,6 +26507,21 @@ fn is_overload_decorator(expr: &ast::Expr) -> bool {
     decorator_final_name(expr).as_deref() == Some("overload")
 }
 
+/// Whether a module-level `def` keeps the compiled function as its binding.
+///
+/// Every decorator except the known no-op ones (`@overload`, pytest markers)
+/// is applied at runtime, so CPython rebinds the name to the decorator's
+/// result. Lowering publishes such a name through the module global table
+/// ([`Lowerer::exported_names`] returns `UserExport::Global` for it), so a
+/// `from mod import name` is a value read that needs `mod`'s initializer to
+/// have run, not a direct function handle. The initializer-order pass uses
+/// this to keep an importer of the name after its defining module.
+pub(crate) fn module_def_binds_function_handle(decorators: &[ast::Expr]) -> bool {
+    decorators
+        .iter()
+        .all(|decorator| is_overload_decorator(decorator) || is_pytest_decorator(decorator))
+}
+
 /// `@name.setter` / `@name.deleter`: these derive a new property from the
 /// getter, so they must execute in the class body like any other decorator.
 fn is_property_accessor_decorator(expr: &ast::Expr) -> bool {
@@ -29417,6 +29529,15 @@ fn walk_free_stmts(
             ast::Stmt::AugAssign(s) => {
                 walk_free_target(&s.target, shadowed, out, seen);
                 walk_free_expr(&s.value, shadowed, out, seen);
+            }
+            // `del x.attr` / `del x[key]` evaluate `x` in this scope; only a
+            // bare `del name` binds instead of loading. A class defined in a
+            // function whose method does `del C.attr` therefore makes `C` a
+            // free name of the method (and a cell of the enclosing function).
+            ast::Stmt::Delete(s) => {
+                for target in &s.targets {
+                    walk_free_target(target, shadowed, out, seen);
+                }
             }
             ast::Stmt::If(s) => {
                 walk_free_expr(&s.test, shadowed, out, seen);

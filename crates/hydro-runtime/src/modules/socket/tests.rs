@@ -973,7 +973,10 @@ fn fromfd_duplicates_the_descriptor_instead_of_adopting_it() {
     let sent_again = method(left, "send", &[payload]);
     assert!(!exc::pending(), "the caller's descriptor must stay open");
     assert_eq!(value::as_integer(sent_again), Some(4));
-    assert_eq!(value::as_integer(method(right, "recv", &[encode_int(4)])), Some(4));
+    assert_eq!(
+        value::as_bytes(method(right, "recv", &[encode_int(4)])),
+        Some(b"ping".as_slice())
+    );
 
     method(wrapped, "close", &[]);
     method(left, "close", &[]);

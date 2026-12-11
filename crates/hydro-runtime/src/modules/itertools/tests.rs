@@ -140,6 +140,38 @@ fn repeat_yields_a_fixed_number_of_copies() {
     assert_eq!(integers(three), vec![7, 7, 7]);
     let none = super::itertools_collect(super::call("repeat", &[value, int(0)])).unwrap();
     assert_eq!(integers(none), Vec::<i64>::new());
+    let negative = super::itertools_collect(super::call("repeat", &[value, int(-2)])).unwrap();
+    assert_eq!(integers(negative), Vec::<i64>::new());
+    assert!(!exc::pending());
+}
+
+/// Without `times`, `repeat` is infinite: it must keep yielding the same
+/// object instead of stopping at an internal materialisation cap.
+#[test]
+fn repeat_without_times_is_an_infinite_single_cell_iterator() {
+    exc::init();
+    let value = int(7);
+    let repeated = super::call("repeat", &[value]);
+    // Well past the 4096-copy cap the eager implementation used to apply.
+    for _ in 0..5000 {
+        assert_eq!(iter::next_value(repeated, NONE, false), value);
+    }
+    assert!(!exc::pending());
+    // CPython's infinite repeat exposes no length hint, so `length_hint`
+    // reports the caller's default rather than a fabricated count.
+    assert_eq!(iter::length_hint(repeated), None);
+}
+
+/// A finite `repeat` is one pre-sized block: the remaining count comes from
+/// the list iterator's hint, not from walking the copies at call time.
+#[test]
+fn repeat_with_many_times_reports_the_remaining_count() {
+    exc::init();
+    let value = int(7);
+    let repeated = super::call("repeat", &[value, int(100_000)]);
+    assert_eq!(iter::length_hint(repeated), Some(100_000));
+    assert_eq!(iter::next_value(repeated, NONE, false), value);
+    assert_eq!(iter::length_hint(repeated), Some(99_999));
     assert!(!exc::pending());
 }
 
@@ -794,5 +826,45 @@ fn tee_rejects_a_concurrent_step_on_the_same_state() {
         as_integer(iter::next_value(cursors[1], NONE, false)),
         Some(1)
     );
+    assert!(!exc::pending());
+}
+
+/// The `test_itertools` `tee(repeat(None, 20_000_000))` path: one cursor pulls
+/// the whole repeat stream while the trailing cursor replays it from the saved
+/// buffer. A bounded copy keeps the test deterministic while still covering
+/// the lead-pull / trailing-replay indexing exactly.
+#[test]
+fn tee_replays_a_long_repeat_through_the_saved_buffer() {
+    exc::init();
+    const COUNT: i64 = 20_000;
+    let repeated = super::call("repeat", &[int(5), int(COUNT)]);
+    let cursors = super::call("tee", &[repeated]);
+    let cursors = value::as_tuple(cursors).expect("tee tuple");
+    let (lead, trail) = (cursors[0], cursors[1]);
+    // `any(...)` semantics: the lead cursor consumes the whole stream.
+    for _ in 0..COUNT {
+        assert_eq!(iter::next_value(lead, NONE, false), int(5));
+    }
+    let stop = int(-1);
+    assert_eq!(iter::next_value(lead, stop, true), stop);
+    // The trailing cursor is served entirely from the shared saved buffer.
+    for _ in 0..COUNT {
+        assert_eq!(iter::next_value(trail, NONE, false), int(5));
+    }
+    assert_eq!(iter::next_value(trail, stop, true), stop);
+    assert!(!exc::pending());
+}
+
+/// `chain.from_iterable` over many *empty* inner iterables (the
+/// `test_long_chain_of_empty_iterables` shape) must report exhaustion instead
+/// of yielding or looping per empty source.
+#[test]
+fn chain_from_iterable_skips_many_empty_sources() {
+    exc::init();
+    let empty = value::tuple_new(Vec::new());
+    let outer = list_of(vec![empty; 2_000]);
+    let chained = super::call("chain.from_iterable", &[outer]);
+    let stop = int(-1);
+    assert_eq!(iter::next_value(chained, stop, true), stop);
     assert!(!exc::pending());
 }

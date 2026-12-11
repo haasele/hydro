@@ -898,8 +898,109 @@ fn generic_alias_class() -> i64 {
                     alias_ror_entry as *const () as usize,
                 ),
             ),
+            // `class C(Alias)` resolves the alias through PEP 560: the alias
+            // reports the origin as its base (and `Generic` for a typing
+            // spelling), which is what `types.resolve_bases` and the class
+            // creation hook call. `class D(C[int])` therefore records
+            // `__orig_bases__ = (C[int],)` while inheriting from `C`.
+            (
+                "__mro_entries__".to_string(),
+                entry_method(
+                    "_generic_alias_mro_entries",
+                    &["self", "bases"],
+                    alias_mro_entries_entry as *const () as usize,
+                ),
+            ),
         ],
     )
+}
+
+/// Origins whose aliases CPython rejects as class bases
+/// (`Cannot subclass typing.Final[int]`). `Literal` is included although it
+/// is not a `_SpecialForm` origin; `Protocol`/`IO` are valid bases.
+fn alias_origin_rejects_subclass(name: &str) -> bool {
+    matches!(
+        name,
+        "Final"
+            | "ClassVar"
+            | "Required"
+            | "NotRequired"
+            | "ReadOnly"
+            | "Unpack"
+            | "Concatenate"
+            | "TypeGuard"
+            | "TypeIs"
+            | "TypeForm"
+            | "Literal"
+    )
+}
+
+/// `_GenericAlias.__mro_entries__(bases)`: CPython's PEP 560 hook.
+///
+/// A typing spelling (`typing.List[int]`) adds `Generic` after its origin;
+/// a `types.GenericAlias`-shaped one (`list[int]`, `C[int]`) reports the
+/// origin alone, and `Annotated[t, ...]` behaves like its underlying type.
+extern "C" fn alias_mro_entries_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `self` then the original bases tuple.
+    let alias = unsafe { *argv };
+    let bases = unsafe { *argv.add(1) };
+    alias_mro_entries(alias, bases)
+}
+
+fn alias_mro_entries(alias: i64, bases: i64) -> i64 {
+    let origin = value::instance_attr(alias, "__origin__").unwrap_or(NONE);
+    if origin == NONE {
+        return value::tuple_new(Vec::new());
+    }
+    if let Some(origin_name) = value::class_display_name(origin) {
+        if CLASSES.contains(&origin_name)
+            && placeholder_class(origin_name) == origin
+            && alias_origin_rejects_subclass(origin_name)
+        {
+            return type_error(&format!("Cannot subclass {}", value::repr(alias)));
+        }
+    }
+    let origin = value::normalize_class_base(origin);
+    let name = alias_display_name(alias);
+    let base_items: Vec<i64> = value::as_tuple(bases)
+        .map(|items| items.to_vec())
+        .or_else(|| value::as_list(bases).map(|items| items.to_vec()))
+        .unwrap_or_default();
+    let roots = heap::root_values(&[origin, alias]);
+    let mut items: Vec<i64> = Vec::with_capacity(2);
+    if !base_items
+        .iter()
+        .any(|&existing| container::equals(existing, origin))
+    {
+        items.push(origin);
+    }
+    // CPython's `_BaseGenericAlias.__mro_entries__` appends `Generic` for a
+    // typing spelling unless a later base already supplies a subclass (or
+    // another alias, which is presumed to).
+    let add_generic = name.is_some()
+        && !matches!(name, Some("Annotated" | "Generic" | "Protocol" | "IO"));
+    if add_generic {
+        let generic = placeholder_class("Generic");
+        let position = base_items
+            .iter()
+            .position(|&existing| existing == alias)
+            .unwrap_or(usize::MAX);
+        let later_supplies = base_items
+            .iter()
+            .skip(position.saturating_add(1))
+            .any(|&existing| {
+                value::instance_class_value(existing) == Some(cached_class("_GenericAlias"))
+                    || (value::as_class(existing).is_some() && typing_generic_base(existing))
+            });
+        if !later_supplies {
+            items.push(generic);
+        }
+    }
+    let roots_item = heap::root_values(&items);
+    let result = value::tuple_new(items);
+    heap::release_roots(roots_item);
+    heap::release_roots(roots);
+    result
 }
 
 /// Body of `_GenericAlias.__repr__`/`__str__`: `argv[0]` is the alias.
@@ -1549,6 +1650,539 @@ extern "C" fn no_extra_items_repr_entry(_argv: *const i64) -> i64 {
     value::str_alloc("typing.NoExtraItems".to_string())
 }
 
+
+/// Generation-tagged cache for the TypedDict machinery (the metaclass, its
+/// internal base and the functional factory).
+///
+/// The values are process-wide GC roots, so a stale entry from a previous
+/// heap generation must never be handed out after [`heap::reset`].
+fn cached_typing_value(key: &str, create: impl FnOnce() -> i64) -> i64 {
+    let generation_key = format!("{key}.generation");
+    let generation =
+        value::encode_int(i64::try_from(heap::generation()).unwrap_or(i64::MAX)).unwrap_or(NONE);
+    if crate::core::globals::registry_get(&generation_key) == Some(generation) {
+        if let Some(cached) = crate::core::globals::registry_get(key) {
+            return cached;
+        }
+    }
+    let created = create();
+    if exc::pending() || created == NONE {
+        return created;
+    }
+    let roots = heap::root_values(&[created]);
+    crate::core::globals::registry_set(key, created);
+    crate::core::globals::registry_set(&generation_key, generation);
+    heap::release_roots(roots);
+    created
+}
+
+/// One positional parameter of a native signature.
+fn positional_parameter(name: &str) -> value::ParamMeta {
+    value::ParamMeta {
+        name: name.to_string(),
+        kind: ParamKind::Positional,
+        default: None,
+    }
+}
+
+/// Whether `class` is an instance of the native `_TypedDictMeta`.
+///
+/// The display name is checked instead of allocating the metaclass: the hot
+/// path (`builtins` asks whether a called class is a TypedDict) must not
+/// import `typing` on its own.
+fn is_typed_dict_metaclass(class: i64) -> bool {
+    class != NONE && value::class_display_name(class) == Some("_TypedDictMeta")
+}
+
+/// `typing._TypedDictMeta`: the metaclass of every TypedDict class.
+///
+/// CPython's `_TypedDictMeta.__new__` receives the class header keywords
+/// (`total=False`), validates the bases, replaces them with `(dict,)` (or
+/// `(Generic, dict)`) and publishes the runtime field metadata. The native
+/// trampoline forwards to [`typed_dict_create`].
+fn typed_dict_metaclass() -> i64 {
+    cached_typing_value("typing._TypedDictMeta.class", || {
+        let new = value::function_new(
+            typed_dict_new_entry as *const () as usize,
+            usize::MAX,
+            "_TypedDictMeta.__new__".to_string(),
+        );
+        value::function_set_signature(
+            new,
+            vec![
+                positional_parameter("cls"),
+                positional_parameter("name"),
+                positional_parameter("bases"),
+                positional_parameter("namespace"),
+                value::ParamMeta {
+                    name: "total".to_string(),
+                    kind: ParamKind::KwOnly,
+                    default: Some(TRUE),
+                },
+            ],
+        );
+        value::function_set_full_entry(new, typed_dict_new_entry as *const () as usize);
+        let roots = heap::root_values(&[new]);
+        let class = value::class_new_multi(
+            "_TypedDictMeta".to_string(),
+            vec![value::native_type_class()],
+            NONE,
+            vec![(
+                "__new__".to_string(),
+                new,
+                hydro_ir::MethodKind::Staticmethod,
+            )],
+            Vec::new(),
+        );
+        heap::release_roots(roots);
+        class
+    })
+}
+
+/// `typing._TypedDict`: the internal base `TypedDict.__mro_entries__`
+/// expands to. It exists only to make every TypedDict class an instance of
+/// `_TypedDictMeta`; the real bases are installed by the metaclass.
+fn typed_dict_base() -> i64 {
+    cached_typing_value("typing._TypedDict.class", || {
+        let meta = typed_dict_metaclass();
+        if exc::pending() {
+            return NONE;
+        }
+        let roots = heap::root_values(&[meta]);
+        let class = value::class_new_multi_without_hooks(
+            "TypedDict".to_string(),
+            Vec::new(),
+            meta,
+            Vec::new(),
+            Vec::new(),
+        );
+        heap::release_roots(roots);
+        class
+    })
+}
+
+/// `typing.TypedDict`: the functional-syntax factory, a function value like
+/// CPython's. It is not a class, so `is_typeddict(TypedDict)` is false; class
+/// statements reach the metaclass through `TypedDict.__mro_entries__`.
+fn typed_dict_factory() -> i64 {
+    cached_typing_value("typing.TypedDict.factory", || {
+        let factory = value::function_new(
+            typed_dict_factory_entry as *const () as usize,
+            usize::MAX,
+            "TypedDict".to_string(),
+        );
+        value::function_set_signature(
+            factory,
+            vec![
+                value::ParamMeta {
+                    name: "typename".to_string(),
+                    kind: ParamKind::PosOnly,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "fields".to_string(),
+                    kind: ParamKind::PosOnly,
+                    default: Some(NONE),
+                },
+                value::ParamMeta {
+                    name: "total".to_string(),
+                    kind: ParamKind::KwOnly,
+                    default: Some(TRUE),
+                },
+            ],
+        );
+        value::function_set_full_entry(factory, typed_dict_factory_entry as *const () as usize);
+        let roots = heap::root_values(&[factory]);
+        let module = value::str_alloc("typing".to_string());
+        let name = value::str_alloc("TypedDict".to_string());
+        let root = heap::root_values(&[module, name]);
+        value::function_setattr(factory, "__module__", module);
+        value::function_setattr(factory, "__name__", name);
+        value::function_setattr(factory, "__qualname__", name);
+        heap::release_roots(root);
+        let mro_entries = value::function_new(
+            typed_dict_mro_entries_entry as *const () as usize,
+            usize::MAX,
+            "__mro_entries__".to_string(),
+        );
+        value::function_set_signature(mro_entries, vec![positional_parameter("bases")]);
+        value::function_set_full_entry(
+            mro_entries,
+            typed_dict_mro_entries_entry as *const () as usize,
+        );
+        let mro_roots = heap::root_values(&[mro_entries]);
+        value::function_setattr(factory, "__mro_entries__", mro_entries);
+        heap::release_roots(mro_roots);
+        heap::release_roots(roots);
+        factory
+    })
+}
+
+/// `TypedDict.__mro_entries__(bases)`: always expands to the internal
+/// `_TypedDict` class, existing or new.
+extern "C" fn typed_dict_mro_entries_entry(_argv: *const i64) -> i64 {
+    let base = typed_dict_base();
+    if exc::pending() {
+        return NONE;
+    }
+    let roots = heap::root_values(&[base]);
+    let tuple = value::tuple_new(vec![base]);
+    heap::release_roots(roots);
+    if exc::pending() {
+        return NONE;
+    }
+    tuple
+}
+
+
+/// Entry point of `_TypedDictMeta.__new__(cls, name, bases, namespace,
+/// total=True)`. The full signature starts with the metaclass receiver.
+extern "C" fn typed_dict_new_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder supplies one slot per declared parameter.
+    let (name, bases, namespace, total) =
+        unsafe { (*argv.add(1), *argv.add(2), *argv.add(3), *argv.add(4)) };
+    typed_dict_create(name, bases, namespace, total)
+}
+
+/// Entry point of the functional `TypedDict(typename, fields=..., *,
+/// total=True)` factory.
+extern "C" fn typed_dict_factory_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder supplies one slot per declared parameter.
+    let (typename, fields, total) = unsafe { (*argv, *argv.add(1), *argv.add(2)) };
+    let Some(name) = value::as_str(typename) else {
+        return type_error(&format!(
+            "type.__new__() argument 1 must be str, not {}",
+            value::type_name(typename)
+        ));
+    };
+    let fields = if fields == NONE {
+        // CPython 3.14 deprecates omitting the field mapping; an empty
+        // TypedDict is still created so the call remains observable.
+        value::dict_new(Vec::new())
+    } else {
+        crate::builtins::dict_from(fields)
+    };
+    if exc::pending() {
+        return NONE;
+    }
+    let factory = constant("TypedDict");
+    let module = crate::exc::frame_module_at(0)
+        .map(|module| value::str_alloc(module))
+        .unwrap_or_else(|| value::str_alloc("typing".to_string()));
+    let annotations = value::str_alloc("__annotations__".to_string());
+    let module_key = value::str_alloc("__module__".to_string());
+    let orig_key = value::str_alloc("__orig_bases__".to_string());
+    let roots = heap::root_values(&[fields, factory, module, annotations, module_key, orig_key]);
+    let orig_bases = value::tuple_new(vec![factory]);
+    let orig_roots = heap::root_values(&[orig_bases]);
+    let namespace = value::dict_new(vec![
+        (annotations, fields),
+        (module_key, module),
+        (orig_key, orig_bases),
+    ]);
+    heap::release_roots(orig_roots);
+    heap::release_roots(roots);
+    if exc::pending() {
+        return NONE;
+    }
+    let name_value = value::str_alloc(name.to_string());
+    let bases_value = value::tuple_new(Vec::new());
+    let roots = heap::root_values(&[namespace, name_value, bases_value]);
+    let created = typed_dict_create(name_value, bases_value, namespace, total);
+    heap::release_roots(roots);
+    created
+}
+
+/// `typing._get_typeddict_qualifiers`: the `Required`/`NotRequired`/
+/// `ReadOnly` wrappers around an annotation, unwrapping `Annotated` and the
+/// qualifiers themselves.
+fn typed_dict_qualifiers(annotation: i64) -> (Option<bool>, bool) {
+    let required = placeholder_class("Required");
+    let not_required = placeholder_class("NotRequired");
+    let readonly = placeholder_class("ReadOnly");
+    let annotated = placeholder_class("Annotated");
+    let mut current = annotation;
+    let mut is_required: Option<bool> = None;
+    let mut is_readonly = false;
+    for _ in 0..64 {
+        let origin = alias_origin(current);
+        if origin == annotated {
+            let Some(first) = value::as_tuple(alias_args(current)).and_then(|args| args.first().copied()) else {
+                break;
+            };
+            current = first;
+            continue;
+        }
+        if origin == required || origin == not_required || origin == readonly {
+            if origin == required {
+                is_required = Some(true);
+            } else if origin == not_required {
+                is_required = Some(false);
+            } else {
+                is_readonly = true;
+            }
+            let Some(first) = value::as_tuple(alias_args(current)).and_then(|args| args.first().copied()) else {
+                break;
+            };
+            current = first;
+            continue;
+        }
+        break;
+    }
+    (is_required, is_readonly)
+}
+
+/// One class's own `__annotations__` mapping, without consulting bases.
+fn typed_dict_own_annotations(class: i64) -> Option<i64> {
+    match value::class_own_lookup(class, "__annotations__") {
+        Some(value::ClassEntry::Attr(item)) if value::as_dict(item).is_some() => Some(item),
+        _ => None,
+    }
+}
+
+/// One class's own key-set attribute (`__required_keys__`, ...) as string keys.
+fn typed_dict_own_keys(class: i64, name: &str) -> Vec<i64> {
+    let Some(value::ClassEntry::Attr(item)) = value::class_own_lookup(class, name) else {
+        return Vec::new();
+    };
+    let keys = value::as_set(item)
+        .or_else(|| value::as_frozenset(item))
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    keys.into_iter()
+        .filter(|key| value::as_str(*key).is_some())
+        .collect()
+}
+
+/// Appends or replaces one mapping entry, keeping the first insertion slot
+/// (CPython's `dict.update` order).
+fn upsert_pair(pairs: &mut Vec<(i64, i64)>, key: i64, item: i64) {
+    if let Some(entry) = pairs
+        .iter_mut()
+        .find(|(existing, _)| container::equals(*existing, key))
+    {
+        entry.1 = item;
+    } else {
+        pairs.push((key, item));
+    }
+}
+
+/// Shared implementation of the class-statement metaclass hook and the
+/// functional syntax: validates the bases, rewrites them to `(dict,)` (or
+/// `(Generic, dict)`), merges the field annotations and publishes
+/// `__required_keys__`/`__optional_keys__`/`__readonly_keys__`/
+/// `__mutable_keys__`/`__total__`.
+fn typed_dict_create(name: i64, bases: i64, namespace: i64, total: i64) -> i64 {
+    let Some(name_text) = value::as_str(name).map(str::to_string) else {
+        return type_error(&format!(
+            "type.__new__() argument 1 must be str, not {}",
+            value::type_name(name)
+        ));
+    };
+    let base_items: Vec<i64> = if let Some(items) = value::as_tuple(bases) {
+        items.to_vec()
+    } else if let Some(items) = value::as_list(bases) {
+        items.to_vec()
+    } else {
+        return type_error(&format!(
+            "type.__new__() argument 2 must be tuple, not {}",
+            value::type_name(bases)
+        ));
+    };
+    let Some(entries) = value::as_dict(namespace) else {
+        return type_error(&format!(
+            "type.__new__() argument 3 must be dict, not {}",
+            value::type_name(namespace)
+        ));
+    };
+    let entries = entries.to_vec();
+    let generic = placeholder_class("Generic");
+    let mut generic_base = false;
+    for &base in &base_items {
+        if base == generic {
+            generic_base = true;
+            continue;
+        }
+        let is_generic_class = value::as_class(base).is_some() && typing_generic_base(base);
+        if is_generic_class {
+            generic_base = true;
+            continue;
+        }
+        if is_typed_dict_metaclass(value::class_metaclass(base)) {
+            continue;
+        }
+        return type_error("cannot inherit from both a TypedDict type and a non-TypedDict base class");
+    }
+    let dict_class = value::dict_class();
+    let mut new_bases = Vec::with_capacity(usize::from(generic_base) + 1);
+    if generic_base {
+        new_bases.push(generic);
+    }
+    new_bases.push(dict_class);
+
+    // Root everything reachable only from native memory: the namespace and
+    // the base classes own the annotation values, the merged mapping and the
+    // fresh key sets are built here.
+    let mut keep: Vec<i64> = Vec::with_capacity(base_items.len() + 4);
+    keep.push(namespace);
+    keep.extend(base_items.iter().copied());
+    let roots = heap::root_values(&keep);
+
+    // Merge the inherited annotations base-first, then the class's own.
+    let mut annotations: Vec<(i64, i64)> = Vec::new();
+    for &base in &base_items {
+        if !is_typed_dict_metaclass(value::class_metaclass(base)) {
+            continue;
+        }
+        if let Some(mapping) = typed_dict_own_annotations(base) {
+            if let Some(pairs) = value::as_dict(mapping) {
+                for (key, item) in pairs {
+                    upsert_pair(&mut annotations, *key, *item);
+                }
+            }
+        }
+    }
+    let own_annotations = entries
+        .iter()
+        .find(|(key, _)| value::as_str(*key) == Some("__annotations__"))
+        .map(|(_, item)| *item)
+        .and_then(|item| value::as_dict(item).map(|pairs| pairs.to_vec()))
+        .unwrap_or_default();
+    for (key, item) in &own_annotations {
+        upsert_pair(&mut annotations, *key, *item);
+    }
+
+    // Inherited key sets, then this class's own fields qualified by `total`
+    // (and the `Required`/`NotRequired`/`ReadOnly` wrappers).
+    let mut required = Vec::new();
+    let mut optional = Vec::new();
+    let mut readonly = Vec::new();
+    let mut mutable = Vec::new();
+    for &base in &base_items {
+        if !is_typed_dict_metaclass(value::class_metaclass(base)) {
+            continue;
+        }
+        for key in typed_dict_own_keys(base, "__required_keys__") {
+            if !required.iter().any(|existing| *existing == key) {
+                required.push(key);
+            }
+            optional.retain(|existing| *existing != key);
+        }
+        for key in typed_dict_own_keys(base, "__optional_keys__") {
+            if !optional.iter().any(|existing| *existing == key) {
+                optional.push(key);
+            }
+            required.retain(|existing| *existing != key);
+        }
+        for key in typed_dict_own_keys(base, "__readonly_keys__") {
+            if !readonly.iter().any(|existing| *existing == key) {
+                readonly.push(key);
+            }
+            mutable.retain(|existing| *existing != key);
+        }
+        for key in typed_dict_own_keys(base, "__mutable_keys__") {
+            if !mutable.iter().any(|existing| *existing == key) {
+                mutable.push(key);
+            }
+            readonly.retain(|existing| *existing != key);
+        }
+    }
+    let total_is_true = value::truthy(total);
+    for (key, annotation) in &own_annotations {
+        let (qualifier, is_readonly) = typed_dict_qualifiers(*annotation);
+        let is_required = qualifier.unwrap_or(total_is_true);
+        if is_required {
+            if !required.iter().any(|existing| *existing == *key) {
+                required.push(*key);
+            }
+            optional.retain(|existing| *existing != *key);
+        } else {
+            if !optional.iter().any(|existing| *existing == *key) {
+                optional.push(*key);
+            }
+            required.retain(|existing| *existing != *key);
+        }
+        if is_readonly {
+            if !readonly.iter().any(|existing| *existing == *key) {
+                readonly.push(*key);
+            }
+            mutable.retain(|existing| *existing != *key);
+        } else {
+            if !mutable.iter().any(|existing| *existing == *key) {
+                mutable.push(*key);
+            }
+            readonly.retain(|existing| *existing != *key);
+        }
+    }
+
+    const RESERVED: [&str; 6] = [
+        "__annotations__",
+        "__required_keys__",
+        "__optional_keys__",
+        "__readonly_keys__",
+        "__mutable_keys__",
+        "__total__",
+    ];
+    let mut methods: Vec<(String, i64, hydro_ir::MethodKind)> = Vec::with_capacity(entries.len());
+    let mut attrs: Vec<(String, i64)> = Vec::with_capacity(entries.len() + 6);
+    let mut has_orig_bases = false;
+    for (key, item) in entries {
+        let Some(key_name) = value::as_str(key) else {
+            heap::release_roots(roots);
+            return type_error("type() namespace keys must be strings");
+        };
+        if RESERVED.contains(&key_name) {
+            continue;
+        }
+        has_orig_bases |= key_name == "__orig_bases__";
+        if value::as_function(item).is_some() {
+            methods.push((key_name.to_string(), item, hydro_ir::MethodKind::Normal));
+        } else {
+            attrs.push((key_name.to_string(), item));
+        }
+    }
+    if !has_orig_bases {
+        let orig = value::tuple_new(base_items.clone());
+        let orig_roots = heap::root_values(&[orig]);
+        attrs.push(("__orig_bases__".to_string(), orig));
+        heap::release_roots(orig_roots);
+    }
+    let annotations_value = value::dict_new(annotations);
+    let annotations_roots = heap::root_values(&[annotations_value]);
+    attrs.push(("__annotations__".to_string(), annotations_value));
+
+    let required_value = value::frozenset_new(required);
+    let required_roots = heap::root_values(&[required_value]);
+    attrs.push(("__required_keys__".to_string(), required_value));
+    let optional_value = value::frozenset_new(optional);
+    let optional_roots = heap::root_values(&[optional_value]);
+    attrs.push(("__optional_keys__".to_string(), optional_value));
+    let readonly_value = value::frozenset_new(readonly);
+    let readonly_roots = heap::root_values(&[readonly_value]);
+    attrs.push(("__readonly_keys__".to_string(), readonly_value));
+    let mutable_value = value::frozenset_new(mutable);
+    let mutable_roots = heap::root_values(&[mutable_value]);
+    attrs.push(("__mutable_keys__".to_string(), mutable_value));
+    attrs.push(("__total__".to_string(), total));
+
+    let meta = typed_dict_metaclass();
+    let mut created = NONE;
+    if !exc::pending() {
+        let meta_roots = heap::root_values(&[meta]);
+        created = value::class_new_multi_without_hooks(
+            name_text, new_bases, meta, methods, attrs,
+        );
+        heap::release_roots(meta_roots);
+    }
+    heap::release_roots(mutable_roots);
+    heap::release_roots(readonly_roots);
+    heap::release_roots(optional_roots);
+    heap::release_roots(required_roots);
+    heap::release_roots(annotations_roots);
+    heap::release_roots(roots);
+    created
+}
+
 /// Whether a class (or an ancestor) is named `name`. Hydro represents
 /// `Protocol`/`TypedDict` as native placeholder classes, so the ancestry is
 /// the available runtime marker.
@@ -1558,9 +2192,18 @@ fn class_chain_contains(class: i64, name: &str) -> bool {
         .any(|&current| value::as_class(current).is_some_and(|state| state.name == name))
 }
 
-/// `typing.is_typeddict(tp)`: a class whose ancestry reaches the TypedDict
-/// placeholder. Non-classes are always false, like `isinstance(tp, _TypedDictMeta)`.
+/// `typing.is_typeddict(tp)` plus the construction dispatch used by
+/// `builtins`: a class created by `_TypedDictMeta` (including the
+/// `typing_extensions` flavour that only records the field metadata) is a
+/// TypedDict. Non-classes are always false, like `isinstance(tp,
+/// _TypedDictMeta)`.
 pub(crate) fn is_typeddict_class(tp: i64) -> bool {
+    if value::as_class(tp).is_none() {
+        return false;
+    }
+    if is_typed_dict_metaclass(value::class_metaclass(tp)) {
+        return true;
+    }
     is_typeddict(tp)
 }
 
@@ -1569,13 +2212,16 @@ fn is_typeddict(tp: i64) -> bool {
         return false;
     }
     // Compare the *visible* name: `_TypedDictMeta` renames every class it
-    // creates, so the frozen placeholder name `"Protocol"` never identifies
-    // the result.
-    value::class_display_name(tp) != Some("TypedDict")
-        && (class_chain_contains(tp, "TypedDict")
-            || class_chain_contains(tp, "_TypedDict")
-            || value::class_lookup(tp, "__required_keys__").is_some()
-            || value::class_lookup(tp, "__optional_keys__").is_some())
+    // creates, so the frozen name `"TypedDict"` never identifies the
+    // functional-syntax result.
+    if value::class_display_name(tp) == Some("TypedDict") {
+        return false;
+    }
+    is_typed_dict_metaclass(value::class_metaclass(tp))
+        || class_chain_contains(tp, "TypedDict")
+        || class_chain_contains(tp, "_TypedDict")
+        || value::class_lookup(tp, "__required_keys__").is_some()
+        || value::class_lookup(tp, "__optional_keys__").is_some()
 }
 
 /// `typing.is_protocol(tp)`: a class marked `_is_protocol` (typing_extensions
@@ -2735,6 +3381,14 @@ pub(crate) fn constant(name: &str) -> i64 {
     if name == "ForwardRef" {
         return forward_ref_class();
     }
+    // `TypedDict` is a functional factory carrying `__mro_entries__`, and
+    // `_TypedDictMeta` is the real metaclass its classes use.
+    if name == "TypedDict" {
+        return typed_dict_factory();
+    }
+    if name == "_TypedDictMeta" {
+        return typed_dict_metaclass();
+    }
     if name == "TypeAliasType" {
         return type_alias_type_class();
     }
@@ -3813,6 +4467,15 @@ pub(crate) fn generic_alias_origin(v: i64) -> Option<i64> {
     // cached class up unconditionally would recurse into class creation.
     let class = value::instance_class_value(v)?;
     if class != cached_class("_GenericAlias") {
+        return None;
+    }
+    // A user generic alias (`C[int]`, `list[int]`) and `Generic[T]` stay
+    // intact as class bases so class creation runs their `__mro_entries__`
+    // hook and records `__orig_bases__`, like CPython. The typing container
+    // spellings (`typing.List[int]`) keep collapsing here; their origin is
+    // exactly what `__bases__` stores.
+    let name = value::instance_attr(v, "_name").and_then(value::as_str);
+    if name.is_none() || name == Some("Generic") {
         return None;
     }
     value::instance_attr(v, "__origin__")

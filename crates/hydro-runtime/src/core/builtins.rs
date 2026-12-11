@@ -396,11 +396,11 @@ pub(crate) fn len(v: i64) -> i64 {
     if let Some(pairs) = value::as_namespace(v) {
         return ops::int_result(pairs.len() as i64);
     }
-    if let Some((start, stop, step)) = value::as_range(v) {
+    if let Some(bounds) = value::range_bounds(v) {
         // CPython's `sq_length` converts the arbitrary-precision length with
         // `PyLong_AsSsize_t`: a range longer than `sys.maxsize` raises even
         // though its members and slices stay usable.
-        let Ok(len) = i64::try_from(value::range_length_u128(start, stop, step)) else {
+        let Some(len) = value::range_length_i64(&bounds) else {
             return exc::raise_with_message(
                 exc::OVERFLOW_ERROR,
                 "Python int too large to convert to C ssize_t",
@@ -494,14 +494,23 @@ pub(crate) fn chr_value(v: i64) -> i64 {
 /// digit sequence; every other type raises the same `TypeError` CPython
 /// reports for a missing `__index__`.
 fn radix_literal(v: i64, radix: u32, prefix: &str) -> i64 {
-    let Some(number) = value::to_bigint(v) else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "'{}' object cannot be interpreted as an integer",
-                value::type_name_of(v)
-            ),
-        );
+    // `bin`/`oct`/`hex` take `PyNumber_Index`, so a user class participates
+    // through `__index__` (never `__int__`): `oct(AllTests())` records the
+    // `__index__` call in `test_class.py`'s `testUnaryOps`.
+    let number = match container::index_bigint(v) {
+        Ok(Some(number)) => number,
+        Ok(None) => {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    value::type_name_of(v)
+                ),
+            )
+        }
+        // The `__index__` call raised (including its own TypeError for a
+        // non-integer result); keep that exception.
+        Err(()) => return NONE,
     };
     let sign = if number.sign() == num_bigint::Sign::Minus {
         "-"
@@ -819,10 +828,10 @@ pub(crate) fn abs(v: i64) -> i64 {
             return result;
         }
     }
-    exc::raise_with_message(
-        TYPE_ERROR,
-        &format!("bad operand type for abs(): '{}'", value::type_name(v)),
-    )
+    // CPython reports the operand's class for an instance (`'Undecided'`),
+    // not the runtime's generic "instance" spelling.
+    let name = value::instance_class_name(v).unwrap_or_else(|| value::type_name(v));
+    exc::raise_with_message(TYPE_ERROR, &format!("bad operand type for abs(): '{name}'"))
 }
 
 /// `divmod(a, b)`: Python's floored quotient and remainder as a 2-tuple.
@@ -974,22 +983,65 @@ fn integer_argument(v: i64) -> Option<i64> {
     }
 }
 
-/// `range(start, stop, step)`: builds a lazy range object. Arguments are
-/// tagged integers; a zero step is a `ValueError`.
+/// Decodes one `range()` argument exactly, raising the Python `TypeError` for
+/// non-integers (`range_arg_type.py`).
+///
+/// `PyNumber_Index`-like: exact `int`s (including `bool`, `int` subclasses and
+/// heap `BigInt`s) are used directly, anything else must provide `__index__`
+/// and return an exact integer. The result stays arbitrary precision, so
+/// `range(10**20)` keeps its exact bounds.
+fn range_argument(v: i64) -> Option<num_bigint::BigInt> {
+    if let Some(n) = value::to_bigint(v) {
+        return Some(n);
+    }
+    match container::index_bigint(v) {
+        Ok(Some(n)) => Some(n),
+        // `__index__` raised (including its own OverflowError); propagate.
+        Ok(None) | Err(()) => {
+            if !exc::pending() {
+                exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        value::type_name_of(v)
+                    ),
+                );
+            }
+            None
+        }
+    }
+}
+
+/// `range(start, stop, step)`: builds a lazy range object from tagged integer
+/// values. Arguments are arbitrary-precision Python integers, so the result is
+/// the `i64` fast path when they fit and the big payload otherwise; a zero
+/// step is a `ValueError`.
 pub(crate) fn range_new(start: i64, stop: i64, step: i64) -> i64 {
-    let Some(start) = integer_argument(start) else {
+    // Common case: every argument is an `int` that fits the tagged integer
+    // range, so no arbitrary-precision arithmetic (or allocation) is needed.
+    if let (Some(start), Some(stop), Some(step)) = (
+        value::as_integer(start),
+        value::as_integer(stop),
+        value::as_integer(step),
+    ) {
+        if step == 0 {
+            return exc::raise_with_message(VALUE_ERROR, "range() arg 3 must not be zero");
+        }
+        return value::range_new(start, stop, step);
+    }
+    let Some(start) = range_argument(start) else {
         return NONE;
     };
-    let Some(stop) = integer_argument(stop) else {
+    let Some(stop) = range_argument(stop) else {
         return NONE;
     };
-    let Some(step) = integer_argument(step) else {
+    let Some(step) = range_argument(step) else {
         return NONE;
     };
-    if step == 0 {
+    if step == num_bigint::BigInt::from(0) {
         return exc::raise_with_message(VALUE_ERROR, "range() arg 3 must not be zero");
     }
-    value::range_new(start, stop, step)
+    value::range_new_bounds(value::RangeBounds::new(start, stop, step))
 }
 
 /// Upper bound for a `bytes` allocation requested by user input (zero-fill
@@ -1074,8 +1126,8 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
     // `bytes(range(...))` is the common iterable form; materialise it
     // directly so the builtin never depends on the generic iterator for this
     // shape (and so huge ranges are rejected before any allocation).
-    if let Some(range) = value::as_range(args[0]) {
-        return bytes_from_range(range);
+    if let Some(bounds) = value::range_bounds(args[0]) {
+        return bytes_from_range(&bounds);
     }
     let sequence = value::as_list(args[0])
         .or_else(|| value::as_tuple(args[0]))
@@ -1117,38 +1169,26 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
 /// The element count is computed in `i128` so an extreme range is rejected by
 /// the allocation limit instead of overflowing; every value must be in
 /// `0..=255`, like CPython.
-fn bytes_from_range((start, stop, step): (i64, i64, i64)) -> i64 {
-    let (start, stop, step) = (i128::from(start), i128::from(stop), i128::from(step));
-    let count = if step > 0 {
-        if start >= stop {
-            0
-        } else {
-            (stop - start + step - 1) / step
-        }
-    } else if step < 0 {
-        if start <= stop {
-            0
-        } else {
-            (start - stop + (-step) - 1) / (-step)
-        }
-    } else {
-        return exc::raise_with_message(VALUE_ERROR, "range() arg 3 must not be zero");
-    };
-    let count = usize::try_from(count).unwrap_or(usize::MAX);
-    if count > MAX_BYTES_ALLOC {
+fn bytes_from_range(bounds: &value::RangeBounds) -> i64 {
+    // The length is arbitrary precision, so a huge range is rejected before
+    // any allocation or iteration.
+    let count = bounds.length();
+    if count > num_bigint::BigInt::from(MAX_BYTES_ALLOC) {
         return exc::raise_with_message(
             VALUE_ERROR,
             "bytes length exceeds the runtime allocation limit",
         );
     }
+    let count = usize::try_from(&count).unwrap_or(0);
     let mut out = Vec::with_capacity(count);
-    let mut current = start;
-    for _ in 0..count {
-        if !(0..=255).contains(&current) {
+    for index in 0..count {
+        let Some(item) = value::range_member_at(bounds, index as u128) else {
+            break;
+        };
+        let Some(byte) = value::as_integer(item).and_then(|n| u8::try_from(n).ok()) else {
             return exc::raise_with_message(VALUE_ERROR, "bytes must be in range(0, 256)");
-        }
-        out.push(current as u8);
-        current += step;
+        };
+        out.push(byte);
     }
     value::bytes_new(out)
 }
@@ -1925,7 +1965,7 @@ fn super_two_arg(class: i64, object: i64) -> i64 {
                 return exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
-                        "super() argument 1 must be a type, not {}",
+                        "super() argument 1 must be a type, not '{}'",
                         value::type_name(class)
                     ),
                 )
@@ -2011,7 +2051,7 @@ fn super_unbound(class: i64) -> i64 {
                 return exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
-                        "super() argument 1 must be a type, not {}",
+                        "super() argument 1 must be a type, not '{}'",
                         value::type_name(class)
                     ),
                 )
@@ -2019,6 +2059,22 @@ fn super_unbound(class: i64) -> i64 {
         }
     };
     value::super_new(class, NONE)
+}
+
+/// Records the creating function's code object on a fresh generator or
+/// coroutine fiber, so `gen.gi_code` reports that function's code object
+/// (including flags such as `CO_ITERABLE_COROUTINE` that `types.coroutine`
+/// installs with `__code__` assignment).
+///
+/// The fiber is rooted across the allocation of the code object; the stored
+/// edge is traced by the collector from then on.
+pub(crate) fn attach_generator_code(function: i64, fiber: i64) {
+    let roots = crate::heap::root_values(&[fiber]);
+    let code = value::function_code_value(function);
+    if code != NONE {
+        crate::fiber::set_code(fiber, code);
+    }
+    crate::heap::release_roots(roots);
 }
 
 /// `fn(args...)`: calls a function value.
@@ -2223,7 +2279,10 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
                 };
                 crate::heap::release_roots(roots);
                 return match created {
-                    Some(fiber) => fiber,
+                    Some(fiber) => {
+                        attach_generator_code(function, fiber);
+                        fiber
+                    }
                     None => exc::raise_with_message(
                         RUNTIME_ERROR,
                         "cannot allocate a generator/coroutine stack",
@@ -3907,7 +3966,10 @@ pub(crate) fn call_kw(
             };
             crate::heap::release_roots(roots);
             return match created {
-                Some(fiber) => fiber,
+                Some(fiber) => {
+                    attach_generator_code(function, fiber);
+                    fiber
+                }
                 None => exc::raise_with_message(
                     RUNTIME_ERROR,
                     "cannot allocate a generator/coroutine stack",
@@ -5740,6 +5802,933 @@ fn insert_namespace_pair(namespace: i64, name: &str, item: i64) {
     crate::heap::release_roots(roots);
 }
 
+/// CPython's owned-namespace method surface of a builtin native type.
+///
+/// Hydro stores builtin methods in dispatch tables rather than class entries,
+/// so a native class's own namespace only carries its metadata. `dir()` must
+/// still publish the CPython type dictionary (`test_descrtut.py`'s tut3 prints
+/// `dir(list)` verbatim). The lists below are CPython 3.14.9's `dir()` of each
+/// type, including the names inherited from `object`.
+fn native_class_dir(class: i64) -> Option<&'static [&'static str]> {
+    if !value::is_cached_type_class(class) {
+        return None;
+    }
+    Some(match value::class_display_name(class)? {
+        "list" => LIST_DIR,
+        "dict" => DICT_DIR,
+        "str" => STR_DIR,
+        "tuple" => TUPLE_DIR,
+        "set" => SET_DIR,
+        "frozenset" => FROZENSET_DIR,
+        "int" => INT_DIR,
+        "float" => FLOAT_DIR,
+        "bool" => BOOL_DIR,
+        "bytes" => BYTES_DIR,
+        "bytearray" => BYTEARRAY_DIR,
+        "range" => RANGE_DIR,
+        "memoryview" => MEMORYVIEW_DIR,
+        "object" => OBJECT_DIR,
+        "type" => TYPE_DIR,
+        _ => return None,
+    })
+}
+
+const LIST_DIR: &[&str] = &[
+    "__add__",
+    "__class__",
+    "__class_getitem__",
+    "__contains__",
+    "__delattr__",
+    "__delitem__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getitem__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__iadd__",
+    "__imul__",
+    "__init__",
+    "__init_subclass__",
+    "__iter__",
+    "__le__",
+    "__len__",
+    "__lt__",
+    "__mul__",
+    "__ne__",
+    "__new__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__reversed__",
+    "__rmul__",
+    "__setattr__",
+    "__setitem__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "append",
+    "clear",
+    "copy",
+    "count",
+    "extend",
+    "index",
+    "insert",
+    "pop",
+    "remove",
+    "reverse",
+    "sort",
+];
+
+const DICT_DIR: &[&str] = &[
+    "__class__",
+    "__class_getitem__",
+    "__contains__",
+    "__delattr__",
+    "__delitem__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getitem__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__ior__",
+    "__iter__",
+    "__le__",
+    "__len__",
+    "__lt__",
+    "__ne__",
+    "__new__",
+    "__or__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__reversed__",
+    "__ror__",
+    "__setattr__",
+    "__setitem__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "clear",
+    "copy",
+    "fromkeys",
+    "get",
+    "items",
+    "keys",
+    "pop",
+    "popitem",
+    "setdefault",
+    "update",
+    "values",
+];
+
+const STR_DIR: &[&str] = &[
+    "__add__",
+    "__class__",
+    "__contains__",
+    "__delattr__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getitem__",
+    "__getnewargs__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__iter__",
+    "__le__",
+    "__len__",
+    "__lt__",
+    "__mod__",
+    "__mul__",
+    "__ne__",
+    "__new__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__rmod__",
+    "__rmul__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "capitalize",
+    "casefold",
+    "center",
+    "count",
+    "encode",
+    "endswith",
+    "expandtabs",
+    "find",
+    "format",
+    "format_map",
+    "index",
+    "isalnum",
+    "isalpha",
+    "isascii",
+    "isdecimal",
+    "isdigit",
+    "isidentifier",
+    "islower",
+    "isnumeric",
+    "isprintable",
+    "isspace",
+    "istitle",
+    "isupper",
+    "join",
+    "ljust",
+    "lower",
+    "lstrip",
+    "maketrans",
+    "partition",
+    "removeprefix",
+    "removesuffix",
+    "replace",
+    "rfind",
+    "rindex",
+    "rjust",
+    "rpartition",
+    "rsplit",
+    "rstrip",
+    "split",
+    "splitlines",
+    "startswith",
+    "strip",
+    "swapcase",
+    "title",
+    "translate",
+    "upper",
+    "zfill",
+];
+
+const TUPLE_DIR: &[&str] = &[
+    "__add__",
+    "__class__",
+    "__class_getitem__",
+    "__contains__",
+    "__delattr__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getitem__",
+    "__getnewargs__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__iter__",
+    "__le__",
+    "__len__",
+    "__lt__",
+    "__mul__",
+    "__ne__",
+    "__new__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__rmul__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "count",
+    "index",
+];
+
+const SET_DIR: &[&str] = &[
+    "__and__",
+    "__class__",
+    "__class_getitem__",
+    "__contains__",
+    "__delattr__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__iand__",
+    "__init__",
+    "__init_subclass__",
+    "__ior__",
+    "__isub__",
+    "__iter__",
+    "__ixor__",
+    "__le__",
+    "__len__",
+    "__lt__",
+    "__ne__",
+    "__new__",
+    "__or__",
+    "__rand__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__ror__",
+    "__rsub__",
+    "__rxor__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__sub__",
+    "__subclasshook__",
+    "__xor__",
+    "add",
+    "clear",
+    "copy",
+    "difference",
+    "difference_update",
+    "discard",
+    "intersection",
+    "intersection_update",
+    "isdisjoint",
+    "issubset",
+    "issuperset",
+    "pop",
+    "remove",
+    "symmetric_difference",
+    "symmetric_difference_update",
+    "union",
+    "update",
+];
+
+const FROZENSET_DIR: &[&str] = &[
+    "__and__",
+    "__class__",
+    "__class_getitem__",
+    "__contains__",
+    "__delattr__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__iter__",
+    "__le__",
+    "__len__",
+    "__lt__",
+    "__ne__",
+    "__new__",
+    "__or__",
+    "__rand__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__ror__",
+    "__rsub__",
+    "__rxor__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__sub__",
+    "__subclasshook__",
+    "__xor__",
+    "copy",
+    "difference",
+    "intersection",
+    "isdisjoint",
+    "issubset",
+    "issuperset",
+    "symmetric_difference",
+    "union",
+];
+
+const INT_DIR: &[&str] = &[
+    "__abs__",
+    "__add__",
+    "__and__",
+    "__bool__",
+    "__ceil__",
+    "__class__",
+    "__delattr__",
+    "__dir__",
+    "__divmod__",
+    "__doc__",
+    "__eq__",
+    "__float__",
+    "__floor__",
+    "__floordiv__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getnewargs__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__index__",
+    "__init__",
+    "__init_subclass__",
+    "__int__",
+    "__invert__",
+    "__le__",
+    "__lshift__",
+    "__lt__",
+    "__mod__",
+    "__mul__",
+    "__ne__",
+    "__neg__",
+    "__new__",
+    "__or__",
+    "__pos__",
+    "__pow__",
+    "__radd__",
+    "__rand__",
+    "__rdivmod__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__rfloordiv__",
+    "__rlshift__",
+    "__rmod__",
+    "__rmul__",
+    "__ror__",
+    "__round__",
+    "__rpow__",
+    "__rrshift__",
+    "__rshift__",
+    "__rsub__",
+    "__rtruediv__",
+    "__rxor__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__sub__",
+    "__subclasshook__",
+    "__truediv__",
+    "__trunc__",
+    "__xor__",
+    "as_integer_ratio",
+    "bit_count",
+    "bit_length",
+    "conjugate",
+    "denominator",
+    "from_bytes",
+    "imag",
+    "is_integer",
+    "numerator",
+    "real",
+    "to_bytes",
+];
+
+const FLOAT_DIR: &[&str] = &[
+    "__abs__",
+    "__add__",
+    "__bool__",
+    "__ceil__",
+    "__class__",
+    "__delattr__",
+    "__dir__",
+    "__divmod__",
+    "__doc__",
+    "__eq__",
+    "__float__",
+    "__floor__",
+    "__floordiv__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getformat__",
+    "__getnewargs__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__int__",
+    "__le__",
+    "__lt__",
+    "__mod__",
+    "__mul__",
+    "__ne__",
+    "__neg__",
+    "__new__",
+    "__pos__",
+    "__pow__",
+    "__radd__",
+    "__rdivmod__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__rfloordiv__",
+    "__rmod__",
+    "__rmul__",
+    "__round__",
+    "__rpow__",
+    "__rsub__",
+    "__rtruediv__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__sub__",
+    "__subclasshook__",
+    "__truediv__",
+    "__trunc__",
+    "as_integer_ratio",
+    "conjugate",
+    "from_number",
+    "fromhex",
+    "hex",
+    "imag",
+    "is_integer",
+    "real",
+];
+
+const BOOL_DIR: &[&str] = &[
+    "__abs__",
+    "__add__",
+    "__and__",
+    "__bool__",
+    "__ceil__",
+    "__class__",
+    "__delattr__",
+    "__dir__",
+    "__divmod__",
+    "__doc__",
+    "__eq__",
+    "__float__",
+    "__floor__",
+    "__floordiv__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getnewargs__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__index__",
+    "__init__",
+    "__init_subclass__",
+    "__int__",
+    "__invert__",
+    "__le__",
+    "__lshift__",
+    "__lt__",
+    "__mod__",
+    "__mul__",
+    "__ne__",
+    "__neg__",
+    "__new__",
+    "__or__",
+    "__pos__",
+    "__pow__",
+    "__radd__",
+    "__rand__",
+    "__rdivmod__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__rfloordiv__",
+    "__rlshift__",
+    "__rmod__",
+    "__rmul__",
+    "__ror__",
+    "__round__",
+    "__rpow__",
+    "__rrshift__",
+    "__rshift__",
+    "__rsub__",
+    "__rtruediv__",
+    "__rxor__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__sub__",
+    "__subclasshook__",
+    "__truediv__",
+    "__trunc__",
+    "__xor__",
+    "as_integer_ratio",
+    "bit_count",
+    "bit_length",
+    "conjugate",
+    "denominator",
+    "from_bytes",
+    "imag",
+    "is_integer",
+    "numerator",
+    "real",
+    "to_bytes",
+];
+
+const BYTES_DIR: &[&str] = &[
+    "__add__",
+    "__buffer__",
+    "__bytes__",
+    "__class__",
+    "__contains__",
+    "__delattr__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getitem__",
+    "__getnewargs__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__iter__",
+    "__le__",
+    "__len__",
+    "__lt__",
+    "__mod__",
+    "__mul__",
+    "__ne__",
+    "__new__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__rmod__",
+    "__rmul__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "capitalize",
+    "center",
+    "count",
+    "decode",
+    "endswith",
+    "expandtabs",
+    "find",
+    "fromhex",
+    "hex",
+    "index",
+    "isalnum",
+    "isalpha",
+    "isascii",
+    "isdigit",
+    "islower",
+    "isspace",
+    "istitle",
+    "isupper",
+    "join",
+    "ljust",
+    "lower",
+    "lstrip",
+    "maketrans",
+    "partition",
+    "removeprefix",
+    "removesuffix",
+    "replace",
+    "rfind",
+    "rindex",
+    "rjust",
+    "rpartition",
+    "rsplit",
+    "rstrip",
+    "split",
+    "splitlines",
+    "startswith",
+    "strip",
+    "swapcase",
+    "title",
+    "translate",
+    "upper",
+    "zfill",
+];
+
+const BYTEARRAY_DIR: &[&str] = &[
+    "__add__",
+    "__alloc__",
+    "__buffer__",
+    "__class__",
+    "__contains__",
+    "__delattr__",
+    "__delitem__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getitem__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__iadd__",
+    "__imul__",
+    "__init__",
+    "__init_subclass__",
+    "__iter__",
+    "__le__",
+    "__len__",
+    "__lt__",
+    "__mod__",
+    "__mul__",
+    "__ne__",
+    "__new__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__release_buffer__",
+    "__repr__",
+    "__rmod__",
+    "__rmul__",
+    "__setattr__",
+    "__setitem__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "append",
+    "capitalize",
+    "center",
+    "clear",
+    "copy",
+    "count",
+    "decode",
+    "endswith",
+    "expandtabs",
+    "extend",
+    "find",
+    "fromhex",
+    "hex",
+    "index",
+    "insert",
+    "isalnum",
+    "isalpha",
+    "isascii",
+    "isdigit",
+    "islower",
+    "isspace",
+    "istitle",
+    "isupper",
+    "join",
+    "ljust",
+    "lower",
+    "lstrip",
+    "maketrans",
+    "partition",
+    "pop",
+    "remove",
+    "removeprefix",
+    "removesuffix",
+    "replace",
+    "resize",
+    "reverse",
+    "rfind",
+    "rindex",
+    "rjust",
+    "rpartition",
+    "rsplit",
+    "rstrip",
+    "split",
+    "splitlines",
+    "startswith",
+    "strip",
+    "swapcase",
+    "title",
+    "translate",
+    "upper",
+    "zfill",
+];
+
+const RANGE_DIR: &[&str] = &[
+    "__bool__",
+    "__class__",
+    "__contains__",
+    "__delattr__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getitem__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__iter__",
+    "__le__",
+    "__len__",
+    "__lt__",
+    "__ne__",
+    "__new__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__reversed__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "count",
+    "index",
+    "start",
+    "step",
+    "stop",
+];
+
+const MEMORYVIEW_DIR: &[&str] = &[
+    "__buffer__",
+    "__class__",
+    "__class_getitem__",
+    "__delattr__",
+    "__delitem__",
+    "__dir__",
+    "__doc__",
+    "__enter__",
+    "__eq__",
+    "__exit__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getitem__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__iter__",
+    "__le__",
+    "__len__",
+    "__lt__",
+    "__ne__",
+    "__new__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__release_buffer__",
+    "__repr__",
+    "__setattr__",
+    "__setitem__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+    "_from_flags",
+    "c_contiguous",
+    "cast",
+    "contiguous",
+    "count",
+    "f_contiguous",
+    "format",
+    "hex",
+    "index",
+    "itemsize",
+    "nbytes",
+    "ndim",
+    "obj",
+    "readonly",
+    "release",
+    "shape",
+    "strides",
+    "suboffsets",
+    "tobytes",
+    "tolist",
+    "toreadonly",
+];
+
+const OBJECT_DIR: &[&str] = &[
+    "__class__",
+    "__delattr__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__le__",
+    "__lt__",
+    "__ne__",
+    "__new__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+];
+
+const TYPE_DIR: &[&str] = &[
+    "__abstractmethods__",
+    "__annotate__",
+    "__annotations__",
+    "__base__",
+    "__bases__",
+    "__basicsize__",
+    "__call__",
+    "__class__",
+    "__delattr__",
+    "__dict__",
+    "__dictoffset__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__flags__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__instancecheck__",
+    "__itemsize__",
+    "__le__",
+    "__lt__",
+    "__module__",
+    "__mro__",
+    "__name__",
+    "__ne__",
+    "__new__",
+    "__or__",
+    "__prepare__",
+    "__qualname__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__ror__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasscheck__",
+    "__subclasses__",
+    "__subclasshook__",
+    "__text_signature__",
+    "__type_params__",
+    "__weakrefoffset__",
+    "mro",
+];
+
 /// `dir(object)`: sorted attribute names of a module, class or instance.
 fn dir_value(object: i64) -> i64 {
     let mut names: Vec<String> = Vec::new();
@@ -5752,15 +6741,22 @@ fn dir_value(object: i64) -> i64 {
         }
         collect_class_names_dir(state.class, &mut names);
     } else if value::as_class(object).is_some() {
-        names.push("__name__".to_string());
-        names.push("__class__".to_string());
-        names.push("__dict__".to_string());
-        names.extend(
-            value::class_namespace(object)
-                .into_iter()
-                .map(|(name, _)| name),
-        );
-        collect_class_names_dir(object, &mut names);
+        if let Some(surface) = native_class_dir(object) {
+            // A builtin type publishes CPython's type dictionary; its runtime
+            // namespace only carries the class metadata (see
+            // [`native_class_dir`]).
+            names.extend(surface.iter().map(|name| (*name).to_string()));
+        } else {
+            names.push("__name__".to_string());
+            names.push("__class__".to_string());
+            names.push("__dict__".to_string());
+            names.extend(
+                value::class_namespace(object)
+                    .into_iter()
+                    .map(|(name, _)| name),
+            );
+            collect_class_names_dir(object, &mut names);
+        }
     } else if let Some(module) = value::as_module(object) {
         let module_name = module.name().to_string();
         if module_name == "errno" {
@@ -5832,6 +6828,10 @@ fn dir_value(object: i64) -> i64 {
         if matches!(&function.body, FunctionBody::Partial { .. }) {
             names.extend(["func", "args", "keywords"].map(str::to_string));
         }
+    } else if let Some(surface) = native_class_dir(value::type_reference(object)) {
+        // `dir([])`, `dir("")`, ... enumerate the builtin type dictionary,
+        // exactly like CPython's instance `__dir__` (`dir(x) == dir(type(x))`).
+        names.extend(surface.iter().map(|name| (*name).to_string()));
     } else {
         return exc::raise_with_message(
             NOT_IMPLEMENTED_ERROR,
@@ -5854,17 +6854,25 @@ fn dir_value(object: i64) -> i64 {
 }
 
 /// Appends the own-namespace names of `class` and its base chain.
+///
+/// A builtin ancestor contributes CPython's full type dictionary ([`native_class_dir`])
+/// instead of the empty runtime namespace, so a user subclass of `list`/`dict`
+/// sees the inherited methods through `dir()`.
 fn collect_class_names_dir(class: i64, names: &mut Vec<String>) {
     let mut current = class;
     for _ in 0..1024 {
         let Some(state) = value::as_class(current) else {
             return;
         };
-        names.extend(
-            value::class_namespace(current)
-                .into_iter()
-                .map(|(name, _)| name),
-        );
+        if let Some(surface) = native_class_dir(current) {
+            names.extend(surface.iter().map(|name| (*name).to_string()));
+        } else {
+            names.extend(
+                value::class_namespace(current)
+                    .into_iter()
+                    .map(|(name, _)| name),
+            );
+        }
         if state.base == NONE {
             return;
         }
@@ -7129,14 +8137,17 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         // `property([fget[, fset[, fdel[, doc]]]])`. A blank `property()` is a
         // real descriptor whose slots are `None` and which accepts attribute
         // assignment afterwards (`enum` builds redirect descriptors that way).
-        // The doc argument is accepted and not stored (Hydro function values
-        // carry no docstring).
+        // An explicit docstring is stored verbatim; when it is omitted the
+        // getter's `__doc__` becomes the property doc (see
+        // `value::property_new_with_doc`).
         Builtin::Property => match args {
             [] => value::property_new(NONE, NONE, NONE),
             [getter] => value::property_new(*getter, NONE, NONE),
             [getter, setter] => value::property_new(*getter, *setter, NONE),
             [getter, setter, deleter] => value::property_new(*getter, *setter, *deleter),
-            [getter, setter, deleter, _doc] => value::property_new(*getter, *setter, *deleter),
+            [getter, setter, deleter, doc] => {
+                value::property_new_with_doc(*getter, *setter, *deleter, *doc)
+            }
             _ => builtin_arity_error("property", "0 to 4", argc),
         },
         Builtin::Zip => zip(argc, argv),
@@ -7932,13 +8943,16 @@ fn extremum_keywords(
 /// one); a list gets a live backwards iterator (appends ignored, shrinking
 /// below the cursor ends it); a range gets a lazy backwards walk over the
 /// range payload (`reversed(range(i64::MIN, i64::MAX))` must not allocate);
-/// tuples, strings and bytes are reversed into a snapshot iterator; any other
-/// iterable keeps the previous permissive materialisation.
+/// tuples, strings and bytes are reversed into a snapshot iterator; an object
+/// that only implements the sequence protocol (`__len__` + `__getitem__`) gets
+/// CPython's bounded lazy walk (`reversedobject`: `len - 1 .. 0`), so a
+/// `__getitem__` that never raises `IndexError` cannot hang; mappings and the
+/// remaining iterables are materialised.
 fn reversed(value: i64) -> i64 {
     if value::as_list(value).is_some() {
         return crate::iter::iter_new_reversed_list(value);
     }
-    if value::as_range(value).is_some() {
+    if value::range_bounds(value).is_some() {
         return crate::iter::iter_new_reversed_range(value);
     }
     if value::as_instance(value).is_some() || value::as_class(value).is_some() {
@@ -7951,6 +8965,24 @@ fn reversed(value: i64) -> i64 {
             return NONE;
         }
         exc::clear();
+    }
+    // A user class that implements the sequence protocol but no
+    // `__reversed__`: CPython's `reversed_new` requires `PySequence_Check`
+    // (`__getitem__`), reads `__len__` once, and walks backwards lazily.
+    if let Some(instance) = value::as_instance(value) {
+        if value::class_lookup(instance.class, "__getitem__").is_some() {
+            let length = len(value);
+            if exc::pending() {
+                return NONE;
+            }
+            let Some(length) = value::as_integer(length) else {
+                return exc::raise_with_message(
+                    OVERFLOW_ERROR,
+                    "Python int too large to convert to C ssize_t",
+                );
+            };
+            return crate::iter::iter_new_reversed_sequence(value, length);
+        }
     }
     let mut items: Vec<i64> = if let Some(items) = value::as_tuple(value) {
         items.to_vec()
@@ -8716,7 +9748,11 @@ fn abstract_bases(value: i64) -> Result<Option<Vec<i64>>, ()> {
 /// `__bases__` raises `RecursionError` instead of overflowing the stack.
 fn abstract_issubclass(derived: i64, class: i64) -> Result<bool, ()> {
     if !enter_type_check() {
-        return Ok(false);
+        // Propagate the pending `RecursionError` immediately: the multi-base
+        // loop below must not continue calling `abstract_bases`, whose
+        // AttributeError handling would clear the recursion error as if it
+        // were a missing `__bases__` (bpo-30570's cyclic bases tuple).
+        return Err(());
     }
     let _guard = TypeCheckDepthGuard;
     let derived = value::builtin_type_class(derived).unwrap_or(derived);
@@ -9080,7 +10116,7 @@ fn named_type_check(value: i64, name: &str) -> Option<bool> {
         }
         // `type(range(3))` is the `range` spelling itself, so `isinstance(r,
         // type(r))` resolves the name here.
-        "range" => value::as_range(value).is_some(),
+        "range" => value::range_bounds(value).is_some(),
         "dict_keys" | "dict_values" | "dict_items" => value::as_dict_view(value)
             .map(|view| view.kind.type_name() == name)
             .unwrap_or(false),
@@ -9640,27 +10676,15 @@ extern "C" fn slice_repr_method(argv: *const i64) -> i64 {
     value::str_alloc(rendered)
 }
 
-/// One `slice.indices` operand: `None` stays unset, integers (including
-/// values beyond the machine word) are clamped into `i128`, everything else
-/// raises the CPython `TypeError`.
-fn slice_bound_argument(v: i64) -> Result<Option<i128>, i64> {
+/// One `slice.indices` operand: `None` stays unset, integers keep their exact
+/// (arbitrary-precision) value, anything else raises the CPython `TypeError`.
+fn slice_bound_argument(v: i64) -> Result<Option<num_bigint::BigInt>, i64> {
     if v == NONE {
         return Ok(None);
     }
-    if let Some(n) = value::as_integer(v) {
-        return Ok(Some(i128::from(n)));
-    }
-    if let Some(n) = value::as_bigint(v) {
-        let clamped = match n.sign() {
-            num_bigint::Sign::Minus => i128::MIN,
-            num_bigint::Sign::NoSign => 0,
-            num_bigint::Sign::Plus => i128::MAX,
-        };
-        return Ok(Some(i128::try_from(n.clone()).unwrap_or(clamped)));
-    }
-    match container::index_or_none(v) {
-        Some(n) => Ok(Some(i128::from(n))),
-        None => {
+    match container::index_bigint(v) {
+        Ok(Some(n)) => Ok(Some(n)),
+        Ok(None) | Err(()) => {
             if exc::pending() {
                 return Err(NONE);
             }
@@ -9714,18 +10738,24 @@ extern "C" fn slice_indices_method(argv: *const i64) -> i64 {
     // SAFETY: bound method call passes `self` and `len`.
     let this = unsafe { *argv };
     let length_value = unsafe { *argv.add(1) };
-    let Some(length) = container::index_or_none(length_value) else {
-        if exc::pending() {
-            return NONE;
+    // `PyNumber_Index(len)`: the length itself may exceed the machine word
+    // (`slice(None).indices(2**100)`), so it stays exact.
+    let length = match container::index_bigint(length_value) {
+        Ok(Some(length)) => length,
+        Err(()) => return NONE,
+        Ok(None) => {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    value::type_name_of(length_value)
+                ),
+            )
         }
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "'{}' object cannot be interpreted as an integer",
-                value::type_name_of(length_value)
-            ),
-        );
     };
+    if length.sign() == num_bigint::Sign::Minus {
+        return exc::raise_with_message(VALUE_ERROR, "length should not be negative");
+    }
     let start = match slice_bound_argument(value::instance_attr(this, "start").unwrap_or(NONE)) {
         Ok(bound) => bound,
         Err(error) => return error,
@@ -9738,56 +10768,18 @@ extern "C" fn slice_indices_method(argv: *const i64) -> i64 {
         Ok(bound) => bound,
         Err(error) => return error,
     };
-    if length < 0 {
-        return exc::raise_with_message(VALUE_ERROR, "length should not be negative");
-    }
-    let step = step.unwrap_or(1);
-    if step == 0 {
+    let step = step.unwrap_or_else(|| num_bigint::BigInt::from(1));
+    if step.sign() == num_bigint::Sign::NoSign {
         return exc::raise_with_message(VALUE_ERROR, "slice step cannot be zero");
     }
-    let len = i128::from(length);
-    let start = match start {
-        None => {
-            if step < 0 {
-                len - 1
-            } else {
-                0
-            }
-        }
-        Some(start) => {
-            if start < 0 {
-                (start.saturating_add(len)).max(if step < 0 { -1 } else { 0 })
-            } else {
-                start.min(if step < 0 { len - 1 } else { len })
-            }
-        }
-    };
-    let stop = match stop {
-        None => {
-            if step < 0 {
-                -1
-            } else {
-                len
-            }
-        }
-        Some(stop) => {
-            if stop < 0 {
-                // A negative slice bound past the start is -1 only for a
-                // reverse step; a forward slice clamps it to 0.
-                let adjusted = stop.saturating_add(len);
-                adjusted.max(if step < 0 { -1 } else { 0 })
-            } else {
-                stop.min(len)
-            }
-        }
-    };
-    let clamp = |n: i128| i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX });
-    let values = [
-        ops::int_result(clamp(start)),
-        ops::int_result(clamp(stop)),
-        ops::int_result(clamp(step)),
-    ];
-    value::tuple_new(values.to_vec())
+    // `_PySlice_GetLongIndices`: clamp the bounds against the exact length.
+    let (start, stop, step) =
+        container::slice_long_indices(&length, start.as_ref(), stop.as_ref(), &step);
+    value::tuple_new(vec![
+        value::bigint_new(start),
+        value::bigint_new(stop),
+        value::bigint_new(step),
+    ])
 }
 
 extern "C" fn slice_eq_method(argv: *const i64) -> i64 {
@@ -10488,6 +11480,94 @@ mod tests {
     }
 
     #[test]
+    fn big_range_bounds_length_and_iteration() {
+        exc::init();
+        let start = num_bigint::BigInt::from(1) << 100usize;
+        let stop = &start + num_bigint::BigInt::from(10);
+        let range = range_new(
+            value::bigint_new(start.clone()),
+            value::bigint_new(stop.clone()),
+            int(1),
+        );
+        assert!(!exc::pending(), "{}", pending_message());
+        let bounds = value::range_bounds(range).expect("range payload");
+        assert_eq!(bounds.start(), start);
+        assert_eq!(bounds.stop(), stop);
+        assert_eq!(bounds.length(), num_bigint::BigInt::from(10));
+        assert_eq!(as_int(len(range)), 10);
+        assert_eq!(rendered(range), format!("range({start}, {stop})"));
+
+        // Iteration is lazy and exact: every member is the big integer
+        // `start + i`, and the walk ends after the exact length.
+        let iterator = iter::iter_new(range);
+        let mut out = NONE;
+        let mut members = Vec::new();
+        while iter::iter_next(iterator, &mut out) == 1 {
+            members.push(out);
+        }
+        assert_eq!(members.len(), 10);
+        assert_eq!(value::as_bigint(members[0]), Some(&start));
+        assert_eq!(
+            value::as_bigint(members[9]),
+            Some(&(start.clone() + num_bigint::BigInt::from(9)))
+        );
+
+        // `len(range(10**20))` converts to `Py_ssize_t` and overflows, while
+        // the members stay reachable.
+        let huge = range_new(
+            int(0),
+            value::bigint_new(num_bigint::BigInt::from(10u8).pow(20)),
+            int(1),
+        );
+        assert!(!exc::pending());
+        assert_eq!(len(huge), NONE);
+        assert_eq!(exc::pending_tag(), OVERFLOW_ERROR as i64);
+        exc::clear();
+        // `range(2**65, 2**65 + 2)` fits `Py_ssize_t` and iterates exactly.
+        let base = num_bigint::BigInt::from(1) << 65usize;
+        let adjacent = range_new(
+            value::bigint_new(base.clone()),
+            value::bigint_new(&base + num_bigint::BigInt::from(2)),
+            int(1),
+        );
+        assert_eq!(as_int(len(adjacent)), 2);
+        assert_eq!(
+            rendered(adjacent),
+            format!("range({base}, {})", &base + num_bigint::BigInt::from(2))
+        );
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn slice_indices_keep_big_lengths_and_bounds_exact() {
+        exc::init();
+        let length = num_bigint::BigInt::from(1) << 100usize;
+        let slice = slice_new(&[NONE, NONE, NONE]);
+        let arguments = [slice, value::bigint_new(length.clone())];
+        let indices = slice_indices_method(arguments.as_ptr());
+        assert!(!exc::pending(), "{}", pending_message());
+        let items = value::as_tuple(indices).expect("indices tuple");
+        assert_eq!(value::as_integer(items[0]), Some(0));
+        assert_eq!(value::as_bigint(items[1]), Some(&length));
+        assert_eq!(value::as_integer(items[2]), Some(1));
+
+        // A `2**100` start with a reverse step clamps to the exact `length-1`
+        // and the stop defaults to `-1`.
+        let huge = value::bigint_new(num_bigint::BigInt::from(1) << 100usize);
+        let reverse = slice_new(&[huge, NONE, int(-1)]);
+        let arguments = [reverse, value::bigint_new(length.clone())];
+        let indices = slice_indices_method(arguments.as_ptr());
+        assert!(!exc::pending(), "{}", pending_message());
+        let items = value::as_tuple(indices).expect("indices tuple");
+        assert_eq!(
+            value::as_bigint(items[0]),
+            Some(&(length.clone() - num_bigint::BigInt::from(1)))
+        );
+        assert_eq!(value::as_integer(items[1]), Some(-1));
+        assert_eq!(value::as_integer(items[2]), Some(-1));
+    }
+
+    #[test]
     fn list_from_sources() {
         exc::init();
         let source = value::list_new(vec![int(1), int(2)]);
@@ -10987,7 +12067,7 @@ mod tests {
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
         assert_eq!(
             pending_message(),
-            "super(type, obj): obj must be an instance or subtype of type"
+            "super(type, obj): obj (instance of Derived) is not an instance or subtype of type (Unrelated)."
         );
         exc::init();
 
@@ -12145,6 +13225,24 @@ mod tests {
         assert_eq!(exc::pending_tag(), ATTRIBUTE_ERROR as i64);
         assert_eq!(pending_message(), "booh");
         exc::clear();
+    }
+
+    /// `property(fget, fset, fdel, "doc")` stores the explicit docstring
+    /// instead of dropping it (CPython's `property_init` sets `__doc__`).
+    #[test]
+    fn property_four_argument_constructor_keeps_explicit_doc() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        extern "C" fn getter(_argv: *const i64) -> i64 {
+            NONE
+        }
+        let getter = value::function_new(getter as *const () as usize, 1, "get".to_string());
+        let doc = string("explicit doc");
+        let descriptor = builtin_call(Builtin::Property, &[getter, NONE, NONE, doc]);
+        let roots = crate::heap::root_values(&[descriptor]);
+        let state = value::as_descriptor(descriptor).expect("property descriptor");
+        assert_eq!(state.attr("__doc__"), Some(doc));
+        crate::heap::release_roots(roots);
     }
 
     #[test]
@@ -13336,6 +14434,39 @@ mod tests {
         assert_eq!(namespace_get(dict, "None"), Some(NONE));
     }
 
+    /// `dir(list)` publishes CPython's full builtin type dictionary even
+    /// though the runtime stores the methods in dispatch tables
+    /// (`test_descrtut.py` tut3 prints it verbatim).
+    #[test]
+    fn dir_of_builtins_lists_the_cpython_type_surface() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let surface = |object| {
+            let names = builtin_call(Builtin::Dir, &[object]);
+            assert!(!exc::pending(), "{}", pending_message());
+            let names = value::as_list(names).expect("dir() returns a list");
+            names
+                .iter()
+                .map(|name| value::as_str(*name).unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        };
+        let class = surface(value::native_class("list"));
+        let expected: Vec<String> = LIST_DIR.iter().map(|name| (*name).to_string()).collect();
+        assert_eq!(class, expected);
+        assert!(class.windows(2).all(|pair| pair[0] < pair[1]));
+        // An instance enumerates its type dictionary too (`dir(x) == dir(type(x))`).
+        assert_eq!(surface(value::list_new(Vec::new())), expected);
+        // A user subclass sees the inherited native methods.
+        let derived = value::class_new_multi(
+            "MyList".to_string(),
+            vec![value::native_class("list")],
+            NONE,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(surface(derived).iter().any(|name| name == "append"));
+    }
+
     #[test]
     fn eval_supports_literals_and_names_and_fails_loudly() {
         let _heap_guard = crate::heap::heap_reset_test_guard();
@@ -14051,6 +15182,67 @@ mod tests {
         );
     }
 
+    /// `bin`/`oct`/`hex` convert through `PyNumber_Index` (`__index__`), not
+    /// `__int__`, and convert a non-int result into the protocol TypeError.
+    #[test]
+    fn radix_literals_use_the_index_protocol() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        extern "C" fn probe_str(_argv: *const i64) -> i64 {
+            value::str_from_bytes(b"not-an-int")
+        }
+        let indexed = int_method_class("Indexed", &[("__index__", int_probe_nine)]);
+        let instance = value::instance_new(indexed);
+        assert_eq!(
+            value::as_str(oct_value(instance)).map(str::to_string),
+            Some("0o11".to_string())
+        );
+        assert_eq!(
+            value::as_str(hex_value(instance)).map(str::to_string),
+            Some("0x9".to_string())
+        );
+        assert_eq!(
+            value::as_str(bin_value(instance)).map(str::to_string),
+            Some("0b1001".to_string())
+        );
+        assert!(!exc::pending());
+
+        // `__int__` alone does not satisfy the index protocol.
+        let int_only = int_method_class("IntOnly", &[("__int__", int_probe_seven)]);
+        assert_eq!(oct_value(value::instance_new(int_only)), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "'IntOnly' object cannot be interpreted as an integer"
+        );
+        exc::clear();
+
+        // A non-int `__index__` result is the protocol's own TypeError.
+        let bad = int_method_class("BadIndex", &[("__index__", probe_str)]);
+        assert_eq!(hex_value(value::instance_new(bad)), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(pending_message(), "__index__ returned non-int (type str)");
+        exc::clear();
+
+        // Plain integers, bools and big integers keep their exact digits.
+        assert_eq!(
+            value::as_str(hex_value(int(-255))).map(str::to_string),
+            Some("-0xff".to_string())
+        );
+        assert_eq!(
+            value::as_str(oct_value(TRUE)).map(str::to_string),
+            Some("0o1".to_string())
+        );
+        assert_eq!(
+            value::as_str(hex_value(value::bigint_new(
+                num_bigint::BigInt::from(1u8) << 100
+            )))
+            .map(str::to_string),
+            Some(format!("0x1{}", "0".repeat(25)))
+        );
+        assert!(!exc::pending());
+    }
+
     #[test]
     fn bytes_accepts_general_iterables() {
         exc::init();
@@ -14576,6 +15768,39 @@ mod tests {
         );
         assert!(!exc::pending());
         exc::init();
+    }
+
+    /// bpo-30570: a `__getattr__` that yields a cyclic `__bases__` tuple must
+    /// exhaust the recursion budget with `RecursionError`. The bases walk must
+    /// not lose that error by treating the next `__bases__` lookup as a plain
+    /// missing attribute.
+    #[test]
+    fn issubclass_cyclic_bases_raise_recursion_error() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        extern "C" fn returns_self_and_none(argv: *const i64) -> i64 {
+            // SAFETY: `__getattr__` receives `(self, name)`; only `self` is
+            // read.
+            let this = unsafe { *argv };
+            value::tuple_new(vec![this, NONE])
+        }
+        let class = value::class_new(
+            "Failure".to_string(),
+            NONE,
+            vec![(
+                "__getattr__".to_string(),
+                value::function_new(
+                    returns_self_and_none as *const () as usize,
+                    2,
+                    "__getattr__".to_string(),
+                ),
+            )],
+        );
+        let instance = value::instance_new(class);
+        let result = issubclass(instance, value::native_class("int"));
+        assert_eq!(result, NONE);
+        assert_eq!(exc::pending_tag(), exc::RECURSION_ERROR as i64);
+        assert!(pending_message().contains("maximum recursion depth exceeded"));
     }
 
     #[test]

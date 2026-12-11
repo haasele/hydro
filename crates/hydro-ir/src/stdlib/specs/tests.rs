@@ -921,10 +921,16 @@ use crate::Type;
         for module in ["collections.abc", "_collections_abc"] {
             let spec = crate::stdlib::module(module).unwrap();
             if module == "_collections_abc" {
-                // Native method bodies: the generic `register` plus Buffer's
-                // `__buffer__` and `__subclasshook__`.
-                assert_eq!(spec.functions.len(), 3);
-                for name in ["_abc_register", "_abc_buffer", "_abc_buffer_subclasshook"] {
+                // Native method bodies: the generic `register`, Buffer's
+                // `__buffer__`/`__subclasshook__` and the shared structural
+                // `__subclasshook__` every collections ABC installs.
+                assert_eq!(spec.functions.len(), 4);
+                for name in [
+                    "_abc_register",
+                    "_abc_buffer",
+                    "_abc_buffer_subclasshook",
+                    "_abc_collections_subclasshook",
+                ] {
                     assert!(function(module, name).is_some(), "{name}");
                 }
             } else {

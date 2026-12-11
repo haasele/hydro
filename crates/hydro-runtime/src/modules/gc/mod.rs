@@ -149,7 +149,7 @@ fn collect(args: &[i64]) -> i64 {
         Ok(generation) => generation,
         Err(error) => return error,
     };
-    let freed = heap::collect();
+    let freed = heap::collect_explicit();
     let mut state = collector_state();
     state.collections[generation] += 1;
     state.collected[generation] += u64::try_from(freed).unwrap_or(0);

@@ -3726,9 +3726,17 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                     }
                     value::tuple_new(vec![reaped, status])
                 }
-                Err(message) => {
-                    exc::raise_with_message(RUNTIME_ERROR, &format!("waitpid: {message}"))
+                // CPython maps a vanished child to `ChildProcessError` (an
+                // `OSError`), not a runtime error: `test.support`'s
+                // `reap_children()` catches `OSError` when there is nothing
+                // left to reap.
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                    exc::raise_with_message(crate::exc::CHILD_PROCESS_ERROR, "No child processes")
                 }
+                Err(error) => exc::raise_with_message(
+                    crate::exc::OS_ERROR,
+                    &format!("waitpid: {error}"),
+                ),
             }
         }
         // `os.kill(pid, sig)`: both parameters are positional-only integers.
@@ -5295,6 +5303,10 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         // are plain strings (`pathlib.Path` included), so the class carries no
         // members and exists for attribute/import compatibility.
         "PathLike" => value::class_new("PathLike".to_string(), NONE, Vec::new()),
+        // The `scandir()` result types, so `os.DirEntry` (importer and
+        // `type(entry)`) names one class object.
+        "DirEntry" => os_dir_entry_class(),
+        "ScandirIterator" => os_scandir_class(),
         "devnull" => {
             let devnull = if cfg!(windows) { "nul" } else { "/dev/null" };
             value::str_from_bytes(devnull.as_bytes())

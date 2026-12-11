@@ -238,7 +238,11 @@ pub(crate) struct HydroObj {
 /// iterator edge, and sets `from_callable`.
 pub(crate) struct IterState {
     pub(crate) target: i64,
-    pub(crate) index: usize,
+    /// Next position to yield. `u128` so a range iterator can be moved past
+    /// `2^64` members through `__setstate__` (`iter(range(-2**65, 20, 2))`
+    /// positioned at `2**64 + 7`), matching CPython's arbitrary-precision
+    /// `longrangeiter` positions; ordinary containers cannot get this far.
+    pub(crate) index: u128,
     /// True for `iter(callable, sentinel)`.
     pub(crate) from_callable: bool,
     /// Set once a callable iterator produced the sentinel; later `next` calls
@@ -612,6 +616,15 @@ fn current_call_scope() -> Option<i64> {
 /// (`global_function.__qualname__ == "global_function"`). Exec-compiled bodies
 /// likewise are not function scopes.
 fn executing_definition_scope() -> Option<String> {
+    // The live frame activation is the innermost truth: a direct IR
+    // `Callee::Function` call runs a function body without installing a
+    // `CallScopeGuard`, so CALL_SCOPES may still name an outer function while
+    // the frame stack already holds the function whose nested `def`/`class`
+    // is being created. Prefer it, and only fall back to the value-based call
+    // scope when the frame has no usable (non-module, non-exec) name.
+    if let Some(qualified) = crate::exc::current_definition_scope() {
+        return Some(qualified);
+    }
     let current = current_call_scope()?;
     let function = as_function(current)?;
     if !matches!(
@@ -3635,10 +3648,21 @@ pub(crate) struct DescriptorState {
     pub(crate) target: i64,
     pub(crate) setter: i64,
     pub(crate) deleter: i64,
+    /// CPython's `propertyobject.getter_doc`: the effective docstring came
+    /// from the getter rather than from an explicit `doc=` argument (or a
+    /// later `__doc__` assignment). `property_copy` consults it so that a
+    /// `.getter(new)` copy prefers the *new* getter's docstring.
+    pub(crate) getter_doc: bool,
     attrs: Attributes,
 }
 
 impl DescriptorState {
+    /// Whether the docstring was derived from the getter (CPython's
+    /// `getter_doc`).
+    pub(crate) fn has_getter_doc(&self) -> bool {
+        self.getter_doc
+    }
+
     /// Reads a property component (`fget`/`fset`/`fdel`), preferring a value
     /// assigned after construction over the constructor slot.
     fn property_component(&self, name: &str, fallback: i64) -> i64 {
@@ -3830,12 +3854,16 @@ pub(crate) enum ObjData {
     Tuple(Vec<i64>),
     /// Insertion-ordered unique elements (Python equality, all hashable).
     Set(Vec<i64>),
-    /// Lazy integer range; holds no Hydro values.
+    /// Lazy integer range whose bounds all fit `i64`; holds no Hydro values.
     Range {
         start: i64,
         stop: i64,
         step: i64,
     },
+    /// Lazy integer range with arbitrary-precision bounds; holds no Hydro
+    /// values. Constructed only from `BigInt` arguments (the ABI entry point
+    /// still receives tagged values, so no signature changes).
+    BigRange(Box<BigRangeData>),
     /// Callable function value; wrapper closures trace their captured values.
     Function(FunctionObj),
     /// Binary/reentrant thread lock; holds no Hydro values.
@@ -3913,13 +3941,219 @@ pub(crate) enum ObjData {
 /// Payload of a `range` object ([`KIND_RANGE`]).
 ///
 /// The constructor descriptor keeps the fields inline ([`ObjData::Range`]);
-/// this is the concrete type written into the sized payload block.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// this is the concrete type written into the sized payload block. The `i64`
+/// fields are the fast path used by every ordinary range; `exact` is set only
+/// for a range whose bounds exceed the `i64` domain, in which case the inline
+/// fields are placeholders and every reader must go through
+/// [`RangeData::bounds`].
 pub(crate) struct RangeData {
-    pub(crate) start: i64,
-    pub(crate) stop: i64,
-    pub(crate) step: i64,
+    start: i64,
+    stop: i64,
+    step: i64,
+    exact: Option<Box<BigRangeData>>,
+}
+
+/// Arbitrary-precision bounds of a range ([`ObjData::BigRange`]).
+///
+/// The step is never zero: [`crate::builtins::range_new`] validates it before
+/// allocating.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BigRangeData {
+    pub(crate) start: BigInt,
+    pub(crate) stop: BigInt,
+    pub(crate) step: BigInt,
+}
+
+impl RangeData {
+    /// The exact bounds of this range.
+    fn bounds(&self) -> RangeBounds {
+        match &self.exact {
+            None => RangeBounds::Small {
+                start: self.start,
+                stop: self.stop,
+                step: self.step,
+            },
+            Some(exact) => RangeBounds::Big {
+                start: exact.start.clone(),
+                stop: exact.stop.clone(),
+                step: exact.step.clone(),
+            },
+        }
+    }
+}
+
+/// Exact bounds of a Python `range`, either the inline `i64` fast path or the
+/// arbitrary-precision form.
+///
+/// CPython stores `start`/`stop`/`step` as `PyLong`s; the length, indexing,
+/// slicing, membership and iteration rules are arbitrary-precision integer
+/// arithmetic. The small variant keeps the common case allocation-free.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RangeBounds {
+    Small {
+        start: i64,
+        stop: i64,
+        step: i64,
+    },
+    Big {
+        start: BigInt,
+        stop: BigInt,
+        step: BigInt,
+    },
+}
+
+impl RangeBounds {
+    /// Normalizes arbitrary-precision bounds to the `i64` fast path when they
+    /// fit.
+    pub(crate) fn new(start: BigInt, stop: BigInt, step: BigInt) -> RangeBounds {
+        match (
+            i64::try_from(&start),
+            i64::try_from(&stop),
+            i64::try_from(&step),
+        ) {
+            (Ok(start), Ok(stop), Ok(step)) => RangeBounds::Small { start, stop, step },
+            _ => RangeBounds::Big { start, stop, step },
+        }
+    }
+
+    /// The inline bounds when this range uses the `i64` fast path.
+    pub(crate) fn small(&self) -> Option<(i64, i64, i64)> {
+        match self {
+            RangeBounds::Small { start, stop, step } => Some((*start, *stop, *step)),
+            RangeBounds::Big { .. } => None,
+        }
+    }
+
+    /// Exact number of members.
+    ///
+    /// This is CPython's `compute_range_length`: a zero step is treated as an
+    /// empty range (the constructor never stores one), a positive step counts
+    /// from `start` up to `stop`, a negative step from `start` down to `stop`.
+    pub(crate) fn length(&self) -> BigInt {
+        match self {
+            RangeBounds::Small { start, stop, step } => {
+                BigInt::from(range_length_u128(*start, *stop, *step))
+            }
+            RangeBounds::Big { start, stop, step } => {
+                let order = step.sign();
+                if order == Sign::NoSign {
+                    return BigInt::from(0);
+                }
+                let (lo, hi) = if order == Sign::Plus {
+                    (start, stop)
+                } else {
+                    (stop, start)
+                };
+                if lo >= hi {
+                    return BigInt::from(0);
+                }
+                let stride = if order == Sign::Plus {
+                    step.clone()
+                } else {
+                    -step
+                };
+                (hi - lo - BigInt::from(1)) / stride + BigInt::from(1)
+            }
+        }
+    }
+
+    /// Whether the range has no members (`bool(range)` is its negation).
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            RangeBounds::Small { start, stop, step } => {
+                range_length_u128(*start, *stop, *step) == 0
+            }
+            RangeBounds::Big { .. } => self.length().sign() == Sign::NoSign,
+        }
+    }
+
+    /// `<start>` as an exact integer.
+    pub(crate) fn start(&self) -> BigInt {
+        match self {
+            RangeBounds::Small { start, .. } => BigInt::from(*start),
+            RangeBounds::Big { start, .. } => start.clone(),
+        }
+    }
+
+    /// `<stop>` as an exact integer.
+    pub(crate) fn stop(&self) -> BigInt {
+        match self {
+            RangeBounds::Small { stop, .. } => BigInt::from(*stop),
+            RangeBounds::Big { stop, .. } => stop.clone(),
+        }
+    }
+
+    /// `<step>` as an exact integer.
+    pub(crate) fn step(&self) -> BigInt {
+        match self {
+            RangeBounds::Small { step, .. } => BigInt::from(*step),
+            RangeBounds::Big { step, .. } => step.clone(),
+        }
+    }
+
+    /// Whether the step is negative (`range` walks downwards).
+    pub(crate) fn step_is_negative(&self) -> bool {
+        match self {
+            RangeBounds::Small { step, .. } => *step < 0,
+            RangeBounds::Big { step, .. } => step.sign() == Sign::Minus,
+        }
+    }
+
+    /// Member at `position` (`start + position * step`), exact.
+    ///
+    /// Callers validate `0 <= position < length` first, so no bound check is
+    /// repeated here; the `small` path falls back to `BigInt` arithmetic when
+    /// the product leaves `i64` even though the bounds did not.
+    pub(crate) fn item(&self, position: &BigInt) -> BigInt {
+        match self {
+            RangeBounds::Small { start, step, .. } => {
+                if let Ok(position) = i64::try_from(position) {
+                    if let Some(product) = position.checked_mul(*step) {
+                        if let Some(item) = start.checked_add(product) {
+                            return BigInt::from(item);
+                        }
+                    }
+                }
+                BigInt::from(*start) + position * BigInt::from(*step)
+            }
+            RangeBounds::Big { start, step, .. } => start + position * step,
+        }
+    }
+
+    /// `needle in range` for an exact integer (`range_contains_long`).
+    pub(crate) fn contains(&self, needle: &BigInt) -> bool {
+        let start = self.start();
+        let stop = self.stop();
+        let step = self.step();
+        let in_bounds = if self.step_is_negative() {
+            needle >= &stop && needle <= &start
+        } else {
+            needle >= &start && needle < &stop
+        };
+        in_bounds && (needle - &start) % &step == BigInt::from(0)
+    }
+
+    /// The 0-based position of an exact-integer member, computed after
+    /// [`Self::contains`] accepted it (`(needle - start) // step`).
+    pub(crate) fn position_of(&self, needle: &BigInt) -> BigInt {
+        (needle - self.start()) / self.step()
+    }
+
+    /// `repr(range)`; the step is omitted when it is `1` (CPython keeps the
+    /// exact step object, so `range(0, 5, 1.0)` is impossible).
+    pub(crate) fn repr(&self) -> String {
+        match self.small() {
+            Some((start, stop, step)) => range_repr(start, stop, step),
+            None => {
+                let (start, stop, step) = (self.start(), self.stop(), self.step());
+                if step == BigInt::from(1) {
+                    format!("range({start}, {stop})")
+                } else {
+                    format!("range({start}, {stop}, {step})")
+                }
+            }
+        }
+    }
 }
 
 /// Payload of a capsule object ([`KIND_CAPSULE`]).
@@ -3963,6 +4197,9 @@ pub(crate) struct FrameState {
 /// Materialised on demand for `function.__code__` from the function's attached
 /// signature, and for `frame.f_code` from the activation record. Immutable
 /// native metadata: it holds only native strings, so it has no Hydro children.
+/// The generator `__name__`/`__qualname__` setters derive an updated copy and
+/// attach it to the fiber, which is why the payload is cloneable.
+#[derive(Clone)]
 pub(crate) struct CodeState {
     pub(crate) name: String,
     pub(crate) qualname: String,
@@ -4013,10 +4250,11 @@ pub(crate) enum ObjDataRef<'a> {
     Iter(&'a Box<IterState>),
     Tuple(&'a Vec<i64>),
     Set(&'a Vec<i64>),
+    /// Borrowed range payload; [`RangeData`] exposes the exact bounds through
+    /// the module accessors instead of inline `i64` fields so a big range
+    /// cannot be read as its placeholder bounds.
     Range {
-        start: i64,
-        stop: i64,
-        step: i64,
+        data: &'a RangeData,
     },
     Function(&'a FunctionObj),
     Lock(&'a LockState),
@@ -4151,14 +4389,9 @@ impl HydroObj {
                 KIND_ITER => ObjDataRef::Iter(&*(payload as *const Box<IterState>)),
                 KIND_TUPLE => ObjDataRef::Tuple(&*(payload as *const Vec<i64>)),
                 KIND_SET => ObjDataRef::Set(&*(payload as *const Vec<i64>)),
-                KIND_RANGE => {
-                    let range = &*(payload as *const RangeData);
-                    ObjDataRef::Range {
-                        start: range.start,
-                        stop: range.stop,
-                        step: range.step,
-                    }
-                }
+                KIND_RANGE => ObjDataRef::Range {
+                    data: &*(payload as *const RangeData),
+                },
                 KIND_FUNCTION => ObjDataRef::Function(&*(payload as *const FunctionObj)),
                 KIND_LOCK => ObjDataRef::Lock(&*(payload as *const LockState)),
                 KIND_THREAD => ObjDataRef::Thread(&*(payload as *const ThreadState)),
@@ -4419,7 +4652,31 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
                 )*
                 ObjData::Range { start, stop, step } => {
                     assert_eq!(kind, KIND_RANGE, "object kind {kind} is not a range");
-                    unsafe { ptr::write($dst as *mut RangeData, RangeData { start, stop, step }) };
+                    unsafe {
+                        ptr::write(
+                            $dst as *mut RangeData,
+                            RangeData {
+                                start,
+                                stop,
+                                step,
+                                exact: None,
+                            },
+                        )
+                    };
+                }
+                ObjData::BigRange(exact) => {
+                    assert_eq!(kind, KIND_RANGE, "object kind {kind} is not a range");
+                    unsafe {
+                        ptr::write(
+                            $dst as *mut RangeData,
+                            RangeData {
+                                start: 0,
+                                stop: 0,
+                                step: 0,
+                                exact: Some(exact),
+                            },
+                        )
+                    };
                 }
                 ObjData::Capsule { ptr: capsule_ptr, name } => {
                     assert_eq!(kind, KIND_CAPSULE, "object kind {kind} is not a capsule");
@@ -4493,9 +4750,9 @@ pub(crate) unsafe fn drop_payload(kind: u32, dst: *mut u8) {
     /// Drops the initialized `T` behind `ptr`.
     ///
     /// `for_each_payload_type!` also lists payloads that are `Copy`
-    /// (`f64`, `RangeData`, `i64`), for which `drop_in_place` is a no-op.
-    /// Going through a generic parameter keeps the initialized live type
-    /// intact while avoiding a `dropping_copy_types` lint at the call site.
+    /// (`f64`, `i64`), for which `drop_in_place` is a no-op. Going through a
+    /// generic parameter keeps the initialized live type intact while avoiding
+    /// a `dropping_copy_types` lint at those call sites.
     unsafe fn drop_value<T>(ptr: *mut T) {
         unsafe { ptr::drop_in_place(ptr) };
     }
@@ -5495,6 +5752,27 @@ pub(crate) fn class_display_name(v: i64) -> Option<&'static str> {
     Some(state.name.as_str())
 }
 
+/// The dotted spelling CPython's `type.__repr__` shows inside `<class '...'>`.
+///
+/// `type_repr` renders `__module__` + `.` + `__qualname__`, except that a class
+/// whose `__module__` is `builtins` (or absent, which is how Hydro's native
+/// classes are built) prints the qualname alone. Only a class-namespace
+/// `__module__` participates: the metatype's own value is irrelevant here.
+fn class_repr_name(v: i64) -> String {
+    let state = match as_class(v) {
+        Some(state) => state,
+        None => return String::new(),
+    };
+    let qualname = class_qualname(v).unwrap_or(state.name.as_str());
+    match class_own_lookup(v, "__module__") {
+        Some(ClassEntry::Attr(module)) => match as_str(module) {
+            Some("builtins") | None => qualname.to_string(),
+            Some(module) => format!("{module}.{qualname}"),
+        },
+        _ => qualname.to_string(),
+    }
+}
+
 /// `Cls.__qualname__`: the assigned qualname, else the display name.
 pub(crate) fn class_qualname(v: i64) -> Option<&'static str> {
     as_class(v)?;
@@ -6341,7 +6619,10 @@ pub(crate) fn as_frozenset(v: i64) -> Option<&'static [i64]> {
     container_payload_of(v, KIND_SET).and_then(as_set)
 }
 
-/// Returns `(start, stop, step)` for a range object.
+/// Returns `(start, stop, step)` for a range whose bounds fit `i64`.
+///
+/// This is the allocation-free fast path. A big range returns `None`; use
+/// [`range_bounds`] for the exact view of every range.
 pub(crate) fn as_range(v: i64) -> Option<(i64, i64, i64)> {
     if !is_heap(v) {
         return None;
@@ -6352,7 +6633,31 @@ pub(crate) fn as_range(v: i64) -> Option<(i64, i64, i64)> {
         return None;
     }
     match obj.data_ref() {
-        ObjDataRef::Range { start, stop, step } => Some((start, stop, step)),
+        ObjDataRef::Range { data } => match &data.exact {
+            None => Some((data.start, data.stop, data.step)),
+            Some(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// The exact bounds of a range object, or `None` for any other value.
+///
+/// A big range clones its three `BigInt`s, so callers that can use the `i64`
+/// fast path check [`as_range`] first; everything whose result is observable
+/// (length, indexing, slicing, membership, equality, repr, iteration) must use
+/// this view.
+pub(crate) fn range_bounds(v: i64) -> Option<RangeBounds> {
+    if !is_heap(v) {
+        return None;
+    }
+    // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind != KIND_RANGE {
+        return None;
+    }
+    match obj.data_ref() {
+        ObjDataRef::Range { data } => Some(data.bounds()),
         _ => None,
     }
 }
@@ -7404,6 +7709,7 @@ pub(crate) fn descriptor_new(kind: DescriptorKind, target: i64, setter: i64, del
             target,
             setter,
             deleter,
+            getter_doc: false,
             attrs: Attributes::new(),
         }),
     )
@@ -7421,7 +7727,119 @@ pub(crate) fn staticmethod_new(target: i64) -> i64 {
 
 /// `property(getter[, setter[, deleter]])`.
 pub(crate) fn property_new(getter: i64, setter: i64, deleter: i64) -> i64 {
-    descriptor_new(DescriptorKind::Property, getter, setter, deleter)
+    property_new_with_doc(getter, setter, deleter, NONE)
+}
+
+/// `property(fget, fset, fdel, doc)` with CPython's docstring rules.
+///
+/// `doc` is the explicit argument (`NONE` when omitted or passed as `None`).
+/// When it is absent and the getter has a `__doc__`, that docstring becomes
+/// the property's own; CPython records this with the `getter_doc` flag so a
+/// later `.getter(new)` copy prefers the *new* getter's docstring. A failing
+/// `__doc__` lookup propagates every exception except `AttributeError`, which
+/// means "the getter is undocumented".
+pub(crate) fn property_new_with_doc(getter: i64, setter: i64, deleter: i64, doc: i64) -> i64 {
+    let roots = crate::heap::root_values(&[getter, setter, deleter, doc]);
+    let mut effective_doc = doc;
+    let mut getter_doc = false;
+    if doc == NONE && getter != NONE {
+        let found = crate::core::methods::getattr(getter, b"__doc__".as_ptr(), 8);
+        if crate::exc::pending() {
+            if crate::exc::pending_tag() == i64::from(crate::exc::ATTRIBUTE_ERROR) {
+                crate::exc::clear();
+            } else {
+                crate::heap::release_roots(roots);
+                return NONE;
+            }
+        } else if found != NONE {
+            effective_doc = found;
+            getter_doc = true;
+        }
+    }
+    let descriptor = property_descriptor_raw(getter, setter, deleter, effective_doc, getter_doc);
+    crate::heap::release_roots(roots);
+    descriptor
+}
+
+/// Allocates a `property` payload with an already-decided docstring.
+///
+/// `doc` is stored as the descriptor's `__doc__` (including `NONE`, so a
+/// subclass instance shadows its class docstring exactly like CPython's
+/// instance-dictionary assignment). `getter_doc` records CPython's flag.
+fn property_descriptor_raw(
+    getter: i64,
+    setter: i64,
+    deleter: i64,
+    doc: i64,
+    getter_doc: bool,
+) -> i64 {
+    let roots = crate::heap::root_values(&[getter, setter, deleter, doc]);
+    let descriptor = alloc(
+        KIND_DESCRIPTOR,
+        ObjData::Descriptor(DescriptorState {
+            kind: DescriptorKind::Property,
+            target: getter,
+            setter,
+            deleter,
+            getter_doc,
+            attrs: Attributes::new(),
+        }),
+    );
+    // The descriptor is not reachable from any root yet; the following
+    // attribute store may allocate the name table entry.
+    crate::heap::push_scoped_root(descriptor);
+    if let Some(state) = as_descriptor(descriptor) {
+        state.set_attr(descriptor, "__doc__".to_string(), doc);
+    }
+    crate::heap::release_roots(roots);
+    descriptor
+}
+
+/// Whether a subclass instance of `class` can store `__doc__`.
+///
+/// A `property` subclass that declares `__slots__` without `__doc__` (and
+/// without `__dict__`) shadows the base member descriptor with its own class
+/// docstring, so CPython's `PyObject_SetAttr` fails; `property_init` then
+/// silently drops an explicit docstring and reports an `AttributeError` for a
+/// docstring copied from the getter.
+fn class_can_assign_doc(class: i64) -> bool {
+    as_class(class)
+        .is_none_or(|state| state.has_dict || state.slots.iter().any(|slot| slot == "__doc__"))
+}
+
+/// `property_copy(old, new_get, new_set, new_del)` for a native `property`
+/// descriptor (a `property` subclass instance is constructed by its class
+/// instead, see [`crate::core::methods::property_copy`]).
+///
+/// A `None`/absent replacement keeps the old accessor. The docstring follows
+/// CPython: when it came from the old getter, the copy lets the new getter
+/// supply it; otherwise the old docstring is passed explicitly. The property
+/// name (`__set_name__`'s record) is copied when present.
+pub(crate) fn property_copy_native(
+    old: &DescriptorState,
+    get: Option<i64>,
+    set: Option<i64>,
+    del: Option<i64>,
+) -> i64 {
+    let new_get = get.filter(|value| *value != NONE).unwrap_or(old.fget());
+    let new_set = set.filter(|value| *value != NONE).unwrap_or(old.fset());
+    let new_del = del.filter(|value| *value != NONE).unwrap_or(old.fdel());
+    let doc = if old.getter_doc && new_get != NONE {
+        NONE
+    } else {
+        old.attr("__doc__").unwrap_or(NONE)
+    };
+    let roots = crate::heap::root_values(&[doc, new_get, new_set, new_del]);
+    let copy = property_new_with_doc(new_get, new_set, new_del, doc);
+    if !crate::exc::pending() {
+        if let Some(name) = old.attr("__name__") {
+            if let Some(state) = as_descriptor(copy) {
+                state.set_attr(copy, "__name__".to_string(), name);
+            }
+        }
+    }
+    crate::heap::release_roots(roots);
+    copy
 }
 
 /// The `type.__dict__["__annotations__"]` getset descriptor.
@@ -7817,6 +8235,12 @@ fn resolve_mro_entries(class_name: &str, bases: Vec<i64>) -> Option<(Vec<i64>, O
 /// `NONE` (both for the bases and for `explicit`) means the default `type`
 /// behaviour. A metaclass conflict reports CPython's message.
 fn resolve_metaclass(bases: &[i64], explicit: i64) -> Result<i64, String> {
+    if explicit != NONE && as_class(explicit).is_none() {
+        // CPython's `__build_class__` uses a non-class metaclass object as it
+        // is: there is no most-derived computation, and the object itself is
+        // called with `(name, bases, namespace, **kwds)`.
+        return Ok(explicit);
+    }
     let mut chosen = NONE;
     for &base in bases {
         let meta = class_metaclass(base);
@@ -8130,6 +8554,32 @@ fn create_class(
     // resolved class is a no-op.
     let bases: Vec<i64> = bases.into_iter().map(normalize_class_base).collect();
     let definition_order = class_definition_order(&methods, &attrs);
+    let resolved = match resolve_metaclass(&bases, metaclass) {
+        Ok(meta) => meta,
+        Err(message) => return crate::exc::raise_with_message(crate::exc::TYPE_ERROR, &message),
+    };
+    // CPython's `__build_class__` distinguishes an explicit metaclass *object*
+    // from a class: only a class participates in the most-derived computation
+    // and allocates through `type.__new__`; any other object — and a class
+    // that does not derive from `type` — is simply called with the
+    // class-creation arguments. The flag also selects the `<metaclass>`
+    // spelling in the `__prepare__` mapping diagnostic.
+    let metaclass_is_class = metaclass == NONE || as_class(metaclass).is_some();
+    if resolved != NONE && !is_type_metaclass(resolved) {
+        // A metaclass that is not `type` owns the base contract: CPython
+        // never validates the bases or linearizes them, it just calls the
+        // metaclass (`class A(**d)` with `Meta.__new__` returning a tuple is
+        // valid even when the bases are plain integers).
+        return create_class_via_object_metaclass(
+            name,
+            bases,
+            resolved,
+            methods,
+            attrs,
+            keywords,
+            metaclass_is_class,
+        );
+    }
     for &base in &bases {
         if as_class(base).is_some() {
             continue;
@@ -8181,11 +8631,13 @@ fn create_class(
             ),
         );
     }
-    let resolved = match resolve_metaclass(&bases, metaclass) {
-        Ok(meta) => meta,
-        Err(message) => return crate::exc::raise_with_message(crate::exc::TYPE_ERROR, &message),
-    };
-    let mro = match compute_mro(&bases) {
+    // CPython calls the metaclass `mro()` override (instead of its C3
+    // implementation) when the created class's type is not exactly `type`.
+    // The default linearization is still computed first: it is the value the
+    // new class sees while the override runs (`super().mro()`), and native
+    // metaclasses such as `abc.ABCMeta` inherit type's `mro()` unchanged.
+    let custom_mro = resolved != NONE && !is_native_type_class_exact(resolved);
+    let default_mro = match compute_mro(&bases) {
         Some(mro) => mro,
         None => {
             let names: Vec<String> = bases.iter().map(|&base| type_name_of(base)).collect();
@@ -8258,28 +8710,8 @@ fn create_class(
     } else {
         None
     };
-    // The hook a subclass inherits: CPython runs
-    // `super(new_class, new_class).__init_subclass__(**kwds)`, so the search
-    // starts *after* the new class — a class's own `__init_subclass__` never
-    // runs for itself. `mro` already excludes `created`.
-    let init_subclass = mro.iter().find_map(|&ancestor| {
-        class_own_lookup(ancestor, "__init_subclass__").map(|entry| (ancestor, entry))
-    });
-    // CPython's `type(name, bases, namespace, **kwds)` calls the metaclass
-    // with the keywords first; when the winner has no Python `__new__`, the
-    // keywords belong to `__init_subclass__`. Its default (`object`) refuses
-    // every keyword.
-    if !keywords.is_empty() && !has_new && init_subclass.is_none() {
-        // CPython's typing internals use the private `_root` class keyword to
-        // create their special-form mixins; the native `typing` shim has no
-        // `_Final.__init_subclass__`, so accept that reserved keyword here.
-        if !keywords.iter().all(|(name, _)| name == "_root") {
-            return crate::exc::raise_with_message(
-                crate::exc::TYPE_ERROR,
-                &format!("{name}.__init_subclass__() takes no keyword arguments"),
-            );
-        }
-    }
+    // The hook a subclass inherits is resolved against the final MRO, which
+    // the custom-metaclass `mro()` result may change; see below.
     // A class statement runs the metaclass's `__prepare__` before the body
     // and passes its returned mapping to `__new__`/`__init__`. The compiled
     // body has already evaluated its values, so populate that mapping here
@@ -8288,7 +8720,7 @@ fn create_class(
     // the two paths distinct and prevents EnumType's internal `type(...)`
     // call from recursing through its own prepare hook.
     let namespace = if run_prepare && resolved != NONE {
-        prepare_class_namespace(resolved, &name, &bases, keywords)
+        prepare_class_namespace(resolved, &name, &bases, keywords, metaclass_is_class)
     } else {
         dict_new(Vec::new())
     };
@@ -8351,7 +8783,7 @@ fn create_class(
             name,
             base,
             bases,
-            mro,
+            default_mro,
             resolved,
             methods,
             class_attrs,
@@ -8359,9 +8791,26 @@ fn create_class(
             has_dict,
             definition_order,
         );
+        // `__classcell__` is filled before the MRO is computed, so a custom
+        // metaclass `mro()` can already read `__class__` from the class body
+        // (CPython's `type_new_set_attrs` runs before `PyType_Ready`).
         if let Some(cell) = class_cell {
             cell_set(cell, created);
         }
+        if custom_mro {
+            match call_custom_mro(created) {
+                CustomMro::Ancestors(mro) => set_class_mro(created, mro),
+                CustomMro::Raised => {
+                    crate::heap::release_roots(namespace_root);
+                    return NONE;
+                }
+                CustomMro::Invalid(message) => {
+                    crate::heap::release_roots(namespace_root);
+                    return crate::exc::raise_with_message(crate::exc::TYPE_ERROR, &message);
+                }
+            }
+        }
+        register_framework_class(created);
         // CPython's `type.__new__` makes a class that defines `__eq__` but no
         // `__hash__` unhashable: class creation implicitly stores
         // `__hash__ = None`. The check looks at the class's *own* namespace,
@@ -8434,7 +8883,23 @@ fn create_class(
             }
         }
         // `__init_subclass__` is called with the new class as `cls` and the
-        // class-header keywords, after `__set_name__`.
+        // class-header keywords, after `__set_name__`. CPython evaluates
+        // `super(new_class, new_class).__init_subclass__(**kwds)`, so the
+        // search starts after the new class in its final linearization.
+        let mut init_subclass = class_mro(created).into_iter().skip(1).find_map(|ancestor| {
+            class_own_lookup(ancestor, "__init_subclass__").map(|entry| (ancestor, entry))
+        });
+        if init_subclass.is_none() {
+            // A class written without bases has an empty linearization here,
+            // but CPython still inherits `object.__init_subclass__` (which
+            // rejects class-header keywords); consult the implicit `object`
+            // ancestor directly, as `class_lookup` does.
+            if let Some(object) = cached_object_class() {
+                init_subclass = class_own_lookup(object, "__init_subclass__")
+                    .or_else(|| object_protocol_slot("__init_subclass__"))
+                    .map(|entry| (object, entry));
+            }
+        }
         if let Some((owner, entry)) = init_subclass {
             let _ = call_init_subclass(created, owner, entry, keywords);
             if crate::exc::pending() {
@@ -8662,6 +9127,7 @@ fn prepare_class_namespace(
     name: &str,
     bases: &[i64],
     keywords: &[(String, i64)],
+    metaclass_is_class: bool,
 ) -> i64 {
     if let Some((kind, function)) = class_member(metaclass, "__prepare__") {
         if !function_signature(function).is_empty() && function_full_entry(function) != 0 {
@@ -8678,12 +9144,250 @@ fn prepare_class_namespace(
                 keywords,
             );
             crate::heap::release_roots(root);
-            if !crate::exc::pending() && namespace != NONE {
-                return namespace;
+            if crate::exc::pending() {
+                return NONE;
             }
+            return validate_class_namespace(metaclass, namespace, metaclass_is_class);
         }
     }
     dict_new(Vec::new())
+}
+
+/// Whether `class` is a metaclass that derives from the native `type`.
+///
+/// A normal class never has `type` in its base chain (it is the class's
+/// *metaclass*), so finding the cached native `type` ancestor identifies the
+/// classes CPython routes through `type.__new__`. Any other resolved
+/// metaclass — a plain class (`class Meta(int)`), or a non-class object
+/// (`metaclass=BadMeta()`) — is called directly instead.
+fn is_type_metaclass(class: i64) -> bool {
+    is_native_type_class_exact(class)
+        || class_mro(class).into_iter().any(is_native_type_class_exact)
+}
+
+/// Whether `class` is exactly the cached native `type` class (CPython's
+/// `Py_IS_TYPE(t, &PyType_Type)`), the case that uses the C3 implementation
+/// instead of a metaclass `mro()` override.
+fn is_native_type_class_exact(class: i64) -> bool {
+    is_cached_type_class(class) && class_display_name(class) == Some("type")
+}
+
+/// Result of invoking a metaclass `mro()` override.
+enum CustomMro {
+    /// The linearization with the leading class itself removed, matching
+    /// [`ClassState::mro`]'s ancestor-only representation.
+    Ancestors(Vec<i64>),
+    /// `mro()` raised; the exception stays pending.
+    Raised,
+    /// `mro()` returned something that is not a sequence of classes (or an
+    /// empty one); the message is CPython's `TypeError` text.
+    Invalid(String),
+}
+
+/// Calls the new class's `mro()` override and validates the result.
+fn call_custom_mro(created: i64) -> CustomMro {
+    let result = crate::core::methods::call(created, b"mro".as_ptr(), 3, 0, std::ptr::null());
+    if crate::exc::pending() {
+        return CustomMro::Raised;
+    }
+    let items = as_list(result)
+        .map(|items| items.to_vec())
+        .or_else(|| as_tuple(result).map(|items| items.to_vec()));
+    let Some(items) = items else {
+        return CustomMro::Invalid(format!(
+            "mro() returned a non-class ('{}')",
+            type_name_of(result)
+        ));
+    };
+    if items.is_empty() {
+        return CustomMro::Invalid("type MRO must not be empty".to_string());
+    }
+    let mut ancestors = Vec::with_capacity(items.len());
+    for (index, item) in items.into_iter().enumerate() {
+        if as_class(item).is_none() {
+            return CustomMro::Invalid(format!(
+                "mro() returned a non-class ('{}')",
+                type_name_of(item)
+            ));
+        }
+        // The stored linearization excludes the class itself.
+        if index == 0 && item == created {
+            continue;
+        }
+        ancestors.push(item);
+    }
+    CustomMro::Ancestors(ancestors)
+}
+
+/// Replaces a class's ancestor linearization with a metaclass `mro()` result.
+fn set_class_mro(class: i64, mro: Vec<i64>) {
+    if !is_heap(class) || (class & !TAG_MASK) == 0 {
+        return;
+    }
+    // SAFETY: `class` is a live runtime class reachable from the executing
+    // program, and the runtime thread is the only mutator of its payload.
+    let obj = unsafe { &mut *((class & !TAG_MASK) as *mut HydroObj) };
+    if obj.kind != KIND_CLASS {
+        return;
+    }
+    if let ObjDataMut::Class(state) = obj.data_mut() {
+        state.mro = mro;
+    }
+}
+
+/// Registers a fully built class with the framework subclass registries.
+///
+/// This runs after the linearization is final, because a metaclass `mro()`
+/// override may change which bases the class inherits from.
+fn register_framework_class(class: i64) {
+    if class_mro(class)
+        .iter()
+        .skip(1)
+        .any(|&base| class_method(base, "__unittest_case__").is_some())
+    {
+        crate::modules::unittest::register(class);
+    }
+    if as_class(class).is_some() {
+        crate::modules::pytest::register_class(class);
+    }
+}
+
+/// Calls a non-`type` metaclass with CPython's class-creation protocol.
+///
+/// The `__prepare__` hook (looked up on the object itself, so a non-class
+/// metaclass instance works) produces the namespace, the frozen class body is
+/// published into it in definition order, and the metaclass is called with
+/// `(name, bases, namespace, **kwds)`. Its return value is used as the class
+/// statement's binding even when it is not a class, exactly like CPython.
+#[allow(clippy::too_many_arguments)]
+fn create_class_via_object_metaclass(
+    name: String,
+    bases: Vec<i64>,
+    metaclass: i64,
+    methods: Vec<(String, i64, MethodKind)>,
+    attrs: Vec<(String, i64)>,
+    keywords: &[(String, i64)],
+    metaclass_is_class: bool,
+) -> i64 {
+    let definition_order = class_definition_order(&methods, &attrs);
+    let namespace =
+        prepare_object_namespace(metaclass, &name, &bases, keywords, metaclass_is_class);
+    if crate::exc::pending() {
+        return NONE;
+    }
+    let namespace_root = crate::heap::root_values(&[namespace]);
+    for body_name in &definition_order {
+        let Some(value) = class_body_value(body_name, &methods, &attrs) else {
+            continue;
+        };
+        let key = str_alloc(body_name.clone());
+        crate::container::subscript_set(namespace, key, value);
+        if crate::exc::pending() {
+            crate::heap::release_roots(namespace_root);
+            return NONE;
+        }
+    }
+    let name_value = str_alloc(name);
+    let bases_value = tuple_new(bases);
+    let root = crate::heap::root_values(&[name_value, bases_value]);
+    let arguments = [name_value, bases_value, namespace];
+    let mut pair_args: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
+    for (keyword, item) in keywords {
+        pair_args.push(str_alloc(keyword.clone()));
+        pair_args.push(*item);
+    }
+    let pair_root = crate::heap::root_values(&pair_args);
+    let result = crate::core::builtins::call_kw(
+        metaclass,
+        arguments.len(),
+        arguments.as_ptr(),
+        keywords.len(),
+        pair_args.as_ptr(),
+    );
+    crate::heap::release_roots(pair_root);
+    crate::heap::release_roots(root);
+    crate::heap::release_roots(namespace_root);
+    result
+}
+
+/// Runs `metaclass.__prepare__(name, bases, **kwds)` for a non-`type`
+/// metaclass, whose hook is resolved through ordinary attribute lookup (the
+/// metaclass may be a class not deriving from `type`, or an instance).
+fn prepare_object_namespace(
+    metaclass: i64,
+    name: &str,
+    bases: &[i64],
+    keywords: &[(String, i64)],
+    metaclass_is_class: bool,
+) -> i64 {
+    let prepare = crate::core::methods::getattr(metaclass, b"__prepare__".as_ptr(), 11);
+    if crate::exc::pending() {
+        if crate::exc::pending_tag() == i64::from(crate::exc::ATTRIBUTE_ERROR) {
+            crate::exc::clear();
+            return dict_new(Vec::new());
+        }
+        return NONE;
+    }
+    if prepare == NONE {
+        return dict_new(Vec::new());
+    }
+    let name_value = str_alloc(name.to_string());
+    let bases_value = tuple_new(bases.to_vec());
+    let root = crate::heap::root_values(&[name_value, bases_value]);
+    let arguments = [name_value, bases_value];
+    let mut pair_args: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
+    for (keyword, item) in keywords {
+        pair_args.push(str_alloc(keyword.clone()));
+        pair_args.push(*item);
+    }
+    let pair_root = crate::heap::root_values(&pair_args);
+    let namespace = crate::core::builtins::call_kw(
+        prepare,
+        arguments.len(),
+        arguments.as_ptr(),
+        keywords.len(),
+        pair_args.as_ptr(),
+    );
+    crate::heap::release_roots(pair_root);
+    crate::heap::release_roots(root);
+    if crate::exc::pending() {
+        return NONE;
+    }
+    validate_class_namespace(metaclass, namespace, metaclass_is_class)
+}
+
+/// Rejects a `__prepare__` result that is not a mapping, with CPython's
+/// message (`BadMeta.__prepare__() must return a mapping, not NoneType`).
+fn validate_class_namespace(metaclass: i64, namespace: i64, metaclass_is_class: bool) -> i64 {
+    if is_mapping_namespace(namespace) {
+        return namespace;
+    }
+    let who = if metaclass_is_class {
+        class_display_name(metaclass)
+            .map(str::to_string)
+            .unwrap_or_else(|| "<metaclass>".to_string())
+    } else {
+        "<metaclass>".to_string()
+    };
+    crate::exc::raise_with_message(
+        crate::exc::TYPE_ERROR,
+        &format!(
+            "{who}.__prepare__() must return a mapping, not {}",
+            type_name_of(namespace)
+        ),
+    )
+}
+
+/// Whether `value` can serve as a class-body namespace (`PyMapping_Check`:
+/// a mapping-like object accepts item access).
+fn is_mapping_namespace(value: i64) -> bool {
+    if as_dict(value).is_some() {
+        return true;
+    }
+    let class = type_class(value);
+    is_native_dict_subclass(class)
+        || class_lookup(class, "__getitem__").is_some()
+        || class_lookup(class, "__setitem__").is_some()
 }
 
 /// Calls a metaclass hook method (`__new__`/`__init__`) with `receiver` bound
@@ -8763,20 +9467,6 @@ fn allocate_class(
             has_dict,
         }),
     );
-    // A subclass of the native unittest `TestCase` joins the test registry so
-    // `unittest.main()` can discover and run it.
-    if class_mro(class)
-        .iter()
-        .skip(1)
-        .any(|&base| class_method(base, "__unittest_case__").is_some())
-    {
-        crate::modules::unittest::register(class);
-    }
-    // `Test*` classes with `test*` methods join the pytest registry; the
-    // pytest runner instantiates them and calls each method.
-    if as_class(class).is_some() {
-        crate::modules::pytest::register_class(class);
-    }
     class
 }
 
@@ -9095,8 +9785,24 @@ pub(crate) fn frozenset_from_set(set: i64) -> i64 {
     frozenset_new(items)
 }
 
+/// Allocates a range whose bounds fit `i64`.
+///
+/// Callers constructing a range from arbitrary-precision integers use
+/// [`range_new_bounds`], which picks this fast path or the big payload.
 pub(crate) fn range_new(start: i64, stop: i64, step: i64) -> i64 {
     alloc(KIND_RANGE, ObjData::Range { start, stop, step })
+}
+
+/// Allocates a range from exact bounds, choosing the `i64` payload when they
+/// fit and the arbitrary-precision payload otherwise.
+pub(crate) fn range_new_bounds(bounds: RangeBounds) -> i64 {
+    match bounds {
+        RangeBounds::Small { start, stop, step } => range_new(start, stop, step),
+        RangeBounds::Big { start, stop, step } => alloc(
+            KIND_RANGE,
+            ObjData::BigRange(Box::new(BigRangeData { start, stop, step })),
+        ),
+    }
 }
 
 pub(crate) fn iter_new(target: i64) -> i64 {
@@ -11111,13 +11817,19 @@ pub(crate) fn range_length_u128(start: i64, stop: i64, step: i64) -> u128 {
     length as u128
 }
 
-/// Number of values in `range(start, stop, step)`, saturating at `i64::MAX`.
+/// Number of values in `range(start, stop, step)` as `Py_ssize_t`.
 ///
-/// This is the historical length view used where Python's `__len__` protocol
-/// cannot represent the value either; see [`range_length_u128`] for the exact
-/// count.
-pub(crate) fn range_len(start: i64, stop: i64, step: i64) -> i64 {
-    i64::try_from(range_length_u128(start, stop, step)).unwrap_or(i64::MAX)
+/// `len(range(...))` converts the exact length with `PyLong_AsSsize_t`, so a
+/// range longer than `sys.maxsize` raises even though its members, slices and
+/// iteration stay usable: `None` is that overflow. `i64` bounds alone can
+/// produce a length of up to `2^64 - 1` (`range(i64::MIN, i64::MAX)`).
+pub(crate) fn range_length_i64(bounds: &RangeBounds) -> Option<i64> {
+    match bounds {
+        RangeBounds::Small { start, stop, step } => {
+            i64::try_from(range_length_u128(*start, *stop, *step)).ok()
+        }
+        RangeBounds::Big { .. } => i64::try_from(bounds.length()).ok(),
+    }
 }
 
 /// Whether `v` is an exact `int`, including `bool`.
@@ -11127,7 +11839,9 @@ pub(crate) fn range_len(start: i64, stop: i64, step: i64) -> i64 {
 /// `int` subclass instance, `test.support.ALWAYS_EQ`) is compared
 /// element-wise so its own `__eq__` decides.
 pub(crate) fn is_exact_integer(v: i64) -> bool {
-    is_int(v) || v == TRUE || v == FALSE
+    // A `BigInt` is still an exact `PyLong`; only floats, `int` subclass
+    // instances and arbitrary objects take the element-wise search path.
+    is_int(v) || as_bigint(v).is_some() || v == TRUE || v == FALSE
 }
 
 /// The `index`-th value of `range(start, stop, step)`, or `None` when the
@@ -11148,6 +11862,36 @@ pub(crate) fn range_item(start: i64, stop: i64, step: i64, index: usize) -> Opti
     } else {
         None
     }
+}
+
+/// Upper bound for a lazy walk over a range, as a `u128` position counter.
+///
+/// A range can be longer than `u128::MAX` (`range(2**1000)`), so the count
+/// saturates: a walk that reaches `u128::MAX` has long passed any reachable
+/// position. Element-wise searches (`count`/`index`/`__contains__` for
+/// non-integers) use this together with [`range_member_at`].
+pub(crate) fn range_walk_len(bounds: &RangeBounds) -> u128 {
+    if let Some((start, stop, step)) = bounds.small() {
+        return range_length_u128(start, stop, step);
+    }
+    u128::try_from(bounds.length()).unwrap_or(u128::MAX)
+}
+
+/// The member at `position` as a tagged value, or `None` past the end.
+///
+/// Lazily computed so a huge range never materialises: the `i64` fast path
+/// keeps [`range_item`], the big payload evaluates `start + position * step`
+/// exactly and promotes the result.
+pub(crate) fn range_member_at(bounds: &RangeBounds, position: u128) -> Option<i64> {
+    if let Some((start, stop, step)) = bounds.small() {
+        let index = usize::try_from(position).ok()?;
+        return range_item(start, stop, step, index).map(crate::ops::int_result);
+    }
+    let position = BigInt::from(position);
+    if position >= bounds.length() {
+        return None;
+    }
+    Some(bigint_new(bounds.item(&position)))
 }
 
 /// `repr()` of a range, matching Python (`range(0, 5)` for step 1).
@@ -11942,18 +12686,41 @@ extern "C" fn property_new_entry(argv: *const i64) -> i64 {
 }
 
 /// `property.__init__(self, fget=None, fset=None, fdel=None, doc=None)` of a
-/// `property` subclass instance: stores the descriptor payload (and the
-/// explicit doc string) on the existing instance.
+/// `property` subclass instance: stores the descriptor payload (with
+/// CPython's docstring rules) on the existing instance.
+///
+/// A `__slots__`-only subclass that does not declare `__doc__` cannot store
+/// the docstring: an explicit one is silently dropped (CPython's `SetAttr`
+/// fails and the non-`getter_doc` error is cleared), while a docstring copied
+/// from the getter raises the `AttributeError` the tests rely on.
 extern "C" fn property_init_entry(argv: *const i64) -> i64 {
     let slots = unsafe { std::slice::from_raw_parts(argv, 5) };
     let (this, fget, fset, fdel, doc) = (slots[0], slots[1], slots[2], slots[3], slots[4]);
-    let payload = property_new(fget, fset, fdel);
-    let roots = crate::heap::root_values(&[payload, doc]);
-    if doc != NONE {
-        if let Some(state) = as_descriptor(payload) {
-            state.set_attr(payload, "__doc__".to_string(), doc);
+    let class = instance_class_value(this).unwrap_or(NONE);
+    let payload = if class_can_assign_doc(class) {
+        property_new_with_doc(fget, fset, fdel, doc)
+    } else {
+        // Probe the getter's docstring the same way `property_init` does
+        // before the failing attribute store.
+        let probe = property_new_with_doc(fget, fset, fdel, NONE);
+        if let Some(state) = as_descriptor(probe) {
+            if state.has_getter_doc() {
+                return crate::exc::raise_with_message(
+                    crate::exc::ATTRIBUTE_ERROR,
+                    &format!(
+                        "'{}' object attribute '__doc__' is read-only",
+                        class_display_name(class).unwrap_or("property")
+                    ),
+                );
+            }
         }
+        // Explicit docstrings are dropped; the effective doc stays `None`.
+        property_descriptor_raw(fget, fset, fdel, NONE, false)
+    };
+    if crate::exc::pending() {
+        return NONE;
     }
+    let roots = crate::heap::root_values(&[payload, this]);
     set_property_payload(this, payload);
     crate::heap::release_roots(roots);
     NONE
@@ -12831,8 +13598,15 @@ pub(crate) fn type_class(v: i64) -> i64 {
     // A `functools.partial` value is stored as a function value, but it is an
     // instance of `functools.partial`, not of `function`.
     if let Some(function) = as_function(v) {
-        if matches!(&function.body, FunctionBody::Partial { .. }) {
-            return partial_class();
+        match &function.body {
+            FunctionBody::Partial { .. } => return partial_class(),
+            // A bound method is CPython's `method` object, not a function:
+            // `type(obj.method) is types.MethodType`. `copy.deepcopy` keys its
+            // method handler on that class, so the identity must hold.
+            FunctionBody::BoundMethod { .. } => {
+                return crate::modules::types::method_type_class();
+            }
+            _ => {}
         }
     }
     let name = type_name_of(v);
@@ -12906,7 +13680,7 @@ pub(crate) fn truthy(v: i64) -> bool {
             Some(ObjDataRef::Tuple(items)) => !items.is_empty(),
             Some(ObjDataRef::Set(items)) => !items.is_empty(),
             Some(ObjDataRef::Bytes(bytes)) => !bytes.is_empty(),
-            Some(ObjDataRef::Range { start, stop, step }) => range_len(start, stop, step) > 0,
+            Some(ObjDataRef::Range { data }) => !data.bounds().is_empty(),
             Some(ObjDataRef::Function(_)) => true,
             // Templates and interpolations are always truthy objects.
             Some(ObjDataRef::Template(_)) | Some(ObjDataRef::Interpolation(_)) => true,
@@ -13294,10 +14068,7 @@ pub(crate) fn to_string(v: i64) -> String {
                     format!("<re.Match object; pattern={}>", quote_str(&state.pattern))
                 }
                 ObjDataRef::Socket(state) => state.render(),
-                ObjDataRef::Class(state) => format!(
-                    "<class '{}'>",
-                    class_display_name(v).unwrap_or(state.name.as_str())
-                ),
+                ObjDataRef::Class(_) => format!("<class '{}'>", class_repr_name(v)),
                 ObjDataRef::Instance(state) => {
                     let class = state.class;
                     if let Some(payload) = scalar_payload(v) {
@@ -13574,8 +14345,8 @@ fn repr_depth(v: i64) -> String {
     if let Some(state) = as_descriptor(v) {
         return descriptor_repr(state);
     }
-    if let Some((start, stop, step)) = as_range(v) {
-        return range_repr(start, stop, step);
+    if let Some(bounds) = range_bounds(v) {
+        return bounds.repr();
     }
     if let Some(state) = as_path(v) {
         // Like CPython: `repr(Path("a"))` is `PosixPath('a')` (the concrete
@@ -13587,11 +14358,8 @@ fn repr_depth(v: i64) -> String {
         };
         return format!("{class}({})", quote_str(state.path()));
     }
-    if let Some(state) = as_class(v) {
-        return format!(
-            "<class '{}'>",
-            class_display_name(v).unwrap_or(state.name.as_str())
-        );
+    if let Some(_state) = as_class(v) {
+        return format!("<class '{}'>", class_repr_name(v));
     }
     if let Some(state) = as_module(v) {
         return format!("<module '{}'>", state.name);

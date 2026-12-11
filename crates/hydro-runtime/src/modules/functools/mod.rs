@@ -2488,7 +2488,11 @@ pub(crate) fn total_ordering(class: i64) -> i64 {
     }
     let mut defined: Vec<&'static str> = Vec::with_capacity(ORDERING_ROOTS.len());
     for op in ORDERING_ROOTS {
-        if value::class_lookup(class, op).is_some() {
+        // CPython compares the class attribute with `object`'s: the inherited
+        // default slots do not count as "defined", or every class would look
+        // fully ordered and no derived method would be installed.
+        if value::class_lookup_owner(class, op).is_some_and(|owner| !value::is_object_class(owner))
+        {
             defined.push(op);
         }
     }

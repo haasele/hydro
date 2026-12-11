@@ -105,6 +105,13 @@ pub struct RootRange {
 pub struct PublishedRoots {
     frames: Vec<RootFrame>,
     ranges: Vec<RootRange>,
+    /// Tagged handles of the fibers executing on the owning thread when the
+    /// set was captured (see [`crate::fiber::running_fiber_roots`]).
+    ///
+    /// A running fiber is reached only through raw pointers and native
+    /// locals; its handle is not a slot anywhere, so it travels with the root
+    /// set instead of being discovered by scanning memory.
+    handles: Vec<i64>,
 }
 
 // SAFETY: a snapshot contains descriptors — raw addresses of shadow slots
@@ -438,12 +445,14 @@ pub fn scope_pop(token: usize) {
 /// thread. Allocates only Rust vectors; takes no Hydro heap lock and no fiber
 /// lock, and is safe while the thread is parked.
 pub fn publish_current() {
-    let (frames, ranges) = ROOTS.with(|cell| {
-        let roots = cell.borrow();
-        (roots.frames.clone(), roots.ranges.clone())
+    let mut published = with_active(|roots| PublishedRoots {
+        frames: roots.frames.clone(),
+        ranges: roots.ranges.clone(),
+        handles: Vec::new(),
     });
+    append_running_fiber_roots(&mut published);
     let token = current_thread_token();
-    lock_published().insert(token, PublishedRoots { frames, ranges });
+    lock_published().insert(token, published);
 }
 
 /// Returns a consistent copy of every published root set, keyed by thread
@@ -470,10 +479,38 @@ pub fn snapshot_thread(token: u64) -> Option<PublishedRoots> {
 /// Used by the local-heap collector, which runs on the mutator thread and
 /// therefore needs no publication.
 pub fn snapshot_current() -> PublishedRoots {
-    with_active(|roots| PublishedRoots {
+    let mut snapshot = with_active(|roots| PublishedRoots {
         frames: roots.frames.clone(),
         ranges: roots.ranges.clone(),
-    })
+        handles: Vec::new(),
+    });
+    append_running_fiber_roots(&mut snapshot);
+    snapshot
+}
+
+/// Appends the root sets a running fiber chain parked on the resumer side,
+/// plus the tagged handles of those fibers.
+///
+/// While a fiber runs, its resumer's precise frames/ranges are inactive but
+/// live, and the fiber object itself is normally reachable *only* from them
+/// (the resumer's frame holds the generator it is driving): a cycle the
+/// collector cannot enter from the fiber's own root set. Marking both keeps
+/// the fiber's cell — and the native stack it is executing on — alive for the
+/// whole resume, including under strict precise scanning.
+fn append_running_fiber_roots(published: &mut PublishedRoots) {
+    let (sets, handles) = crate::fiber::running_fiber_roots();
+    for set in sets {
+        // SAFETY: `running_fiber_roots` returns the resumer root sets of the
+        // fibers executing on this thread right now. Each set lives in the
+        // suspended resumer context (an outer fiber's `saved_roots` or this
+        // thread's `ROOTS`) and stays valid until the innermost resume
+        // returns, which cannot happen while the collector runs on this
+        // thread or while the thread stays parked.
+        let set: &SavedRoots = unsafe { &*set };
+        published.frames.extend_from_slice(&set.frames);
+        published.ranges.extend_from_slice(&set.ranges);
+    }
+    published.handles.extend_from_slice(&handles);
 }
 
 /// Drops this thread's active roots and its published snapshot.
@@ -574,14 +611,23 @@ impl PublishedRoots {
         &self.ranges
     }
 
+    /// Tagged handles of the fibers that were executing on the owning thread
+    /// when the set was captured.
+    pub fn handles(&self) -> &[i64] {
+        &self.handles
+    }
+
     /// Whether the owning thread has no roots at all.
     pub fn is_empty(&self) -> bool {
-        self.frames.is_empty() && self.ranges.is_empty()
+        self.frames.is_empty() && self.ranges.is_empty() && self.handles.is_empty()
     }
 
     /// Marks all live values through `mark`; see [`mark_precise`].
-    pub fn mark(&self, mark: impl FnMut(i64)) {
-        mark_precise(&self.frames, &self.ranges, mark);
+    pub fn mark(&self, mut mark: impl FnMut(i64)) {
+        mark_precise(&self.frames, &self.ranges, &mut mark);
+        for &handle in &self.handles {
+            mark(handle);
+        }
     }
 }
 

@@ -21,6 +21,8 @@
 //! CPython's lazy `itertools`/`filter`/`map`/`zip` objects do, and it is the
 //! difference between `islice(count(), 3)` terminating and hanging.
 
+use num_bigint::BigInt;
+
 use crate::exc::{self, TYPE_ERROR};
 use crate::value;
 
@@ -187,7 +189,7 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
         || value::as_tuple(obj).is_some()
         || value::as_set(obj).is_some()
         || value::as_namespace(obj).is_some()
-        || value::as_range(obj).is_some()
+        || value::range_bounds(obj).is_some()
         || value::as_file(obj).is_some()
         || value::as_csv_reader(obj).is_some()
         || generator
@@ -270,6 +272,15 @@ const TRACK_PRODUCT: usize = 19;
 /// `range_item(len - 1 - index)` per step. Nothing is materialised, so a range
 /// with billions of members starts instantly.
 pub(crate) const TRACK_RANGE_REVERSED: usize = 20;
+/// `reversed(sequence)`: a bounded lazy backwards walk over an object that
+/// implements the sequence protocol.
+///
+/// CPython's `reversed` falls back to `PySequence_Check` + `PySequence_Size`
+/// and then serves `seq[len - 1 - index]` per step; this kind keeps the
+/// sequence and its length in the state list so the walk is lazy and stops
+/// exactly at `len` members, instead of iterating a `__getitem__` that never
+/// raises `IndexError`.
+pub(crate) const TRACK_REVERSED_SEQUENCE: usize = 21;
 
 /// One step of a native lazy iterator.
 enum Step {
@@ -417,6 +428,20 @@ pub(crate) fn iter_new_reversed_list(target: i64) -> i64 {
     iter_new_tracked(target, TRACK_LIST_REVERSED)
 }
 
+/// `reversed(sequence)` for an object that only implements the sequence
+/// protocol (`__len__` + `__getitem__`).
+///
+/// `length` is the value `reversed` read from `__len__` when the iterator was
+/// created; the walk serves positions `length - 1 .. 0` and never calls
+/// `__getitem__` past them, so a sequence whose `__getitem__` never fails
+/// cannot loop forever.
+pub(crate) fn iter_new_reversed_sequence(sequence: i64, length: i64) -> i64 {
+    new_native_iterator(
+        TRACK_REVERSED_SEQUENCE,
+        vec![sequence, crate::ops::int_result(length)],
+    )
+}
+
 /// `reversed(range(...))`: a lazy backwards walk.
 ///
 /// The source range lives in the iterator's state list (so the collector
@@ -437,6 +462,121 @@ pub(crate) fn reversed_range_source(iter: i64) -> Option<i64> {
         return None;
     }
     Some(state_slot(state.target, 0))
+}
+
+/// `iterator.__reduce__()` for every runtime iterator kind, following the
+/// CPython reducer of the underlying C iterator type.
+///
+/// The exhausted state matters: CPython drops the sequence reference once a
+/// sequence iterator runs past its end, and the reduced state then names an
+/// empty sequence instead of the original container (bpo-101765). Range
+/// iterators reduce to a fresh `range` from the current position with a
+/// `None` index, and a reversed list iterator reduces through the canonical
+/// `reversed` builtin.
+pub(crate) fn reduce_value(obj: i64) -> i64 {
+    let Some(state) = value::as_iter(obj) else {
+        return exc::raise_with_message(TYPE_ERROR, "object is not an iterator");
+    };
+    let target = state.target;
+    let index = state.index;
+    let exhausted = state.exhausted;
+    let from_callable = state.from_callable;
+    let mutation_kind = state.mutation_kind;
+    let iter_fn = value::builtin_function_new(hydro_ir::Builtin::Iter);
+
+    if from_callable {
+        // `calliter_reduce`: `(iter, (callable, sentinel))` until the sentinel
+        // (or a `StopIteration`) retires the callable pair.
+        if exhausted {
+            return reduce_pair(iter_fn, vec![value::tuple_new(Vec::new())], None);
+        }
+        let args = value::as_tuple(target)
+            .map(|items| items.to_vec())
+            .unwrap_or_default();
+        return reduce_pair(iter_fn, args, None);
+    }
+    if mutation_kind == TRACK_RANGE_REVERSED {
+        if let Some(bounds) = value::range_bounds(state_slot(target, 0)) {
+            let reversed = reversed_bounds(&bounds);
+            return reduce_range(iter_fn, &reversed, index);
+        }
+    }
+    if let Some(bounds) = value::range_bounds(target) {
+        return reduce_range(iter_fn, &bounds, index);
+    }
+    if mutation_kind == TRACK_LIST_REVERSED {
+        let reversed_fn = value::builtin_function_new(hydro_ir::Builtin::Reversed);
+        if exhausted {
+            return reduce_pair(reversed_fn, vec![value::list_new(Vec::new())], None);
+        }
+        return reduce_pair(reversed_fn, vec![target], Some(index));
+    }
+    if exhausted {
+        // The sequence iterator's `it_seq` is gone. A list names an empty
+        // list, a string an empty string, every other kind the empty tuple
+        // (CPython's `iter(())`).
+        let empty = if value::as_list(target).is_some() {
+            value::list_new(Vec::new())
+        } else if value::as_str(target).is_some() {
+            value::str_alloc(String::new())
+        } else {
+            value::tuple_new(Vec::new())
+        };
+        return reduce_pair(iter_fn, vec![empty], None);
+    }
+    // `(iter, (target,), index)`; `iter(target)` rebuilds the iterator and
+    // `__setstate__` restores the position.
+    reduce_pair(iter_fn, vec![target], Some(index))
+}
+
+/// The range CPython's `reversed(range)` iterator walks:
+/// `range(start + (len-1)*step, start - step, -step)`.
+fn reversed_bounds(bounds: &value::RangeBounds) -> value::RangeBounds {
+    let length = bounds.length();
+    let step = bounds.step();
+    let start = bounds.start() + (&length - BigInt::from(1)) * &step;
+    let stop = bounds.start() - &step;
+    value::RangeBounds::new(start, stop, -step)
+}
+
+/// `rangeiter_reduce`/`longrangeiter_reduce`: `(iter, (range,), None)` where
+/// the range starts at the iterator's current member and has one member per
+/// remaining step.
+fn reduce_range(iter_fn: i64, bounds: &value::RangeBounds, index: u128) -> i64 {
+    let length = bounds.length();
+    let index = BigInt::from(index).min(length.clone());
+    let step = bounds.step();
+    let current = bounds.start() + &index * &step;
+    let remaining = &length - &index;
+    let stop = &current + remaining * &step;
+    let range = value::range_new_bounds(value::RangeBounds::new(current, stop, step));
+    let roots = crate::heap::root_values(&[range]);
+    let result = reduce_pair(iter_fn, vec![range], None);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// Builds `(callee, args)` or `(callee, args, index)` while keeping every
+/// freshly built element visible to the collector.
+fn reduce_pair(callee: i64, args: Vec<i64>, index: Option<u128>) -> i64 {
+    let index_value = index.map(|index| match i64::try_from(index) {
+        Ok(index) => crate::ops::int_result(index),
+        Err(_) => value::bigint_new(BigInt::from(index)),
+    });
+    let index_roots = index_value.map(|index| crate::heap::root_values(&[index]));
+    let args_roots = crate::heap::root_values(&args);
+    let arg_tuple = value::tuple_new(args);
+    let tuple_roots = crate::heap::root_values(&[arg_tuple]);
+    let result = match index_value {
+        Some(index) => value::tuple_new(vec![callee, arg_tuple, index]),
+        None => value::tuple_new(vec![callee, arg_tuple]),
+    };
+    crate::heap::release_roots(tuple_roots);
+    crate::heap::release_roots(args_roots);
+    if let Some(roots) = index_roots {
+        crate::heap::release_roots(roots);
+    }
+    result
 }
 
 /// Iterator over a deque; `reversed` walks it backwards. The target is the
@@ -495,16 +635,37 @@ pub(crate) fn length_hint(iter: i64) -> Option<usize> {
             return None;
         }
         let len = value::as_integer(len).unwrap_or(0).max(0) as usize;
-        return Some(len.saturating_sub(state.index));
+        let index = usize::try_from(state.index).unwrap_or(usize::MAX);
+        return Some(len.saturating_sub(index));
     }
     // A reversed range iterator reports the exact number of members it has
     // left; the count may exceed `i64::MAX` for `range(i64::MIN, i64::MAX)`,
     // and the caller turns it into a (heap) integer.
     if state.mutation_kind == TRACK_RANGE_REVERSED {
-        let (start, stop, step) = value::as_range(state_slot(state.target, 0))?;
-        let length = value::range_length_u128(start, stop, step);
-        let remaining = length.saturating_sub(state.index as u128);
+        let bounds = value::range_bounds(state_slot(state.target, 0))?;
+        let length = value::range_walk_len(&bounds);
+        let remaining = length.saturating_sub(state.index);
         return Some(usize::try_from(remaining).unwrap_or(usize::MAX));
+    }
+    // `reversed(sequence)` mirrors CPython's `reversed_len`: it asks the
+    // sequence for its length again, so a failing `__len__` surfaces from
+    // `__length_hint__` instead of being hidden.
+    if state.mutation_kind == TRACK_REVERSED_SEQUENCE {
+        let total = value::as_integer(state_slot(state.target, 1)).unwrap_or(0) as u128;
+        if state.index >= total {
+            return Some(0);
+        }
+        let length = crate::core::builtins::len(state_slot(state.target, 0));
+        if exc::pending() {
+            return None;
+        }
+        let seqsize = usize::try_from(value::as_integer(length)?).unwrap_or(usize::MAX);
+        let position = state.index + 1;
+        return Some(if (seqsize as u128) < position {
+            0
+        } else {
+            position as usize
+        });
     }
     // Every other lazy combinator has no length hint.
     if state.mutation_kind > TRACK_SEQUENCE {
@@ -522,10 +683,12 @@ pub(crate) fn length_hint(iter: i64) -> Option<usize> {
         let live = crate::modules::collections::deque_iter_data(state.target)
             .and_then(value::as_list)
             .map_or(0, |items| items.len());
-        return Some(live.saturating_sub(state.index));
+        let index = usize::try_from(state.index).unwrap_or(usize::MAX);
+        return Some(live.saturating_sub(index));
     }
     if state.mutation_kind == TRACK_LIST_REVERSED {
-        let remaining = state.expected_len.saturating_sub(state.index);
+        let index = usize::try_from(state.index).unwrap_or(usize::MAX);
+        let remaining = state.expected_len.saturating_sub(index);
         let live = value::as_list(state.target).map_or(0, |items| items.len());
         return Some(if live < remaining { 0 } else { remaining });
     }
@@ -550,14 +713,16 @@ pub(crate) fn length_hint(iter: i64) -> Option<usize> {
         items.len()
     } else if let Some(pairs) = value::as_namespace(target) {
         pairs.len()
-    } else if let Some((start, stop, step)) = value::as_range(target) {
-        // Forward range iterators report the exact remaining count, which may
-        // exceed `i64::MAX` for `range(i64::MIN, i64::MAX)`.
-        usize::try_from(value::range_length_u128(start, stop, step)).unwrap_or(usize::MAX)
+    } else if let Some(bounds) = value::range_bounds(target) {
+        // Forward range iterators report the remaining count exactly; it may
+        // exceed `i64::MAX` for `range(i64::MIN, i64::MAX)` and is unbounded
+        // for a big range.
+        usize::try_from(value::range_walk_len(&bounds)).unwrap_or(usize::MAX)
     } else {
         return None;
     };
-    Some(len.saturating_sub(state.index))
+    let index = usize::try_from(state.index).unwrap_or(usize::MAX);
+    Some(len.saturating_sub(index))
 }
 
 /// `iter(callable, sentinel)`: an iterator that calls `callable()` on every
@@ -792,39 +957,42 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     }
     // Read from the target before updating the index so a failed step never
     // advances the iterator. Files and CSV readers keep their own cursor in
-    // the target; that cursor advances with each yielded line/row.
+    // the target; that cursor advances with each yielded line/row. A position
+    // beyond `usize` can only belong to a range iterator, which has its own
+    // exact path below.
+    let index = usize::try_from(state.index).unwrap_or(usize::MAX);
     let next = if state.mutation_kind == TRACK_DEQUE {
         crate::modules::collections::deque_iter_data(target)
             .and_then(value::as_list)
-            .and_then(|items| items.get(state.index).copied())
+            .and_then(|items| items.get(index).copied())
     } else if state.mutation_kind == TRACK_DEQUE_REVERSED {
         crate::modules::collections::deque_iter_data(target)
             .and_then(value::as_list)
             .and_then(|items| {
                 items
                     .len()
-                    .checked_sub(state.index + 1)
+                    .checked_sub(index.saturating_add(1))
                     .and_then(|position| items.get(position))
                     .copied()
             })
     } else if state.mutation_kind == TRACK_LIST_REVERSED {
         state
             .expected_len
-            .checked_sub(state.index + 1)
+            .checked_sub(index.saturating_add(1))
             .and_then(|position| value::as_list(target).and_then(|items| items.get(position)))
             .copied()
     } else if let Some(items) = value::as_list(target) {
-        items.get(state.index).copied()
+        items.get(index).copied()
     } else if let Some(s) = value::as_str(target) {
         s.chars()
-            .nth(state.index)
+            .nth(index)
             .map(|ch| value::str_alloc(ch.to_string()))
     } else if let Some(view) = value::as_memoryview(target) {
         if view.released {
             exc::raise_with_message(exc::VALUE_ERROR, value::MEMORYVIEW_RELEASED);
             return 0;
         }
-        match value::memoryview_get(view, state.index) {
+        match value::memoryview_get(view, index) {
             Ok(item) => Some(item),
             Err(value::MEMORYVIEW_OUT_OF_RANGE) => None,
             Err(message) => {
@@ -836,7 +1004,7 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
         let pairs: Vec<(i64, i64)> = value::as_dict(view.dict)
             .map(|pairs| pairs.to_vec())
             .unwrap_or_default();
-        match pairs.get(state.index) {
+        match pairs.get(index) {
             Some(&(key, value)) => match view.kind {
                 value::DictViewKind::Keys => Some(key),
                 value::DictViewKind::Values => Some(value),
@@ -849,26 +1017,30 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
         // Iterating bytes yields each byte as an integer in `0..=255`
         // (a `bytearray` is accepted through the same bytes-like accessor).
         bytes
-            .get(state.index)
+            .get(index)
             .map(|byte| crate::ops::int_result(*byte as i64))
     } else if let Some(pairs) = value::as_namespace(target) {
         // A native namespace iterates its attribute names (its `__dict__`
         // keys), like `vars(namespace)`.
         pairs
-            .get(state.index)
+            .get(index)
             .map(|(name, _)| value::str_alloc(name.clone()))
     } else if let Some(pairs) = value::as_dict(target) {
-        pairs.get(state.index).map(|(key, _)| *key)
+        pairs.get(index).map(|(key, _)| *key)
     } else if let Some((pairs, _)) = value::as_defaultdict(target) {
-        pairs.get(state.index).map(|(key, _)| *key)
+        pairs.get(index).map(|(key, _)| *key)
     } else if let Some(items) = value::as_tuple(target) {
-        items.get(state.index).copied()
+        items.get(index).copied()
     } else if let Some(items) = value::as_set(target) {
-        items.get(state.index).copied()
+        items.get(index).copied()
     } else if let Some((start, stop, step)) = value::as_range(target) {
         // A member may lie outside the tagged-integer range (`i64` bounds are
         // stored exactly), so promote it instead of ending the iteration.
-        value::range_item(start, stop, step, state.index).map(crate::ops::int_result)
+        value::range_item(start, stop, step, index).map(crate::ops::int_result)
+    } else if let Some(bounds) = value::range_bounds(target) {
+        // Arbitrary-precision bounds: the position may exceed `usize`, so the
+        // member is evaluated exactly (a big range can also be very long).
+        value::range_member_at(&bounds, state.index)
     } else if let Some(file) = value::as_file(target) {
         // `for line in f` yields each line including its trailing newline:
         // `bytes` for a binary file, `str` for a text file.
@@ -1306,7 +1478,7 @@ pub(crate) fn restore(
     let roots = crate::heap::root_values(&[target]);
     let iterator = value::iter_new(target);
     if let Some(state) = value::iter_state_mut(iterator) {
-        state.index = index;
+        state.index = index as u128;
         state.from_callable = from_callable;
         state.exhausted = exhausted;
         state.mutation_kind = mutation_kind;
@@ -1342,6 +1514,7 @@ fn native_next(iter: i64, kind: usize, target: i64, exhausted: bool, out: *mut i
         TRACK_PAIRWISE => pairwise_step(target),
         TRACK_PRODUCT => product_step(target),
         TRACK_RANGE_REVERSED => reversed_range_step(iter, target),
+        TRACK_REVERSED_SEQUENCE => reversed_sequence_step(iter, target),
         _ => {
             exc::raise_with_message(TYPE_ERROR, "'iterator' object is not an iterator");
             return 0;
@@ -1402,28 +1575,74 @@ fn sequence_step(iter: i64, sequence: i64) -> Step {
 /// The state list holds the source range in slot 0; the iterator's `index`
 /// counts the members already produced. The position of the next member is
 /// `length - 1 - index`, computed from the exact length so a range with more
-/// than `i64::MAX` members still walks correctly.
+/// than `i64::MAX` members still walks correctly. A big range (length above
+/// `u128`, or bounds beyond `i64`) re-evaluates the position exactly.
 fn reversed_range_step(iter: i64, state: i64) -> Step {
-    let Some((start, stop, step)) = value::as_range(state_slot(state, 0)) else {
+    let Some(bounds) = value::range_bounds(state_slot(state, 0)) else {
         exc::raise_with_message(TYPE_ERROR, "'iterator' object is not an iterator");
         return Step::Failed;
     };
-    let length = value::range_length_u128(start, stop, step);
-    let index = value::as_iter(iter).map_or(0, |state| state.index) as u128;
+    let length = value::range_walk_len(&bounds);
+    let index = value::as_iter(iter).map_or(0, |state| state.index);
     if index >= length {
         return Step::Exhausted;
     }
-    // `index < length`, so the count of members still to produce fits the
-    // remaining length; on the supported 64-bit targets every position fits
-    // `usize` because `length <= 2^64 - 1`.
-    let Ok(position) = usize::try_from(length - 1 - index) else {
-        exc::raise_with_message(exc::OVERFLOW_ERROR, "iter index too large");
-        return Step::Failed;
-    };
-    match value::range_item(start, stop, step, position) {
-        Some(item) => Step::Item(crate::ops::int_result(item)),
-        None => Step::Exhausted,
+    match bounds.small() {
+        Some((start, stop, step)) => {
+            // `index < length`, so the remaining count fits `usize` because
+            // `length <= 2^64 - 1` there.
+            let Ok(position) = usize::try_from(length - 1 - index) else {
+                exc::raise_with_message(exc::OVERFLOW_ERROR, "iter index too large");
+                return Step::Failed;
+            };
+            match value::range_item(start, stop, step, position) {
+                Some(item) => Step::Item(crate::ops::int_result(item)),
+                None => Step::Exhausted,
+            }
+        }
+        None => {
+            let position = bounds.length() - BigInt::from(1) - BigInt::from(index);
+            Step::Item(value::bigint_new(bounds.item(&position)))
+        }
     }
+}
+
+/// One step of `reversed(sequence)` over the sequence protocol.
+///
+/// The state list holds the sequence in slot 0 and the length read at creation
+/// in slot 1; the iterator's `index` counts the members already produced. The
+/// position is `length - 1 - index`, and `__getitem__` is called with it
+/// directly (CPython's `PySequence_GetItem`); `IndexError`/`StopIteration`
+/// end the walk like `reversed_next` clearing them.
+fn reversed_sequence_step(iter: i64, state: i64) -> Step {
+    let sequence = state_slot(state, 0);
+    let total = value::as_integer(state_slot(state, 1)).unwrap_or(0).max(0);
+    let index = value::as_iter(iter).map_or(0, |iter| iter.index);
+    let Some(position) = (total as u128).checked_sub(index + 1) else {
+        return Step::Exhausted;
+    };
+    let Ok(position) = i64::try_from(position) else {
+        return Step::Exhausted;
+    };
+    let argument = crate::ops::int_result(position);
+    let roots = crate::heap::root_values(&[argument]);
+    let result = crate::core::methods::call(
+        sequence,
+        b"__getitem__".as_ptr(),
+        11,
+        1,
+        &argument as *const i64,
+    );
+    crate::heap::release_roots(roots);
+    if exc::pending() {
+        let tag = exc::pending_tag();
+        if tag == i64::from(exc::INDEX_ERROR) || tag == i64::from(exc::STOP_ITERATION) {
+            exc::clear();
+            return Step::Exhausted;
+        }
+        return Step::Failed;
+    }
+    Step::Item(result)
 }
 
 /// Shared body of the lazy combinators' state slots.
@@ -1780,6 +1999,35 @@ fn batched_step(state: i64) -> Step {
 /// One `chain` step. `from_iterable` selects the iterator-of-iterables form
 /// (state `[outer, current]`) over the variadic form (state `[args, index,
 /// current]`).
+/// Whether `iterable` is a builtin container that yields no elements.
+///
+/// `chain`/`chain.from_iterable` use this to skip empty sources without
+/// allocating an iterator for each of them.
+fn is_empty_iterable(iterable: i64) -> bool {
+    if let Some(items) = value::as_list(iterable) {
+        return items.is_empty();
+    }
+    if let Some(items) = value::as_tuple(iterable) {
+        return items.is_empty();
+    }
+    if let Some(text) = value::as_str(iterable) {
+        return text.is_empty();
+    }
+    if let Some(bytes) = value::as_bytes(iterable) {
+        return bytes.is_empty();
+    }
+    if let Some(view) = value::as_memoryview(iterable) {
+        return view.is_empty();
+    }
+    if let Some((start, stop, step)) = value::as_range(iterable) {
+        return value::range_length_u128(start, stop, step) == 0;
+    }
+    if let Some(bounds) = value::range_bounds(iterable) {
+        return bounds.is_empty();
+    }
+    false
+}
+
 fn chain_step(state: i64, from_iterable: bool) -> Step {
     loop {
         let current = if from_iterable {
@@ -1812,6 +2060,12 @@ fn chain_step(state: i64, from_iterable: bool) -> Step {
                 state_set(state, 1, crate::ops::int_result((index as i64) + 1));
                 iterable
             };
+            // A builtin container with no elements yields nothing: skip to the
+            // next source without allocating and GC-registering an iterator
+            // for it (`chain.from_iterable` over millions of empty tuples).
+            if is_empty_iterable(iterable) {
+                continue;
+            }
             let iterator = iter_of(iterable);
             if exc::pending() {
                 return Step::Failed;
@@ -1949,7 +2203,7 @@ fn product_step(state: i64) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::encode_int;
+    use crate::value::{encode_int, NONE};
 
     fn int(n: i64) -> i64 {
         encode_int(n).expect("representable")
@@ -2875,6 +3129,72 @@ mod tests {
         // The decoded iterator resumes at the second member, lazily.
         assert_eq!(length_hint(restored), Some(4));
         assert_eq!(take_all(restored), vec![int(16), int(14), int(12), int(10)]);
+        assert!(!exc::pending());
+    }
+
+    /// `__reduce__` publishes the CPython iterator state: an exhausted
+    /// sequence iterator names its empty sequence, a range iterator names a
+    /// fresh range from the current position with a `None` index, and a
+    /// reversed list iterator uses the canonical `reversed` builtin.
+    #[test]
+    fn reduce_matches_cpython_iterator_shapes() {
+        exc::init();
+        let iter_fn = value::builtin_function_new(hydro_ir::Builtin::Iter);
+        let exhausted = |iterator: i64| {
+            let mut out = 0;
+            while iter_next(iterator, &mut out) == 1 {}
+            reduce_value(iterator)
+        };
+
+        let reduced = exhausted(iter_of(value::str_from_bytes(b"xyz")));
+        let outer = value::as_tuple(reduced).expect("2-tuple");
+        assert_eq!(outer.len(), 2);
+        assert_eq!(outer[0], iter_fn);
+        let args = value::as_tuple(outer[1]).expect("args");
+        assert_eq!(args.len(), 1);
+        assert_eq!(value::as_str(args[0]), Some(""));
+
+        let reduced = exhausted(iter_of(value::list_new(vec![int(1), int(2)])));
+        let outer = value::as_tuple(reduced).expect("2-tuple");
+        assert_eq!(outer[0], iter_fn);
+        let args = value::as_tuple(outer[1]).expect("args");
+        assert_eq!(value::as_list(args[0]), Some(&[][..]));
+
+        // A tuple iterator reports the empty tuple as its dead sequence.
+        let reduced = exhausted(iter_of(value::tuple_new(vec![int(1)])));
+        let args = value::as_tuple(value::as_tuple(reduced).unwrap()[1]).unwrap();
+        assert_eq!(args.len(), 1);
+        assert_eq!(value::as_tuple(args[0]), Some(&[][..]));
+
+        // A range iterator re-bases the range at the current member.
+        let range_iterator = iter_of(value::range_new(10, 20, 2));
+        let mut out = 0;
+        assert_eq!(iter_next(range_iterator, &mut out), 1);
+        let reduced = reduce_value(range_iterator);
+        let outer = value::as_tuple(reduced).expect("3-tuple");
+        assert_eq!(outer.len(), 3);
+        assert_eq!(outer[0], iter_fn);
+        assert_eq!(
+            value::as_range(value::as_tuple(outer[1]).unwrap()[0]),
+            Some((12, 20, 2))
+        );
+        assert_eq!(outer[2], NONE);
+
+        let reduced = exhausted(iter_of(value::range_new(10, 20, 2)));
+        let outer = value::as_tuple(reduced).expect("3-tuple");
+        assert_eq!(
+            value::as_range(value::as_tuple(outer[1]).unwrap()[0]),
+            Some((20, 20, 2))
+        );
+        assert_eq!(outer[2], NONE);
+
+        // `reversed(list)` reduces through the canonical `reversed` value.
+        let reversed_fn = value::builtin_function_new(hydro_ir::Builtin::Reversed);
+        let reduced = exhausted(iter_new_reversed_list(value::list_new(vec![int(1)])));
+        let outer = value::as_tuple(reduced).expect("2-tuple");
+        assert_eq!(outer[0], reversed_fn);
+        let args = value::as_tuple(outer[1]).expect("args");
+        assert_eq!(value::as_list(args[0]), Some(&[][..]));
         assert!(!exc::pending());
     }
 

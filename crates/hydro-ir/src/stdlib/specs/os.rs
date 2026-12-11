@@ -262,7 +262,7 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 90] = [
         ),
 ];
 
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 47] = [
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 49] = [
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
@@ -270,6 +270,10 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 47] = [
         c("pardir", Type::Str),
         c("environ", Type::Dict),
         c("PathLike", Type::Any),
+        // `os.scandir` result types: `DirEntry` (imported by test_genericalias)
+        // and the iterator class returned by `scandir()`.
+        c("DirEntry", Type::Any),
+        c("ScandirIterator", Type::Any),
         c("devnull", Type::Str),
         c("linesep", Type::Str),
         c("O_BINARY", Type::Int),

@@ -3131,7 +3131,7 @@ fn assert_is(args: &[i64], expected: bool) -> i64 {
     let (Some(&first), Some(&second)) = (args.get(1), args.get(2)) else {
         return missing_arguments("assertIs");
     };
-    if (first == second) == expected {
+    if crate::core::ops::identical(first, second) == expected {
         return NONE;
     }
     raise_assertion(assertion_message(
@@ -6461,8 +6461,20 @@ fn run_main(module: &str) -> i64 {
     NONE
 }
 
-fn print_failures(result: i64) {
-    for list in ["failures", "errors"] {
+/// CPython's `TextTestResult.printErrors` blocks for `errors`, `failures`
+/// and unexpected successes, rendered for the `unittest.main()` bootstrap.
+///
+/// `run_main` collects into a plain `TestResult` (whose own `printErrors` is
+/// a no-op), so the blocks are built here.  The recorded failure text is
+/// written verbatim: it can span many lines, and collapsing it (as the old
+/// last-line summary did) discarded the `AssertionError` message, notably
+/// doctest's `Expected:`/`Got:` diff.
+fn failure_report(result: i64) -> String {
+    let separator1 = failure_separator(result, "separator1", '=');
+    let separator2 = failure_separator(result, "separator2", '-');
+    let mut report = String::new();
+    // CPython prints the `ERROR` list before the `FAIL` list.
+    for (list, flavour) in [("errors", "ERROR"), ("failures", "FAIL")] {
         let Some(items) = value::instance_attr(result, list).and_then(value::as_list) else {
             continue;
         };
@@ -6472,13 +6484,77 @@ fn print_failures(result: i64) {
             };
             let test = pair.first().copied().unwrap_or(NONE);
             let text = pair.get(1).copied().and_then(value::as_str).unwrap_or("");
-            let last = text
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("");
-            eprintln!("FAILED {}: {last}", value::repr(test));
+            push_failure_block(
+                &mut report,
+                &separator1,
+                &separator2,
+                flavour,
+                &test_description(result, test),
+                text,
+            );
         }
+    }
+    let unexpected =
+        value::instance_attr(result, "unexpectedSuccesses").and_then(value::as_list);
+    if let Some(items) = unexpected {
+        for &test in items {
+            report.push_str(&separator1);
+            report.push('\n');
+            report.push_str("UNEXPECTED SUCCESS: ");
+            report.push_str(&test_description(result, test));
+            report.push('\n');
+        }
+    }
+    report
+}
+
+/// One `TextTestResult.printErrorList` block: both separators, the flavour
+/// line and the full stored failure text.
+fn push_failure_block(
+    report: &mut String,
+    separator1: &str,
+    separator2: &str,
+    flavour: &str,
+    description: &str,
+    text: &str,
+) {
+    report.push_str(separator1);
+    report.push('\n');
+    report.push_str(flavour);
+    report.push_str(": ");
+    report.push_str(description);
+    report.push('\n');
+    report.push_str(separator2);
+    report.push('\n');
+    report.push_str(text);
+    report.push('\n');
+}
+
+/// `TextTestResult.separator1`/`separator2` for the result being reported.
+/// `run_main`'s plain `TestResult` has neither, so use TextTestResult's
+/// values (`=`/`-` times 70).
+fn failure_separator(result: i64, name: &str, fill: char) -> String {
+    object_attribute(result, name)
+        .filter(|value| *value != NONE)
+        .map(value::to_string)
+        .unwrap_or_else(|| fill.to_string().repeat(70))
+}
+
+/// `TextTestResult.getDescription`: `str(test)` plus its short description
+/// on the next line when the result collects descriptions and the test has
+/// one.  Tests without `shortDescription` fall back to `str(test)`.
+fn test_description(result: i64, test: i64) -> String {
+    if has_method(test, "shortDescription") {
+        value::to_string(text_test_result_method("getDescription", &[result, test]))
+    } else {
+        value::to_string(test)
+    }
+}
+
+fn print_failures(result: i64) {
+    let report = failure_report(result);
+    if !report.is_empty() {
+        eprint!("{report}");
     }
 }
 

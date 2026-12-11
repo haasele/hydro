@@ -313,6 +313,11 @@ fn reference_call(args: &[i64]) -> i64 {
 /// identity), exactly like CPython's `weakref_richcompare`: `ref(a) == ref(b)`
 /// is `a == b`. A cleared reference compares equal only to itself, matching
 /// CPython once the referent is gone.
+///
+/// A user `__eq__` may allocate (and therefore collect) while it runs, so the
+/// two referents are rooted for the duration of the comparison: their only
+/// strong owners here are the weak side table and the Rust locals, and a
+/// precise collection cannot see the latter.
 fn reference_eq(args: &[i64], invert: bool) -> i64 {
     let (Some(&left), Some(&right)) = (args.first(), args.get(1)) else {
         return value::bool_value(invert);
@@ -322,7 +327,12 @@ fn reference_eq(args: &[i64], invert: bool) -> i64 {
         heap::weakref_target_raw(right),
     ) {
         (Some(a), Some(b)) if a == NONE || b == NONE => a == b && left == right,
-        (Some(a), Some(b)) => crate::container::equals(a, b),
+        (Some(a), Some(b)) => {
+            let roots = heap::root_values(&[a, b]);
+            let equal = crate::container::equals(a, b);
+            heap::release_roots(roots);
+            equal
+        }
         _ => false,
     };
     value::bool_value(if invert { !equal } else { equal })
@@ -509,7 +519,13 @@ fn proxy_call(args: &[i64]) -> i64 {
     } else {
         rest.as_ptr()
     };
-    crate::builtins::call(target, rest.len(), argv)
+    // The target is a weak referent: this Rust local is its only strong owner
+    // while the call binds its arguments, which may allocate. A precise
+    // collection cannot see that local, so root it explicitly.
+    let roots = heap::root_values(std::slice::from_ref(&target));
+    let result = crate::builtins::call(target, rest.len(), argv);
+    heap::release_roots(roots);
+    result
 }
 
 /// Proxies compare by identity (the runtime has no transparent descriptor

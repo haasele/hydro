@@ -368,7 +368,7 @@ fn super_two_argument_builtin() {
     let _ = call(super_fn, &[other, instance]);
     assert_error(
         TYPE_ERROR,
-        "super(type, obj): obj must be an instance or subtype of type",
+        "super(type, obj): obj (instance of Derived) is not an instance or subtype of type (Other).",
     );
 
     // The first argument must be a class.

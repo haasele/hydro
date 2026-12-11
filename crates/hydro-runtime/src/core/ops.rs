@@ -64,7 +64,7 @@ fn overflow() -> i64 {
 /// must hold exactly like `int is int`; known type names therefore compare
 /// equal here. Two different names (`list is dict`) and user values named like
 /// a builtin (which are not cached type classes) keep ordinary identity.
-fn identical(a: i64, b: i64) -> bool {
+pub(crate) fn identical(a: i64, b: i64) -> bool {
     if a == b {
         return true;
     }
@@ -740,8 +740,8 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
             );
         }
         container::set_contains(items, left)
-    } else if let Some((start, stop, step)) = value::as_range(right) {
-        match range_contains(start, stop, step, left) {
+    } else if let Some(bounds) = value::range_bounds(right) {
+        match range_contains(&bounds, left) {
             Some(found) => found,
             // A user `__eq__` raised during the element-wise fallback.
             None => return value::NONE,
@@ -831,44 +831,49 @@ fn iter_search_contains(haystack: i64, needle: i64) -> Option<bool> {
 /// `ALWAYS_EQ`-style probe — is compared with the members element-wise by
 /// rich equality, exactly like CPython's `_PySequence_IterSearch` fallback.
 /// `None` means a comparison raised and the exception is pending.
-fn range_contains(start: i64, stop: i64, step: i64, needle: i64) -> Option<bool> {
+fn range_contains(bounds: &value::RangeBounds, needle: i64) -> Option<bool> {
     if !value::is_exact_integer(needle) {
-        return range_iter_search_contains(start, stop, step, needle);
+        return range_iter_search_contains(bounds, needle);
     }
-    if step == 0 {
-        return Some(false);
+    if let Some((start, stop, step)) = bounds.small() {
+        if step == 0 {
+            return Some(false);
+        }
+        // An exact `int` that does not fit `i64` cannot equal any member of an
+        // `i64`-bounded range.
+        let Some(candidate) = value::as_integer(needle) else {
+            return Some(false);
+        };
+        let (start, stop, candidate) = (start as i128, stop as i128, candidate as i128);
+        let in_bounds = if step > 0 {
+            candidate >= start && candidate < stop
+        } else {
+            candidate <= start && candidate > stop
+        };
+        return Some(in_bounds && (candidate - start) % (step as i128) == 0);
     }
-    // An exact `int` that does not fit `i64` cannot equal any member of an
-    // `i64`-bounded range.
-    let Some(candidate) = value::as_integer(needle) else {
+    // Arbitrary-precision membership: `start <= ob < stop` (reversed for a
+    // negative step) and `(ob - start) % step == 0`, all exact.
+    let Some(candidate) = value::to_bigint(needle) else {
         return Some(false);
     };
-    let (start, stop, candidate) = (start as i128, stop as i128, candidate as i128);
-    let in_bounds = if step > 0 {
-        candidate >= start && candidate < stop
-    } else {
-        candidate <= start && candidate > stop
-    };
-    Some(in_bounds && (candidate - start) % (step as i128) == 0)
+    Some(bounds.contains(&candidate))
 }
 
 /// `_PySequence_IterSearch(..., PY_ITERSEARCH_CONTAINS)` over a range.
 ///
 /// The range is walked lazily, so no members are materialised; `None` reports
 /// a pending exception from a user `__eq__`.
-fn range_iter_search_contains(start: i64, stop: i64, step: i64, needle: i64) -> Option<bool> {
-    let length = value::range_length_u128(start, stop, step);
+fn range_iter_search_contains(bounds: &value::RangeBounds, needle: i64) -> Option<bool> {
+    let length = value::range_walk_len(bounds);
     let mut position: u128 = 0;
     while position < length {
-        let Ok(index) = usize::try_from(position) else {
-            break;
-        };
-        let Some(item) = value::range_item(start, stop, step, index) else {
+        let Some(item) = value::range_member_at(bounds, position) else {
             break;
         };
         // `PyObject_RichCompareBool(item, needle, Py_EQ)`: an `int` subclass's
         // overridden `__eq__` decides, exactly as in CPython's search.
-        if rich_equals(int_result(item), needle) {
+        if rich_equals(item, needle) {
             return Some(true);
         }
         if exc::pending() {
@@ -901,7 +906,26 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
     let state = value::as_instance(instance)?;
     match value::class_lookup(state.class, name)? {
         value::ClassEntry::Method(MethodKind::Normal, function) => {
-            Some(builtins::call(function, args.len(), args.as_ptr()))
+            // A class-body method with full signature metadata (for example
+            // `types.MethodType.__eq__`, whose body is a native full entry)
+            // must bind through the method binder; a plain positional call
+            // would dispatch the native name against the module spec instead.
+            if !value::function_signature(function).is_empty()
+                && value::function_full_entry(function) != 0
+            {
+                let rest = args.get(1..).unwrap_or_default();
+                Some(crate::core::methods::call_user_method(
+                    instance,
+                    state.class,
+                    MethodKind::Normal,
+                    function,
+                    name,
+                    rest,
+                    &[],
+                ))
+            } else {
+                Some(builtins::call(function, args.len(), args.as_ptr()))
+            }
         }
         // A runtime class assignment (`C.__lt__ = fn`, which is how
         // `functools.total_ordering` installs the derived comparisons) lands in
@@ -2234,7 +2258,7 @@ impl Drop for OrderDepthGuard {
 /// Lexicographic ordering of two Python sequences. Equality is recursive;
 /// incomparable element types propagate the normal TypeError.
 fn sequence_order(a: &[i64], b: &[i64]) -> Option<Ordering> {
-    let limit = crate::modules::recursion_limit().min(128);
+    let limit = crate::modules::recursion_limit().min(64);
     if ORDER_DEPTH.with(|depth| depth.get()) >= limit {
         if !exc::pending() {
             exc::raise_with_message(
@@ -2273,7 +2297,7 @@ fn is_container(v: i64) -> bool {
         || value::as_iter(v).is_some()
         || value::as_tuple(v).is_some()
         || value::as_set(v).is_some()
-        || value::as_range(v).is_some()
+        || value::range_bounds(v).is_some()
 }
 
 fn cmp_symbol(op: u32) -> &'static str {
@@ -2429,12 +2453,14 @@ fn instance_dunder_unop(a: i64, op: &str) -> Option<i64> {
 }
 
 fn unary_type_error(op: &str, a: i64) -> i64 {
+    // CPython names the operand's type: a class object reports `'type'` and
+    // an instance its class, not the runtime's generic `instance` spelling.
     exc::raise_with_message(
         TYPE_ERROR,
         &format!(
             "bad operand type for unary {}: '{}'",
             op,
-            value::type_name(a)
+            operand_type_name(a)
         ),
     )
 }
@@ -3079,6 +3105,63 @@ mod tests {
 
         unop(OP_NEG, value::str_from_bytes(b"x"));
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    }
+
+    /// `-obj`, `+obj` and `~obj` dispatch the class's unary dunders
+    /// (`test_class.py`'s `testUnaryOps`).
+    #[test]
+    fn unary_operators_dispatch_instance_dunders() {
+        exc::init();
+        extern "C" fn returns_seven(_argv: *const i64) -> i64 {
+            int(7)
+        }
+        extern "C" fn returns_nine(_argv: *const i64) -> i64 {
+            int(9)
+        }
+        extern "C" fn returns_five(_argv: *const i64) -> i64 {
+            int(5)
+        }
+        let class = value::class_new(
+            "Unary".to_string(),
+            NONE,
+            vec![
+                (
+                    "__neg__".to_string(),
+                    value::function_new(
+                        returns_seven as *const () as usize,
+                        1,
+                        "__neg__".to_string(),
+                    ),
+                ),
+                (
+                    "__pos__".to_string(),
+                    value::function_new(
+                        returns_nine as *const () as usize,
+                        1,
+                        "__pos__".to_string(),
+                    ),
+                ),
+                (
+                    "__invert__".to_string(),
+                    value::function_new(
+                        returns_five as *const () as usize,
+                        1,
+                        "__invert__".to_string(),
+                    ),
+                ),
+            ],
+        );
+        let instance = value::instance_new(class);
+        assert_eq!(as_int(unop(OP_NEG, instance)), 7);
+        assert_eq!(as_int(unop(OP_POS, instance)), 9);
+        assert_eq!(as_int(unop(OP_INVERT, instance)), 5);
+        assert!(!exc::pending());
+
+        // A plain instance reports its class in the operand error.
+        let plain = value::instance_new(value::class_new("Empty".to_string(), NONE, Vec::new()));
+        unop(OP_NEG, plain);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(pending_message(), "bad operand type for unary -: 'Empty'");
     }
 
     fn string(s: &str) -> i64 {

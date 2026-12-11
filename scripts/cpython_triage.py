@@ -267,6 +267,14 @@ def run_in_group(
         )
         return result
 
+    # A hard address-space cap protects the host from an unbounded Hydro
+    # allocation (a `range` bug once reached 46 GB RSS). It is applied per
+    # child through `prlimit`, not as a preexec_fn, because this harness runs
+    # children from a thread pool and preexec_fn is not thread-safe.
+    cap = os.environ.get("HYDRO_TRIAGE_MEMORY_LIMIT", "8000000000")
+    prlimit = shutil.which("prlimit")
+    if prlimit is not None:
+        cmd = [prlimit, f"--as={cap}", "--", *cmd]
     with stdout_path.open("wb") as out_handle, stderr_path.open("wb") as err_handle:
         try:
             proc = subprocess.Popen(

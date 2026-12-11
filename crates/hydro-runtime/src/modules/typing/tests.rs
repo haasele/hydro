@@ -21,7 +21,7 @@ fn type_checking_is_false() {
 fn generic_aliases_are_subscriptable_classes() {
     exc::init();
     for name in CLASSES {
-        if *name == "ForwardRef" {
+        if matches!(*name, "ForwardRef" | "TypedDict") {
             continue;
         }
         let class =
@@ -35,7 +35,7 @@ fn generic_aliases_are_subscriptable_classes() {
 fn class_placeholders_are_native_classes() {
     exc::init();
     for name in CLASSES {
-        if *name == "ForwardRef" {
+        if matches!(*name, "ForwardRef" | "TypedDict") {
             continue;
         }
         let class =
@@ -1115,7 +1115,6 @@ fn new_typing_names_are_classes_and_cached_internals_are_stable() {
         "TypeForm",
         "TypeAlias",
         "TypeAliasType",
-        "TypedDict",
         "Doc",
         "SupportsAbs",
         "SupportsBytes",
@@ -1131,6 +1130,10 @@ fn new_typing_names_are_classes_and_cached_internals_are_stable() {
             as_class(constant(name)).unwrap_or_else(|| panic!("{name} must be a class value"));
         assert_eq!(class.name, name);
     }
+    // `TypedDict` is the functional factory, like CPython; its classes are
+    // produced by `_TypedDictMeta` (covered by the TypedDict tests below).
+    assert!(value::as_function(constant("TypedDict")).is_some());
+    assert!(value::as_class(constant("TypedDict")).is_none());
     for name in [
         "_Final",
         "_NotIterable",
@@ -1667,4 +1670,105 @@ fn typed_dict_metadata_and_rename_match_the_typing_extensions_shape() {
     assert_eq!(value::repr(built), "{'x': 1}");
     assert_ne!(value::instance_class_value(built), Some(class));
     crate::heap::release_roots(keyword_roots);
+}
+
+/// The functional `TypedDict(...)` factory builds a real class: its bases are
+/// `(dict,)`, `total=False` makes every field optional, and the metadata is
+/// observable through `__annotations__`/`__required_keys__`/`__optional_keys__`.
+#[test]
+fn typed_dict_factory_honors_total_and_field_mapping() {
+    let _guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let int_field = value::class_new("int".to_string(), NONE, Vec::new());
+    let fields = value::dict_new(vec![(text("a"), int_field)]);
+    let name = text("VeryAnnotated");
+    let total = text("total");
+    let roots = crate::heap::root_values(&[int_field, fields, name, total]);
+    let arguments = [name, fields];
+    let keywords = [total, FALSE];
+    let class = crate::builtins::call_kw(
+        constant("TypedDict"),
+        arguments.len(),
+        arguments.as_ptr(),
+        keywords.len() / 2,
+        keywords.as_ptr(),
+    );
+    assert!(!exc::pending(), "{}", pending_message());
+    crate::heap::release_roots(roots);
+    let state = as_class(class).expect("TypedDict builds a class");
+    assert_eq!(state.bases, vec![value::dict_class()]);
+    assert!(matches!(
+        value::class_lookup(class, "__total__"),
+        Some(value::ClassEntry::Attr(FALSE))
+    ));
+    let optional = match value::class_lookup(class, "__optional_keys__") {
+        Some(value::ClassEntry::Attr(keys)) => value::as_set(keys)
+            .or_else(|| value::as_frozenset(keys))
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(|key| value::as_str(*key))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+        _ => panic!("__optional_keys__ is missing"),
+    };
+    assert_eq!(optional, vec!["a"]);
+    let required = match value::class_lookup(class, "__required_keys__") {
+        Some(value::ClassEntry::Attr(keys)) => value::as_set(keys)
+            .or_else(|| value::as_frozenset(keys))
+            .map(|keys| keys.len())
+            .unwrap_or_default(),
+        _ => panic!("__required_keys__ is missing"),
+    };
+    assert_eq!(required, 0);
+    let annotations = match value::class_lookup(class, "__annotations__") {
+        Some(value::ClassEntry::Attr(annotations)) => annotations,
+        _ => panic!("__annotations__ is missing"),
+    };
+    assert_eq!(
+        value::as_dict(annotations)
+            .and_then(|pairs| pairs.first().map(|(key, item)| (value::as_str(*key), *item))),
+        Some((Some("a"), int_field))
+    );
+    assert_eq!(call("is_typeddict", &[class]), TRUE);
+    assert_eq!(call("is_typeddict", &[constant("TypedDict")]), FALSE);
+}
+
+/// A compiled class statement carries `total=False` as a hidden
+/// `\0class_kw:` namespace entry; the metaclass `__new__` must receive it
+/// instead of `object.__init_subclass__` rejecting the keyword.
+#[test]
+fn typed_dict_class_statement_keywords_reach_the_metaclass() {
+    let _guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let int_field = value::class_new("int".to_string(), NONE, Vec::new());
+    let annotations = value::dict_new(vec![(text("a"), int_field)]);
+    let roots = crate::heap::root_values(&[int_field, annotations]);
+    let attrs = vec![
+        ("__annotations__".to_string(), annotations),
+        ("\0class_kw:total".to_string(), FALSE),
+    ];
+    let class = value::class_new_multi(
+        "VeryAnnotated".to_string(),
+        vec![constant("TypedDict")],
+        NONE,
+        Vec::new(),
+        attrs,
+    );
+    assert!(!exc::pending(), "{}", pending_message());
+    crate::heap::release_roots(roots);
+    let state = as_class(class).expect("class statement builds a TypedDict");
+    assert_eq!(state.bases, vec![value::dict_class()]);
+    assert!(matches!(
+        value::class_lookup(class, "__total__"),
+        Some(value::ClassEntry::Attr(FALSE))
+    ));
+    let optional = match value::class_lookup(class, "__optional_keys__") {
+        Some(value::ClassEntry::Attr(keys)) => value::as_set(keys)
+            .or_else(|| value::as_frozenset(keys))
+            .map(|keys| keys.len())
+            .unwrap_or_default(),
+        _ => panic!("__optional_keys__ is missing"),
+    };
+    assert_eq!(optional, 1);
 }

@@ -2020,7 +2020,7 @@ pub extern "C" fn hydro_uncaught() -> i64 {
 /// running.
 #[no_mangle]
 pub extern "C" fn hydro_gc_collect() -> i64 {
-    heap::collect()
+    heap::collect_explicit()
 }
 
 /// Cooperative GC safepoint.

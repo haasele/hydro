@@ -543,6 +543,9 @@ fn mapping_from_args(args: &[i64]) -> Result<Mapping, i64> {
     let access = int_argument(argument(args, 4), "access", ACCESS_DEFAULT as i64)?;
     let offset = int_argument(argument(args, 5), "offset", 0)?;
     let trackfd = flag_argument(argument(args, 6), true);
+    // `tagname=` (the Windows named-mapping spelling) has no POSIX meaning and
+    // is ignored, matching CPython on platforms without named mappings.
+    let _tagname = argument(args, 7);
     if offset < 0 {
         return Err(overflow_error("memory mapped offset must be positive"));
     }

@@ -9,14 +9,15 @@
 //! buffer, so `tee(count())` is created without consuming anything and one
 //! source step is observed by every cursor. The bounded/combinadic helpers
 //! (`permutations`, `combinations`, `product`, `groupby`, `takewhile`,
-//! `dropwhile`, `repeat`, `count` and `islice`) materialise their result into
-//! a list (a single pass for `cycle`'s saved items; `repeat` without a count
-//! is capped at [`REPEAT_WITHOUT_TIMES`] items).
+//! `dropwhile` and `islice`) materialise their result into a list.
+//!
+//! `repeat` is lazy in both forms: with `times` it is an iterator over one
+//! pre-sized block of copies, and without `times` it recycles a one-element
+//! `cycle`, so neither form walks a per-copy append loop.
 //!
 //! Deliberate limitations, all visible in the returned value:
 //! * `islice`, `takewhile`, `dropwhile`, `groupby` and the combinadic
-//!   families still return lists rather than lazy CPython objects;
-//! * `repeat` without a count is capped at [`REPEAT_WITHOUT_TIMES`] items.
+//!   families still return lists rather than lazy CPython objects.
 
 use super::ModuleDef;
 
@@ -29,12 +30,6 @@ use crate::iter;
 use crate::ops;
 use crate::value::{self, ParamMeta, NONE};
 use hydro_ir::{MethodKind, ParamKind};
-
-/// Number of copies produced by `repeat(value)` when no count is given.
-///
-/// Python's `repeat` is infinite; a list cannot be, so the materialised result
-/// is capped instead of exhausting memory.
-const REPEAT_WITHOUT_TIMES: i64 = 4096;
 
 fn type_error(message: &str) -> i64 {
     exc::raise_with_message(TYPE_ERROR, message)
@@ -413,21 +408,59 @@ fn count_repr(obj: i64) -> i64 {
     value::str_alloc(text)
 }
 
-/// `repeat(value, times=None)`: `times` copies of `value`, as an iterator so
-/// `next()` and `__length_hint__` track the remaining count.
+/// `repeat(object, times=None)`: copies of `object`, without consuming
+/// memory proportional to anything but `times`.
+///
+/// CPython's `repeat` is a lazy one-cell iterator. Without `times` it is
+/// infinite, which a one-element `cycle` expresses exactly: its native step
+/// recycles the same object and allocates nothing per copy. With `times` the
+/// copies form one pre-sized list (a single allocation) instead of an
+/// append-per-copy loop; the list iterator then supplies CPython's
+/// `__length_hint__` remaining count.
 fn repeat(args: &[i64]) -> i64 {
-    let times = match args.get(1) {
-        Some(&times) => match optional_argument("repeat", "times", times) {
-            Ok(times) => times.unwrap_or(REPEAT_WITHOUT_TIMES),
-            Err(error) => return error,
-        },
-        None => REPEAT_WITHOUT_TIMES,
+    let item = args[0];
+    // The absence of `times` is the infinite form; an explicit `None` (or any
+    // non-integer) is a TypeError, exactly like CPython's argument parser.
+    let Some(&times) = args.get(1) else {
+        return repeat_forever(item);
     };
-    let result = value::list_new(Vec::new());
-    for _ in 0..times.max(0) {
-        push_item(result, args[0]);
+    let times = match integer_argument("repeat", "times", times) {
+        Ok(times) => times,
+        Err(error) => return error,
+    };
+    if times <= 0 {
+        return value::iter_new(value::list_new(Vec::new()));
     }
-    value::iter_new(result)
+    let Ok(count) = usize::try_from(times) else {
+        return exc::raise_with_message(
+            exc::OVERFLOW_ERROR,
+            "repeat() times is too large for this platform",
+        );
+    };
+    // The copies live in a Rust `Vec`, which the collector cannot scan, and
+    // `list_new` may allocate; keep `item` reachable across both steps.
+    let root = heap::root_values(std::slice::from_ref(&item));
+    let mut items: Vec<i64> = Vec::new();
+    if items.try_reserve_exact(count).is_err() {
+        heap::release_roots(root);
+        return exc::raise_with_message(
+            exc::MEMORY_ERROR,
+            "repeat() result is too large to materialise",
+        );
+    }
+    items.resize(count, item);
+    let result = value::iter_new(value::list_new(items));
+    heap::release_roots(root);
+    result
+}
+
+/// `repeat(object)` (no count): an infinite iterator over one object.
+fn repeat_forever(item: i64) -> i64 {
+    let root = heap::root_values(std::slice::from_ref(&item));
+    let seed = value::list_new(vec![item]);
+    let result = iter::iter_new_cycle(seed);
+    heap::release_roots(root);
+    result
 }
 
 /// `accumulate(iterable[, function[, initial]])`.
@@ -712,11 +745,11 @@ fn tee_next(cursor: i64) -> i64 {
     }
     let _step = TeeStepLock(lock_state);
     let index = value::as_integer(index).unwrap_or(0).max(0) as usize;
-    let saved_len = value::as_list(saved).map_or(0, |items| items.len());
-    if index < saved_len {
-        let item = value::as_list(saved)
-            .and_then(|items| items.get(index).copied())
-            .unwrap_or(NONE);
+    // One borrow of the append-only saved buffer serves both the replay and
+    // the caught-up test. This step must stay allocation-free: it is the hot
+    // path of `any(tee(repeat(None, 20_000_000)))` in `test_itertools`.
+    let saved_items = value::as_list(saved).unwrap_or(&[]);
+    if let Some(&item) = saved_items.get(index) {
         tee_store_index(cell, index + 1);
         return item;
     }

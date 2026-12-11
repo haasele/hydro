@@ -1,5 +1,5 @@
 use super::*;
-use crate::value::{as_class, as_namespace, encode_int};
+use crate::value::{as_class, encode_int};
 
 fn text(s: &str) -> i64 {
     value::str_alloc(s.to_string())
@@ -348,7 +348,14 @@ fn new_class_function_value_is_cached() {
 fn simple_namespace_without_attributes_is_empty() {
     exc::init();
     let namespace = call("SimpleNamespace", &[]);
-    assert_eq!(as_namespace(namespace).map(|pairs| pairs.len()), Some(0));
+    assert_eq!(
+        value::instance_class_value(namespace),
+        Some(simple_namespace_class())
+    );
+    let pairs = value::instance_attributes(namespace)
+        .expect("instance attributes")
+        .snapshot();
+    assert!(pairs.iter().all(|(name, _)| name.starts_with('\u{0}')));
     assert!(!exc::pending());
 }
 
@@ -361,12 +368,49 @@ fn simple_namespace_copies_mapping_attributes() {
     ]);
     let namespace = call("SimpleNamespace", &[mapping]);
     assert!(!exc::pending());
-    let pairs = as_namespace(namespace).expect("namespace");
+    let pairs = value::instance_attributes(namespace)
+        .expect("instance attributes")
+        .snapshot();
     assert_eq!(pairs.len(), 2);
     assert_eq!(pairs[0].0, "name");
     assert_eq!(value::as_str(pairs[0].1), Some("rich"));
     assert_eq!(pairs[1].0, "width");
     assert_eq!(value::as_integer(pairs[1].1), Some(80));
+}
+
+#[test]
+fn simple_namespace_exposes_its_live_instance_dict() {
+    exc::init();
+    let namespace = call("SimpleNamespace", &[]);
+    assert!(!exc::pending());
+    let dict = value::instance_dict(namespace).expect("live dict");
+    let key = text("x");
+    let roots = crate::heap::root_values(&[dict, key, encode_int(1).unwrap()]);
+    crate::container::dict_set(dict, key, encode_int(1).unwrap());
+    crate::heap::release_roots(roots);
+    // Mutating `__dict__` is visible through attribute access, like CPython.
+    let stored = methods::getattr(namespace, b"x".as_ptr(), 1);
+    assert_eq!(value::as_integer(stored), Some(1));
+    assert_eq!(value::instance_dict(namespace), Some(dict));
+}
+
+#[test]
+fn simple_namespace_repr_and_equality_follow_cpython() {
+    exc::init();
+    let left = call("SimpleNamespace", &[]);
+    let right = call("SimpleNamespace", &[]);
+    assert_eq!(value::repr(left), "namespace()");
+    let pair = [left, right];
+    assert_eq!(simple_namespace_eq(pair.as_ptr()), value::TRUE);
+    let mixed = [left, text("other")];
+    assert_eq!(
+        simple_namespace_eq(mixed.as_ptr()),
+        value::NOT_IMPLEMENTED
+    );
+    value::instance_setattr(left, "x".to_string(), encode_int(1).unwrap());
+    assert_eq!(value::repr(left), "namespace(x=1)");
+    assert_eq!(simple_namespace_eq(pair.as_ptr()), value::FALSE);
+    assert_eq!(simple_namespace_ne(pair.as_ptr()), value::TRUE);
 }
 
 #[test]
@@ -389,12 +433,13 @@ fn simple_namespace_is_a_class_with_a_pprint_repr_dispatch_key() {
     // `pprint` needs `SimpleNamespace.__repr__` to exist and be callable
     // while the module body runs; the dispatch table also requires a
     // stable key, so repeated class reads must be one function object.
+    // `repr` dispatches through the method slot, so the entry is a method.
     assert!(
         matches!(
             value::class_lookup(class, "__repr__"),
-            Some(value::ClassEntry::Attr(_))
+            Some(value::ClassEntry::Method(MethodKind::Normal, _))
         ),
-        "SimpleNamespace.__repr__ must be a class attribute"
+        "SimpleNamespace.__repr__ must be a method"
     );
     let attr_name = "__repr__";
     let key = methods::getattr(class, attr_name.as_ptr(), attr_name.len());
@@ -417,10 +462,10 @@ fn simple_namespace_is_a_class_with_a_pprint_repr_dispatch_key() {
             .is_some(),
         "dispatch lost the class repr key"
     );
-    // Construction keeps returning the namespace payload consumers read.
+    // Construction returns a real instance of the cached class.
     let namespace = call("SimpleNamespace", &[]);
     assert!(!exc::pending());
-    assert_eq!(as_namespace(namespace).map(|pairs| pairs.len()), Some(0));
+    assert_eq!(value::instance_class_value(namespace), Some(class));
 }
 
 #[test]
@@ -429,6 +474,43 @@ fn simple_namespace_rejects_non_mappings() {
     call("SimpleNamespace", &[text("not a mapping")]);
     assert!(exc::pending());
     exc::clear();
+}
+
+#[test]
+fn descriptor_type_names_classify_bound_builtin_methods() {
+    exc::init();
+    let method_descriptor = constant("MethodDescriptorType");
+    assert!(value::as_function(method_descriptor).is_some());
+    assert_eq!(method_descriptor, constant("MethodDescriptorType"));
+    // `str.join` is an unbound method of the builtin type; `''.join` is a
+    // method bound to an instance.
+    let str_type = crate::modules::builtins::constant("str");
+    let unbound = value::bound_method_new(str_type, "join".to_string());
+    let bound = value::bound_method_new(text(""), "join".to_string());
+    assert_eq!(
+        type_check_target(unbound, "MethodDescriptorType"),
+        Some(true)
+    );
+    assert_eq!(
+        type_check_target(bound, "MethodDescriptorType"),
+        Some(false)
+    );
+    assert_eq!(
+        type_check_target(bound, "BuiltinMethodType"),
+        Some(true)
+    );
+    // `int.from_bytes` is a classmethod reached through its type.
+    let int_type = crate::modules::builtins::constant("int");
+    let from_bytes = value::bound_method_new(int_type, "from_bytes".to_string());
+    assert_eq!(
+        type_check_target(from_bytes, "BuiltinMethodType"),
+        Some(true)
+    );
+    assert_eq!(
+        type_check_target(from_bytes, "MethodDescriptorType"),
+        Some(false)
+    );
+    assert!(!exc::pending());
 }
 
 #[test]
@@ -692,4 +774,160 @@ fn capsule_type_is_the_cached_pycapsule_class() {
     // advertised by `types.__all__`.
     assert!(names().contains(&"CapsuleType"));
     assert!(!exc::pending());
+}
+
+/// Declares a native method with a full parameter signature, the shape the
+/// shared method binder dispatches.
+fn native_method(
+    name: &'static str,
+    parameters: &[&str],
+    entry: extern "C" fn(*const i64) -> i64,
+) -> i64 {
+    let function = value::native_function_new("types", name, usize::MAX);
+    let signature = parameters
+        .iter()
+        .map(|parameter| value::ParamMeta {
+            name: (*parameter).to_string(),
+            kind: ParamKind::Positional,
+            default: None,
+        })
+        .collect();
+    value::function_set_signature(function, signature);
+    value::function_set_full_entry(function, entry as *const () as usize);
+    function
+}
+
+/// `_TestMeta.__prepare__`: returns the namespace registered by the test.
+extern "C" fn prepare_namespace_entry(_argv: *const i64) -> i64 {
+    crate::core::globals::registry_get("types.test.prepare_namespace").unwrap_or(NONE)
+}
+
+/// `__mro_entries__(bases)`: returns the tuple registered by the test.
+extern "C" fn mro_entries_entry(_argv: *const i64) -> i64 {
+    crate::core::globals::registry_get("types.test.mro_entries").unwrap_or(NONE)
+}
+
+#[test]
+fn prepare_class_derives_the_metaclass_and_calls_prepare() {
+    let _guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let expected = value::dict_new(vec![(text("marker"), value::TRUE)]);
+    let prepare = native_method(
+        "_TestMeta.__prepare__",
+        &["cls", "name", "bases"],
+        prepare_namespace_entry,
+    );
+    let roots = crate::heap::root_values(&[expected, prepare]);
+    crate::core::globals::registry_set("types.test.prepare_namespace", expected);
+    let meta = value::class_new_multi(
+        "A".to_string(),
+        vec![value::native_type_class()],
+        NONE,
+        vec![(
+            "__prepare__".to_string(),
+            prepare,
+            MethodKind::Classmethod,
+        )],
+        Vec::new(),
+    );
+    crate::heap::release_roots(roots);
+    assert!(!exc::pending(), "{}", value::to_string(exc::pending_value()));
+    let meta_roots = crate::heap::root_values(&[meta]);
+    let plain = value::class_new("B".to_string(), NONE, Vec::new());
+    let with_meta = value::class_new_multi(
+        "C".to_string(),
+        Vec::new(),
+        meta,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(!exc::pending(), "{}", value::to_string(exc::pending_value()));
+    assert_eq!(value::class_metaclass(with_meta), meta);
+
+    let bases = value::tuple_new(vec![plain, with_meta]);
+    let kwds = value::dict_new(vec![(text("metaclass"), value::native_type_class())]);
+    let call_roots = crate::heap::root_values(&[plain, with_meta, bases, kwds]);
+    let result = prepare_class(&[text("D"), bases, kwds]);
+    assert!(!exc::pending(), "{}", value::to_string(exc::pending_value()));
+    let parts = value::as_tuple(result)
+        .map(|items| items.to_vec())
+        .expect("prepare_class returns a tuple");
+    assert_eq!(parts.len(), 3);
+    // The most derived metaclass of `(B, C)` is `A`, not the explicit `type`.
+    assert_eq!(parts[0], meta);
+    // `__prepare__` supplied the namespace, and the caller's kwds lost only
+    // the `metaclass` entry.
+    assert_eq!(parts[1], expected);
+    assert_eq!(value::as_dict(parts[2]).map(|pairs| pairs.len()), Some(0));
+    crate::heap::release_roots(call_roots);
+    crate::heap::release_roots(meta_roots);
+}
+
+#[test]
+fn resolve_bases_runs_mro_entries_and_keeps_unchanged_tuples() {
+    let _guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+    let first = value::class_new("First".to_string(), NONE, Vec::new());
+    let second = value::class_new("Second".to_string(), NONE, Vec::new());
+    let roots = crate::heap::root_values(&[first, second]);
+
+    // Already classes (or no hook): the original tuple object is returned.
+    let empty = value::tuple_new(Vec::new());
+    assert_eq!(resolve_bases(empty), empty);
+    let unchanged = value::tuple_new(vec![first, second]);
+    assert_eq!(resolve_bases(unchanged), unchanged);
+    assert!(!exc::pending());
+
+    // A non-class base with `__mro_entries__` is expanded.
+    let produced = value::tuple_new(vec![first]);
+    crate::core::globals::registry_set("types.test.mro_entries", produced);
+    let hook = native_method(
+        "_TestBase.__mro_entries__",
+        &["self", "bases"],
+        mro_entries_entry,
+    );
+    let holder = value::class_new_full(
+        "C".to_string(),
+        NONE,
+        vec![(
+            "__mro_entries__".to_string(),
+            hook,
+            MethodKind::Normal,
+        )],
+        Vec::new(),
+    );
+    let instance = value::instance_new(holder);
+    let bases = value::tuple_new(vec![instance]);
+    let resolved = resolve_bases(bases);
+    assert!(!exc::pending(), "{}", value::to_string(exc::pending_value()));
+    assert_eq!(
+        value::as_tuple(resolved).map(|items| items.to_vec()),
+        Some(vec![first])
+    );
+
+    // A typing spelling adds `Generic` after its origin; a builtin-shaped
+    // alias keeps the origin alone.
+    let int_field = value::class_new("int".to_string(), NONE, Vec::new());
+    let int_roots = crate::heap::root_values(&[int_field]);
+    let list_alias = crate::core::container::subscript(
+        crate::modules::typing::constant("List"),
+        int_field,
+    );
+    assert!(!exc::pending(), "{}", value::to_string(exc::pending_value()));
+    let alias_roots = crate::heap::root_values(&[list_alias]);
+    let bases = value::tuple_new(vec![list_alias]);
+    let bases_roots = crate::heap::root_values(&[bases]);
+    let resolved = resolve_bases(bases);
+    assert!(!exc::pending(), "{}", value::to_string(exc::pending_value()));
+    let items = value::as_tuple(resolved)
+        .map(|items| items.to_vec())
+        .expect("alias resolution returns a tuple");
+    assert_eq!(items.len(), 2);
+    assert_eq!(value::class_display_name(items[0]), Some("list"));
+    assert_eq!(value::class_display_name(items[1]), Some("Generic"));
+
+    crate::heap::release_roots(bases_roots);
+    crate::heap::release_roots(alias_roots);
+    crate::heap::release_roots(int_roots);
+    crate::heap::release_roots(roots);
 }
