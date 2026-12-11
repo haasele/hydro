@@ -6372,9 +6372,11 @@ impl<'a> Lowerer<'a> {
         member: Option<&str>,
         path: Option<&str>,
     ) {
-        // The import executes at module initialization and is a module
-        // attribute, so it claims the name like a top-level import.
-        self.claim_import_binding(binding, false);
+        // The import binds at runtime, not from the static tables. It must not
+        // claim the name in `top_level_imports`: a later statement of the same
+        // name — most importantly the handler's own fallback import, as in
+        // `try: import hypothesis` / `except ImportError: from . import stub
+        // as hypothesis` — still has to bind it.
         // A static binding of the same name (an earlier import) cannot stand:
         // the handler may replace the name when this import fails.
         self.forget_module_binding(binding);
@@ -24405,12 +24407,20 @@ impl<'a> Lowerer<'a> {
             slots[index] = Some(self.expr(&keyword.value, fs));
         }
 
-        // Fill omitted slots with `None`; this keeps the positional order and
-        // lets the runtime apply the constructor's defaults. A required
-        // leading parameter (e.g. a missing `target`) is diagnosed at runtime.
+        // Fill the holes before the last supplied argument with `None`; this
+        // keeps the positional order and lets the runtime apply defaults. A
+        // required leading parameter (e.g. a missing `target`) is diagnosed at
+        // runtime. Trailing parameters that were not supplied at all are left
+        // out: a length check then sees the same call CPython's binder sees,
+        // so `f(adobe=False)` does not accidentally pass `ignorechars=None`.
+        let filled = slots
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |last| last + 1);
         Some((
             slots
                 .into_iter()
+                .take(filled)
                 .map(|slot| {
                     slot.unwrap_or(HExpr {
                         kind: HExprKind::Const(Const::None),

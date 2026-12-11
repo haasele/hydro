@@ -1795,6 +1795,26 @@ fn exception_class(name: &str, base_tag: u32) -> i64 {
     class
 }
 
+/// `decimal.FloatOperation`: the signal raised when a float is mixed with a
+/// `Decimal`. CPython derives it from both `DecimalException` and `TypeError`.
+fn float_operation_class() -> i64 {
+    let key = "decimal.exception.FloatOperation";
+    if let Some(class) = crate::core::globals::registry_get(key) {
+        return class;
+    }
+    let decimal_base = exception_class("DecimalException", ARITHMETIC_ERROR);
+    let type_error = crate::core::exc::exception_class(TYPE_ERROR);
+    let class = value::class_new_multi(
+        "FloatOperation".to_string(),
+        vec![decimal_base, type_error],
+        NONE,
+        Vec::new(),
+        Vec::new(),
+    );
+    crate::core::globals::registry_set(key, class);
+    class
+}
+
 /// Derives a `decimal` exception from another exposed `decimal` exception.
 fn derived_exception(name: &str, base: i64) -> i64 {
     let key = format!("decimal.exception.{name}");
@@ -1831,6 +1851,7 @@ pub(crate) fn constant(name: &str) -> i64 {
         "Rounded" => exception_class("Rounded", ARITHMETIC_ERROR),
         "Subnormal" => exception_class("Subnormal", ARITHMETIC_ERROR),
         "Clamped" => exception_class("Clamped", ARITHMETIC_ERROR),
+        "FloatOperation" => float_operation_class(),
         "ConversionSyntax" => derived_exception(
             "ConversionSyntax",
             exception_class("InvalidOperation", ARITHMETIC_ERROR),

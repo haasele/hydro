@@ -3024,8 +3024,20 @@ impl FileState {
             *cursor = content.chars().count();
             file.seek(std::io::SeekFrom::Start(position))
                 .map_err(|error| FileError::Os(error.to_string()))?;
-        } else {
+        } else if read_write || append {
+            // Plain append text mode reports the character count from the
+            // stream's start, matching the existing `tell()` contract; update
+            // modes advance the same way when the write stayed at the cursor.
             *cursor = cursor.saturating_add(count);
+        } else {
+            // A seek may have repositioned a write-only stream, so follow the
+            // descriptor's byte position. Non-seekable writers (pipes) have no
+            // position: keep the character count instead of raising ESPIPE.
+            use std::io::Seek as _;
+            match file.stream_position() {
+                Ok(position) => *cursor = usize::try_from(position).unwrap_or(usize::MAX),
+                Err(_) => *cursor = cursor.saturating_add(count),
+            }
         }
         Ok(count)
     }
@@ -3037,7 +3049,6 @@ impl FileState {
         let mut inner = self.lock();
         let FileInner { body, cursor, .. } = &mut *inner;
         use std::io::Write as _;
-        let read_write = matches!(body, Some(FileBody::ReadWrite(_)));
         let file = write_file(body)?;
         if !binary {
             return Err(FileError::Value(
@@ -3047,16 +3058,14 @@ impl FileState {
         file.write_all(data)
             .map_err(|error| FileError::Os(error.to_string()))?;
         let count = data.len();
-        if read_write {
-            // Follow the OS position: append mode writes at end-of-file even
-            // after a seek.
-            use std::io::Seek as _;
-            let position = file
-                .stream_position()
-                .map_err(|error| FileError::Os(error.to_string()))?;
-            *cursor = usize::try_from(position).unwrap_or(usize::MAX);
-        } else {
-            *cursor = cursor.saturating_add(count);
+        // Follow the OS position: append mode writes at end-of-file and a
+        // write-only stream may have been repositioned by `seek`. Non-seekable
+        // writers (pipes) have no position, so count the bytes instead of
+        // raising ESPIPE.
+        use std::io::Seek as _;
+        match file.stream_position() {
+            Ok(position) => *cursor = usize::try_from(position).unwrap_or(usize::MAX),
+            Err(_) => *cursor = cursor.saturating_add(count),
         }
         Ok(count)
     }
@@ -3129,6 +3138,14 @@ impl FileState {
                 let prefix: String = content.chars().take(clamped).collect();
                 u64::try_from(skip + (*resolved).byte_len(&prefix)).unwrap_or(u64::MAX)
             };
+            file.seek(std::io::SeekFrom::Start(byte_target))
+                .map_err(|error| FileError::Os(error.to_string()))?;
+        }
+        // A write-only descriptor must actually move; its cookie is the byte
+        // position, so the target is used unchanged.
+        if let Some(FileBody::Write(file)) = body {
+            use std::io::Seek as _;
+            let byte_target = u64::try_from(target).unwrap_or(u64::MAX);
             file.seek(std::io::SeekFrom::Start(byte_target))
                 .map_err(|error| FileError::Os(error.to_string()))?;
         }
@@ -3358,7 +3375,13 @@ fn body_len(
     match body {
         Some(FileBody::Read(chars)) => Ok(chars.len()),
         Some(FileBody::ReadBytes(bytes)) => Ok(bytes.len()),
-        Some(FileBody::Write(_)) => Err(FileError::Os("file not open for reading".to_string())),
+        // A write-only body cannot be read back to count characters; its
+        // cookie is the descriptor's byte position, so the file length is the
+        // end position (`tell()` reports CPython's byte offset).
+        Some(FileBody::Write(file)) => file
+            .metadata()
+            .map(|metadata| usize::try_from(metadata.len()).unwrap_or(usize::MAX))
+            .map_err(|error| FileError::Os(error.to_string())),
         Some(FileBody::ReadWrite(file)) => {
             if binary {
                 return file
@@ -3913,9 +3936,10 @@ impl InstanceState {
 /// traced, so a live view keeps it alive. `offset` and `stride` address the
 /// view through the exporter's current payload, which is what makes writes
 /// through a view observable on the buffer (and vice versa). Only
-/// one-dimensional, single-byte-element views are constructed by the runtime;
-/// `shape`/`strides` are still reported (and traced as native state) so the
-/// Python-visible attributes behave.
+/// one-dimensional, single-byte-element views are constructed by the runtime,
+/// except that `cast(..., shape)` records the requested dimensionality in
+/// `ndim`; `shape`/`strides` are still reported (and traced as native state)
+/// so the Python-visible attributes behave.
 pub(crate) struct MemoryViewState {
     /// Exporter object (`bytes`, `bytearray` or `array.array`); `NONE` after
     /// `release()`.
@@ -3938,6 +3962,11 @@ pub(crate) struct MemoryViewState {
     /// the exporter's current length (a `bytearray`/`array.array` that grows or
     /// shrinks is observed live); slices and casts are fixed windows.
     pub(crate) whole: bool,
+    /// Number of dimensions reported by `ndim`. Views are byte-addressed and
+    /// always expose a flat sequence of elements; the count is recorded so a
+    /// `cast(..., shape)` view can still be rejected by single-byte buffer
+    /// consumers and report its dimensionality.
+    pub(crate) ndim: usize,
 }
 
 impl MemoryViewState {
@@ -8084,6 +8113,7 @@ pub(crate) fn memoryview_abi(buffer: i64) -> i64 {
             readonly: !writable,
             released: false,
             whole: true,
+            ndim: 1,
         }),
     )
 }
@@ -8095,6 +8125,7 @@ pub(crate) fn memoryview_with_window(
     length: usize,
     stride: isize,
     format: char,
+    ndim: usize,
 ) -> i64 {
     let readonly = !memoryview_exporter(buffer).unwrap_or(false);
     alloc(
@@ -8109,6 +8140,7 @@ pub(crate) fn memoryview_with_window(
             readonly,
             released: false,
             whole: false,
+            ndim,
         }),
     )
 }

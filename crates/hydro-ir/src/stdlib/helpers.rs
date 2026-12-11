@@ -931,7 +931,7 @@ pub(crate) static DECIMAL_FUNCTIONS: [FunctionSpec; 40] = [
     f("_localcontext_init", 1, 2, Type::None),
 ];
 
-pub(crate) static DECIMAL_CONSTANTS: [ConstantSpec; 26] = [
+pub(crate) static DECIMAL_CONSTANTS: [ConstantSpec; 27] = [
     c("Decimal", Type::Any),
     c("Context", Type::Any),
     c("DefaultContext", Type::Any),
@@ -944,6 +944,7 @@ pub(crate) static DECIMAL_CONSTANTS: [ConstantSpec; 26] = [
     c("Rounded", Type::Any),
     c("Subnormal", Type::Any),
     c("Clamped", Type::Any),
+    c("FloatOperation", Type::Any),
     c("ConversionSyntax", Type::Any),
     c("ROUND_CEILING", Type::Str),
     c("ROUND_DOWN", Type::Str),

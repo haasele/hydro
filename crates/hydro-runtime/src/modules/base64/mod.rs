@@ -160,6 +160,14 @@ fn strict_byte_input(value_arg: i64, _name: &str) -> Result<Vec<u8>, i64> {
                 value::type_name(value_arg)
             )));
         }
+        // `_input_type_check` requires a one-dimensional view: a multi-dim
+        // `cast` view is not a valid single-byte buffer.
+        if view.ndim != 1 {
+            return Err(type_error(&format!(
+                "expected a bytes-like object, not {}",
+                value::type_name(value_arg)
+            )));
+        }
         return value::memoryview_bytes(view).map_err(value_error);
     }
     if let Some(bytes) = array_payload(value_arg) {
@@ -836,8 +844,8 @@ fn a85decode(args: &[i64]) -> i64 {
     let foldspaces = flag_argument(argument(args, 1), false);
     let adobe = flag_argument(argument(args, 2), false);
     // An omitted `ignorechars` uses CPython's whitespace default; an explicit
-    // `None` is a `TypeError` (the runtime pads omitted trailing slots, so the
-    // argument count distinguishes the two).
+    // `None` is a `TypeError` (the frontend drops unsupplied trailing slots,
+    // so the argument count distinguishes the two).
     let ignorechars = if args.len() <= 3 {
         b" \t\n\r\x0b".to_vec()
     } else {

@@ -1489,8 +1489,12 @@ fn context_protocol_error(cm: i64) -> i64 {
 /// the instance shadows the name.
 fn enter_context_core(cm: i64) -> Option<(i64, i64)> {
     let class = value::type_class(cm);
-    let has_enter = value::class_lookup(class, "__enter__").is_some();
-    let has_exit = value::class_lookup(class, "__exit__").is_some();
+    // File objects dispatch their protocol methods dynamically, so their
+    // cached native class carries no `__enter__`/`__exit__` entries even
+    // though `getattr` below returns them.
+    let dynamic_file_manager = value::as_file(cm).is_some();
+    let has_enter = dynamic_file_manager || value::class_lookup(class, "__enter__").is_some();
+    let has_exit = dynamic_file_manager || value::class_lookup(class, "__exit__").is_some();
     if !has_enter || !has_exit {
         context_protocol_error(cm);
         return None;

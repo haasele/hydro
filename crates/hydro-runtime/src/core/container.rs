@@ -2388,6 +2388,7 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
                 0,
                 1,
                 view.format,
+                view.ndim,
             );
         }
         let first = positions[0] as i128;
@@ -2405,6 +2406,7 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
             positions.len(),
             stride,
             view.format,
+            view.ndim,
         );
     }
     if let Some(bytes) = value::as_bytes(obj) {
