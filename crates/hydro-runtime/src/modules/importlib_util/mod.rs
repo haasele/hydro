@@ -484,14 +484,17 @@ pub(crate) fn resolve_module_with_path(name: &str, path: Option<&[String]>) -> O
         } else {
             None
         };
-        // A parent with a real `__path__` that lacks the leaf has no such
-        // submodule. A parent with no path at all (`None`) is a plain module,
-        // which CPython reports as "not a package". An *empty* path marks a
-        // native package such as `unittest`: the central table has no
-        // directory for it, but a source tree on `sys.path` still holds
-        // `unittest/mock.py`, so the dotted-name walk below must run.
+        // A parent with a real `__path__` that lacks the leaf can still be
+        // satisfied by another search root: Hydro resolves a dotted name
+        // per root (`docs/STDLIB.md`), so the vendored tree can provide
+        // `test.support` while `test` itself comes from an earlier root.
+        // A parent with no path at all (`None`) is a plain module, which
+        // CPython reports as "not a package". An *empty* path marks a native
+        // package such as `unittest`: the central table has no directory for
+        // it, but a source tree on `sys.path` still holds `unittest/mock.py`,
+        // so the dotted-name walk below must run.
         let fallback = match (&parent_dirs, &resolved_parent) {
-            (Some(dirs), _) => dirs.is_empty(),
+            (Some(_), _) => true,
             (None, Some(found_parent)) => match found_parent.search_locations.as_deref() {
                 Some(dirs) => dirs.is_empty() && found_parent.loader == LoaderKind::Builtin,
                 None => false,

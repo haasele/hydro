@@ -856,8 +856,19 @@ fn format_native(value: i64, spec_text: &str) -> Result<String, FormatError> {
             {
                 format_other(value, spec_text)
             }
-            Some(_) => call_user_format(value, spec_text),
-            None => format_other(value, spec_text),
+            Some(value::ClassEntry::Method(kind, function)) => {
+                call_user_format(value, class, kind, function, spec_text)
+            }
+            Some(value::ClassEntry::Attr(function)) if value::as_function(function).is_some() => {
+                call_user_format(
+                    value,
+                    class,
+                    hydro_ir::MethodKind::Normal,
+                    function,
+                    spec_text,
+                )
+            }
+            _ => format_other(value, spec_text),
         };
     }
 
@@ -894,15 +905,38 @@ fn format_native(value: i64, spec_text: &str) -> Result<String, FormatError> {
 }
 
 /// Calls a user class's `__format__` with the raw spec text, checking the
-/// returned value's type. Calling the method directly keeps formatting from
-/// re-entering this dispatcher (CPython's `PyObject_Format` does the same).
-fn call_user_format(value: i64, spec_text: &str) -> Result<String, FormatError> {
+/// returned value's type. The method resolved on the type is invoked directly
+/// (CPython's `PyObject_Format` looks `__format__` up on `type(value)`, so an
+/// instance attribute of the same name must not shadow it), and calling it
+/// directly also keeps formatting from re-entering this dispatcher.
+fn call_user_format(
+    value: i64,
+    class: i64,
+    kind: hydro_ir::MethodKind,
+    function: i64,
+    spec_text: &str,
+) -> Result<String, FormatError> {
     let receiver_roots = crate::heap::root_values(&[value]);
     let spec_value = value::str_alloc(spec_text.to_string());
     let spec_roots = crate::heap::root_values(&[spec_value]);
     let before = crate::exc::pending_value();
     let args = [spec_value];
-    let result = crate::core::methods::call(value, b"__format__".as_ptr(), 10, 1, args.as_ptr());
+    let result = if !value::function_signature(function).is_empty()
+        && value::function_full_entry(function) != 0
+    {
+        crate::core::methods::call_user_method(
+            value,
+            class,
+            kind,
+            function,
+            "__format__",
+            &args,
+            &[],
+        )
+    } else {
+        let call_args = [value, spec_value];
+        crate::core::builtins::call(function, call_args.len(), call_args.as_ptr())
+    };
     crate::heap::release_roots(spec_roots);
     crate::heap::release_roots(receiver_roots);
     if let Some(error) = take_pending_error(before) {

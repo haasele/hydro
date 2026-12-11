@@ -5873,6 +5873,42 @@ fn builtin_scalar_dir_names(type_name: &str, names: &mut Vec<String>) -> bool {
             names.push("__bool__".to_string());
             true
         }
+        "generator" => {
+            names.extend(OBJECT_PROTOCOL_NAMES.iter().map(|name| (*name).to_string()));
+            names.extend(
+                [
+                    "__iter__",
+                    "__next__",
+                    "close",
+                    "send",
+                    "throw",
+                    "gi_code",
+                    "gi_frame",
+                    "gi_running",
+                    "gi_yieldfrom",
+                ]
+                .map(str::to_string),
+            );
+            true
+        }
+        "async_generator" => {
+            names.extend(OBJECT_PROTOCOL_NAMES.iter().map(|name| (*name).to_string()));
+            names.extend(
+                [
+                    "__aiter__",
+                    "__anext__",
+                    "aclose",
+                    "asend",
+                    "athrow",
+                    "ag_await",
+                    "ag_code",
+                    "ag_frame",
+                    "ag_running",
+                ]
+                .map(str::to_string),
+            );
+            true
+        }
         _ => false,
     }
 }

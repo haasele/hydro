@@ -21529,26 +21529,12 @@ impl<'a> Lowerer<'a> {
             ast::ConversionFlag::Ascii => 3,
         };
 
-        // Plain `{value}` and `{value!s}` are exactly `str(value)`. A static
-        // empty spec keeps that shortcut; a dynamic spec must always be
-        // evaluated (it can have side effects), so it takes the full path.
+        // `{value}` is `format(value, "")`, not `str(value)`: a type that
+        // overrides `__format__` must be honoured even for an empty spec
+        // (CPython's `object.__format__` only falls back to `str()` when the
+        // type does not override the slot). `{value!s}` reaches the same
+        // runtime formatting path, which applies the conversion first.
         let static_spec = fv.format_spec.as_deref().map(static_format_spec);
-        let static_empty = match &static_spec {
-            None => true,
-            Some(Ok(text)) => text.is_empty(),
-            Some(Err(())) => false,
-        };
-        if conversion <= 1 && static_empty {
-            return HExpr {
-                kind: HExprKind::Call {
-                    callee: Callee::Builtin(Builtin::Str),
-                    args: vec![value],
-                },
-                ty: Ty::Concrete(Type::Str),
-                line,
-                col,
-            };
-        }
 
         let spec_expr = match static_spec {
             None => HExpr {

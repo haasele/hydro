@@ -2308,10 +2308,16 @@ fn async_with_awaits_aenter_and_aexit() {
     let hydro_ir::StmtKind::If { then_body, .. } = &f.body[0].kind else {
         panic!("expected the async-with block, got {:?}", f.body[0].kind);
     };
-    assert_eq!(then_body.len(), 4, "manager, exception slot, entry, try");
+    assert_eq!(
+        then_body.len(),
+        6,
+        "manager, exception slot, protocol guards, entry, try"
+    );
+    assert!(matches!(&then_body[2].kind, hydro_ir::StmtKind::If { .. }));
+    assert!(matches!(&then_body[3].kind, hydro_ir::StmtKind::If { .. }));
 
-    let hydro_ir::StmtKind::Assign { value, .. } = &then_body[2].kind else {
-        panic!("expected the entry binding, got {:?}", then_body[2].kind);
+    let hydro_ir::StmtKind::Assign { value, .. } = &then_body[4].kind else {
+        panic!("expected the entry binding, got {:?}", then_body[4].kind);
     };
     let hydro_ir::ExprKind::Await { value } = &value.kind else {
         panic!("expected `await __aenter__()`");
@@ -2325,15 +2331,15 @@ fn async_with_awaits_aenter_and_aexit() {
         handlers,
         finally_body,
         ..
-    } = &then_body[3].kind
+    } = &then_body[5].kind
     else {
-        panic!("expected the __aexit__ try, got {:?}", then_body[3].kind);
+        panic!("expected the __aexit__ try, got {:?}", then_body[5].kind);
     };
     assert_eq!(handlers.len(), 1);
     assert_eq!(handlers[0].exc, Some(ExcKind::BaseException));
     assert!(handlers[0].binding.is_some());
 
-    // The handler awaits `__aexit__(type(exc), exc, None)`.
+    // The handler awaits `__aexit__(type(exc), exc, exc.__traceback__)`.
     let hydro_ir::StmtKind::If {
         cond, then_body, ..
     } = &handlers[0].body[0].kind
@@ -2359,7 +2365,15 @@ fn async_with_awaits_aenter_and_aexit() {
             ..
         }
     ));
-    assert_eq!(args[2].ty, Type::Any, "Hydro passes None as the traceback");
+    let hydro_ir::ExprKind::GetAttr { name, .. } = &args[2].kind else {
+        panic!("expected `.__traceback__`, got {:?}", args[2].kind);
+    };
+    assert_eq!(name, "__traceback__");
+    assert_eq!(
+        args[2].ty,
+        Type::Any,
+        "the traceback is only known at runtime"
+    );
     assert!(matches!(
         &then_body[0].kind,
         hydro_ir::StmtKind::Raise { exc: None, .. }

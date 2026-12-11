@@ -2812,10 +2812,12 @@ fn with_open_lowers_to_try_with_exit_guard() {
     assert_eq!(exit_local_name(locals, finally_body), "$with0");
 
     // Prelude: evaluate `open(...)` once into `$with0`, seed the exception
-    // slot with `None`, then bind `f` to the result of
-    // `$with0.__enter__()`. All of this runs before the `try`, so a failing
-    // `__enter__` never reaches `__exit__`.
-    assert_eq!(prelude.len(), 3);
+    // slot with `None`, guard the `__exit__`/`__enter__` protocol lookups,
+    // then bind `f` to the result of `$with0.__enter__()`. All of this runs
+    // before the `try`, so a failing `__enter__` never reaches `__exit__`.
+    assert_eq!(prelude.len(), 5);
+    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
+    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
     let HStmtKind::Assign { target, value } = &prelude[0].kind else {
         panic!("expected the hidden local assignment");
     };
@@ -2840,7 +2842,7 @@ fn with_open_lowers_to_try_with_exit_guard() {
     assert!(locals[*target as usize].name.starts_with("$wexc"));
     assert!(matches!(value.kind, HExprKind::Const(Const::None)));
 
-    let HStmtKind::Assign { target, value } = &prelude[2].kind else {
+    let HStmtKind::Assign { target, value } = &prelude[4].kind else {
         panic!("expected the `as f` assignment");
     };
     assert_eq!(locals[*target as usize].name, "f");
@@ -2876,8 +2878,10 @@ fn with_without_target_still_calls_enter() {
     assert!(diags.is_empty(), "{diags:?}");
     let locals = &hir.functions[0].locals;
     let (prelude, _) = with_parts(&hir.functions[0].body[0]);
-    assert_eq!(prelude.len(), 3);
-    let HStmtKind::Expr(enter) = &prelude[2].kind else {
+    assert_eq!(prelude.len(), 5);
+    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
+    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
+    let HStmtKind::Expr(enter) = &prelude[4].kind else {
         panic!("expected an __enter__() expression statement");
     };
     let HExprKind::MethodCall {
@@ -2906,7 +2910,9 @@ fn multiple_with_items_exit_in_reverse_order() {
     assert_eq!(hir.functions[0].body.len(), 1);
 
     let (outer_prelude, outer) = with_parts(&hir.functions[0].body[0]);
-    assert_eq!(outer_prelude.len(), 3);
+    assert_eq!(outer_prelude.len(), 5);
+    assert!(matches!(&outer_prelude[2].kind, HStmtKind::If { .. }));
+    assert!(matches!(&outer_prelude[3].kind, HStmtKind::If { .. }));
     // The first written manager is evaluated and entered first, so its try is
     // the outer one and its exit runs last. Items are lowered last-to-first,
     // so the outer manager owns the later `$withN` slots.
@@ -2920,7 +2926,7 @@ fn multiple_with_items_exit_in_reverse_order() {
     };
     assert_eq!(exit_local_name(locals, finally_body), outer_manager);
 
-    assert_eq!(body.len(), 4, "second prelude plus its try");
+    assert_eq!(body.len(), 6, "second prelude plus its try");
     let inner_manager = assigned_local(locals, &body[0]);
     assert_eq!(open_argument(&body[0]), "b");
     assert_ne!(inner_manager, outer_manager);
@@ -2928,7 +2934,7 @@ fn multiple_with_items_exit_in_reverse_order() {
         body: inner_body,
         finally_body,
         ..
-    } = &body[3].kind
+    } = &body[5].kind
     else {
         panic!("expected the inner try");
     };
@@ -2947,13 +2953,15 @@ fn with_exit_runs_from_finally_after_a_raising_body() {
     // statement; only the assignment to the target is missing.
     assert_eq!(
         prelude.len(),
-        3,
-        "context expression, exception seed, enter"
+        5,
+        "context expression, exception seed, protocol guards, enter"
     );
-    let HStmtKind::Expr(enter) = &prelude[2].kind else {
+    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
+    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
+    let HStmtKind::Expr(enter) = &prelude[4].kind else {
         panic!(
             "expected the __enter__() statement, got {:?}",
-            prelude[2].kind
+            prelude[4].kind
         );
     };
     assert_eq!(method_name(enter), "__enter__");
@@ -2999,17 +3007,19 @@ fn with_attribute_target_stores_the_entered_value() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let (prelude, try_stmt) = with_parts(&f.body[0]);
-    // The context expression, the exception seed and the attribute store run
-    // before the guarded body. `__enter__()` is evaluated first and the
-    // receiver afterwards, exactly like CPython's `STORE_ATTR`.
-    assert_eq!(prelude.len(), 3);
+    // The context expression, the exception seed, the protocol guards and the
+    // attribute store run before the guarded body. `__enter__()` is evaluated
+    // first and the receiver afterwards, exactly like CPython's `STORE_ATTR`.
+    assert_eq!(prelude.len(), 5);
+    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
+    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
     let HStmtKind::SetAttr {
         object,
         name,
         value,
-    } = &prelude[2].kind
+    } = &prelude[4].kind
     else {
-        panic!("expected the attribute store, got {:?}", prelude[2].kind);
+        panic!("expected the attribute store, got {:?}", prelude[4].kind);
     };
     assert_eq!(name, "handles");
     let HExprKind::Local(receiver) = &object.kind else {
@@ -3028,13 +3038,15 @@ fn with_subscript_target_stores_the_entered_value() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let (prelude, _) = with_parts(&f.body[0]);
+    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
+    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
     let HStmtKind::SetSubscript {
         object,
         index,
         value,
-    } = &prelude[2].kind
+    } = &prelude[4].kind
     else {
-        panic!("expected the subscript store, got {:?}", prelude[2].kind);
+        panic!("expected the subscript store, got {:?}", prelude[4].kind);
     };
     let HExprKind::Local(receiver) = &object.kind else {
         panic!("expected the `targets` local, got {:?}", object.kind);
@@ -3052,9 +3064,11 @@ fn with_tuple_target_unpacks_the_entered_value() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let (prelude, try_stmt) = with_parts(&f.body[0]);
-    assert_eq!(prelude.len(), 3);
-    let HStmtKind::Unpack { targets, value } = &prelude[2].kind else {
-        panic!("expected the unpacking store, got {:?}", prelude[2].kind);
+    assert_eq!(prelude.len(), 5);
+    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
+    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
+    let HStmtKind::Unpack { targets, value } = &prelude[4].kind else {
+        panic!("expected the unpacking store, got {:?}", prelude[4].kind);
     };
     // `__enter__()` is the source value; the plain names bind left to right.
     assert_eq!(method_name(value), "__enter__");
@@ -3077,8 +3091,10 @@ fn with_nested_tuple_target_unpacks_the_entered_value() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let (prelude, _) = with_parts(&f.body[0]);
-    let HStmtKind::Unpack { targets, value } = &prelude[2].kind else {
-        panic!("expected the unpacking store, got {:?}", prelude[2].kind);
+    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
+    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
+    let HStmtKind::Unpack { targets, value } = &prelude[4].kind else {
+        panic!("expected the unpacking store, got {:?}", prelude[4].kind);
     };
     assert_eq!(method_name(value), "__enter__");
     assert_eq!(targets.len(), 2, "the outer sequence has two elements");
@@ -3114,15 +3130,18 @@ fn async_with_attribute_target_stores_the_awaited_value() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let stmts = block_body(&f.body[0]);
-    assert_eq!(stmts.len(), 4, "{stmts:?}");
-    // `$with = cm`, `$aexc = None`, `self.value = await $with.__aenter__()`.
+    assert_eq!(stmts.len(), 6, "{stmts:?}");
+    // `$with = cm`, `$aexc = None`, then the `__aexit__`/`__aenter__`
+    // protocol guards, then `self.value = await $with.__aenter__()`.
+    assert!(matches!(&stmts[2].kind, HStmtKind::If { .. }));
+    assert!(matches!(&stmts[3].kind, HStmtKind::If { .. }));
     let HStmtKind::SetAttr {
         object,
         name,
         value,
-    } = &stmts[2].kind
+    } = &stmts[4].kind
     else {
-        panic!("expected the attribute store, got {:?}", stmts[2].kind);
+        panic!("expected the attribute store, got {:?}", stmts[4].kind);
     };
     assert_eq!(name, "value");
     let HExprKind::Local(receiver) = &object.kind else {
@@ -3340,13 +3359,15 @@ fn with_enter_failure_does_not_call_exit() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let (prelude, try_stmt) = with_parts(&f.body[0]);
-    // `$with = cm`, `$wexc = None`, `cm.__enter__()` all precede the try, so
-    // an exception from either the context expression or `__enter__` leaves
-    // this manager without an `__exit__` call.
-    assert_eq!(prelude.len(), 3);
+    // `$with = cm`, `$wexc = None`, the protocol guards and `cm.__enter__()`
+    // all precede the try, so an exception from either the context expression
+    // or `__enter__` leaves this manager without an `__exit__` call.
+    assert_eq!(prelude.len(), 5);
     assert_eq!(assigned_local(&f.locals, &prelude[0]), "$with0");
     assert!(assigned_local(&f.locals, &prelude[1]).starts_with("$wexc"));
-    let HStmtKind::Expr(enter) = &prelude[2].kind else {
+    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
+    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
+    let HStmtKind::Expr(enter) = &prelude[4].kind else {
         panic!("expected the __enter__() statement");
     };
     assert_eq!(method_name(enter), "__enter__");
@@ -3410,7 +3431,12 @@ fn with_exception_path_passes_type_and_instance() {
     };
     assert_eq!(f.locals[*exc as usize].name.as_str(), exc_name);
     assert!(matches!(&args[1].kind, HExprKind::Local(local) if local == exc));
-    assert!(matches!(&args[2].kind, HExprKind::Const(Const::None)));
+    // CPython forwards the handled exception's traceback as the third argument.
+    let HExprKind::GetAttr { object, name } = &args[2].kind else {
+        panic!("expected `$wexc.__traceback__`, got {:?}", args[2].kind);
+    };
+    assert_eq!(name, "__traceback__");
+    assert!(matches!(&object.kind, HExprKind::Local(local) if local == exc));
 }
 
 #[test]
@@ -7060,27 +7086,52 @@ class Model:
     species = 'human'
 ";
     let hir = lower_ok(source);
-    let annotations = find_stmt(
+    // The annotated fields publish `__annotations__` through a hidden local
+    // that is filled entry by entry (PEP 649: an unresolvable annotation must
+    // not abort the class body), so the class statement runs inside the
+    // parked-value block.
+    let model = find_stmt(
         &hir.functions[0].body,
         &|stmt| matches!(&stmt.kind, HStmtKind::ClassDef { name, .. } if name == "Model"),
     )
-    .and_then(|stmt| match &stmt.kind {
-        HStmtKind::ClassDef { attributes, .. } => attributes
-            .iter()
-            .find_map(|(name, value)| (name == "__annotations__").then_some(value)),
-        _ => unreachable!(),
-    })
-    .expect("Model must publish __annotations__");
-    assert_eq!(dict_keys(annotations), ["name", "age"]);
-    let HStmtKind::ClassDef { attributes, .. } = &find_stmt(
-        &hir.functions[0].body,
-        &|stmt| matches!(&stmt.kind, HStmtKind::ClassDef { name, .. } if name == "Model"),
-    )
-    .expect("Model class")
-    .kind
-    else {
+    .expect("Model class");
+    let HStmtKind::ClassDef { attributes, .. } = &model.kind else {
         unreachable!()
     };
+    let annotations = attributes
+        .iter()
+        .find_map(|(name, value)| (name == "__annotations__").then_some(value))
+        .expect("Model must publish __annotations__");
+    let HExprKind::Local(annotations_local) = &annotations.kind else {
+        panic!(
+            "expected the parked annotations dict, got {:?}",
+            annotations.kind
+        );
+    };
+    let HStmtKind::If { then_body, .. } = &hir.functions[0].body[0].kind else {
+        panic!(
+            "expected the annotation prelude, got {:?}",
+            hir.functions[0].body[0].kind
+        );
+    };
+    let mut names = Vec::new();
+    for stmt in then_body {
+        let HStmtKind::Try { body, .. } = &stmt.kind else {
+            continue;
+        };
+        for inner in body {
+            let HStmtKind::SetSubscript { object, index, .. } = &inner.kind else {
+                continue;
+            };
+            if !matches!(&object.kind, HExprKind::Local(local) if local == annotations_local) {
+                continue;
+            }
+            if let HExprKind::Const(Const::Str(name)) = &index.kind {
+                names.push(name.clone());
+            }
+        }
+    }
+    assert_eq!(names, ["name", "age"]);
     assert!(attributes.iter().any(|(name, _)| name == "age"));
     assert!(attributes.iter().any(|(name, _)| name == "species"));
 }
@@ -7738,16 +7789,21 @@ fn class_attributes_are_frozen_in_the_class_statement() {
     let source = "class C:\n    mark = 7\n    ratio: int = 1\n";
     let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
+    // `ratio: int = 1` fills `__annotations__`, so the class statement runs
+    // inside the parked-value block; the frozen attributes are still all in
+    // the class definition itself.
+    let class_stmt = find_stmt(
+        &hir.functions[0].body,
+        &|stmt| matches!(&stmt.kind, HStmtKind::ClassDef { name, .. } if name == "C"),
+    )
+    .expect("class C");
     let HStmtKind::ClassDef {
         methods,
         attributes,
         ..
-    } = &hir.functions[0].body[0].kind
+    } = &class_stmt.kind
     else {
-        panic!(
-            "expected a class definition, got {:?}",
-            hir.functions[0].body[0].kind
-        );
+        panic!("expected a class definition, got {:?}", class_stmt.kind);
     };
     assert!(methods.is_empty(), "{methods:?}");
     let names: Vec<&str> = attributes.iter().map(|(name, _)| name.as_str()).collect();
@@ -7772,10 +7828,20 @@ fn class_attributes_are_frozen_in_the_class_statement() {
 
     crate::sema::check(&hir, &mut infer, "test.py").expect("valid program");
     let program = crate::sema::emit(&hir, &mut infer);
+    let body = &program.functions[0].body;
+    let class_body = match &body[0].kind {
+        hydro_ir::StmtKind::If { then_body, .. } => then_body,
+        hydro_ir::StmtKind::ClassDef { .. } => body,
+        other => panic!("expected the class block, got {other:?}"),
+    };
     let hydro_ir::StmtKind::ClassDef {
         attributes: emitted,
         ..
-    } = &program.functions[0].body[0].kind
+    } = &class_body
+        .iter()
+        .find(|stmt| matches!(&stmt.kind, hydro_ir::StmtKind::ClassDef { .. }))
+        .expect("class statement")
+        .kind
     else {
         panic!("expected a class statement");
     };
@@ -9181,9 +9247,10 @@ fn async_with_awaits_aenter_and_guards_aexit() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let stmts = block_body(&f.body[0]);
-    assert_eq!(stmts.len(), 4, "{stmts:?}");
+    assert_eq!(stmts.len(), 6, "{stmts:?}");
 
-    // `$with = cm`, `$aexc = None`, `value = await $with.__aenter__()`.
+    // `$with = cm`, `$aexc = None`, the `__aexit__`/`__aenter__` protocol
+    // guards, `value = await $with.__aenter__()`, then the guarded try.
     let HStmtKind::Assign {
         target: manager, ..
     } = &stmts[0].kind
@@ -9196,12 +9263,14 @@ fn async_with_awaits_aenter_and_guards_aexit() {
     };
     assert!(f.locals[*exc as usize].name.starts_with("$aexc"));
     assert!(matches!(value.kind, HExprKind::Const(Const::None)));
+    assert!(matches!(&stmts[2].kind, HStmtKind::If { .. }));
+    assert!(matches!(&stmts[3].kind, HStmtKind::If { .. }));
     let HStmtKind::Assign {
         target: bound,
         value,
-    } = &stmts[2].kind
+    } = &stmts[4].kind
     else {
-        panic!("expected the as binding, got {:?}", stmts[2].kind);
+        panic!("expected the as binding, got {:?}", stmts[4].kind);
     };
     assert_eq!(f.locals[*bound as usize].name, "value");
     awaited_method(value, "__aenter__");
@@ -9211,9 +9280,9 @@ fn async_with_awaits_aenter_and_guards_aexit() {
         handlers,
         else_body,
         finally_body,
-    } = &stmts[3].kind
+    } = &stmts[5].kind
     else {
-        panic!("expected the __aexit__ try, got {:?}", stmts[3].kind);
+        panic!("expected the __aexit__ try, got {:?}", stmts[5].kind);
     };
     assert!(matches!(body[0].kind, HStmtKind::Expr(_)));
     assert!(else_body.is_empty());
@@ -9221,7 +9290,7 @@ fn async_with_awaits_aenter_and_guards_aexit() {
     assert_eq!(handlers[0].exc, Some(ExcKind::BaseException));
     assert_eq!(handlers[0].binding, Some(*exc));
 
-    // `if not await __aexit__(type(exc), exc, None): raise`
+    // `if not await __aexit__(type(exc), exc, exc.__traceback__): raise`
     let HStmtKind::If {
         cond, then_body, ..
     } = &handlers[0].body[0].kind
@@ -9248,7 +9317,12 @@ fn async_with_awaits_aenter_and_guards_aexit() {
         }
     ));
     assert!(matches!(&args[1].kind, HExprKind::Local(local) if local == exc));
-    assert!(matches!(&args[2].kind, HExprKind::Const(Const::None)));
+    // CPython forwards the handled exception's traceback as the third argument.
+    let HExprKind::GetAttr { object, name } = &args[2].kind else {
+        panic!("expected `$aexc.__traceback__`, got {:?}", args[2].kind);
+    };
+    assert_eq!(name, "__traceback__");
+    assert!(matches!(&object.kind, HExprKind::Local(local) if local == exc));
     assert!(matches!(
         &then_body[0].kind,
         HStmtKind::Raise { exc: None, .. }
@@ -10021,10 +10095,17 @@ def make(n):
 
     // The `def` binding is a cell allocated at entry, so the closure can
     // capture it before it holds anything and the definition fills it in.
+    // The cell starts at the unbound sentinel so a read before the `def`
+    // executes raises `UnboundLocalError`, as it does in CPython.
     assert!(
         matches!(
             &outer.body[0].kind,
-            HStmtKind::CellInit { target, value } if *target == fact_local && value.is_none()
+            HStmtKind::CellInit { target, value: Some(value) }
+                if *target == fact_local
+                    && matches!(
+                        &value.kind,
+                        HExprKind::GlobalGet { name, .. } if name == UNBOUND_SENTINEL
+                    )
         ),
         "expected the entry cell for fact, got {:?}",
         outer.body[0].kind
@@ -10488,10 +10569,49 @@ fn captured_mutations_lower_to_shared_cells() {
     assert_eq!(captures, &vec![x_local]);
 
     let inc = function(&hir, "outer.inc");
-    assert!(matches!(&inc.body[0].kind, HStmtKind::CellAssign { .. }));
+    let inc_x = inc
+        .locals
+        .iter()
+        .position(|local| local.name == "x")
+        .expect("inc x") as LocalId;
+    // `x += 1` reads the free cell before storing it, so the read carries the
+    // unbound-cell check; the store itself still goes through the shared cell.
+    let cell_assign = inc
+        .body
+        .iter()
+        .position(|stmt| matches!(&stmt.kind, HStmtKind::CellAssign { .. }))
+        .expect("the nonlocal update must store through the cell");
+    assert!(
+        inc.body[..cell_assign]
+            .iter()
+            .all(|stmt| matches!(&stmt.kind, HStmtKind::If { .. })),
+        "only the unbound-cell guard may precede the cell store: {:?}",
+        inc.body
+    );
+    assert!(
+        matches!(
+            &inc.body[cell_assign].kind,
+            HStmtKind::CellAssign { target, .. } if *target == inc_x
+        ),
+        "expected the shared-cell store, got {:?}",
+        inc.body[cell_assign].kind
+    );
     let get = function(&hir, "outer.get");
-    let HStmtKind::Return(Some(value)) = &get.body[0].kind else {
-        panic!("expected get return, got {:?}", get.body[0].kind);
+    // The read of the free cell carries the same unbound-cell check first.
+    let get_return = get
+        .body
+        .iter()
+        .position(|stmt| matches!(&stmt.kind, HStmtKind::Return(_)))
+        .expect("get must return the cell value");
+    assert!(
+        get.body[..get_return]
+            .iter()
+            .all(|stmt| matches!(&stmt.kind, HStmtKind::If { .. })),
+        "only the unbound-cell guard may precede the return: {:?}",
+        get.body
+    );
+    let HStmtKind::Return(Some(value)) = &get.body[get_return].kind else {
+        panic!("expected get return, got {:?}", get.body[get_return].kind);
     };
     assert!(matches!(value.kind, HExprKind::CellGet(_)));
 }
@@ -12942,11 +13062,15 @@ class Bench:
 ";
     let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
-    let HStmtKind::ClassDef { name, methods, .. } = &hir.functions[0].body[0].kind else {
-        panic!(
-            "expected a class definition, got {:?}",
-            hir.functions[0].body[0].kind
-        );
+    // The annotated fields publish `__annotations__`, so the class statement
+    // runs inside the parked-value block.
+    let class_stmt = find_stmt(
+        &hir.functions[0].body,
+        &|stmt| matches!(&stmt.kind, HStmtKind::ClassDef { name, .. } if name == "Bench"),
+    )
+    .expect("Bench class");
+    let HStmtKind::ClassDef { name, methods, .. } = &class_stmt.kind else {
+        panic!("expected a class definition, got {:?}", class_stmt.kind);
     };
     assert_eq!(name, "Bench");
     let init_id = methods
@@ -13026,9 +13150,16 @@ class ClinicError:
             ParamKind::KwOnly,
         ]
     );
-    // The `_: KW_ONLY` sentinel itself never becomes a class attribute.
+    // The `_: KW_ONLY` sentinel itself never becomes a class attribute. The
+    // annotated fields publish `__annotations__`, so the class statement runs
+    // inside the parked-value block.
+    let class_stmt = find_stmt(
+        &hir.functions[0].body,
+        &|stmt| matches!(&stmt.kind, HStmtKind::ClassDef { name, .. } if name == "ClinicError"),
+    )
+    .expect("ClinicError class");
     assert!(matches!(
-        &hir.functions[0].body[0].kind,
+        &class_stmt.kind,
         HStmtKind::ClassDef { attributes, .. }
             if !attributes.iter().any(|(name, _)| name == "_")
     ));
@@ -13188,21 +13319,44 @@ class Console:
     let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
 
-    let HStmtKind::ClassDef { bases, .. } = hir.functions[0]
-        .body
-        .iter()
-        .find_map(|stmt| match &stmt.kind {
-            HStmtKind::ClassDef { name, .. } if name == "ConsoleThreadLocals" => Some(&stmt.kind),
-            _ => None,
-        })
-        .expect("ConsoleThreadLocals class")
-    else {
+    // The annotated fields publish `__annotations__`, so the class statement
+    // is wrapped in its parked-value block.
+    let class_stmt = find_stmt(&hir.functions[0].body, &|stmt| {
+        matches!(&stmt.kind, HStmtKind::ClassDef { name, .. } if name == "ConsoleThreadLocals")
+    })
+    .expect("ConsoleThreadLocals class");
+    let HStmtKind::ClassDef { bases, .. } = &class_stmt.kind else {
         panic!("expected the ConsoleThreadLocals class");
     };
+    // The base is evaluated before the annotation prelude and parked in a
+    // hidden local; the class statement consumes that local.
+    let base_expr = bases
+        .first()
+        .expect("ConsoleThreadLocals must keep its base class");
+    let HExprKind::Local(base_local) = &base_expr.kind else {
+        panic!("expected the parked base local, got {:?}", base_expr.kind);
+    };
+    assert!(
+        hir.functions[0].locals[*base_local as usize]
+            .name
+            .starts_with("$classbase"),
+        "the base must be parked in a $classbase local"
+    );
+    let parked_base = find_stmt(&hir.functions[0].body, &|stmt| {
+        matches!(
+            &stmt.kind,
+            HStmtKind::Assign { target, .. } if target == base_local
+        )
+    })
+    .and_then(|stmt| match &stmt.kind {
+        HStmtKind::Assign { value, .. } => Some(value),
+        _ => None,
+    })
+    .expect("the parked base assignment");
     assert!(
         matches!(
-            bases.first().map(|base| &base.kind),
-            Some(HExprKind::ModuleAttr { module, name })
+            &parked_base.kind,
+            HExprKind::ModuleAttr { module, name }
                 if module == "threading" && name == "local"
         ),
         "threading.local must stay the base class"
@@ -13331,11 +13485,15 @@ class Manual:
 ";
     let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
-    let HStmtKind::ClassDef { methods, .. } = &hir.functions[0].body[0].kind else {
-        panic!(
-            "expected a class definition, got {:?}",
-            hir.functions[0].body[0].kind
-        );
+    // The annotated fields publish `__annotations__`, so the class statement
+    // runs inside the parked-value block.
+    let class_stmt = find_stmt(
+        &hir.functions[0].body,
+        &|stmt| matches!(&stmt.kind, HStmtKind::ClassDef { name, .. } if name == "Manual"),
+    )
+    .expect("Manual class");
+    let HStmtKind::ClassDef { methods, .. } = &class_stmt.kind else {
+        panic!("expected a class definition, got {:?}", class_stmt.kind);
     };
     assert!(
         !methods
@@ -13476,11 +13634,14 @@ info = ComputedFieldInfo(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, True)
     };
     assert_eq!(args.len(), 12);
 
-    let HStmtKind::ClassDef { attributes, .. } = &hir.functions[0].body[0].kind else {
-        panic!(
-            "expected a class definition, got {:?}",
-            hir.functions[0].body[0].kind
-        );
+    // The annotated fields publish `__annotations__`, so the class statement
+    // runs inside the parked-value block.
+    let class_stmt = find_stmt(&hir.functions[0].body, &|stmt| {
+        matches!(&stmt.kind, HStmtKind::ClassDef { name, .. } if name == "ComputedFieldInfo")
+    })
+    .expect("ComputedFieldInfo class");
+    let HStmtKind::ClassDef { attributes, .. } = &class_stmt.kind else {
+        panic!("expected a class definition, got {:?}", class_stmt.kind);
     };
     assert!(
         attributes

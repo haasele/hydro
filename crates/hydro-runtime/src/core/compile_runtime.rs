@@ -1784,6 +1784,17 @@ impl<'a> Validator<'a> {
                 scope,
             ),
             ast::Stmt::Assert(assert_stmt) => {
+                // A parenthesised test parses as a tuple literal, which is
+                // always truthy; CPython warns at compile time. `assert x, m`
+                // has the message as a separate field and does not warn.
+                if let ast::Expr::Tuple(tuple) = assert_stmt.test.as_ref() {
+                    if !tuple.elts.is_empty() {
+                        self.warn_at(
+                            "assertion is always true, perhaps remove parentheses?",
+                            assert_stmt.test.range(),
+                        )?;
+                    }
+                }
                 self.visit_expr(&assert_stmt.test, context, scope)?;
                 if let Some(message) = &assert_stmt.msg {
                     self.visit_expr(message, context, scope)?;
@@ -3432,13 +3443,6 @@ fn parse_error_is_incomplete(text: &str, error: &ParseError) -> bool {
         | ParseErrorType::Lexical(LexicalErrorType::TemplateError(_)) => {
             let scan = scan_delimiters(text);
             scan.unclosed_start.is_some()
-        }
-        // `source + "\n"` after a trailing explicit line continuation still
-        // ends the logical line; the parser stops on the synthesized newline
-        // token. CPython reports that as incomplete input (the next physical
-        // line is still missing).
-        ParseErrorType::UnrecognizedToken(token, _) if *token == Tok::Newline => {
-            text.trim_end_matches(['\n', '\r']).ends_with('\\')
         }
         // Interactive input that stops right after a compound-statement
         // header (`if 1:`, `else:`) fails with an indentation error at the
