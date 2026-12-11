@@ -24,9 +24,9 @@ rustpython-parser = { package = "hydro-python-parser", path = "../hydro-python-p
 hydro-hna = { path = "../hydro-hna" }
 # Pure-Rust TLS for the native `ssl` module. `ring` avoids a system OpenSSL
 # dependency; `webpki-roots` supplies the Mozilla trust store.
-rustls = { version = "=0.23.36", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = { version = "=1.13.1", features = ["std"] }
-webpki-roots = "=1.0.5"
+rustls = { version = "=0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+webpki-roots = "=1.0.12"
 
 [build-dependencies]
 cc = "1"
