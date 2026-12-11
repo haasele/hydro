@@ -181,6 +181,15 @@ fn fstring_expression_error(
             };
         }
     }
+    if let ParseErrorType::Lexical(LexicalErrorType::OtherError(message)) = &error.error {
+        // Tokenizer diagnostics for the replacement field (invalid numeric
+        // literals, invalid characters, null bytes) are reported verbatim;
+        // they replace the generic f-string message like in CPython.
+        return LexicalError {
+            error: LexicalErrorType::OtherError(message.clone()),
+            location,
+        };
+    }
     if is_lone_starred_expression(expression) {
         // This message is not prefixed with `f-string:`.
         return LexicalError {
@@ -1433,7 +1442,7 @@ impl From<FStringError> for LexicalError {
 }
 
 /// Represents the different types of errors that can occur during parsing of an f-string.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FStringErrorType {
     /// Expected a right brace after an opened left brace.
     UnclosedLbrace,
@@ -1477,6 +1486,8 @@ pub enum FStringErrorType {
     // TODO: Test this case.
     /// Unterminated string.
     UnterminatedString,
+    /// Unterminated triple-quoted f-string literal (detected at end of input).
+    UnterminatedTripleQuotedString,
 }
 
 impl std::fmt::Display for FStringErrorType {
@@ -1522,6 +1533,9 @@ impl std::fmt::Display for FStringErrorType {
             }
             UnterminatedString => {
                 write!(f, "unterminated string")
+            }
+            UnterminatedTripleQuotedString => {
+                write!(f, "unterminated triple-quoted f-string literal")
             }
             ExpressionCannotInclude(c) => {
                 if *c == '\\' {

@@ -26,6 +26,8 @@ pub static INSPECT: ModuleSpec = ModuleSpec {
         f("isbuiltin", 1, 1, Type::Bool),
         f("isroutine", 1, 1, Type::Bool),
         f("isgeneratorfunction", 1, 1, Type::Bool),
+        // `getgeneratorstate(gen)`: one of the GEN_* labels below.
+        f("getgeneratorstate", 1, 1, Type::Str),
         f("iscoroutinefunction", 1, 1, Type::Bool),
         // `inspect.markcoroutinefunction(func)`: tags a callable so
         // `iscoroutinefunction(func)` reports `True` without a code object.
@@ -120,6 +122,11 @@ pub static INSPECT: ModuleSpec = ModuleSpec {
         // as its "no default supplied" marker, so `default is _sentinel`
         // compares the same object across reads.
         c("_sentinel", Type::Any),
+        // Generator state labels returned by `getgeneratorstate`.
+        c("GEN_CREATED", Type::Str),
+        c("GEN_RUNNING", Type::Str),
+        c("GEN_SUSPENDED", Type::Str),
+        c("GEN_CLOSED", Type::Str),
         c("empty", Type::Any),
         c("_empty", Type::Any),
         c("Signature", Type::Any),

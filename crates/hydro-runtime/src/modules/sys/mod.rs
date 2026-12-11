@@ -255,6 +255,21 @@ fn call_module(_module: &str, function: &str, args: &[i64]) -> i64 {
     sys_call(function, args)
 }
 
+/// The interpreter path `sys.executable`/`sys._base_executable` report.
+///
+/// A harness that drives Hydro as a drop-in CPython may need both attributes to
+/// name a wrapper that accepts CPython's command-line flags instead of the
+/// current process image. `HYDRO_PYTHON_EXECUTABLE` supplies that path; when it
+/// is unset or empty the real executable is reported exactly as before.
+fn executable_path() -> String {
+    match std::env::var_os("HYDRO_PYTHON_EXECUTABLE") {
+        Some(path) if !path.is_empty() => path.to_string_lossy().into_owned(),
+        _ => std::env::current_exe()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
+}
+
 /// Constants and runtime-computed attributes of `sys`.
 ///
 /// Mirrors the `sys` arms of `runtime_extra_constant` and `constant_value`:
@@ -286,11 +301,7 @@ fn constant(name: &str) -> Option<i64> {
         // Linux installs platform libraries in `lib`; this is the value the
         // pinned CPython build reports on the verified target.
         "platlibdir" => Some(value::str_alloc("lib".to_string())),
-        "executable" | "_base_executable" => Some(value::str_alloc(
-            std::env::current_exe()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        )),
+        "executable" | "_base_executable" => Some(value::str_alloc(executable_path())),
         "__excepthook__" => Some(value::native_function_new("sys", "excepthook", 3)),
         // The original display hook, saved so a program can restore it after
         // replacing `sys.displayhook`. This runtime never rebinds the
@@ -327,9 +338,10 @@ fn constant(name: &str) -> Option<i64> {
             value::str_from_bytes(b"dev"),
             crate::modules::encode_int(0),
         ])),
-        // `i64::MAX` does not fit into the 61-bit tagged integer; the
-        // documented value is `2^60 - 1` (`value::MAX_INT`).
-        "maxsize" => Some(crate::modules::encode_int(value::MAX_INT)),
+        // `sys.maxsize` is `Py_ssize_t`'s maximum. The tagged integer format
+        // cannot hold it (61 bits), so the value is a bigint that behaves like
+        // any other integer in arithmetic and comparisons.
+        "maxsize" => Some(value::bigint_new(BigInt::from(i64::MAX))),
         // `sys.maxunicode`: the maximum Unicode code point in a strict UTF-8
         // build, `0x10FFFF`.
         "maxunicode" => Some(crate::modules::encode_int(0x10FFFF)),
@@ -1635,10 +1647,10 @@ static INT_MAX_STR_DIGITS: AtomicI64 = AtomicI64::new(0);
 /// `sys.set_int_max_str_digits(maxdigits)`: validates and records the limit.
 ///
 /// The accepted range is CPython's: `0` (no limit) or at least 640 decimal
-/// digits. The value layer does not consult the limit for its int↔str
-/// conversions, so the setting is recorded rather than enforced;
-/// `get_int_max_str_digits` reports it back, which keeps the save/restore
-/// sequences programs such as `test.support` use consistent.
+/// digits. The limit is forwarded to the parser crate, which enforces it when
+/// a decimal integer literal is tokenized; `get_int_max_str_digits` reports
+/// the same value back, which keeps the save/restore sequences programs such
+/// as `test.support` use consistent.
 fn sys_set_int_max_str_digits(args: &[i64]) -> i64 {
     let argument = args.first().copied().unwrap_or(NONE);
     let Some(number) = value::to_bigint(argument) else {
@@ -1657,6 +1669,7 @@ fn sys_set_int_max_str_digits(args: &[i64]) -> i64 {
         return exc::raise_with_message(VALUE_ERROR, "maxdigits must be 0 or larger than 640");
     }
     INT_MAX_STR_DIGITS.store(maxdigits, Ordering::Release);
+    rustpython_parser::set_int_max_str_digits(maxdigits as usize);
     NONE
 }
 

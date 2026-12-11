@@ -60,6 +60,7 @@
 
 use super::ModuleDef;
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -1009,17 +1010,55 @@ fn build_registry(generation: u64) -> Registry {
     // it and operator/context leaves inherit the empty tuple.
     let empty_fields = value::tuple_new(Vec::new());
     heap::add_thread_root(empty_fields);
+    // CPython's `AST` classes declare `_attributes`: the position attributes
+    // the parser fills in. `NodeVisitor`/`NodeTransformer` and helpers such as
+    // `fix_missing_locations` consult it, so expose it on the base classes.
+    let position_attributes = {
+        let roots = heap::root_values(&[]);
+        let mut names = Vec::new();
+        for field in ["lineno", "col_offset", "end_lineno", "end_col_offset"] {
+            let name = value::str_alloc(field.to_string());
+            heap::root_values(&[name]);
+            names.push(name);
+        }
+        let tuple = value::tuple_new(names);
+        heap::release_roots(roots);
+        heap::add_thread_root(tuple);
+        tuple
+    };
+    let lineno_attribute = {
+        let roots = heap::root_values(&[]);
+        let name = value::str_alloc("lineno".to_string());
+        heap::root_values(&[name]);
+        let tuple = value::tuple_new(vec![name]);
+        heap::release_roots(roots);
+        heap::add_thread_root(tuple);
+        tuple
+    };
     let ast_class = value::class_new_full(
         "AST".to_string(),
         NONE,
         Vec::new(),
-        vec![("_fields".to_string(), empty_fields)],
+        vec![
+            ("_fields".to_string(), empty_fields),
+            ("_attributes".to_string(), empty_fields),
+        ],
     );
     heap::add_thread_root(ast_class);
     let mut bases = HashMap::new();
     bases.insert("AST", ast_class);
     for name in BASE_CLASSES.iter().copied().filter(|name| *name != "AST") {
-        let class = value::class_new(name.to_string(), ast_class, Vec::new());
+        let attributes = match name {
+            "stmt" | "expr" | "pattern" | "excepthandler" | "type_param" => position_attributes,
+            "type_ignore" => lineno_attribute,
+            _ => empty_fields,
+        };
+        let class = value::class_new_full(
+            name.to_string(),
+            ast_class,
+            Vec::new(),
+            vec![("_attributes".to_string(), attributes)],
+        );
         heap::add_thread_root(class);
         bases.insert(name, class);
     }
@@ -1065,11 +1104,15 @@ fn build_registry(generation: u64) -> Registry {
         let fields_tuple = value::tuple_new(names);
         heap::release_roots(name_roots);
         heap::add_thread_root(fields_tuple);
+        let mut class_attributes = vec![("_fields".to_string(), fields_tuple)];
+        if matches!(spec.name, "keyword" | "arg" | "alias" | "comprehension") {
+            class_attributes.push(("_attributes".to_string(), position_attributes));
+        }
         let class = value::class_new_full(
             spec.name.to_string(),
             base,
             vec![("__init__".to_string(), init, hydro_ir::MethodKind::Normal)],
-            vec![("_fields".to_string(), fields_tuple)],
+            class_attributes,
         );
         heap::add_thread_root(class);
         nodes.insert(spec.name, class);
@@ -1254,7 +1297,9 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) 
 /// Materialises an operator/context instance (`ast.Add()`, `ast.Load()`).
 fn operator_instance(name: &str) -> Option<i64> {
     let class = operator_class(name)?;
-    Some(value::instance_new(class))
+    let instance = value::instance_new(class);
+    protect_parsed_node(instance);
+    Some(instance)
 }
 
 /// Constructs one node from positional fields and CPython-style keywords.
@@ -1329,6 +1374,9 @@ fn build_node(name: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
         value::instance_setattr(instance, field.to_string(), item);
     }
     heap::release_roots(roots);
+    // Protect the finished node only after the caller's root marker is
+    // released; pushing it earlier would be truncated by `release_roots`.
+    protect_parsed_node(instance);
     instance
 }
 
@@ -1393,6 +1441,10 @@ fn parse_source(args: &[i64], keywords: &[(String, i64)]) -> i64 {
         return type_error("parse() argument 'feature_version' must be an int or a version tuple");
     }
     let source = source.to_string();
+    // Parsed nodes are accumulated in Rust-side vectors the collector cannot
+    // scan; root each one until the parse returns so a collection mid-parse
+    // cannot free a node that is not yet attached to its parent.
+    let _protection = ParseProtection::enter();
     match mode.as_str() {
         "eval" => parse_expression_source(&source, &filename),
         "exec" => parse_module_source(&source, &filename, type_comments),
@@ -1422,6 +1474,7 @@ fn syntax_error(filename: &str, message: &str) -> i64 {
 }
 
 fn parse_expression_source(source: &str, filename: &str) -> i64 {
+    set_line_context(source, &text_positions(source, 1, 0));
     let expression = match parse_testlist(source) {
         Ok(value) => value,
         Err(StatementError::Unsupported(_)) | Err(StatementError::Syntax(_)) => {
@@ -1429,6 +1482,7 @@ fn parse_expression_source(source: &str, filename: &str) -> i64 {
         }
     };
     let node = build_node("Expression", &[expression], &[]);
+    fill_missing_positions(node, 1, 0, 1, 0, 0);
     let source = value::str_alloc(source.trim().to_string());
     let roots = heap::root_values(&[node, source]);
     value::instance_setattr(node, "_source".to_string(), source);
@@ -1452,6 +1506,7 @@ fn parse_module_source(source: &str, filename: &str, type_comments: bool) -> i64
     };
     let type_ignores = value::list_new(parser.type_ignores);
     let node = build_node("Module", &[value::list_new(body), type_ignores], &[]);
+    fill_missing_positions(node, 1, 0, 1, 0, 0);
     let source_value = value::str_alloc(source.to_string());
     let roots = heap::root_values(&[node, source_value]);
     value::instance_setattr(node, "_source".to_string(), source_value);
@@ -1474,6 +1529,7 @@ fn parse_interactive_source(source: &str, filename: &str, type_comments: bool) -
         Err(StatementError::Syntax(message)) => return syntax_error(filename, &message),
     };
     let node = build_node("Interactive", &[value::list_new(body)], &[]);
+    fill_missing_positions(node, 1, 0, 1, 0, 0);
     let source_value = value::str_alloc(source.to_string());
     let roots = heap::root_values(&[node, source_value]);
     value::instance_setattr(node, "_source".to_string(), source_value);
@@ -1485,6 +1541,7 @@ fn parse_interactive_source(source: &str, filename: &str, type_comments: bool) -
 /// such as `(int, str) -> None`, wrapped in an `Expression`.
 fn parse_function_type_source(source: &str, filename: &str) -> i64 {
     let source = source.trim();
+    set_line_context(source, &text_positions(source, 1, 0));
     let Some(arrow) = top_level_positions(source)
         .into_iter()
         .find(|(offset, ch)| *ch == '-' && source[*offset..].starts_with("->"))
@@ -1529,6 +1586,7 @@ fn parse_function_type_source(source: &str, filename: &str) -> i64 {
         &[],
     );
     let node = build_node("Expression", &[function_type], &[]);
+    fill_missing_positions(node, 1, 0, 1, 0, 0);
     let source_value = value::str_alloc(source.to_string());
     let roots = heap::root_values(&[node, source_value]);
     value::instance_setattr(node, "_source".to_string(), source_value);
@@ -1546,12 +1604,238 @@ fn module_syntax(message: impl Into<String>) -> StatementError {
     StatementError::Syntax(message.into())
 }
 
+// ---------------------------------------------------------------------------
+// Source positions
+// ---------------------------------------------------------------------------
+
+/// Maps every character index of a logical line to its CPython source
+/// position `(lineno, col_offset)`; the final entry is the position just past
+/// the last character. `col_offset` counts UTF-8 bytes, like CPython.
+fn text_positions(text: &str, line: usize, col: usize) -> Vec<(usize, usize)> {
+    let mut positions = Vec::with_capacity(text.chars().count() + 1);
+    let mut line = line;
+    let mut col = col;
+    for ch in text.chars() {
+        positions.push((line, col));
+        if ch == '\n' {
+            line += 1;
+            col = 0;
+        } else {
+            col += ch.len_utf8();
+        }
+    }
+    positions.push((line, col));
+    positions
+}
+
+/// The source `(lineno, col_offset)` of `byte` within a logical line whose
+/// first non-whitespace character is at `(base_line, base_col)`.
+fn position_in_line(
+    text: &str,
+    base_line: usize,
+    base_col: usize,
+    byte: usize,
+) -> (usize, usize) {
+    let mut line = base_line;
+    let mut col = base_col;
+    for ch in text[..byte.min(text.len())].chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 0;
+        } else {
+            col += ch.len_utf8();
+        }
+    }
+    (line, col)
+}
+
+/// Span of `text` within the current logical line without moving the lookup
+/// cursor (used for statement-level constructs that are parsed in their own
+/// left-to-right order).
+fn text_span(text: &str) -> Option<((usize, usize), (usize, usize))> {
+    LINE_CONTEXT.with(|slot| {
+        let ctx = slot.borrow();
+        let ctx = ctx.as_ref()?;
+        let byte = ctx.text.find(text)?;
+        let start = ctx.text[..byte].chars().count();
+        let count = text.chars().count();
+        if start + count >= ctx.positions.len() {
+            return None;
+        }
+        Some((ctx.positions[start], ctx.positions[start + count]))
+    })
+}
+
+/// Stores the parser's current logical line so free helpers (statement
+/// splitters, argument parsers) can map the substrings they parse back to
+/// source positions without threading a context through every call.
+struct LineContext {
+    text: String,
+    positions: Vec<(usize, usize)>,
+    cursor: Cell<usize>,
+}
+
+thread_local! {
+    static LINE_CONTEXT: RefCell<Option<LineContext>> = const { RefCell::new(None) };
+}
+
+/// Makes `text` (with `positions`) the line substrings are looked up in.
+fn set_line_context(text: &str, positions: &[(usize, usize)]) {
+    LINE_CONTEXT.with(|slot| {
+        *slot.borrow_mut() = Some(LineContext {
+            text: text.to_string(),
+            positions: positions.to_vec(),
+            cursor: Cell::new(0),
+        });
+    });
+}
+
+/// Positions for `text` as a substring of the current logical line, advancing
+/// the line's search cursor so repeated identical substrings resolve in order.
+fn expression_positions(text: &str) -> Option<Vec<(usize, usize)>> {
+    LINE_CONTEXT.with(|slot| {
+        let ctx = slot.borrow();
+        let ctx = ctx.as_ref()?;
+        let from = ctx.cursor.get().min(ctx.text.len());
+        let byte = ctx
+            .text
+            .get(from..)
+            .and_then(|rest| rest.find(text))
+            .map(|offset| from + offset)
+            .or_else(|| ctx.text.find(text))?;
+        ctx.cursor.set(byte + text.len());
+        let char_start = ctx.text[..byte].chars().count();
+        let count = text.chars().count();
+        if char_start + count >= ctx.positions.len() {
+            return None;
+        }
+        Some(ctx.positions[char_start..=char_start + count].to_vec())
+    })
+}
+
+/// Attaches `lineno`/`col_offset`/`end_lineno`/`end_col_offset` to a node.
+fn set_node_position(
+    node: i64,
+    line: usize,
+    col: usize,
+    end_line: usize,
+    end_col: usize,
+) {
+    let integer = |value: usize| ops::int_result(i64::try_from(value).unwrap_or(i64::MAX));
+    value::instance_setattr(node, "lineno".to_string(), integer(line));
+    value::instance_setattr(node, "col_offset".to_string(), integer(col));
+    value::instance_setattr(node, "end_lineno".to_string(), integer(end_line));
+    value::instance_setattr(node, "end_col_offset".to_string(), integer(end_col));
+}
+
+/// Whether the node class carries source-position attributes; only these are
+/// given positions by the parser's post-pass.
+fn carries_positions(base: &str) -> bool {
+    matches!(base, "stmt" | "expr" | "pattern" | "excepthandler" | "type_param")
+}
+
+/// Gives every position-carrying node a position: parsed nodes keep the
+/// precise span recorded by the expression/statement parser, and any node the
+/// parser built indirectly inherits its parent's span instead of exposing no
+/// `lineno` at all.
+fn fill_missing_positions(
+    node: i64,
+    line: usize,
+    col: usize,
+    end_line: usize,
+    end_col: usize,
+    depth: usize,
+) {
+    if depth > 512 || !is_ast_instance(node) {
+        return;
+    }
+    let Some(name) = node_name(node) else {
+        return;
+    };
+    let Some(spec) = NODE_SPECS.iter().find(|spec| spec.name == name) else {
+        return;
+    };
+    let mut line = line;
+    let mut col = col;
+    let mut end_line = end_line;
+    let mut end_col = end_col;
+    let positional = carries_positions(spec.base)
+        || matches!(name, "keyword" | "arg" | "alias" | "comprehension");
+    if positional {
+        if field(node, "lineno") == NONE {
+            set_node_position(node, line, col, end_line, end_col);
+        } else if let (Some(start_line), Some(start_col), Some(stop_line), Some(stop_col)) = (
+            position_value(node, "lineno"),
+            position_value(node, "col_offset"),
+            position_value(node, "end_lineno"),
+            position_value(node, "end_col_offset"),
+        ) {
+            (line, col, end_line, end_col) = (start_line, start_col, stop_line, stop_col);
+        }
+    }
+    for field_name in spec.fields {
+        let child = field(node, *field_name);
+        if is_ast_instance(child) {
+            fill_missing_positions(child, line, col, end_line, end_col, depth + 1);
+        } else if let Some(items) = value::as_list(child) {
+            for item in items {
+                fill_missing_positions(*item, line, col, end_line, end_col, depth + 1);
+            }
+        }
+    }
+}
+
+fn position_value(node: i64, name: &str) -> Option<usize> {
+    let raw = value::as_integer(field(node, name))?;
+    usize::try_from(raw).ok()
+}
+
+thread_local! {
+    /// Marker for the scoped GC roots keeping every node built during an
+    /// in-flight `ast.parse` alive. Parsed nodes are accumulated in Rust
+    /// vectors that the collector cannot scan, so each one is rooted as it is
+    /// constructed and released when the parse returns.
+    static PARSE_PROTECTION: RefCell<Option<usize>> = const { RefCell::new(None) };
+}
+
+struct ParseProtection {
+    marker: usize,
+    previous: Option<usize>,
+}
+
+impl ParseProtection {
+    fn enter() -> ParseProtection {
+        let marker = heap::root_values(&[]);
+        let previous = PARSE_PROTECTION.with(|slot| slot.replace(Some(marker)));
+        ParseProtection { marker, previous }
+    }
+}
+
+impl Drop for ParseProtection {
+    fn drop(&mut self) {
+        PARSE_PROTECTION.with(|slot| *slot.borrow_mut() = self.previous);
+        heap::release_roots(self.marker);
+    }
+}
+
+/// Keeps a freshly constructed heap value (node or string) alive while the
+/// parser still stores it only in a Rust-side vector.
+fn protect_parsed_node(value_arg: i64) {
+    let active = PARSE_PROTECTION.with(|slot| slot.borrow().is_some());
+    if active {
+        heap::push_scoped_root(value_arg);
+    }
+}
+
 /// One logical source line: its indentation width and text with the leading
 /// indentation removed. Bracket continuations and multi-line string literals
 /// are folded into a single logical line.
 struct SourceLine {
     indent: usize,
+    /// UTF-8 byte column of the first non-whitespace character.
+    col: usize,
     text: String,
+    positions: Vec<(usize, usize)>,
     lineno: usize,
     /// The `# type:` payload (after the colon, whitespace-trimmed) when type
     /// comments are collected for this line.
@@ -1573,6 +1857,7 @@ impl ModuleParser {
         let mut lines = Vec::new();
         for (lineno, raw) in logical_lines(source) {
             let indent = indentation_width(&raw);
+            let col = raw.len() - raw.trim_start().len();
             let mut text = raw.trim().to_string();
             let mut type_comment = None;
             let mut type_ignore = None;
@@ -1601,6 +1886,8 @@ impl ModuleParser {
             }
             lines.push(SourceLine {
                 indent,
+                col,
+                positions: text_positions(&text, lineno, col),
                 text,
                 lineno,
                 type_comment,
@@ -1628,9 +1915,19 @@ impl ModuleParser {
         Ok(body)
     }
 
+    /// Makes the logical line at `index` the context used to resolve the
+    /// source positions of the substrings the statement parser hands to the
+    /// expression parser.
+    fn activate_line(&self, index: usize) {
+        if let Some(line) = self.lines.get(index) {
+            set_line_context(&line.text, &line.positions);
+        }
+    }
+
     fn parse_block(&mut self, indent: usize) -> Result<Vec<i64>, StatementError> {
         let mut body = Vec::new();
         while self.index < self.lines.len() {
+            self.activate_line(self.index);
             let line_indent = self.lines[self.index].indent;
             if line_indent < indent {
                 break;
@@ -1643,6 +1940,7 @@ impl ModuleParser {
                 && self.lines[self.index].indent == indent
                 && self.lines[self.index].text.starts_with('@')
             {
+                self.activate_line(self.index);
                 let text = self.lines[self.index].text.clone();
                 decorators.push(self.expression(text[1..].trim())?);
                 self.index += 1;
@@ -1656,8 +1954,10 @@ impl ModuleParser {
             if self.lines[self.index].indent != indent {
                 return Err(module_syntax("expected a def or class after the decorators"));
             }
+            self.activate_line(self.index);
             let text = self.lines[self.index].text.clone();
             let lineno = self.lines[self.index].lineno;
+            let col = self.lines[self.index].col;
             let type_comment = self.lines[self.index].type_comment.clone();
             let type_ignore = self.lines[self.index].type_ignore.clone();
             self.index += 1;
@@ -1672,7 +1972,15 @@ impl ModuleParser {
                 || is_match_header(&text);
             if compound {
                 let node = self.parse_line(&text, indent, decorators)?;
-                self.attach_line_metadata(node, lineno, type_comment, type_ignore);
+                let (end_lineno, end_col) = self.last_consumed_position();
+                self.attach_line_metadata(
+                    node,
+                    lineno,
+                    col,
+                    (end_lineno, end_col),
+                    type_comment,
+                    type_ignore,
+                );
                 body.push(node);
             } else if !decorators.is_empty() {
                 return Err(module_syntax("expected a def or class after the decorators"));
@@ -1683,8 +1991,19 @@ impl ModuleParser {
                     if part.is_empty() {
                         continue;
                     }
+                    let offset = part.as_ptr() as usize - text.as_ptr() as usize;
+                    let (start_line, start_col) = position_in_line(&text, lineno, col, offset);
+                    let (end_lineno, end_col) =
+                        position_in_line(&text, lineno, col, offset + part.len());
                     let node = self.parse_simple(part)?;
-                    self.attach_line_metadata(node, lineno, type_comment.clone(), None);
+                    self.attach_line_metadata(
+                        node,
+                        start_line,
+                        start_col,
+                        (end_lineno, end_col),
+                        type_comment.clone(),
+                        None,
+                    );
                     body.push(node);
                 }
                 if let Some(ignore) = type_ignore {
@@ -1695,17 +2014,31 @@ impl ModuleParser {
         Ok(body)
     }
 
+    /// End position of the last logical line the parser consumed.
+    fn last_consumed_position(&self) -> (usize, usize) {
+        let index = self.index.saturating_sub(1).min(self.lines.len().saturating_sub(1));
+        match self.lines.get(index) {
+            Some(line) => line
+                .positions
+                .last()
+                .copied()
+                .unwrap_or((line.lineno, line.col)),
+            None => (1, 0),
+        }
+    }
+
     /// Records the source position (and any type comment/ignore) on a
     /// statement the parser just built.
     fn attach_line_metadata(
         &mut self,
         node: i64,
         lineno: usize,
+        col: usize,
+        end: (usize, usize),
         type_comment: Option<String>,
         type_ignore: Option<String>,
     ) {
-        let position = ops::int_result(i64::try_from(lineno).unwrap_or(i64::MAX));
-        value::instance_setattr(node, "lineno".to_string(), position);
+        set_node_position(node, lineno, col, end.0, end.1);
         if let Some(comment) = type_comment {
             let name = node_name(node);
             if matches!(
@@ -1873,7 +2206,6 @@ impl ModuleParser {
         let rest = strip_keyword(text, "def")
             .ok_or_else(|| module_syntax("expected 'def' in the function header"))?;
         let (header, suite) = split_header(rest)?;
-        let body = self.parse_suite(suite, indent)?;
         let mut cursor = 0usize;
         let name = take_identifier(header, &mut cursor)
             .ok_or_else(|| module_syntax("expected a function name"))?;
@@ -1896,6 +2228,7 @@ impl ModuleParser {
         } else if !header[cursor..].trim().is_empty() {
             return Err(module_syntax("unexpected text in the function header"));
         }
+        let body = self.parse_suite(suite, indent)?;
         let node_name = if is_async {
             "AsyncFunctionDef"
         } else {
@@ -1925,7 +2258,6 @@ impl ModuleParser {
         let rest = strip_keyword(text, "class")
             .ok_or_else(|| module_syntax("expected 'class' in the class header"))?;
         let (header, suite) = split_header(rest)?;
-        let body = self.parse_suite(suite, indent)?;
         let mut cursor = 0usize;
         let name = take_identifier(header, &mut cursor)
             .ok_or_else(|| module_syntax("expected a class name"))?;
@@ -1967,6 +2299,7 @@ impl ModuleParser {
         if !header[cursor..].trim().is_empty() {
             return Err(module_syntax("unexpected text in the class header"));
         }
+        let body = self.parse_suite(suite, indent)?;
         Ok(build_node(
             "ClassDef",
             &[
@@ -1992,7 +2325,14 @@ impl ModuleParser {
                 if part.is_empty() {
                     continue;
                 }
-                body.push(self.parse_simple(part)?);
+                let span = text_span(part);
+                let node = self.parse_simple(part)?;
+                if let Some((start, end)) = span {
+                    self.attach_line_metadata(
+                        node, start.0, start.1, (end.0, end.1), None, None,
+                    );
+                }
+                body.push(node);
             }
             return Ok(body);
         }
@@ -2018,8 +2358,10 @@ impl ModuleParser {
     }
 
     fn take_line(&mut self) -> Option<String> {
-        let text = self.lines.get(self.index)?.text.clone();
+        let index = self.index;
+        let text = self.lines.get(index)?.text.clone();
         self.index += 1;
+        self.activate_line(index);
         Some(text)
     }
 
@@ -2529,7 +2871,11 @@ fn parse_class_pattern_arguments(inner: &str) -> Result<ClassPatternArguments, S
         if let Some(offset) = top_level_assign(part) {
             let name = part[..offset].trim();
             if is_pattern_identifier(name) {
-                attrs.push(value::str_alloc(name.to_string()));
+                let attr = value::str_alloc(name.to_string());
+                // The attribute name lives in a Rust vector until the
+                // MatchClass node is built; keep it alive across collections.
+                protect_parsed_node(attr);
+                attrs.push(attr);
                 kwd_patterns.push(parse_pattern(part[offset + 1..].trim())?);
                 continue;
             }
@@ -2563,7 +2909,10 @@ fn expression_text(text: &str) -> Result<i64, StatementError> {
     if text.is_empty() {
         return Err(module_syntax("expected an expression"));
     }
-    let mut parser = ExprParser::new(text);
+    let mut parser = match expression_positions(text) {
+        Some(positions) => ExprParser::with_positions(text, positions),
+        None => ExprParser::new(text),
+    };
     parser.parse_eval().map_err(StatementError::Syntax)
 }
 
@@ -2889,10 +3238,34 @@ fn top_level_positions(text: &str) -> Vec<(usize, char)> {
 }
 
 /// Splits `text` on every top-level `separator`.
+///
+/// Commas inside a lambda's parameter list are part of the lambda, not list
+/// separators: `x = lambda a, b: a` is one expression, not a tuple.
 fn split_top_level(text: &str, separator: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
+    let mut in_lambda = false;
     for (offset, ch) in top_level_positions(text) {
+        if !in_lambda && ch == 'l' && text[offset..].starts_with("lambda") {
+            let before_is_word = text[..offset]
+                .chars()
+                .next_back()
+                .is_some_and(|item| item == '_' || item.is_alphanumeric());
+            let after_is_word = text[offset + "lambda".len()..]
+                .chars()
+                .next()
+                .is_some_and(|item| item == '_' || item.is_alphanumeric());
+            if !before_is_word && !after_is_word {
+                in_lambda = true;
+            }
+            continue;
+        }
+        if in_lambda {
+            if ch == ':' {
+                in_lambda = false;
+            }
+            continue;
+        }
         if ch == separator {
             parts.push(&text[start..offset]);
             start = offset + ch.len_utf8();
@@ -2904,7 +3277,28 @@ fn split_top_level(text: &str, separator: char) -> Vec<&str> {
 
 /// Byte index of the top-level assignment `=` (not a comparison operator).
 fn top_level_assign(text: &str) -> Option<usize> {
+    let mut in_lambda = false;
     for (offset, ch) in top_level_positions(text) {
+        if !in_lambda && ch == 'l' && text[offset..].starts_with("lambda") {
+            let before_is_word = text[..offset]
+                .chars()
+                .next_back()
+                .is_some_and(|item| item == '_' || item.is_alphanumeric());
+            let after_is_word = text[offset + "lambda".len()..]
+                .chars()
+                .next()
+                .is_some_and(|item| item == '_' || item.is_alphanumeric());
+            if !before_is_word && !after_is_word {
+                in_lambda = true;
+            }
+            continue;
+        }
+        if in_lambda {
+            if ch == ':' {
+                in_lambda = false;
+            }
+            continue;
+        }
         if ch != '=' {
             continue;
         }
@@ -2958,11 +3352,15 @@ fn parse_testlist(text: &str) -> Result<i64, StatementError> {
         items.push(expression_text(part)?);
     }
     let context = operator_instance("Load").ok_or_else(|| module_syntax("missing ast.Load class"))?;
-    Ok(build_node(
+    let node = build_node(
         "Tuple",
         &[value::list_new(items), context],
         &[],
-    ))
+    );
+    if let Some((start, end)) = text_span(text) {
+        set_node_position(node, start.0, start.1, end.0, end.1);
+    }
+    Ok(node)
 }
 
 /// Parses the names of a `global`/`nonlocal` statement.
@@ -2971,7 +3369,11 @@ fn parse_scope_names(text: &str, node_name: &str) -> Result<i64, StatementError>
     for part in split_top_level(text, ',') {
         let part = part.trim();
         if !part.is_empty() {
-            names.push(value::str_alloc(part.to_string()));
+            let name = value::str_alloc(part.to_string());
+            // The string lives in a Rust vector until the statement node is
+            // built; keep it alive across collections.
+            protect_parsed_node(name);
+            names.push(name);
         }
     }
     Ok(build_node(node_name, &[value::list_new(names)], &[]))
@@ -3048,7 +3450,28 @@ fn parse_import_from(text: &str) -> Result<i64, StatementError> {
 /// augmented assignments).
 fn plain_assignment_positions(text: &str) -> Vec<usize> {
     let mut positions = Vec::new();
+    let mut in_lambda = false;
     for (offset, ch) in top_level_positions(text) {
+        if !in_lambda && ch == 'l' && text[offset..].starts_with("lambda") {
+            let before_is_word = text[..offset]
+                .chars()
+                .next_back()
+                .is_some_and(|item| item == '_' || item.is_alphanumeric());
+            let after_is_word = text[offset + "lambda".len()..]
+                .chars()
+                .next()
+                .is_some_and(|item| item == '_' || item.is_alphanumeric());
+            if !before_is_word && !after_is_word {
+                in_lambda = true;
+            }
+            continue;
+        }
+        if in_lambda {
+            if ch == ':' {
+                in_lambda = false;
+            }
+            continue;
+        }
         if ch != '=' {
             continue;
         }
@@ -3425,6 +3848,8 @@ struct ExprParser {
     chars: Vec<char>,
     position: usize,
     depth: usize,
+    /// Source position of every character index (plus the end sentinel).
+    positions: Vec<(usize, usize)>,
 }
 
 impl ExprParser {
@@ -3433,7 +3858,67 @@ impl ExprParser {
             chars: source.chars().collect(),
             position: 0,
             depth: 0,
+            positions: text_positions(source, 1, 0),
         }
+    }
+
+    fn with_positions(source: &str, positions: Vec<(usize, usize)>) -> ExprParser {
+        let chars: Vec<char> = source.chars().collect();
+        let positions = if positions.len() == chars.len() + 1 {
+            positions
+        } else {
+            text_positions(source, 1, 0)
+        };
+        ExprParser {
+            chars,
+            position: 0,
+            depth: 0,
+            positions,
+        }
+    }
+
+    fn pos(&self, index: usize) -> (usize, usize) {
+        self.positions
+            .get(index)
+            .copied()
+            .or_else(|| self.positions.last().copied())
+            .unwrap_or((1, 0))
+    }
+
+    /// Start index of the next expression, with leading whitespace skipped.
+    fn span_start(&mut self) -> usize {
+        self.skip_ws();
+        self.position
+    }
+
+    /// Sets the span of `node` from `start` to the parser's current position
+    /// unless the node already carries a (more precise) position.
+    fn apply_span(&self, node: i64, start: usize, end: usize) {
+        if node == NONE || !is_ast_instance(node) || field(node, "lineno") != NONE {
+            return;
+        }
+        let (start_line, start_col) = self.pos(start.min(end));
+        let (end_line, end_col) = self.pos(end.max(start));
+        set_node_position(node, start_line, start_col, end_line, end_col);
+    }
+
+    fn apply_span_here(&self, node: i64, start: usize) {
+        self.apply_span(node, start, self.position);
+    }
+
+    /// Source start `(lineno, col_offset)` of an already-positioned node.
+    fn node_start(&self, node: i64) -> Option<(usize, usize)> {
+        let line = position_value(node, "lineno")?;
+        let col = position_value(node, "col_offset")?;
+        Some((line, col))
+    }
+
+    fn apply_span_from_start(&self, node: i64, start: (usize, usize)) {
+        if node == NONE || !is_ast_instance(node) || field(node, "lineno") != NONE {
+            return;
+        }
+        let (end_line, end_col) = self.pos(self.position);
+        set_node_position(node, start.0, start.1, end_line, end_col);
     }
 
     fn parse_eval(&mut self) -> Result<i64, String> {
@@ -3518,8 +4003,12 @@ impl ExprParser {
 
     fn parse_test(&mut self) -> Result<i64, String> {
         self.enter()?;
+        let start = self.span_start();
         let result = self.parse_test_inner();
         self.leave();
+        if let Ok(node) = &result {
+            self.apply_span_here(*node, start);
+        }
         result
     }
 
@@ -3651,6 +4140,7 @@ impl ExprParser {
     }
 
     fn parse_or(&mut self) -> Result<i64, String> {
+        let start = self.span_start();
         let first = self.parse_and()?;
         let mut values = vec![first];
         while self.eat_word("or") {
@@ -3661,10 +4151,13 @@ impl ExprParser {
         }
         let op = operator_instance("Or").ok_or_else(|| "missing ast.Or class".to_string())?;
         let values = value::list_new(values);
-        Ok(build_node("BoolOp", &[op, values], &[]))
+        let node = build_node("BoolOp", &[op, values], &[]);
+        self.apply_span_here(node, start);
+        Ok(node)
     }
 
     fn parse_and(&mut self) -> Result<i64, String> {
+        let start = self.span_start();
         let first = self.parse_not()?;
         let mut values = vec![first];
         while self.eat_word("and") {
@@ -3675,19 +4168,25 @@ impl ExprParser {
         }
         let op = operator_instance("And").ok_or_else(|| "missing ast.And class".to_string())?;
         let values = value::list_new(values);
-        Ok(build_node("BoolOp", &[op, values], &[]))
+        let node = build_node("BoolOp", &[op, values], &[]);
+        self.apply_span_here(node, start);
+        Ok(node)
     }
 
     fn parse_not(&mut self) -> Result<i64, String> {
+        let start = self.span_start();
         if self.eat_word("not") {
             let operand = self.parse_not()?;
             let op = operator_instance("Not").ok_or_else(|| "missing ast.Not class".to_string())?;
-            return Ok(build_node("UnaryOp", &[op, operand], &[]));
+            let node = build_node("UnaryOp", &[op, operand], &[]);
+            self.apply_span_here(node, start);
+            return Ok(node);
         }
         self.parse_comparison()
     }
 
     fn parse_comparison(&mut self) -> Result<i64, String> {
+        let start = self.span_start();
         let left = self.parse_bit_or()?;
         let mut ops = Vec::new();
         let mut comparators = Vec::new();
@@ -3703,7 +4202,9 @@ impl ExprParser {
         }
         let ops = value::list_new(ops);
         let comparators = value::list_new(comparators);
-        Ok(build_node("Compare", &[left, ops, comparators], &[]))
+        let node = build_node("Compare", &[left, ops, comparators], &[]);
+        self.apply_span_here(node, start);
+        Ok(node)
     }
 
     fn comparison_operator(&mut self) -> Option<&'static str> {
@@ -3817,7 +4318,7 @@ impl ExprParser {
     }
 
     fn parse_factor(&mut self) -> Result<i64, String> {
-        self.skip_ws();
+        let start = self.span_start();
         let op = match self.peek() {
             Some('+') => Some("UAdd"),
             Some('-') => Some("USub"),
@@ -3828,15 +4329,20 @@ impl ExprParser {
             self.position += 1;
             let operand = self.parse_factor()?;
             let op = operator_instance(op).ok_or_else(|| format!("missing ast.{op} class"))?;
-            return Ok(build_node("UnaryOp", &[op, operand], &[]));
+            let node = build_node("UnaryOp", &[op, operand], &[]);
+            self.apply_span_here(node, start);
+            return Ok(node);
         }
         self.parse_power()
     }
 
     fn parse_power(&mut self) -> Result<i64, String> {
+        let start = self.span_start();
         let base = if self.eat_word("await") {
             let value = self.parse_primary()?;
-            build_node("Await", &[value], &[])
+            let node = build_node("Await", &[value], &[]);
+            self.apply_span_here(node, start);
+            node
         } else {
             self.parse_primary()?
         };
@@ -3866,10 +4372,15 @@ impl ExprParser {
 
     fn binary_node(&mut self, left: i64, op: &str, right: i64) -> Result<i64, String> {
         let op = operator_instance(op).ok_or_else(|| format!("missing ast.{op} class"))?;
-        Ok(build_node("BinOp", &[left, op, right], &[]))
+        let node = build_node("BinOp", &[left, op, right], &[]);
+        if let Some(start) = self.node_start(left) {
+            self.apply_span_from_start(node, start);
+        }
+        Ok(node)
     }
 
     fn parse_primary(&mut self) -> Result<i64, String> {
+        let start = self.span_start();
         let mut value = self.parse_atom()?;
         loop {
             self.skip_ws();
@@ -3877,12 +4388,14 @@ impl ExprParser {
                 Some('(') => {
                     self.position += 1;
                     value = self.parse_call(value)?;
+                    self.apply_span_here(value, start);
                 }
                 Some('[') => {
                     self.position += 1;
                     let slice = self.parse_subscript()?;
                     let context = self.load_context()?;
                     value = build_node("Subscript", &[value, slice, context], &[]);
+                    self.apply_span_here(value, start);
                 }
                 Some('.') => {
                     self.position += 1;
@@ -3893,10 +4406,12 @@ impl ExprParser {
                     let attr = value::str_alloc(name);
                     let context = self.load_context()?;
                     value = build_node("Attribute", &[value, attr, context], &[]);
+                    self.apply_span_here(value, start);
                 }
                 _ => break,
             }
         }
+        self.apply_span_here(value, start);
         Ok(value)
     }
 
@@ -3919,7 +4434,11 @@ impl ExprParser {
                 self.skip_ws();
                 if self.eat_str(":=") {
                     let value = self.parse_test()?;
-                    first = build_node("NamedExpr", &[first, value], &[]);
+                    let target = first;
+                    first = build_node("NamedExpr", &[target, value], &[]);
+                    if let Some(start) = self.node_start(target) {
+                        self.apply_span_from_start(first, start);
+                    }
                 }
                 self.skip_ws();
                 if self.comprehension_follows() {
@@ -4134,6 +4653,7 @@ impl ExprParser {
     fn parse_comprehensions(&mut self) -> Result<Vec<i64>, String> {
         let mut generators = Vec::new();
         loop {
+            let start = self.span_start();
             let saved = self.position;
             let is_async = self.eat_word("async");
             if !self.eat_word("for") {
@@ -4150,7 +4670,7 @@ impl ExprParser {
                 ifs.push(self.parse_or()?);
             }
             let async_flag = if is_async { TRUE } else { FALSE };
-            generators.push(build_node(
+            let node = build_node(
                 "comprehension",
                 &[
                     target,
@@ -4159,7 +4679,9 @@ impl ExprParser {
                     async_flag,
                 ],
                 &[],
-            ));
+            );
+            self.apply_span_here(node, start);
+            generators.push(node);
         }
         if generators.is_empty() {
             return Err("expected a comprehension clause".to_string());
@@ -4168,8 +4690,11 @@ impl ExprParser {
     }
 
     /// A comprehension target, including a bare tuple target (`for a, b in`).
+    ///
+    /// Targets use the `star_targets` grammar, not a full expression: `for i
+    /// in x` must stop at `in` instead of parsing `i in x` as a comparison.
     fn parse_comprehension_target(&mut self) -> Result<i64, String> {
-        let first = self.parse_test()?;
+        let first = self.parse_primary()?;
         self.skip_ws();
         if self.peek() != Some(',') {
             self.set_target_context(first);
@@ -4184,7 +4709,7 @@ impl ExprParser {
             if self.check_word("in") {
                 break;
             }
-            items.push(self.parse_test()?);
+            items.push(self.parse_primary()?);
             self.skip_ws();
             if self.peek() != Some(',') {
                 break;
@@ -4223,19 +4748,28 @@ impl ExprParser {
                 break;
             }
             if self.eat_str("**") {
+                let start = self.position.saturating_sub(2);
                 let value = self.parse_test()?;
-                keywords.push(build_node("keyword", &[NONE, value], &[]));
+                let keyword = build_node("keyword", &[NONE, value], &[]);
+                self.apply_span_here(keyword, start);
+                keywords.push(keyword);
             } else if self.eat_str("*") {
+                let start = self.position.saturating_sub(1);
                 let value = self.parse_test()?;
                 let context = self.load_context()?;
-                args.push(build_node("Starred", &[value, context], &[]));
+                let starred = build_node("Starred", &[value, context], &[]);
+                self.apply_span_here(starred, start);
+                args.push(starred);
             } else if let Some(name) = self.peek_keyword_argument() {
+                let start = self.span_start();
                 let _ = self.parse_identifier();
                 self.skip_ws();
                 self.expect('=')?;
                 let value = self.parse_test()?;
                 let name_value = value::str_alloc(name);
-                keywords.push(build_node("keyword", &[name_value, value], &[]));
+                let keyword = build_node("keyword", &[name_value, value], &[]);
+                self.apply_span_here(keyword, start);
+                keywords.push(keyword);
             } else {
                 let argument = self.parse_test()?;
                 if args.is_empty() && keywords.is_empty() && self.comprehension_follows() {
@@ -4784,56 +5318,98 @@ impl ExprParser {
         }
         let mut values = Vec::new();
         let mut literal = String::new();
+        let mut literal_start: Option<usize> = None;
         let mut warned = false;
         loop {
+            let index = self.position;
             let Some(ch) = self.advance() else {
                 return Err("unterminated f-string literal".to_string());
             };
             if ch == quote {
                 if !triple {
+                    self.flush_format_literal(&mut values, &mut literal, &mut literal_start, index);
                     break;
                 }
                 if self.peek() == Some(quote) && self.peek_at(1) == Some(quote) {
+                    self.flush_format_literal(&mut values, &mut literal, &mut literal_start, index);
                     self.position += 2;
                     break;
                 }
-                literal.push(ch);
-                continue;
             }
             match ch {
-                '\\' => self.decode_escape(&mut literal, raw, &mut warned)?,
+                '\\' => {
+                    if literal_start.is_none() {
+                        literal_start = Some(index);
+                    }
+                    self.decode_escape(&mut literal, raw, &mut warned)?;
+                }
                 '{' => {
                     if self.peek() == Some('{') {
+                        if literal_start.is_none() {
+                            literal_start = Some(index);
+                        }
                         self.position += 1;
                         literal.push('{');
                         continue;
                     }
-                    flush_format_literal(&mut values, &mut literal);
+                    self.flush_format_literal(&mut values, &mut literal, &mut literal_start, index);
                     warned = false;
-                    self.parse_interpolation(&mut values, template, raw)?;
+                    self.parse_interpolation(&mut values, template, raw, index)?;
                 }
                 '}' => {
+                    if literal_start.is_none() {
+                        literal_start = Some(index);
+                    }
                     if self.peek() == Some('}') {
                         self.position += 1;
                     }
                     literal.push('}');
                 }
-                _ => literal.push(ch),
+                _ => {
+                    if literal_start.is_none() {
+                        literal_start = Some(index);
+                    }
+                    literal.push(ch);
+                }
             }
         }
-        flush_format_literal(&mut values, &mut literal);
+        self.flush_format_literal(&mut values, &mut literal, &mut literal_start, self.position);
         let name = if template { "TemplateStr" } else { "JoinedStr" };
         Ok(build_node(name, &[value::list_new(values)], &[]))
     }
 
-    /// Parses one replacement field after its opening `{`, appending the
-    /// optional debug constant and the `FormattedValue`/`Interpolation` node
-    /// to `values`. The field's closing `}` is consumed.
+    /// Moves the accumulated f-string literal text into a `Constant` node,
+    /// recording the span between its first character and `end`.
+    fn flush_format_literal(
+        &self,
+        values: &mut Vec<i64>,
+        literal: &mut String,
+        start: &mut Option<usize>,
+        end: usize,
+    ) {
+        if literal.is_empty() {
+            *start = None;
+            return;
+        }
+        let text = std::mem::take(literal);
+        let node = build_node("Constant", &[value::str_alloc(text)], &[]);
+        if let Some(first) = *start {
+            self.apply_span(node, first, end);
+        }
+        *start = None;
+        values.push(node);
+    }
+
+    /// Parses one replacement field after its opening `{` (at `span_start`),
+    /// appending the optional debug constant and the
+    /// `FormattedValue`/`Interpolation` node to `values`. The field's closing
+    /// `}` is consumed.
     fn parse_interpolation(
         &mut self,
         values: &mut Vec<i64>,
         template: bool,
         raw: bool,
+        span_start: usize,
     ) -> Result<(), String> {
         let start = self.position;
         let mut depth = 0i32;
@@ -4904,7 +5480,12 @@ impl ExprParser {
         if expression_source.trim().is_empty() {
             return Err("f-string: valid expression required before '}'".to_string());
         }
-        let mut parser = ExprParser::new(&expression_source);
+        let nested_positions = self
+            .positions
+            .get(start..=end)
+            .map(|slice| slice.to_vec())
+            .unwrap_or_else(|| text_positions(&expression_source, 1, 0));
+        let mut parser = ExprParser::with_positions(&expression_source, nested_positions);
         let expression = parser.parse_eval()?;
         let mut debug_constant = None;
         let mut conversion = -1i64;
@@ -4917,7 +5498,9 @@ impl ExprParser {
                 while matches!(self.peek(), Some(' ' | '\t')) {
                     text.push(self.advance().unwrap_or(' '));
                 }
-                debug_constant = Some(value::str_alloc(text));
+                let debug = build_node("Constant", &[value::str_alloc(text)], &[]);
+                self.apply_span(debug, start, self.position);
+                debug_constant = Some(debug);
                 self.parse_interpolation_suffix(&mut conversion, &mut format_spec, raw)?;
                 if conversion == -1 && format_spec == NONE {
                     conversion = i64::from('r' as u32);
@@ -4928,8 +5511,9 @@ impl ExprParser {
                     self.parse_conversion(&mut conversion)?;
                 }
                 if self.peek() == Some(':') {
+                    let spec_start = self.position;
                     self.position += 1;
-                    format_spec = self.parse_format_spec(raw)?;
+                    format_spec = self.parse_format_spec(raw, spec_start)?;
                 } else if self.peek() == Some('}') {
                     self.position += 1;
                 } else {
@@ -4944,23 +5528,25 @@ impl ExprParser {
             }
         }
         if let Some(debug) = debug_constant {
-            values.push(build_node("Constant", &[debug], &[]));
+            values.push(debug);
         }
         let conversion = ops::int_result(conversion);
-        if template {
+        let node = if template {
             let text = value::str_alloc(expression_source);
-            values.push(build_node(
+            build_node(
                 "Interpolation",
                 &[expression, text, conversion, format_spec],
                 &[],
-            ));
+            )
         } else {
-            values.push(build_node(
+            build_node(
                 "FormattedValue",
                 &[expression, conversion, format_spec],
                 &[],
-            ));
-        }
+            )
+        };
+        self.apply_span(node, span_start, self.position);
+        values.push(node);
         Ok(())
     }
 
@@ -4976,8 +5562,9 @@ impl ExprParser {
             self.parse_conversion(conversion)?;
         }
         if self.peek() == Some(':') {
+            let spec_start = self.position;
             self.position += 1;
-            *format_spec = self.parse_format_spec(raw)?;
+            *format_spec = self.parse_format_spec(raw, spec_start)?;
         } else if self.peek() == Some('}') {
             self.position += 1;
         } else {
@@ -5001,29 +5588,48 @@ impl ExprParser {
         Ok(())
     }
 
-    /// Parses a format spec (after `:`), returning its `JoinedStr` node and
-    /// consuming the enclosing field's closing `}`.
-    fn parse_format_spec(&mut self, raw: bool) -> Result<i64, String> {
+    /// Parses a format spec (after `:` at `span_start`), returning its
+    /// `JoinedStr` node and consuming the enclosing field's closing `}`.
+    fn parse_format_spec(&mut self, raw: bool, span_start: usize) -> Result<i64, String> {
         let mut values = Vec::new();
         let mut literal = String::new();
+        let mut literal_start: Option<usize> = None;
         let mut warned = false;
+        let spec_end;
         loop {
+            let index = self.position;
             let Some(ch) = self.advance() else {
                 return Err("f-string: expecting '}'".to_string());
             };
             match ch {
-                '}' => break,
-                '{' => {
-                    flush_format_literal(&mut values, &mut literal);
-                    warned = false;
-                    self.parse_interpolation(&mut values, false, raw)?;
+                '}' => {
+                    spec_end = index;
+                    self.flush_format_literal(&mut values, &mut literal, &mut literal_start, index);
+                    break;
                 }
-                '\\' => self.decode_escape(&mut literal, raw, &mut warned)?,
-                _ => literal.push(ch),
+                '{' => {
+                    self.flush_format_literal(&mut values, &mut literal, &mut literal_start, index);
+                    warned = false;
+                    self.parse_interpolation(&mut values, false, raw, index)?;
+                }
+                '\\' => {
+                    if literal_start.is_none() {
+                        literal_start = Some(index);
+                    }
+                    self.decode_escape(&mut literal, raw, &mut warned)?;
+                }
+                _ => {
+                    if literal_start.is_none() {
+                        literal_start = Some(index);
+                    }
+                    literal.push(ch);
+                }
             }
         }
-        flush_format_literal(&mut values, &mut literal);
-        Ok(build_node("JoinedStr", &[value::list_new(values)], &[]))
+        self.flush_format_literal(&mut values, &mut literal, &mut literal_start, spec_end);
+        let node = build_node("JoinedStr", &[value::list_new(values)], &[]);
+        self.apply_span(node, span_start, spec_end);
+        Ok(node)
     }
 
     /// Skips one string literal inside a replacement-field expression. Handles
@@ -5057,15 +5663,6 @@ impl ExprParser {
             }
         }
     }
-}
-
-/// Moves the accumulated f-string literal text into a `Constant` node.
-fn flush_format_literal(values: &mut Vec<i64>, literal: &mut String) {
-    if literal.is_empty() {
-        return;
-    }
-    let text = std::mem::take(literal);
-    values.push(build_node("Constant", &[value::str_alloc(text)], &[]));
 }
 
 /// Emits CPython's `SyntaxWarning` for an escape sequence a future version

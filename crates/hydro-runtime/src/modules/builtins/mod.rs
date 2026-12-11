@@ -1115,7 +1115,7 @@ fn mapping_get(mapping: i64, name: &str) -> Option<i64> {
 fn import_package(globals_arg: i64) -> Result<Option<String>, i64> {
     if let Some(package) = mapping_get(globals_arg, "__package__") {
         return match value::as_str(package) {
-            Some(name) if name.is_empty() => Ok(None),
+            Some("") => Ok(None),
             Some(name) => Ok(Some(name.to_string())),
             None if package == NONE => Ok(None),
             None => Err(exc::raise_with_message(
@@ -1129,7 +1129,7 @@ fn import_package(globals_arg: i64) -> Result<Option<String>, i64> {
     };
     if let Some(package) = globals::lookup(&module, "__package__") {
         return match value::as_str(package) {
-            Some(name) if name.is_empty() => Ok(None),
+            Some("") => Ok(None),
             Some(name) => Ok(Some(name.to_string())),
             None if package == NONE => Ok(None),
             None => Err(exc::raise_with_message(

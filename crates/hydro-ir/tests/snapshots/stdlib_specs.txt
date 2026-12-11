@@ -3077,6 +3077,7 @@ module inspect
   fn isbuiltin min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn isroutine min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn isgeneratorfunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn getgeneratorstate min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn iscoroutinefunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn markcoroutinefunction min=1 max=1 ret=Any params=["func"] dynamic_keywords=false
   fn isasyncgenfunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
@@ -3123,6 +3124,10 @@ module inspect
   fn getclosurevars min=1 max=1 ret=Any params=["func"] dynamic_keywords=false
   fn getmodulename min=1 max=1 ret=Any params=["path"] dynamic_keywords=false
   const _sentinel ty=Any
+  const GEN_CREATED ty=Str
+  const GEN_RUNNING ty=Str
+  const GEN_SUSPENDED ty=Str
+  const GEN_CLOSED ty=Str
   const empty ty=Any
   const _empty ty=Any
   const Signature ty=Any

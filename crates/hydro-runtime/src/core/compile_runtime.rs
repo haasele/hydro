@@ -525,11 +525,36 @@ fn dict_lookup(dict: i64, name: &str) -> Option<i64> {
         .find_map(|(key, item)| (value::as_str(*key) == Some(name)).then_some(*item))
 }
 
+/// A shallow copy of `dict` as a fresh runtime dict.
+///
+/// Used where CPython hands out a frame-local snapshot instead of the live
+/// mapping: writes to the copy must not change the evaluator's namespaces.
+fn snapshot_dict(dict: i64) -> i64 {
+    let pairs = value::as_dict(dict)
+        .map(|pairs| pairs.to_vec())
+        .unwrap_or_default();
+    value::dict_new(pairs)
+}
+
 fn dict_set_str(dict: i64, roots: &mut Roots, name: &str, item: i64) -> i64 {
     let key = value::str_alloc(name.to_string());
     roots.push(key);
     roots.push(item);
     container::dict_set(dict, key, item)
+}
+
+/// The builtin a callable value denotes, whether it is the canonical `Builtin`
+/// singleton or the `builtins` module's `Native` function wrapper (name lookup
+/// through the module produces the latter).
+fn builtin_of_callable(function: i64) -> Option<Builtin> {
+    let function = value::as_function(function)?;
+    match &function.body {
+        value::FunctionBody::Builtin(builtin) => Some(*builtin),
+        value::FunctionBody::Native { module, name } if *module == "builtins" => {
+            Builtin::from_name(name)
+        }
+        _ => None,
+    }
 }
 
 /// Encodes a small Rust integer as a tagged runtime integer.
@@ -2811,6 +2836,15 @@ fn invalid_escape_message(escape: char) -> String {
 /// Emits the `SyntaxWarning`s produced by the compiler's lexical checks and
 /// returns the `SyntaxError` a warning filter may have escalated.
 fn compiler_lexical_issue(source: &str, filename: &str) -> Option<Issue> {
+    // The tokenizer accepts deprecated numeric literals (`1and x`) but reports
+    // them like CPython's compiler: a `SyntaxWarning`, or a `SyntaxError` when
+    // an error filter escalates it.
+    for warning in rustpython_parser::lexical_warnings(source) {
+        let line = line_of_offset(source, warning.location);
+        if let Some(message) = emit_syntax_warning(filename, &warning.message, line) {
+            return Some(Issue::syntax(message));
+        }
+    }
     emit_lexical_warnings(source, filename)
 }
 
@@ -3005,6 +3039,11 @@ fn repair_blank_continuations(text: &str) -> Option<String> {
             continue;
         }
         let next_start = position + 1 + newline + 1;
+        // A trailing backslash-newline at end of input is a hard error (the
+        // continued line does not exist), not a blank physical line.
+        if next_start >= text.len() {
+            continue;
+        }
         let next_end = text[next_start..]
             .find('\n')
             .map_or(text.len(), |index| next_start + index);
@@ -3398,9 +3437,9 @@ fn parse_error_is_incomplete(text: &str, error: &ParseError) -> bool {
         // ends the logical line; the parser stops on the synthesized newline
         // token. CPython reports that as incomplete input (the next physical
         // line is still missing).
-        ParseErrorType::UnrecognizedToken(token, _) if *token == Tok::Newline => text
-            .trim_end_matches(|c| c == '\n' || c == '\r')
-            .ends_with('\\'),
+        ParseErrorType::UnrecognizedToken(token, _) if *token == Tok::Newline => {
+            text.trim_end_matches(['\n', '\r']).ends_with('\\')
+        }
         // Interactive input that stops right after a compound-statement
         // header (`if 1:`, `else:`) fails with an indentation error at the
         // end of the source. CPython's tokenizer reports the missing suite as
@@ -3952,8 +3991,8 @@ fn normalize_encoding(name: &str) -> Option<&'static str> {
     let lower = name.trim().to_ascii_lowercase();
     match lower.as_str() {
         "utf-8" | "utf8" | "utf_8" | "utf-8-sig" | "u8" => Some("utf-8"),
-        "latin-1" | "latin1" | "latin_1" | "iso-8859-1" | "iso8859-1" | "iso_8859_1" | "8859"
-        | "cp819" | "l1" => Some("latin-1"),
+        "latin-1" | "latin1" | "latin_1" | "latin" | "iso-8859-1" | "iso8859-1" | "iso_8859_1"
+        | "8859" | "cp819" | "l1" | "iso-ir-100" => Some("latin-1"),
         "ascii" | "us-ascii" | "646" => Some("ascii"),
         _ => None,
     }
@@ -4054,9 +4093,80 @@ fn store_unit_cached(unit: Unit, key: Option<CompileKey>) -> i64 {
 }
 
 fn unit_for_code(code: i64) -> Option<Arc<Unit>> {
-    let units = units_lock();
-    let id = *units.by_code.get(&code)?;
-    units.units.get(id).cloned()
+    {
+        let units = units_lock();
+        if let Some(&id) = units.by_code.get(&code) {
+            return units.units.get(id).cloned();
+        }
+    }
+    // A code object produced by `CodeType.replace()` is a fresh value that is
+    // not in the table. `compile()` records the source on the code object, so
+    // the replacement can be matched back to the unit it was derived from and
+    // then registered, making every later `exec`/`eval` of it hit the fast
+    // path. Generated code objects carry no source and stay unmapped.
+    let state = value::as_code(code)?;
+    let source = state.source.as_ref()?;
+    let (id, unit) = {
+        let units = units_lock();
+        let mut first = None;
+        let mut exact = None;
+        for (index, unit) in units.units.iter().enumerate() {
+            if unit.source != *source {
+                continue;
+            }
+            if first.is_none() {
+                first = Some(index);
+            }
+            if unit.filename == state.filename && unit.first_line == state.first_line {
+                exact = Some(index);
+                break;
+            }
+        }
+        let id = exact.or(first)?;
+        (id, units.units.get(id)?.clone())
+    };
+    // Map the replacement through the public alias entry so the table and the
+    // process-lifetime root are updated in one place. Every stored unit has at
+    // least its primary code object mapped, so an original is available.
+    let original = {
+        let units = units_lock();
+        units
+            .by_code
+            .iter()
+            .find_map(|(&candidate, &index)| (index == id).then_some(candidate))
+    };
+    let original = original?;
+    register_code_alias(code, original);
+    Some(unit)
+}
+
+/// Maps a replacement code object (`code.replace(...)`) to the unit of the
+/// code object it was derived from.
+///
+/// `compile()` results are registered directly; a replacement is a new value
+/// with the same source metadata, so callers that know the original code
+/// object register the alias here. The alias is kept alive for the process
+/// lifetime, like every registered unit code. Unknown originals are ignored.
+pub(crate) fn register_code_alias(alias: i64, original: i64) {
+    if alias == original || value::as_code(alias).is_none() {
+        return;
+    }
+    let id = {
+        let units = units_lock();
+        units.by_code.get(&original).copied()
+    };
+    let Some(id) = id else {
+        return;
+    };
+    let root = heap::root_values(std::slice::from_ref(&alias));
+    let mut units = units_lock();
+    match units.by_code.entry(alias) {
+        std::collections::hash_map::Entry::Occupied(_) => heap::release_roots(root),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(id);
+            units.roots.push(root);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4130,11 +4240,10 @@ fn run_registered(entry: &RegisteredDef, all: &[i64]) -> i64 {
         globals_ns,
         locals,
         None,
-        envs,
+        (envs, None),
         entry.filename.clone(),
         false,
         entry.templates.clone(),
-        None,
     );
     interp.source = entry.source.clone();
     interp.frame_name = entry.name.clone();
@@ -4176,10 +4285,44 @@ enum CompKind {
     Dict(ast::Expr, ast::Expr),
 }
 
+/// Kind of activation a runtime-compiled unit runs as. CPython exposes a live
+/// namespace for module and class frames, a snapshot for function frames, and
+/// keeps generator/comprehension frames separate from their enclosing scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterpScope {
+    Module,
+    Class,
+    Function,
+    Comprehension,
+}
+
+/// The `name` keyword of a pending `ModuleNotFoundError`.
+///
+/// `_handle_fromlist` distinguishes "the requested submodule is absent"
+/// (converted to `ImportError: cannot import name ...`) from "something the
+/// submodule imports is absent" (propagated as-is) by comparing `e.name` with
+/// the dotted name it requested; this reads the same attribute off the raised
+/// exception.
+fn missing_module_name(exception: i64) -> Option<String> {
+    value::exception_data(exception)?
+        .keywords
+        .iter()
+        .find(|(key, _)| key.as_str() == "name")
+        .and_then(|(_, item)| value::as_str(*item))
+        .map(str::to_string)
+}
+
 /// One evaluator activation over a namespace.
 struct Interp {
     globals: i64,
     locals: i64,
+    /// Whether this activation is a module body, a class body, a function body
+    /// or a comprehension scope.
+    scope: InterpScope,
+    /// Namespace assignment expressions inside a comprehension bind into. For
+    /// every other activation this is `locals`; a comprehension inherits the
+    /// nearest enclosing non-comprehension namespace (PEP 572).
+    walrus: i64,
     /// Module key mirrored into the global store and its `globals()` view when
     /// the caller supplied no explicit namespace. `None` for explicit dicts and
     /// for function bodies.
@@ -4219,12 +4362,12 @@ impl Interp {
         globals_ns: i64,
         locals_ns: i64,
         module: Option<String>,
-        captures: Vec<i64>,
+        environment: (Vec<i64>, Option<i64>),
         filename: String,
         single: bool,
         templates: Arc<Vec<TemplateString>>,
-        cells: Option<i64>,
     ) -> Interp {
+        let (captures, cells) = environment;
         let mut roots = Roots::new();
         roots.push(globals_ns);
         roots.push(locals_ns);
@@ -4234,6 +4377,8 @@ impl Interp {
         Interp {
             globals: globals_ns,
             locals: locals_ns,
+            scope: InterpScope::Function,
+            walrus: locals_ns,
             module,
             captures,
             handled: Vec::new(),
@@ -4267,6 +4412,36 @@ impl Interp {
         }
         envs.extend_from_slice(&self.captures);
         envs
+    }
+
+    /// The namespace an assignment expression in a nested comprehension binds
+    /// into: the enclosing function's namespace, never a comprehension's own.
+    fn walrus_target(&self) -> i64 {
+        if self.scope == InterpScope::Comprehension {
+            self.walrus
+        } else {
+            self.locals
+        }
+    }
+
+    /// Frames CPython treats as having a live local mapping (module and class
+    /// bodies); function and comprehension frames expose a snapshot instead.
+    fn has_live_locals(&self) -> bool {
+        matches!(self.scope, InterpScope::Module | InterpScope::Class)
+    }
+
+    /// Namespaces a nested `exec(source)` / `eval(source)` with no explicit
+    /// arguments observes: this activation's globals and (for function-like
+    /// frames) a snapshot of its locals. A snapshot keeps `exec` bindings from
+    /// writing back into the evaluator's local mapping, matching CPython's
+    /// fast-local behaviour.
+    fn nested_namespaces(&self) -> (i64, i64, Option<String>) {
+        let locals = if self.has_live_locals() {
+            self.locals
+        } else {
+            snapshot_dict(self.locals)
+        };
+        (self.globals, locals, self.module.clone())
     }
 
     fn lookup(&mut self, name: &str) -> Option<i64> {
@@ -4349,6 +4524,52 @@ impl Interp {
         exc::set_synthetic_location(&self.filename, &self.frame_name, line as u32);
     }
 
+    /// Records one class-body annotation in the namespace's ordered
+    /// `__annotations__` mapping.
+    ///
+    /// The mapping is created on the first annotated assignment, exactly as
+    /// CPython does, and lives in the class namespace so class creation copies
+    /// it onto the class. Only `Name` targets are annotated; attribute and
+    /// subscript targets (`self.x: int`) never enter the mapping. The
+    /// annotation expression is evaluated in the class-body scope; a form the
+    /// evaluator cannot evaluate records `NONE` instead of failing the class
+    /// definition (runtime dataclass construction only needs the field order
+    /// and the `KW_ONLY` sentinel, which is a plain attribute read).
+    fn record_class_annotation(&mut self, node: &ast::StmtAnnAssign) -> ExecResult {
+        if self.scope != InterpScope::Class {
+            return Ok(());
+        }
+        let ast::Expr::Name(name) = &*node.target else {
+            return Ok(());
+        };
+        let annotations = match dict_lookup(self.locals, "__annotations__") {
+            Some(existing) => existing,
+            None => {
+                let annotations = value::dict_new(Vec::new());
+                self.roots.push(annotations);
+                let _ = dict_set_str(self.locals, &mut self.roots, "__annotations__", annotations);
+                annotations
+            }
+        };
+        self.roots.push(annotations);
+        let annotation = match self.eval(&node.annotation) {
+            Ok(item) => item,
+            Err(Flow::Raise) => {
+                exc::clear();
+                value::NONE
+            }
+            Err(_) => value::NONE,
+        };
+        self.roots.push(annotation);
+        let key = value::str_alloc(name.id.to_string());
+        self.roots.push(key);
+        let _ = container::dict_set(annotations, key, annotation);
+        if exc::pending() {
+            return Err(Flow::Raise);
+        }
+        Ok(())
+    }
+
     fn exec_stmt(&mut self, stmt: &ast::Stmt) -> ExecResult {
         self.note_location(stmt.range().start());
         match stmt {
@@ -4383,6 +4604,9 @@ impl Interp {
                     self.roots.push(evaluated);
                     self.assign(&node.target, evaluated)?;
                 }
+                // CPython evaluates the annotation after the assigned value;
+                // class bodies collect it in `__annotations__`.
+                self.record_class_annotation(node)?;
                 Ok(())
             }
             ast::Stmt::Return(node) => {
@@ -4508,10 +4732,36 @@ impl Interp {
                 ExcKind::NotImplementedError,
                 "except* inside runtime-compiled source",
             )),
-            ast::Stmt::TypeAlias(_) => Err(raise_tag(
-                ExcKind::NotImplementedError,
-                "type statement inside runtime-compiled source",
-            )),
+            ast::Stmt::TypeAlias(node) => {
+                // PEP 695: bind a real `typing.TypeAliasType` through the
+                // same runtime helper the static lowering uses. Type
+                // parameters are not reified here yet; the value expression is
+                // evaluated eagerly, like Hydro's static compilation.
+                let ast::Expr::Name(target) = node.name.as_ref() else {
+                    return Err(raise_tag(
+                        ExcKind::SyntaxError,
+                        "type alias name must be a simple name",
+                    ));
+                };
+                let value = self.eval(&node.value)?;
+                self.roots.push(value);
+                let name_value = value::str_alloc(target.id.to_string());
+                self.roots.push(name_value);
+                let type_params = value::tuple_new(Vec::new());
+                self.roots.push(type_params);
+                let module_value = value::str_alloc(module_label(self.globals));
+                self.roots.push(module_value);
+                let alias = crate::modules::typing::call(
+                    "_type_alias_new",
+                    &[name_value, value, type_params, module_value],
+                );
+                if exc::pending() {
+                    return Err(Flow::Raise);
+                }
+                self.roots.push(alias);
+                self.bind(target.id.as_str(), alias);
+                Ok(())
+            }
         }
     }
 
@@ -4644,13 +4894,23 @@ impl Interp {
     fn exec_raise(&mut self, node: &ast::StmtRaise) -> ExecResult {
         let mut raised = match &node.exc {
             Some(expression) => self.eval(expression)?,
-            None => match self.handled.last() {
-                Some(item) => *item,
-                None => {
-                    return Err(raise_tag(
-                        ExcKind::RuntimeError,
-                        "No active exception to reraise",
-                    ))
+            // A bare `raise` re-raises the exception active in this frame. A
+            // helper function called from an `except` arm has no local handler
+            // list of its own, so fall back to the exported process-wide stack
+            // (`sys.exc_info`'s view) before declaring there is nothing to
+            // re-raise.
+            None => match self.handled.last().copied() {
+                Some(item) if item != value::NONE => item,
+                _ => {
+                    let active = exc::handled_value();
+                    if active != value::NONE {
+                        active
+                    } else {
+                        return Err(raise_tag(
+                            ExcKind::RuntimeError,
+                            "No active exception to reraise",
+                        ));
+                    }
                 }
             },
         };
@@ -4684,6 +4944,12 @@ impl Interp {
         orelse: &[ast::Stmt],
         finalbody: &[ast::Stmt],
     ) -> ExecResult {
+        // The process-wide handled-exception stack (the one `sys.exc_info()`
+        // and traceback printing read) starts this statement at `outer_depth`;
+        // every context this handler opens is truncated or popped before the
+        // statement completes. The evaluator keeps its own `handled` list for
+        // bare-`raise` context selection, kept in step with the global stack.
+        let outer_depth = abi::hydro_exc_handler_depth();
         let mut result = self.exec_stmts(body);
         let mut dispatch = matches!(result, Err(Flow::Raise));
         if result.is_ok() && !orelse.is_empty() {
@@ -4694,6 +4960,7 @@ impl Interp {
             let pending = abi::hydro_exc_value();
             self.roots.push(pending);
             abi::hydro_exc_clear();
+            abi::hydro_exc_handler_truncate(outer_depth);
             let mut matched = false;
             let mut matcher_failed = false;
             for handler in handlers {
@@ -4723,9 +4990,15 @@ impl Interp {
                     if let Some(binding) = &handler.name {
                         self.bind(binding, pending);
                     }
+                    // The arm's body sees the caught exception as the active
+                    // handler for `sys.exc_info()`, `sys.exception()`, implicit
+                    // chaining and bare `raise`. Push at catch time so the
+                    // handling traceback is materialised in the catching frame.
                     self.handled.push(pending);
+                    abi::hydro_exc_handler_push(pending);
                     let arm = self.exec_stmts(&handler.body);
                     self.handled.pop();
+                    abi::hydro_exc_handler_truncate(outer_depth);
                     result = arm;
                     matched = true;
                     break;
@@ -4753,7 +5026,22 @@ impl Interp {
         if let Err(Flow::Return(payload)) = result {
             self.roots.push(payload);
         }
-        match self.exec_stmts(finalbody) {
+        // `finally` runs with a fresh context: any handler opened by the body
+        // or by an arm is gone, and an in-flight exception becomes the active
+        // handler (a `None` marker for the normal path, which `handled()`
+        // skips when selecting the outer context). Bare `raise` inside the
+        // `finally` body re-raises the parked exception.
+        abi::hydro_exc_handler_truncate(outer_depth);
+        abi::hydro_exc_handler_push(parked);
+        if in_flight {
+            self.handled.push(parked);
+        }
+        let finally_result = self.exec_stmts(finalbody);
+        if in_flight {
+            self.handled.pop();
+        }
+        abi::hydro_exc_handler_truncate(outer_depth);
+        match finally_result {
             Ok(()) => {
                 if in_flight {
                     abi::hydro_raise_value(parked);
@@ -5087,6 +5375,17 @@ impl Interp {
             return Err(Flow::Raise);
         }
         self.roots.push(module);
+        // The absolute name of a relative import is resolved inside the
+        // runtime importer, so the source spelling (`foo` at level 1) would
+        // build the wrong dotted submodule path and the wrong `cannot import
+        // name` message. An absolute import keeps its spelling, exactly like
+        // `_handle_fromlist`'s use of the name it passed to `__import__`.
+        let resolved_name = if level == 0 {
+            module_name.to_string()
+        } else {
+            modules::importlib_machinery::module_name(module)
+                .unwrap_or_else(|| module_name.to_string())
+        };
         for alias in &node.names {
             if alias.name.as_str() == "*" {
                 // Importlib represents user modules as namespace pairs; native
@@ -5094,7 +5393,7 @@ impl Interp {
                 let entries: Vec<(String, i64)> = if let Some(pairs) = value::as_namespace(module) {
                     pairs.to_vec()
                 } else {
-                    let namespace = crate::modules::module_dict(module_name);
+                    let namespace = crate::modules::module_dict(&resolved_name);
                     self.roots.push(namespace);
                     value::as_dict(namespace)
                         .map(|pairs| {
@@ -5145,15 +5444,39 @@ impl Interp {
                 if exc::pending_tag() != i64::from(ExcKind::AttributeError.tag()) {
                     return Err(Flow::Raise);
                 }
+                exc::clear();
+                // CPython's `from <module> import <name>` only tries the
+                // dotted submodule when the object is a package
+                // (`hasattr(module, '__path__')`). A plain module that lacks
+                // the attribute is a failed from-import (`ImportError: cannot
+                // import name ...`), never a missing dotted module.
+                let is_package = modules::importlib_util::module_is_package(module);
+                if exc::pending() {
+                    return Err(Flow::Raise);
+                }
+                if !is_package {
+                    runtime_builtins::cannot_import_name(alias.name.as_str(), &resolved_name);
+                    return Err(Flow::Raise);
+                }
                 // `from package import submodule` imports the submodule when
                 // the package itself has no such attribute. Static imports of
                 // `test.support` compile its submodules into the program, so
                 // the call below normally returns the registered module.
-                exc::clear();
-                let dotted = value::str_alloc(format!("{module_name}.{}", alias.name));
+                let dotted = value::str_alloc(format!("{resolved_name}.{}", alias.name));
                 self.roots.push(dotted);
                 let imported = modules::importlib::call("import_module", &[dotted]);
                 if exc::pending() {
+                    // `_handle_fromlist` reports a genuinely absent submodule
+                    // as `ImportError: cannot import name ...`, but propagates
+                    // a failure raised while importing it (a different missing
+                    // module keeps its own `ModuleNotFoundError`).
+                    if exc::pending_tag() == i64::from(ExcKind::ModuleNotFoundError.tag())
+                        && missing_module_name(exc::pending_value()).as_deref()
+                            == value::as_str(dotted)
+                    {
+                        exc::clear();
+                        runtime_builtins::cannot_import_name(alias.name.as_str(), &resolved_name);
+                    }
                     return Err(Flow::Raise);
                 }
                 self.roots.push(imported);
@@ -5206,12 +5529,12 @@ impl Interp {
                 self.globals,
                 namespace,
                 None,
-                envs,
+                (envs, Some(cells)),
                 self.filename.clone(),
                 false,
                 self.templates.clone(),
-                Some(cells),
             );
+            body.scope = InterpScope::Class;
             body.source = self.source.clone();
             body.frame_name = self.frame_name.clone();
             body.exec_stmts(&node.body)?;
@@ -5296,6 +5619,21 @@ impl Interp {
         // The class now exists: fill the `__class__` cell that methods and
         // nested functions defined in the body captured by reference.
         let _ = dict_set_str(cells, &mut self.roots, "__class__", class);
+        // A class body's leading string literal becomes the class `__doc__`.
+        if let Some(docstring) = node.body.first().and_then(|stmt| match stmt {
+            ast::Stmt::Expr(expr) => match expr.value.as_ref() {
+                ast::Expr::Constant(constant) => match &constant.value {
+                    ast::Constant::Str(text) => Some(text.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }) {
+            let text = value::str_alloc(docstring);
+            self.roots.push(text);
+            value::class_set_attr(class, "__doc__".to_string(), text);
+        }
         for decorator in node.decorator_list.iter().rev() {
             let function = self.eval(decorator)?;
             self.roots.push(function);
@@ -5326,6 +5664,21 @@ impl Interp {
             DynDef::Function { body, .. } => body_has_yield(body),
             DynDef::Lambda { body, .. } => expr_has_yield(body),
             DynDef::GenExp { .. } => true,
+        };
+        // PEP 257: the first statement of a `def` body, when it is a string
+        // literal, becomes the function's `__doc__`. A `lambda` never has one.
+        let docstring = match &def {
+            DynDef::Function { body, .. } => body.first().and_then(|stmt| match stmt {
+                ast::Stmt::Expr(expr) => match expr.value.as_ref() {
+                    ast::Expr::Constant(constant) => match &constant.value {
+                        ast::Constant::Str(text) => Some(text.to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }),
+            DynDef::Lambda { .. } | DynDef::GenExp { .. } => None,
         };
 
         let mut plans: Vec<(String, ParamKind, Option<ast::Expr>)> = Vec::new();
@@ -5419,6 +5772,11 @@ impl Interp {
         value::function_set_full_entry(function, dyn_full_entry as *const () as usize);
         value::function_set_signature(function, signature);
         value::function_set_params(function, visible_names);
+        if let Some(docstring) = docstring {
+            let text = value::str_alloc(docstring);
+            self.roots.push(text);
+            let _ = value::function_setattr(function, "__doc__", text);
+        }
         let mut function = function;
         for decorator in decorators.iter().rev() {
             let callable = self.eval(decorator)?;
@@ -5586,7 +5944,18 @@ impl Interp {
             ast::Expr::NamedExpr(named) => {
                 let item = self.eval(&named.value)?;
                 self.roots.push(item);
-                self.assign(&named.target, item)?;
+                // PEP 572: an assignment expression inside a comprehension
+                // binds in the nearest enclosing non-comprehension scope, so
+                // it is not a local of the comprehension frame.
+                if self.scope == InterpScope::Comprehension {
+                    if let ast::Expr::Name(name) = &*named.target {
+                        let _ = dict_set_str(self.walrus, &mut self.roots, &name.id, item);
+                    } else {
+                        self.assign(&named.target, item)?;
+                    }
+                } else {
+                    self.assign(&named.target, item)?;
+                }
                 Ok(item)
             }
             ast::Expr::Lambda(lambda) => self.make_function(
@@ -5793,26 +6162,20 @@ impl Interp {
         self.roots.push(function);
         // The static frontend materialises `locals()`/`dir()`/`vars()` from
         // live slots and appends the owning module name to `globals()`. The
-        // runtime compiler has no frame and no codegen pass, but the activation
-        // already holds both namespace mappings: serve a direct, unshadowed
-        // call from them instead of letting the builtin take its "first-class
-        // value has no frame context" path.
+        // runtime compiler has no codegen pass, but the activation already
+        // holds both namespace mappings: serve a direct call from them instead
+        // of letting the builtin take its "first-class value has no frame
+        // context" path. Name lookup through the `builtins` module yields a
+        // `Native` wrapper rather than the canonical `Builtin` value, so both
+        // spellings are recognised; a rebound name holds some other value and
+        // is called normally.
         if call.args.is_empty() && call.keywords.is_empty() {
-            if let ast::Expr::Name(name) = &*call.func {
-                let builtin = match name.id.as_str() {
-                    "globals" => Some(Builtin::Globals),
-                    "locals" => Some(Builtin::Locals),
-                    "dir" => Some(Builtin::Dir),
-                    "vars" => Some(Builtin::Vars),
-                    _ => None,
-                };
-                if let Some(builtin) = builtin {
-                    // Builtin function values are canonical singletons, so a
-                    // rebound `globals`/`locals` name is not mistaken for the
-                    // builtin.
-                    if function == value::builtin_function_new(builtin) {
-                        return self.namespace_builtin(builtin);
-                    }
+            if let Some(builtin) = builtin_of_callable(function) {
+                if matches!(
+                    builtin,
+                    Builtin::Globals | Builtin::Locals | Builtin::Dir | Builtin::Vars
+                ) {
+                    return self.namespace_builtin(builtin);
                 }
             }
         }
@@ -5857,6 +6220,19 @@ impl Interp {
                 }
             }
         }
+        // A missing (or explicit `None`) globals argument means the call
+        // inherits the caller's frame namespaces, which the evaluator must
+        // supply itself because no generated activation describes it.
+        if keywords.is_empty()
+            && !args.is_empty()
+            && args.get(1).is_none_or(|item| *item == value::NONE)
+        {
+            match builtin_of_callable(function) {
+                Some(Builtin::Eval) => return self.call_nested_eval(&args),
+                Some(Builtin::Exec) => return self.call_nested_exec(&args),
+                _ => {}
+            }
+        }
         if args.is_empty()
             && keywords.is_empty()
             && self.receiver != value::NONE
@@ -5877,15 +6253,23 @@ impl Interp {
     ///
     /// `globals()` must return the mapping `eval`/`exec` received (or the
     /// module's live view), not a fresh dict: callers read and write it through
-    /// the returned object. `locals()`/`vars()` are the current locals mapping,
-    /// and `dir()` is its sorted key list, exactly like CPython's frame-local
-    /// behaviour for the module and class scopes the runtime compiler runs.
+    /// the returned object. `locals()`/`vars()` follow CPython's frame rule: a
+    /// module or class body exposes its live namespace, while a function or
+    /// comprehension frame hands out a snapshot of its locals (so a list
+    /// comprehension's iteration variable is visible there). `dir()` is the
+    /// sorted key list of the same mapping.
     fn namespace_builtin(&mut self, builtin: Builtin) -> EvalResult {
+        let locals = if self.has_live_locals() {
+            self.locals
+        } else {
+            snapshot_dict(self.locals)
+        };
         match builtin {
             Builtin::Globals => Ok(self.globals),
-            Builtin::Locals | Builtin::Vars => Ok(self.locals),
+            Builtin::Locals | Builtin::Vars => Ok(locals),
             Builtin::Dir => {
-                let mut names: Vec<String> = value::as_dict(self.locals)
+                self.roots.push(locals);
+                let mut names: Vec<String> = value::as_dict(locals)
                     .map(|entries| {
                         entries
                             .iter()
@@ -5898,6 +6282,43 @@ impl Interp {
                 Ok(value::list_new(items))
             }
             _ => unreachable!("not a namespace builtin"),
+        }
+    }
+
+    /// A nested `eval(source)` / `exec(source)` call with no explicit
+    /// namespaces sees this activation's globals and locals (CPython's frame
+    /// rule), not whichever generated activation happens to be running.
+    fn call_nested_eval(&mut self, args: &[i64]) -> EvalResult {
+        let (globals, locals, mirror) = self.nested_namespaces();
+        self.roots.push(globals);
+        self.roots.push(locals);
+        let scope = CallerScope {
+            globals,
+            locals,
+            mirror,
+        };
+        let result = eval_impl(args, Some(&scope));
+        if exc::pending() {
+            Err(Flow::Raise)
+        } else {
+            Ok(result)
+        }
+    }
+
+    fn call_nested_exec(&mut self, args: &[i64]) -> EvalResult {
+        let (globals, locals, mirror) = self.nested_namespaces();
+        self.roots.push(globals);
+        self.roots.push(locals);
+        let scope = CallerScope {
+            globals,
+            locals,
+            mirror,
+        };
+        let _ = exec_impl(args, Some(&scope));
+        if exc::pending() {
+            Err(Flow::Raise)
+        } else {
+            Ok(value::NONE)
         }
     }
 
@@ -6082,6 +6503,7 @@ impl Interp {
         let Some(first) = comprehension.generators.first() else {
             return Err(raise_syntax("generator expression without a for clause"));
         };
+        self.note_location(first.iter.range().start());
         let iterable = self.eval(&first.iter)?;
         self.roots.push(iterable);
         let iterator = iter::iter_new(iterable);
@@ -6090,6 +6512,7 @@ impl Interp {
         }
         self.roots.push(iterator);
         let envs = self.environment();
+        let walrus = self.walrus_target();
         let id = register_def(
             DynDef::GenExp {
                 generators: comprehension.generators.clone(),
@@ -6102,15 +6525,21 @@ impl Interp {
             Vec::new(),
             0,
         );
-        let mut args = Vec::with_capacity(4 + envs.len());
+        let mut args = Vec::with_capacity(5 + envs.len());
         args.push(int_value(envs.len() as i64));
         args.push(int_value(id as i64));
         args.push(self.globals);
         args.extend_from_slice(&envs);
+        // Assignment expressions inside the generator body bind in the
+        // enclosing function, not in the generator frame.
+        args.push(walrus);
         args.push(iterator);
         let roots = crate::heap::root_values(&args);
-        let created =
-            value::fiber_generator_new(genexp_entry as usize, "<genexpr>".to_string(), args);
+        let created = value::fiber_generator_new(
+            genexp_entry as *const () as usize,
+            "<genexpr>".to_string(),
+            args,
+        );
         crate::heap::release_roots(roots);
         match created {
             Some(generator) => Ok(generator),
@@ -6145,6 +6574,7 @@ impl Interp {
         let iterator = match (index, first) {
             (0, Some(iterator)) => iterator,
             _ => {
+                self.note_location(generator.iter.range().start());
                 let iterable = self.eval(&generator.iter)?;
                 self.roots.push(iterable);
                 let iterator = iter::iter_new(iterable);
@@ -6157,6 +6587,10 @@ impl Interp {
         self.roots.push(iterator);
         loop {
             let mark = self.roots.mark();
+            // An exception from `__next__` belongs to the iterable
+            // expression, even after an element evaluation moved the
+            // published location.
+            self.note_location(generator.iter.range().start());
             let item = self.next_item(iterator)?;
             let Some(item) = item else {
                 self.roots.truncate(mark);
@@ -6194,24 +6628,46 @@ impl Interp {
             CompKind::Dict(_, _) => value::dict_new(Vec::new()),
         };
         self.roots.push(output);
+        // CPython evaluates the outermost iterable in the enclosing scope
+        // (this is what lets `class C: l = [...]; items = [x for x in l]`
+        // resolve `l`), and runs every other part in the comprehension frame.
+        let mut first = None;
+        let outermost = &generators[0];
+        if !outermost.is_async {
+            self.note_location(outermost.iter.range().start());
+            let iterable = self.eval(&outermost.iter)?;
+            self.roots.push(iterable);
+            let iterator = iter::iter_new(iterable);
+            if exc::pending() {
+                return Err(Flow::Raise);
+            }
+            self.roots.push(iterator);
+            first = Some(iterator);
+        }
         let envs = self.environment();
+        let walrus = self.walrus_target();
         let locals = value::dict_new(Vec::new());
         // A comprehension runs in its own scope: bindings do not leak into the
-        // enclosing namespace.
+        // enclosing namespace, while assignment expressions inherit the
+        // enclosing scope's target (PEP 572).
         let mut inner = Interp::new(
             self.globals,
             locals,
             None,
-            envs,
+            (envs, None),
             self.filename.clone(),
             false,
             self.templates.clone(),
-            None,
         );
+        inner.scope = InterpScope::Comprehension;
+        inner.walrus = walrus;
         inner.source = self.source.clone();
         inner.frame_name = self.frame_name.clone();
         inner.roots.push(output);
-        inner.run_comprehension(generators, 0, &kind, output)?;
+        if let Some(iterator) = first {
+            inner.roots.push(iterator);
+        }
+        inner.run_comprehension(generators, 0, &kind, output, first)?;
         if exc::pending() {
             return Err(Flow::Raise);
         }
@@ -6224,22 +6680,27 @@ impl Interp {
         index: usize,
         kind: &CompKind,
         output: i64,
+        first: Option<i64>,
     ) -> ExecResult {
         if index == generators.len() {
             match kind {
                 CompKind::List(element) => {
+                    self.note_location(element.range().start());
                     let item = self.eval(element)?;
                     self.roots.push(item);
                     let _ = container::list_append(output, item);
                 }
                 CompKind::Set(element) => {
+                    self.note_location(element.range().start());
                     let item = self.eval(element)?;
                     self.roots.push(item);
                     let _ = container::set_add(output, item);
                 }
                 CompKind::Dict(key, value) => {
+                    self.note_location(key.range().start());
                     let key = self.eval(key)?;
                     self.roots.push(key);
+                    self.note_location(value.range().start());
                     let item = self.eval(value)?;
                     self.roots.push(item);
                     let _ = container::dict_set(output, key, item);
@@ -6251,28 +6712,39 @@ impl Interp {
             return Ok(());
         }
         let generator = &generators[index];
-        let iterable = self.eval(&generator.iter)?;
-        self.roots.push(iterable);
-        let iterator = if generator.is_async {
-            let iterator = methods::call(
-                iterable,
-                b"__aiter__".as_ptr(),
-                "__aiter__".len(),
-                0,
-                std::ptr::null(),
-            );
-            if exc::pending() {
-                return Err(Flow::Raise);
+        let iterator = match (index, first) {
+            (0, Some(iterator)) => iterator,
+            _ => {
+                self.note_location(generator.iter.range().start());
+                let iterable = self.eval(&generator.iter)?;
+                self.roots.push(iterable);
+                let iterator = if generator.is_async {
+                    let iterator = methods::call(
+                        iterable,
+                        b"__aiter__".as_ptr(),
+                        "__aiter__".len(),
+                        0,
+                        std::ptr::null(),
+                    );
+                    if exc::pending() {
+                        return Err(Flow::Raise);
+                    }
+                    iterator
+                } else {
+                    iter::iter_new(iterable)
+                };
+                if exc::pending() {
+                    return Err(Flow::Raise);
+                }
+                iterator
             }
-            iterator
-        } else {
-            iter::iter_new(iterable)
         };
-        if exc::pending() {
-            return Err(Flow::Raise);
-        }
         self.roots.push(iterator);
         loop {
+            // An exception from `__next__` belongs to the iterable
+            // expression, even after an element evaluation moved the
+            // published location.
+            self.note_location(generator.iter.range().start());
             let item = if generator.is_async {
                 self.next_async_item(iterator)?
             } else {
@@ -6292,7 +6764,7 @@ impl Interp {
                 }
             }
             if keep {
-                self.run_comprehension(generators, index + 1, kind, output)?;
+                self.run_comprehension(generators, index + 1, kind, output, None)?;
             }
         }
         Ok(())
@@ -6524,12 +6996,12 @@ fn unop_code(operator: ast::UnaryOp) -> u32 {
 
 /// Fiber entry point for a generator expression created by the runtime
 /// compiler. The argument buffer is `[env_count, def_id, globals, env0..,
-/// outermost_iterator]`; the def table owns the AST, so the buffer only roots
-/// live values.
+/// walrus_scope, outermost_iterator]`; the def table owns the AST, so the
+/// buffer only roots live values.
 extern "C" fn genexp_entry(argv: *const i64) -> i64 {
     // SAFETY: the fiber trampoline passes the argument buffer of the fiber
     // object; it outlives this call.
-    let (id, globals, envs, iterator) = unsafe {
+    let (id, globals, envs, walrus, iterator) = unsafe {
         let env_count = value::as_integer(*argv).unwrap_or(0).max(0) as usize;
         let id = value::as_integer(*argv.add(1)).unwrap_or(-1);
         let globals = *argv.add(2);
@@ -6537,8 +7009,9 @@ extern "C" fn genexp_entry(argv: *const i64) -> i64 {
         for index in 0..env_count {
             envs.push(*argv.add(3 + index));
         }
-        let iterator = *argv.add(3 + env_count);
-        (id, globals, envs, iterator)
+        let walrus = *argv.add(3 + env_count);
+        let iterator = *argv.add(4 + env_count);
+        (id, globals, envs, walrus, iterator)
     };
     let entry = {
         let defs = defs_lock();
@@ -6566,14 +7039,16 @@ extern "C" fn genexp_entry(argv: *const i64) -> i64 {
         globals,
         locals,
         None,
-        envs,
+        (envs, None),
         entry.filename.clone(),
         false,
         entry.templates.clone(),
-        None,
     );
     interp.source = entry.source.clone();
     interp.frame_name = entry.name.clone();
+    interp.scope = InterpScope::Comprehension;
+    interp.walrus = walrus;
+    interp.roots.push(walrus);
     interp.roots.push(iterator);
     match interp.run_genexp(generators, 0, element, Some(iterator)) {
         Ok(()) => value::NONE,
@@ -6599,14 +7074,14 @@ fn run_unit(unit: &Unit, globals_ns: i64, locals_ns: i64, mirror: Option<String>
         globals_ns,
         locals_ns,
         mirror,
-        Vec::new(),
+        (Vec::new(), None),
         unit.filename.clone(),
         unit.mode == UnitMode::Single,
         unit.templates.clone(),
-        None,
     );
     interp.source = Arc::new(unit.source.clone());
     interp.frame_name = "<module>".to_string();
+    interp.scope = InterpScope::Module;
     match &unit.module {
         ast::Mod::Module(module) => {
             interp.exec_stmts(&module.body)?;
@@ -6655,15 +7130,26 @@ fn run_source(
     run_unit(&unit, globals_ns, locals_ns, mirror)
 }
 
+/// Namespaces an interpreter activation supplies to a nested `exec`/`eval`
+/// call that omitted them.
+struct CallerScope {
+    globals: i64,
+    locals: i64,
+    mirror: Option<String>,
+}
+
 /// Resolves `exec`/`eval` namespace arguments to `(globals, locals, mirror)`.
 ///
 /// `mirror` is the module key whose global store must observe new bindings;
 /// it is set only when the caller did not pass an explicit globals mapping,
-/// matching CPython's "use the caller's globals" default.
+/// matching CPython's "use the caller's globals" default. `scope` is the
+/// runtime evaluator activation making the call (if any), which replaces the
+/// frame-based defaults a generated caller would use.
 fn resolve_namespaces(
     globals_arg: i64,
     locals_arg: i64,
     builtin: &str,
+    scope: Option<&CallerScope>,
 ) -> Result<(i64, i64, Option<String>), i64> {
     for (label, namespace) in [("globals", globals_arg), ("locals", locals_arg)] {
         if namespace != value::NONE && value::as_dict(namespace).is_none() {
@@ -6677,9 +7163,12 @@ fn resolve_namespaces(
         }
     }
     let (globals_ns, mirror) = if globals_arg == value::NONE {
-        match crate::exc::frame_module_at(0) {
-            Some(module) => (globals::view(&module), Some(module)),
-            None => (value::dict_new(Vec::new()), None),
+        match scope {
+            Some(scope) => (scope.globals, scope.mirror.clone()),
+            None => match crate::exc::frame_module_at(0) {
+                Some(module) => (globals::view(&module), Some(module)),
+                None => (value::dict_new(Vec::new()), None),
+            },
         }
     } else {
         (globals_arg, None)
@@ -6688,12 +7177,15 @@ fn resolve_namespaces(
         locals_arg
     } else if globals_arg == value::NONE {
         // CPython's frame rule: `eval(source)` / `exec(source)` with no
-        // explicit namespaces see the caller's globals *and locals*. Runtime
-        // entries are called from generated code, so the innermost activation
-        // is that caller (comprehensions included).
-        crate::exc::frame_at(0)
-            .map(|frame| crate::exc::frame_locals(&frame))
-            .unwrap_or(globals_ns)
+        // explicit namespaces see the caller's globals *and locals*. A
+        // runtime-evaluator caller supplies a snapshot for function-like
+        // frames; a generated caller supplies its innermost activation.
+        match scope {
+            Some(scope) => scope.locals,
+            None => crate::exc::frame_at(0)
+                .map(|frame| crate::exc::frame_locals(&frame))
+                .unwrap_or(globals_ns),
+        }
     } else {
         // `eval(source, globals)`: locals default to the same mapping.
         globals_ns
@@ -7005,6 +7497,34 @@ pub(crate) fn builtin_compile(args: &[i64]) -> i64 {
 
 /// `exec(source, globals=None, locals=None, /, *, closure=None)`.
 pub(crate) fn builtin_exec(args: &[i64]) -> i64 {
+    exec_impl(args, None)
+}
+
+/// A code object the runtime cannot execute because it has no registered
+/// source unit.
+///
+/// `compile()` results are always registered; code objects materialised from
+/// generated functions (`f.__code__`) carry no source, and `code.replace()`
+/// aliases are registered on discovery. This is the last-resort diagnostic.
+fn unsupported_code_object(builtin: &str, code: i64) -> i64 {
+    let has_source = value::as_code(code)
+        .and_then(|state| state.source.as_ref())
+        .is_some();
+    let detail = if has_source {
+        "it is not registered with the runtime compiler"
+    } else {
+        "the runtime does not retain the source of code compiled ahead of time, so executing it is unsupported"
+    };
+    exc::raise_with_message(
+        ExcKind::TypeError.tag(),
+        &format!(
+            "{builtin}(): cannot execute this code object: {detail} \
+             (compile() produces executable code objects)"
+        ),
+    )
+}
+
+fn exec_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
     if args.is_empty() || args.len() > 4 {
         return exc::raise_with_message(
             ExcKind::TypeError.tag(),
@@ -7022,20 +7542,15 @@ pub(crate) fn builtin_exec(args: &[i64]) -> i64 {
     }
     let globals_arg = args.get(1).copied().unwrap_or(value::NONE);
     let locals_arg = args.get(2).copied().unwrap_or(value::NONE);
-    let (globals_ns, locals_ns, mirror) = match resolve_namespaces(globals_arg, locals_arg, "exec")
-    {
-        Ok(namespaces) => namespaces,
-        Err(raised) => return raised,
-    };
+    let (globals_ns, locals_ns, mirror) =
+        match resolve_namespaces(globals_arg, locals_arg, "exec", scope) {
+            Ok(namespaces) => namespaces,
+            Err(raised) => return raised,
+        };
     let result = if value::as_code(args[0]).is_some() {
         match unit_for_code(args[0]) {
             Some(unit) => run_unit(&unit, globals_ns, locals_ns, mirror),
-            None => {
-                return exc::raise_with_message(
-                    ExcKind::RuntimeError.tag(),
-                    "exec(): this code object is not a runtime-compiled unit",
-                )
-            }
+            None => return unsupported_code_object("exec", args[0]),
         }
     } else {
         match source_text(args[0]) {
@@ -7058,6 +7573,10 @@ pub(crate) fn builtin_exec(args: &[i64]) -> i64 {
 
 /// `eval(source, globals=None, locals=None)`.
 pub(crate) fn builtin_eval(args: &[i64]) -> i64 {
+    eval_impl(args, None)
+}
+
+fn eval_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
     if args.is_empty() || args.len() > 3 {
         return exc::raise_with_message(
             ExcKind::TypeError.tag(),
@@ -7069,20 +7588,15 @@ pub(crate) fn builtin_eval(args: &[i64]) -> i64 {
     }
     let globals_arg = args.get(1).copied().unwrap_or(value::NONE);
     let locals_arg = args.get(2).copied().unwrap_or(value::NONE);
-    let (globals_ns, locals_ns, mirror) = match resolve_namespaces(globals_arg, locals_arg, "eval")
-    {
-        Ok(namespaces) => namespaces,
-        Err(raised) => return raised,
-    };
+    let (globals_ns, locals_ns, mirror) =
+        match resolve_namespaces(globals_arg, locals_arg, "eval", scope) {
+            Ok(namespaces) => namespaces,
+            Err(raised) => return raised,
+        };
     let result = if value::as_code(args[0]).is_some() {
         match unit_for_code(args[0]) {
             Some(unit) => run_unit(&unit, globals_ns, locals_ns, mirror),
-            None => {
-                return exc::raise_with_message(
-                    ExcKind::RuntimeError.tag(),
-                    "eval(): this code object is not a runtime-compiled unit",
-                )
-            }
+            None => return unsupported_code_object("eval", args[0]),
         }
     } else {
         match source_text(args[0]) {
@@ -7796,6 +8310,101 @@ mod async_exec_tests {
         assert_eq!(items, vec![1, 2]);
         crate::heap::release_roots(agen_roots);
         crate::heap::release_roots(function_roots);
+        crate::heap::release_roots(roots);
+    }
+
+    fn list_ints(item: i64) -> Vec<i64> {
+        value::as_list(item)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|entry| value::as_integer(*entry))
+            .collect()
+    }
+
+    #[test]
+    fn comprehensions_expose_their_iteration_variable() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let globals_ns = exec_source(
+            "items = [locals()['x'] for x in [1, 2]]\n\
+             items2 = [vars()['x'] for x in [1, 2]]\n\
+             items3 = [('x' in dir()) for x in [1, 2]]\n\
+             items4 = [eval('x') for x in [1, 2]]\n",
+        );
+        assert!(!crate::exc::pending(), "comprehension locals failed");
+        let roots = crate::heap::root_values(&[globals_ns]);
+        for name in ["items", "items2", "items4"] {
+            let item = dict_lookup(globals_ns, name).expect("binding");
+            assert_eq!(list_ints(item), vec![1, 2], "{name}");
+        }
+        let dir_items = dict_lookup(globals_ns, "items3").expect("items3");
+        assert_eq!(
+            value::as_list(dir_items)
+                .unwrap_or(&[])
+                .iter()
+                .map(|item| value::truthy(*item))
+                .collect::<Vec<_>>(),
+            vec![true, true]
+        );
+        crate::heap::release_roots(roots);
+    }
+
+    #[test]
+    fn class_bodies_record_annotations() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let globals_ns = exec_source("class A:\n    x: int\n    y: str = 'a'\n");
+        assert!(!crate::exc::pending(), "annotated class failed");
+        let roots = crate::heap::root_values(&[globals_ns]);
+        let class = dict_lookup(globals_ns, "A").expect("A is bound");
+        let class_roots = crate::heap::root_values(std::slice::from_ref(&class));
+        let annotations = value::class_annotations(class).expect("annotations mapping");
+        let names: Vec<&str> = value::as_dict(annotations)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|(key, _)| value::as_str(*key))
+            .collect();
+        assert_eq!(names, vec!["x", "y"]);
+        // Annotation-only names are not bound in the class body.
+        assert!(value::class_own_lookup(class, "x").is_none());
+        crate::heap::release_roots(class_roots);
+        crate::heap::release_roots(roots);
+    }
+
+    #[test]
+    fn genexp_walrus_binds_in_the_enclosing_scope() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let globals_ns = exec_source(
+            "gen = (c := i for i in [1, 2])\n\
+             values = list(gen)\n",
+        );
+        assert!(!crate::exc::pending(), "genexp walrus failed");
+        let roots = crate::heap::root_values(&[globals_ns]);
+        let values = dict_lookup(globals_ns, "values").expect("values");
+        assert_eq!(list_ints(values), vec![1, 2]);
+        let bound = dict_lookup(globals_ns, "c").expect("walrus binds in enclosing scope");
+        assert_eq!(value::as_integer(bound), Some(2));
+        crate::heap::release_roots(roots);
+    }
+
+    #[test]
+    fn exec_handlers_expose_the_active_exception() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        crate::exc::init();
+        let globals_ns = exec_source(
+            "caught = None\n\
+             try:\n\
+                 1 / 0\n\
+             except Exception as error:\n\
+                 import sys\n\
+                 caught = sys.exc_info()[1] is error\n\
+             finally:\n\
+                 pass\n",
+        );
+        assert!(!crate::exc::pending(), "exec(try/except) failed");
+        let roots = crate::heap::root_values(&[globals_ns]);
+        assert_eq!(dict_lookup(globals_ns, "caught"), Some(value::TRUE));
         crate::heap::release_roots(roots);
     }
 }

@@ -50,6 +50,8 @@ pub enum TemplateErrorType {
     UnexpectedToken,
     /// A replacement-field syntax error with CPython's exact wording.
     Message(String),
+    /// Unterminated triple-quoted t-string literal (detected at end of input).
+    UnterminatedTripleQuoted,
 }
 
 impl std::fmt::Display for TemplateErrorType {
@@ -62,6 +64,9 @@ impl std::fmt::Display for TemplateErrorType {
                 f.write_str("unexpected token in template string literal group")
             }
             Self::Message(message) => f.write_str(message),
+            Self::UnterminatedTripleQuoted => {
+                f.write_str("unterminated triple-quoted t-string literal")
+            }
         }
     }
 }

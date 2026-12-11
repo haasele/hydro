@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
+use crate::exc::NOT_IMPLEMENTED_ERROR;
 use crate::heap::WEAK_TEST_LOCK;
 use crate::value::{as_class, as_instance, encode_int, str_alloc, FALSE, TRUE};
 

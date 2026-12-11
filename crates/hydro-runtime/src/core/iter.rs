@@ -11,12 +11,18 @@
 //! list (or dict for `DictReader`) per parsed row. A callable iterator invokes
 //! its zero-argument callable once per step and stops as soon as the result
 //! equals the sentinel (`==`).
+//!
+//! A user class with no `__iter__` but a `__getitem__` is iterated through the
+//! legacy sequence protocol: each step calls `__getitem__(0)`, `__getitem__(1)`,
+//! ... and iteration stops at `IndexError`. `__len__` is not consulted, so a
+//! class defining only `__getitem__` is iterable too.
 
 use crate::exc::{self, TYPE_ERROR};
 use crate::value;
 
-/// Whether `obj` implements the iteration protocol. A failed `__iter__`
-/// lookup is cleared so callers can fall back to their own operator error.
+/// Whether `obj` implements the iteration protocol, including the legacy
+/// `__getitem__` sequence protocol. A failed lookup is cleared so callers can
+/// fall back to their own operator error.
 pub(crate) fn is_iterable(obj: i64) -> bool {
     let _ = iter_new(obj);
     if exc::pending() {
@@ -128,6 +134,20 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
     }
     if let Some(values) = value::namedtuple_values(obj) {
         return value::iter_new(value::list_new(values));
+    }
+    // Legacy sequence protocol: without `__iter__`, a class that defines
+    // `__getitem__` is iterated by indexing from zero until `IndexError`
+    // (CPython's `PySeqIter`). The wrapper records the next index; `iter_next`
+    // performs the calls. `__len__` is intentionally not required.
+    if let Some(instance) = value::as_instance(obj) {
+        if value::class_lookup(instance.class, "__iter__").is_none()
+            && matches!(
+                value::class_lookup(instance.class, "__getitem__"),
+                Some(value::ClassEntry::Method(..))
+            )
+        {
+            return value::iter_new(obj);
+        }
     }
     let generator = value::as_fiber(obj)
         .map(|fiber| fiber.kind == crate::fiber::FiberKind::Generator)
@@ -289,6 +309,53 @@ fn instance_next(obj: i64) -> Option<InstanceStep> {
         });
     }
     Some(InstanceStep::Item(item))
+}
+
+/// One step of the legacy sequence protocol (`__getitem__`).
+enum GetItemStep {
+    /// `__getitem__(index)` produced a value.
+    Item(i64),
+    /// `__getitem__` raised `IndexError`, which ends iteration.
+    Exhausted,
+    /// `__getitem__` raised another exception, which is pending.
+    Failed,
+}
+
+/// Steps a non-native instance through `obj[index]`, the legacy sequence
+/// protocol used when the class defines `__getitem__` but no `__iter__`.
+///
+/// Returns `None` when `obj` is not an instance or its class supplies no
+/// `__getitem__`; callers then fall back to the ordinary iterator protocol.
+/// CPython stops sequence iteration only at `IndexError`; every other
+/// exception propagates.
+fn instance_getitem(obj: i64, index: usize) -> Option<GetItemStep> {
+    let class = value::as_instance(obj)?.class;
+    if !matches!(
+        value::class_lookup(class, "__getitem__"),
+        Some(value::ClassEntry::Method(..))
+    ) {
+        return None;
+    }
+    // CPython's sequence iterator keeps a `Py_ssize_t` counter; an index that
+    // does not fit reports exhaustion rather than wrapping.
+    let Ok(position) = i64::try_from(index) else {
+        return Some(GetItemStep::Exhausted);
+    };
+    let key = crate::ops::int_result(position);
+    // The index may be a freshly allocated integer; the user call can collect.
+    let roots = crate::heap::root_values(&[key]);
+    let args = [key];
+    let item =
+        crate::core::methods::call(obj, b"__getitem__".as_ptr(), 11, args.len(), args.as_ptr());
+    crate::heap::release_roots(roots);
+    if exc::pending() {
+        return Some(if exc::pending_tag() == i64::from(exc::INDEX_ERROR) {
+            GetItemStep::Exhausted
+        } else {
+            GetItemStep::Failed
+        });
+    }
+    Some(GetItemStep::Item(item))
 }
 
 /// `next(obj[, default])`: advances an iterator or generator by one step.
@@ -497,8 +564,28 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
         // order, skipping empty literal parts (CPython's template iterator).
         crate::core::template::template_item(template, state.index)
     } else if value::as_instance(target).is_some() {
-        // A wrapper around a user iterator delegates to its `__next__`, with
-        // the same exhaustion/exception rules as the direct instance path.
+        // A wrapper built for the legacy sequence protocol indexes the target
+        // with `__getitem__(index)` until `IndexError`; a wrapper around a
+        // user iterator delegates to its `__next__` instead.
+        if let Some(step) = instance_getitem(target, state.index) {
+            return match step {
+                GetItemStep::Item(item) => {
+                    state.index += 1;
+                    // SAFETY: the caller supplied a writable `i64` slot.
+                    unsafe { *out = item };
+                    1
+                }
+                // The ABI reports exhaustion as `0` with no pending
+                // exception; the `IndexError` was the end-of-sequence signal.
+                GetItemStep::Exhausted => {
+                    exc::clear();
+                    0
+                }
+                GetItemStep::Failed => 0,
+            };
+        }
+        // With the same exhaustion/exception rules as the direct instance
+        // path.
         let Some(step) = instance_next(target) else {
             exc::raise_with_message(
                 TYPE_ERROR,
@@ -1062,5 +1149,181 @@ mod tests {
         assert_eq!(next_value(instance, int(-1), true), value::NONE);
         assert_eq!(exc::pending_tag(), crate::exc::VALUE_ERROR as i64);
         assert_eq!(value::to_string(exc::pending_value()), "boom");
+    }
+
+    static GETITEM_LIMIT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    static GETITEM_RECEIVER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    static GETITEM_BOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// `__getitem__` serving `0..limit` and raising `IndexError` past the end,
+    /// recording that the receiver arrived in slot 0 and the index in slot 1.
+    extern "C" fn sequence_getitem_entry(argv: *const i64) -> i64 {
+        // SAFETY: a `MethodKind::Normal` method receives the receiver first,
+        // then the explicit index argument.
+        let receiver = unsafe { *argv };
+        let index = value::as_integer(unsafe { *argv.add(1) }).expect("integer index");
+        if receiver == GETITEM_RECEIVER.load(std::sync::atomic::Ordering::SeqCst) {
+            GETITEM_BOUND.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if index < GETITEM_LIMIT.load(std::sync::atomic::Ordering::SeqCst) {
+            int(index)
+        } else {
+            exc::raise_with_message(crate::exc::INDEX_ERROR, "sequence index out of range")
+        }
+    }
+
+    /// A two-argument wrapper for `__getitem__(self, index)`.
+    fn getitem_method(entry: extern "C" fn(*const i64) -> i64, name: &str) -> i64 {
+        value::function_new(entry as *const () as usize, 2, name.to_string())
+    }
+
+    #[test]
+    fn sequence_protocol_iterates_getitem_without_len() {
+        use std::sync::atomic::Ordering;
+        exc::init();
+        GETITEM_LIMIT.store(3, Ordering::SeqCst);
+        GETITEM_BOUND.store(false, Ordering::SeqCst);
+        // The class defines `__getitem__` only: `__len__` is not required.
+        let class = value::class_new(
+            "GetItemOnly".to_string(),
+            value::NONE,
+            vec![(
+                "__getitem__".to_string(),
+                getitem_method(sequence_getitem_entry, "__getitem__"),
+            )],
+        );
+        let instance = value::instance_new(class);
+        GETITEM_RECEIVER.store(instance, Ordering::SeqCst);
+
+        assert!(is_iterable(instance));
+        let iterator = iter_new(instance);
+        assert_eq!(value::type_name(iterator), "iterator");
+        // The sequence iterator behaves like every other iterator.
+        assert_eq!(iter_of(iterator), iterator);
+        assert_eq!(iter_new(iterator), iterator);
+        assert!(!exc::pending());
+        assert_eq!(take_all(iterator), vec![int(0), int(1), int(2)]);
+        assert!(!exc::pending());
+        assert!(GETITEM_BOUND.load(Ordering::SeqCst));
+
+        // `next()` uses the same sequence iterator; the terminating
+        // `IndexError` surfaces as `StopIteration`.
+        let iterator = iter_of(instance);
+        assert_eq!(next_value(iterator, value::NONE, false), int(0));
+        assert_eq!(next_value(iterator, value::NONE, false), int(1));
+        assert_eq!(next_value(iterator, value::NONE, false), int(2));
+        assert_eq!(next_value(iterator, value::NONE, false), value::NONE);
+        assert_eq!(exc::pending_tag(), crate::exc::STOP_ITERATION as i64);
+        exc::clear();
+
+        // A default swallows the end-of-sequence StopIteration.
+        assert_eq!(next_value(iterator, int(-1), true), int(-1));
+        assert!(!exc::pending());
+    }
+
+    static SQUARES_LIMIT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    /// `Squares.__getitem__`, as in `test_grammar.GrammarTests.test_for`.
+    extern "C" fn squares_getitem_entry(argv: *const i64) -> i64 {
+        let index = value::as_integer(unsafe { *argv.add(1) }).expect("integer index");
+        if index < SQUARES_LIMIT.load(std::sync::atomic::Ordering::SeqCst) {
+            int(index * index)
+        } else {
+            exc::raise_with_message(crate::exc::INDEX_ERROR, "sequence index out of range")
+        }
+    }
+
+    /// `Squares.__len__`, present but not consulted by iteration.
+    extern "C" fn squares_len_entry(_argv: *const i64) -> i64 {
+        int(SQUARES_LIMIT.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    fn sequence_protocol_with_len_matches_for_loop() {
+        use std::sync::atomic::Ordering;
+        exc::init();
+        SQUARES_LIMIT.store(3, Ordering::SeqCst);
+        let class = value::class_new(
+            "Squares".to_string(),
+            value::NONE,
+            vec![
+                (
+                    "__len__".to_string(),
+                    user_method(squares_len_entry, "__len__"),
+                ),
+                (
+                    "__getitem__".to_string(),
+                    getitem_method(squares_getitem_entry, "__getitem__"),
+                ),
+            ],
+        );
+        let instance = value::instance_new(class);
+        let iterator = iter_new(instance);
+        assert_eq!(take_all(iterator), vec![int(0), int(1), int(4)]);
+        assert!(!exc::pending());
+    }
+
+    static PRECEDENCE_GETITEM_CALLED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    extern "C" fn precedence_getitem_entry(_argv: *const i64) -> i64 {
+        PRECEDENCE_GETITEM_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+        exc::raise_with_message(crate::exc::INDEX_ERROR, "")
+    }
+
+    /// `__iter__` returning a native list iterator.
+    extern "C" fn precedence_iter_entry(_argv: *const i64) -> i64 {
+        value::iter_new(value::list_new(vec![int(42)]))
+    }
+
+    #[test]
+    fn iter_prefers_iter_over_getitem() {
+        use std::sync::atomic::Ordering;
+        exc::init();
+        PRECEDENCE_GETITEM_CALLED.store(false, Ordering::SeqCst);
+        let class = value::class_new(
+            "IterWins".to_string(),
+            value::NONE,
+            vec![
+                (
+                    "__iter__".to_string(),
+                    user_method(precedence_iter_entry, "__iter__"),
+                ),
+                (
+                    "__getitem__".to_string(),
+                    getitem_method(precedence_getitem_entry, "__getitem__"),
+                ),
+            ],
+        );
+        let instance = value::instance_new(class);
+        assert_eq!(take_all(iter_new(instance)), vec![int(42)]);
+        assert!(!PRECEDENCE_GETITEM_CALLED.load(Ordering::SeqCst));
+        assert!(!exc::pending());
+    }
+
+    extern "C" fn failing_getitem_entry(_argv: *const i64) -> i64 {
+        exc::raise_with_message(crate::exc::VALUE_ERROR, "boom")
+    }
+
+    #[test]
+    fn sequence_protocol_propagates_non_index_error() {
+        exc::init();
+        let class = value::class_new(
+            "FailingSequence".to_string(),
+            value::NONE,
+            vec![(
+                "__getitem__".to_string(),
+                getitem_method(failing_getitem_entry, "__getitem__"),
+            )],
+        );
+        let instance = value::instance_new(class);
+        let iterator = iter_new(instance);
+        assert!(!exc::pending());
+        let mut out = int(-1);
+        assert_eq!(iter_next(iterator, &mut out), 0);
+        // Only `IndexError` ends a sequence iterator.
+        assert_eq!(exc::pending_tag(), crate::exc::VALUE_ERROR as i64);
+        assert_eq!(value::to_string(exc::pending_value()), "boom");
+        assert_eq!(out, int(-1));
     }
 }

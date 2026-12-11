@@ -8731,6 +8731,27 @@ pub(crate) fn str_builder_finish(builder: i64) -> i64 {
     result
 }
 
+/// Cache layout for compiled function canonicalisation: `(wrapper entry,
+/// arity, flags, name)` to `(heap generation, value)`.
+type FunctionValueCache = HashMap<(usize, usize, u32, String), (u64, i64)>;
+
+thread_local! {
+    /// Canonical values for compiled function references, keyed by
+    /// `(wrapper entry, arity, flags, name)` and tagged with the heap
+    /// generation that owns the value.
+    ///
+    /// Codegen materialises a value for every `FunctionRef` expression,
+    /// and a module-level definition has no module-local slot that would keep
+    /// one value alive (`def` statements are declarations in this frontend).
+    /// Without canonicalisation each read of the name produced a fresh
+    /// function object, so attributes and annotation slots stored through one
+    /// read were invisible to the next (`f.events = [...]` followed by
+    /// `f.events` raised `AttributeError`, and `f is f` was false). The entry
+    /// address identifies the compiled function; name, arity and flags keep
+    /// distinct values that ABI callers build over one trampoline apart.
+    static FUNCTION_VALUES: RefCell<FunctionValueCache> = RefCell::new(HashMap::new());
+}
+
 /// Allocates a function value. `wrapper` is the generated entry point and
 /// must be non-zero; `name` is the Python-visible name.
 pub(crate) fn function_new(wrapper: usize, arity: usize, name: String) -> i64 {
@@ -8741,15 +8762,34 @@ pub(crate) fn function_new(wrapper: usize, arity: usize, name: String) -> i64 {
 ///
 /// Generated code evaluates the value at the `def` statement, so the current
 /// source line is that definition's line; it is recorded as the code object's
-/// `co_firstlineno`.
+/// `co_firstlineno`. A reference to an already-materialised compiled function
+/// returns the same value again, so CPython's one-function-object-per-binding
+/// behaviour holds for module-level definitions.
 pub(crate) fn function_new_with_flags(
     wrapper: usize,
     arity: usize,
     name: String,
     flags: u32,
 ) -> i64 {
+    let generation = crate::heap::generation();
+    // Entry `0` is the internal sentinel used by runtime-compiled function
+    // bodies and helper values with no generated entry point; those are
+    // distinct functions even when they share a name.
+    let canonical = (wrapper != 0).then(|| (wrapper, arity, flags, name.clone()));
+    if let Some(key) = &canonical {
+        let cached = FUNCTION_VALUES.with(|cache| {
+            cache
+                .borrow()
+                .get(key)
+                .filter(|(cached, _)| *cached == generation)
+                .map(|(_, value)| *value)
+        });
+        if let Some(function) = cached {
+            return function;
+        }
+    }
     let def_line = crate::exc::source_line();
-    alloc(
+    let function = alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
             body: FunctionBody::Wrapper {
@@ -8765,7 +8805,17 @@ pub(crate) fn function_new_with_flags(
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
         }),
-    )
+    );
+    if let Some(key) = canonical {
+        // The value is handed to generated code, which keeps it reachable on
+        // the Python side; the cache must not let a collection free it before
+        // that happens.
+        crate::heap::add_thread_root(function);
+        FUNCTION_VALUES.with(|cache| {
+            cache.borrow_mut().insert(key, (generation, function));
+        });
+    }
+    function
 }
 
 /// Allocates a closure value carrying the given generator/coroutine flags.
@@ -9296,6 +9346,73 @@ pub(crate) fn function_module(function: i64) -> Option<i64> {
 /// The assigned `__annotations__`, or `None` when the slot is absent.
 pub(crate) fn function_annotations(function: i64) -> Option<i64> {
     as_function(function).and_then(|func| func.metadata.lock().annotations)
+}
+
+/// `__annotations__` for attribute access: the assigned mapping, or the empty
+/// dictionary CPython creates lazily on the first read of a Python-level
+/// function's annotations.
+///
+/// The lazily created mapping is stored on the function, so repeated reads
+/// share one object (CPython 3.10+). Native functions, builtins and derived
+/// callables (`functools.partial`, operator helpers) have no annotation slot in
+/// CPython, so they report `None` and the caller keeps raising
+/// `AttributeError`.
+pub(crate) fn function_annotations_or_empty(function: i64) -> Option<i64> {
+    let func = as_function(function)?;
+    if let Some(annotations) = func.metadata.lock().annotations {
+        return Some(annotations);
+    }
+    if !matches!(
+        &func.body,
+        FunctionBody::Wrapper { .. } | FunctionBody::Host { .. } | FunctionBody::Exec { .. }
+    ) {
+        return None;
+    }
+    let annotations = dict_new(Vec::new());
+    let roots = crate::heap::root_values(std::slice::from_ref(&annotations));
+    func.metadata.lock().annotations = Some(annotations);
+    crate::heap::write_barrier_edge(function, annotations);
+    crate::heap::release_roots(roots);
+    Some(annotations)
+}
+
+/// `__closure__` of a function value: a tuple of the captured cells, or
+/// [`NONE`] when the callable captures nothing.
+///
+/// Generated wrappers and interpreter functions record their captured values
+/// on the body. A capture that is already a closure cell is reported as is; a
+/// plain captured value is wrapped in a fresh cell so the tuple keeps
+/// CPython's element shape (`func.__closure__[i].cell_contents`). Native
+/// functions, builtins and derived callables have no free variables and
+/// report `None`.
+pub(crate) fn function_closure(function: i64) -> i64 {
+    let Some(func) = as_function(function) else {
+        return NONE;
+    };
+    let captures = match &func.body {
+        FunctionBody::Wrapper { captures, .. } | FunctionBody::Host { captures, .. } => captures,
+        _ => return NONE,
+    };
+    if captures.is_empty() {
+        return NONE;
+    }
+    let mut cells = Vec::with_capacity(captures.len());
+    let mut roots = Vec::with_capacity(captures.len() + 1);
+    for &capture in captures {
+        let cell = if is_cell(capture) {
+            capture
+        } else {
+            cell_new(capture)
+        };
+        roots.push(crate::heap::root_values(std::slice::from_ref(&cell)));
+        cells.push(cell);
+    }
+    let tuple = tuple_new(cells);
+    roots.push(crate::heap::root_values(std::slice::from_ref(&tuple)));
+    for start in roots.into_iter().rev() {
+        crate::heap::release_roots(start);
+    }
+    tuple
 }
 
 /// The explicitly written `__kwdefaults__` slot, or `None` when the program

@@ -6958,28 +6958,40 @@ fn annotated_assignments_lower_like_plain_assignments() {
     let source = "x: int = 3\ny: int\n";
     let (hir, _, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
-    // The module publishes `__annotations__` first; `x` still lowers as its
-    // plain assignment and the bare `y` declaration emits no assignment.
-    assert_eq!(hir.functions[0].body.len(), 2);
-    let HStmtKind::GlobalSet { name, value, .. } = &hir.functions[0].body[0].kind else {
-        panic!("expected the module annotations store");
-    };
-    assert_eq!(name, "__annotations__");
-    let HExprKind::Dict(pairs) = &value.kind else {
-        panic!("expected an annotations dict, got {:?}", value.kind);
-    };
-    let names: Vec<&str> = pairs
+    let body = &hir.functions[0].body;
+    // The module publishes `__annotations__` through a hidden local; the
+    // mapping is built entry by entry under a guard that keeps an
+    // unresolvable annotation from aborting the definition (PEP 649).
+    let ann_index = body
         .iter()
-        .map(|(key, _)| match &key.kind {
-            HExprKind::Const(Const::Str(name)) => name.as_str(),
-            other => panic!("expected a string key, got {other:?}"),
+        .position(|stmt| {
+            matches!(&stmt.kind, HStmtKind::GlobalSet { name, .. } if name == "__annotations__")
         })
-        .collect();
+        .expect("module annotations store");
+    let HStmtKind::GlobalSet { value, .. } = &body[ann_index].kind else {
+        unreachable!();
+    };
+    assert!(matches!(value.kind, HExprKind::Local(_)));
+    let mut names = Vec::new();
+    for stmt in &body[..ann_index] {
+        let HStmtKind::Try { body, .. } = &stmt.kind else {
+            continue;
+        };
+        for inner in body {
+            let HStmtKind::SetSubscript { index, .. } = &inner.kind else {
+                continue;
+            };
+            if let HExprKind::Const(Const::Str(name)) = &index.kind {
+                names.push(name.as_str());
+            }
+        }
+    }
     assert_eq!(names, ["x", "y"]);
-    assert!(matches!(
-        &hir.functions[0].body[1].kind,
-        HStmtKind::Assign { .. }
-    ));
+    // `x` still lowers as its plain assignment after the annotations; the
+    // bare `y` declaration emits no assignment.
+    assert!(body[ann_index + 1..]
+        .iter()
+        .any(|stmt| matches!(&stmt.kind, HStmtKind::Assign { .. })));
 }
 
 /// Depth-first search through every nested statement block.

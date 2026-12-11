@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::value::{self, NONE};
@@ -512,6 +512,22 @@ pub(crate) fn exception_class(tag: u32) -> i64 {
                 MethodKind::Normal,
             ));
         }
+        if tag == BASE_EXCEPTION_GROUP {
+            // CPython's `BaseExceptionGroup.__class_getitem__` builds a
+            // `types.GenericAlias`: `ExceptionGroup[OSError]`. The slot is only
+            // needed on the root group class; `ExceptionGroup` and user
+            // subclasses inherit it (binding the class they were looked up
+            // through).
+            methods.push((
+                "__class_getitem__".to_string(),
+                value::function_new(
+                    exception_group_class_getitem_entry as *const () as usize,
+                    2,
+                    "__class_getitem__".to_string(),
+                ),
+                MethodKind::Classmethod,
+            ));
+        }
     }
     // `exception_class` is called lazily while a handler is evaluating an
     // exception (for example `except struct.error:`), so a pending exception
@@ -525,7 +541,7 @@ pub(crate) fn exception_class(tag: u32) -> i64 {
     let class = value::class_new_full(tag_name(tag).to_string(), base, methods, Vec::new());
     if let Some(exception) = saved {
         if class != NONE && !pending() {
-            publish(exception);
+            restore_pending(exception);
         }
         if let Some(roots) = saved_roots {
             crate::heap::release_roots(roots);
@@ -606,7 +622,7 @@ pub(crate) fn dynamic_exception_class(name: &str) -> Option<i64> {
     let class = value::class_new(name.to_string(), base, Vec::new());
     if let Some(exception) = saved {
         if class != NONE && !pending() {
-            publish(exception);
+            restore_pending(exception);
         }
         if let Some(roots) = saved_roots {
             crate::heap::release_roots(roots);
@@ -1485,6 +1501,12 @@ pub(crate) fn frame_leave() {
     // The activation is still on the chain: a return event reports this
     // frame, including while an exception unwinds through it.
     crate::core::trace::return_event(NONE);
+    // While an exception unwinds, this is the only point that observes each
+    // intermediate frame; prepend its traceback entry before the activation is
+    // popped.
+    if pending() {
+        record_unwinding_traceback();
+    }
     let popped = with_frames(|frames| frames.pop());
     let Some(mut activation) = popped else {
         return;
@@ -1699,7 +1721,10 @@ pub(crate) fn frame_attr(frame: i64, name: &str) -> Option<i64> {
     let data = &state.data;
     match name {
         "f_back" => Some(match &data.parent {
-            Some(parent) => value::frame_new(parent.clone()),
+            // Every materialisation of a parent record returns its one cached
+            // frame object: `frame.f_back is frame.f_back`, which `bdb` relies
+            // on (it keys lifecycle dictionaries by frame identity).
+            Some(parent) => frame_object(parent.clone()),
             None => value::NONE,
         }),
         "f_code" => Some(frame_code(data)),
@@ -1816,6 +1841,43 @@ pub(crate) fn frame_setattr(frame: i64, name: &str, new_value: i64) -> Option<i6
     }
 }
 
+/// Deletion of a frame attribute (`del frame.f_trace`), CPython's frame
+/// `__delattr__` slots.
+///
+/// Only `f_trace` is deletable (it resets to `None`, which `bdb` relies on
+/// when it stops tracing a frame); `f_trace_lines` reports CPython's
+/// numeric/char deletion error and the remaining fixed slots report either
+/// "cannot be deleted" or "is not writable". `None` means the name is not a
+/// frame attribute at all, so the caller raises the generic `AttributeError`.
+fn frame_delattr(frame: i64, name: &str) -> Option<i64> {
+    let state = value::as_frame(frame)?;
+    match name {
+        "f_trace" => {
+            *state
+                .data
+                .trace
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = NONE;
+            Some(NONE)
+        }
+        "f_trace_lines" => Some(raise_with_message(
+            TYPE_ERROR,
+            "can't delete numeric/char attribute",
+        )),
+        "f_trace_opcodes" | "f_lineno" => Some(raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("attribute '{name}' of 'frame' objects cannot be deleted"),
+        )),
+        "f_back" | "f_code" | "f_globals" | "f_locals" | "f_lasti" | "f_builtins" => {
+            Some(raise_with_message(
+                ATTRIBUTE_ERROR,
+                &format!("attribute '{name}' of 'frame' objects is not writable"),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// `frame.clear()`: drop the frame's local bindings and trace callback.
 ///
 /// CPython refuses while the frame is running or suspended, because its locals
@@ -1876,7 +1938,7 @@ pub(crate) fn current_frames() -> i64 {
     let dict_root = crate::heap::root_values(&[dict]);
     let ident = value::encode_int(crate::heap::current_thread_id())
         .expect("thread identifiers fit in a tagged integer");
-    let frame = value::frame_new(data);
+    let frame = frame_object(data);
     let entry_root = crate::heap::root_values(&[ident, frame]);
     crate::container::dict_set(dict, ident, frame);
     crate::heap::release_roots(entry_root);
@@ -1886,13 +1948,31 @@ pub(crate) fn current_frames() -> i64 {
 
 // Traceback objects
 
+/// Reserved payload keyword holding an exception's side-table identity.
+///
+/// Notes and tracebacks live outside the payload (the collector only traces
+/// the payload's `cause`, `context`, `keywords` and `arg_values`), so the side
+/// tables need a key that cannot be observed by a later exception allocated at
+/// the same heap address. The keyword stores a small tagged integer; immediates
+/// need no collector marking even for a user subclass instance whose payload
+/// keywords are not traced.
+const EXC_SIDE_ID_KEY: &str = "$exc_id";
+
+/// Next exception side id. Global (not thread-local) so ids stay unique when
+/// an exception object is observed from another thread; the side tables are
+/// per-thread, but a foreign id can then never alias a local entry.
+static NEXT_SIDE_ID: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     /// `__traceback__` values assigned explicitly (`with_traceback(...)` or
-    /// `e.__traceback__ = tb`). CPython stores the traceback on the exception;
-    /// Hydro's payload keeps only the raise location, so the assigned chain
-    /// lives in this side table keyed by the exception value. Every entry is a
-    /// permanent thread root (the table is Rust-side state the collector cannot
-    /// see) and the table is cleared by [`init`].
+    /// `e.__traceback__ = tb`) or materialised while the exception unwinds.
+    /// CPython stores the traceback on the exception; Hydro's payload keeps
+    /// only the raise location, so the chain lives in this side table keyed by
+    /// the exception's [`EXC_SIDE_ID_KEY`] identity. Keying by the tagged value
+    /// (a reused heap address) would let an unrelated exception observe a
+    /// stale entry. Every entry is a permanent thread root (the table is
+    /// Rust-side state the collector cannot see) and the table is cleared by
+    /// [`init`].
     static TRACEBACKS: RefCell<HashMap<i64, i64>> = RefCell::new(HashMap::new());
 
     /// The cached `traceback` class together with the heap generation it
@@ -1963,7 +2043,7 @@ pub(crate) fn traceback_class() -> i64 {
     );
     if let Some(exception) = saved {
         if class != NONE && !pending() {
-            publish(exception);
+            restore_pending(exception);
         }
         if let Some(roots) = saved_roots {
             crate::heap::release_roots(roots);
@@ -1984,24 +2064,49 @@ pub(crate) fn is_traceback(v: i64) -> bool {
         .is_some_and(|class| class.name == "traceback")
 }
 
+/// The side-table identity of `exception`, creating one on first use.
+///
+/// The id is stored as a reserved payload keyword so every side table can
+/// distinguish the live exception from a later one allocated at the same
+/// tagged address. Returns `None` for values that are not exception payloads.
+fn ensure_exception_side_id(exception: i64) -> Option<i64> {
+    if let Some(id) = exception_side_id(exception) {
+        return Some(id);
+    }
+    let next = NEXT_SIDE_ID.fetch_add(1, Ordering::Relaxed);
+    let id = value::encode_int(i64::try_from(next).ok()?)?;
+    let data = exception_data_mut(exception)?;
+    set_exception_keyword(data, EXC_SIDE_ID_KEY, id);
+    Some(id)
+}
+
+/// The side-table identity of `exception`, if one was ever handed out.
+fn exception_side_id(exception: i64) -> Option<i64> {
+    value::exception_data(exception).and_then(|data| keyword_value(data, EXC_SIDE_ID_KEY))
+}
+
 /// The explicitly assigned `__traceback__` of `exception`, if any.
 ///
 /// `Some(NONE)` records an explicit clear (`e.__traceback__ = None`), which
 /// differs from "never assigned": a payload that records a raise location would
 /// otherwise report a synthesised chain again.
 fn explicit_traceback(exception: i64) -> Option<i64> {
-    TRACEBACKS.with(|tracebacks| tracebacks.borrow().get(&exception).copied())
+    let id = exception_side_id(exception)?;
+    TRACEBACKS.with(|tracebacks| tracebacks.borrow().get(&id).copied())
 }
 
 /// Stores (or clears, with `None`) the explicitly assigned `__traceback__` of
 /// `exception`. The `None` value is remembered so an explicit clear hides the
 /// synthesised raise-location chain.
 pub(crate) fn set_exception_traceback(exception: i64, traceback: i64) {
+    let Some(id) = ensure_exception_side_id(exception) else {
+        return;
+    };
     if traceback != NONE {
         crate::heap::add_thread_root(traceback);
     }
     TRACEBACKS.with(|tracebacks| {
-        tracebacks.borrow_mut().insert(exception, traceback);
+        tracebacks.borrow_mut().insert(id, traceback);
     });
 }
 
@@ -2009,9 +2114,11 @@ pub(crate) fn set_exception_traceback(exception: i64, traceback: i64) {
 /// the new raise records a location, so the synthesised chain applies again.
 fn clear_explicit_none(exception: i64) {
     if explicit_traceback(exception) == Some(NONE) {
-        TRACEBACKS.with(|tracebacks| {
-            tracebacks.borrow_mut().remove(&exception);
-        });
+        if let Some(id) = exception_side_id(exception) {
+            TRACEBACKS.with(|tracebacks| {
+                tracebacks.borrow_mut().remove(&id);
+            });
+        }
     }
 }
 
@@ -2070,16 +2177,42 @@ fn traceback_site_frame(data: &ExcData) -> i64 {
     }))
 }
 
+/// Whether `frame` is the activation recorded as `data`'s raise site.
+///
+/// The payload stores the activation name and the 1-based line of the raise;
+/// both must agree, so a recursive invocation that happens to share the name
+/// is not mistaken for the site.
+fn frame_is_raise_site(frame: &FrameData, data: &ExcData) -> bool {
+    frame.name == data.frame && frame.current_line() == data.line
+}
+
+/// Whether `chain`'s first entry already describes `frame` at `line`.
+fn traceback_head_matches(chain: i64, frame: i64, line: u32) -> bool {
+    is_traceback(chain)
+        && value::instance_attr(chain, "tb_frame") == Some(frame)
+        && traceback_lineno(chain) == Some(line)
+}
+
+/// Whether `chain`'s first entry belongs to `frame`, at any line.
+///
+/// A frame that raised (or re-raised) already owns its entry: catching the
+/// exception in that same frame adds no second entry, and neither does the
+/// frame returning. Re-raises still add one entry per raise site, which
+/// [`traceback_head_matches`] distinguishes by line.
+fn traceback_head_is_frame(chain: i64, frame: i64) -> bool {
+    is_traceback(chain) && value::instance_attr(chain, "tb_frame") == Some(frame)
+}
+
 /// `value.__traceback__`: the traceback chain visible from the current frame.
 ///
-/// CPython prepends one entry per frame as the exception unwinds and stops at
-/// the frame that catches it, so a lazily built chain is
-/// `[catching frame, raise site, explicitly assigned chain]` — the raise-site
-/// entry is skipped when the exception is observed in the frame that raised it.
-/// Payloads with no recorded raise location (an exception constructed but never
-/// raised) report only an explicitly assigned traceback, or `None`. Hydro has no
-/// record of the frames between the raise site and the catching frame, so those
-/// intermediate entries cannot be reconstructed here.
+/// While an exception unwinds, [`record_unwinding_traceback`] prepends one
+/// entry per frame that returns, so the common read observes the full chain
+/// CPython builds. This lazy path remains for a payload that was never caught
+/// by a handler (or whose explicit arc was cleared): it reconstructs
+/// `[current frame, raise site]`, skipping the current frame when it is the
+/// raise site. Payloads with no recorded raise location (an exception
+/// constructed but never raised) report only an explicitly assigned traceback,
+/// or `None`.
 fn traceback_of(exception: i64, data: &ExcData) -> i64 {
     // A pinned/assigned traceback is returned as-is: CPython fixes the chain
     // at handler entry, and later reads must observe the same object.
@@ -2094,52 +2227,163 @@ fn traceback_of(exception: i64, data: &ExcData) -> i64 {
         return traceback_entry(next, traceback_site_frame(data), data.line);
     };
     let line = current.current_line();
-    if current.name != data.frame {
+    if !frame_is_raise_site(&current, data) {
         next = traceback_entry(next, traceback_site_frame(data), data.line);
     }
     traceback_entry(next, frame_object(current), line)
 }
 
+/// Records one traceback link for the activation that is returning while
+/// `exception` unwinds.
+///
+/// CPython prepends an entry for every frame the exception passes through;
+/// generated code (and the interpreter) returns through [`frame_leave`] with
+/// the exception still pending, which is the only observable point for an
+/// intermediate frame. The recorded chain is stored as the exception's explicit
+/// traceback, so later reads and derived exception groups see one stable chain
+/// (`e.__traceback__` must not change with the reading frame).
+///
+/// The first pop seeds the chain. If the popping activation *is* the recorded
+/// raise site, the seed is that real frame at the raise line; otherwise a
+/// synthetic site entry is seeded and the popping frame is prepended. A head
+/// that already describes this activation is left alone, so a re-raise entry
+/// written by [`prepend_reraise_traceback`] is not duplicated while unwinding.
+fn record_unwinding_traceback() {
+    let exception = pending_value();
+    if exception == NONE {
+        return;
+    }
+    let Some(data) = value::exception_data(exception) else {
+        return;
+    };
+    let has_location = !data.frame.is_empty() || !data.file.is_empty() || data.line != 0;
+    let explicit = explicit_traceback(exception).filter(|traceback| *traceback != NONE);
+    if explicit.is_none() && !has_location {
+        return;
+    }
+    let Some(current) = top_frame() else {
+        return;
+    };
+    let site = frame_is_raise_site(&current, data);
+    // Root the exception before materialising frames: that allocates, and a
+    // collection must not reclaim the value being unwound.
+    let roots = crate::heap::root_values(std::slice::from_ref(&exception));
+    let frame = frame_object(current.clone());
+    let line = current.current_line();
+    match explicit {
+        Some(traceback) => {
+            if !site && !traceback_head_is_frame(traceback, frame) {
+                let extended = traceback_entry(traceback, frame, line);
+                set_exception_traceback(exception, extended);
+            }
+        }
+        None if site => {
+            // The raise site is represented by its real frame; no separate
+            // entry is needed for this activation.
+            let seeded = traceback_entry(NONE, frame, data.line);
+            set_exception_traceback(exception, seeded);
+        }
+        None => {
+            let seeded = traceback_entry(NONE, traceback_site_frame(data), data.line);
+            let extended = if traceback_head_is_frame(seeded, frame) {
+                seeded
+            } else {
+                traceback_entry(seeded, frame, line)
+            };
+            set_exception_traceback(exception, extended);
+        }
+    }
+    crate::heap::release_roots(roots);
+}
+
 /// Materialises `exception`'s traceback when it reaches a handler.
 ///
 /// CPython fixes `__traceback__` while the exception unwinds to the `except`
-/// arm; this runtime stores only the raise location, so the handler entry
-/// (with the catching frame on top of the activation stack) reconstructs the
-/// same shape: one entry at the raise line when the raise and the catch share
-/// a frame, otherwise the catching frame followed by the raise site.
+/// arm. Unwinding frames have already been recorded by
+/// [`record_unwinding_traceback`]; the remaining entry is the catching
+/// activation itself, whose line is the call that propagated the exception.
+/// When the exception was raised and caught in the same activation (no frame
+/// returned in between) the chain is just the raise site.
 ///
 /// The result is stored as the explicit traceback so later reads return the
 /// same object — `e.__traceback__` must not change with the reading frame, and
 /// [`group_subset`] shares the original group's object with its parts.
 ///
 /// A chain that is already pinned or assigned (`with_traceback`, a subset that
-/// copied its original's chain) is left untouched: CPython fixes the chain when
-/// the exception is caught, and a derived part must stay identical to the group
-/// it came from. Re-raising is what prepends a new entry (see [`raise_value`]),
-/// so handler entry is only the reconstruction point for a chain that does not
-/// exist yet. A payload that was never raised has no file location and stays
-/// traceback-less.
+/// copied its original's chain) keeps its entries; only the catching frame is
+/// prepended when it is not already described by the head. A payload that was
+/// never raised has no file location and stays traceback-less.
 fn attach_handling_traceback(exception: i64) {
     let Some(data) = value::exception_data(exception) else {
         return;
     };
-    if data.frame.is_empty() || explicit_traceback(exception).is_some() {
+    let has_location = !data.frame.is_empty() || !data.file.is_empty() || data.line != 0;
+    let explicit = explicit_traceback(exception).filter(|traceback| *traceback != NONE);
+    if explicit.is_none() && !has_location {
         return;
     }
-    let site = traceback_entry(NONE, traceback_site_frame(data), data.line);
-    let traceback = match frame_at(0) {
-        // The raise and the catch share an activation: only the raise-site
-        // entry is added.
-        Some(current) if current.name == data.frame => site,
-        Some(current) => {
-            let line = current.current_line();
-            traceback_entry(site, frame_object(current), line)
+    let Some(current) = frame_at(0) else {
+        if explicit.is_none() {
+            let site = traceback_entry(NONE, traceback_site_frame(data), data.line);
+            set_exception_traceback(exception, site);
         }
-        None => site,
+        return;
     };
-    if traceback != NONE {
-        set_exception_traceback(exception, traceback);
+    let site = frame_is_raise_site(&current, data);
+    let roots = crate::heap::root_values(std::slice::from_ref(&exception));
+    let frame = frame_object(current.clone());
+    let line = current.current_line();
+    match explicit {
+        Some(traceback) => {
+            if !site && !traceback_head_is_frame(traceback, frame) {
+                let extended = traceback_entry(traceback, frame, line);
+                set_exception_traceback(exception, extended);
+            }
+        }
+        None if site => {
+            let seeded = traceback_entry(NONE, frame, data.line);
+            set_exception_traceback(exception, seeded);
+        }
+        None => {
+            let seeded = traceback_entry(NONE, traceback_site_frame(data), data.line);
+            let extended = if traceback_head_is_frame(seeded, frame) {
+                seeded
+            } else {
+                traceback_entry(seeded, frame, line)
+            };
+            set_exception_traceback(exception, extended);
+        }
     }
+    crate::heap::release_roots(roots);
+}
+
+thread_local! {
+    /// Exception whose traceback must survive the implicit `except*` re-raise
+    /// unchanged: CPython's `RERAISE` of the remainder adds no traceback entry,
+    /// so the re-raised group keeps the original's chain (and derived parts
+    /// compare equal by identity). Consumed by
+    /// [`prepend_reraise_traceback`] on the immediately following raise.
+    static PRESERVED_RERAISE: RefCell<Option<i64>> = const { RefCell::new(None) };
+}
+
+/// Marks `exception` as the implicit `except*` remainder: the next raise must
+/// not prepend another entry to its traceback.
+fn preserve_reraise_traceback(exception: i64) {
+    PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = Some(exception));
+}
+
+/// Whether `exception` was marked by [`preserve_reraise_traceback`], clearing
+/// the marker either way (it only ever guards one raise).
+fn take_preserved_reraise(exception: i64) -> bool {
+    PRESERVED_RERAISE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if *slot == Some(exception) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// Prepends one traceback entry for a `raise` statement that re-raises an
@@ -2149,8 +2393,13 @@ fn attach_handling_traceback(exception: i64) {
 /// `tb_next` is the exception's previous chain, whose object identity is
 /// preserved. Generated code maps both `raise value` and a bare `raise` onto
 /// this path; CPython's bare re-raise adds no entry, which is observable as the
-/// currently handled exception, so that object is left untouched.
+/// currently handled exception, so that object is left untouched. An
+/// `except*` remainder is re-raised implicitly by the runtime, which likewise
+/// adds no entry (see [`preserve_reraise_traceback`]).
 fn prepend_reraise_traceback(exception: i64) {
+    if take_preserved_reraise(exception) {
+        return;
+    }
     if explicit_traceback(exception).is_none_or(|traceback| traceback == NONE)
         || handled() == Some(exception)
     {
@@ -2165,8 +2414,11 @@ fn prepend_reraise_traceback(exception: i64) {
     };
     let previous = explicit_traceback(exception).unwrap_or(NONE);
     let line = current.current_line();
-    let entry = traceback_entry(previous, frame_object(current), line);
-    set_exception_traceback(exception, entry);
+    let frame = frame_object(current);
+    if !traceback_head_matches(previous, frame, line) {
+        let entry = traceback_entry(previous, frame, line);
+        set_exception_traceback(exception, entry);
+    }
     crate::heap::release_roots(roots);
 }
 
@@ -2579,6 +2831,8 @@ pub(crate) fn init() {
     STAR_SESSIONS.with(|sessions| sessions.borrow_mut().clear());
     NOTES.with(|notes| notes.borrow_mut().clear());
     TRACEBACKS.with(|tracebacks| tracebacks.borrow_mut().clear());
+    NEXT_SIDE_ID.store(0, Ordering::Relaxed);
+    PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = None);
     TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow_mut() = None);
     value::clear_type_class_cache();
     crate::heap::set_pending_mirror(value::NONE);
@@ -3140,6 +3394,27 @@ pub(crate) fn raise_exit(code: i64) -> i64 {
 /// GC registration so a collector stopping the world at a safepoint also
 /// marks it. Returns the ABI dummy value (`None`).
 fn publish(exc: i64) -> i64 {
+    // The implicit `except*` re-raise marker only guards the traceback prepend
+    // of one raise; publishing an exception (including through a path that
+    // never prepends) consumes it so it cannot leak to a later, unrelated
+    // raise of the same object.
+    PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = None);
+    STATE.with(|s| s.borrow_mut().pending = Some(exc));
+    crate::heap::set_pending_mirror(exc);
+    // CPython raises the `exception` trace event at the raising instruction,
+    // before the handler runs, so a `sys.settrace` callback observes an
+    // exception caught in the very same frame. `exception_event_once` keeps
+    // `in_hook`, the installed trace function and the per-frame dedupe in one
+    // place; profile hooks never see exception events. The call is cheap when
+    // no trace hook is installed.
+    crate::core::trace::exception_event_once(exc);
+    NONE
+}
+
+/// Reinstalls a pending exception that was parked across a runtime allocation
+/// (class materialisation). Unlike [`publish`] this is not a raise, so it must
+/// not deliver a fresh `exception` trace event.
+fn restore_pending(exc: i64) -> i64 {
     STATE.with(|s| s.borrow_mut().pending = Some(exc));
     crate::heap::set_pending_mirror(exc);
     NONE
@@ -4342,11 +4617,22 @@ fn classify_matcher(matcher: i64, star: bool) -> Result<GroupMatcher, ()> {
 /// pending exception is already installed.
 fn matcher_matches(exc: i64, matcher: &GroupMatcher) -> Result<bool, ()> {
     match matcher {
-        GroupMatcher::Types(types) => Ok(value::exception_data(exc).is_some_and(|data| {
-            types
-                .iter()
-                .any(|&class| class_tag(class).is_some_and(|tag| tag_is_subclass(data.tag, tag)))
-        })),
+        GroupMatcher::Types(types) => {
+            // A user subclass instance carries its real class; matching by tag
+            // alone would let a sibling subclass (`class MyEG(ExceptionGroup)`)
+            // catch every other exception group. Native payloads have no class
+            // beyond their tag, so a user class can never match them.
+            if let Some(state) = value::as_exc_instance(exc) {
+                return Ok(types
+                    .iter()
+                    .any(|&class| value::is_subclass_of(state.class, class)));
+            }
+            Ok(value::exception_data(exc).is_some_and(|data| {
+                types.iter().any(|&class| {
+                    exception_tag_of_class(class).is_some_and(|tag| tag_is_subclass(data.tag, tag))
+                })
+            }))
+        }
         GroupMatcher::Predicate(predicate) => {
             let argv = [exc];
             let result = crate::builtins::call(*predicate, 1, argv.as_ptr());
@@ -4387,7 +4673,29 @@ fn same_exception_metadata(left: i64, right: i64) -> bool {
     let (Some(a), Some(b)) = (value::exception_data(left), value::exception_data(right)) else {
         return false;
     };
-    if notes_of(left) != notes_of(right) {
+    // CPython compares `__notes__` with `PyObject_RichCompareBool`: a split
+    // part owns a shallow copy, so identity would wrongly distinguish it from
+    // the group it came from.
+    let notes_match = match (notes_of(left), notes_of(right)) {
+        (None, None) => true,
+        (Some(first), Some(second)) => {
+            if first == second {
+                true
+            } else {
+                let equal = crate::container::equals(first, second);
+                if pending() {
+                    // A user `__eq__` failure must not leak into the split
+                    // machinery; treat the notes as different.
+                    clear();
+                    false
+                } else {
+                    equal
+                }
+            }
+        }
+        _ => false,
+    };
+    if !notes_match {
         return false;
     }
     let tracebacks_match = match (explicit_traceback(left), explicit_traceback(right)) {
@@ -4661,22 +4969,80 @@ extern "C" fn exception_group_subgroup_entry(argv: *const i64) -> i64 {
     group_split(args[0], &args[1..], false)
 }
 
+/// Class-namespace wrapper for `BaseExceptionGroup.__class_getitem__`.
+extern "C" fn exception_group_class_getitem_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return raise_with_message(
+            TYPE_ERROR,
+            "BaseExceptionGroup.__class_getitem__ missing arguments",
+        );
+    }
+    // SAFETY: the wrapper is called with its checked arity (2 values).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    exception_group_class_getitem(args[0], args[1])
+}
+
+/// `BaseExceptionGroup[parameters]` / `ExceptionGroup[parameters]`: a
+/// `types.GenericAlias` whose origin is the group class.
+///
+/// `parameters` follows CPython's `__class_getitem__`: a tuple becomes the
+/// alias's argument tuple and any other value a one-element tuple. The class
+/// subscription path (`container::subscript`) should call this helper directly
+/// for a group-class operand, or reach it through the `__class_getitem__`
+/// classmethod slot installed by [`exception_class`] (both have the signature
+/// `(origin_class, parameters) -> alias`).
+pub(crate) fn exception_group_class_getitem(origin: i64, parameters: i64) -> i64 {
+    let class = crate::modules::types::constant("GenericAlias");
+    if pending() || class == NONE {
+        return NONE;
+    }
+    let items = match value::as_tuple(parameters) {
+        Some(items) => items.to_vec(),
+        None => vec![parameters],
+    };
+    let roots = crate::heap::root_values(&[origin, parameters, class]);
+    let arguments = value::tuple_new(items);
+    let empty = value::tuple_new(Vec::new());
+    let inner_roots = crate::heap::root_values(&[arguments, empty]);
+    let alias = value::instance_new(class);
+    let alias_roots = crate::heap::root_values(&[alias]);
+    value::instance_setattr(alias, "__origin__".to_string(), origin);
+    value::instance_setattr(alias, "__args__".to_string(), arguments);
+    value::instance_setattr(alias, "__parameters__".to_string(), empty);
+    crate::heap::release_roots(alias_roots);
+    crate::heap::release_roots(inner_roots);
+    crate::heap::release_roots(roots);
+    alias
+}
+
 // `BaseException.__notes__` storage. Hydro's exception payload is immutable,
-// so notes live in a thread-local side table keyed by the exception value;
-// each list is a permanent thread root and the table is cleared by `init`.
+// so notes live in a thread-local side table keyed by the exception's
+// [`EXC_SIDE_ID_KEY`] identity; each list is a permanent thread root and the
+// table is cleared by `init`.
 thread_local! {
     static NOTES: RefCell<HashMap<i64, i64>> = RefCell::new(HashMap::new());
 }
 
 fn notes_of(object: i64) -> Option<i64> {
-    NOTES.with(|notes| notes.borrow().get(&object).copied())
+    let id = exception_side_id(object)?;
+    NOTES.with(|notes| notes.borrow().get(&id).copied())
 }
 
 fn set_notes(object: i64, list: i64) {
+    let Some(id) = ensure_exception_side_id(object) else {
+        return;
+    };
     crate::heap::add_thread_root(list);
     NOTES.with(|notes| {
-        notes.borrow_mut().insert(object, list);
+        notes.borrow_mut().insert(id, list);
     });
+}
+
+/// Drops `object`'s notes (CPython's `del e.__notes__`), returning the removed
+/// value when there was one.
+fn remove_notes(object: i64) -> Option<i64> {
+    let id = exception_side_id(object)?;
+    NOTES.with(|notes| notes.borrow_mut().remove(&id))
 }
 
 /// `BaseException.add_note(note)`: appends to `__notes__`, creating the list on
@@ -5083,6 +5449,11 @@ pub(crate) fn star_finish(token: i64) -> i64 {
         results.push(session.rest);
     }
     let result = prep_reraise_star(session.orig, &results);
+    if result != NONE {
+        // CPython re-raises the merged remainder with `RERAISE`, which adds no
+        // traceback entry; the derived group keeps the original's chain.
+        preserve_reraise_traceback(result);
+    }
     crate::heap::release_roots(session.roots);
     result
 }
@@ -5368,9 +5739,14 @@ fn set_exception_keyword(data: &mut ExcData, name: &str, value: i64) {
 /// `OSError.characters_written` (CPython's getset delete resets it, and
 /// deleting an unset value reports `AttributeError`).
 pub(crate) fn exception_delattr(object: i64, name: &str) -> Option<i64> {
+    // Frames have a `__delattr__` surface of their own (`bdb` clears a local
+    // trace function with `del frame.f_trace`); route it here, where the
+    // generic deletion path already lands for every object.
+    if value::as_frame(object).is_some() {
+        return frame_delattr(object, name);
+    }
     if name == "__notes__" {
-        let removed = NOTES.with(|notes| notes.borrow_mut().remove(&object));
-        return removed.map(|_| NONE);
+        return remove_notes(object).map(|_| NONE);
     }
     let tag = value::exception_data(object)?.tag;
     if name != "characters_written" || !is_os_error_tag(tag) {

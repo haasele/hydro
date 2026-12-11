@@ -962,3 +962,82 @@ fn unparse_renders_match_statements() {
     assert_eq!(unparsed(source), source);
     assert!(!exc::pending());
 }
+
+fn position(node: i64, name: &str) -> Option<i64> {
+    value::instance_attr(node, name).and_then(value::as_integer)
+}
+
+#[test]
+fn parse_records_positions_inside_formatted_strings() {
+    exc::init();
+    let module = parse_module("f'{a * x()}'");
+    let expression = module_body(module)[0];
+    assert_eq!(node_name(expression), Some("Expr"));
+    assert_eq!(position(expression, "lineno"), Some(1));
+    let joined = value::instance_attr(expression, "value").expect("JoinedStr");
+    assert_eq!(node_name(joined), Some("JoinedStr"));
+    assert_eq!(position(joined, "lineno"), Some(1));
+    assert_eq!(position(joined, "end_lineno"), Some(1));
+    assert_eq!(position(joined, "col_offset"), Some(0));
+    let values = value::as_list(value::instance_attr(joined, "values").unwrap()).unwrap();
+    assert_eq!(values.len(), 1);
+    let formatted = values[0];
+    assert_eq!(node_name(formatted), Some("FormattedValue"));
+    assert_eq!(position(formatted, "lineno"), Some(1));
+    assert_eq!(position(formatted, "col_offset"), Some(2));
+    let binop = value::instance_attr(formatted, "value").expect("BinOp");
+    assert_eq!(node_name(binop), Some("BinOp"));
+    assert_eq!(position(binop, "lineno"), Some(1));
+    assert_eq!(position(binop, "col_offset"), Some(3));
+    let left = value::instance_attr(binop, "left").expect("left Name");
+    assert_eq!(node_name(left), Some("Name"));
+    assert_eq!(position(left, "col_offset"), Some(3));
+    let right = value::instance_attr(binop, "right").expect("right Call");
+    assert_eq!(node_name(right), Some("Call"));
+    assert_eq!(position(right, "col_offset"), Some(7));
+    assert!(!exc::pending());
+}
+
+#[test]
+fn parse_keeps_class_body_nodes_alive_across_collections() {
+    exc::init();
+    let mut source = String::from("class C:\n");
+    for index in 0..96 {
+        source.push_str(&format!("    def m{index}(self):\n        return {index}\n"));
+    }
+    let module = parse_module(&source);
+    let class = module_body(module)[0];
+    assert_eq!(node_name(class), Some("ClassDef"));
+    let body = value::as_list(value::instance_attr(class, "body").unwrap()).unwrap();
+    assert_eq!(body.len(), 96);
+    for (index, statement) in body.iter().enumerate() {
+        assert_eq!(node_name(*statement), Some("FunctionDef"));
+        let expected = format!("m{index}");
+        assert_eq!(
+            value::instance_attr(*statement, "name").and_then(value::as_str),
+            Some(expected.as_str()),
+            "method {index} keeps its name"
+        );
+        assert_eq!(
+            position(*statement, "lineno"),
+            Some(2 + index as i64 * 2),
+            "method {index} keeps its line"
+        );
+    }
+    assert!(!exc::pending());
+}
+
+#[test]
+fn parse_supports_lambdas_with_commas_and_comprehensions() {
+    exc::init();
+    assert_eq!(
+        unparsed("x = lambda a, b = 2: a + b"),
+        "x = lambda a, b=2: a + b"
+    );
+    assert_eq!(unparsed("x = [i for i in r if i]"), "x = [i for i in r if i]");
+    assert_eq!(
+        unparsed("x = {k: v for k, v in d.items()}"),
+        "x = {k: v for k, v in d.items()}"
+    );
+    assert!(!exc::pending());
+}

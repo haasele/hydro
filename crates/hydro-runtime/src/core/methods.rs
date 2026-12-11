@@ -2055,7 +2055,19 @@ fn call_user_method_kw(
                 };
                 crate::heap::release_roots(roots);
                 return match created {
-                    Some(fiber) => fiber,
+                    Some(fiber) => {
+                        // `@types.coroutine` marks a generator function as an
+                        // awaitable; the marker lives on the function, so copy
+                        // it onto the freshly created fiber before it can be
+                        // awaited.
+                        if func.flags & value::FUNCTION_FLAG_GENERATOR != 0
+                            && func.flags & value::FUNCTION_FLAG_ASYNC == 0
+                            && crate::fiber::function_is_coroutine_marked(function)
+                        {
+                            crate::fiber::mark_iterable_coroutine(fiber);
+                        }
+                        fiber
+                    }
                     None => exc::raise_with_message(
                         RUNTIME_ERROR,
                         "cannot allocate a generator/coroutine stack",
@@ -2765,6 +2777,8 @@ fn path_method_kw(obj: i64, method: &str, args: &mut Vec<i64>, keywords: &Keywor
         "read_text" => (&["encoding"], 0),
         "write_bytes" => (&["data"], 1),
         "glob" => (&["pattern"], 1),
+        "resolve" => (&["strict"], 0),
+        "absolute" => (&[], 0),
         _ => return keywords.reject("Path", method),
     };
     if let Err(err) = keywords.bind("Path", method, params, min_args, args) {
@@ -2779,6 +2793,11 @@ thread_local! {
     /// Cached `__repr__` callables for builtin types, keyed by type name and
     /// tagged with the heap generation that owns the value.
     static BUILTIN_TYPE_REPRS: RefCell<HashMap<&'static str, (u64, i64)>> =
+        RefCell::new(HashMap::new());
+    /// Stable `__dict__` namespaces of builtin type spellings, keyed by type
+    /// name and tagged with the heap generation that owns the value. The
+    /// mapping is registered as a GC root while the cache holds it.
+    static BUILTIN_TYPE_NAMESPACES: RefCell<HashMap<&'static str, (u64, i64)>> =
         RefCell::new(HashMap::new());
 }
 
@@ -2844,6 +2863,138 @@ fn builtin_type_repr(name: &'static str) -> i64 {
         cache.borrow_mut().insert(name, (generation, wrapper));
     });
     wrapper
+}
+
+/// The Python type name a builtin type spelling denotes, for the types whose
+/// `__dict__` the runtime publishes.
+///
+/// The spellings are callable function values (or native `builtins` module
+/// functions for `object`, `complex` and `slice`), while CPython exposes them
+/// as type objects whose `__dict__` carries the type namespace. Only the types
+/// listed here get that namespace; ordinary builtin functions (`len`, `print`,
+/// ...) keep CPython's missing `__dict__`.
+fn builtin_type_namespace_name(obj: i64) -> Option<&'static str> {
+    let function = value::as_function(obj)?;
+    Some(match &function.body {
+        value::FunctionBody::Builtin(builtin) => match builtin {
+            hydro_ir::Builtin::Tuple => "tuple",
+            hydro_ir::Builtin::Dict => "dict",
+            hydro_ir::Builtin::List => "list",
+            hydro_ir::Builtin::Set => "set",
+            hydro_ir::Builtin::Str => "str",
+            hydro_ir::Builtin::Int => "int",
+            hydro_ir::Builtin::Float => "float",
+            hydro_ir::Builtin::Bytes => "bytes",
+            hydro_ir::Builtin::Bool => "bool",
+            hydro_ir::Builtin::Range => "range",
+            hydro_ir::Builtin::Object => "object",
+            hydro_ir::Builtin::Property => "property",
+            hydro_ir::Builtin::Staticmethod => "staticmethod",
+            hydro_ir::Builtin::Classmethod => "classmethod",
+            hydro_ir::Builtin::Super => "super",
+            hydro_ir::Builtin::Enumerate => "enumerate",
+            hydro_ir::Builtin::Map => "map",
+            hydro_ir::Builtin::Filter => "filter",
+            hydro_ir::Builtin::Zip => "zip",
+            hydro_ir::Builtin::Reversed => "reversed",
+            hydro_ir::Builtin::Frozenset => "frozenset",
+            hydro_ir::Builtin::ByteArray => "bytearray",
+            hydro_ir::Builtin::MemoryView => "memoryview",
+            _ => return None,
+        },
+        // `complex` and `slice` have no `Builtin` variant: source uses them
+        // through the `builtins` module dispatcher.
+        value::FunctionBody::Native {
+            module: "builtins",
+            name,
+        } => match *name {
+            "object" => "object",
+            "complex" => "complex",
+            "slice" => "slice",
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// `__dict__` of a builtin type spelling: the type's namespace mapping.
+///
+/// CPython's type objects expose their namespace; Hydro spells the same type
+/// as a function value, so the mapping is synthesized (once per type and heap
+/// generation) and returned on every read, which keeps
+/// `tuple.__dict__ is tuple.__dict__` true. It holds `__name__`,
+/// `__qualname__`, `__module__` and every documented method the runtime
+/// already dispatches for the type, so membership (`name in tuple.__dict__`)
+/// agrees with the attributes the type answers. The method values are the same
+/// stable unbound callables attribute reads return.
+fn builtin_type_namespace_of(obj: i64) -> Option<i64> {
+    let type_name = builtin_type_namespace_name(obj)?;
+    let generation = crate::heap::generation();
+    let cached = BUILTIN_TYPE_NAMESPACES.with(|cache| {
+        cache
+            .borrow()
+            .get(type_name)
+            .filter(|(cached, _)| *cached == generation)
+            .map(|(_, value)| *value)
+    });
+    if let Some(namespace) = cached {
+        return Some(namespace);
+    }
+    // The mapping is rooted for the whole build, so a collection triggered by
+    // one entry's allocation cannot drop an entry stored earlier.
+    let namespace = value::dict_new(Vec::new());
+    let namespace_roots = crate::heap::root_values(std::slice::from_ref(&namespace));
+    {
+        let insert = |name: &str, item: i64| {
+            let key = value::str_alloc(name.to_string());
+            let roots = crate::heap::root_values(&[key, item]);
+            crate::container::dict_set(namespace, key, item);
+            crate::heap::release_roots(roots);
+        };
+        insert("__name__", value::str_alloc(value::function_name(obj)));
+        insert(
+            "__qualname__",
+            value::str_alloc(value::function_qualname(obj)),
+        );
+        insert("__module__", value::str_alloc("builtins".to_string()));
+        // `pprint` and `inspect` compare the type-level `__repr__` with the
+        // `dict.__repr__` the type value returns from attribute access; the
+        // namespace entry must be that same cached callable.
+        if matches!(
+            type_name,
+            "dict" | "list" | "set" | "frozenset" | "tuple" | "str" | "bytes" | "bytearray" | "int"
+        ) {
+            insert("__repr__", builtin_type_repr(type_name));
+        }
+        if let Some(methods) = builtin_type_method_names(type_name) {
+            for &method in methods {
+                // `dict`'s mapping methods are unbound native functions in its
+                // namespace (with `fromkeys` bound to the class); every other
+                // type's table entries are the stable unbound wrappers
+                // attribute reads return.
+                let item = if type_name == "dict" {
+                    match value::native_dict_method(method) {
+                        Some(native) if method == "fromkeys" => {
+                            value::partial_new(native, vec![value::dict_class()])
+                        }
+                        Some(native) => native,
+                        None => builtin_type_method(obj, type_name, method),
+                    }
+                } else {
+                    builtin_type_method(obj, type_name, method)
+                };
+                insert(method, item);
+            }
+        }
+    }
+    crate::heap::add_thread_root(namespace);
+    BUILTIN_TYPE_NAMESPACES.with(|cache| {
+        cache
+            .borrow_mut()
+            .insert(type_name, (generation, namespace));
+    });
+    crate::heap::release_roots(namespace_roots);
+    Some(namespace)
 }
 
 /// Documented methods of a builtin type spelling.
@@ -3576,6 +3727,13 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         return attribute;
     }
     if let Some(fiber) = value::as_fiber(obj) {
+        // Protocol methods (`send`, `throw`, `close`, `__next__`, `__iter__`,
+        // `asend`, `athrow`, `aclose`, `__anext__`, `__aiter__`) are native
+        // descriptors on the fiber's type in CPython, so attribute lookup must
+        // find them before the data attributes below.
+        if let Some(attribute) = crate::fiber::protocol_attr(obj, attr) {
+            return attribute;
+        }
         if fiber.kind == crate::fiber::FiberKind::Generator {
             match attr {
                 "__name__" | "__qualname__" => return value::str_alloc(fiber.name.clone()),
@@ -3780,6 +3938,16 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                         None => attribute_error(obj, attr),
                     }
                 }
+                // CPython's method objects proxy the underlying function's
+                // annotation and closure slots.
+                "__annotations__" | "__closure__" => {
+                    return match bound_method_function(*receiver, method) {
+                        // A class namespace can itself hold this same bound
+                        // method; never re-enter the identical lookup.
+                        Some(inner) if inner != obj => getattr_named(inner, attr),
+                        _ => attribute_error(obj, attr),
+                    };
+                }
                 _ => {}
             }
         }
@@ -3863,10 +4031,22 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 }
                 None => attribute_error(obj, attr),
             },
-            "__annotations__" => match value::function_annotations(obj) {
+            // An unannotated Python function still publishes an empty mapping
+            // (CPython creates it lazily); CPython's native callables and
+            // `functools.partial` have no annotation slot and keep failing.
+            "__annotations__" => match value::function_annotations_or_empty(obj) {
                 Some(annotations) => annotations,
                 None => attribute_error(obj, attr),
             },
+            // `f.__call__(...)` is the method-wrapper every callable has. The
+            // forwarding partial applies the arguments to the function itself.
+            "__call__" => match value::function_attribute(obj, attr) {
+                Some(attribute) => attribute,
+                None => value::partial_new(obj, Vec::new()),
+            },
+            // Captured free variables, as CPython's tuple of cells. A callable
+            // without a closure reports `None`, never `AttributeError`.
+            "__closure__" => value::function_closure(obj),
             // CPython's `__globals__`: the defining module's live namespace.
             // Values whose owner cannot be recovered (a function local to
             // another function) report an empty namespace instead of failing
@@ -3877,8 +4057,14 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 Some(namespace) => namespace,
                 None => attribute_error(obj, attr),
             },
+            // A builtin type spelling is CPython's type object, whose
+            // `__dict__` is the type namespace. `unittest.mock` reads
+            // `tuple.__dict__` to classify attributes, so the mapping must be
+            // a real dict with stable identity and the type's method names.
             "__dict__" => {
-                if value::function_has_attributes(obj) {
+                if let Some(namespace) = builtin_type_namespace_of(obj) {
+                    namespace
+                } else if value::function_has_attributes(obj) {
                     value::function_dict(obj).unwrap_or(NONE)
                 } else {
                     attribute_error(obj, attr)
@@ -5042,7 +5228,12 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
     attribute_error(obj, attr)
 }
 
-/// Data attributes of `pathlib.Path`.
+/// Data attributes and bound methods of `pathlib.Path`.
+///
+/// Attribute reads of the method names return real bound methods so
+/// `getattr(p, "resolve")`, `hasattr` and source evaluated by the runtime
+/// compiler (dynamically imported modules) observe CPython's surface; the
+/// direct `p.resolve()` call path answers them through [`path_method`].
 fn path_attr(obj: i64, attr: &str) -> i64 {
     let Some(state) = value::as_path(obj) else {
         return attribute_error(obj, attr);
@@ -5062,6 +5253,15 @@ fn path_attr(obj: i64, attr: &str) -> i64 {
         }
         "parent" => value::path_new(path_parent(&path)),
         "path" => value::str_alloc(path),
+        // CPython exposes the path methods as bound method attributes. The
+        // direct `receiver.method()` call path answers these already, but
+        // source evaluated by the runtime compiler (dynamically imported
+        // modules) reads the attribute first, so the surface must exist.
+        "exists" | "is_file" | "is_dir" | "joinpath" | "as_posix" | "__fspath__" | "absolute"
+        | "resolve" | "stat" | "relative_to" | "rglob" | "glob" | "touch" | "read_text"
+        | "write_text" | "read_bytes" | "write_bytes" | "open" | "mkdir" | "iterdir" => {
+            value::bound_method_new(obj, attr.to_string())
+        }
         _ => attribute_error(obj, attr),
     }
 }
@@ -11263,12 +11463,29 @@ fn path_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             value::path_new(path_absolute(&path))
         }
         "resolve" => {
-            if let Some(err) = check_arity("Path", method, args.len(), 0, 0) {
+            if let Some(err) = check_arity("Path", method, args.len(), 0, 1) {
                 return err;
             }
+            // `resolve(strict=False)`: a missing target keeps its absolute
+            // form, while `strict=True` reports the failed lookup.
+            let strict = match args.first().copied() {
+                None | Some(NONE) => false,
+                Some(arg) => match path_bool_arg(method, "strict", arg) {
+                    Ok(strict) => strict,
+                    Err(err) => return err,
+                },
+            };
             // The file need not exist: fall back to the absolute form.
             match std::fs::canonicalize(fs_path(&path)) {
                 Ok(resolved) => value::path_new(resolved.to_string_lossy().into_owned()),
+                Err(error) if strict => {
+                    let tag = if error.kind() == std::io::ErrorKind::NotFound {
+                        crate::exc::FILE_NOT_FOUND_ERROR
+                    } else {
+                        crate::exc::OS_ERROR
+                    };
+                    exc::raise_with_message(tag, &format!("{error}: '{path}'"))
+                }
                 Err(_) => value::path_new(path_absolute(&path)),
             }
         }
@@ -12931,7 +13148,13 @@ fn code_replace(code: i64, args: &[i64], changes: &[(String, i64)]) -> i64 {
             }
         }
     }
-    value::code_new(next)
+    let new_code = value::code_new(next);
+    // A replaced code object is still the same compiled unit: `exec()`/`eval()`
+    // resolve code values through the dynamic-compilation table, so register
+    // the new object as an alias of the original before returning it. Without
+    // the alias `exec(code.replace(...))` raises "not a runtime-compiled unit".
+    crate::core::compile_runtime::register_code_alias(new_code, code);
+    new_code
 }
 
 /// Keyword-aware dispatch for code-object methods.
@@ -18667,5 +18890,107 @@ mod tests {
         assert_eq!(crate::fiber::await_value(again), NONE);
         assert_eq!(error_tag(), crate::exc::STOP_ASYNC_ITERATION as i64);
         let _ = crate::exc::clear();
+    }
+
+    #[test]
+    fn compiled_function_references_share_one_value_and_attributes() {
+        reset();
+        // Codegen materialises a `FunctionRef` on every read; a module-level
+        // definition has no local slot, so the runtime must hand back the same
+        // value or attributes stored through one read vanish.
+        let entry = first_argument as *const () as usize;
+        let first = value::function_new_with_flags(entry, 1, "basic".to_string(), 0);
+        let second = value::function_new_with_flags(entry, 1, "basic".to_string(), 0);
+        assert_eq!(first, second, "a function reference must materialise once");
+
+        let events = list(&[int(1)]);
+        let roots = crate::heap::root_values(&[events]);
+        assert_eq!(setattr(first, b"events".as_ptr(), 6, events), NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(getattr(second, b"events".as_ptr(), 6), events);
+        assert_eq!(
+            getattr(second, b"__dict__".as_ptr(), 8),
+            getattr(first, b"__dict__".as_ptr(), 8)
+        );
+        crate::heap::release_roots(roots);
+    }
+
+    #[test]
+    fn builtin_type_dict_is_stable_and_lists_known_methods() {
+        reset();
+        let tuple_builtin = value::builtin_function_new(hydro_ir::Builtin::Tuple);
+        let namespace = getattr(tuple_builtin, b"__dict__".as_ptr(), 8);
+        assert_eq!(
+            getattr(tuple_builtin, b"__dict__".as_ptr(), 8),
+            namespace,
+            "a type namespace must be identity stable"
+        );
+        let members = value::as_dict(namespace).expect("type __dict__ is a real dict");
+        let names: Vec<&str> = members
+            .iter()
+            .filter_map(|(key, _)| value::as_str(*key))
+            .collect();
+        assert!(names.contains(&"__name__"));
+        assert!(names.contains(&"__qualname__"));
+        assert!(names.contains(&"count"));
+        assert!(!names.contains(&"__len__"));
+        let module = members
+            .iter()
+            .find(|entry| value::as_str(entry.0) == Some("__module__"))
+            .map(|entry| value::as_str(entry.1));
+        assert_eq!(module, Some(Some("builtins")));
+
+        let dict_builtin = value::builtin_function_new(hydro_ir::Builtin::Dict);
+        let dict_namespace = getattr(dict_builtin, b"__dict__".as_ptr(), 8);
+        assert!(
+            value::as_dict(dict_namespace)
+                .expect("dict __dict__ is a real dict")
+                .iter()
+                .any(|(key, _)| value::as_str(*key) == Some("__len__")),
+            "dict's method table must be part of its namespace"
+        );
+    }
+
+    #[test]
+    fn function_call_annotations_and_closure_slots() {
+        reset();
+        let function = value::function_new_with_flags(
+            first_argument as *const () as usize,
+            1,
+            "f".to_string(),
+            0,
+        );
+        let call = getattr(function, b"__call__".as_ptr(), 8);
+        assert_eq!(
+            crate::builtins::call(call, 1, [int(7)].as_ptr()),
+            int(7),
+            "f.__call__ must forward its arguments to f"
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+
+        let annotations = getattr(function, b"__annotations__".as_ptr(), 15);
+        assert!(value::as_dict(annotations).is_some_and(<[(i64, i64)]>::is_empty));
+        assert_eq!(
+            getattr(function, b"__annotations__".as_ptr(), 15),
+            annotations,
+            "the empty annotation mapping must be created once"
+        );
+        assert_eq!(getattr(function, b"__closure__".as_ptr(), 11), NONE);
+
+        let cell = value::cell_new(int(3));
+        let roots = crate::heap::root_values(&[cell]);
+        let closure = value::closure_new_with_flags(
+            first_argument as *const () as usize,
+            1,
+            "c".to_string(),
+            vec![cell],
+            0,
+        );
+        let closure_root = crate::heap::root_values(&[closure]);
+        let cells = value::as_tuple(getattr(closure, b"__closure__".as_ptr(), 11))
+            .expect("a capturing function reports a tuple of cells");
+        assert_eq!(cells, &[cell]);
+        crate::heap::release_roots(closure_root);
+        crate::heap::release_roots(roots);
     }
 }

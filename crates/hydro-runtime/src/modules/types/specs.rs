@@ -26,6 +26,29 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
             dynamic_keywords: false,
         },
     ),
+    // Native members of the `method` class (`types.MethodType`).
+    (
+        "MethodType.__init__",
+        stdlib::FunctionSpec {
+            name: "MethodType.__init__",
+            min_args: 3,
+            max_args: 3,
+            ret: hydro_ir::Type::None,
+            params: &["self", "function", "instance"],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "MethodType.__call__",
+        stdlib::FunctionSpec {
+            name: "MethodType.__call__",
+            min_args: 1,
+            max_args: usize::MAX,
+            ret: hydro_ir::Type::Any,
+            params: &["self"],
+            dynamic_keywords: false,
+        },
+    ),
     // Native members of the traceback class (`exc::traceback_class`).
     (
         "TracebackType.__init__",

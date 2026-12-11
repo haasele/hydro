@@ -265,8 +265,11 @@ def _indent(s, indent=4):
     Add the given number of space characters to the beginning of
     every non-blank line in `s`, and return the result.
     """
-    # This regexp matches the start of non-blank lines:
-    return re.sub('(?m)^(?!$)', indent*' ', s)
+    # Upstream spells this as ``re.sub('(?m)^(?!$)', indent*' ', s)``; this
+    # regex engine does not implement look-around, and dropping ``(?!$)``
+    # would indent blank lines too, so split and indent explicitly.
+    return '\n'.join((indent*' ' + line) if line else line
+                     for line in s.split('\n'))
 
 def _exception_traceback(exc_info):
     """
@@ -895,8 +898,10 @@ class DocTestParser:
         return options
 
     # This regular expression finds the indentation of every non-blank
-    # line in a string.
-    _INDENT_RE = re.compile(r'^([ ]*)(?=\S)', re.MULTILINE)
+    # line in a string.  Upstream ends the pattern with ``(?=\S)``; this
+    # regex engine has no look-around, so the non-space character itself is
+    # matched and ignored (only group 1 is used).
+    _INDENT_RE = re.compile(r'^([ ]*)\S', re.MULTILINE)
 
     def _min_indent(self, s):
         "Return the minimum indentation of any non-blank line in `s`"
@@ -1893,7 +1898,10 @@ class OutputChecker:
         # If <BLANKLINE>s are being used, then replace blank lines
         # with <BLANKLINE> in the actual output string.
         if not (optionflags & DONT_ACCEPT_BLANKLINE):
-            got = re.sub('(?m)^[ ]*(?=\n)', BLANKLINE_MARKER, got)
+            # Mark blank lines in the actual output for display.  Upstream
+            # spells this as ``^[ ]*(?=\n)``; this regex engine does not
+            # implement look-around, so consume the newline and put it back.
+            got = re.sub(r'(?m)^[ ]*$\n', BLANKLINE_MARKER + '\n', got)
 
         # Check if we should use diff.
         if self._do_a_fancy_diff(want, got, optionflags):

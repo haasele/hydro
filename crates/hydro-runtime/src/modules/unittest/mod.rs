@@ -2680,7 +2680,9 @@ fn len_of(item: i64) -> Option<i64> {
         exc::clear();
         None
     } else {
-        Some(length)
+        // `len` returns a tagged integer value; every consumer here uses the
+        // Rust integer (loop bounds, `len2 - len1`), so decode it once.
+        value::as_integer(length)
     }
 }
 

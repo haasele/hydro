@@ -446,11 +446,248 @@ pub fn parse_tokens(
     mode: Mode,
     source_path: &str,
 ) -> Result<ast::Mod, ParseError> {
-    let lxr = lxr.into_iter();
-    #[cfg(feature = "full-lexer")]
-    let lxr =
-        lxr.filter_ok(|(tok, _)| !matches!(tok, Tok::Comment { .. } | Tok::NonLogicalNewline));
-    parse_filtered_tokens(lxr, mode, source_path)
+    let tokens: Vec<LexResult> = lxr.into_iter().collect();
+    let hints = TokenHints::analyze(&tokens);
+    let result = {
+        let lxr = tokens.into_iter();
+        #[cfg(feature = "full-lexer")]
+        let lxr =
+            lxr.filter(|item| !matches!(item, Ok((Tok::Comment(_) | Tok::NonLogicalNewline, _))));
+        parse_filtered_tokens(lxr, mode, source_path)
+    };
+    result.map_err(|error| hints.apply(error))
+}
+
+/// Structural facts about a token stream that CPython's tokenizer/parser
+/// report in preference to a plain grammar error.
+#[derive(Default)]
+struct TokenHints {
+    /// First character-level tokenizer error (`invalid syntax`, `invalid
+    /// character`, `invalid ... literal`, unterminated string, unmatched
+    /// bracket). CPython reports these in place of a grammar error even when
+    /// they occur later in the source.
+    first_lexical: Option<(TextSize, LexicalErrorType)>,
+    /// An unmatched or mismatched closing bracket.
+    bracket_problem: Option<BracketProblem>,
+    /// Leftmost opening bracket that never closes.
+    unclosed: Option<(char, TextSize)>,
+    /// Tokens whose immediately preceding token is `print`/`exec`; a grammar
+    /// error there is CPython's "Missing parentheses in call to ...".
+    legacy_sites: Vec<(TextSize, TextSize, &'static str)>,
+    /// `match`/`case` soft keywords that begin an indented line, i.e. one that
+    /// belongs to a match statement rather than to a plain identifier.
+    indented_soft_keywords: Vec<TextSize>,
+}
+
+#[derive(Clone, Copy)]
+enum BracketProblem {
+    /// A closing bracket that closes no open bracket.
+    Unmatched { offset: TextSize },
+    /// A closing bracket whose type does not match the innermost open one.
+    Mismatch { offset: TextSize },
+}
+
+impl TokenHints {
+    fn analyze(tokens: &[LexResult]) -> Self {
+        let mut hints = TokenHints::default();
+        let mut stack: Vec<(char, TextSize)> = Vec::new();
+        let mut prev: Option<(&Tok, TextSize)> = None;
+        for item in tokens {
+            let Ok((tok, range)) = item else {
+                let error = item.as_ref().expect_err("checked Err");
+                if hints.first_lexical.is_none() && prefers_lexical_error(&error.error) {
+                    hints.first_lexical = Some((error.location, error.error.clone()));
+                }
+                prev = None;
+                continue;
+            };
+            if let Some((Tok::Name { name }, keyword_start)) = prev {
+                if let Some(keyword) = legacy_keyword(name) {
+                    if starts_expression(tok) {
+                        hints
+                            .legacy_sites
+                            .push((range.start(), keyword_start, keyword));
+                    }
+                }
+            }
+            match tok {
+                Tok::Match | Tok::Case if matches!(prev, Some((Tok::Indent, _))) => {
+                    hints.indented_soft_keywords.push(range.start());
+                }
+                Tok::Name { name }
+                    if matches!(name.as_str(), "match" | "case")
+                        && matches!(prev, Some((Tok::Indent, _))) =>
+                {
+                    hints.indented_soft_keywords.push(range.start());
+                }
+                Tok::Lpar => stack.push(('(', range.start())),
+                Tok::Lsqb => stack.push(('[', range.start())),
+                Tok::Lbrace => stack.push(('{', range.start())),
+                Tok::Rpar | Tok::Rsqb | Tok::Rbrace => {
+                    let expected = match tok {
+                        Tok::Rpar => '(',
+                        Tok::Rsqb => '[',
+                        _ => '{',
+                    };
+                    match stack.pop() {
+                        Some((open, _)) if open != expected => {
+                            hints
+                                .bracket_problem
+                                .get_or_insert(BracketProblem::Mismatch {
+                                    offset: range.start(),
+                                });
+                        }
+                        Some(_) => {}
+                        None => {
+                            hints
+                                .bracket_problem
+                                .get_or_insert(BracketProblem::Unmatched {
+                                    offset: range.start(),
+                                });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            prev = Some((tok, range.start()));
+        }
+        if let Some(&(open, offset)) = stack.last() {
+            hints.unclosed = Some((open, offset));
+        }
+        hints
+    }
+
+    fn apply(&self, mut error: ParseError) -> ParseError {
+        if let Some((offset, lexical)) = &self.first_lexical {
+            error.error = ParseErrorType::Lexical(lexical.clone());
+            error.offset = *offset;
+            return error;
+        }
+        let grammar_error = matches!(
+            error.error,
+            ParseErrorType::UnrecognizedToken(..)
+                | ParseErrorType::Eof
+                | ParseErrorType::ExtraToken(_)
+                | ParseErrorType::InvalidToken
+        );
+        if !grammar_error {
+            return error;
+        }
+        if let Some(problem) = self.bracket_problem {
+            let offset = match problem {
+                BracketProblem::Unmatched { offset } | BracketProblem::Mismatch { offset } => {
+                    offset
+                }
+            };
+            error.error = ParseErrorType::Lexical(LexicalErrorType::NestingError);
+            error.offset = offset;
+            return error;
+        }
+        if let Some((_, offset)) = self.unclosed {
+            // A real tokenizer EOF error stays an EOF error so interactive
+            // input is still classified as incomplete, but CPython locates the
+            // diagnostic at the opening bracket (`(1 + 2` reports line 1,
+            // column 1), not at the end of the source.
+            let eof_like = matches!(
+                error.error,
+                ParseErrorType::Eof | ParseErrorType::Lexical(LexicalErrorType::Eof)
+            );
+            if eof_like {
+                error.offset = offset;
+                return error;
+            }
+            // A `match`/`case` soft keyword that the parser rejected is
+            // usually fallout from abandoning a match block when its last
+            // expression ran into an unterminated bracket. CPython reaches the
+            // end of that bracket instead and reports it
+            // (`match y:\n case e(e=v,v,`), so the bracket wins over an
+            // indented soft keyword whose block was abandoned. Other earlier
+            // grammar errors still win.
+            let soft_keyword_abort = match &error.error {
+                ParseErrorType::UnrecognizedToken(Tok::Match | Tok::Case, _) => {
+                    self.indented_soft_keywords.contains(&error.offset)
+                }
+                ParseErrorType::UnrecognizedToken(Tok::Name { name }, _)
+                    if matches!(name.as_str(), "match" | "case") =>
+                {
+                    self.indented_soft_keywords.contains(&error.offset)
+                }
+                _ => false,
+            };
+            if error.offset > offset || soft_keyword_abort {
+                error.error = ParseErrorType::Lexical(LexicalErrorType::NestingError);
+                error.offset = offset;
+                return error;
+            }
+        }
+        if let ParseErrorType::UnrecognizedToken(..) = error.error {
+            if let Some((keyword_start, keyword)) = self
+                .legacy_sites
+                .iter()
+                .find(|(site, _, _)| *site == error.offset)
+                .map(|(_, start, keyword)| (*start, *keyword))
+            {
+                error.error = ParseErrorType::Lexical(LexicalErrorType::OtherError(format!(
+                    "Missing parentheses in call to '{keyword}'. Did you mean {keyword}(...)?"
+                )));
+                error.offset = keyword_start;
+            }
+        }
+        error
+    }
+}
+
+fn prefers_lexical_error(error: &LexicalErrorType) -> bool {
+    !matches!(
+        error,
+        LexicalErrorType::Eof
+            | LexicalErrorType::IndentationError
+            | LexicalErrorType::TabError
+            | LexicalErrorType::TabsAfterSpaces
+            | LexicalErrorType::LineContinuationError
+            | LexicalErrorType::DefaultArgumentError
+            | LexicalErrorType::DuplicateArgumentError(_)
+            | LexicalErrorType::PositionalArgumentError
+            | LexicalErrorType::PositionalArgumentAfterUnpackedError
+            | LexicalErrorType::UnpackedArgumentError
+            | LexicalErrorType::DuplicateKeywordArgumentError(_)
+    )
+}
+
+fn legacy_keyword(name: &str) -> Option<&'static str> {
+    match name {
+        "print" => Some("print"),
+        "exec" => Some("exec"),
+        _ => None,
+    }
+}
+
+/// Tokens that can begin an expression (a `star_expressions` in CPython's
+/// grammar), used by the legacy `print`/`exec` statement heuristic.
+fn starts_expression(tok: &Tok) -> bool {
+    matches!(
+        tok,
+        Tok::Name { .. }
+            | Tok::Int { .. }
+            | Tok::Float { .. }
+            | Tok::Complex { .. }
+            | Tok::String { .. }
+            | Tok::Ellipsis
+            | Tok::True
+            | Tok::False
+            | Tok::None
+            | Tok::Lpar
+            | Tok::Lsqb
+            | Tok::Lbrace
+            | Tok::Lambda
+            | Tok::Not
+            | Tok::Minus
+            | Tok::Plus
+            | Tok::Tilde
+            | Tok::Star
+            | Tok::DoubleStar
+            | Tok::Await
+    )
 }
 
 fn parse_filtered_tokens(
@@ -474,7 +711,7 @@ fn parse_filtered_tokens(
 pub type ParseError = rustpython_parser_core::BaseError<ParseErrorType>;
 
 /// Represents the different types of errors that can occur during parsing.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ParseErrorType {
     /// Parser encountered an unexpected end of input
     Eof,

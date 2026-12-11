@@ -129,6 +129,10 @@ pub mod template;
 mod token;
 pub mod type_params;
 
+pub use lexer::{
+    int_max_str_digits, lexical_warnings, set_int_max_str_digits, LexicalWarning,
+    MAX_BRACKET_NESTING,
+};
 pub use parser::{
     parse, parse_module_with_templates, parse_starts_at, parse_tokens, Parse, ParseError,
     ParseErrorType,

@@ -66,6 +66,25 @@ const CONVERSION_ASCII: u8 = 3;
 
 // Spec parsing
 
+/// Thousands separator selected by the spec (`','` or `'_'`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Grouping {
+    #[default]
+    None,
+    Comma,
+    Underscore,
+}
+
+impl Grouping {
+    fn separator(self) -> Option<char> {
+        match self {
+            Grouping::None => None,
+            Grouping::Comma => Some(','),
+            Grouping::Underscore => Some('_'),
+        }
+    }
+}
+
 /// Parsed `format_spec` mini-language.
 #[derive(Clone, Debug, Default)]
 struct Spec {
@@ -75,7 +94,7 @@ struct Spec {
     alternate: bool,
     zero: bool,
     width: Option<usize>,
-    grouping: bool,
+    grouping: Grouping,
     precision: Option<usize>,
     ty: Option<char>,
 }
@@ -87,7 +106,7 @@ impl Spec {
             && !self.alternate
             && !self.zero
             && self.width.is_none()
-            && !self.grouping
+            && self.grouping == Grouping::None
             && self.precision.is_none()
             && self.ty.is_none()
     }
@@ -135,8 +154,18 @@ fn parse_spec(text: &str) -> Result<Spec, FormatError> {
     }
 
     if chars.get(i) == Some(&',') {
-        spec.grouping = true;
+        spec.grouping = Grouping::Comma;
         i += 1;
+    }
+    if chars.get(i) == Some(&'_') {
+        if spec.grouping != Grouping::None {
+            return Err(FormatError::value_error("Cannot specify both ',' and '_'."));
+        }
+        spec.grouping = Grouping::Underscore;
+        i += 1;
+    }
+    if chars.get(i) == Some(&',') && spec.grouping == Grouping::Underscore {
+        return Err(FormatError::value_error("Cannot specify both ',' and '_'."));
     }
 
     if chars.get(i) == Some(&'.') {
@@ -179,12 +208,11 @@ pub(crate) fn format_value(
     spec_text: &str,
     conversion: u8,
 ) -> Result<String, FormatError> {
-    let spec = parse_spec(spec_text)?;
     match conversion {
-        CONVERSION_NONE => format_native(value, &spec),
-        CONVERSION_STR => format_text(&value::to_string(value), &spec),
-        CONVERSION_REPR => format_text(&value::repr(value), &spec),
-        CONVERSION_ASCII => format_text(&ascii_repr(&value::repr(value)), &spec),
+        CONVERSION_NONE => format_native(value, spec_text),
+        CONVERSION_STR => format_text(&value::to_string(value), &parse_spec(spec_text)?),
+        CONVERSION_REPR => format_text(&value::repr(value), &parse_spec(spec_text)?),
+        CONVERSION_ASCII => format_text(&ascii_repr(&value::repr(value)), &parse_spec(spec_text)?),
         _ => Err(FormatError::value_error("invalid conversion specifier")),
     }
 }
@@ -203,17 +231,69 @@ pub(crate) fn call_format_kw(
     format_template(template, args, named)
 }
 
+/// Shared numbering state for one `str.format` call. Nested replacement
+/// fields in a format spec consume the same automatic counter as the outer
+/// fields, matching CPython's `AutoNumber`.
+struct FormatState<'a> {
+    args: &'a [i64],
+    named: &'a [(String, i64)],
+    next_auto: usize,
+    used_auto: bool,
+    used_manual: bool,
+}
+
+/// One trailing accessor of a replacement field: `.attr` or `[item]`.
+enum FieldPart {
+    Attr(String),
+    Item(String),
+}
+
+/// A parsed `{name[part].attr:spec!conv}` replacement field.
+struct ParsedField {
+    name: String,
+    parts: Vec<FieldPart>,
+    conversion: u8,
+    spec: Option<String>,
+    /// Index just past the field's closing `}`.
+    end: usize,
+}
+
 fn format_template(
     template: &str,
     args: &[i64],
     named: &[(String, i64)],
 ) -> Result<String, FormatError> {
+    // User `__format__`/`__getattr__`/`__getitem__` hooks can allocate, so
+    // every supplied argument must stay reachable for the whole call.
+    let mut roots_source = Vec::with_capacity(args.len() + named.len());
+    roots_source.extend_from_slice(args);
+    roots_source.extend(named.iter().map(|(_, value)| *value));
+    let roots = crate::heap::root_values(&roots_source);
+    let mut state = FormatState {
+        args,
+        named,
+        next_auto: 0,
+        used_auto: false,
+        used_manual: false,
+    };
+    let result = format_template_inner(template, &mut state, 2);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// Formats one format string, expanding nested replacement fields inside
+/// format specs. `depth` mirrors CPython's two-level recursion budget.
+fn format_template_inner(
+    template: &str,
+    state: &mut FormatState<'_>,
+    depth: i32,
+) -> Result<String, FormatError> {
+    if depth <= 0 {
+        return Err(FormatError::value_error("Max string recursion exceeded"));
+    }
     let chars: Vec<char> = template.chars().collect();
     let mut out = String::with_capacity(template.len() + 16);
     let mut i = 0;
-    let mut next_auto = 0usize;
-    let mut used_auto = false;
-    let mut used_manual = false;
 
     while i < chars.len() {
         match chars[i] {
@@ -223,57 +303,9 @@ fn format_template(
                     i += 2;
                     continue;
                 }
-                i += 1;
-                let start = i;
-                while i < chars.len() && chars[i] != '}' {
-                    if chars[i] == '{' {
-                        return Err(FormatError::value_error("unexpected '{' in field name"));
-                    }
-                    i += 1;
-                }
-                if i >= chars.len() {
-                    return Err(FormatError::value_error(
-                        "Single '{' encountered in format string",
-                    ));
-                }
-                let field: String = chars[start..i].iter().collect();
-                i += 1; // closing '}'
-
-                let (name, conversion, spec_text) = split_field(&field)?;
-                let index = if name.is_empty() {
-                    if used_manual {
-                        return Err(FormatError::value_error(
-                            "cannot switch from manual field specification to automatic field numbering",
-                        ));
-                    }
-                    used_auto = true;
-                    let index = next_auto;
-                    next_auto += 1;
-                    index
-                } else if name.chars().all(|c| c.is_ascii_digit()) {
-                    if used_auto {
-                        return Err(FormatError::value_error(
-                            "cannot switch from automatic field numbering to manual field specification",
-                        ));
-                    }
-                    used_manual = true;
-                    name.parse().unwrap_or(usize::MAX)
-                } else {
-                    let Some((_, value)) = named.iter().find(|(key, _)| key == &name) else {
-                        return Err(FormatError::key_error(format!(
-                            "str.format() missing named field '{name}'"
-                        )));
-                    };
-                    out.push_str(&format_value(*value, &spec_text, conversion)?);
-                    continue;
-                };
-
-                let Some(arg) = args.get(index).copied() else {
-                    return Err(FormatError::index_error(format!(
-                        "Replacement index {index} out of range for positional args tuple"
-                    )));
-                };
-                out.push_str(&format_value(arg, &spec_text, conversion)?);
+                let field = parse_field(&chars, i + 1)?;
+                i = field.end;
+                out.push_str(&render_format_field(field, state, depth)?);
             }
             '}' => {
                 if chars.get(i + 1) == Some(&'}') {
@@ -294,74 +326,304 @@ fn format_template(
     Ok(out)
 }
 
-/// Splits a `str.format` replacement field into name, conversion and spec.
-fn split_field(field: &str) -> Result<(String, u8, String), FormatError> {
-    let mut name_end = field.len();
-    let mut conversion = CONVERSION_NONE;
-    let mut spec_start: Option<usize> = None;
-
-    let chars: Vec<char> = field.chars().collect();
-    let mut i = 0;
-    let mut byte_index = 0usize;
-    while i < chars.len() {
-        match chars[i] {
-            '!' => {
-                name_end = byte_index;
-                let conversion_char = chars.get(i + 1).copied().ok_or_else(|| {
-                    FormatError::value_error("end of string while looking for conversion specifier")
-                })?;
-                conversion = match conversion_char {
-                    's' => CONVERSION_STR,
-                    'r' => CONVERSION_REPR,
-                    'a' => CONVERSION_ASCII,
-                    other => {
-                        return Err(FormatError::value_error(format!(
-                            "Unknown conversion specifier {other}"
-                        )));
+/// Parses the replacement field starting just past its `{`.
+fn parse_field(chars: &[char], start: usize) -> Result<ParsedField, FormatError> {
+    // The field name runs to its first `:`, `!` or closing `}`; a bracketed
+    // item may itself contain any of those characters.
+    let name_start = start;
+    let mut i = start;
+    loop {
+        let Some(&character) = chars.get(i) else {
+            return Err(FormatError::value_error(
+                "Single '{' encountered in format string",
+            ));
+        };
+        match character {
+            '{' => return Err(FormatError::value_error("unexpected '{' in field name")),
+            '[' => {
+                i += 1;
+                while chars.get(i) != Some(&']') {
+                    if i >= chars.len() {
+                        return Err(FormatError::value_error("Missing ']' in format string"));
                     }
-                };
-                i += 2;
-                byte_index += 2;
-                if chars.get(i) == Some(&':') {
-                    spec_start = Some(byte_index + 1);
-                } else if i != chars.len() {
+                    i += 1;
+                }
+                i += 1;
+            }
+            ':' | '!' | '}' => break,
+            _ => i += 1,
+        }
+    }
+    let name: String = chars[name_start..i].iter().collect();
+
+    let conversion;
+    let spec;
+    let end;
+    match chars[i] {
+        '}' => {
+            conversion = CONVERSION_NONE;
+            spec = None;
+            end = i + 1;
+        }
+        '!' => {
+            let Some(&conversion_char) = chars.get(i + 1) else {
+                return Err(FormatError::value_error(
+                    "end of string while looking for conversion specifier",
+                ));
+            };
+            conversion = match conversion_char {
+                's' => CONVERSION_STR,
+                'r' => CONVERSION_REPR,
+                'a' => CONVERSION_ASCII,
+                other => {
                     return Err(FormatError::value_error(format!(
-                        "Invalid conversion specifier in field '{field}'"
+                        "Unknown conversion specifier {other}"
                     )));
                 }
-                break;
-            }
-            ':' => {
-                name_end = byte_index;
-                spec_start = Some(byte_index + 1);
-                break;
-            }
-            _ => {
-                i += 1;
-                byte_index += chars[i - 1].len_utf8();
+            };
+            match chars.get(i + 2) {
+                Some('}') => {
+                    spec = None;
+                    end = i + 3;
+                }
+                Some(':') => {
+                    let (text, next) = scan_spec(chars, i + 3)?;
+                    spec = Some(text);
+                    end = next;
+                }
+                Some(_) => {
+                    return Err(FormatError::value_error(
+                        "expected ':' after conversion specifier",
+                    ));
+                }
+                None => {
+                    return Err(FormatError::value_error("unmatched '{' in format spec"));
+                }
             }
         }
+        ':' => {
+            let (text, next) = scan_spec(chars, i + 1)?;
+            conversion = CONVERSION_NONE;
+            spec = Some(text);
+            end = next;
+        }
+        _ => unreachable!("field name scan stops only at ':', '!' or '}}'"),
     }
 
-    let name = field[..name_end].to_string();
-    if name.contains('{') || name.contains('}') {
-        return Err(FormatError::value_error(
-            "dynamic format specs are not supported",
-        ));
-    }
-    let spec = match spec_start {
-        Some(start) => {
-            let spec = field[start..].to_string();
-            if spec.contains('{') || spec.contains('}') {
-                return Err(FormatError::value_error(
-                    "dynamic format specs are not supported",
-                ));
+    let (name, parts) = parse_field_name(&name)?;
+    Ok(ParsedField {
+        name,
+        parts,
+        conversion,
+        spec,
+        end,
+    })
+}
+
+/// Scans a format spec up to its balancing `}`, allowing nested fields.
+fn scan_spec(chars: &[char], start: usize) -> Result<(String, usize), FormatError> {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let text: String = chars[start..i].iter().collect();
+                    return Ok((text, i + 1));
+                }
             }
-            spec
+            _ => {}
         }
-        None => String::new(),
+        i += 1;
+    }
+    Err(FormatError::value_error("unmatched '{' in format spec"))
+}
+
+/// Splits a field name into its first part and its `.attr`/`[item]` chain.
+fn parse_field_name(name: &str) -> Result<(String, Vec<FieldPart>), FormatError> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < chars.len() && chars[i] != '.' && chars[i] != '[' {
+        i += 1;
+    }
+    let first: String = chars[..i].iter().collect();
+    let mut parts = Vec::new();
+    while i < chars.len() {
+        match chars[i] {
+            '.' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != '.' && chars[i] != '[' {
+                    i += 1;
+                }
+                if i == start {
+                    return Err(FormatError::value_error("Empty attribute in format string"));
+                }
+                parts.push(FieldPart::Attr(chars[start..i].iter().collect()));
+            }
+            '[' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return Err(FormatError::value_error("Missing ']' in format string"));
+                }
+                if i == start {
+                    return Err(FormatError::value_error("Empty attribute in format string"));
+                }
+                parts.push(FieldPart::Item(chars[start..i].iter().collect()));
+                i += 1;
+                if i < chars.len() && chars[i] != '.' && chars[i] != '[' {
+                    return Err(FormatError::value_error(
+                        "Only '.' or '[' may follow ']' in format field specifier",
+                    ));
+                }
+            }
+            _ => {
+                return Err(FormatError::value_error("Invalid format field name"));
+            }
+        }
+    }
+    Ok((first, parts))
+}
+
+/// Resolves the value named by a replacement field, applying auto/manual
+/// numbering and then the `[key]`/`.attr` chain.
+fn resolve_format_field(
+    field: &ParsedField,
+    state: &mut FormatState<'_>,
+) -> Result<i64, FormatError> {
+    let first = field.name.as_str();
+    let value = if first.is_empty() {
+        if state.used_manual {
+            return Err(FormatError::value_error(
+                "cannot switch from manual field specification to automatic field numbering",
+            ));
+        }
+        state.used_auto = true;
+        let index = state.next_auto;
+        state.next_auto += 1;
+        match state.args.get(index) {
+            Some(value) => *value,
+            None => {
+                return Err(FormatError::index_error(format!(
+                    "Replacement index {index} out of range for positional args tuple"
+                )));
+            }
+        }
+    } else if first.chars().all(|c| c.is_ascii_digit()) {
+        if state.used_auto {
+            return Err(FormatError::value_error(
+                "cannot switch from automatic field numbering to manual field specification",
+            ));
+        }
+        state.used_manual = true;
+        let index: usize = first.parse().unwrap_or(usize::MAX);
+        match state.args.get(index) {
+            Some(value) => *value,
+            None => {
+                return Err(FormatError::index_error(format!(
+                    "Replacement index {index} out of range for positional args tuple"
+                )));
+            }
+        }
+    } else {
+        match state.named.iter().find(|(key, _)| key.as_str() == first) {
+            Some((_, value)) => *value,
+            None => {
+                return Err(FormatError::key_error(format!(
+                    "str.format() missing named field '{first}'"
+                )));
+            }
+        }
     };
-    Ok((name, conversion, spec))
+
+    let mut current = value;
+    for part in &field.parts {
+        // Attribute/item lookups may run user code, which may allocate and
+        // collect: the receiver and any temporary key must survive.
+        let receiver_roots = crate::heap::root_values(&[current]);
+        let before = crate::exc::pending_value();
+        let result = match part {
+            FieldPart::Attr(name) => {
+                crate::core::methods::getattr(current, name.as_ptr(), name.len())
+            }
+            FieldPart::Item(raw) => {
+                let key = field_item_key(raw);
+                let key_roots = crate::heap::root_values(&[key]);
+                let result = crate::container::subscript(current, key);
+                crate::heap::release_roots(key_roots);
+                result
+            }
+        };
+        crate::heap::release_roots(receiver_roots);
+        if let Some(error) = take_pending_error(before) {
+            return Err(error);
+        }
+        current = result;
+    }
+    Ok(current)
+}
+
+/// Converts the text between `[` and `]` into a Python key: an integer when
+/// it is all decimal digits, otherwise a string (quotes are not stripped,
+/// matching CPython's `str.format`).
+fn field_item_key(raw: &str) -> i64 {
+    if !raw.is_empty() && raw.chars().all(|c| c.is_ascii_digit()) {
+        if let Some(index) = raw.parse::<i64>().ok().and_then(value::encode_int) {
+            return index;
+        }
+        if let Some(number) = value::bigint_from_radix(raw, 10, false) {
+            return value::bigint_new(number);
+        }
+    }
+    value::str_alloc(raw.to_string())
+}
+
+/// Renders one replacement field: resolve its value, expand a nested format
+/// spec, then apply the conversion and spec.
+fn render_format_field(
+    field: ParsedField,
+    state: &mut FormatState<'_>,
+    depth: i32,
+) -> Result<String, FormatError> {
+    let value = resolve_format_field(&field, state)?;
+    let roots = crate::heap::root_values(&[value]);
+    let spec = match field.spec {
+        Some(raw) if raw.contains('{') || raw.contains('}') => {
+            format_template_inner(&raw, state, depth - 1)
+        }
+        Some(raw) => Ok(raw),
+        None => Ok(String::new()),
+    };
+    let result = match spec {
+        Ok(spec) => format_value(value, &spec, field.conversion),
+        Err(error) => Err(error),
+    };
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// Consumes a pending exception raised by a user hook, returning it as a
+/// [`FormatError`] and clearing the runtime exception state.
+fn take_pending_error(before: i64) -> Option<FormatError> {
+    let after = crate::exc::pending_value();
+    if after == before {
+        return None;
+    }
+    let error = match value::exception_data(after) {
+        Some(data) => FormatError {
+            tag: data.tag,
+            message: data.msg.clone(),
+        },
+        None => FormatError::value_error("invalid format operation"),
+    };
+    crate::exc::clear();
+    Some(error)
 }
 
 /// `"template" % rhs`.
@@ -574,63 +836,97 @@ fn percent_lookup(mapping: i64, key: &str) -> Result<i64, FormatError> {
     let roots = crate::heap::root_values(&[mapping, key_value]);
     let item = crate::container::subscript(mapping, key_value);
     crate::heap::release_roots(roots);
-    let after = crate::exc::pending_value();
-    if after == before {
-        return Ok(item);
+    if let Some(error) = take_pending_error(before) {
+        return Err(error);
     }
-    let error = match value::exception_data(after) {
-        Some(data) => FormatError {
-            tag: data.tag,
-            message: data.msg.clone(),
-        },
-        None => FormatError::value_error("invalid format operation"),
-    };
-    crate::exc::clear();
-    Err(error)
+    Ok(item)
 }
 
 // Native value formatting
 
-fn format_native(value: i64, spec: &Spec) -> Result<String, FormatError> {
+fn format_native(value: i64, spec_text: &str) -> Result<String, FormatError> {
+    // Instance-like values (class instances and user exception instances)
+    // dispatch through their class's `__format__`. The native
+    // `object.__format__` slot is skipped here: calling it would route back
+    // through `format()` and recurse.
+    if let Some(class) = value::instance_class_value(value) {
+        return match value::class_lookup(class, "__format__") {
+            Some(value::ClassEntry::Method(_, function))
+                if value::function_native_name(function) == Some("__object_format__") =>
+            {
+                format_other(value, spec_text)
+            }
+            Some(_) => call_user_format(value, spec_text),
+            None => format_other(value, spec_text),
+        };
+    }
+
     if value::is_special(value) {
         return match value >> 3 {
             // `False`/`True`: an empty spec renders the name, any other spec
             // formats the underlying integer.
             1 | 2 => {
+                let spec = parse_spec(spec_text)?;
                 if spec.is_empty() {
                     Ok(value::to_string(value))
                 } else if spec.ty == Some('s') {
                     Err(unknown_code('s', "bool"))
                 } else {
-                    format_int(value::as_integer(value).unwrap_or(0), spec, "bool")
+                    format_int(value::as_integer(value).unwrap_or(0), &spec, "bool")
                 }
             }
-            _ => format_other(value, spec),
+            _ => format_other(value, spec_text),
         };
     }
     if value::is_int(value) {
-        return format_int(value >> 3, spec, "int");
+        return format_int(value >> 3, &parse_spec(spec_text)?, "int");
     }
     if let Some(number) = value::as_bigint(value) {
-        return format_bigint(number, spec);
+        return format_bigint(number, &parse_spec(spec_text)?);
     }
     if let Some(f) = value::as_float(value) {
-        return format_float_value(f, spec);
+        return format_float_value(f, &parse_spec(spec_text)?);
     }
     if let Some(s) = value::as_str(value) {
-        return format_text(s, spec);
+        return format_text(s, &parse_spec(spec_text)?);
     }
-    format_other(value, spec)
+    format_other(value, spec_text)
 }
 
-/// Types without `__format__`: only the empty spec is accepted.
-fn format_other(value: i64, spec: &Spec) -> Result<String, FormatError> {
-    if spec.is_empty() {
-        return Ok(value::to_string(value));
+/// Calls a user class's `__format__` with the raw spec text, checking the
+/// returned value's type. Calling the method directly keeps formatting from
+/// re-entering this dispatcher (CPython's `PyObject_Format` does the same).
+fn call_user_format(value: i64, spec_text: &str) -> Result<String, FormatError> {
+    let receiver_roots = crate::heap::root_values(&[value]);
+    let spec_value = value::str_alloc(spec_text.to_string());
+    let spec_roots = crate::heap::root_values(&[spec_value]);
+    let before = crate::exc::pending_value();
+    let args = [spec_value];
+    let result = crate::core::methods::call(value, b"__format__".as_ptr(), 10, 1, args.as_ptr());
+    crate::heap::release_roots(spec_roots);
+    crate::heap::release_roots(receiver_roots);
+    if let Some(error) = take_pending_error(before) {
+        return Err(error);
     }
+    match value::as_str(result) {
+        Some(text) => Ok(text.to_string()),
+        None => Err(FormatError::type_error("__format__ must return a str")),
+    }
+}
+
+/// `object.__format__` semantics: the empty spec renders `str(value)`; any
+/// other spec is unsupported.
+fn format_other(value: i64, spec_text: &str) -> Result<String, FormatError> {
+    if spec_text.is_empty() {
+        // `str(value)` may run a user `__str__`, which can allocate.
+        let roots = crate::heap::root_values(&[value]);
+        let text = value::to_string(value);
+        crate::heap::release_roots(roots);
+        return Ok(text);
+    }
+    let type_name = value::instance_class_name(value).unwrap_or_else(|| value::type_name(value));
     Err(FormatError::type_error(format!(
-        "unsupported format string passed to {}.__format__",
-        value::type_name(value)
+        "unsupported format string passed to {type_name}.__format__"
     )))
 }
 
@@ -650,8 +946,10 @@ fn format_text(text: &str, spec: &Spec) -> Result<String, FormatError> {
             "Alternate form (#) not allowed in string format specifier",
         ));
     }
-    if spec.grouping {
-        return Err(FormatError::value_error("Cannot specify ',' with 's'."));
+    if let Some(separator) = spec.grouping.separator() {
+        return Err(FormatError::value_error(format!(
+            "Cannot specify '{separator}' with 's'."
+        )));
     }
     if spec.align == Some('=') {
         return Err(FormatError::value_error(
@@ -666,15 +964,37 @@ fn format_text(text: &str, spec: &Spec) -> Result<String, FormatError> {
     pad("", &body, "", spec, '<', false)
 }
 
+/// CPython validates the thousands separator against the presentation type
+/// while parsing the spec, before dispatching on the type.
+fn validate_grouping(spec: &Spec, ty: char) -> Result<(), FormatError> {
+    let Some(separator) = spec.grouping.separator() else {
+        return Ok(());
+    };
+    let allowed = match ty {
+        '\0' | 'd' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%' => true,
+        // PEP 515 allows underscores in binary/octal/hex.
+        'b' | 'o' | 'x' | 'X' => separator == '_',
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(FormatError::value_error(format!(
+            "Cannot specify '{separator}' with '{ty}'."
+        )))
+    }
+}
+
 fn format_int(number: i64, spec: &Spec, type_name: &str) -> Result<String, FormatError> {
     let ty = spec.ty.unwrap_or('d');
+    validate_grouping(spec, ty)?;
 
     // Integers accept the float presentation types.
     if matches!(ty, 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') {
         return format_float_value(number as f64, spec);
     }
     if ty == 'c' {
-        if spec.sign.is_some() || spec.grouping || spec.precision.is_some() {
+        if spec.sign.is_some() || spec.precision.is_some() {
             return Err(FormatError::value_error(
                 "invalid format specifier for character format",
             ));
@@ -699,11 +1019,6 @@ fn format_int(number: i64, spec: &Spec, type_name: &str) -> Result<String, Forma
             "Precision not allowed in integer format specifier",
         ));
     }
-    if spec.grouping && ty != 'd' {
-        return Err(FormatError::value_error(format!(
-            "Cannot specify ',' with '{ty}'."
-        )));
-    }
     let negative = number < 0;
     let magnitude = number.unsigned_abs();
     let body = match ty {
@@ -713,10 +1028,11 @@ fn format_int(number: i64, spec: &Spec, type_name: &str) -> Result<String, Forma
         'X' => format!("{magnitude:X}"),
         _ => magnitude.to_string(),
     };
-    let body = if spec.grouping {
-        group_int(&body, ',')
-    } else {
-        body
+    let body = match spec.grouping {
+        Grouping::None => body,
+        Grouping::Comma => group_int(&body, ','),
+        // PEP 515 groups binary/octal/hex every four digits.
+        Grouping::Underscore => group_digits(&body, '_', if ty == 'd' { 3 } else { 4 }),
     };
     let base_prefix = match ty {
         'b' if spec.alternate => "0b",
@@ -743,6 +1059,7 @@ fn format_int(number: i64, spec: &Spec, type_name: &str) -> Result<String, Forma
 /// fall back to the float path when the value fits an `f64`.
 fn format_bigint(number: &num_bigint::BigInt, spec: &Spec) -> Result<String, FormatError> {
     let ty = spec.ty.unwrap_or('d');
+    validate_grouping(spec, ty)?;
     if matches!(ty, 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') {
         let Some(as_float) = value::bigint_to_f64(number) else {
             return Err(FormatError::value_error(
@@ -752,7 +1069,7 @@ fn format_bigint(number: &num_bigint::BigInt, spec: &Spec) -> Result<String, For
         return format_float_value(as_float, spec);
     }
     if ty == 'c' {
-        if spec.sign.is_some() || spec.grouping || spec.precision.is_some() {
+        if spec.sign.is_some() || spec.precision.is_some() {
             return Err(FormatError::value_error(
                 "invalid format specifier for character format",
             ));
@@ -777,11 +1094,6 @@ fn format_bigint(number: &num_bigint::BigInt, spec: &Spec) -> Result<String, For
             "Precision not allowed in integer format specifier",
         ));
     }
-    if spec.grouping && ty != 'd' {
-        return Err(FormatError::value_error(format!(
-            "Cannot specify ',' with '{ty}'."
-        )));
-    }
     let negative = number.sign() == num_bigint::Sign::Minus;
     let radix = match ty {
         'b' => 2,
@@ -793,10 +1105,10 @@ fn format_bigint(number: &num_bigint::BigInt, spec: &Spec) -> Result<String, For
     if ty == 'X' {
         body.make_ascii_uppercase();
     }
-    let body = if spec.grouping {
-        group_int(&body, ',')
-    } else {
-        body
+    let body = match spec.grouping {
+        Grouping::None => body,
+        Grouping::Comma => group_int(&body, ','),
+        Grouping::Underscore => group_digits(&body, '_', if ty == 'd' { 3 } else { 4 }),
     };
     let base_prefix = match ty {
         'b' if spec.alternate => "0b",
@@ -820,6 +1132,7 @@ fn format_bigint(number: &num_bigint::BigInt, spec: &Spec) -> Result<String, For
 
 fn format_float_value(number: f64, spec: &Spec) -> Result<String, FormatError> {
     let ty = spec.ty.unwrap_or('\0');
+    validate_grouping(spec, ty)?;
     if !matches!(ty, '\0' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') {
         return Err(unknown_code(ty, "float"));
     }
@@ -868,10 +1181,10 @@ fn format_float_value(number: f64, spec: &Spec) -> Result<String, FormatError> {
             },
         }
     };
-    let body = if spec.grouping {
-        group_number(&body, ',')
-    } else {
-        body
+    let body = match spec.grouping {
+        Grouping::None => body,
+        Grouping::Comma => group_number(&body, ','),
+        Grouping::Underscore => group_number(&body, '_'),
     };
     let sign = if negative {
         "-"
@@ -1007,13 +1320,18 @@ fn pad(
 
 /// Inserts `separator` every three digits from the right.
 fn group_int(digits: &str, separator: char) -> String {
-    if !digits.chars().all(|c| c.is_ascii_digit()) {
+    group_digits(digits, separator, 3)
+}
+
+/// Inserts `separator` every `width` digits from the right.
+fn group_digits(digits: &str, separator: char, width: usize) -> String {
+    if width == 0 || !digits.chars().all(|c| c.is_ascii_digit()) {
         return digits.to_string();
     }
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    let offset = digits.len() % 3;
+    let mut out = String::with_capacity(digits.len() + digits.len() / width);
+    let offset = digits.len() % width;
     for (index, byte) in digits.bytes().enumerate() {
-        if index > 0 && (index + 3 - offset).is_multiple_of(3) {
+        if index > 0 && (index + width - offset).is_multiple_of(width) {
             out.push(separator);
         }
         out.push(byte as char);

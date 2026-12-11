@@ -879,13 +879,17 @@ fn float_divmod(dividend: f64, divisor: f64) -> i64 {
 /// `callable(v)`: whether `v` can be called like a function.
 ///
 /// This mirrors the values [`call`] accepts: functions (including builtins,
-/// native module functions, getters and partials), classes and extension
-/// functions.
+/// native module functions, getters and partials), classes, extension
+/// functions, and class instances whose class defines `__call__` (special
+/// methods are resolved on the type, never on the instance dictionary).
 pub(crate) fn callable(v: i64) -> i64 {
+    let instance_callable = value::as_instance(v)
+        .is_some_and(|instance| value::class_lookup(instance.class, "__call__").is_some());
     value::bool_value(
         value::as_function(v).is_some()
             || value::as_class(v).is_some()
             || value::as_ext_function(v).is_some()
+            || instance_callable
             || modules::extension::ext_object_is_callable(v),
     )
 }
@@ -2139,7 +2143,18 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
                 };
                 crate::heap::release_roots(roots);
                 return match created {
-                    Some(fiber) => fiber,
+                    Some(fiber) => {
+                        if func.flags & value::FUNCTION_FLAG_GENERATOR != 0
+                            && func.flags & value::FUNCTION_FLAG_ASYNC == 0
+                            && crate::fiber::function_is_coroutine_marked(function)
+                        {
+                            // `@types.coroutine` marks the function; the
+                            // fiber must carry CPython's
+                            // `CO_ITERABLE_COROUTINE` so `await` accepts it.
+                            crate::fiber::mark_iterable_coroutine(fiber);
+                        }
+                        fiber
+                    }
                     None => exc::raise_with_message(
                         RUNTIME_ERROR,
                         "cannot allocate a generator/coroutine stack",
@@ -2473,6 +2488,24 @@ fn call_with_keywords(target: i64, args: Vec<i64>, keywords: &[(String, i64)]) -
                 *receiver,
                 method.as_ptr(),
                 method.len(),
+                args.len(),
+                args.as_ptr(),
+                keywords.len(),
+                pairs.as_ptr(),
+            );
+        }
+        if matches!(&func.body, FunctionBody::Builtin(_)) {
+            // Builtin bodies have runtime keyword parameters (`print(file=...)`,
+            // `__import__(fromlist=...)`, ...); the shared binder knows which
+            // names they accept. Previously this path rejected every keyword,
+            // so `print(..., sep=...)` failed inside `exec`/doctest code.
+            let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
+            for (name, value) in keywords {
+                pairs.push(value::str_alloc(name.clone()));
+                pairs.push(*value);
+            }
+            return call_kw(
+                target,
                 args.len(),
                 args.as_ptr(),
                 keywords.len(),
@@ -4082,7 +4115,17 @@ pub(crate) fn call_kw(
             };
             crate::heap::release_roots(roots);
             return match created {
-                Some(fiber) => fiber,
+                Some(fiber) => {
+                    if func.flags & value::FUNCTION_FLAG_GENERATOR != 0
+                        && func.flags & value::FUNCTION_FLAG_ASYNC == 0
+                        && crate::fiber::function_is_coroutine_marked(function)
+                    {
+                        // Copy `@types.coroutine`'s marker onto the fiber:
+                        // `await` accepts only generator-based coroutines.
+                        crate::fiber::mark_iterable_coroutine(fiber);
+                    }
+                    fiber
+                }
                 None => exc::raise_with_message(
                     RUNTIME_ERROR,
                     "cannot allocate a generator/coroutine stack",
@@ -7193,6 +7236,14 @@ fn getattr_builtin(object: i64, name: i64) -> i64 {
             ),
         );
     };
+    // Fiber protocol methods (`gen.close`, `coro.throw`, `agen.asend`, ...)
+    // are native method descriptors in CPython, so they must be visible to
+    // `getattr`/`hasattr` even though the direct `receiver.method()` form is
+    // dispatched by the call path. Data attributes (`gi_frame`, ...) are
+    // resolved by the regular lookup below.
+    if let Some(attribute) = crate::fiber::protocol_attr(object, name) {
+        return attribute;
+    }
     // `methods::getattr` dispatches module values (including compiled
     // extensions), the exception attribute surface (`args`, `__cause__`, ...)
     // and every other receiver through a single lookup path.
@@ -7318,7 +7369,13 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         },
         Builtin::Hasattr => match args {
             [object, name] => match value::as_str(*name) {
-                Some(name) => methods::hasattr(*object, name.as_ptr(), name.len()),
+                Some(name) => {
+                    if crate::fiber::has_protocol_attr(*object, name) {
+                        value::TRUE
+                    } else {
+                        methods::hasattr(*object, name.as_ptr(), name.len())
+                    }
+                }
                 None => exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
@@ -12898,6 +12955,29 @@ mod tests {
         assert_eq!(builtin_call(Builtin::Callable, &[function]), value::TRUE);
         let class = value::class_new("Thing".to_string(), NONE, Vec::new());
         assert_eq!(builtin_call(Builtin::Callable, &[class]), value::TRUE);
+
+        // An instance is callable exactly when its class defines `__call__`
+        // (the special method is looked up on the type, never on the
+        // instance dictionary).
+        let callable_class = value::class_new_full(
+            "Callable".to_string(),
+            NONE,
+            vec![(
+                "__call__".to_string(),
+                value::function_new(sink_write as *const () as usize, 2, "__call__".to_string()),
+                MethodKind::Normal,
+            )],
+            Vec::new(),
+        );
+        assert_eq!(
+            builtin_call(Builtin::Callable, &[value::instance_new(callable_class)]),
+            value::TRUE
+        );
+        let plain_class = value::class_new("Plain".to_string(), NONE, Vec::new());
+        assert_eq!(
+            builtin_call(Builtin::Callable, &[value::instance_new(plain_class)]),
+            value::FALSE
+        );
 
         for value in [int(1), string("text"), NONE, value::list_new(Vec::new())] {
             assert_eq!(builtin_call(Builtin::Callable, &[value]), value::FALSE);

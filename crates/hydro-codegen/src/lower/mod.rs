@@ -950,6 +950,7 @@ pub(crate) fn lower_program<M: Module>(
         )?;
     }
 
+    let definition_lines = function_definition_lines(program);
     for index in body_order(program, options) {
         let function = &program.functions[index];
         lower_function(
@@ -957,6 +958,10 @@ pub(crate) fn lower_program<M: Module>(
             program,
             function,
             index as FunctionId,
+            definition_lines
+                .get(&(index as FunctionId))
+                .copied()
+                .unwrap_or(0),
             &symbols,
             &wrappers,
             &full_wrappers,
@@ -997,12 +1002,86 @@ fn body_order(program: &Program, options: &CodegenOptions) -> Vec<usize> {
     order
 }
 
+/// Source line of the statement that creates each function value.
+///
+/// The runtime records a function object's `__code__.co_firstlineno` from the
+/// source line published when `hydro_function_new` runs, which for a `def` or
+/// `lambda` is its definition line: the line of the [`StmtKind::Closure`] that
+/// builds the closure value, or of the [`StmtKind::ClassDef`] whose method
+/// table builds a method's value. A frame reports the same line as its code's
+/// `co_firstlineno` (`sys.setprofile` identities compare exactly that), not the
+/// first line of the lowered body. Functions with no definition statement —
+/// module bodies, deferred-import initializers and synthesized helpers — have
+/// no entry and keep their first statement line.
+fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
+    fn walk(stmts: &[Stmt], lines: &mut HashMap<FunctionId, u32>) {
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::Closure { function, .. } => {
+                    lines.entry(*function).or_insert(stmt.line);
+                }
+                StmtKind::ClassDef { methods, .. } => {
+                    for method in methods {
+                        lines.entry(method.function).or_insert(stmt.line);
+                    }
+                }
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body, lines);
+                    walk(else_body, lines);
+                }
+                StmtKind::While {
+                    body, else_body, ..
+                }
+                | StmtKind::ForRange {
+                    body, else_body, ..
+                }
+                | StmtKind::ForEach {
+                    body, else_body, ..
+                } => {
+                    walk(body, lines);
+                    walk(else_body, lines);
+                }
+                StmtKind::Try {
+                    body,
+                    handlers,
+                    else_body,
+                    finally_body,
+                }
+                | StmtKind::TryStar {
+                    body,
+                    handlers,
+                    else_body,
+                    finally_body,
+                } => {
+                    walk(body, lines);
+                    for handler in handlers {
+                        walk(&handler.body, lines);
+                    }
+                    walk(else_body, lines);
+                    walk(finally_body, lines);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut lines = HashMap::new();
+    for function in &program.functions {
+        walk(&function.body, &mut lines);
+    }
+    lines
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_function<M: Module>(
     module: &mut M,
     program: &Program,
     function: &Function,
     index: FunctionId,
+    first_line: u32,
     symbols: &HashMap<FunctionId, FuncId>,
     wrappers: &HashMap<FunctionId, FuncId>,
     full_wrappers: &HashMap<FunctionId, FuncId>,
@@ -1036,6 +1115,7 @@ fn lower_function<M: Module>(
             program,
             function,
             program.module_of(index),
+            first_line,
             symbols,
             wrappers,
             full_wrappers,
@@ -1068,6 +1148,7 @@ fn lower_function<M: Module>(
             program,
             function,
             program.module_of(index),
+            first_line,
             symbols,
             wrappers,
             full_wrappers,
@@ -2052,6 +2133,9 @@ struct Lower<'a, 'b, M: Module> {
     scratch_budget: usize,
     scratch_next: usize,
     scratch_peak: usize,
+    /// Definition line published as the frame code's `co_firstlineno` (`0`
+    /// when the function has no definition statement in the IR).
+    first_line: u32,
     loops: Vec<LoopTargets>,
     /// Active `finally` blocks, innermost last.
     cleanups: Vec<CleanupId>,
@@ -2076,6 +2160,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         program: &'a Program,
         function: &'a Function,
         module_name: &'a str,
+        first_line: u32,
         symbols: &'a HashMap<FunctionId, FuncId>,
         wrappers: &'a HashMap<FunctionId, FuncId>,
         full_wrappers: &'a HashMap<FunctionId, FuncId>,
@@ -2143,6 +2228,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             scratch_budget: scratch_roots,
             scratch_next: 0,
             scratch_peak: 0,
+            first_line,
             loops: Vec::new(),
             cleanups: Vec::new(),
             cleanup_infos: Vec::new(),
@@ -2946,7 +3032,17 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             flags |= 0x80;
         }
         let flags = self.builder.ins().iconst(types::I32, flags as i64);
-        let first_line = self.body.first().map(|stmt| stmt.line).unwrap_or(0);
+        // CPython reports the `def` line as a frame code's `co_firstlineno`
+        // (`sys.setprofile` identities, traceback frames and
+        // `inspect.getsourcelines` all compare it), not the first body line.
+        // The runtime records exactly that line when the function value is
+        // created, so the frame publishes it too. Functions with no definition
+        // statement in the IR keep their first statement line.
+        let first_line = if self.first_line == 0 {
+            self.body.first().map(|stmt| stmt.line).unwrap_or(0)
+        } else {
+            self.first_line
+        };
         let first_line = self.builder.ins().iconst(types::I32, first_line as i64);
         self.call_void(
             self.runtime.frame_bind,
@@ -5660,48 +5756,96 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .icmp_imm(IntCC::NotEqual, value, FALSE_TAG)
     }
 
+    /// Lower `lhs and rhs` / `lhs or rhs` to the value of the deciding
+    /// operand.
+    ///
+    /// A `BoolOp` nested on the left of another one has its result tested by
+    /// the parent. Lowering it to a value and then calling `hydro_truthy` on
+    /// that value would test an operand the inner chain already tested, so the
+    /// inner tree is instead walked with the parent's continuations as its
+    /// truthiness targets (see [`Self::lower_boolop_test`]). Every operand is
+    /// evaluated and tested at most once, in source order.
     fn lower_boolop(
         &mut self,
         op: BoolOp,
         lhs: &'a Expr,
         rhs: &'a Expr,
     ) -> Result<Value, CodegenError> {
-        let lhs_value = self.lower_expr(lhs)?;
-        let condition = self.truthy_cond(lhs_value)?;
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        // Target for the right operand. It takes a parameter like every other
+        // chain target so a tested operand can jump to it uniformly; the value
+        // is dropped because it is not the result.
         let rhs_block = self.builder.create_block();
-        let after = self.builder.create_block();
-        self.builder.append_block_param(after, types::I64);
+        self.builder.append_block_param(rhs_block, types::I64);
 
-        let lhs_arg = [ir::BlockArg::from(lhs_value)];
-        match op {
-            BoolOp::And => {
-                // `lhs and rhs`: falsy lhs is returned as-is.
-                self.builder
-                    .ins()
-                    .brif(condition, rhs_block, &[], after, &lhs_arg);
-            }
-            BoolOp::Or => {
-                // `lhs or rhs`: truthy lhs is returned as-is.
-                self.builder
-                    .ins()
-                    .brif(condition, after, &lhs_arg, rhs_block, &[]);
-            }
-        }
+        // `and` continues to its right operand when the left one is truthy and
+        // yields the tested value when it is falsy; `or` does the opposite.
+        let (truthy_target, falsy_target) = match op {
+            BoolOp::And => (rhs_block, join),
+            BoolOp::Or => (join, rhs_block),
+        };
+        self.lower_boolop_test(lhs, truthy_target, falsy_target)?;
 
         self.switch_to(rhs_block);
         let rhs_value = self.lower_expr(rhs)?;
         let rhs_arg = [ir::BlockArg::from(rhs_value)];
-        self.builder.ins().jump(after, &rhs_arg);
+        self.builder.ins().jump(join, &rhs_arg);
         self.terminated = true;
 
-        self.switch_to(after);
+        self.switch_to(join);
         self.builder
-            .block_params(after)
+            .block_params(join)
             .first()
             .copied()
             .ok_or_else(|| {
                 CodegenError::new("internal error: BoolOp result block has no parameter")
             })
+    }
+
+    /// Lower `expr` as the left operand of a boolean chain whose truthiness
+    /// selects between `truthy_target` and `falsy_target`.
+    ///
+    /// Both targets take one block parameter: the value of the operand that
+    /// decided the branch, which is the value the enclosing chain yields on
+    /// that branch (a target for an operand that is not the chain's result
+    /// simply ignores it). A nested `BoolOp` is walked recursively so that its
+    /// own short-circuit exits jump directly to the parent's targets instead of
+    /// materialising a value the parent would test a second time. The current
+    /// block is terminated when this returns.
+    fn lower_boolop_test(
+        &mut self,
+        expr: &'a Expr,
+        truthy_target: Block,
+        falsy_target: Block,
+    ) -> Result<(), CodegenError> {
+        let ExprKind::BoolOp { op, lhs, rhs } = &expr.kind else {
+            let value = self.lower_expr(expr)?;
+            let condition = self.truthy_cond(value)?;
+            let value_arg = [ir::BlockArg::from(value)];
+            self.builder.ins().brif(
+                condition,
+                truthy_target,
+                &value_arg,
+                falsy_target,
+                &value_arg,
+            );
+            return Ok(());
+        };
+        // Right operand of this node: reached only when the left one does not
+        // already decide the outcome.
+        let rhs_block = self.builder.create_block();
+        self.builder.append_block_param(rhs_block, types::I64);
+        match op {
+            // `lhs and rhs`: truthy lhs evaluates rhs, falsy lhs is the node's
+            // (falsy) result.
+            BoolOp::And => self.lower_boolop_test(lhs, rhs_block, falsy_target)?,
+            // `lhs or rhs`: falsy lhs evaluates rhs, truthy lhs is the node's
+            // (truthy) result.
+            BoolOp::Or => self.lower_boolop_test(lhs, truthy_target, rhs_block)?,
+        }
+        self.switch_to(rhs_block);
+        self.lower_boolop_test(rhs, truthy_target, falsy_target)
     }
 
     /// Lower `then if test else orelse`.
@@ -11252,6 +11396,92 @@ mod tests {
         assert!(
             runtime_call_sites(&object, "hydro_str_new") > 0,
             "the message must be materialised"
+        );
+    }
+
+    #[test]
+    fn nested_boolean_chains_test_each_operand_once() {
+        // A nested `BoolOp` hands its short-circuit exits to the parent chain
+        // instead of producing a value the parent tests again, so every
+        // evaluated operand is tested at most once and the chain yields that
+        // operand object. The expected counters are the ones CPython 3.14's
+        // `Lib/test/test_compile.py` `TestBooleanExpression` asserts.
+        let program = hydro_frontend::check_source(
+            "\
+class Flag:
+    def __init__(self, value):
+        self.value = value
+        self.tests = 0
+
+    def __bool__(self):
+        self.tests += 1
+        return self.value
+
+# `(a or b) and (c or d)` returns the deciding operand.
+a = Flag(True)
+b = Flag(True)
+c = Flag(True)
+d = Flag(True)
+r = (a or b) and (c or d)
+assert r is c
+assert a.tests == 1 and b.tests == 0 and c.tests == 1 and d.tests == 0
+
+# `a and b or c or d`: a truthy `a` evaluates and tests `b`, which decides.
+a = Flag(True)
+b = Flag(True)
+c = Flag(True)
+d = Flag(True)
+r = a and b or c or d
+assert r is b
+assert a.tests == 1 and b.tests == 1 and c.tests == 0 and d.tests == 0
+
+# A falsy `a` short-circuits the inner `and` and evaluates `c` once.
+a = Flag(False)
+b = Flag(True)
+c = Flag(True)
+d = Flag(True)
+r = a and b or c or d
+assert r is c
+assert a.tests == 1 and b.tests == 0 and c.tests == 1 and d.tests == 0
+
+# `a or b and c or d or e`: `a` and `b` are tested, the falsy `b` decides
+# the `and` without evaluating `c`, and `d` decides the chain.
+a = Flag(False)
+b = Flag(False)
+c = Flag(True)
+d = Flag(True)
+e = Flag(False)
+r = a or b and c or d or e
+assert r is d
+assert a.tests == 1 and b.tests == 1 and c.tests == 0 and d.tests == 1 and e.tests == 0
+
+# Same-operator chains still test each operand at most once.
+a = Flag(True)
+b = Flag(False)
+c = Flag(True)
+r = a and b and c
+assert r is b
+assert a.tests == 1 and b.tests == 1 and c.tests == 0
+
+a = Flag(False)
+b = Flag(True)
+c = Flag(False)
+r = a or b or c
+assert r is b
+assert a.tests == 1 and b.tests == 1 and c.tests == 0
+
+# Plain constants keep evaluating to the operand, not a bool.
+assert (0 and 1) == 0
+assert (0 or 1) == 1
+assert (1 and 2) == 2
+",
+            "boolop_test.py",
+        )
+        .expect("frontend");
+        assert_eq!(
+            crate::run_jit(&program).expect("jit"),
+            0,
+            "a nested boolean chain re-tested an operand or returned a bool"
         );
     }
 

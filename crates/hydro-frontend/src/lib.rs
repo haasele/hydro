@@ -1865,15 +1865,30 @@ impl ModuleLoader {
                             }
                             continue;
                         }
-                        // Inside module-level control flow an absent submodule
-                        // may simply be a branch that does not run here. Record
-                        // the name so the lowerer binds it late instead of
-                        // rejecting the program; `X.member` attribute imports
-                        // from a module that *was* linked never take this path.
+                        // Inside module-level control flow an absent module
+                        // may simply be a branch that does not run here.
+                        // Record the real base module and member so the
+                        // lowerer binds `from base import member` late
+                        // instead of rejecting the program: the runtime
+                        // imports the base (executing it in its own namespace)
+                        // and then reads the attribute. Recording the
+                        // synthetic `base.member` module path instead would
+                        // make the runtime look for an unrelated submodule
+                        // and fail with "`base` is not a package".
+                        //
+                        // The package's own `from . import name` is the
+                        // exception: the lowerer gates that binding on the
+                        // dotted submodule record, so keep it to preserve the
+                        // late-bound (runtime) behavior for a name this
+                        // `__init__.py` may only define conditionally.
                         if conditional
                             && (module_name == current || !self.by_name.contains_key(&module_name))
                         {
-                            scan.record_deferred(&full, Some(alias.name.as_str()));
+                            if module_name == current {
+                                scan.record_deferred(&full, None);
+                            } else {
+                                scan.record_deferred(&module_name, Some(alias.name.as_str()));
+                            }
                         }
                     }
                     if module_name != current
@@ -4197,7 +4212,9 @@ fn lower_modules(
         // their export tables are not computed yet.
         lowerer.set_pending_modules(pending_modules);
         // Modules imported only from nested blocks: the scan recorded them
-        // without loading them, so their names bind to the runtime stub.
+        // without loading them, so their names bind to the runtime stub. An
+        // unresolved `from base import member` records the real base module
+        // (with its member), never a synthetic `base.member` submodule path.
         lowerer.set_deferred_imports(
             unit.deferred
                 .iter()

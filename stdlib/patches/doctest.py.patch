@@ -1,6 +1,20 @@
 --- a/doctest.py
 +++ b/doctest.py
-@@ -607,6 +607,100 @@
+@@ -265,8 +265,11 @@
+     Add the given number of space characters to the beginning of
+     every non-blank line in `s`, and return the result.
+     """
+-    # This regexp matches the start of non-blank lines:
+-    return re.sub('(?m)^(?!$)', indent*' ', s)
++    # Upstream spells this as ``re.sub('(?m)^(?!$)', indent*' ', s)``; this
++    # regex engine does not implement look-around, and dropping ``(?!$)``
++    # would indent blank lines too, so split and indent explicitly.
++    return '\n'.join((indent*' ' + line) if line else line
++                     for line in s.split('\n'))
+ 
+ def _exception_traceback(exc_info):
+     """
+@@ -607,6 +610,100 @@
  ## 3. DocTestParser
  ######################################################################
  
@@ -101,7 +115,7 @@
  class DocTestParser:
      """
      A class used to parse strings containing doctest examples.
-@@ -672,7 +766,7 @@
+@@ -672,7 +769,7 @@
          output = []
          charno, lineno = 0, 0
          # Find all doctest examples in the string:
@@ -110,3 +124,28 @@
              # Add the pre-example text to `output`.
              output.append(string[charno:m.start()])
              # Update lineno (lines before this example)
+@@ -801,8 +898,10 @@
+         return options
+ 
+     # This regular expression finds the indentation of every non-blank
+-    # line in a string.
+-    _INDENT_RE = re.compile(r'^([ ]*)(?=\S)', re.MULTILINE)
++    # line in a string.  Upstream ends the pattern with ``(?=\S)``; this
++    # regex engine has no look-around, so the non-space character itself is
++    # matched and ignored (only group 1 is used).
++    _INDENT_RE = re.compile(r'^([ ]*)\S', re.MULTILINE)
+ 
+     def _min_indent(self, s):
+         "Return the minimum indentation of any non-blank line in `s`"
+@@ -1799,7 +1898,10 @@
+         # If <BLANKLINE>s are being used, then replace blank lines
+         # with <BLANKLINE> in the actual output string.
+         if not (optionflags & DONT_ACCEPT_BLANKLINE):
+-            got = re.sub('(?m)^[ ]*(?=\n)', BLANKLINE_MARKER, got)
++            # Mark blank lines in the actual output for display.  Upstream
++            # spells this as ``^[ ]*(?=\n)``; this regex engine does not
++            # implement look-around, so consume the newline and put it back.
++            got = re.sub(r'(?m)^[ ]*$\n', BLANKLINE_MARKER + '\n', got)
+ 
+         # Check if we should use diff.
+         if self._do_a_fancy_diff(want, got, optionflags):

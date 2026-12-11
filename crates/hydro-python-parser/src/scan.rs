@@ -16,7 +16,8 @@
 
 use crate::lexer::{LexicalError, LexicalErrorType};
 use crate::string::FStringErrorType;
-use crate::text_size::TextSize;
+use crate::template::TemplateErrorType;
+use crate::text_size::{TextLen, TextSize};
 use crate::token::StringKind;
 
 /// Maximum nesting depth for *string literals inside replacement fields*.
@@ -54,6 +55,10 @@ struct Frame {
     /// The `()[]{}` delimiters currently open in the expression part, so an
     /// unterminated literal can name the delimiter that was never closed.
     brackets: Vec<char>,
+    /// Byte offset in the scanner's output just past the `{` that opened this
+    /// field. Used to inspect the field's raw text when the enclosing literal
+    /// ends while the field is still open.
+    content_start: usize,
 }
 
 /// Describe the innermost replacement field being scanned, for EOF errors.
@@ -83,8 +88,10 @@ fn scan_eof_error(
     prefix: char,
     frames: &[Frame],
     pos: TextSize,
+    literal_start: TextSize,
 ) -> LexicalError {
     let (unclosed_field, in_format_spec, innermost_bracket) = frame_eof_state(frames);
+    let mut location = pos;
     let error = match kind {
         ScanErrorKind::Lexer => {
             if interpolating && in_format_spec && prefix == 't' {
@@ -97,6 +104,16 @@ fn scan_eof_error(
                     Some(open) => format!("'{open}' was never closed"),
                     None => "'{' was never closed".to_owned(),
                 })
+            } else if interpolating && triple {
+                // A triple-quoted f/t-string reaching end of input is
+                // incomplete input; CPython reports it at the literal's own
+                // line rather than at the end of the file.
+                location = literal_start;
+                if prefix == 't' {
+                    LexicalErrorType::TemplateError(TemplateErrorType::UnterminatedTripleQuoted)
+                } else {
+                    LexicalErrorType::FStringError(FStringErrorType::UnterminatedTripleQuotedString)
+                }
             } else if interpolating {
                 LexicalErrorType::OtherError(unterminated_message(prefix, triple))
             } else if triple {
@@ -113,10 +130,7 @@ fn scan_eof_error(
             })
         }
     };
-    LexicalError {
-        error,
-        location: pos,
-    }
+    LexicalError { error, location }
 }
 
 /// Report a newline in a single-quoted literal. F/t-string literal text uses
@@ -198,7 +212,10 @@ fn is_unterminated_string_error(error: &LexicalErrorType) -> bool {
         LexicalErrorType::OtherError(msg) => {
             msg.starts_with("unterminated ") || msg.starts_with("EOL while")
         }
-        LexicalErrorType::FStringError(FStringErrorType::UnterminatedString) => true,
+        LexicalErrorType::FStringError(
+            FStringErrorType::UnterminatedString | FStringErrorType::UnterminatedTripleQuotedString,
+        ) => true,
+        LexicalErrorType::TemplateError(TemplateErrorType::UnterminatedTripleQuoted) => true,
         _ => false,
     }
 }
@@ -215,6 +232,136 @@ fn depth_error(kind: ScanErrorKind, prefix: char, pos: TextSize) -> LexicalError
             error: LexicalErrorType::FStringError(FStringErrorType::ExpressionNestedTooDeeply),
             location: pos,
         },
+    }
+}
+
+/// Index just past the string literal that starts at `index` in a scanned
+/// replacement-field body, or the end of the body for an unterminated one.
+fn skip_field_string(chars: &[char], mut index: usize) -> usize {
+    let quote = chars[index];
+    let triple = chars.get(index + 1) == Some(&quote) && chars.get(index + 2) == Some(&quote);
+    index += if triple { 3 } else { 1 };
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            index = (index + 2).min(chars.len());
+            continue;
+        }
+        if ch == quote {
+            if triple {
+                if chars.get(index + 1) == Some(&quote) && chars.get(index + 2) == Some(&quote) {
+                    return index + 3;
+                }
+            } else {
+                return index + 1;
+            }
+        }
+        index += 1;
+    }
+    index
+}
+
+/// Index just past the comment that starts at `index` (at most to the end).
+fn skip_field_comment(chars: &[char], mut index: usize) -> usize {
+    while index < chars.len() {
+        let ch = chars[index];
+        index += 1;
+        if ch == '\n' {
+            break;
+        }
+    }
+    index
+}
+
+/// Whether the last non-space character before `index` is an operator, which
+/// makes a following `=` part of the expression (`a != b`, `x >= y`) rather
+/// than a debug marker.
+fn operator_before(chars: &[char], mut index: usize) -> bool {
+    while index > 0 {
+        index -= 1;
+        match chars[index] {
+            ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' => continue,
+            ch => {
+                return matches!(
+                    ch,
+                    '+' | '-'
+                        | '*'
+                        | '/'
+                        | '%'
+                        | '@'
+                        | '&'
+                        | '|'
+                        | '^'
+                        | '~'
+                        | '<'
+                        | '>'
+                        | '='
+                        | '!'
+                )
+            }
+        }
+    }
+    false
+}
+
+/// Whether the raw text of a template replacement field needs the field-syntax
+/// validator in `template.rs` to choose CPython's diagnostic when the enclosing
+/// literal ends before its closing `}`.
+///
+/// A field that ends at the literal boundary needs a context-specific template
+/// message only when its text carries a stray top-level `;` or junk after a
+/// debug `=`. Everything else (an expression, an optional debug marker and
+/// trailing whitespace, or an unfinished conversion) is complete enough that
+/// CPython asks only for the closing `}`.
+fn template_field_needs_validator(field: &str) -> bool {
+    let chars: Vec<char> = field.chars().collect();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '\'' | '"' => index = skip_field_string(&chars, index),
+            '#' => index = skip_field_comment(&chars, index),
+            '(' | '[' | '{' => {
+                depth += 1;
+                index += 1;
+            }
+            ')' | ']' | '}' if depth > 0 => {
+                depth -= 1;
+                index += 1;
+            }
+            ';' if depth == 0 => return true,
+            '=' if depth == 0
+                && chars.get(index + 1) != Some(&'=')
+                && !operator_before(&chars, index) =>
+            {
+                // A debug marker may be followed by whitespace, line
+                // continuations and comments; any other text is a template
+                // field-syntax error.
+                index += 1;
+                while index < chars.len() {
+                    match chars[index] {
+                        ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' => index += 1,
+                        '\\' => index = (index + 2).min(chars.len()),
+                        '#' => index = skip_field_comment(&chars, index),
+                        _ => return true,
+                    }
+                }
+                return false;
+            }
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+/// CPython's diagnostic when a template literal ends at its closing quote while
+/// a complete replacement field is still waiting for its `}`.
+fn template_rbrace_error(pos: TextSize) -> LexicalError {
+    LexicalError {
+        error: LexicalErrorType::TemplateError(TemplateErrorType::Message(
+            "expecting '}'".to_owned(),
+        )),
+        location: pos,
     }
 }
 
@@ -251,8 +398,20 @@ pub(crate) fn scan_literal_body<C: CharCursor>(
     triple: bool,
     kind: ScanErrorKind,
     prefix: char,
+    literal_start: TextSize,
 ) -> Result<(), LexicalError> {
-    scan_body(cursor, out, quote, triple, true, kind, false, 0, prefix)
+    scan_body(
+        cursor,
+        out,
+        quote,
+        triple,
+        true,
+        kind,
+        false,
+        0,
+        prefix,
+        literal_start,
+    )
 }
 
 /// Scan a string literal which starts *after* its opening quote.
@@ -278,6 +437,7 @@ pub(crate) fn scan_quoted_string<C: CharCursor>(
     if depth > MAX_NESTED_STRINGS {
         return Err(depth_error(kind, prefix, cursor.position()));
     }
+    let literal_start = cursor.position() - TextSize::from(u32::from(quote.text_len()));
     let triple = cursor.peek_at(0) == Some(quote) && cursor.peek_at(1) == Some(quote);
     if triple {
         out.push(cursor.advance().expect("peeked quote"));
@@ -293,6 +453,7 @@ pub(crate) fn scan_quoted_string<C: CharCursor>(
         true,
         depth,
         prefix,
+        literal_start,
     )
 }
 
@@ -307,6 +468,7 @@ fn scan_body<C: CharCursor>(
     include_closing_quote: bool,
     depth: u32,
     prefix: char,
+    literal_start: TextSize,
 ) -> Result<(), LexicalError> {
     let mut frames: Vec<Frame> = Vec::new();
     loop {
@@ -320,6 +482,7 @@ fn scan_body<C: CharCursor>(
                     prefix,
                     &frames,
                     cursor.position(),
+                    literal_start,
                 ))
             }
         };
@@ -382,6 +545,7 @@ fn scan_body<C: CharCursor>(
                                 prefix,
                                 &frames,
                                 cursor.position(),
+                                literal_start,
                             ))
                         }
                     }
@@ -391,7 +555,10 @@ fn scan_body<C: CharCursor>(
                     if cursor.peek_at(0) == Some('{') {
                         out.push(cursor.advance().expect("peeked char"));
                     } else {
-                        frames.push(Frame::default());
+                        frames.push(Frame {
+                            content_start: out.len(),
+                            ..Frame::default()
+                        });
                     }
                 }
                 '}' if interpolating => {
@@ -474,6 +641,18 @@ fn scan_body<C: CharCursor>(
                         // nested literal and let the string parser diagnose the
                         // still-open replacement field.
                         if cursor.peek_at(0).is_none() {
+                            if prefix == 't' {
+                                // The template validator defers an
+                                // unterminated field to the scanner; report the
+                                // CPython `t-string:` diagnostic here instead
+                                // of letting the f-string parser name it.
+                                if let Some(frame) = frames.last() {
+                                    let field = &out[frame.content_start..nested_start];
+                                    if !template_field_needs_validator(field) {
+                                        return Err(template_rbrace_error(err.location));
+                                    }
+                                }
+                            }
                             out.truncate(nested_start);
                             return Ok(());
                         }
@@ -493,6 +672,7 @@ fn scan_body<C: CharCursor>(
                         prefix,
                         &frames,
                         cursor.position(),
+                        literal_start,
                     ));
                 }
             }
@@ -516,6 +696,7 @@ fn scan_body<C: CharCursor>(
                                 prefix,
                                 &frames,
                                 cursor.position(),
+                                literal_start,
                             ))
                         }
                     }

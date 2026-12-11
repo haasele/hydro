@@ -7042,6 +7042,16 @@ pub(crate) fn parser_attr(obj: i64, attr: &str) -> Option<i64> {
     }
 }
 
+/// Extra names `vars(argparse)` lists beyond the central spec.
+///
+/// `ONE_OR_MORE`, `OPTIONAL` and `ZERO_OR_MORE` are documented `nargs`
+/// sentinels exported by `argparse.__all__` but absent from the spec's
+/// constant table, so without this hook `vars(argparse)` and `__all__`
+/// disagree (`test_argparse.TestImportStar`).
+fn names() -> &'static [&'static str] {
+    &["ONE_OR_MORE", "OPTIONAL", "ZERO_OR_MORE"]
+}
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
@@ -7049,6 +7059,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw: Some(call_kw),
     constant: Some(constant_marker),
     getattr: Some(attribute),
+    names: Some(names),
     ..ModuleDef::EMPTY
 };
 

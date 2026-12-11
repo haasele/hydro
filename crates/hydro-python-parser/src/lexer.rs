@@ -36,10 +36,65 @@ use crate::{
     Mode,
 };
 use log::trace;
-use num_traits::{Num, Zero};
+use num_traits::Num;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::{char, cmp::Ordering, ops::Index, slice::SliceIndex, str::FromStr};
 use unic_emoji_char::is_emoji_presentation;
 use unic_ucd_ident::{is_xid_continue, is_xid_start};
+
+/// Process-wide `sys.set_int_max_str_digits` limit for decimal integer
+/// literals. `0` disables the limit (CPython's spelling for "unlimited").
+static INT_MAX_STR_DIGITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets the digit limit applied to decimal integer literals at compile time,
+/// mirroring `sys.set_int_max_str_digits` (`0` disables it).
+pub fn set_int_max_str_digits(limit: usize) {
+    INT_MAX_STR_DIGITS.store(limit, AtomicOrdering::Release);
+}
+
+/// The current decimal integer literal digit limit; `0` means unlimited.
+pub fn int_max_str_digits() -> usize {
+    INT_MAX_STR_DIGITS.load(AtomicOrdering::Acquire)
+}
+
+/// CPython's `Py_UNICODE_ISPRINTABLE`, used to choose between
+/// `invalid character 'x' (U+XXXX)` and `invalid non-printable character`.
+fn is_printable(c: char) -> bool {
+    if c.is_control() {
+        return false;
+    }
+    // Unicode space separators other than U+0020, line/paragraph separators
+    // and the format (Cf) characters Python's tokenizer rejects even though
+    // they are assigned.
+    if matches!(
+        c,
+        '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    ) {
+        return false;
+    }
+    // Unassigned code points and private-use characters have no Unicode name;
+    // CPython reports both as non-printable.
+    if !c.is_ascii() && unicode_names2::name(c).is_none() {
+        return false;
+    }
+    true
+}
 
 // Indentations are tracked by a stack of indentation levels. IndentationLevel keeps
 // track of the number of tabs and spaces at the current level.
@@ -161,10 +216,30 @@ where
     }
 }
 
+/// A warning CPython's tokenizer emits while lexing but that does not stop
+/// tokenization, such as an integer literal immediately followed by a keyword
+/// (`1and x`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LexicalWarning {
+    /// Location of the character that terminates the literal.
+    pub location: TextSize,
+    /// CPython's warning text, e.g. `invalid decimal literal`.
+    pub message: String,
+}
+
+/// CPython's tokenizer nesting limit (`MAXLEVEL` in `Parser/lexer/state.h`).
+const MAX_NESTING: usize = 200;
+
+/// Deepest supported bracket nesting. CPython rejects input deeper than this
+/// with `too many nested parentheses`.
+pub const MAX_BRACKET_NESTING: usize = MAX_NESTING;
+
 /// A lexer for Python source code.
 pub struct Lexer<T: Iterator<Item = char>> {
-    // Contains the source code to be lexed.
-    window: CharWindow<T, 3>,
+    // Contains the source code to be lexed. The window is wider than the
+    // maximum token look-ahead so numeric suffixes can be classified without
+    // consuming them (`0x1for`, `1and`).
+    window: CharWindow<T, 8>,
     // Are we at the beginning of a line?
     at_begin_of_line: bool,
     // Amount of parenthesis.
@@ -179,6 +254,11 @@ pub struct Lexer<T: Iterator<Item = char>> {
     last_string: Option<StringKind>,
     // The current location.
     location: TextSize,
+    // Location of the first null byte in the source, reported as a lexical
+    // error before any token is produced.
+    null_byte: Option<TextSize>,
+    // Warnings produced while lexing (`invalid decimal literal`).
+    warnings: Vec<LexicalWarning>,
 }
 
 // generated in build.rs, in gen_phf()
@@ -217,7 +297,20 @@ pub fn lex_starts_at(
     mode: Mode,
     start_offset: TextSize,
 ) -> SoftKeywordTransformer<Lexer<std::str::Chars<'_>>> {
-    SoftKeywordTransformer::new(Lexer::new(source.chars(), start_offset), mode)
+    let mut lexer = Lexer::new(source.chars(), start_offset);
+    lexer.reject_null_bytes(source);
+    SoftKeywordTransformer::new(lexer, mode)
+}
+
+/// The [`LexicalWarning`]s CPython's tokenizer emits for `source`, in source
+/// order. Numeric literals that run straight into a keyword (`1and x`) are
+/// valid but deprecated; the compiler reports them as `SyntaxWarning`s (or
+/// raises when a warning filter escalates them).
+pub fn lexical_warnings(source: &str) -> Vec<LexicalWarning> {
+    let mut lexer = Lexer::new(source.chars(), TextSize::default());
+    lexer.reject_null_bytes(source);
+    while lexer.next().is_some() {}
+    lexer.warnings().to_vec()
 }
 
 /// One part of a string-literal prefix.
@@ -312,12 +405,14 @@ where
             pending: Vec::with_capacity(5),
             location: start,
             last_string: None,
+            null_byte: None,
+            warnings: Vec::new(),
             window: CharWindow::new(input),
         };
         // Fill the window.
-        lxr.window.slide();
-        lxr.window.slide();
-        lxr.window.slide();
+        for _ in 0..8 {
+            lxr.window.slide();
+        }
         // TODO: Handle possible mismatch between BOM and explicit encoding declaration.
         // spell-checker:ignore feff
         if let Some('\u{feff}') = lxr.window[0] {
@@ -325,6 +420,21 @@ where
             lxr.location += '\u{feff}'.text_len();
         }
         lxr
+    }
+
+    /// Records the first null byte of `source` so it is reported before any
+    /// token is produced, matching CPython's rejection of source containing
+    /// null bytes (even inside comments and string literals).
+    pub fn reject_null_bytes(&mut self, source: &str) {
+        if let Some(index) = source.find('\0') {
+            self.null_byte = Some(TextSize::from(index as u32));
+        }
+    }
+
+    /// Warnings produced by this lexer so far. CPython's compiler turns these
+    /// into `SyntaxWarning`s (or errors when a filter escalates them).
+    pub fn warnings(&self) -> &[LexicalWarning] {
+        &self.warnings
     }
 
     /// Lex an identifier. Also used for keywords and string/bytes literals with a prefix.
@@ -397,14 +507,137 @@ where
     }
 
     /// Lex a hex/octal/decimal/binary number without a decimal point.
+    ///
+    /// Mirrors CPython's tokenizer: a digit that is invalid for the radix is
+    /// reported as `invalid digit 'x' in <kind> literal`, a missing digit after
+    /// the prefix or after a trailing underscore as `invalid <kind> literal`,
+    /// and an identifier character directly after a complete literal either
+    /// warns (keywords that can follow a literal) or fails with the same
+    /// message.
     fn lex_number_radix(&mut self, start_pos: TextSize, radix: u32) -> LexResult {
-        let value_text = self.radix_run(radix);
+        let kind = match radix {
+            16 => "hexadecimal",
+            8 => "octal",
+            2 => "binary",
+            other => unreachable!("unsupported radix {other}"),
+        };
+        let mut value_text = String::new();
+        loop {
+            if self.window[0] == Some('_') {
+                self.next_char();
+            }
+            match self.window[0] {
+                Some(c) if Lexer::<T>::is_digit_of_radix(Some(c), radix) => {}
+                Some(c) if c.is_ascii_digit() => {
+                    return Err(self.invalid_radix_digit(c, kind));
+                }
+                _ => {
+                    return Err(LexicalError {
+                        error: LexicalErrorType::OtherError(format!("invalid {kind} literal")),
+                        location: self.get_pos(),
+                    })
+                }
+            }
+            while let Some(c) = self.take_number(radix) {
+                value_text.push(c);
+            }
+            if self.window[0] != Some('_') {
+                break;
+            }
+        }
+        // CPython re-checks a decimal digit that stopped an octal/binary run.
+        if radix != 16 {
+            if let Some(c) = self.window[0] {
+                if c.is_ascii_digit() {
+                    return Err(self.invalid_radix_digit(c, kind));
+                }
+            }
+        }
         let end_pos = self.get_pos();
-        let value = BigInt::from_str_radix(&value_text, radix).map_err(|e| LexicalError {
-            error: LexicalErrorType::OtherError(format!("{e:?}")),
+        self.verify_end_of_number(kind)?;
+        let value = BigInt::from_str_radix(&value_text, radix).map_err(|_| LexicalError {
+            error: LexicalErrorType::OtherError(format!("invalid {kind} literal")),
             location: start_pos,
         })?;
         Ok((Tok::Int { value }, TextRange::new(start_pos, end_pos)))
+    }
+
+    fn invalid_radix_digit(&self, digit: char, kind: &'static str) -> LexicalError {
+        LexicalError {
+            error: LexicalErrorType::OtherError(format!(
+                "invalid digit '{digit}' in {kind} literal"
+            )),
+            location: self.get_pos(),
+        }
+    }
+
+    /// CPython's `verify_end_of_number`: an identifier character directly
+    /// after a numeric literal is an error unless it begins one of the
+    /// keywords that can legally follow a literal, in which case it is a
+    /// deprecation warning.
+    fn verify_end_of_number(&mut self, kind: &'static str) -> Result<(), LexicalError> {
+        let Some(c) = self.window[0] else {
+            return Ok(());
+        };
+        if !(c.is_ascii() && (c == '_' || c.is_ascii_alphanumeric())) {
+            return Ok(());
+        }
+        let keyword = match c {
+            'a' => self.window[1] == Some('n') && self.window[2] == Some('d'),
+            'e' => {
+                self.window[1] == Some('l')
+                    && self.window[2] == Some('s')
+                    && self.window[3] == Some('e')
+            }
+            'f' => self.window[1] == Some('o') && self.window[2] == Some('r'),
+            'i' => matches!(self.window[1], Some('f' | 'n' | 's')),
+            'o' => self.window[1] == Some('r'),
+            'n' => self.window[1] == Some('o') && self.window[2] == Some('t'),
+            _ => false,
+        };
+        if keyword {
+            self.warnings.push(LexicalWarning {
+                location: self.get_pos(),
+                message: format!("invalid {kind} literal"),
+            });
+            Ok(())
+        } else {
+            Err(LexicalError {
+                error: LexicalErrorType::OtherError(format!("invalid {kind} literal")),
+                location: self.get_pos(),
+            })
+        }
+    }
+
+    /// CPython's `PyLong_FromString` digit limit for decimal literals,
+    /// configured through `sys.set_int_max_str_digits` (`0` disables it).
+    fn check_int_literal_digits(
+        &self,
+        value_text: &str,
+        location: TextSize,
+    ) -> Result<(), LexicalError> {
+        let limit = int_max_str_digits();
+        if limit == 0 {
+            return Ok(());
+        }
+        let digits = value_text
+            .trim_start_matches('0')
+            .chars()
+            .filter(|c| *c != '_')
+            .count()
+            .max(1);
+        if digits > limit {
+            return Err(LexicalError {
+                error: LexicalErrorType::OtherError(format!(
+                    "Exceeds the limit ({limit} digits) for integer string conversion: \
+                     value has {digits} digits; use sys.set_int_max_str_digits() to increase \
+                     the limit - Consider hexadecimal for huge integer literals to avoid \
+                     decimal conversion limits."
+                )),
+                location,
+            });
+        }
+        Ok(())
     }
 
     /// Lex a normal number, that is, no octal, hex or binary number.
@@ -418,47 +651,31 @@ where
         if self.window[0] == Some('.') || self.at_exponent() {
             // Take '.':
             if self.window[0] == Some('.') {
-                if self.window[1] == Some('_') {
-                    return Err(LexicalError {
-                        error: LexicalErrorType::OtherError("Invalid Syntax".to_owned()),
-                        location: self.get_pos(),
-                    });
-                }
                 value_text.push(self.next_char().unwrap());
                 value_text.push_str(&self.radix_run(10));
             }
 
             // 1e6 for example:
-            if let Some('e' | 'E') = self.window[0] {
-                if self.window[1] == Some('_') {
-                    return Err(LexicalError {
-                        error: LexicalErrorType::OtherError("Invalid Syntax".to_owned()),
-                        location: self.get_pos(),
-                    });
-                }
+            if self.at_exponent() {
                 value_text.push(self.next_char().unwrap().to_ascii_lowercase());
                 // Optional +/-
                 if matches!(self.window[0], Some('-' | '+')) {
-                    if self.window[1] == Some('_') {
-                        return Err(LexicalError {
-                            error: LexicalErrorType::OtherError("Invalid Syntax".to_owned()),
-                            location: self.get_pos(),
-                        });
-                    }
                     value_text.push(self.next_char().unwrap());
                 }
-
                 value_text.push_str(&self.radix_run(10));
             }
 
-            let value = f64::from_str(&value_text).map_err(|_| LexicalError {
-                error: LexicalErrorType::OtherError("Invalid decimal literal".to_owned()),
-                location: self.get_pos(),
-            })?;
+            let Ok(value) = f64::from_str(&value_text) else {
+                return Err(LexicalError {
+                    error: LexicalErrorType::OtherError("invalid decimal literal".to_owned()),
+                    location: self.get_pos(),
+                });
+            };
 
             // Parse trailing 'j':
             if matches!(self.window[0], Some('j' | 'J')) {
                 self.next_char();
+                self.verify_end_of_number("imaginary")?;
                 let end_pos = self.get_pos();
                 Ok((
                     Tok::Complex {
@@ -468,6 +685,7 @@ where
                     TextRange::new(start_pos, end_pos),
                 ))
             } else {
+                self.verify_end_of_number("decimal")?;
                 let end_pos = self.get_pos();
                 Ok((Tok::Float { value }, TextRange::new(start_pos, end_pos)))
             }
@@ -475,22 +693,32 @@ where
             // Parse trailing 'j':
             if matches!(self.window[0], Some('j' | 'J')) {
                 self.next_char();
+                self.verify_end_of_number("imaginary")?;
                 let end_pos = self.get_pos();
-                let imag = f64::from_str(&value_text).unwrap();
+                let imag = f64::from_str(&value_text).unwrap_or(f64::INFINITY);
                 Ok((
                     Tok::Complex { real: 0.0, imag },
                     TextRange::new(start_pos, end_pos),
                 ))
             } else {
+                self.check_int_literal_digits(&value_text, start_pos)?;
                 let end_pos = self.get_pos();
                 let value = value_text.parse::<BigInt>().unwrap();
-                if start_is_zero && !value.is_zero() {
-                    // leading zeros in decimal integer literals are not permitted
-                    return Err(LexicalError {
-                        error: LexicalErrorType::OtherError("Invalid Token".to_owned()),
-                        location: self.get_pos(),
-                    });
+                if start_is_zero {
+                    let digits = value_text.chars().filter(|c| *c != '_');
+                    if digits.skip(1).any(|c| c != '0') {
+                        // leading zeros in decimal integer literals are not permitted
+                        return Err(LexicalError {
+                            error: LexicalErrorType::OtherError(
+                                "leading zeros in decimal integer literals are not permitted; \
+                                 use an 0o prefix for octal integers"
+                                    .to_owned(),
+                            ),
+                            location: start_pos,
+                        });
+                    }
                 }
+                self.verify_end_of_number("decimal")?;
                 Ok((Tok::Int { value }, TextRange::new(start_pos, end_pos)))
             }
         }
@@ -636,6 +864,7 @@ where
                 triple_quoted,
                 crate::scan::ScanErrorKind::Lexer,
                 prefix,
+                start_pos,
             )?;
         } else {
             loop {
@@ -717,6 +946,17 @@ where
     // This is the main entry point. Call this function to retrieve the next token.
     // This function is used by the iterator implementation.
     fn inner_next(&mut self) -> LexResult {
+        // A null byte anywhere in the source is rejected before tokenization,
+        // as CPython does (its tokenizer checks each physical line, including
+        // comments and string literals).
+        if let Some(location) = self.null_byte.take() {
+            return Err(LexicalError {
+                error: LexicalErrorType::OtherError(
+                    "source code cannot contain null bytes".to_owned(),
+                ),
+                location,
+            });
+        }
         // top loop, keep on processing, until we have something pending.
         while self.pending.is_empty() {
             // Detect indentation levels
@@ -1119,6 +1359,7 @@ where
             '(' => {
                 self.eat_single_char(Tok::Lpar);
                 self.nesting += 1;
+                self.check_nesting()?;
             }
             ')' => {
                 self.eat_single_char(Tok::Rpar);
@@ -1133,6 +1374,7 @@ where
             '[' => {
                 self.eat_single_char(Tok::Lsqb);
                 self.nesting += 1;
+                self.check_nesting()?;
             }
             ']' => {
                 self.eat_single_char(Tok::Rsqb);
@@ -1147,6 +1389,7 @@ where
             '{' => {
                 self.eat_single_char(Tok::Lbrace);
                 self.nesting += 1;
+                self.check_nesting()?;
             }
             '}' => {
                 self.eat_single_char(Tok::Rbrace);
@@ -1312,11 +1555,44 @@ where
                         },
                         TextRange::new(tok_start, tok_end),
                     ));
-                } else {
-                    let c = self.next_char();
+                } else if c == '\0' {
+                    let location = self.get_pos();
+                    self.next_char();
                     return Err(LexicalError {
-                        error: LexicalErrorType::UnrecognizedToken { tok: c.unwrap() },
-                        location: self.get_pos(),
+                        error: LexicalErrorType::OtherError(
+                            "source code cannot contain null bytes".to_owned(),
+                        ),
+                        location,
+                    });
+                } else if !is_printable(c) {
+                    let location = self.get_pos();
+                    self.next_char();
+                    return Err(LexicalError {
+                        error: LexicalErrorType::OtherError(format!(
+                            "invalid non-printable character U+{:04X}",
+                            c as u32
+                        )),
+                        location,
+                    });
+                } else if c.is_ascii() {
+                    // ASCII punctuation the tokenizer does not recognize is an
+                    // error token, which CPython reports as plain invalid
+                    // syntax rather than an "invalid character" diagnostic.
+                    let location = self.get_pos();
+                    self.next_char();
+                    return Err(LexicalError {
+                        error: LexicalErrorType::UnrecognizedToken { tok: c },
+                        location,
+                    });
+                } else {
+                    let location = self.get_pos();
+                    self.next_char();
+                    return Err(LexicalError {
+                        error: LexicalErrorType::OtherError(format!(
+                            "invalid character '{c}' (U+{:04X})",
+                            c as u32
+                        )),
+                        location,
                     });
                 }
             }
@@ -1335,6 +1611,17 @@ where
         });
         let tok_end = self.get_pos();
         self.emit((ty, TextRange::new(tok_start, tok_end)));
+    }
+
+    /// Rejects brackets nested deeper than CPython's tokenizer allows.
+    fn check_nesting(&self) -> Result<(), LexicalError> {
+        if self.nesting > MAX_NESTING {
+            return Err(LexicalError {
+                error: LexicalErrorType::OtherError("too many nested parentheses".to_owned()),
+                location: self.get_pos(),
+            });
+        }
+        Ok(())
     }
 
     // Helper function to go to the next character coming up.
@@ -1418,7 +1705,7 @@ where
 /// [lexer] implementation.
 ///
 /// [lexer]: crate::lexer
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LexicalError {
     /// The type of error that occurred.
     pub error: LexicalErrorType,
@@ -1434,7 +1721,7 @@ impl LexicalError {
 }
 
 /// Represents the different types of errors that can occur during lexing.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum LexicalErrorType {
     // TODO: Can probably be removed, the places it is used seem to be able
     // to use the `UnicodeError` variant instead.
@@ -1518,8 +1805,8 @@ impl std::fmt::Display for LexicalErrorType {
                     "iterable argument unpacking follows keyword argument unpacking"
                 )
             }
-            LexicalErrorType::UnrecognizedToken { tok } => {
-                write!(f, "Got unexpected token {tok}")
+            LexicalErrorType::UnrecognizedToken { .. } => {
+                write!(f, "invalid syntax")
             }
             LexicalErrorType::LineContinuationError => {
                 write!(f, "unexpected character after line continuation character")
