@@ -5059,10 +5059,14 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             return attribute_error(obj, attr);
         }
     }
-    if value::as_socket(obj).is_some() && matches!(attr, "__enter__" | "__exit__") {
+    if value::as_socket(obj).is_some() {
         // Native socket instances are not `KIND_INSTANCE`; synthesize the
-        // bound context-manager methods from the cached socket type.
-        return value::bound_method_new(obj, attr.to_string());
+        // bound method surface (context manager included) from the names the
+        // socket dispatcher serves.
+        if crate::modules::socket::method_name(attr) {
+            return value::bound_method_new(obj, attr.to_string());
+        }
+        return attribute_error(obj, attr);
     }
     // Native locks and events are not `KIND_INSTANCE`, so the attribute
     // surface their `*_method` dispatchers implement must be synthesized here

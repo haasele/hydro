@@ -2061,21 +2061,65 @@ module socket
   const AF_UNIX ty=Int
   const AF_INET ty=Int
   const AF_INET6 ty=Int
+  const AF_ALG ty=Int
+  const AF_CAN ty=Int
+  const AF_RDS ty=Int
+  const AF_TIPC ty=Int
+  const AF_VSOCK ty=Int
   const SOCK_STREAM ty=Int
   const SOCK_DGRAM ty=Int
+  const SOCK_RAW ty=Int
+  const SOCK_RDM ty=Int
+  const SOCK_SEQPACKET ty=Int
   const SOCK_NONBLOCK ty=Int
   const SOCK_CLOEXEC ty=Int
   const SOL_SOCKET ty=Int
+  const SOL_TCP ty=Int
   const SO_REUSEADDR ty=Int
   const SO_REUSEPORT ty=Int
   const SO_ERROR ty=Int
+  const SO_OOBINLINE ty=Int
+  const SO_RCVBUF ty=Int
+  const SO_SNDBUF ty=Int
+  const SO_LINGER ty=Int
+  const SO_ACCEPTCONN ty=Int
+  const SO_BROADCAST ty=Int
+  const SO_DONTROUTE ty=Int
+  const SO_KEEPALIVE ty=Int
+  const SO_TYPE ty=Int
+  const IOCTL_VM_SOCKETS_GET_LOCAL_CID ty=Int
+  const SO_VM_SOCKETS_BUFFER_SIZE ty=Int
+  const SO_VM_SOCKETS_BUFFER_MIN_SIZE ty=Int
+  const SO_VM_SOCKETS_BUFFER_MAX_SIZE ty=Int
+  const VMADDR_CID_ANY ty=Int
+  const VMADDR_CID_HOST ty=Int
+  const VMADDR_CID_LOCAL ty=Int
+  const VMADDR_PORT_ANY ty=Int
+  const VM_SOCKETS_INVALID_VERSION ty=Int
+  const AI_PASSIVE ty=Int
+  const AI_NUMERICHOST ty=Int
+  const AI_NUMERICSERV ty=Int
+  const NI_NUMERICHOST ty=Int
+  const NI_NUMERICSERV ty=Int
   const SCM_RIGHTS ty=Int
   const SCM_CREDENTIALS ty=Int
   const IPPROTO_IP ty=Int
   const IPPROTO_TCP ty=Int
   const IPPROTO_UDP ty=Int
   const IPPROTO_IPV6 ty=Int
+  const IPPROTO_SCTP ty=Int
+  const IPPROTO_UDPLITE ty=Int
   const IPV6_V6ONLY ty=Int
+  const IPV6_HOPLIMIT ty=Int
+  const IPV6_RECVHOPLIMIT ty=Int
+  const IPV6_TCLASS ty=Int
+  const IPV6_RECVTCLASS ty=Int
+  const IPV6_MULTICAST_HOPS ty=Int
+  const IPV6_MULTICAST_LOOP ty=Int
+  const IPV6_MULTICAST_IF ty=Int
+  const IPV6_UNICAST_HOPS ty=Int
+  const IPV6_JOIN_GROUP ty=Int
+  const IPV6_LEAVE_GROUP ty=Int
   const TCP_NODELAY ty=Int
   const TCP_MAXSEG ty=Int
   const TCP_CORK ty=Int
@@ -2103,6 +2147,10 @@ module socket
   const MSG_DONTWAIT ty=Int
   const MSG_WAITALL ty=Int
   const MSG_NOSIGNAL ty=Int
+  const MSG_CTRUNC ty=Int
+  const MSG_EOR ty=Int
+  const MSG_MORE ty=Int
+  const MSG_TRUNC ty=Int
   const SocketType ty=Any
   const has_ipv6 ty=Bool
   const _GLOBAL_DEFAULT_TIMEOUT ty=Any
@@ -2137,21 +2185,65 @@ module _socket
   const AF_UNIX ty=Int
   const AF_INET ty=Int
   const AF_INET6 ty=Int
+  const AF_ALG ty=Int
+  const AF_CAN ty=Int
+  const AF_RDS ty=Int
+  const AF_TIPC ty=Int
+  const AF_VSOCK ty=Int
   const SOCK_STREAM ty=Int
   const SOCK_DGRAM ty=Int
+  const SOCK_RAW ty=Int
+  const SOCK_RDM ty=Int
+  const SOCK_SEQPACKET ty=Int
   const SOCK_NONBLOCK ty=Int
   const SOCK_CLOEXEC ty=Int
   const SOL_SOCKET ty=Int
+  const SOL_TCP ty=Int
   const SO_REUSEADDR ty=Int
   const SO_REUSEPORT ty=Int
   const SO_ERROR ty=Int
+  const SO_OOBINLINE ty=Int
+  const SO_RCVBUF ty=Int
+  const SO_SNDBUF ty=Int
+  const SO_LINGER ty=Int
+  const SO_ACCEPTCONN ty=Int
+  const SO_BROADCAST ty=Int
+  const SO_DONTROUTE ty=Int
+  const SO_KEEPALIVE ty=Int
+  const SO_TYPE ty=Int
+  const IOCTL_VM_SOCKETS_GET_LOCAL_CID ty=Int
+  const SO_VM_SOCKETS_BUFFER_SIZE ty=Int
+  const SO_VM_SOCKETS_BUFFER_MIN_SIZE ty=Int
+  const SO_VM_SOCKETS_BUFFER_MAX_SIZE ty=Int
+  const VMADDR_CID_ANY ty=Int
+  const VMADDR_CID_HOST ty=Int
+  const VMADDR_CID_LOCAL ty=Int
+  const VMADDR_PORT_ANY ty=Int
+  const VM_SOCKETS_INVALID_VERSION ty=Int
+  const AI_PASSIVE ty=Int
+  const AI_NUMERICHOST ty=Int
+  const AI_NUMERICSERV ty=Int
+  const NI_NUMERICHOST ty=Int
+  const NI_NUMERICSERV ty=Int
   const SCM_RIGHTS ty=Int
   const SCM_CREDENTIALS ty=Int
   const IPPROTO_IP ty=Int
   const IPPROTO_TCP ty=Int
   const IPPROTO_UDP ty=Int
   const IPPROTO_IPV6 ty=Int
+  const IPPROTO_SCTP ty=Int
+  const IPPROTO_UDPLITE ty=Int
   const IPV6_V6ONLY ty=Int
+  const IPV6_HOPLIMIT ty=Int
+  const IPV6_RECVHOPLIMIT ty=Int
+  const IPV6_TCLASS ty=Int
+  const IPV6_RECVTCLASS ty=Int
+  const IPV6_MULTICAST_HOPS ty=Int
+  const IPV6_MULTICAST_LOOP ty=Int
+  const IPV6_MULTICAST_IF ty=Int
+  const IPV6_UNICAST_HOPS ty=Int
+  const IPV6_JOIN_GROUP ty=Int
+  const IPV6_LEAVE_GROUP ty=Int
   const TCP_NODELAY ty=Int
   const TCP_MAXSEG ty=Int
   const TCP_CORK ty=Int
@@ -2179,6 +2271,10 @@ module _socket
   const MSG_DONTWAIT ty=Int
   const MSG_WAITALL ty=Int
   const MSG_NOSIGNAL ty=Int
+  const MSG_CTRUNC ty=Int
+  const MSG_EOR ty=Int
+  const MSG_MORE ty=Int
+  const MSG_TRUNC ty=Int
   const SocketType ty=Any
   const has_ipv6 ty=Bool
   const _GLOBAL_DEFAULT_TIMEOUT ty=Any
@@ -6163,48 +6259,6 @@ module _uuid
   const NAMESPACE_URL ty=Str
   const NAMESPACE_OID ty=Str
   const NAMESPACE_X500 ty=Str
-module uuid
-  fn uuid1 min=0 max=2 ret=Any params=["node", "clock_seq"] dynamic_keywords=false
-  fn uuid3 min=2 max=2 ret=Any params=["namespace", "name"] dynamic_keywords=false
-  fn uuid4 min=0 max=0 ret=Any params=[] dynamic_keywords=false
-  fn uuid5 min=2 max=2 ret=Any params=["namespace", "name"] dynamic_keywords=false
-  fn uuid6 min=0 max=2 ret=Any params=["node", "clock_seq"] dynamic_keywords=false
-  fn uuid7 min=0 max=0 ret=Any params=[] dynamic_keywords=false
-  fn uuid8 min=0 max=3 ret=Any params=["a", "b", "c"] dynamic_keywords=false
-  fn getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn main min=0 max=0 ret=None params=[] dynamic_keywords=false
-  fn _uuid7_get_counter_and_tail min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
-  fn _get_command_stdout min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
-  fn _is_universal min=1 max=1 ret=Bool params=[] dynamic_keywords=false
-  fn _parse_mac min=1 max=1 ret=Int params=[] dynamic_keywords=false
-  fn _find_mac_near_keyword min=4 max=4 ret=Int params=[] dynamic_keywords=false
-  fn _find_mac_under_heading min=3 max=3 ret=Int params=[] dynamic_keywords=false
-  fn _ifconfig_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _ip_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _arp_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _netstat_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _lanscan_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _unix_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _windll_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _random_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  const UUID ty=Any
-  const SafeUUID ty=Any
-  const RESERVED_NCS ty=Str
-  const RFC_4122 ty=Str
-  const RESERVED_MICROSOFT ty=Str
-  const RESERVED_FUTURE ty=Str
-  const NAMESPACE_DNS ty=Any
-  const NAMESPACE_URL ty=Any
-  const NAMESPACE_OID ty=Any
-  const NAMESPACE_X500 ty=Any
-  const NIL ty=Any
-  const MAX ty=Any
-  const _GETTERS ty=List
-  const _generate_time_safe ty=Any
-  const _has_stable_extractable_node ty=Bool
-  const _last_timestamp_v7 ty=Any
-  const _last_counter_v7 ty=Int
-  const __all__ ty=List
 module _bz2
   fn BZ2Compressor min=0 max=1 ret=Any params=["compresslevel"] dynamic_keywords=false
   fn BZ2Decompressor min=0 max=0 ret=Any params=[] dynamic_keywords=false

@@ -2394,6 +2394,59 @@ pub(crate) fn constant(module: &str, name: &str) -> i64 {
         "MSG_DONTWAIT" => encode_int(64),
         "MSG_WAITALL" => encode_int(256),
         "MSG_NOSIGNAL" => encode_int(16384),
+        "MSG_CTRUNC" => encode_int(8),
+        "MSG_EOR" => encode_int(128),
+        "MSG_MORE" => encode_int(32768),
+        "MSG_TRUNC" => encode_int(32),
+        // Additional address families the Linux socket ABI exposes. Values
+        // match the host CPython build so `hasattr` probes agree.
+        "AF_ALG" => encode_int(38),
+        "AF_CAN" => encode_int(29),
+        "AF_RDS" => encode_int(21),
+        "AF_TIPC" => encode_int(30),
+        "AF_VSOCK" => encode_int(40),
+        "SOCK_RAW" => encode_int(3),
+        "SOCK_RDM" => encode_int(4),
+        "SOCK_SEQPACKET" => encode_int(5),
+        "SOL_TCP" => encode_int(6),
+        "SO_OOBINLINE" => encode_int(10),
+        "SO_RCVBUF" => encode_int(8),
+        "SO_SNDBUF" => encode_int(7),
+        "SO_LINGER" => encode_int(13),
+        "SO_ACCEPTCONN" => encode_int(30),
+        "SO_BROADCAST" => encode_int(6),
+        "SO_DONTROUTE" => encode_int(5),
+        "SO_KEEPALIVE" => encode_int(9),
+        "SO_TYPE" => encode_int(3),
+        // VM sockets (AF_VSOCK) ioctls and address sentinels.
+        "IOCTL_VM_SOCKETS_GET_LOCAL_CID" => encode_int(1977),
+        "SO_VM_SOCKETS_BUFFER_SIZE" => encode_int(0),
+        "SO_VM_SOCKETS_BUFFER_MIN_SIZE" => encode_int(1),
+        "SO_VM_SOCKETS_BUFFER_MAX_SIZE" => encode_int(2),
+        "VMADDR_CID_ANY" => encode_int(0xFFFF_FFFF),
+        "VMADDR_CID_HOST" => encode_int(2),
+        "VMADDR_CID_LOCAL" => encode_int(1),
+        "VMADDR_PORT_ANY" => encode_int(0xFFFF_FFFF),
+        "VM_SOCKETS_INVALID_VERSION" => encode_int(0xFFFF_FFFF),
+        // `getaddrinfo`/`getnameinfo` option bits.
+        "AI_PASSIVE" => encode_int(1),
+        "AI_NUMERICHOST" => encode_int(4),
+        "AI_NUMERICSERV" => encode_int(1024),
+        "NI_NUMERICHOST" => encode_int(1),
+        "NI_NUMERICSERV" => encode_int(2),
+        "IPPROTO_SCTP" => encode_int(132),
+        "IPPROTO_UDPLITE" => encode_int(136),
+        // IPv6-level options.
+        "IPV6_HOPLIMIT" => encode_int(52),
+        "IPV6_RECVHOPLIMIT" => encode_int(51),
+        "IPV6_TCLASS" => encode_int(67),
+        "IPV6_RECVTCLASS" => encode_int(66),
+        "IPV6_MULTICAST_HOPS" => encode_int(18),
+        "IPV6_MULTICAST_LOOP" => encode_int(19),
+        "IPV6_MULTICAST_IF" => encode_int(17),
+        "IPV6_UNICAST_HOPS" => encode_int(16),
+        "IPV6_JOIN_GROUP" => encode_int(20),
+        "IPV6_LEAVE_GROUP" => encode_int(21),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module '{module}' has no attribute '{name}'"),
@@ -2417,6 +2470,45 @@ pub(crate) fn class_value(module: &str, name: &str) -> Option<i64> {
         "error" | "gaierror" | "timeout" => Some(exc::exception_class(OS_ERROR)),
         _ => None,
     }
+}
+
+/// Whether `name` is a method served by [`method`].
+///
+/// A socket value is a native object, not a `KIND_INSTANCE`, so its method
+/// surface is synthesized on attribute access to keep the dispatch in
+/// [`method`] the single implementation. Every name here must have an arm
+/// there; the reverse is enforced by the tests below.
+pub(crate) fn method_name(name: &str) -> bool {
+    matches!(
+        name,
+        "bind"
+            | "listen"
+            | "accept"
+            | "connect"
+            | "connect_ex"
+            | "send"
+            | "sendall"
+            | "sendto"
+            | "recv"
+            | "recvfrom"
+            | "close"
+            | "shutdown"
+            | "settimeout"
+            | "gettimeout"
+            | "setblocking"
+            | "getblocking"
+            | "setsockopt"
+            | "getsockopt"
+            | "getsockname"
+            | "getpeername"
+            | "fileno"
+            | "detach"
+            | "makefile"
+            | "dup"
+            | "unwrap"
+            | "__enter__"
+            | "__exit__"
+    )
 }
 
 /// Method dispatch for a `socket` object.

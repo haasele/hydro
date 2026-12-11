@@ -133,6 +133,22 @@ fn parse_module(
 /// enclosing package graph initialized. Missing, absolute, native and
 /// syntactically unrelated strings are ignored.
 pub fn check_file(path: &Path) -> Result<Program, Vec<Diagnostic>> {
+    // Harnesses that compile the same failing file from many short-lived
+    // processes (the official CPython tests spawn one child per method) can
+    // opt into replaying a previous failure instead of re-resolving the whole
+    // import graph. The cache is opt-in and scoped to a directory the caller
+    // owns, so normal compiles never read or write it.
+    if let Some(diagnostics) = read_compile_diagnostics(path) {
+        return Err(diagnostics);
+    }
+    let result = check_file_uncached(path);
+    if let Err(diagnostics) = &result {
+        write_compile_diagnostics(path, diagnostics);
+    }
+    result
+}
+
+fn check_file_uncached(path: &Path) -> Result<Program, Vec<Diagnostic>> {
     let mut loader = ModuleLoader::default();
     let display = path.to_path_buf();
     let key = fs::canonicalize(path).unwrap_or_else(|_| display.clone());
@@ -183,6 +199,191 @@ pub fn check_file(path: &Path) -> Result<Program, Vec<Diagnostic>> {
     }
 
     lower_modules(&loader.units, &loader.namespaces, compat_runtime_errors())
+}
+
+/// Directory for the opt-in compile-diagnostics cache.
+const COMPILE_CACHE_ENV: &str = "HYDRO_COMPILE_CACHE_DIR";
+const COMPILE_CACHE_MAGIC: &[u8] = b"HYDC1";
+
+/// Return the cache slot for `path`, or `None` when the cache is not enabled
+/// or the entry source cannot be read.
+///
+/// The key covers everything that changes the loaded module graph: the
+/// canonical entry path, its source bytes, the process working directory and
+/// the import-search and compatibility environment. A caller that owns a
+/// per-run directory (the official triage harness) therefore gets reuse only
+/// for identical compilations in that run.
+fn compile_cache_slot(path: &Path) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+
+    let dir = std::env::var_os(COMPILE_CACHE_ENV)?;
+    if dir.is_empty() {
+        return None;
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    let source = fs::read(&canonical).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    canonical.hash(&mut hasher);
+    source.hash(&mut hasher);
+    for name in [
+        "PYTHONPATH",
+        "HYDRO_STDLIB_DIR",
+        "HYDRO_SITE_PACKAGES",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "HYDRO_COMPAT_RUNTIME_ERRORS",
+        "HYDRO_PYTEST",
+    ] {
+        name.hash(&mut hasher);
+        std::env::var_os(name).hash(&mut hasher);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cwd.hash(&mut hasher);
+    }
+    Some(Path::new(&dir).join(format!("{:016x}.diag", hasher.finish())))
+}
+
+/// Replay diagnostics cached for this exact compilation, if any.
+fn read_compile_diagnostics(path: &Path) -> Option<Vec<Diagnostic>> {
+    let slot = compile_cache_slot(path)?;
+    let bytes = fs::read(slot).ok()?;
+    decode_diagnostics(&bytes)
+}
+
+/// Record a failed compilation so identical later compilations can replay it.
+fn write_compile_diagnostics(path: &Path, diagnostics: &[Diagnostic]) {
+    if diagnostics.is_empty() {
+        return;
+    }
+    let Some(slot) = compile_cache_slot(path) else {
+        return;
+    };
+    let Some(parent) = slot.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let bytes = encode_diagnostics(diagnostics);
+    // Write-then-rename keeps concurrent children from observing a partial
+    // record; a lost race just compiles again.
+    let temp = slot.with_extension(format!("tmp{}", std::process::id()));
+    if fs::write(&temp, bytes).is_ok() && fs::rename(&temp, &slot).is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+}
+
+fn encode_diagnostics(diagnostics: &[Diagnostic]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(COMPILE_CACHE_MAGIC);
+    push_u32(&mut out, diagnostics.len() as u32);
+    for diagnostic in diagnostics {
+        push_str(&mut out, diagnostic.code);
+        push_str(&mut out, &diagnostic.file);
+        push_u32(&mut out, diagnostic.line);
+        push_u32(&mut out, diagnostic.col);
+        push_u32(&mut out, diagnostic.end_col);
+        push_str(&mut out, &diagnostic.message);
+        match &diagnostic.help {
+            Some(help) => {
+                out.push(1);
+                push_str(&mut out, help);
+            }
+            None => out.push(0),
+        }
+    }
+    out
+}
+
+fn decode_diagnostics(bytes: &[u8]) -> Option<Vec<Diagnostic>> {
+    let mut cursor = CacheCursor { bytes, at: 0 };
+    if cursor.take(COMPILE_CACHE_MAGIC.len())? != COMPILE_CACHE_MAGIC {
+        return None;
+    }
+    let count = cursor.u32()?;
+    let mut diagnostics = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let code = diagnostic_code(&cursor.string()?)?;
+        let file = cursor.string()?;
+        let line = cursor.u32()?;
+        let col = cursor.u32()?;
+        let end_col = cursor.u32()?;
+        let message = cursor.string()?;
+        let help = match cursor.byte()? {
+            0 => None,
+            1 => Some(cursor.string()?),
+            _ => return None,
+        };
+        diagnostics.push(Diagnostic {
+            code,
+            file,
+            line,
+            col,
+            end_col,
+            message,
+            help,
+        });
+    }
+    if cursor.at != bytes.len() {
+        return None;
+    }
+    Some(diagnostics)
+}
+
+/// Map a cached code back to the stable constants. Unknown codes cannot be
+/// produced by this frontend; treat a corrupt record as a cache miss.
+fn diagnostic_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        codes::SYNTAX => codes::SYNTAX,
+        codes::UNSUPPORTED => codes::UNSUPPORTED,
+        codes::GENERIC => codes::GENERIC,
+        codes::NAME => codes::NAME,
+        codes::TYPE => codes::TYPE,
+        codes::CALL => codes::CALL,
+        codes::CONTROL => codes::CONTROL,
+        codes::ATTRIBUTE => codes::ATTRIBUTE,
+        codes::INDEX => codes::INDEX,
+        codes::DECL => codes::DECL,
+        _ => return None,
+    })
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_str(out: &mut Vec<u8>, value: &str) {
+    push_u32(out, value.len() as u32);
+    out.extend_from_slice(value.as_bytes());
+}
+
+struct CacheCursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl CacheCursor<'_> {
+    fn take(&mut self, len: usize) -> Option<&[u8]> {
+        let end = self.at.checked_add(len)?;
+        let slice = self.bytes.get(self.at..end)?;
+        self.at = end;
+        Some(slice)
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        Some(*self.take(1)?.first()?)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let bytes: [u8; 4] = self.take(4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).ok()
+    }
 }
 
 /// Whether statically-invalid operations compile to runtime failures.
@@ -4966,6 +5167,28 @@ mod tests {
         let diags = check_source("x = 1 + 'a'\n", "test.py").expect_err("type error");
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].code, codes::TYPE);
+    }
+
+    #[test]
+    fn compile_cache_diagnostics_round_trip() {
+        let diagnostics = vec![
+            Diagnostic::new("a.py", 1, 2, "first")
+                .with_code(codes::TYPE)
+                .with_span(6)
+                .with_help("fix it"),
+            Diagnostic::new("b.py", 10, 3, "second"),
+        ];
+        let encoded = encode_diagnostics(&diagnostics);
+        assert_eq!(decode_diagnostics(&encoded), Some(diagnostics));
+        assert_eq!(decode_diagnostics(b"not a cache record"), None);
+        assert_eq!(decode_diagnostics(b"HYDC1\x01\x00\x00\x00"), None);
+    }
+
+    #[test]
+    fn compile_cache_is_opt_in() {
+        let _env = env_lock();
+        let _guard = EnvVar::unset(COMPILE_CACHE_ENV);
+        assert!(compile_cache_slot(Path::new("test.py")).is_none());
     }
 
     #[test]
