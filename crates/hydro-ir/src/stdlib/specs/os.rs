@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_FUNCTIONS: [FunctionSpec; 107] = [
+pub(crate) static OS_FUNCTIONS: [FunctionSpec; 78] = [
         f("getpid", 0, 0, Type::Int),
         f("getppid", 0, 0, Type::Int),
         f("cpu_count", 0, 0, Type::Int),
@@ -257,6 +257,8 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 107] = [
         // caller), and `getgroups()`: the supplementary group ids.
         f("getsid", 1, 1, Type::Int),
         f("getgroups", 0, 0, Type::List),
+        // `listdrives()`: the drives known to the platform (empty on POSIX).
+        f("listdrives", 0, 0, Type::List),
         // Extended attributes. `follow_symlinks` is keyword-only in CPython,
         // but the binder keeps one positional slot per declared name;
         // `setxattr`'s `flags` slot precedes it, exactly as CPython's

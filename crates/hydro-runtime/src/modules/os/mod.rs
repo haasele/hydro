@@ -91,10 +91,20 @@ fn os_path_allow_missing() -> i64 {
 /// compiler_flag)`: CPython's release-record class carries the three
 /// attributes the standard library reads (`codeop`/`doctest` use
 /// `compiler_flag`).
-/// Fresh dict for `os.environ`. Keys and values are inserted as they are
-/// allocated; lossy conversion keeps non-UTF-8 entries from panicking.
+/// `os.environ`: the process environment as a stable mapping.
+///
+/// CPython returns one live mapping; test helpers such as
+/// `test.support.os_helper.EnvironmentVarGuard` keep that object and mutate
+/// it. Hydro keeps a cached dict so repeated reads share identity and a
+/// mutation made through `os.environ` is visible to later reads (the
+/// `putenv`/`unsetenv` operations update the same dict).
 fn environ_dict() -> i64 {
+    const KEY: &str = "os.environ";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
     let dict = value::dict_new(Vec::new());
+    let roots = crate::heap::root_values(&[dict]);
     for (name, contents) in std::env::vars_os() {
         let key = value::str_alloc(name.to_string_lossy().into_owned());
         let item = value::str_alloc(contents.to_string_lossy().into_owned());
@@ -104,7 +114,36 @@ fn environ_dict() -> i64 {
         crate::heap::write_barrier_edge(dict, key);
         crate::heap::write_barrier_edge(dict, item);
     }
+    crate::heap::release_roots(roots);
+    globals::registry_set(KEY, dict);
     dict
+}
+
+/// Looks up `name` in the cached `os.environ` mapping, if it was materialised.
+fn environ_cached_get(name: &str) -> Option<i64> {
+    let dict = globals::registry_get("os.environ")?;
+    value::as_dict(dict)?
+        .iter()
+        .find_map(|(key, item)| (value::as_str(*key) == Some(name)).then_some(*item))
+}
+
+/// Updates the cached `os.environ` mapping after a process-environment change.
+fn environ_cached_set(name: &str, item: Option<i64>) {
+    let Some(dict) = globals::registry_get("os.environ") else {
+        return;
+    };
+    let Some(mut entries) = value::dict_pairs_mut(dict) else {
+        return;
+    };
+    let key = value::str_alloc(name.to_string());
+    match item {
+        Some(item) => {
+            entries.set(key, item);
+        }
+        None => {
+            entries.remove(key);
+        }
+    }
 }
 
 /// Raw bytes of an `OsStr` on this platform.
@@ -1030,6 +1069,8 @@ fn os_path_call(function: &str, args: &[i64]) -> i64 {
         "realpath" => os_path_realpath(args[0], args.get(1).is_some_and(|v| value::truthy(*v))),
         "expanduser" => os_path_expanduser(args[0]),
         "islink" => os_path_islink(args[0]),
+        // POSIX has no junction points.
+        "isjunction" => FALSE,
         "lexists" => os_path_lexists(args[0]),
         "commonpath" => os_path_commonpath(args[0]),
         "commonprefix" => os_path_commonprefix(args[0]),
@@ -1040,6 +1081,36 @@ fn os_path_call(function: &str, args: &[i64]) -> i64 {
 }
 
 // os
+
+/// A path operand as an OS string plus its lossy display form.
+///
+/// CPython accepts `str`, `bytes` and path-like objects for every filesystem
+/// call. Hydro path values are `str`, so the extra case here is the raw-bytes
+/// path: on Unix it is passed through unchanged instead of being decoded.
+fn os_filesystem_operand(v: i64) -> Option<(std::ffi::OsString, String)> {
+    if let Some(text) = value::as_str(v) {
+        return Some((std::ffi::OsString::from(text), text.to_string()));
+    }
+    if let Some(bytes) = value::as_bytes(v) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            return Some((
+                std::ffi::OsString::from_vec(bytes.to_vec()),
+                String::from_utf8_lossy(bytes).into_owned(),
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            return Some((std::ffi::OsString::from(&text), text));
+        }
+    }
+    value::as_path(v).map(|path| {
+        let text = path.path().to_string();
+        (std::ffi::OsString::from(&text), text)
+    })
+}
 
 /// `os.stat(path, *, dir_fd=None, follow_symlinks=True)`: the metadata of
 /// `path` as an `os.stat_result` struct sequence.
@@ -1069,7 +1140,7 @@ fn os_stat(args: &[i64]) -> i64 {
         None | Some(NONE) => true,
         Some(flag) => value::truthy(flag),
     };
-    let Some(path) = value::as_path_like(path_value) else {
+    let Some((path_os, path)) = os_filesystem_operand(path_value) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -1079,13 +1150,13 @@ fn os_stat(args: &[i64]) -> i64 {
         );
     };
     let result = if follow_symlinks {
-        std::fs::metadata(path)
+        std::fs::metadata(&path_os)
     } else {
-        std::fs::symlink_metadata(path)
+        std::fs::symlink_metadata(&path_os)
     };
     match result {
         Ok(metadata) => stat_result(&metadata),
-        Err(error) => os_stat_error(error, path),
+        Err(error) => os_stat_error(error, &path),
     }
 }
 
@@ -2548,8 +2619,14 @@ fn os_read(args: &[i64]) -> i64 {
             };
             if read < 0 {
                 let error = std::io::Error::last_os_error();
-                // PEP 475: a signal before any data is transferred retries.
+                // PEP 475: run any Python signal handler, then retry a signal
+                // that arrived before any data was transferred. A handler that
+                // raised keeps its exception pending instead of retrying.
                 if error.raw_os_error() == Some(libc::EINTR) {
+                    crate::modules::signal_mod::dispatch_pending();
+                    if exc::pending() {
+                        return NONE;
+                    }
                     continue;
                 }
                 return os_error_from_io("read", error, None);
@@ -2615,6 +2692,10 @@ fn os_write(args: &[i64]) -> i64 {
             if written < 0 {
                 let error = std::io::Error::last_os_error();
                 if error.raw_os_error() == Some(libc::EINTR) {
+                    crate::modules::signal_mod::dispatch_pending();
+                    if exc::pending() {
+                        return NONE;
+                    }
                     continue;
                 }
                 return os_error_from_io("write", error, None);
@@ -3780,7 +3861,7 @@ fn os_chmod(args: &[i64]) -> i64 {
         None | Some(NONE) => true,
         Some(flag) => value::truthy(flag),
     };
-    let Some(path) = value::as_path_like(path_value) else {
+    let Some((path_os, path)) = os_filesystem_operand(path_value) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -3792,7 +3873,7 @@ fn os_chmod(args: &[i64]) -> i64 {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let Ok(c_path) = CString::new(std::ffi::OsStr::new(path).as_bytes()) else {
+        let Ok(c_path) = CString::new(path_os.as_os_str().as_bytes()) else {
             return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
         };
         // SAFETY: `c_path` is a NUL-terminated path and the mode is a plain
@@ -3822,7 +3903,7 @@ fn os_chmod(args: &[i64]) -> i64 {
                     "chmod: follow_symlinks unavailable on this platform",
                 );
             }
-            return os_stat_error(error, path);
+            return os_stat_error(error, &path);
         }
         NONE
     }
@@ -5190,6 +5271,8 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "getpgid" => os_getpgid(args),
         "getsid" => os_getsid(args),
         "getgroups" => os_getgroups(),
+        // `os.listdrives()`: POSIX has no drive letters.
+        "listdrives" => value::list_new(Vec::new()),
         "mkfifo" => os_mkfifo(args),
         "wait3" => os_wait3(args),
         "wait4" => os_wait4(args),
@@ -6629,14 +6712,39 @@ fn os_ftruncate(args: &[i64]) -> i64 {
     NONE
 }
 
-/// `os.readinto(fd, buffer[, n])`: read up to `n` bytes into a bytearray.
+/// `os.readinto(fd, buffer[, n])`: read up to `n` bytes into a writable
+/// bytes-like object (`bytearray` or a contiguous `memoryview` over one).
 fn os_readinto(args: &[i64]) -> i64 {
     let fd = match os_fd_argument(args[0]) {
         Ok(fd) => fd,
         Err(raised) => return raised,
     };
     let buffer = args.get(1).copied().unwrap_or(NONE);
-    let Some(bytes) = value::bytearray_bytes_mut(buffer) else {
+    // The destination's base pointer and writable byte count. `_pyio.FileIO`
+    // passes `memoryview(bytearray)` slices here, so views over a bytearray
+    // are accepted alongside a plain bytearray.
+    let (pointer, capacity) = if let Some(bytes) = value::bytearray_bytes_mut(buffer) {
+        (bytes.as_mut_ptr(), bytes.len())
+    } else if let Some(view) = value::as_memoryview(buffer) {
+        let start = view.offset;
+        let visible = view.len().saturating_mul(view.itemsize);
+        let contiguous = view.stride == 1 && view.itemsize == 1 && !view.released && !view.readonly;
+        let Some(bytes) = value::bytearray_bytes_mut(view.buffer) else {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                "readinto() argument must be a writable bytes-like object",
+            );
+        };
+        if !contiguous || start.checked_add(visible).is_none_or(|end| end > bytes.len()) {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                "readinto() argument must be a contiguous writable buffer",
+            );
+        }
+        // SAFETY: the view was created over this bytearray and the bounds check
+        // above proves `start + visible` lies inside it.
+        (unsafe { bytes.as_mut_ptr().add(start) }, visible)
+    } else {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -6646,18 +6754,29 @@ fn os_readinto(args: &[i64]) -> i64 {
         );
     };
     let length = match args.get(2).copied() {
-        None | Some(NONE) => bytes.len(),
+        None | Some(NONE) => capacity,
         Some(argument) => match value::as_integer(argument) {
-            Some(n) => n.clamp(0, bytes.len() as i64) as usize,
+            Some(n) => n.clamp(0, capacity as i64) as usize,
             None => return exc::raise_with_message(TYPE_ERROR, "readinto() n must be an integer"),
         },
     };
-    // SAFETY: the destination slice is valid for `length` bytes.
-    let read = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), length) };
-    if read < 0 {
-        return os_error_from_io("readinto", std::io::Error::last_os_error(), None);
+    loop {
+        // SAFETY: the destination is valid for `length` bytes.
+        let read = unsafe { libc::read(fd, pointer.cast(), length) };
+        if read < 0 {
+            let error = std::io::Error::last_os_error();
+            // PEP 475: dispatch handlers on `EINTR` and retry unless one raised.
+            if error.raw_os_error() == Some(libc::EINTR) {
+                crate::modules::signal_mod::dispatch_pending();
+                if exc::pending() {
+                    return NONE;
+                }
+                continue;
+            }
+            return os_error_from_io("readinto", error, None);
+        }
+        return encode_int(read as i64);
     }
-    encode_int(read as i64)
 }
 
 /// `os.login_tty(fd)`: make the descriptor the controlling terminal.
@@ -6922,6 +7041,8 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
             value::str_from_bytes(pathsep.as_bytes())
         }
         "environ" => environ_dict(),
+        "supports_dir_fd" | "supports_fd" | "supports_follow_symlinks"
+        | "supports_effective_ids" => value::set_new(Vec::new()),
         // `os.times_result`: the class of the value returned by `os.times()`.
         "times_result" => times_result_class(),
         // `os.environb`: the raw-bytes environment mapping.

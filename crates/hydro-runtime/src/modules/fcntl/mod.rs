@@ -448,6 +448,10 @@ pub(crate) fn constant(name: &str) -> Option<i64> {
         "F_GETLK" => libc::F_GETLK as i64,
         "F_SETLK" => libc::F_SETLK as i64,
         "F_SETLKW" => libc::F_SETLKW as i64,
+        // `struct flock` lock types used by `fcntl.lockf`/`F_SETLK`.
+        "F_RDLCK" => libc::F_RDLCK as i64,
+        "F_WRLCK" => libc::F_WRLCK as i64,
+        "F_UNLCK" => libc::F_UNLCK as i64,
         "F_GETOWN" => libc::F_GETOWN as i64,
         "F_SETOWN" => libc::F_SETOWN as i64,
         // Linux-specific commands, whose values are stable in the kernel ABI.

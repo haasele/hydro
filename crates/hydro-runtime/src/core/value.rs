@@ -1648,6 +1648,12 @@ impl FileError {
 /// Raises the Python exception matching a file failure and returns the dummy
 /// `None` value.
 pub(crate) fn raise_file_error(err: FileError) -> i64 {
+    // A signal handler run while a blocking read was interrupted may already
+    // have raised; keep that exception instead of replacing it with a
+    // secondary `OSError` from the aborted syscall.
+    if crate::exc::pending() {
+        return NONE;
+    }
     match &err {
         FileError::Closed | FileError::Value(_) => {
             crate::exc::raise_with_message(crate::exc::VALUE_ERROR, err.message())
@@ -2099,13 +2105,46 @@ enum FileBody {
     /// bytes for binary files.
     ReadWrite(std::fs::File),
     /// Live child-process pipe (`Popen.stdout`/`stderr`).
-    Pipe(std::io::BufReader<std::process::ChildStdout>),
+    Pipe(std::io::BufReader<InterruptibleReader>),
     /// Unbuffered read stream over an owned descriptor (`io.FileIO`, an
     /// `io.open(fd, 'rb', buffering=0)` stream and `os.fdopen` with
     /// `buffering=0`). Reads go straight to the descriptor, so bytes past the
     /// requested count stay in the kernel and `select()` keeps reporting the
     /// descriptor readable, like CPython's raw `FileIO`.
-    Raw(std::process::ChildStdout),
+    Raw(InterruptibleReader),
+}
+
+/// `Read` adapter for live pipes and descriptors that runs pending Python
+/// signal handlers when a blocking read is interrupted.
+///
+/// CPython installs its C signal trampoline without `SA_RESTART`, so `read(2)`
+/// returns `EINTR`; the eval loop then runs the Python handler and retries the
+/// syscall (PEP 475). Rust's standard library and the raw loops below retry
+/// `Interrupted` on their own, so this adapter dispatches the recorded
+/// handlers before handing the error back. When a handler raises, the pending
+/// exception stops the retry loop instead of blocking again.
+struct InterruptibleReader(std::process::ChildStdout);
+
+impl std::io::Read for InterruptibleReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.read(buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                crate::modules::signal_mod::dispatch_pending();
+                if crate::exc::pending() {
+                    return Err(std::io::Error::other("interrupted by a signal handler"));
+                }
+                Err(error)
+            }
+            other => other,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl std::os::unix::io::AsRawFd for InterruptibleReader {
+    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.0.as_raw_fd()
+    }
 }
 
 /// Native `io` class a file object currently reports.
@@ -2226,7 +2265,9 @@ impl FileState {
     fn new_pipe(reader: std::process::ChildStdout, binary: bool) -> FileState {
         FileState {
             inner: Arc::new(Mutex::new(FileInner {
-                body: Some(FileBody::Pipe(std::io::BufReader::new(reader))),
+                body: Some(FileBody::Pipe(std::io::BufReader::new(
+                    InterruptibleReader(reader),
+                ))),
                 cursor: 0,
                 resolved: FileEncoding::Utf8,
                 bom: 0,
@@ -2265,7 +2306,7 @@ impl FileState {
         use std::os::fd::{FromRawFd as _, OwnedFd};
         // SAFETY: the caller transfers ownership of a valid open descriptor.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let reader = std::process::ChildStdout::from(owned);
+        let reader = InterruptibleReader(std::process::ChildStdout::from(owned));
         let body = if buffered {
             FileBody::Pipe(std::io::BufReader::new(reader))
         } else {
@@ -3081,7 +3122,7 @@ impl FileState {
 
 /// Reads from a live pipe; `line` stops after the next newline.
 fn pipe_read(
-    reader: &mut std::io::BufReader<std::process::ChildStdout>,
+    reader: &mut std::io::BufReader<InterruptibleReader>,
     limit: Option<i64>,
     line: bool,
 ) -> Result<Vec<u8>, FileError> {
@@ -3104,7 +3145,7 @@ fn pipe_read(
 /// losing the tail. `fill_buf`/`consume` stops exactly at the limit so a later
 /// read sees the rest.
 fn pipe_read_line(
-    reader: &mut std::io::BufReader<std::process::ChildStdout>,
+    reader: &mut std::io::BufReader<InterruptibleReader>,
     limit: Option<i64>,
 ) -> Result<Vec<u8>, FileError> {
     use std::io::BufRead as _;
@@ -3121,9 +3162,11 @@ fn pipe_read_line(
             break;
         }
         let (end, newline) = {
-            let available = reader
-                .fill_buf()
-                .map_err(|error| FileError::Os(error.to_string()))?;
+            let available = match reader.fill_buf() {
+                Ok(available) => available,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(FileError::Os(error.to_string())),
+            };
             if available.is_empty() {
                 break;
             }
@@ -3156,10 +3199,7 @@ const RAW_READ_CHUNK: usize = 8192;
 /// never consumes more, so bytes past the requested count stay in the kernel
 /// (`select()` keeps reporting the descriptor readable). A negative or absent
 /// limit reads to end of file.
-fn raw_read(
-    reader: &mut std::process::ChildStdout,
-    limit: Option<i64>,
-) -> Result<Vec<u8>, FileError> {
+fn raw_read(reader: &mut InterruptibleReader, limit: Option<i64>) -> Result<Vec<u8>, FileError> {
     use std::io::Read as _;
     let max = match limit {
         Some(n) if n >= 0 => Some(usize::try_from(n).unwrap_or(usize::MAX)),
@@ -3210,7 +3250,7 @@ fn raw_read(
 /// The bytes are fetched one at a time, like CPython's raw `FileIO.readline`,
 /// so a later read of the same descriptor sees everything after the line.
 fn raw_read_line(
-    reader: &mut std::process::ChildStdout,
+    reader: &mut InterruptibleReader,
     limit: Option<i64>,
 ) -> Result<Vec<u8>, FileError> {
     use std::io::Read as _;
