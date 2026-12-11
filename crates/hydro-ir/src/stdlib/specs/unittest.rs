@@ -29,8 +29,11 @@ pub static UNITTEST: ModuleSpec = ModuleSpec {
         kw_dynamic("addClassCleanup", 2, usize::MAX, Type::None, &["function"]),
         f("doClassCleanups", 1, 1, Type::None),
         f("enterClassContext", 2, 2, Type::Any),
-        f("skipIf", 2, 2, Type::Any),
-        f("skipUnless", 2, 2, Type::Any),
+        // `skipIf(condition, reason)` / `skipUnless(condition, reason)` are
+        // usually called with `reason` by name; the frontend binds both
+        // parameter names into their positional slots.
+        kw("skipIf", 2, 2, Type::Any, &["condition", "reason"]),
+        kw("skipUnless", 2, 2, Type::Any, &["condition", "reason"]),
         f("_skip_apply", 3, 3, Type::Any),
         f("_identity", 1, 1, Type::Any),
         f("_three_way_cmp", 2, 2, Type::Int),

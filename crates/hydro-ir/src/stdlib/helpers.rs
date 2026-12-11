@@ -55,7 +55,10 @@ pub(crate) static FUNCTOOLS_FUNCTIONS: [FunctionSpec; 18] = [
     // `partialmethod(func, /, *args, **keywords)`: a real descriptor at
     // runtime (`module_get` returns the cached class so `isinstance` works);
     // the module entry builds the same instance for module-call lowering.
-    kw_dynamic("partialmethod", 1, usize::MAX, Type::Any, &["func"]),
+    // `func` is positional-only in CPython, so the parameter list stays empty:
+    // every keyword name (including `func=` when `func` was passed positionally)
+    // is forwarded to the wrapped callable and stored on the descriptor.
+    kw_dynamic("partialmethod", 1, usize::MAX, Type::Any, &[]),
     // Single-dispatch generic functions: `singledispatch(func)` returns the
     // dispatcher object (a native class instance with `register`/`dispatch`),
     // `singledispatchmethod(func)` the descriptor, and `total_ordering(cls)`
@@ -164,8 +167,10 @@ pub(crate) static OPERATOR_FUNCTIONS: [FunctionSpec; 106] = [
     // `matmul(a, b)`: the `@` operator.
     f("matmul", 2, 2, Type::Any),
     // The double-underscore aliases CPython assigns for every operator
-    // (`operator.__lt__ is operator.lt`, ...). They are distinct module
-    // attributes even though they name the same callables.
+    // (`operator.__lt__ is operator.lt`, ...). Attribute resolution maps each
+    // alias to the canonical entry below, so the two spellings are one
+    // function value; the canonical arity is repeated here for arity
+    // validation of a direct `operator.__lt__(...)` call.
     f("__abs__", 1, 1, Type::Any),
     f("__add__", 2, 2, Type::Any),
     f("__and__", 2, 2, Type::Any),
@@ -214,7 +219,7 @@ pub(crate) static OPERATOR_FUNCTIONS: [FunctionSpec; 106] = [
     f("__xor__", 2, 2, Type::Any),
 ];
 
-pub(crate) static IO_FUNCTIONS: [FunctionSpec; 17] = [
+pub(crate) static IO_FUNCTIONS: [FunctionSpec; 18] = [
     // `open(file, mode='r', buffering=-1, encoding=None, errors=None,
     // newline=None, closefd=True, opener=None)`: every CPython parameter is
     // declared in signature order so keyword calls bind to the right slot.
@@ -251,6 +256,7 @@ pub(crate) static IO_FUNCTIONS: [FunctionSpec; 17] = [
     ),
     kw("BufferedReader", 1, 2, Type::Any, &["raw", "buffer_size"]),
     kw("BufferedWriter", 1, 2, Type::Any, &["raw", "buffer_size"]),
+    kw("BufferedRandom", 1, 2, Type::Any, &["raw", "buffer_size"]),
     // `TextIOWrapper(buffer, encoding=None, errors=None, newline=None,
     // line_buffering=False, write_through=False)`: declared as a function so
     // calls lower as module calls; the runtime value is the cached class.
@@ -585,16 +591,17 @@ pub(crate) static STAT_CONSTANTS: [ConstantSpec; 75] = [
 ];
 
 pub(crate) static WARNING_FUNCTIONS: [FunctionSpec; 13] = [
-    // `warn(message, category=None, stacklevel=1, *, skip_file_prefixes=())`:
-    // the three positional-or-keyword parameters keep their slots, while the
-    // keyword-only `skip_file_prefixes` is bound by the runtime (`dynamic`
-    // keywords), which validates the tuple and rejects unknown names.
+    // `warn(message, category=None, stacklevel=1, source=None, *,
+    // skip_file_prefixes=())`: the four positional-or-keyword parameters keep
+    // their slots, while the keyword-only `skip_file_prefixes` is bound by the
+    // runtime (`dynamic` keywords), which validates the tuple and rejects
+    // unknown names.
     kw_dynamic(
         "warn",
         1,
-        3,
+        4,
         Type::None,
-        &["message", "category", "stacklevel"],
+        &["message", "category", "stacklevel", "source"],
     ),
     kw(
         "warn_explicit",

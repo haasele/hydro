@@ -7,17 +7,38 @@ pub static THREADING: ModuleSpec = ModuleSpec {
     functions: &[
         // `Thread(group=None, target=None, name=None, args=(), kwargs=None,
         // *, daemon=None, context=None)`: Hydro uses a reduced slot layout
-        // (`target`, `args`, `name`, `daemon`, `kwargs`) so existing callers
-        // keep their positional order while `kwargs` can be bound by name and
-        // merged onto the target invocation. Every slot defaults to `None`,
-        // so `Thread()` is valid.
+        // (`target`, `args`, `name`, `daemon`, `kwargs`, `context`) so
+        // existing callers keep their positional order while `kwargs` can be
+        // bound by name and merged onto the target invocation. `context` is
+        // accepted for signature compatibility; the runtime does not switch
+        // context (its threads start with a copy of the caller's context).
+        // Every slot defaults to `None`, so `Thread()` is valid.
         kw(
             "Thread",
             0,
-            5,
+            6,
             Type::Any,
-            &["target", "args", "name", "daemon", "kwargs"],
+            &["target", "args", "name", "daemon", "kwargs", "context"],
         ),
+        // `Timer(interval, function, args=None, kwargs=None)`: a Thread
+        // subclass whose `run` waits for the interval and then calls the
+        // target unless `cancel()` set the finished event first.
+        kw(
+            "Timer",
+            2,
+            4,
+            Type::Any,
+            &["interval", "function", "args", "kwargs"],
+        ),
+        kw_dynamic(
+            "_timer_init",
+            1,
+            5,
+            Type::None,
+            &["self", "interval", "function", "args", "kwargs"],
+        ),
+        f("_timer_run", 1, 1, Type::None),
+        f("_timer_cancel", 1, 1, Type::None),
         f("Lock", 0, 0, Type::Any),
         f("RLock", 0, 0, Type::Any),
         f("Event", 0, 0, Type::Any),

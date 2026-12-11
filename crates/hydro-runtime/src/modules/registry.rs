@@ -120,6 +120,19 @@ pub(crate) fn lookup(module: &str) -> Option<&'static ModuleDef> {
     INDEX.get(module).copied()
 }
 
+/// Returns the registered spelling of a directory-owned module.
+///
+/// Directory modules normally also have a central `ModuleSpec`, so the spec
+/// table supplies the interned name for dispatch results. A fallback-only
+/// module (`subprocess`, whose Python-visible provider is the vendored source)
+/// has no spec; this returns its `module.toml` name instead.
+pub(crate) fn canonical_name(module: &str) -> Option<&'static str> {
+    ENTRIES
+        .iter()
+        .find(|(name, _)| *name == module)
+        .map(|&(name, _)| name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +204,12 @@ mod tests {
                 "signal",
                 "CPython's `signal` is a pure-Python wrapper over the native `_signal` accelerator; \
                  Hydro serves the wrapper surface from the same native implementation",
+            ),
+            (
+                "subprocess",
+                "CPython's `subprocess` is pure Python over the native `_posixsubprocess`; Hydro \
+                 compiles the vendored source instead of exposing a native spec, and this \
+                 directory keeps the internal native fallback and its unit tests",
             ),
         ];
         for &(name, _) in ENTRIES {

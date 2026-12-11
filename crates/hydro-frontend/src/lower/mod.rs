@@ -462,6 +462,14 @@ pub struct HTemplateInterpolation {
 /// Positional arguments plus `(name, value)` keyword pairs of a lowered call.
 type LoweredArguments = (Vec<HExpr>, Vec<(String, HExpr)>);
 
+/// How a direct builtin call's operands were lowered: either the positional
+/// slots for a `Callee::Builtin` call, or a complete keyword-call expression
+/// whose runtime binder receives the positional prefix and the named values.
+enum BuiltinCallArguments {
+    Positional(Vec<HExpr>),
+    Keywords(HExpr),
+}
+
 /// Positional arguments, an optional starred operand, keyword pairs and an
 /// optional `**mapping` operand of a lowered call.
 type LoweredCallOperands = (
@@ -1044,8 +1052,8 @@ struct FuncState {
     globals: HashSet<String>,
     loop_depth: u32,
     /// True while lowering a lambda body. A lambda is a closure scope like a
-    /// nested function, but `yield` inside it is rejected: the synthetic
-    /// function never runs as a generator.
+    /// nested function; this flag distinguishes it for class-body
+    /// assignment-expression rules.
     in_lambda: bool,
     /// `async def` body being lowered: `await` is allowed.
     is_async: bool,
@@ -1970,6 +1978,16 @@ pub(crate) fn static_if_branch(test: &ast::Expr, dunder_name: &str) -> Option<bo
     }
 }
 
+/// Truth value of a literal `True`/`False` guard, for import collection.
+fn static_literal_bool_branch(test: &ast::Expr) -> Option<bool> {
+    if let ast::Expr::Constant(constant) = test {
+        if let ast::Constant::Bool(value) = &constant.value {
+            return Some(*value);
+        }
+    }
+    None
+}
+
 /// Truth value of a guard decided by the host platform alone.
 ///
 /// Every shape names `sys.platform` or `os.name` directly and compares it
@@ -2622,6 +2640,13 @@ pub struct Lowerer<'a> {
     /// importers, and mirroring every assignment would add a global store to
     /// each top-level loop iteration.
     mirror_all_globals: bool,
+    /// Resolve module-level function bindings through the unit's runtime
+    /// global table at use time. Imported units enable this because another
+    /// module can monkeypatch them through the module object (`pty.select =
+    /// mock`); a statically linked `ModuleCall`/`Callee::Function` would not
+    /// observe the replacement. The entry module keeps static linking (except
+    /// its existing decorated/global paths).
+    dynamic_module_bindings: bool,
     /// `from __future__ import annotations`: annotations are stored as their
     /// source text in `__annotations__` instead of being evaluated eagerly,
     /// matching CPython's stringified-annotation mode. This is what makes
@@ -2843,6 +2868,7 @@ impl<'a> Lowerer<'a> {
             used_globals: HashSet::new(),
             mutated_globals: HashSet::new(),
             mirror_all_globals: false,
+            dynamic_module_bindings: false,
             future_annotations: false,
             session_mode: false,
             session_globals: HashSet::new(),
@@ -2945,6 +2971,53 @@ impl<'a> Lowerer<'a> {
     /// `collect_function_read_globals`).
     pub fn set_mirror_all_globals(&mut self, enabled: bool) {
         self.mirror_all_globals = enabled;
+    }
+
+    /// Resolves module-level function bindings through the unit's runtime
+    /// global table at use time. Imported units enable this because a module
+    /// can be monkeypatched through its module object between calls; the entry
+    /// module keeps static linking.
+    pub fn set_dynamic_module_bindings(&mut self, enabled: bool) {
+        self.dynamic_module_bindings = enabled;
+    }
+
+    /// Whether `name` is a module-level binding that must be re-read from the
+    /// runtime global table at use time when [`Self::dynamic_module_bindings`]
+    /// is enabled. Module aliases are excluded: calling a module stays a
+    /// compile-time diagnostic. Only *top-level* imports qualify: a nested
+    /// import is a function-local binding and keeps its static link.
+    fn dynamic_module_binding(&self, name: &str) -> bool {
+        if !self.dynamic_module_bindings {
+            return false;
+        }
+        if self.module_aliases.contains_key(name)
+            || self.user_module_aliases.contains_key(name)
+            || self.extension_aliases.contains_key(name)
+        {
+            return false;
+        }
+        // Module-level definitions and values of this unit are mirrored.
+        if self.fn_ids.contains_key(name) || self.global_names.contains(name) {
+            return true;
+        }
+        // Only a top-level import is a module attribute; a nested import is a
+        // function-local binding and keeps its static/local link.
+        if !self.top_level_imports.contains(name) {
+            return false;
+        }
+        // A member of a module that is still initializing is read late from
+        // the *source* module's global table (the importer never stores it),
+        // so keep the existing `imported_user_global_expr` late read.
+        if let Some((module, _)) = self.imported_user_globals.get(name) {
+            if self.late_modules.contains(module) || self.pending_modules.contains(module) {
+                return false;
+            }
+        }
+        self.imported_user_functions.contains_key(name)
+            || self.imported_user_globals.contains_key(name)
+            || self.imported_functions.contains_key(name)
+            || self.imported_constants.contains_key(name)
+            || self.imported_extension_members.contains_key(name)
     }
 
     /// Compiles this unit as a REPL/session fragment.
@@ -4217,7 +4290,10 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
     ) {
         let name = function.name.to_string();
-        if !name.starts_with("test") {
+        // pytest's default collection pattern is the glob `test_*`, so a
+        // module-level function named exactly `test` (test_decimal's CLI
+        // helper) is not a test and must not require fixtures.
+        if !name.starts_with("test_") {
             return;
         }
         let skip = pytest_skip(&function.decorator_list);
@@ -5165,7 +5241,8 @@ impl<'a> Lowerer<'a> {
                 }
                 ast::Stmt::ImportFrom(s) => self.collect_import_from(s, false, ImportScope::Module),
                 ast::Stmt::If(s) => {
-                    let branch = static_if_branch(&s.test, &self.dunder_name);
+                    let branch = static_if_branch(&s.test, &self.dunder_name)
+                        .or_else(|| static_literal_bool_branch(&s.test));
                     match branch {
                         Some(true) => self.collect_top_imports(&s.body),
                         Some(false) => self.collect_top_imports(&s.orelse),
@@ -5262,7 +5339,8 @@ impl<'a> Lowerer<'a> {
                     self.collect_nested_imports(&s.body, false, ImportScope::Class)
                 }
                 ast::Stmt::If(s) => {
-                    let branch = static_if_branch(&s.test, &self.dunder_name);
+                    let branch = static_if_branch(&s.test, &self.dunder_name)
+                        .or_else(|| static_literal_bool_branch(&s.test));
                     match branch {
                         Some(true) => self.collect_nested_imports(&s.body, false, scope),
                         Some(false) => self.collect_nested_imports(&s.orelse, false, scope),
@@ -5317,27 +5395,34 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Records the import bindings of the platform branch that never runs.
+    /// Records the import bindings of the branch that never runs.
     ///
-    /// Folding a platform `if` keeps the dead branch out of the HIR, but
-    /// CPython still compiles it, so an `import` there binds the name in its
-    /// scope. A live read of that name — `test.support.os_helper` references
-    /// `msvcrt` in a `finally:` that only the dead Windows branch arms — must
-    /// therefore resolve instead of becoming a compile error. Nothing is
-    /// linked and no statement is emitted: the binding is deferred, so
-    /// evaluating it raises the runtime import error rather than fabricating a
-    /// module.
+    /// Folding a statically decidable `if` keeps the dead branch out of the
+    /// HIR, but CPython still compiles it, so an `import` there binds the name
+    /// in its scope. A live read of that name — `test.support.os_helper`
+    /// references `msvcrt` in a `finally:` that only the dead Windows branch
+    /// arms — must therefore resolve instead of becoming a compile error.
+    /// Nothing is linked and no statement is emitted: the binding is deferred,
+    /// so evaluating it raises the runtime import error rather than
+    /// fabricating a module.
     ///
-    /// Only host-platform guards are honoured; a `TYPE_CHECKING` or
-    /// `__name__ == "__main__"` dead branch binds nothing at runtime, so a
-    /// read of a name imported there stays a diagnostic.
+    /// Host-platform guards and literal `True`/`False` guards are honoured; a
+    /// `TYPE_CHECKING` or `__name__ == "__main__"` dead branch binds nothing
+    /// at runtime, so a read of a name imported there stays a diagnostic.
     fn collect_dead_platform_imports(
         &mut self,
         test: &ast::Expr,
         body: &[ast::Stmt],
         orelse: &[ast::Stmt],
     ) {
-        let Some(runs) = static_platform_condition(test) else {
+        let runs = if let Some(runs) = static_platform_condition(test) {
+            runs
+        } else if let ast::Expr::Constant(constant) = test {
+            match &constant.value {
+                ast::Constant::Bool(value) => *value,
+                _ => return,
+            }
+        } else {
             return;
         };
         let dead = if runs { orelse } else { body };
@@ -5856,6 +5941,20 @@ impl<'a> Lowerer<'a> {
                     // already claimed the same spelling; the local binding
                     // shadows that module alias at the use site.
                 } else if !self.claim_import_binding(binding, nested) {
+                    continue;
+                }
+                // A member that names a linked pure-Python submodule of the
+                // native package (`from unittest import mock`) is the compiled
+                // module, not the native constant the parent spec declares
+                // under the same name. Binding it as a module alias makes
+                // `mock.patch(...)` resolve the linked unit's exports; the
+                // native constant would materialise an empty placeholder
+                // module value.
+                let submodule = format!("{imported}.{member}");
+                if self.user_modules.contains_key(&submodule) {
+                    self.forget_module_binding(binding);
+                    self.user_module_aliases
+                        .insert(binding.to_string(), submodule);
                     continue;
                 }
                 match module_member(module, member) {
@@ -16652,14 +16751,6 @@ impl<'a> Lowerer<'a> {
             self.error_at_code(y.range, codes::CONTROL, "yield outside a function");
             return None;
         }
-        if fs.in_lambda {
-            self.error_at_code(
-                y.range,
-                codes::UNSUPPORTED,
-                "yield is not supported inside a lambda",
-            );
-            return None;
-        }
         if !fs.is_generator {
             self.error_at_code(
                 y.range,
@@ -18430,6 +18521,20 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     }
+                } else if self.dynamic_module_bindings && self.dynamic_module_binding(name) {
+                    // An imported unit's binding may be monkeypatched through
+                    // the module object, so the read goes through the runtime
+                    // global table.
+                    self.used_globals.insert(name.to_string());
+                    HExpr {
+                        kind: HExprKind::GlobalGet {
+                            module: self.dunder_name.clone(),
+                            name: name.to_string(),
+                        },
+                        ty: Ty::Concrete(Type::Any),
+                        line,
+                        col,
+                    }
                 } else if let Some(&id) = self.imported_user_functions.get(name) {
                     HExpr {
                         kind: HExprKind::FunctionRef(id),
@@ -19391,12 +19496,6 @@ impl<'a> Lowerer<'a> {
             ast::Expr::Yield(y) => {
                 if fs.is_module {
                     self.error_at_code(y.range, codes::CONTROL, "yield outside a function");
-                } else if fs.in_lambda {
-                    self.error_at_code(
-                        y.range,
-                        codes::UNSUPPORTED,
-                        "yield is not supported inside a lambda",
-                    );
                 } else if !fs.is_generator {
                     self.error_at_code(
                         y.range,
@@ -19416,12 +19515,6 @@ impl<'a> Lowerer<'a> {
             ast::Expr::YieldFrom(y) => {
                 if fs.is_module {
                     self.error_at_code(y.range, codes::CONTROL, "yield outside a function");
-                } else if fs.in_lambda {
-                    self.error_at_code(
-                        y.range,
-                        codes::UNSUPPORTED,
-                        "yield is not supported inside a lambda",
-                    );
                 } else if !fs.is_generator {
                     self.error_at_code(
                         y.range,
@@ -19479,6 +19572,12 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) -> HExpr {
+        // A `yield`/`yield from` in the body makes the lambda a generator
+        // function, exactly like a nested `def`: calling the lambda creates a
+        // generator object and the expression's value is produced on resume.
+        // The scan stops at nested lambdas and comprehensions, so only this
+        // lambda's own yields count.
+        let is_generator = expr_has_yield(&l.body);
         // Free names in first-use order that this scope binds: the captures.
         // Names bound by the lambda itself were already removed.
         //
@@ -19777,7 +19876,7 @@ impl<'a> Lowerer<'a> {
             locals,
             body: Vec::new(),
             is_async: false,
-            is_generator: false,
+            is_generator,
             is_module: false,
             line,
             col,
@@ -19800,7 +19899,7 @@ impl<'a> Lowerer<'a> {
             loop_depth: 0,
             in_lambda: true,
             is_async: false,
-            is_generator: false,
+            is_generator,
             genexp_frame: false,
             class_ns: None,
         };
@@ -21535,6 +21634,45 @@ impl<'a> Lowerer<'a> {
             };
         }
 
+        if self.dynamic_module_bindings && self.dynamic_module_binding(name) {
+            // An imported unit's binding may be monkeypatched through the
+            // module object, so the call re-reads the runtime global table and
+            // goes through the runtime call protocol (keywords included).
+            self.used_globals.insert(name.to_string());
+            let (callee_line, callee_col) = self.span(name_expr.range);
+            let callee = HExpr {
+                kind: HExprKind::GlobalGet {
+                    module: self.dunder_name.clone(),
+                    name: name.to_string(),
+                },
+                ty: Ty::Concrete(Type::Any),
+                line: callee_line,
+                col: callee_col,
+            };
+            if call_has_dynamic_arguments(call) {
+                return self.lower_dynamic_call(call, fs, line, col);
+            }
+            if !call.keywords.is_empty() {
+                let Some(result) = self.call_kw_expr(callee, call, fs, line, col) else {
+                    return self.error_expr(call.range);
+                };
+                return result;
+            }
+            let Some(args) = self.plain_call_args(call, fs) else {
+                return self.error_expr(call.range);
+            };
+            return HExpr {
+                kind: HExprKind::IndirectCall {
+                    callee: Box::new(callee),
+                    args,
+                    star: None,
+                },
+                ty: self.infer.fresh(),
+                line,
+                col,
+            };
+        }
+
         if let Some(&id) = self.imported_user_functions.get(name) {
             // Exact positional calls link directly; calls with keywords or
             // omitted defaults go through the runtime metadata binder.
@@ -21897,8 +22035,11 @@ impl<'a> Lowerer<'a> {
             };
         }
 
-        // A builtin call binds the few keywords it supports (`max(key=...)`,
-        // `min(key=...)`) and rejects the rest.
+        // A builtin call binds the keywords it can check statically
+        // (`max(key=...)`, `min(key=...)`, `sorted(...)`); every other named
+        // operand is forwarded to the runtime keyword binder, which implements
+        // the builtin's real signature and raises CPython's `TypeError` for an
+        // unsupported name (`bool(x=1)`).
         if let Some(builtin) = builtin_by_name(name).filter(|_| !self.unit_shadows_builtin(name)) {
             // `print(*args, sep=, end=, file=, flush=)` is the one builtin
             // whose keywords the runtime binder implements. Lower it through
@@ -21988,8 +22129,12 @@ impl<'a> Lowerer<'a> {
                     col,
                 };
             }
-            let Some(mut args) = self.builtin_call_arguments(builtin, call, fs, line, col) else {
+            let Some(operands) = self.builtin_call_arguments(builtin, call, fs, line, col) else {
                 return self.error_expr(call.range);
+            };
+            let mut args = match operands {
+                BuiltinCallArguments::Positional(args) => args,
+                BuiltinCallArguments::Keywords(expr) => return expr,
             };
             if builtin == Builtin::Globals {
                 // `globals()` needs the owning module's namespace. The unit
@@ -23776,6 +23921,70 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Lower a builtin call with keywords the compiler does not bind itself to
+    /// the runtime keyword binder (`hydro_call_kw` on the builtin value).
+    ///
+    /// The keywords travel in source order after the positional prefix; the
+    /// runtime implements each builtin's real signature and reports CPython's
+    /// `TypeError` for names it does not accept (`bool(x=1)`, `float(x=1)`,
+    /// ...), instead of the compiler rejecting the call. A `**mapping` is not
+    /// supported in this call form; a duplicate name is a syntax error and is
+    /// reported here for the same reason as `print`'s.
+    fn lower_builtin_keywords(
+        &mut self,
+        builtin: Builtin,
+        call: &ast::ExprCall,
+        fs: &mut FuncState,
+        line: u32,
+        col: u32,
+    ) -> Option<HExpr> {
+        let args = self.plain_call_args(call, fs)?;
+        let mut keywords: Vec<(String, HExpr)> = Vec::with_capacity(call.keywords.len());
+        for keyword in &call.keywords {
+            let Some(name) = keyword.arg.as_ref() else {
+                self.error_at_code(
+                    keyword.range,
+                    codes::CALL,
+                    format!(
+                        "{}() does not accept **mapping arguments in this position",
+                        builtin.name()
+                    ),
+                );
+                return None;
+            };
+            if keywords
+                .iter()
+                .any(|(existing, _)| existing.as_str() == name.as_str())
+            {
+                self.error_at_code(
+                    keyword.range,
+                    codes::CALL,
+                    format!(
+                        "{}() got multiple values for keyword argument '{name}'",
+                        builtin.name()
+                    ),
+                );
+                return None;
+            }
+            keywords.push((name.to_string(), self.expr(&keyword.value, fs)));
+        }
+        Some(HExpr {
+            kind: HExprKind::CallKw {
+                callee: Box::new(HExpr {
+                    kind: HExprKind::BuiltinRef(builtin),
+                    ty: Ty::Concrete(Type::Function),
+                    line,
+                    col,
+                }),
+                args,
+                keywords,
+            },
+            ty: self.infer.fresh(),
+            line,
+            col,
+        })
+    }
+
     fn builtin_call_arguments(
         &mut self,
         builtin: Builtin,
@@ -23783,7 +23992,7 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
         line: u32,
         col: u32,
-    ) -> Option<Vec<HExpr>> {
+    ) -> Option<BuiltinCallArguments> {
         let mut args = self.plain_call_args(call, fs)?;
         // `property(fget, fset, fdel, doc)`: the four components may also be
         // passed by name, with gaps filled by `None`.
@@ -23839,7 +24048,7 @@ impl<'a> Lowerer<'a> {
             }
             // `property()` with no arguments builds a blank descriptor; the
             // slots stay unset and attributes are assigned afterwards.
-            return Some(
+            return Some(BuiltinCallArguments::Positional(
                 slots
                     .into_iter()
                     .take(provided)
@@ -23852,7 +24061,7 @@ impl<'a> Lowerer<'a> {
                         })
                     })
                     .collect(),
-            );
+            ));
         }
         // `eval(source, globals=None, locals=None)` and
         // `exec(source, globals=None, locals=None, /, *, closure=None)`
@@ -23924,13 +24133,24 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             };
-            return Some(
+            return Some(BuiltinCallArguments::Positional(
                 slots
                     .into_iter()
                     .take(provided)
                     .map(|slot| slot.unwrap_or_else(none))
                     .collect(),
-            );
+            ));
+        }
+        // `int(x=0, base=10)` and `round(number, ndigits=None)` implement
+        // their real signatures in the runtime keyword binder: `int` rejects
+        // the positional-only `x` name while accepting `base`, and `round`
+        // binds both parameters by name. Route the calls there before the
+        // generic parameter-slot binder below (which would accept `int(x=)`
+        // and cannot parse `round`).
+        if !call.keywords.is_empty() && matches!(builtin, Builtin::Int | Builtin::Round) {
+            return Some(BuiltinCallArguments::Keywords(
+                self.lower_builtin_keywords(builtin, call, fs, line, col)?,
+            ));
         }
         // Builtins whose `builtins` spec names their parameters bind keywords
         // through the same positional-slot binder as native module functions:
@@ -23942,7 +24162,7 @@ impl<'a> Lowerer<'a> {
                 if !spec.params.is_empty() && !spec.dynamic_keywords {
                     let (args, keywords) = self.module_arguments(call, fs, spec, line, col)?;
                     debug_assert!(keywords.is_empty());
-                    return Some(args);
+                    return Some(BuiltinCallArguments::Positional(args));
                 }
             }
         }
@@ -23997,6 +24217,15 @@ impl<'a> Lowerer<'a> {
                 reverse = Some(self.expr(&keyword.value, fs));
                 continue;
             }
+            // `max`/`min`/`sorted` bind their keywords statically; any other
+            // builtin keeps the names for the runtime binder, which implements
+            // the real signature and raises CPython's `TypeError` for an
+            // unsupported name (`bool(x=1)`, `list(sequence=[])`, ...).
+            if !accepts_key {
+                return Some(BuiltinCallArguments::Keywords(
+                    self.lower_builtin_keywords(builtin, call, fs, line, col)?,
+                ));
+            }
             self.error_at_code(
                 keyword.range,
                 codes::CALL,
@@ -24034,7 +24263,7 @@ impl<'a> Lowerer<'a> {
             if args.len() == 2 {
                 args.push(reverse.unwrap_or_else(none));
             }
-            return Some(args);
+            return Some(BuiltinCallArguments::Positional(args));
         }
         if accepts_key {
             if args.is_empty() {
@@ -24047,7 +24276,7 @@ impl<'a> Lowerer<'a> {
             }
             args.push(key.unwrap_or_else(none));
         }
-        Some(args)
+        Some(BuiltinCallArguments::Positional(args))
     }
 
     // ------------------------------------------------------------------

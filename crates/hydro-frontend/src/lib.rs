@@ -107,8 +107,10 @@ fn parse_module(
 /// reaches a module still being initialized late, through its runtime global
 /// table, so each unit is compiled and initialized exactly once. Imports
 /// nested inside functions and classes only run when that code does: they are
-/// recorded but never loaded, and reading a name they bind raises the runtime
-/// import error instead of failing compilation. Imports inside module-level
+/// recorded, and a declaration-only module from a site-packages tree or the
+/// vendored standard library is linked ahead of the program so its member is a
+/// compile-time binding; any other nested import raises the runtime import
+/// error instead of failing compilation. Imports inside module-level
 /// control flow (`if`/`for`/`while`/`with`) run while the module initializes,
 /// so a module found on the search path is linked like a top-level import
 /// while an absent one stays deferred; a module-level `try` body links only
@@ -149,9 +151,10 @@ pub fn check_file(path: &Path) -> Result<Program, Vec<Diagnostic>> {
     if entry.is_some() && loader.diags.is_empty() {
         // Nested imports are deferred while the importing module is still
         // being scanned. Once every dependency is initialized, a
-        // declaration-only site-packages module can be linked eagerly and
-        // its member becomes a normal import target at runtime.
-        loader.preload_deferred_site_modules(&root);
+        // declaration-only site-packages or vendored standard-library module
+        // can be linked eagerly and its member becomes a normal import target
+        // at runtime.
+        loader.preload_deferred_modules(&root);
         // A compiled extension imports Python modules from its own
         // package while it initializes; link those support modules and put
         // them before the unit that loads the extension.
@@ -244,7 +247,7 @@ pub fn check_pytest_file(path: &Path) -> Result<Program, Vec<Diagnostic>> {
             }
         }
         if loader.diags.is_empty() {
-            loader.preload_deferred_site_modules(&root);
+            loader.preload_deferred_modules(&root);
             loader.preload_extension_support_modules(&root);
             if loader.diags.is_empty() {
                 // The preload passes keep the entry unit last, so its index
@@ -286,7 +289,7 @@ pub(crate) struct LoadedModule {
     /// Units this module imports, in discovery order.
     deps: Vec<usize>,
     /// Dependencies linked only because a nested import names them (see
-    /// [`ModuleLoader::preload_deferred_site_modules`]). The importer's body
+    /// [`ModuleLoader::preload_deferred_modules`]). The importer's body
     /// does not execute those imports, so the ordering pass may relax the edge
     /// to break an initializer cycle; a module-level import of the same unit is
     /// never recorded here.
@@ -303,9 +306,10 @@ pub(crate) struct LoadedModule {
     /// helper can read the names it published before importing the helper.
     late: Vec<String>,
     /// Imports nested in functions, classes or compound bodies, recorded by
-    /// the scan as `(module, member)` pairs. They are not linked: the lowerer
-    /// binds their names to a runtime `RuntimeError` stub unless the module is
-    /// already a visible dependency or native.
+    /// the scan as `(module, member)` pairs. [`ModuleLoader`] preloads the
+    /// declaration-only modules from a site tree or the vendored standard
+    /// library and replaces their records with dependency edges; a record that
+    /// survives binds a runtime import stub instead.
     deferred: Vec<(String, Option<String>)>,
     /// Module-level `from X import *` targets of this unit (see
     /// [`ImportScan::star_imports`]).
@@ -808,10 +812,17 @@ impl ModuleLoader {
     }
 
     /// Whether every module-level import of `name` is already linked, native,
-    /// or itself a declaration-only site-packages module whose dependencies
-    /// are available. Used as a dry run so preloading never pulls a chain
-    /// with missing third-party/stdlib dependencies (for example
-    /// `rich.pretty` -> `inspect`).
+    /// vendored standard library, or itself a declaration-only site-packages
+    /// or standard-library module whose dependencies are available. Used as a
+    /// dry run so preloading never pulls a chain with missing third-party
+    /// dependencies (for example `rich.pretty` -> `inspect`).
+    ///
+    /// The vendored standard library ships with Hydro, so a module resolved
+    /// there is as available as a native spec regardless of whether its
+    /// implementation is native or pure Python. Treating both the same keeps
+    /// the preload decision independent of how a sibling import is served;
+    /// a module that still fails to compile is rolled back by the caller's
+    /// transactional probe.
     fn preload_dependencies_available(
         &self,
         name: &str,
@@ -834,6 +845,13 @@ impl ModuleLoader {
         // Namespace packages have no file to parse and no body to preload.
         if final_module.namespace {
             return false;
+        }
+        // The vendored standard library is part of Hydro, so its modules are
+        // always available; their own dependency chain is not a third-party
+        // preload decision.
+        if is_bundled_stdlib_path(&final_module.path) {
+            visiting.remove(name);
+            return true;
         }
         let Ok(source) = fs::read_to_string(&final_module.path) else {
             return false;
@@ -871,6 +889,7 @@ impl ModuleLoader {
             };
             if hydro_ir::stdlib::module(&module_name).is_some()
                 || self.by_name.contains_key(&module_name)
+                || resolves_to_bundled_stdlib(&module_name, root)
             {
                 continue;
             }
@@ -884,24 +903,50 @@ impl ModuleLoader {
         true
     }
 
-    /// Links site-packages modules that are referenced only from nested
-    /// blocks.
+    /// Links site-packages and vendored standard-library modules that are
+    /// referenced only from nested blocks.
     ///
     /// They are loaded after the importer graph is complete, so package cycles
     /// (`rich.console` <-> `rich.status`) are no longer initializing. Each
     /// candidate is transactional: a module that triggers diagnostics stays
     /// deferred and leaves the loader state untouched.
     ///
+    /// The vendored standard library ships with Hydro, so a nested import of
+    /// one of its pure-Python modules (`doctest` from `load_tests`) has the
+    /// same problem as a nested site-package import: no runtime compiler can
+    /// load it, and the deferred stub would raise `ModuleNotFoundError` even
+    /// though the module is bundled. Such a candidate is gated by the same
+    /// declaration-only body rule and dependency dry run as a site module, so
+    /// ordinary project compiles only pull in modules a nested block names.
+    ///
     /// A deferred module may already be linked through another path (a static
     /// import, another package's preload, a dynamic-import candidate). Those
     /// importers still carry a runtime stub, so their edges are added and the
     /// stubs dropped first: the function body must bind the linked module, not
     /// look it up at call time, when its initializer may not have run.
-    fn preload_deferred_site_modules(&mut self, root: &Path) {
+    fn preload_deferred_modules(&mut self, root: &Path) {
+        self.preload_deferred_modules_inner(root, true, 0);
+    }
+
+    /// Deferred preload for the incremental session compiler.
+    ///
+    /// Sessions address already-lowered units by their index in `units` (their
+    /// exports, exports metadata and function ids are kept per position), so
+    /// this variant appends newly loaded units instead of reordering them like
+    /// [`Self::preload_deferred_modules`] does for a whole-file check, and only
+    /// touches the units of the current fragment (`first_new_unit..`): a
+    /// fragment that later fails is rolled back by truncation, so an earlier
+    /// unit must never gain an edge to a unit that rollback removes. The
+    /// caller lowers the fragment's units in dependency order, so an appended
+    /// module is lowered before the units that import it.
+    pub(crate) fn preload_deferred_modules_appended(&mut self, root: &Path, first_new_unit: usize) {
+        self.preload_deferred_modules_inner(root, false, first_new_unit);
+    }
+
+    fn preload_deferred_modules_inner(&mut self, root: &Path, reorder: bool, only_from: usize) {
         let old_len = self.units.len();
-        self.link_already_linked_deferred_modules(root);
-        let candidates: Vec<String> = self
-            .units
+        self.link_already_linked_deferred_modules(root, only_from);
+        let candidates: Vec<String> = self.units[only_from..]
             .iter()
             .flat_map(|unit| unit.deferred.iter())
             .map(|(module, _)| module.clone())
@@ -932,10 +977,12 @@ impl ModuleLoader {
                 .units
                 .iter()
                 .enumerate()
-                .filter(|(_, unit)| {
-                    unit.deferred
-                        .iter()
-                        .any(|(deferred, _)| deferred == &module)
+                .filter(|(importer, unit)| {
+                    *importer >= only_from
+                        && unit
+                            .deferred
+                            .iter()
+                            .any(|(deferred, _)| deferred == &module)
                 })
                 .map(|(index, _)| index)
                 .collect();
@@ -954,7 +1001,7 @@ impl ModuleLoader {
                 }
             }
         }
-        if self.units.len() > old_len {
+        if reorder && self.units.len() > old_len {
             self.reorder_preloaded(old_len);
         }
     }
@@ -966,25 +1013,25 @@ impl ModuleLoader {
     /// runs (`pydantic.plugin._schema_validator` imports `._loader` from
     /// `create_schema_validator`, which the package can call before `_loader`
     /// initializes), so the stub must become a compile-time binding. Only
-    /// third-party site modules are rewired: project modules keep the deferred
-    /// semantics of conditional module-level imports. A cycle keeps the stub:
-    /// the module is on the same initialization path and the runtime lookup is
-    /// the only safe form.
+    /// third-party site modules and vendored standard-library modules are
+    /// rewired: project modules keep the deferred semantics of conditional
+    /// module-level imports. A cycle keeps the stub: the module is on the same
+    /// initialization path and the runtime lookup is the only safe form.
     ///
     /// A `from <base> import <member>` pair whose member names a submodule that
     /// is not linked is left deferred: the base edge alone would make the
     /// lowerer treat the member as a package attribute and reject the program
     /// (`pydantic/main.py` -> `from .deprecated import parse`). The submodule's
     /// own deferred record is what the preload and the lowerer fallback use.
-    fn link_already_linked_deferred_modules(&mut self, root: &Path) {
+    fn link_already_linked_deferred_modules(&mut self, root: &Path, only_importers_from: usize) {
         let mut links: Vec<(usize, usize, String, Option<String>)> = Vec::new();
-        for (importer, unit) in self.units.iter().enumerate() {
+        for (importer, unit) in self.units.iter().enumerate().skip(only_importers_from) {
             for (module, member) in &unit.deferred {
                 let Some(&index) = self.by_name.get(module) else {
                     continue;
                 };
                 if index == importer
-                    || !is_site_package_path(Path::new(&self.units[index].display))
+                    || !is_preloadable_module_path(Path::new(&self.units[index].display))
                     || self.depends_on(index, importer)
                 {
                     continue;
@@ -1396,13 +1443,14 @@ impl ModuleLoader {
             .all(|stmt| !matches!(stmt, ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_)))
     }
 
-    /// Whether a nested import of a site-packages module may be preloaded.
+    /// Whether a nested import of a preloadable module may be linked.
     ///
-    /// A module whose body only declares names, definitions and data
-    /// bindings (see [`preloadable_body_stmt`]) has an initializer the
-    /// compiler can run early without changing observable behavior; its
-    /// imports are checked separately by
-    /// [`Self::preload_dependencies_available`], and a load that produces
+    /// Third-party site modules and vendored standard-library modules qualify:
+    /// both ship modules an importer does not own. A module whose body only
+    /// declares names, definitions and data bindings (see
+    /// [`preloadable_body_stmt`]) has an initializer the compiler can run early
+    /// without changing observable behavior; its imports are checked separately
+    /// by [`Self::preload_dependencies_available`], and a load that produces
     /// diagnostics is rolled back transactionally. Modules with dynamic
     /// control flow or call statements stay deferred so optional dependency
     /// graphs keep their lazy semantics.
@@ -1429,7 +1477,7 @@ impl ModuleLoader {
         if final_module.namespace {
             return false;
         }
-        if !is_site_package_path(&final_module.path) {
+        if !is_preloadable_module_path(&final_module.path) {
             return false;
         }
         let Ok(source) = fs::read_to_string(&final_module.path) else {
@@ -2491,6 +2539,42 @@ fn bundled_stdlib_root() -> Option<PathBuf> {
         }
     }
     ROOT.clone()
+}
+
+/// Whether `path` is a source file of the vendored standard library.
+///
+/// Modules from this tree ship with Hydro, so they are available exactly like
+/// native specs: a preload dry run must not treat them as third-party
+/// dependencies that need their own chain resolved.
+fn is_bundled_stdlib_path(path: &Path) -> bool {
+    let Some(root) = bundled_stdlib_root() else {
+        return false;
+    };
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical.starts_with(&root)
+}
+
+/// Whether `name` resolves to a module from the vendored standard library.
+///
+/// Such a module ships with Hydro, so an import of it is available in the same
+/// way as a native spec, whether its implementation is native or pure Python.
+fn resolves_to_bundled_stdlib(name: &str, root: &Path) -> bool {
+    resolve_module(&module_search_roots(root, root), name).is_some_and(|chain| {
+        chain
+            .last()
+            .is_some_and(|module| is_bundled_stdlib_path(&module.path))
+    })
+}
+
+/// Whether `path` lives in a tree whose modules the deferred preload may link:
+/// a third-party site tree or the vendored standard library.
+///
+/// Both ship modules the program does not own, and Hydro has no runtime
+/// compiler to load them on demand, so a nested import of one of them must be
+/// compiled into the program. Project modules are deliberately excluded: they
+/// keep the lazy semantics of conditional module-level imports.
+fn is_preloadable_module_path(path: &Path) -> bool {
+    is_site_package_path(path) || is_bundled_stdlib_path(path)
 }
 
 /// Builds the module search path from raw environment values.
@@ -4100,6 +4184,10 @@ fn lower_modules(
         // mirrors only the names its own functions read (see
         // `Lowerer::collect_function_read_globals`).
         lowerer.set_mirror_all_globals(index != entry_index);
+        // Imported units can be monkeypatched through their module object, so
+        // their module-level function bindings resolve through the runtime
+        // global table at use time. The entry module keeps static linking.
+        lowerer.set_dynamic_module_bindings(index != entry_index);
         lowerer.set_imported_classes(class_registry.clone(), function_registry.clone());
         if index != entry_index {
             lowerer.set_dunder_name(&unit.name);
@@ -4647,6 +4735,54 @@ mod tests {
     }
 
     #[test]
+    fn import_subprocess_links_the_vendored_module() {
+        // `subprocess` is served by the vendored CPython source, which
+        // imports the native `_posixsubprocess`; the native `subprocess`
+        // directory is only an internal fallback, never the provider.
+        let dir = TestDir::new("import-subprocess-vendored");
+        let main = dir.write("main.py", "import subprocess\nprint(subprocess.PIPE)\n");
+
+        let program = program(&main);
+        assert!(
+            initializer_names(&program).contains(&"subprocess.<module>"),
+            "{program:?}"
+        );
+    }
+
+    #[test]
+    fn from_native_package_submodule_calls_the_linked_module() {
+        // `from unittest import mock` names a vendored submodule of a native
+        // package. The binding must be the linked module value, not a native
+        // constant placeholder, so `mock.patch(...)` links the unit's
+        // function instead of dispatching an unknown native member.
+        let dir = TestDir::new("from-native-submodule");
+        let main = dir.write(
+            "main.py",
+            "from unittest import mock\n\nresult = mock.patch('subprocess._fork_exec')\n",
+        );
+
+        let program = program(&main);
+        assert!(
+            initializer_names(&program).contains(&"unittest.mock.<module>"),
+            "the submodule must initialize: {:?}",
+            initializer_names(&program)
+        );
+        let patch = function_id(&program, "unittest.mock.patch");
+        let main_fn = program.main_function();
+        let mut found = false;
+        for stmt in &main_fn.body {
+            if let hydro_ir::StmtKind::Assign { value, .. } = &stmt.kind {
+                found |= calls_function(value, patch);
+            }
+        }
+        assert!(
+            found,
+            "mock.patch must link the compiled module's function: {:?}",
+            main_fn.body
+        );
+    }
+
+    #[test]
     fn hydro_stdlib_lib_dynload_is_not_linked_but_extension_path_is() {
         // A CPython-shaped `lib-dynload` named only through the removed
         // CPython `Lib` variable is no longer on the extension search path;
@@ -4969,11 +5105,24 @@ mod tests {
         for stmt in &helper_fn.body {
             if let StmtKind::Return(Some(expr)) = &stmt.kind {
                 if let ExprKind::Bin { lhs, .. } = &expr.kind {
-                    found = calls_function(lhs, inc);
+                    found = calls_function(lhs, inc)
+                        || matches!(
+                            &lhs.kind,
+                            ExprKind::IndirectCall { callee, .. }
+                                | ExprKind::CallKw { callee, .. }
+                                if matches!(
+                                    &callee.kind,
+                                    ExprKind::GlobalGet { module, name }
+                                        if module == "helper" && name == "inc"
+                                )
+                        );
                 }
             }
         }
-        assert!(found, "helper.add must call base.inc directly");
+        assert!(
+            found,
+            "helper.add must call the imported inc through helper's global table"
+        );
     }
 
     #[test]
@@ -5050,15 +5199,24 @@ mod tests {
             "the conditional dependency initializes before its importer"
         );
 
-        // `pkg.exported` calls the linked `core.value` directly.
+        // `pkg.exported` re-reads the top-level import binding from the
+        // package's global table, so a later monkeypatch is observed.
+        use hydro_ir::ExprKind;
         let exported = function_id(&program, "pkg.exported");
+        let returned = returned_expression(&program, exported);
         assert!(
-            calls_function(
-                returned_expression(&program, exported),
-                function_id(&program, "pkg.core.value"),
+            matches!(
+                &returned.kind,
+                ExprKind::IndirectCall { callee, .. }
+                    | ExprKind::CallKw { callee, .. }
+                    if matches!(
+                        &callee.kind,
+                        ExprKind::GlobalGet { module, name }
+                            if module == "pkg" && name == "value"
+                    )
             ),
-            "the else branch must link core.value: {:?}",
-            returned_expression(&program, exported).kind
+            "the else branch must read pkg.value through pkg's global table: {:?}",
+            returned.kind
         );
 
         // The absent branch module never becomes a unit.
@@ -5188,12 +5346,26 @@ mod tests {
             callee.kind
         );
 
-        // The eager edge `a` -> `b` keeps its direct function link.
+        // The eager edge `a` -> `b` still initializes `b` before `a` runs its
+        // body, but the top-level import binding now also re-reads `a`'s
+        // global table at call time, so a later monkeypatch of `a.g` is
+        // observed.
         let f = function_id(&program, "a.f");
-        let g_id = function_id(&program, "b.g");
+        let (ExprKind::IndirectCall { callee, .. } | ExprKind::CallKw { callee, .. }) =
+            &returned_expression(&program, f).kind
+        else {
+            panic!(
+                "a.f must call the imported b.g through the global table, got {:?}",
+                returned_expression(&program, f).kind
+            );
+        };
         assert!(
-            calls_function(returned_expression(&program, f), g_id),
-            "a.f must call b.g directly"
+            matches!(
+                &callee.kind,
+                ExprKind::GlobalGet { module, name } if module == "a" && name == "g"
+            ),
+            "the eager edge must read a.g through a's global table: {:?}",
+            callee.kind
         );
     }
 
@@ -5635,9 +5807,12 @@ mod tests {
                 _ => None,
             })
             .expect("pkg.sub.value must return");
+        // The package member is copied into the submodule's globals at import
+        // time and re-read there, so monkeypatching `pkg.sub.VALUE` is
+        // observed.
         assert!(matches!(
             &returned.kind,
-            ExprKind::GlobalGet { module, name } if module == "pkg" && name == "VALUE"
+            ExprKind::GlobalGet { module, name } if module == "pkg.sub" && name == "VALUE"
         ));
 
         // Both `sub.value()` and the imported `value()` link directly.
@@ -5687,7 +5862,7 @@ mod tests {
         let call = function_id(&program, "pkg.helper.call");
         assert_eq!(printed_call(&program), call);
         let value = function_id(&program, "pkg.sub.value");
-        use hydro_ir::StmtKind;
+        use hydro_ir::{ExprKind, StmtKind};
         for name in ["pkg.helper.call", "pkg.helper.call_sub"] {
             let function = program.function(function_id(&program, name));
             let returned = function
@@ -5698,9 +5873,20 @@ mod tests {
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("{name} must return"));
+            let calls_value = calls_function(returned, value)
+                || matches!(
+                    &returned.kind,
+                    ExprKind::IndirectCall { callee, .. } | ExprKind::CallKw { callee, .. }
+                        if matches!(
+                            &callee.kind,
+                            ExprKind::GlobalGet { module, name }
+                                if module == "pkg.helper" && name == "value"
+                        )
+                );
             assert!(
-                calls_function(returned, value),
-                "{name} must call pkg.sub.value"
+                calls_value,
+                "{name} must call pkg.sub.value, got {:?}",
+                returned.kind
             );
         }
     }
@@ -7817,6 +8003,134 @@ def __getattr__(name):
                 .iter()
                 .map(|id| &program.functions[*id as usize].name)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn nested_import_of_a_bundled_stdlib_module_is_preloaded() {
+        // The official `test_math.py` does `from doctest import DocFileSuite`
+        // inside `load_tests`. `doctest` is vendored pure stdlib and Hydro has
+        // no runtime compiler, so a deferred stub raises
+        // `ModuleNotFoundError: No module named 'doctest'` even though it
+        // ships with Hydro. The deferred preload must link it exactly like a
+        // nested site-package import.
+        let _env = env_lock();
+        let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
+        let _venv = EnvVar::unset("VIRTUAL_ENV");
+        let _conda = EnvVar::unset("CONDA_PREFIX");
+        let _stdlib_dir = EnvVar::unset("HYDRO_STDLIB_DIR");
+        let dir = TestDir::new("nested-stdlib");
+        let main = dir.write(
+            "main.py",
+            "import linecache\n\
+             \n\
+             def load_tests():\n\
+             \x20   from doctest import DocFileSuite\n\
+             \x20   return DocFileSuite\n\
+             \n\
+             def getline():\n\
+             \x20   from linecache import getline as read_line\n\
+             \x20   return read_line\n\
+             \n\
+             print(linecache.getline)\n",
+        );
+        let program = program(&main);
+        assert!(
+            initializer_slot(&program, "doctest.<module>").is_some(),
+            "the bundled stdlib module must be preloaded: {:?}",
+            initializer_names(&program)
+        );
+
+        // The nested `from` binds the linked function: a runtime stub would
+        // look the module up at call time and raise `ModuleNotFoundError`.
+        use hydro_ir::ExprKind;
+        let load_tests = function_id(&program, "load_tests");
+        let target = function_id(&program, "doctest.DocFileSuite");
+        let returned = returned_expression(&program, load_tests);
+        assert!(
+            matches!(&returned.kind, ExprKind::FunctionRef(id) if *id == target),
+            "the nested import must bind the linked function: {:?}",
+            returned.kind
+        );
+
+        // `linecache` is linked by the module-level import, so the nested
+        // record must be replaced by a dependency edge instead of staying a
+        // runtime stub.
+        let nested = function_id(&program, "getline");
+        let already_linked = function_id(&program, "linecache.getline");
+        let returned = returned_expression(&program, nested);
+        assert!(
+            matches!(&returned.kind, ExprKind::FunctionRef(id) if *id == already_linked),
+            "an already-linked bundled module must bind statically: {:?}",
+            returned.kind
+        );
+    }
+
+    #[test]
+    fn session_nested_import_of_a_bundled_stdlib_module_is_preloaded() {
+        // The `tea -c`/REPL pipeline compiles one fragment at a time. Its
+        // loader must link a bundled pure-Python stdlib module named only from
+        // a nested block too; otherwise the fragment compiles but the call
+        // raises `ModuleNotFoundError` because there is no runtime compiler.
+        let _env = env_lock();
+        let _pythonpath = EnvVar::unset("PYTHONPATH");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
+        let _venv = EnvVar::unset("VIRTUAL_ENV");
+        let _conda = EnvVar::unset("CONDA_PREFIX");
+        let _stdlib_dir = EnvVar::unset("HYDRO_STDLIB_DIR");
+        let dir = TestDir::new("session-nested-stdlib");
+        let mut compiler = SessionCompiler::new(SessionOptions {
+            entry: SessionEntry::Stdin,
+            module_name: "__main__".to_string(),
+            search_root: Some(dir.path.clone()),
+        });
+        let fragment = compiler
+            .compile(
+                "def read():\n\
+                 \x20   from linecache import getline\n\
+                 \x20   return getline\n",
+            )
+            .unwrap_or_else(|diags| panic!("unexpected diagnostics: {diags:?}"));
+        assert!(
+            fragment
+                .initializers
+                .iter()
+                .any(|id| fragment.program.functions[*id as usize].name == "linecache.<module>"),
+            "the bundled stdlib initializer must run: {:?}",
+            fragment
+                .initializers
+                .iter()
+                .map(|id| &fragment.program.functions[*id as usize].name)
+                .collect::<Vec<_>>()
+        );
+
+        // The fragment's dependency walk must lower the appended module
+        // before the entry, so the nested import binds its linked function.
+        let read = fragment
+            .program
+            .functions
+            .iter()
+            .position(|function| function.name == "read")
+            .expect("read function");
+        let returned = fragment.program.functions[read]
+            .body
+            .iter()
+            .rev()
+            .find_map(|stmt| match &stmt.kind {
+                hydro_ir::StmtKind::Return(Some(expr)) => Some(expr),
+                _ => None,
+            })
+            .expect("read must return the imported function");
+        let hydro_ir::ExprKind::FunctionRef(id) = &returned.kind else {
+            panic!(
+                "the nested import must bind the linked function: {:?}",
+                returned.kind
+            );
+        };
+        assert_eq!(
+            fragment.program.functions[*id as usize].name,
+            "linecache.getline"
         );
     }
 

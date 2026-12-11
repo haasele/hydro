@@ -75,6 +75,10 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
                 NONE => current_thread_daemon(),
                 flag => value::truthy(flag),
             };
+            // The spec also accepts `context=` for CPython signature
+            // compatibility (it lands in `args[5]` when the frontend binds
+            // keywords). Hydro's threads inherit the caller's context, so the
+            // slot is ignored rather than rejected.
             // `kwargs` binds by name and is merged onto the target call:
             // binding it as a partial keeps the native thread's positional
             // argument list and makes `target(*args, **kwargs)` exact.
@@ -106,6 +110,10 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
             }
             value::thread_new_with_daemon(target, argv, name, daemon)
         }
+        "Timer" => crate::builtins::call(timer_class(), args.len(), args.as_ptr()),
+        "_timer_init" => timer_init(args),
+        "_timer_run" => timer_run(args),
+        "_timer_cancel" => timer_cancel(args),
         "Lock" => value::lock_new(),
         "RLock" => value::lock_new_reentrant(),
         "Event" | "Condition" => value::event_new(),
@@ -196,6 +204,178 @@ fn current_thread_daemon() -> bool {
 /// `threading.current_thread()`: the `Thread` object for the running thread.
 fn threading_current_thread() -> i64 {
     threading_thread_for_ident(heap::current_thread_id())
+}
+
+// threading.Timer
+
+/// `threading.Timer(interval, function, args=None, kwargs=None)`: a Thread
+/// whose `run` waits for the interval, then calls `function(*args, **kwargs)`
+/// unless `cancel()` set the finished event. The class derives from the
+/// Python-level Thread base so `start`/`join`/`is_alive` reuse the
+/// `_threadbase_*` machinery; only the constructor, body and cancel hook are
+/// Timer-specific.
+fn timer_class() -> i64 {
+    const KEY: &str = "threading.Timer.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let base = crate::modules::_thread::threading_thread_base();
+    let init = value::native_function_new("threading", "_timer_init", 5);
+    let run = value::native_function_new("threading", "_timer_run", 1);
+    let cancel = value::native_function_new("threading", "_timer_cancel", 1);
+    let roots = heap::root_values(&[base, init, run, cancel]);
+    let methods = vec![
+        ("__init__".to_string(), init),
+        ("run".to_string(), run),
+        ("cancel".to_string(), cancel),
+    ];
+    let class = value::class_new("Timer".to_string(), base, methods);
+    if class != NONE {
+        let class_roots = heap::root_values(std::slice::from_ref(&class));
+        globals::registry_set(KEY, class);
+        heap::release_roots(class_roots);
+    }
+    heap::release_roots(roots);
+    class
+}
+
+/// Converts a Timer interval to seconds; a non-number is rejected now, before
+/// a worker thread ever starts.
+fn timer_seconds(value: i64) -> Option<f64> {
+    let seconds = value::as_float(value).or_else(|| {
+        value::as_integer(value).map(|integer| integer as f64)
+    })?;
+    // `Duration::from_secs_f64` panics on NaN/negative input; a Timer with a
+    // non-finite or negative interval fires immediately in CPython because its
+    // Event wait times out at once.
+    Some(if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    })
+}
+
+/// `Timer.__init__(self, interval, function, args=None, kwargs=None)`.
+fn timer_init(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Timer.__init__() missing self");
+    };
+    let interval = args.get(1).copied().unwrap_or(NONE);
+    let function = args.get(2).copied().unwrap_or(NONE);
+    let Some(seconds) = timer_seconds(interval) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "Timer interval must be a real number, not {}",
+                value::type_name(interval)
+            ),
+        );
+    };
+    let call_args = args.get(3).copied().unwrap_or(NONE);
+    let call_kwargs = args.get(4).copied().unwrap_or(NONE);
+    let finished = value::event_new();
+    let interval_value = value::float_new(seconds);
+    let roots = heap::root_values(&[
+        finished,
+        interval_value,
+        function,
+        call_args,
+        call_kwargs,
+    ]);
+    value::instance_setattr(instance, "interval".to_string(), interval_value);
+    value::instance_setattr(instance, "function".to_string(), function);
+    value::instance_setattr(instance, "args".to_string(), call_args);
+    value::instance_setattr(instance, "kwargs".to_string(), call_kwargs);
+    value::instance_setattr(instance, "finished".to_string(), finished);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `Timer.run(self)`: wait for the interval, then call the target unless it
+/// was cancelled. Runs on the worker thread created by `Thread.start`.
+fn timer_run(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return NONE;
+    };
+    let seconds = value::instance_attr(instance, "interval")
+        .and_then(timer_seconds)
+        .unwrap_or(0.0);
+    let Some(finished) = value::instance_attr(instance, "finished") else {
+        return NONE;
+    };
+    let cancelled = value::as_event(finished)
+        .is_some_and(|event| event.wait(Some(Duration::from_secs_f64(seconds))));
+    if cancelled {
+        return NONE;
+    }
+    let function = value::instance_attr(instance, "function").unwrap_or(NONE);
+    if function == NONE {
+        return NONE;
+    }
+    let call_args = match value::instance_attr(instance, "args").unwrap_or(NONE) {
+        NONE => Vec::new(),
+        argument => match value::as_list(argument).or_else(|| value::as_tuple(argument)) {
+            Some(items) => items.to_vec(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "Timer args must be a sequence, not {}",
+                        value::type_name(argument)
+                    ),
+                )
+            }
+        },
+    };
+    let kwargs = match value::instance_attr(instance, "kwargs").unwrap_or(NONE) {
+        NONE => Vec::new(),
+        argument => match value::as_dict(argument) {
+            Some(pairs) => pairs.to_vec(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "Timer kwargs must be a mapping, not {}",
+                        value::type_name(argument)
+                    ),
+                )
+            }
+        },
+    };
+    let mut roots_source = Vec::with_capacity(1 + call_args.len() + kwargs.len());
+    roots_source.push(function);
+    roots_source.extend_from_slice(&call_args);
+    roots_source.extend(kwargs.iter().map(|(_, item)| *item));
+    let roots = heap::root_values(&roots_source);
+    let mut pairs: Vec<i64> = Vec::with_capacity(kwargs.len() * 2);
+    for (name, item) in &kwargs {
+        let Some(name) = value::as_str(*name) else {
+            heap::release_roots(roots);
+            return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+        };
+        pairs.push(value::str_alloc(name.to_string()));
+        pairs.push(*item);
+    }
+    let _ = crate::core::builtins::call_kw(
+        function,
+        call_args.len(),
+        call_args.as_ptr(),
+        kwargs.len(),
+        pairs.as_ptr(),
+    );
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `Timer.cancel(self)`: wake the worker and suppress the target call.
+fn timer_cancel(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return NONE;
+    };
+    if let Some(event) = value::instance_attr(instance, "finished").and_then(value::as_event) {
+        event.set();
+    }
+    NONE
 }
 
 // threading.Barrier

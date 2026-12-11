@@ -290,7 +290,7 @@ fn abstractmethod_records_and_abstract_attributes_are_reported() {
         vec![("render".to_string(), function, MethodKind::Normal)],
         Vec::new(),
     );
-    let concrete = value::native_function_new("abc", "abstractmethod", 1);
+    let concrete = value::native_function_new("abc", "render", 1);
     let derived = class_new_multi(
         "Derived".to_string(),
         vec![base],

@@ -2996,6 +2996,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     fn truthy_cond(&mut self, value: Value) -> Result<Value, CodegenError> {
         let id = self.runtime.truthy;
         let truth = self.call_rt(id, &[value])?;
+        // The instance protocol (`__bool__`/`__len__`) can raise; route the
+        // pending exception to the current handler before branching.
+        self.emit_exc_check()?;
         Ok(self.builder.ins().icmp_imm(IntCC::NotEqual, truth, 0))
     }
 

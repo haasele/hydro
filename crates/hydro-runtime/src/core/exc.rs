@@ -234,6 +234,14 @@ pub(crate) fn is_os_error_tag(tag: u32) -> bool {
     )
 }
 
+/// Reserved keyword-payload keys for CPython's `OSError` members. They are
+/// private (`$`-prefixed) so they cannot collide with a user keyword, and
+/// [`exception_keyword_names`] never exposes them through constructor
+/// validation.
+const OS_ERRNO_KEY: &str = "$errno";
+const OS_STRERROR_KEY: &str = "$strerror";
+const OS_FILENAME_KEY: &str = "$filename";
+
 /// Whether `tag` is `SyntaxError` or one of its source-position subclasses.
 pub(crate) fn is_syntax_tag(tag: u32) -> bool {
     matches!(tag, SYNTAX_ERROR | INDENTATION_ERROR | TAB_ERROR)
@@ -523,6 +531,306 @@ pub(crate) fn exception_tag_of_class(class: i64) -> Option<u32> {
     })
 }
 
+/// CPython's `OSError.__str__` for the positional constructor payload.
+///
+/// One argument renders as its `str()`; two or more follow CPython's errno
+/// shape (`[Errno N] detail`, plus `: <repr(filename)>` when a third argument
+/// is present and not `None`). This matches CPython 3.14 for `None`, `0` and
+/// non-integer errno values too: the bracket is printed whenever a second
+/// positional argument exists, while the `.errno` attribute keeps the
+/// original object.
+fn os_error_message(values: &[i64], args: &[String]) -> String {
+    let Some((&errno, rest)) = values.split_first() else {
+        return String::new();
+    };
+    let Some((&strerror, tail)) = rest.split_first() else {
+        return args.first().cloned().unwrap_or_default();
+    };
+    let mut message = format!(
+        "[Errno {}] {}",
+        value::to_string(errno),
+        value::to_string(strerror)
+    );
+    if let Some(filename) = tail.first().copied().filter(|&filename| filename != NONE) {
+        message.push_str(": ");
+        message.push_str(&value::repr(filename));
+    }
+    message
+}
+
+/// Tag CPython's `OSError.__new__` substitutes for an integer errno.
+///
+/// Only a call of the base class with an `(errno, strerror[, filename])`
+/// payload is remapped. Calling an explicit subclass keeps that class even
+/// when the errno would map elsewhere (`IsADirectoryError(2, ...)`).
+fn os_error_construction_tag(tag: u32, values: &[i64]) -> u32 {
+    if tag != OS_ERROR || values.len() < 2 {
+        return tag;
+    }
+    value::as_integer(values[0])
+        .and_then(os_error_tag_for_errno)
+        .unwrap_or(tag)
+}
+
+/// CPython's errno-to-subclass table for the built-in `OSError` subclasses.
+#[cfg(unix)]
+fn os_error_tag_for_errno(errno: i64) -> Option<u32> {
+    let errno_tag = if errno == i64::from(libc::EAGAIN)
+        || errno == i64::from(libc::EWOULDBLOCK)
+        || errno == i64::from(libc::EALREADY)
+        || errno == i64::from(libc::EINPROGRESS)
+    {
+        BLOCKING_IO_ERROR
+    } else if errno == i64::from(libc::ECHILD) {
+        CHILD_PROCESS_ERROR
+    } else if errno == i64::from(libc::EPIPE) || errno == i64::from(libc::ESHUTDOWN) {
+        BROKEN_PIPE_ERROR
+    } else if errno == i64::from(libc::ECONNABORTED) {
+        CONNECTION_ABORTED_ERROR
+    } else if errno == i64::from(libc::ECONNREFUSED) {
+        CONNECTION_REFUSED_ERROR
+    } else if errno == i64::from(libc::ECONNRESET) {
+        CONNECTION_RESET_ERROR
+    } else if errno == i64::from(libc::ENETDOWN)
+        || errno == i64::from(libc::ENETRESET)
+        || errno == i64::from(libc::ENETUNREACH)
+        || errno == i64::from(libc::EHOSTDOWN)
+        || errno == i64::from(libc::EHOSTUNREACH)
+    {
+        CONNECTION_ERROR
+    } else if errno == i64::from(libc::EEXIST) {
+        FILE_EXISTS_ERROR
+    } else if errno == i64::from(libc::ENOENT) {
+        FILE_NOT_FOUND_ERROR
+    } else if errno == i64::from(libc::EINTR) {
+        INTERRUPTED_ERROR
+    } else if errno == i64::from(libc::EISDIR) {
+        IS_A_DIRECTORY_ERROR
+    } else if errno == i64::from(libc::ENOTDIR) {
+        NOT_A_DIRECTORY_ERROR
+    } else if errno == i64::from(libc::EPERM) || errno == i64::from(libc::EACCES) {
+        PERMISSION_ERROR
+    } else if errno == i64::from(libc::ESRCH) {
+        PROCESS_LOOKUP_ERROR
+    } else if errno == i64::from(libc::ETIMEDOUT) {
+        TIMEOUT_ERROR
+    } else {
+        return None;
+    };
+    Some(errno_tag)
+}
+
+/// Non-Unix targets have no `errno` table to consult; the base class stays.
+#[cfg(not(unix))]
+fn os_error_tag_for_errno(_errno: i64) -> Option<u32> {
+    None
+}
+
+/// Reserved payload keys for an `OSError` constructor call.
+///
+/// CPython stores `errno`/`strerror` only once a second positional argument
+/// exists (`OSError(2).errno is None`); the filename is present only when a
+/// non-`None` third argument was supplied.
+fn os_error_reserved(values: &[i64]) -> Vec<(String, i64)> {
+    let Some((&errno, rest)) = values.split_first() else {
+        return Vec::new();
+    };
+    let Some((&strerror, tail)) = rest.split_first() else {
+        return Vec::new();
+    };
+    let mut reserved = Vec::with_capacity(3);
+    reserved.push((OS_ERRNO_KEY.to_string(), errno));
+    reserved.push((OS_STRERROR_KEY.to_string(), strerror));
+    if let Some(&filename) = tail.first().filter(|&&filename| filename != NONE) {
+        reserved.push((OS_FILENAME_KEY.to_string(), filename));
+    }
+    reserved
+}
+
+/// Structured `OSError` members parsed from a runtime-raised message.
+struct ParsedOsError {
+    errno: i64,
+    strerror: String,
+    filename: Option<String>,
+}
+
+/// Parses CPython's rendered `OSError` shape out of a flattened message.
+///
+/// Runtime raises produce text (optionally prefixed with a call name):
+/// `read: [Errno 11] Resource temporarily unavailable` or
+/// `[Errno 2] No such file or directory: '/x'`. The marker is located
+/// anywhere in the message; the detail after it loses a trailing repr-quoted
+/// (or path-like) filename.
+fn parse_os_error_message(message: &str) -> Option<ParsedOsError> {
+    if let Some(parsed) = parse_errno_marker_message(message) {
+        return Some(parsed);
+    }
+    parse_os_error_suffix_message(message)
+}
+
+/// Parses CPython's explicit `[Errno N]` shape, located anywhere in `message`.
+fn parse_errno_marker_message(message: &str) -> Option<ParsedOsError> {
+    let marker = message.find("[Errno ")?;
+    let rest = &message[marker + "[Errno ".len()..];
+    let close = rest.find(']')?;
+    let errno = rest[..close].trim().parse::<i64>().ok()?;
+    let after = &rest[close + 1..];
+    let detail = after.strip_prefix(' ').unwrap_or(after);
+    let (strerror, filename) = split_os_error_filename(detail);
+    Some(ParsedOsError {
+        errno,
+        strerror: strerror.to_string(),
+        filename,
+    })
+}
+
+/// Parses a Rust-std ` (os error N)` suffix, e.g.
+/// `read: Bad file descriptor (os error 9)`.
+///
+/// The optional `call: ` prefix and any trailing `: 'filename'` are handled
+/// like the explicit `[Errno N]` shape.
+fn parse_os_error_suffix_message(message: &str) -> Option<ParsedOsError> {
+    const MARKER: &str = " (os error ";
+    let marker = message.rfind(MARKER)?;
+    let rest = &message[marker + MARKER.len()..];
+    let close = rest.find(')')?;
+    let errno = rest[..close].trim().parse::<i64>().ok()?;
+    let before = &message[..marker];
+    let after = &rest[close + 1..];
+    let combined;
+    let detail = if after.is_empty() {
+        before
+    } else {
+        combined = format!("{before}{after}");
+        combined.as_str()
+    };
+    let detail = strip_os_error_call_prefix(detail);
+    let (strerror, filename) = split_os_error_filename(detail);
+    Some(ParsedOsError {
+        errno,
+        strerror: strerror.to_string(),
+        filename,
+    })
+}
+
+/// Drops a leading `call: ` prefix from `detail`, leaving filenames and
+/// multi-word strerror text untouched.
+fn strip_os_error_call_prefix(detail: &str) -> &str {
+    let Some(index) = detail.find(": ") else {
+        return detail;
+    };
+    let prefix = &detail[..index];
+    let is_call = !prefix.is_empty()
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    if is_call {
+        &detail[index + 2..]
+    } else {
+        detail
+    }
+}
+
+/// Splits `detail` into the strerror text and an optional trailing filename.
+fn split_os_error_filename(detail: &str) -> (&str, Option<String>) {
+    let Some(index) = detail.rfind(": ") else {
+        return (detail, None);
+    };
+    let candidate = &detail[index + 2..];
+    if let Some(filename) = unquote_os_error_filename(candidate) {
+        return (&detail[..index], Some(filename));
+    }
+    // An unquoted filename is only recognised when it looks like a path;
+    // otherwise the suffix belongs to the strerror text.
+    if !candidate.is_empty() && (candidate.contains('/') || candidate.contains('\\')) {
+        return (&detail[..index], Some(candidate.to_string()));
+    }
+    (detail, None)
+}
+
+/// Strips a Python `repr` string's quotes and escapes, if `text` is one.
+fn unquote_os_error_filename(text: &str) -> Option<String> {
+    let quote = text.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    let inner = text.strip_prefix(quote)?.strip_suffix(quote)?;
+    let mut out = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for character in inner.chars() {
+        if escaped {
+            out.push(match character {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                other => other,
+            });
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else {
+            out.push(character);
+        }
+    }
+    if escaped {
+        out.push('\\');
+    }
+    Some(out)
+}
+
+/// Reserved payload keys parsed from a runtime-raised message.
+///
+/// The allocated strings are only safely reachable through the returned
+/// vector, so the caller must root the tagged values across the exception
+/// allocation.
+fn os_error_keywords_from_message(message: &str) -> Vec<(String, i64)> {
+    let Some(parsed) = parse_os_error_message(message) else {
+        return Vec::new();
+    };
+    let errno = value::encode_int(parsed.errno).unwrap_or(NONE);
+    let strerror = value::str_from_bytes(parsed.strerror.as_bytes());
+    // `strerror` is not visible to the collector through a Rust local while
+    // the filename allocation below runs.
+    let roots = crate::heap::root_values(&[strerror]);
+    let filename = parsed
+        .filename
+        .map(|filename| value::str_from_bytes(filename.as_bytes()));
+    crate::heap::release_roots(roots);
+    let mut keywords = vec![
+        (OS_ERRNO_KEY.to_string(), errno),
+        (OS_STRERROR_KEY.to_string(), strerror),
+    ];
+    if let Some(filename) = filename {
+        keywords.push((OS_FILENAME_KEY.to_string(), filename));
+    }
+    keywords
+}
+
+/// Substitutes CPython's `OSError` subclass for an errno recovered from a
+/// runtime-raised message. Only the base class is remapped: an explicit
+/// subclass tag (`FileNotFoundError`, `ChildProcessError`, ...) already names
+/// CPython's class and keeps it.
+fn os_error_raise_tag(tag: u32, keywords: &[(String, i64)]) -> u32 {
+    if tag != OS_ERROR {
+        return tag;
+    }
+    keywords
+        .iter()
+        .find_map(|(key, value)| {
+            if key == OS_ERRNO_KEY {
+                value::as_integer(*value)
+            } else {
+                None
+            }
+        })
+        .and_then(os_error_tag_for_errno)
+        .unwrap_or(tag)
+}
+
+/// Whether the payload carries the reserved `OSError` members.
+fn has_reserved_os_keywords(data: &ExcData) -> bool {
+    data.keywords
+        .iter()
+        .any(|(key, _)| key == OS_ERRNO_KEY || key == OS_STRERROR_KEY || key == OS_FILENAME_KEY)
+}
+
 /// Builds a plain built-in exception object `Tag(message)` without raising
 /// it. Used by the class-call path (`ValueError('x')`).
 ///
@@ -542,9 +850,21 @@ pub(crate) fn exception_value_with_keywords(
     tag: u32,
     message: &str,
     args: Vec<String>,
-    keywords: Vec<(String, i64)>,
+    mut keywords: Vec<(String, i64)>,
 ) -> i64 {
-    value::exception_new(ExcData {
+    // `OSError` built through a class call arrives with its message already
+    // rendered (`[Errno 2] detail: 'path'`); recover the structured members
+    // so the attributes work. Constructor calls that still have the original
+    // objects take the `exception_value_from_call` path instead, and a
+    // single-argument message is never interpreted as errno data.
+    if is_os_error_tag(tag) && args.len() >= 2 && !has_reserved_os_keywords_in(&keywords) {
+        keywords.extend(os_error_keywords_from_message(message));
+    }
+    // Parsed strings are only reachable through `keywords` until the payload
+    // owns them, so root the tagged values across the allocation.
+    let keyword_values: Vec<i64> = keywords.iter().map(|(_, value)| *value).collect();
+    let roots = crate::heap::root_values(&keyword_values);
+    let exception = value::exception_new(ExcData {
         tag,
         name: tag_name(tag),
         msg: message.to_string(),
@@ -560,7 +880,16 @@ pub(crate) fn exception_value_with_keywords(
         arg_reprs: Vec::new(),
         keywords,
         object: None,
-    })
+    });
+    crate::heap::release_roots(roots);
+    exception
+}
+
+/// Whether a keyword list already carries the reserved `OSError` members.
+fn has_reserved_os_keywords_in(keywords: &[(String, i64)]) -> bool {
+    keywords
+        .iter()
+        .any(|(key, _)| key == OS_ERRNO_KEY || key == OS_STRERROR_KEY || key == OS_FILENAME_KEY)
 }
 
 /// Keyword names accepted by the built-in exception constructor `tag`.
@@ -650,14 +979,12 @@ fn tuple_repr_from(reprs: &[String]) -> String {
     out
 }
 
-/// Instantiates a built-in exception class the way CPython's
-/// `BaseException.__init__` does: every positional argument is stored in
-/// `args`, `str()` and `repr()` are derived from that tuple, and the
-/// class-specific keyword payload is validated and stored.
-///
-/// `OSError` and its subclasses keep their specialized `(errno, strerror[,
-/// filename])` rendering and are not handled here. An unsupported keyword
-/// reports `TypeError` through the pending exception and returns [`NONE`].
+/// `OSError` and its subclasses keep CPython's specialized `(errno,
+/// strerror[, filename])` rendering: the first two positional arguments (and
+/// a non-`None` filename) are also stored as the reserved payload that
+/// [`exception_attr`] exposes as `.errno`/`.strerror`/`.filename`. An
+/// unsupported keyword reports `TypeError` through the pending exception and
+/// returns [`NONE`].
 pub(crate) fn exception_value_from_call(
     tag: u32,
     values: &[i64],
@@ -687,15 +1014,56 @@ pub(crate) fn exception_value_from_call(
         args.push(value::to_string(value));
         reprs.push(value::repr(value));
     }
-    let message = message_from_args(tag, &args, &reprs);
-    exception_value_with_arguments(
-        tag,
-        &message,
-        args,
-        reprs,
-        values.to_vec(),
-        keywords.to_vec(),
-    )
+    let (message, reserved) = if is_os_error_tag(tag) {
+        (os_error_message(values, &args), os_error_reserved(values))
+    } else {
+        (message_from_args(tag, &args, &reprs), keywords.to_vec())
+    };
+    exception_value_with_arguments(tag, &message, args, reprs, values.to_vec(), reserved)
+}
+
+/// Builds the exception payload for an `OSError`-family class call.
+///
+/// `values` holds the original constructor arguments (at least `errno` and
+/// `strerror`). Calling the base class with an errno CPython maps to a
+/// built-in subclass constructs that subclass instead, so
+/// `OSError(21, "Is a directory", path)` is an `IsADirectoryError` while
+/// `IsADirectoryError(2, ...)` stays an `IsADirectoryError`. The rendered
+/// message and the stored `args` keep every original argument.
+pub(crate) fn exception_value_from_os_call(
+    tag: u32,
+    values: &[i64],
+    keywords: &[(String, i64)],
+) -> i64 {
+    let tag = os_error_construction_tag(tag, values);
+    let rendered: Vec<String> = values
+        .iter()
+        .map(|argument| value::to_string(*argument))
+        .collect();
+    let message = match (values.first(), values.get(1)) {
+        (Some(&errno), Some(&strerror)) => {
+            match (value::as_integer(errno), value::as_str(strerror)) {
+                (Some(errno), Some(text)) => {
+                    let mut message = format!("[Errno {errno}] {text}");
+                    if let Some(filename) = values.get(2).copied().filter(|value| *value != NONE) {
+                        message.push_str(": ");
+                        message.push_str(&value::repr(filename));
+                    }
+                    message
+                }
+                _ => rendered.first().cloned().unwrap_or_default(),
+            }
+        }
+        _ => rendered.first().cloned().unwrap_or_default(),
+    };
+    // Keep the caller's original errno/strerror/filename objects as the
+    // reserved members (CPython stores them as-is) instead of re-parsing the
+    // rendered message and allocating replacements.
+    let mut keywords = keywords.to_vec();
+    if is_os_error_tag(tag) && !has_reserved_os_keywords_in(&keywords) {
+        keywords.extend(os_error_reserved(values));
+    }
+    exception_value_with_keywords(tag, &message, rendered, keywords)
 }
 
 /// CPython's `repr(exception)`: `ClassName(repr(arg), ...)`, or `ClassName()`
@@ -1777,6 +2145,84 @@ pub(crate) fn raise_with_message(tag: u32, message: &str) -> i64 {
     raise_with_message_cause(tag, message, args, Vec::new(), Vec::new(), None, false)
 }
 
+/// Raises `KeyError` with `key` as its single positional argument.
+///
+/// CPython's mapping lookups raise with the original key object
+/// (`PyErr_SetObject(PyExc_KeyError, key)`), so `e.args == (key,)` and both
+/// `str(e)` and `repr(e)` render the key's representation. Raising the
+/// pre-rendered repr as text instead would store the string (`e.args ==
+/// ("(1,)",)`) and lose the object.
+pub(crate) fn raise_key_error(key: i64) -> i64 {
+    // Both renderings allocate, so root the key before either one; the
+    // exception payload then keeps it alive through `arg_values`.
+    let start = crate::heap::root_values(&[key]);
+    let message = value::repr(key);
+    let text = value::to_string(key);
+    let exception = raise_with_message_cause(
+        KEY_ERROR,
+        &message,
+        vec![text],
+        vec![message.clone()],
+        vec![key],
+        None,
+        false,
+    );
+    crate::heap::release_roots(start);
+    exception
+}
+
+/// Raises an OSError-family exception with a preformatted message and
+/// structured errno/strerror/filename members, selecting CPython's
+/// subclass for `errno`.
+pub(crate) fn raise_os_error_with_members(
+    message: &str,
+    errno: i64,
+    strerror: &str,
+    filename: Option<&str>,
+) -> i64 {
+    let tag = os_error_tag_for_errno(errno).unwrap_or(OS_ERROR);
+    let errno_value = value::encode_int(errno).unwrap_or(NONE);
+    let strerror_value = value::str_from_bytes(strerror.as_bytes());
+    // The allocated `strerror` is only reachable through this Rust local while
+    // the filename string allocates.
+    let start = crate::heap::root_values(&[strerror_value]);
+    let filename_value = filename.map(|filename| value::str_from_bytes(filename.as_bytes()));
+    let mut keywords = Vec::with_capacity(3);
+    keywords.push((OS_ERRNO_KEY.to_string(), errno_value));
+    keywords.push((OS_STRERROR_KEY.to_string(), strerror_value));
+    if let Some(filename_value) = filename_value {
+        keywords.push((OS_FILENAME_KEY.to_string(), filename_value));
+    }
+    // As with `raise_with_message_cause`, the tagged members are only visible
+    // through `keywords` until the payload owns them.
+    let keyword_values: Vec<i64> = keywords.iter().map(|(_, value)| *value).collect();
+    crate::heap::root_values(&keyword_values);
+    let (file, line, frame) = current_location();
+    let mut args = vec![strerror.to_string()];
+    if let Some(filename) = filename {
+        args.push(filename.to_string());
+    }
+    let exception = value::exception_new(ExcData {
+        tag,
+        name: tag_name(tag),
+        msg: message.to_string(),
+        file,
+        line,
+        frame,
+        cause: None,
+        context: handled(),
+        suppress_context: false,
+        exit_code: None,
+        args,
+        arg_values: Vec::new(),
+        arg_reprs: Vec::new(),
+        keywords,
+        object: None,
+    });
+    crate::heap::release_roots(start);
+    publish(exception)
+}
+
 /// Source location `(file, line, frame name)` of the innermost activation, as
 /// recorded on a newly raised exception.
 fn current_location() -> (String, u32, String) {
@@ -1832,6 +2278,22 @@ fn raise_with_message_cause(
     if let Some(cause) = cause {
         crate::heap::root_values(&[cause]);
     }
+    // Runtime OS failures arrive as flattened text (`read: [Errno 11] ...`);
+    // recover CPython's structured members while keeping `msg` untouched, so
+    // `str()` and tracebacks do not change for internal raises. Parsing
+    // allocates the member strings, hence after the argument roots above.
+    let os_keywords = if is_os_error_tag(tag) {
+        os_error_keywords_from_message(message)
+    } else {
+        Vec::new()
+    };
+    if !os_keywords.is_empty() {
+        let parsed: Vec<i64> = os_keywords.iter().map(|(_, value)| *value).collect();
+        crate::heap::root_values(&parsed);
+    }
+    // The parsed errno selects CPython's OSError subclass; an explicit
+    // subclass tag keeps its class.
+    let tag = os_error_raise_tag(tag, &os_keywords);
     let data = ExcData {
         tag,
         name: tag_name(tag),
@@ -1846,7 +2308,7 @@ fn raise_with_message_cause(
         args,
         arg_values: values,
         arg_reprs: reprs,
-        keywords: Vec::new(),
+        keywords: os_keywords,
         object: None,
     };
     let exception = value::exception_new(data);
@@ -3184,7 +3646,8 @@ pub(crate) fn star_finish(token: i64) -> i64 {
 /// `BaseException` methods (`__str__`, `__repr__`, `__setstate__`,
 /// `__reduce__`, `__reduce_ex__`, `with_traceback`), plus the keyword-backed
 /// attributes (`AttributeError.name`/`.obj`, `NameError.name`,
-/// `SyntaxError.lineno`/`.offset`/`.text`/`.end_lineno`/`.end_offset`).
+/// `SyntaxError.lineno`/`.offset`/`.text`/`.end_lineno`/`.end_offset`) and
+/// `OSError.errno`/`.strerror`/`.filename`.
 ///
 /// Returns `None` when `value` is not a built-in exception object or when the
 /// name is not an exception attribute, so the caller can raise
@@ -3223,6 +3686,20 @@ pub(crate) fn exception_attr(object: i64, name: &str) -> Option<i64> {
     }
     Some(match name {
         "args" => args_tuple(data),
+        // CPython's `OSError` members. A constructor call stores the original
+        // objects in the reserved payload; a runtime raise parses them out of
+        // its flattened message. Missing members are `None`, like CPython's
+        // member descriptors.
+        "errno" | "strerror" | "filename"
+            if is_os_error_tag(data.tag) || has_reserved_os_keywords(data) =>
+        {
+            let key = match name {
+                "errno" => OS_ERRNO_KEY,
+                "strerror" => OS_STRERROR_KEY,
+                _ => OS_FILENAME_KEY,
+            };
+            keyword_value(data, key).unwrap_or(NONE)
+        }
         "__class__" => value::type_class(object),
         "__cause__" => data.cause.unwrap_or(NONE),
         "__context__" => data.context.unwrap_or(NONE),
@@ -4225,6 +4702,402 @@ mod tests {
     }
 
     #[test]
+    fn os_error_constructor_exposes_cpython_members() {
+        init();
+        let errno = value::encode_int(2).unwrap();
+        let strerror = value::str_from_bytes(b"No such file or directory");
+        let filename = value::str_from_bytes(b"/x");
+        let roots = crate::heap::root_values(&[errno, strerror, filename]);
+        let exc = exception_value_from_call(OS_ERROR, &[errno, strerror, filename], &[]);
+        crate::heap::release_roots(roots);
+        let keep = crate::heap::root_values(&[exc]);
+
+        assert_eq!(exception_attr(exc, "errno"), Some(errno));
+        assert_eq!(exception_attr(exc, "strerror"), Some(strerror));
+        assert_eq!(exception_attr(exc, "filename"), Some(filename));
+        assert_eq!(
+            value::to_string(exc),
+            "[Errno 2] No such file or directory: '/x'"
+        );
+        assert_eq!(
+            value::repr(exc),
+            "OSError(2, 'No such file or directory', '/x')"
+        );
+        crate::heap::release_roots(keep);
+
+        // A single argument is a plain message: CPython does not populate the
+        // errno members from it, even when it is an integer.
+        let boom = value::str_from_bytes(b"boom");
+        let roots = crate::heap::root_values(&[boom]);
+        let plain = exception_value_from_call(OS_ERROR, &[boom], &[]);
+        crate::heap::release_roots(roots);
+        let keep = crate::heap::root_values(&[plain]);
+        assert_eq!(exception_attr(plain, "errno"), Some(NONE));
+        assert_eq!(exception_attr(plain, "strerror"), Some(NONE));
+        assert_eq!(exception_attr(plain, "filename"), Some(NONE));
+        assert_eq!(value::to_string(plain), "boom");
+        crate::heap::release_roots(keep);
+
+        // The class-call path renders the message before constructing the
+        // payload; the structured members are recovered from it.
+        let rendered = exception_value_with_keywords(
+            OS_ERROR,
+            "[Errno 2] No such file or directory: '/x'",
+            vec![
+                "2".to_string(),
+                "No such file or directory".to_string(),
+                "/x".to_string(),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            value::as_integer(exception_attr(rendered, "errno").expect("errno")),
+            Some(2)
+        );
+        assert_eq!(
+            value::as_str(exception_attr(rendered, "strerror").expect("strerror")),
+            Some("No such file or directory")
+        );
+        assert_eq!(
+            value::as_str(exception_attr(rendered, "filename").expect("filename")),
+            Some("/x")
+        );
+        init();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn base_os_error_call_maps_errno_to_cpython_subclass() {
+        init();
+        // `OSError(2, ...)` is constructed as `FileNotFoundError` but keeps
+        // the original args and errno members.
+        let errno = value::encode_int(i64::from(libc::ENOENT)).unwrap();
+        let strerror = value::str_from_bytes(b"No such file");
+        let filename = value::str_from_bytes(b"/x");
+        let roots = crate::heap::root_values(&[errno, strerror, filename]);
+        let exc = exception_value_from_os_call(OS_ERROR, &[errno, strerror, filename], &[]);
+        crate::heap::release_roots(roots);
+        let keep = crate::heap::root_values(&[exc]);
+
+        assert_eq!(
+            value::exception_data(exc).expect("payload").tag,
+            FILE_NOT_FOUND_ERROR
+        );
+        assert_eq!(value::type_name(exc), "FileNotFoundError");
+        assert_eq!(exception_attr(exc, "errno"), Some(errno));
+        assert_eq!(exception_attr(exc, "strerror"), Some(strerror));
+        assert_eq!(exception_attr(exc, "filename"), Some(filename));
+        assert_eq!(value::to_string(exc), "[Errno 2] No such file: '/x'");
+        crate::heap::release_roots(keep);
+
+        // EISDIR is the errpipe-normal case: subprocess builds
+        // `OSError(21, strerror, filename)` and `assertRaises(IsADirectoryError)`
+        // must pass.
+        let errno = value::encode_int(i64::from(libc::EISDIR)).unwrap();
+        let strerror = value::str_from_bytes(b"Is a directory");
+        let filename = value::str_from_bytes(b"/x");
+        let roots = crate::heap::root_values(&[errno, strerror, filename]);
+        let exc = exception_value_from_os_call(OS_ERROR, &[errno, strerror, filename], &[]);
+        crate::heap::release_roots(roots);
+        let keep = crate::heap::root_values(&[exc]);
+
+        assert_eq!(
+            value::exception_data(exc).expect("payload").tag,
+            IS_A_DIRECTORY_ERROR
+        );
+        assert_eq!(value::type_name(exc), "IsADirectoryError");
+        assert_eq!(exception_attr(exc, "errno"), Some(errno));
+        assert_eq!(value::to_string(exc), "[Errno 21] Is a directory: '/x'");
+        crate::heap::release_roots(keep);
+
+        // An errno with no mapped subclass stays base `OSError`.
+        let errno = value::encode_int(9999).unwrap();
+        let strerror = value::str_from_bytes(b"odd");
+        let roots = crate::heap::root_values(&[errno, strerror]);
+        let exc = exception_value_from_os_call(OS_ERROR, &[errno, strerror], &[]);
+        crate::heap::release_roots(roots);
+        let keep = crate::heap::root_values(&[exc]);
+        assert_eq!(value::exception_data(exc).expect("payload").tag, OS_ERROR);
+        assert_eq!(value::type_name(exc), "OSError");
+        assert_eq!(value::to_string(exc), "[Errno 9999] odd");
+        crate::heap::release_roots(keep);
+        init();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_os_error_subclass_call_keeps_its_class() {
+        init();
+        // An explicit subclass is never remapped, even for an errno that
+        // would select a different subclass from the base class.
+        let errno = value::encode_int(i64::from(libc::ENOENT)).unwrap();
+        let strerror = value::str_from_bytes(b"No such file");
+        let filename = value::str_from_bytes(b"/x");
+        let roots = crate::heap::root_values(&[errno, strerror, filename]);
+        let exc =
+            exception_value_from_os_call(IS_A_DIRECTORY_ERROR, &[errno, strerror, filename], &[]);
+        crate::heap::release_roots(roots);
+        let keep = crate::heap::root_values(&[exc]);
+
+        assert_eq!(
+            value::exception_data(exc).expect("payload").tag,
+            IS_A_DIRECTORY_ERROR
+        );
+        assert_eq!(value::type_name(exc), "IsADirectoryError");
+        assert_eq!(exception_attr(exc, "errno"), Some(errno));
+        crate::heap::release_roots(keep);
+        init();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn except_os_error_catches_errno_mapped_subclass() {
+        init();
+        let errno = value::encode_int(i64::from(libc::EISDIR)).unwrap();
+        let strerror = value::str_from_bytes(b"Is a directory");
+        let filename = value::str_from_bytes(b"/x");
+        let roots = crate::heap::root_values(&[errno, strerror, filename]);
+        let exc = exception_value_from_os_call(OS_ERROR, &[errno, strerror, filename], &[]);
+        crate::heap::release_roots(roots);
+        let keep = crate::heap::root_values(&[exc]);
+        assert_eq!(raise_value(exc), NONE);
+        assert_eq!(matches_handler(OS_ERROR), 1);
+        assert_eq!(matches_handler(IS_A_DIRECTORY_ERROR), 1);
+        assert_eq!(matches_handler(FILE_NOT_FOUND_ERROR), 0);
+        crate::heap::release_roots(keep);
+        init();
+    }
+
+    #[test]
+    fn runtime_os_error_raises_parse_cpython_members() {
+        init();
+        raise_with_message(
+            OS_ERROR,
+            "read: [Errno 11] Resource temporarily unavailable",
+        );
+        let exc = pending_value();
+        // EAGAIN selects CPython's BlockingIOError; other targets keep the
+        // base class.
+        #[cfg(unix)]
+        assert_eq!(
+            value::exception_data(exc).expect("payload").tag,
+            BLOCKING_IO_ERROR
+        );
+        #[cfg(not(unix))]
+        assert_eq!(value::exception_data(exc).expect("payload").tag, OS_ERROR);
+        assert_eq!(
+            value::as_integer(exception_attr(exc, "errno").expect("errno")),
+            Some(11)
+        );
+        assert_eq!(
+            value::as_str(exception_attr(exc, "strerror").expect("strerror")),
+            Some("Resource temporarily unavailable")
+        );
+        assert_eq!(exception_attr(exc, "filename"), Some(NONE));
+        // The flattened diagnostic message is preserved for `str()`.
+        assert_eq!(
+            value::to_string(exc),
+            "read: [Errno 11] Resource temporarily unavailable"
+        );
+
+        raise_with_message(OS_ERROR, "[Errno 2] No such file or directory: '/x'");
+        let with_path = pending_value();
+        #[cfg(unix)]
+        assert_eq!(
+            value::exception_data(with_path).expect("payload").tag,
+            FILE_NOT_FOUND_ERROR
+        );
+        assert_eq!(
+            value::as_integer(exception_attr(with_path, "errno").expect("errno")),
+            Some(2)
+        );
+        assert_eq!(
+            value::as_str(exception_attr(with_path, "strerror").expect("strerror")),
+            Some("No such file or directory")
+        );
+        assert_eq!(
+            value::as_str(exception_attr(with_path, "filename").expect("filename")),
+            Some("/x")
+        );
+
+        // `OSError` subclasses expose the same members.
+        raise_with_message(CHILD_PROCESS_ERROR, "[Errno 10] No child processes");
+        let child = pending_value();
+        assert_eq!(
+            value::exception_data(child).expect("payload").tag,
+            CHILD_PROCESS_ERROR
+        );
+        assert_eq!(
+            value::as_integer(exception_attr(child, "errno").expect("errno")),
+            Some(10)
+        );
+        assert_eq!(
+            value::as_str(exception_attr(child, "strerror").expect("strerror")),
+            Some("No child processes")
+        );
+        assert_eq!(exception_attr(child, "filename"), Some(NONE));
+        init();
+    }
+
+    #[test]
+    fn runtime_os_error_suffix_messages_parse_cpython_members() {
+        init();
+        raise_with_message(OS_ERROR, "read: Bad file descriptor (os error 9)");
+        let exc = pending_value();
+        // EBADF has no CPython subclass, so the base class stays.
+        assert_eq!(value::exception_data(exc).expect("payload").tag, OS_ERROR);
+        assert_eq!(
+            value::as_integer(exception_attr(exc, "errno").expect("errno")),
+            Some(9)
+        );
+        assert_eq!(
+            value::as_str(exception_attr(exc, "strerror").expect("strerror")),
+            Some("Bad file descriptor")
+        );
+        assert_eq!(exception_attr(exc, "filename"), Some(NONE));
+        // The flattened diagnostic message is preserved for `str()`.
+        assert_eq!(
+            value::to_string(exc),
+            "read: Bad file descriptor (os error 9)"
+        );
+
+        // A trailing filename survives the suffix stripping.
+        raise_with_message(
+            OS_ERROR,
+            "open: No such file or directory (os error 2): '/x'",
+        );
+        let with_path = pending_value();
+        assert_eq!(
+            value::as_integer(exception_attr(with_path, "errno").expect("errno")),
+            Some(2)
+        );
+        assert_eq!(
+            value::as_str(exception_attr(with_path, "strerror").expect("strerror")),
+            Some("No such file or directory")
+        );
+        assert_eq!(
+            value::as_str(exception_attr(with_path, "filename").expect("filename")),
+            Some("/x")
+        );
+        init();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_os_error_raise_selects_cpython_subclass() {
+        init();
+        raise_with_message(OS_ERROR, "write: [Errno 32] Broken pipe");
+        let broken_pipe = pending_value();
+        assert_eq!(
+            value::exception_data(broken_pipe).expect("payload").tag,
+            BROKEN_PIPE_ERROR
+        );
+        assert_eq!(value::type_name(broken_pipe), "BrokenPipeError");
+        assert_eq!(
+            value::to_string(broken_pipe),
+            "write: [Errno 32] Broken pipe"
+        );
+        assert_eq!(
+            value::as_integer(exception_attr(broken_pipe, "errno").expect("errno")),
+            Some(32)
+        );
+
+        // EBADF has no subclass, so the base class stays.
+        raise_with_message(OS_ERROR, "close: Bad file descriptor (os error 9)");
+        assert_eq!(
+            value::exception_data(pending_value()).expect("payload").tag,
+            OS_ERROR
+        );
+
+        raise_with_message(OS_ERROR, "[Errno 2] No such file or directory: '/x'");
+        assert_eq!(
+            value::exception_data(pending_value()).expect("payload").tag,
+            FILE_NOT_FOUND_ERROR
+        );
+
+        // The Rust-std suffix shape selects the same subclass as `[Errno N]`.
+        raise_with_message(
+            OS_ERROR,
+            "open: No such file or directory (os error 2): '/x'",
+        );
+        let suffix = pending_value();
+        assert_eq!(
+            value::exception_data(suffix).expect("payload").tag,
+            FILE_NOT_FOUND_ERROR
+        );
+        assert_eq!(value::type_name(suffix), "FileNotFoundError");
+        assert_eq!(
+            value::to_string(suffix),
+            "open: No such file or directory (os error 2): '/x'"
+        );
+
+        // An explicit subclass tag is never remapped.
+        raise_with_message(
+            IS_A_DIRECTORY_ERROR,
+            "[Errno 2] No such file or directory: '/x'",
+        );
+        let explicit = pending_value();
+        assert_eq!(
+            value::exception_data(explicit).expect("payload").tag,
+            IS_A_DIRECTORY_ERROR
+        );
+        assert_eq!(value::type_name(explicit), "IsADirectoryError");
+        init();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raise_os_error_with_members_keeps_message_and_sets_members() {
+        init();
+        raise_os_error_with_members(
+            "open: [Errno 2] No such file or directory: '/x'",
+            2,
+            "No such file or directory",
+            Some("/x"),
+        );
+        let exc = pending_value();
+        assert_eq!(
+            value::exception_data(exc).expect("payload").tag,
+            FILE_NOT_FOUND_ERROR
+        );
+        assert_eq!(value::type_name(exc), "FileNotFoundError");
+        assert_eq!(
+            value::to_string(exc),
+            "open: [Errno 2] No such file or directory: '/x'"
+        );
+        assert_eq!(
+            value::as_integer(exception_attr(exc, "errno").expect("errno")),
+            Some(2)
+        );
+        assert_eq!(
+            value::as_str(exception_attr(exc, "strerror").expect("strerror")),
+            Some("No such file or directory")
+        );
+        assert_eq!(
+            value::as_str(exception_attr(exc, "filename").expect("filename")),
+            Some("/x")
+        );
+
+        // An errno without a subclass keeps the base class, and a missing
+        // filename leaves the member as `None`.
+        raise_os_error_with_members("boom", 9999, "odd", None);
+        let plain = pending_value();
+        assert_eq!(value::exception_data(plain).expect("payload").tag, OS_ERROR);
+        assert_eq!(value::type_name(plain), "OSError");
+        assert_eq!(value::to_string(plain), "boom");
+        assert_eq!(
+            value::as_integer(exception_attr(plain, "errno").expect("errno")),
+            Some(9999)
+        );
+        assert_eq!(
+            value::as_str(exception_attr(plain, "strerror").expect("strerror")),
+            Some("odd")
+        );
+        assert_eq!(exception_attr(plain, "filename"), Some(NONE));
+        init();
+    }
+
+    #[test]
     fn keyword_attributes_are_exposed_and_default_to_none() {
         init();
         let name = value::str_from_bytes(b"attr");
@@ -4772,6 +5645,30 @@ mod tests {
 
         // `OSError`-family construction is not routed here; the tag-only
         // payload still renders consistently.
+        init();
+    }
+
+    #[test]
+    fn runtime_key_error_keeps_the_key_object() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        init();
+        crate::heap::reset();
+        // `d[(1,)]`: the KeyError carries the tuple itself, so `e.args` is
+        // `((1,),)` and `str(e)` is the tuple's repr instead of the text
+        // `"(1,)"`.
+        let one = value::encode_int(1).expect("representable");
+        let key = value::tuple_new(vec![one]);
+        assert_eq!(raise_key_error(key), NONE);
+        assert!(pending());
+        assert_eq!(pending_tag(), KEY_ERROR as i64);
+        let exception = pending_value();
+        let data = value::exception_data(exception).expect("exception object");
+        assert_eq!(data.msg, "(1,)");
+        assert_eq!(data.arg_values, vec![key]);
+        assert_eq!(data.arg_reprs, vec!["(1,)".to_string()]);
+        assert_eq!(args_text(exception), vec!["(1,)".to_string()]);
+        assert_eq!(value::to_string(exception), "(1,)");
+        assert_eq!(exception_repr(data), "KeyError((1,))");
         init();
     }
 

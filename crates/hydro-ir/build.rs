@@ -103,7 +103,6 @@ const ORDER: &[&str] = &[
     "FNMATCH",
     "GETOPT",
     "MIMETYPES",
-    "SUBPROCESS",
     "TMPFILE",
     "SHUTIL",
     "TEXTWRAP",

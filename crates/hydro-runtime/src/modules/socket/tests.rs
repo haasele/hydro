@@ -514,7 +514,10 @@ fn load_verify_locations_reads_real_ca_files() {
         "_ssl_context_load_verify_locations",
         &[context, ssl_text(&missing.to_string_lossy()), NONE, NONE],
     );
-    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+    assert_eq!(
+        exc::pending_tag(),
+        crate::exc::FILE_NOT_FOUND_ERROR as i64
+    );
     assert!(context_error_message().contains("No such file"));
     exc::clear();
 
@@ -570,7 +573,10 @@ fn load_cert_chain_reads_real_certificate_and_key_files() {
         "_ssl_context_load_cert_chain",
         &[context, ssl_text(&missing.to_string_lossy()), NONE, NONE],
     );
-    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+    assert_eq!(
+        exc::pending_tag(),
+        crate::exc::FILE_NOT_FOUND_ERROR as i64
+    );
     exc::clear();
 
     let bad_key = write_fixture(&dir, "bad-key.pem", "not a private key\n");
