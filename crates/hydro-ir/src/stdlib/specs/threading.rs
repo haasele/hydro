@@ -9,16 +9,9 @@ pub static THREADING: ModuleSpec = ModuleSpec {
         // *, daemon=None, context=None)`: Hydro uses a reduced slot layout
         // (`target`, `args`, `name`, `daemon`, `kwargs`, `context`) so
         // existing callers keep their positional order while `kwargs` can be
-<<<<<<< HEAD
         // bound by name and merged onto the target invocation and `context`
         // selects the `contextvars.Context` the body runs in. Every slot
         // defaults to `None`, so `Thread()` is valid.
-=======
-        // bound by name and merged onto the target invocation. `context` is
-        // accepted for signature compatibility; the runtime does not switch
-        // context (its threads start with a copy of the caller's context).
-        // Every slot defaults to `None`, so `Thread()` is valid.
->>>>>>> main
         kw(
             "Thread",
             0,

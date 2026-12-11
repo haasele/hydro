@@ -703,20 +703,6 @@ pub(crate) fn io_file_class(class: value::FileClass) -> i64 {
     }
 }
 
-/// The cached `io.BufferedRandom` class value.
-///
-/// `FileClass` carries one class per file object, so a random-access file
-/// view reports the buffered class it was wrapped as; this class value exists
-/// for the module attribute (`isinstance`/`type` identity) and for the
-/// constructor the module call dispatch runs.
-fn buffered_random_class() -> i64 {
-    in_memory_class(
-        "BufferedRandom",
-        io_base_class("BufferedIOBase"),
-        Vec::new(),
-    )
-}
-
 fn string_io_class() -> i64 {
     in_memory_class(
         "StringIO",
@@ -1934,15 +1920,6 @@ fn buffered_writer_new(args: &[i64]) -> i64 {
     }
 }
 
-<<<<<<< HEAD
-/// `io.BufferedRandom(raw, buffer_size=DEFAULT_BUFFER_SIZE)`.
-///
-/// Random access needs one binary stream that supports both directions. An
-/// `io.BytesIO` already is that stream, so the constructor returns it as the
-/// buffered view (like [`buffered_writer_new`] does for its sink); a file
-/// object yields a second view sharing the body and cursor. A read-only raw
-/// stream cannot back `BufferedRandom`, matching CPython's rejection.
-=======
 /// The cached `io.BufferedRandom` class.
 ///
 /// A `BytesIO` raw stream has no native file body to share, so the constructor
@@ -2044,7 +2021,6 @@ fn buffered_random_method(method: &str, args: &[i64]) -> i64 {
 /// The raw stream must be a binary file object opened for both reading and
 /// writing; a `BytesIO` is wrapped in the native class, a native file object
 /// becomes a second view with the `BufferedRandom` class.
->>>>>>> main
 fn buffered_random_new(args: &[i64]) -> i64 {
     let Some(&raw) = args.first() else {
         return exc::raise_with_message(
@@ -2052,13 +2028,6 @@ fn buffered_random_new(args: &[i64]) -> i64 {
             "BufferedRandom() missing required argument 'raw'",
         );
     };
-<<<<<<< HEAD
-    if let Err(raised) = buffered_size_arg(args, "BufferedRandom") {
-        return raised;
-    }
-    if let Some(stream) = bytes_io_instance(raw) {
-        return stream;
-=======
     if let Some(stream) = bytes_io_instance(raw) {
         if let Err(raised) = buffered_size_arg(args, "BufferedRandom") {
             return raised;
@@ -2069,7 +2038,6 @@ fn buffered_random_new(args: &[i64]) -> i64 {
         io_store(instance, IO_CLOSED, FALSE);
         heap::release_roots(roots);
         return instance;
->>>>>>> main
     }
     let Some(file) = value::as_file(raw) else {
         return exc::raise_with_message(
@@ -2089,12 +2057,6 @@ fn buffered_random_new(args: &[i64]) -> i64 {
     if file.closed() {
         return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
     }
-<<<<<<< HEAD
-    if file.mode() == 'r' {
-        return exc::raise_with_message(VALUE_ERROR, "File or stream is not writable.");
-    }
-    match value::file_wrap(raw, value::FileClass::BufferedWriter) {
-=======
     if !file.is_read_write() {
         let message = if file.mode() == 'r' {
             "underlying stream is not writable"
@@ -2107,23 +2069,15 @@ fn buffered_random_new(args: &[i64]) -> i64 {
         return raised;
     }
     match value::file_wrap(raw, value::FileClass::BufferedRandom) {
->>>>>>> main
         Some(wrapped) => wrapped,
         None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
     }
 }
 
-<<<<<<< HEAD
-/// Decodes raw buffer bytes through the existing native UTF-8 codec so the
-/// `strict`/`ignore`/`replace` (and registered) error handlers are the ones
-/// `codecs` already implements.
-fn tw_decode(data: &[u8], errors: i64) -> Result<String, i64> {
-=======
 /// Decodes raw buffer bytes through the `codecs` dispatcher so the wrapper's
 /// declared encoding and its `errors` handler (`strict`/`ignore`/`replace`
 /// and the registered handlers) are the ones `codecs` already implements.
 fn tw_decode(instance: i64, data: &[u8]) -> Result<String, i64> {
->>>>>>> main
     let bytes = value::bytes_new(data.to_vec());
     let encoding = value::str_from_bytes(tw_encoding(instance).name().as_bytes());
     let decoded = codecs::call("decode", &[bytes, encoding, tw_errors(instance)]);
@@ -3249,11 +3203,7 @@ fn io_getattr(module: &str, name: &str) -> Option<i64> {
             "_FileIO" => return Some(io_file_class(value::FileClass::FileIO)),
             "_BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
             "_BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
-<<<<<<< HEAD
-            "_BufferedRandom" => return Some(buffered_random_class()),
-=======
             "_BufferedRandom" => return Some(io_file_class(value::FileClass::BufferedRandom)),
->>>>>>> main
             _ => {}
         }
     }
@@ -3270,11 +3220,7 @@ fn io_getattr(module: &str, name: &str) -> Option<i64> {
             "FileIO" => return Some(io_file_class(value::FileClass::FileIO)),
             "BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
             "BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
-<<<<<<< HEAD
-            "BufferedRandom" => return Some(buffered_random_class()),
-=======
             "BufferedRandom" => return Some(io_file_class(value::FileClass::BufferedRandom)),
->>>>>>> main
             // `Lib/io.py`'s simple blocking-I/O ABCs; pure Python, so `_io`
             // does not expose them.
             "Reader" if module == "io" => return Some(io_protocol_class("Reader")),

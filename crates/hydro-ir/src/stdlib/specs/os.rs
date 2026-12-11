@@ -2,11 +2,7 @@
 
 use super::super::prelude::*;
 
-<<<<<<< HEAD
-pub(crate) static OS_FUNCTIONS: [FunctionSpec; 91] = [
-=======
-pub(crate) static OS_FUNCTIONS: [FunctionSpec; 105] = [
->>>>>>> main
+pub(crate) static OS_FUNCTIONS: [FunctionSpec; 107] = [
         f("getpid", 0, 0, Type::Int),
         f("getppid", 0, 0, Type::Int),
         f("cpu_count", 0, 0, Type::Int),
@@ -319,11 +315,7 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 105] = [
         ),
 ];
 
-<<<<<<< HEAD
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 49] = [
-=======
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 53] = [
->>>>>>> main
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 55] = [
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
@@ -427,7 +419,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn os_closerange_spec_is_positional_only() {
         let closerange = function("os", "closerange").expect("os.closerange");
         assert_eq!(
@@ -437,7 +428,10 @@ mod tests {
         assert!(
             closerange.params.is_empty(),
             "os.closerange is a C-level function with positional-only parameters"
-=======
+        );
+    }
+
+    #[test]
     fn os_times_and_times_result_specs_are_registered() {
         let times = function("os", "times").expect("os.times");
         assert_eq!((times.min_args, times.max_args), (0, 0));
@@ -446,7 +440,6 @@ mod tests {
         assert_eq!(
             constant("os", "times_result").expect("os.times_result").ty,
             Type::Any
->>>>>>> main
         );
     }
 }

@@ -105,27 +105,12 @@ fn parse_module(
 /// once per canonical path; missing files and incompatible
 /// extensions are reported as diagnostics. Import cycles bind the edge that
 /// reaches a module still being initialized late, through its runtime global
-<<<<<<< HEAD
-/// table, so each unit is compiled and initialized exactly once. Absolute
-/// imports nested inside functions and classes only run when that code does:
-/// they are recorded but never loaded, and reading a name they bind raises the
-/// runtime import error instead of failing compilation. The exception is a
-/// bundled standard-library source (`import copy` inside a function): Hydro
-/// ships it, so it can be compiled eagerly without changing any third-party
-/// laziness. A *relative* nested import names a module of the importing
-/// package, which the program already ships, so it is linked like a
-/// module-level import (`from .thread import ThreadPoolExecutor` inside
-/// `concurrent.futures.__getattr__`); a target that cannot be compiled keeps
-/// its runtime stub.
-/// Imports inside module-level
-=======
 /// table, so each unit is compiled and initialized exactly once. Imports
 /// nested inside functions and classes only run when that code does: they are
 /// recorded, and a declaration-only module from a site-packages tree or the
 /// vendored standard library is linked ahead of the program so its member is a
 /// compile-time binding; any other nested import raises the runtime import
 /// error instead of failing compilation. Imports inside module-level
->>>>>>> main
 /// control flow (`if`/`for`/`while`/`with`) run while the module initializes,
 /// so a module found on the search path is linked like a top-level import
 /// while an absent one stays deferred; a module-level `try` body links only
@@ -164,21 +149,12 @@ pub fn check_file(path: &Path) -> Result<Program, Vec<Diagnostic>> {
         root.clone(),
     );
     if entry.is_some() && loader.diags.is_empty() {
-<<<<<<< HEAD
-        // Bundled stdlib sources named by nested imports were already linked
-        // during the scan. Nested third-party imports stay deferred until
-        // every dependency is initialized; then a declaration-only
-        // site-packages module can be linked eagerly and its member becomes a
-        // normal import target at runtime.
-        loader.preload_deferred_site_modules(&root);
-=======
         // Nested imports are deferred while the importing module is still
         // being scanned. Once every dependency is initialized, a
         // declaration-only site-packages or vendored standard-library module
         // can be linked eagerly and its member becomes a normal import target
         // at runtime.
         loader.preload_deferred_modules(&root);
->>>>>>> main
         // A compiled extension imports Python modules from its own
         // package while it initializes; link those support modules and put
         // them before the unit that loads the extension.
@@ -346,17 +322,10 @@ pub(crate) struct LoadedModule {
     /// helper can read the names it published before importing the helper.
     late: Vec<String>,
     /// Imports nested in functions, classes or compound bodies, recorded by
-<<<<<<< HEAD
-    /// the scan as `(module, member)` pairs. They are not linked — except a
-    /// bundled standard-library source, which has a unit Hydro ships — so the
-    /// lowerer binds their names to a runtime `RuntimeError` stub unless the
-    /// module is already a visible dependency or native.
-=======
     /// the scan as `(module, member)` pairs. [`ModuleLoader`] preloads the
     /// declaration-only modules from a site tree or the vendored standard
     /// library and replaces their records with dependency edges; a record that
     /// survives binds a runtime import stub instead.
->>>>>>> main
     deferred: Vec<(String, Option<String>)>,
     /// Module-level `from X import *` targets of this unit (see
     /// [`ImportScan::star_imports`]).
@@ -2851,19 +2820,6 @@ fn bundled_stdlib_root() -> Option<PathBuf> {
     ROOT.clone()
 }
 
-/// Whether `path` is a source file of the vendored standard library.
-///
-/// Modules from this tree ship with Hydro, so they are available exactly like
-/// native specs: a preload dry run must not treat them as third-party
-/// dependencies that need their own chain resolved.
-fn is_bundled_stdlib_path(path: &Path) -> bool {
-    let Some(root) = bundled_stdlib_root() else {
-        return false;
-    };
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canonical.starts_with(&root)
-}
-
 /// Whether `name` resolves to a module from the vendored standard library.
 ///
 /// Such a module ships with Hydro, so an import of it is available in the same
@@ -4778,11 +4734,19 @@ fn initializer_unit_ready(
         if dep == index || dep >= units.len() {
             continue;
         }
+        // A nested import only runs when the enclosing function is called, so
+        // `unit_initializer_order` may relax its edge to break an initializer
+        // cycle. Honour that decision here as well; otherwise the target's
+        // cycle back to the importer keeps `order` from being followed.
         let relaxed = reversed
             .get(&index)
-            .is_some_and(|submodules| submodules.contains(&dep));
+            .is_some_and(|submodules| submodules.contains(&dep))
+            || units[index].deferred_deps.contains(&dep);
         if !relaxed && !placed[dep] {
             return false;
+        }
+        if relaxed && units[index].deferred_deps.contains(&dep) {
+            continue;
         }
         if pushed
             .get(dep)

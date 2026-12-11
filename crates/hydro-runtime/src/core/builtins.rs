@@ -36,41 +36,6 @@ fn render_args(argv: &[i64]) -> String {
     out
 }
 
-<<<<<<< HEAD
-/// Writes `text` to the current `sys.stdout`, falling back to the process
-/// stream when the module value is missing or `None`.
-///
-/// CPython's `print` writes through the object bound to `sys.stdout`, so a
-/// program (or `contextlib.redirect_stdout`/doctest) that rebinds it captures
-/// the output. `flush=True` calls the same object's `flush`.
-fn write_sys_stdout(text: &str, flush: bool) -> i64 {
-    let stdout = modules::module_get_by_name("sys", "stdout");
-    if stdout == NONE {
-        let stdio = std::io::stdout();
-        let mut stdio = stdio.lock();
-        let _ = stdio.write_all(text.as_bytes());
-        if flush {
-            let _ = stdio.flush();
-        }
-        return NONE;
-    }
-    let written = value::str_alloc(text.to_string());
-    let roots = crate::heap::root_values(&[stdout, written]);
-    let arguments = [written];
-    let result = crate::methods::call(stdout, b"write".as_ptr(), 5, 1, arguments.as_ptr());
-    if exc::pending() {
-        crate::heap::release_roots(roots);
-        return result;
-    }
-    if flush {
-        let _ = crate::methods::call(stdout, b"flush".as_ptr(), 5, 0, std::ptr::null());
-    }
-    crate::heap::release_roots(roots);
-    NONE
-}
-
-/// `print(*argv)`: space-separated `str()` output plus a newline.
-=======
 /// A program rebinding of `sys.stdout` (`contextlib.redirect_stdout` and
 /// friends), which `print` must route through exactly like CPython.
 ///
@@ -101,8 +66,26 @@ fn write_redirected_stdout(stream: i64, text: &str, flush: bool) -> i64 {
     NONE
 }
 
+/// Writes `text` to the current `sys.stdout`, falling back to the process
+/// stream when the module value has not been rebound.
+///
+/// CPython's `print` writes through the object bound to `sys.stdout`, so a
+/// program (or `contextlib.redirect_stdout`/doctest) that rebinds it captures
+/// the output. `flush=true` calls the same object's `flush`.
+fn write_sys_stdout(text: &str, flush: bool) -> i64 {
+    if let Some(stream) = redirected_stdout() {
+        return write_redirected_stdout(stream, text, flush);
+    }
+    let stdout = std::io::stdout();
+    let mut stdout = stdout.lock();
+    let _ = stdout.write_all(text.as_bytes());
+    if flush {
+        let _ = stdout.flush();
+    }
+    NONE
+}
+
 /// `print(*argv)`: space-separated `str()` output plus a newline, flushed.
->>>>>>> main
 /// Returns `None`.
 pub(crate) fn print(argc: usize, argv: *const i64) -> i64 {
     let args: &[i64] = if argc == 0 || argv.is_null() {
@@ -113,18 +96,7 @@ pub(crate) fn print(argc: usize, argv: *const i64) -> i64 {
     };
     let mut text = render_args(args);
     text.push('\n');
-<<<<<<< HEAD
-    write_sys_stdout(&text, false)
-=======
-    if let Some(stream) = redirected_stdout() {
-        return write_redirected_stdout(stream, &text, true);
-    }
-    let stdout = std::io::stdout();
-    let mut stdout = stdout.lock();
-    let _ = stdout.write_all(text.as_bytes());
-    let _ = stdout.flush();
-    NONE
->>>>>>> main
+    write_sys_stdout(&text, true)
 }
 
 /// `print(*args, sep=..., end=..., file=..., flush=...)`.
@@ -191,25 +163,10 @@ pub(crate) fn print_with_keywords(
     }
     text.push_str(&end);
     if file == NONE {
-<<<<<<< HEAD
         // `file` defaults to the current `sys.stdout`, which a program may
-        // have rebound (doctest and `contextlib.redirect_stdout` do).
-        return write_sys_stdout(&text, flush);
-=======
-        if let Some(stream) = redirected_stdout() {
-            // `print(..., end=...)` keeps CPython's implicit flush only for
-            // interactive streams; the fast path below always flushes, so the
-            // redirected path does the same for compatibility.
-            return write_redirected_stdout(stream, &text, true);
-        }
-        let stdout = std::io::stdout();
-        let mut stdout = stdout.lock();
-        let _ = stdout.write_all(text.as_bytes());
-        // The existing positional `print` always flushes; keep that behaviour
-        // (and honour an explicit `flush=True`).
-        let _ = stdout.flush();
-        return NONE;
->>>>>>> main
+        // have rebound (doctest and `contextlib.redirect_stdout` do). The
+        // existing positional `print` always flushes; keep that behaviour.
+        return write_sys_stdout(&text, true);
     }
     let written = value::str_alloc(text);
     let arguments = [written];
@@ -913,7 +870,9 @@ pub(crate) fn abs(v: i64) -> i64 {
     if let Some(f) = value::as_float(v) {
         return value::float_new(f.abs());
     }
-<<<<<<< HEAD
+    if let Some((real, imag)) = complex_components(v) {
+        return value::float_new(real.hypot(imag));
+    }
     // CPython's `PyNumber_Absolute` gives `__abs__` first refusal for every
     // non-numeric value. `NotImplemented` falls through to the operand error.
     if let Some(result) = ops::instance_method_call(v, "__abs__", &[v]) {
@@ -928,22 +887,6 @@ pub(crate) fn abs(v: i64) -> i64 {
     // not the runtime's generic "instance" spelling.
     let name = value::instance_class_name(v).unwrap_or_else(|| value::type_name(v));
     exc::raise_with_message(TYPE_ERROR, &format!("bad operand type for abs(): '{name}'"))
-=======
-    if let Some((real, imag)) = complex_components(v) {
-        return value::float_new(real.hypot(imag));
-    }
-    // `abs(obj)` runs the instance `__abs__` slot before reporting the
-    // operand type, exactly like CPython's `PyNumber_Absolute`.
-    if value::as_instance(v).is_some() {
-        if let Some(result) = crate::core::ops::instance_method_call(v, "__abs__", &[v]) {
-            return result;
-        }
-    }
-    exc::raise_with_message(
-        TYPE_ERROR,
-        &format!("bad operand type for abs(): '{}'", value::type_name(v)),
-    )
->>>>>>> main
 }
 
 /// `divmod(a, b)`: Python's floored quotient and remainder as a 2-tuple.
@@ -3025,12 +2968,8 @@ pub(crate) fn call_kw(
     if value::as_ext_object(function).is_some() {
         return modules::extension::ext_object_call_kw(function, argc, argv, kwargc, kw_argv);
     }
-<<<<<<< HEAD
-    // Static methods are callable and forward keywords to the target.
-=======
     // A `staticmethod` object is callable and forwards both arguments and
     // keywords to its wrapped target (Python 3.10+).
->>>>>>> main
     if let Some(state) = value::as_descriptor(function) {
         if state.kind == value::DescriptorKind::Staticmethod {
             return call_kw(state.target, argc, argv, kwargc, kw_argv);
@@ -8510,21 +8449,7 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         },
         Builtin::Bool => match args {
             [] => value::FALSE,
-<<<<<<< HEAD
-            [value] => {
-                // `bool(x)` runs the `__bool__`/`__len__` protocol, which can
-                // raise (a `__bool__` returning a non-bool); the infallible
-                // truthiness helpers would silently coerce it.
-                let truth = methods::truth_test(*value);
-                if exc::pending() {
-                    NONE
-                } else {
-                    value::bool_value(truth)
-                }
-            }
-=======
             [value] => value::truthy_value(*value),
->>>>>>> main
             _ => builtin_arity_error("bool", "at most 1", argc),
         },
         Builtin::Type => match args {

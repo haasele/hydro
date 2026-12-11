@@ -528,7 +528,6 @@ fn pickle_pickler_class_dumps_through_the_module_helper() {
     assert!(value::as_class(get("pickle", "Pickler")).is_some());
 }
 
-<<<<<<< HEAD
 
 #[test]
 fn pickle_shares_instance_and_iterator_target_identity() {
@@ -764,7 +763,8 @@ fn pickle_loads_restores_legacy_cpython_range_iterator_streams() {
         assert!(!exc::pending(), "next {payload:?}: {}", message());
         assert_eq!(items, vec![int(14), int(16), int(18)], "{payload:?}");
     }
-=======
+}
+
 #[test]
 fn pickle_buffer_missing_argument_raises_at_runtime() {
     exc::init();
@@ -785,5 +785,4 @@ fn pickle_buffer_missing_argument_raises_at_runtime() {
     // The spec admits the empty call so the runtime guard owns the error.
     let spec = hydro_ir::stdlib::function("pickle", "PickleBuffer").expect("PickleBuffer spec");
     assert_eq!((spec.min_args, spec.max_args), (0, 1));
->>>>>>> main
 }

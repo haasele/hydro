@@ -5301,21 +5301,13 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                     }
                     value::tuple_new(vec![reaped, status])
                 }
-<<<<<<< HEAD
-                // CPython maps a vanished child to `ChildProcessError` (an
-                // `OSError`), not a runtime error: `test.support`'s
-                // `reap_children()` catches `OSError` when there is nothing
-                // left to reap.
-                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
-                    exc::raise_with_message(crate::exc::CHILD_PROCESS_ERROR, "No child processes")
-=======
                 Err(error) => {
                     let code = error.raw_os_error();
                     let detail = error.to_string();
                     let detail = detail.split(" (os error").next().unwrap_or(&detail);
                     match code {
                         Some(libc::ECHILD) => exc::raise_with_message(
-                            exc::CHILD_PROCESS_ERROR,
+                            crate::exc::CHILD_PROCESS_ERROR,
                             &format!("[Errno {}] {detail}", libc::ECHILD),
                         ),
                         Some(code) => exc::raise_with_message(
@@ -5324,12 +5316,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                         ),
                         None => exc::raise_with_message(OS_ERROR, &format!("waitpid: {detail}")),
                     }
->>>>>>> main
                 }
-                Err(error) => exc::raise_with_message(
-                    crate::exc::OS_ERROR,
-                    &format!("waitpid: {error}"),
-                ),
             }
         }
         // `os.kill(pid, sig)`: both parameters are positional-only integers.

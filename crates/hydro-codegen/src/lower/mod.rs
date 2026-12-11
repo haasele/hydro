@@ -3313,14 +3313,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     fn truthy_cond(&mut self, value: Value) -> Result<Value, CodegenError> {
         let id = self.runtime.truthy;
         let truth = self.call_rt(id, &[value])?;
-<<<<<<< HEAD
-        // `hydro_truthy` runs a user `__bool__`/`__len__`; a pending
-        // exception must abort the branch before the (meaningless) result is
-        // tested.
-=======
         // The instance protocol (`__bool__`/`__len__`) can raise; route the
         // pending exception to the current handler before branching.
->>>>>>> main
         self.emit_exc_check()?;
         Ok(self.builder.ins().icmp_imm(IntCC::NotEqual, truth, 0))
     }

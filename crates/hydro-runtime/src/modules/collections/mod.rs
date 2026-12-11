@@ -1122,7 +1122,6 @@ fn userlist_receiver(method: &str, args: &[i64]) -> Result<i64, i64> {
     Ok(obj)
 }
 
-<<<<<<< HEAD
 /// CPython's `UserList.__cast`: a `UserList` operand is replaced by its
 /// backing list, any other operand compares as itself, so a plain list on
 /// either side takes part in the comparison too. `None` means the operand is
@@ -1162,12 +1161,12 @@ fn userlist_order(args: &[i64], op: u32) -> i64 {
         Some(other) => ops::binop(op, data, other),
         None => value::NOT_IMPLEMENTED,
     }
-=======
+}
+
 /// `UserList.__repr__`: the backing list's rendering.
 extern "C" fn userlist_repr_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes one slot (`self`).
     userlist_method("__repr__", unsafe { std::slice::from_raw_parts(argv, 1) })
->>>>>>> main
 }
 
 /// `UserList.__init__(self, initlist=None)`.
@@ -1311,28 +1310,6 @@ fn userlist_method(name: &str, args: &[i64]) -> i64 {
                 return value::NOT_IMPLEMENTED;
             };
             value::bool_value(!container::equals(data, right))
-        }
-        "__lt__" | "__le__" | "__gt__" | "__ge__" => {
-            let Some(&other) = args.get(1) else {
-                return value::NOT_IMPLEMENTED;
-            };
-            let right = if userlist_instance(other) {
-                match userlist_data(other) {
-                    Some(other_data) => other_data,
-                    None => return value::NOT_IMPLEMENTED,
-                }
-            } else if value::as_list(other).is_some() {
-                other
-            } else {
-                return value::NOT_IMPLEMENTED;
-            };
-            let op = match name {
-                "__lt__" => ops::OP_LT,
-                "__le__" => ops::OP_LE,
-                "__gt__" => ops::OP_GT,
-                _ => ops::OP_GE,
-            };
-            ops::binop(op, data, right)
         }
         "__add__" | "__radd__" => {
             let Some(&other) = args.get(1) else {
@@ -1589,10 +1566,7 @@ pub(crate) fn userlist_class() -> i64 {
         ("__setitem__", 3),
         ("__delitem__", 2),
         ("__eq__", 2),
-<<<<<<< HEAD
-=======
         ("__ne__", 2),
->>>>>>> main
         ("__lt__", 2),
         ("__le__", 2),
         ("__gt__", 2),
@@ -1650,10 +1624,7 @@ fn userlist_native_name(name: &str) -> &'static str {
         "__setitem__" => "UserList.__setitem__",
         "__delitem__" => "UserList.__delitem__",
         "__eq__" => "UserList.__eq__",
-<<<<<<< HEAD
-=======
         "__ne__" => "UserList.__ne__",
->>>>>>> main
         "__lt__" => "UserList.__lt__",
         "__le__" => "UserList.__le__",
         "__gt__" => "UserList.__gt__",
@@ -6844,15 +6815,10 @@ fn getattr_module(_module: &str, name: &str) -> Option<i64> {
         "UserDict" => userdict_class(),
         "UserList" => userlist_class(),
         "UserString" => userstring_class(),
-<<<<<<< HEAD
         // CPython's deque is a real class with native methods; the placeholder
         // only existed while element storage was missing.
         "deque" => deque_class(),
-        "ChainMap" => collections_placeholder_class("ChainMap"),
-=======
-        "deque" => deque_class(),
         "ChainMap" => chainmap_class(),
->>>>>>> main
         "_count_elements" => count_elements_function(),
         _ => return None,
     })

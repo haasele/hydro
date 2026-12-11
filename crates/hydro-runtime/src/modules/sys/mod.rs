@@ -270,10 +270,6 @@ fn constant(name: &str) -> Option<i64> {
         // `sys.path`. Hydro installs no path hooks, so the cached list is
         // permanently empty (and identity-stable, like `sys.path`).
         "path_hooks" => Some(sys_path_hooks()),
-        // `sys.warnoptions`: the parsed `-W` options. Hydro has no command
-        // line that can add any, so the process-wide list stays empty; it is
-        // cached so repeated reads share identity like CPython's.
-        "warnoptions" => Some(sys_warnoptions()),
         "argv" => Some(argv_list()),
         // `sys.warnoptions`: warning filters from `PYTHONWARNINGS`, as a
         // stable list so callers that inspect or restore it share identity.
@@ -807,25 +803,15 @@ fn sys_path_hooks() -> i64 {
     hooks
 }
 
-<<<<<<< HEAD
-/// `sys.warnoptions`: the process-wide list of `-W` options.
-///
-/// Hydro parses no warning options, so the list is permanently empty. It is
-/// cached in the runtime registry so repeated reads return the same object,
-/// matching CPython's process-global list identity.
-=======
 /// `sys.warnoptions`: the warning filter strings requested through
 /// `PYTHONWARNINGS`, split on commas. The cached list keeps CPython's stable
 /// identity and is an ordinary, mutable `list`.
->>>>>>> main
 fn sys_warnoptions() -> i64 {
     const KEY: &str = "sys.warnoptions";
     if let Some(cached) = globals::registry_get(KEY) {
         return cached;
     }
     let options = value::list_new(Vec::new());
-<<<<<<< HEAD
-=======
     if let Ok(configured) = std::env::var("PYTHONWARNINGS") {
         for option in configured.split(',') {
             if option.is_empty() {
@@ -835,7 +821,6 @@ fn sys_warnoptions() -> i64 {
             container::list_append(options, item);
         }
     }
->>>>>>> main
     globals::registry_set(KEY, options);
     options
 }

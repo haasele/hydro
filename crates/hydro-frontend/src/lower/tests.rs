@@ -7530,11 +7530,7 @@ fn native_constructor_keywords_are_reordered() {
         (module.as_str(), function.as_str()),
         ("threading", "Thread")
     );
-<<<<<<< HEAD
     // `Thread(target=None, args=(), name=None, daemon=None, kwargs=None,
-=======
-    // `Thread(target=None, args=(), name=None, *, daemon=None, kwargs=None,
->>>>>>> main
     // context=None)`: all six parameter slots are positional after the
     // keyword reordering.
     assert_eq!(args.len(), 6);
@@ -21442,7 +21438,6 @@ def f():
 }
 
 #[test]
-<<<<<<< HEAD
 fn private_names_are_mangled_in_class_scopes() {
     let module = parse(concat!(
         "class Outer:\n",
@@ -22152,7 +22147,10 @@ def f(xs):
         ),
         "expected the static builtin call, got {:#?}",
         returned.kind
-=======
+    );
+}
+
+#[test]
 fn dynamic_module_bindings_re_read_an_imported_function_call() {
     // An imported unit can be monkeypatched through its module object
     // (`pty.select = mock`), so its calls re-read the module global table
@@ -22207,12 +22205,10 @@ def f():
         ),
         "the callee must read the module global table, got {:?}",
         callee.kind
->>>>>>> main
     );
 }
 
 #[test]
-<<<<<<< HEAD
 fn builtin_calls_resolve_through_the_namespace_in_a_dynamic_module() {
     // `globals()`/`builtins.name = ...` can install a replacement `len`, so
     // the call must read the name at runtime (module namespace first, then
@@ -22274,7 +22270,10 @@ def foo():
     assert!(
         found,
         "expected the decorator to be an attribute read followed by a call: {body:#?}"
-=======
+    );
+}
+
+#[test]
 fn default_lowering_keeps_module_bindings_static() {
     let imported = "\
 from os import getpid
@@ -22319,12 +22318,10 @@ def f():
         ),
         "the entry module keeps the static function call, got {:?}",
         value.kind
->>>>>>> main
     );
 }
 
 #[test]
-<<<<<<< HEAD
 fn function_import_from_binds_a_declared_global() {
     // `concurrent.futures.__getattr__` declares the executors `global` and
     // imports them inside the function; the import statement must publish the
@@ -22425,7 +22422,9 @@ fn nested_class_statement_in_a_function_binds_through_its_cell() {
         outer.body
     );
     assert_eq!(function(&hir, "Inner.value").capture_count, 1);
-=======
+}
+
+#[test]
 fn dynamic_module_bindings_re_read_a_value_binding() {
     let source = "\
 from os import getpid
@@ -22499,5 +22498,4 @@ def f():
         "the nested import must keep its static/local call, got {:?}",
         value.kind
     );
->>>>>>> main
 }

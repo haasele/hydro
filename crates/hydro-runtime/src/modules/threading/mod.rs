@@ -44,7 +44,6 @@ fn threading_stack_size(args: &[i64]) -> i64 {
 fn threading_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "stack_size" => threading_stack_size(args),
-<<<<<<< HEAD
         // `Thread(...)` is the cached class value (see `thread_class`), so a
         // module call constructs through the class and runs the native
         // `__init__`. The reduced slot layout (`target`, `args`, `name`,
@@ -61,78 +60,10 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
         "_thread_set_daemon" => thread_set_daemon(args),
         "_thread_get_ident" => thread_get_ident(args),
         "_thread_get_native_id" => thread_get_native_id(args),
-=======
-        "Thread" => {
-            let target_arg = crate::modules::_thread::optional(args, 0);
-            // `Thread()` (or an explicit `target=None`) runs an empty body,
-            // exactly like CPython's default `run`.
-            let mut target = if target_arg == NONE {
-                value::native_function_new("threading", "_thread_noop", 0)
-            } else {
-                match crate::modules::_thread::callable_argument("Thread()", target_arg) {
-                    Ok(target) => target,
-                    Err(err) => return err,
-                }
-            };
-            let argv = match crate::modules::_thread::argument_sequence("Thread()", crate::modules::_thread::optional(args, 1)) {
-                Ok(argv) => argv,
-                Err(err) => return err,
-            };
-            let name = match crate::modules::_thread::thread_name(
-                "Thread()",
-                crate::modules::_thread::optional(args, 2),
-                "Thread",
-                crate::modules::_thread::default_thread_counter(),
-            ) {
-                Ok(name) => name,
-                Err(err) => return err,
-            };
-            // `daemon=None` inherits `current_thread().daemon`, exactly like
-            // `Thread.__init__`; any other value is stored as a bool.
-            let daemon = match crate::modules::_thread::optional(args, 3) {
-                NONE => current_thread_daemon(),
-                flag => value::truthy(flag),
-            };
-            // The spec also accepts `context=` for CPython signature
-            // compatibility (it lands in `args[5]` when the frontend binds
-            // keywords). Hydro's threads inherit the caller's context, so the
-            // slot is ignored rather than rejected.
-            // `kwargs` binds by name and is merged onto the target call:
-            // binding it as a partial keeps the native thread's positional
-            // argument list and makes `target(*args, **kwargs)` exact.
-            let kwargs_arg = crate::modules::_thread::optional(args, 4);
-            if kwargs_arg != NONE {
-                let Some(pairs) = value::as_dict(kwargs_arg) else {
-                    return exc::raise_with_message(
-                        TYPE_ERROR,
-                        &format!(
-                            "Thread() argument 'kwargs' must be a dict, not {}",
-                            value::type_name(kwargs_arg)
-                        ),
-                    );
-                };
-                let mut keywords = Vec::with_capacity(pairs.len());
-                for &(key, item) in pairs {
-                    let Some(keyword) = value::as_str(key) else {
-                        return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
-                    };
-                    keywords.push((keyword.to_string(), item));
-                }
-                let mut roots_source = Vec::with_capacity(2 + keywords.len());
-                roots_source.push(target);
-                roots_source.push(kwargs_arg);
-                roots_source.extend(keywords.iter().map(|(_, item)| *item));
-                let roots = heap::root_values(&roots_source);
-                target = value::partial_new_with_keywords(target, Vec::new(), keywords);
-                heap::release_roots(roots);
-            }
-            value::thread_new_with_daemon(target, argv, name, daemon)
-        }
         "Timer" => crate::builtins::call(timer_class(), args.len(), args.as_ptr()),
         "_timer_init" => timer_init(args),
         "_timer_run" => timer_run(args),
         "_timer_cancel" => timer_cancel(args),
->>>>>>> main
         "Lock" => value::lock_new(),
         "RLock" => value::lock_new_reentrant(),
         "Event" | "Condition" => value::event_new(),
@@ -233,7 +164,6 @@ fn threading_current_thread() -> i64 {
     threading_thread_for_ident(heap::current_thread_id())
 }
 
-<<<<<<< HEAD
 // threading.Thread
 
 /// Serialises the start/attribute transition of a `threading.Thread`
@@ -659,7 +589,6 @@ fn thread_class() -> i64 {
     class
 }
 
-=======
 // threading.Timer
 
 /// `threading.Timer(interval, function, args=None, kwargs=None)`: a Thread
@@ -832,7 +761,6 @@ fn timer_cancel(args: &[i64]) -> i64 {
     NONE
 }
 
->>>>>>> main
 // threading.Barrier
 
 /// Mutable part of a barrier, protected by its mutex.

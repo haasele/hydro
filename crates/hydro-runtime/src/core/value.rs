@@ -248,7 +248,6 @@ pub(crate) struct IterState {
     /// Set once a callable iterator produced the sentinel; later `next` calls
     /// report exhaustion without invoking the callable again.
     pub(crate) exhausted: bool,
-<<<<<<< HEAD
     /// Which temporarily-immutable container the iterator walks: `0` for an
     /// ordinary iterator, otherwise the tracked kind selected by
     /// `core::iter` (`1` dict, `2` set, `3` deque, `4` reversed deque).
@@ -256,13 +255,11 @@ pub(crate) struct IterState {
     /// Container length when a tracked iterator was created; a later size
     /// change makes the next step raise `RuntimeError` like CPython.
     pub(crate) expected_len: usize,
-=======
     /// Length of the target when it is dict-like, `usize::MAX` otherwise.
     /// Snapshot taken at iterator creation for fail-fast mutation checks.
     pub(crate) dict_len: usize,
     /// Mutation epoch of the target when it is dict-like, `0` when untracked.
     pub(crate) dict_epoch: u64,
->>>>>>> main
 }
 
 /// Return expression of a tiny function compiled by the runtime `exec`
@@ -3780,16 +3777,13 @@ pub(crate) struct ClassState {
     /// Method name → position in `methods`; filled once at construction.
     pub(crate) method_positions: HashMap<String, usize>,
     pub(crate) attrs: Vec<(String, i64)>,
-<<<<<<< HEAD
     /// The frozen body namespace in publication order (attribute names in
     /// the order the class statement evaluated them, followed by method names
     /// the namespace did not already carry). Both the metaclass namespace and
     /// `Cls.__dict__` iterate this one list, so their orders never diverge.
     pub(crate) definition_order: Vec<String>,
-=======
     /// Attribute name → position in `attrs`; filled once at construction.
     pub(crate) attr_positions: HashMap<String, usize>,
->>>>>>> main
     /// Attributes assigned through `Cls.name = value` after creation.
     pub(crate) overlay: Attributes,
     /// Names removed through `del Cls.name` after creation.
@@ -9894,9 +9888,6 @@ fn allocate_class(
     has_dict: bool,
     definition_order: Vec<String>,
 ) -> i64 {
-<<<<<<< HEAD
-    alloc(
-=======
     let mut method_positions = HashMap::with_capacity(methods.len());
     for (position, (name, _, _)) in methods.iter().enumerate() {
         method_positions.entry(name.clone()).or_insert(position);
@@ -9905,8 +9896,7 @@ fn allocate_class(
     for (position, (name, _)) in attrs.iter().enumerate() {
         attr_positions.entry(name.clone()).or_insert(position);
     }
-    let class = alloc(
->>>>>>> main
+    alloc(
         KIND_CLASS,
         ObjData::Class(ClassState {
             name,
@@ -9917,11 +9907,8 @@ fn allocate_class(
             methods,
             method_positions,
             attrs,
-<<<<<<< HEAD
             definition_order,
-=======
             attr_positions,
->>>>>>> main
             overlay: Attributes::new(),
             deleted: Mutex::new(Vec::new()),
             slots,
@@ -10273,13 +10260,10 @@ pub(crate) fn iter_new(target: i64) -> i64 {
             index: 0,
             from_callable: false,
             exhausted: false,
-<<<<<<< HEAD
             mutation_kind: 0,
             expected_len: 0,
-=======
             dict_len: crate::core::container::dict_like_len(target).unwrap_or(usize::MAX),
             dict_epoch: crate::core::container::dict_like_epoch(target).unwrap_or(0),
->>>>>>> main
         })),
     )
 }
@@ -10298,13 +10282,10 @@ pub(crate) fn iter_callable_new(callable: i64, sentinel: i64) -> i64 {
             index: 0,
             from_callable: true,
             exhausted: false,
-<<<<<<< HEAD
             mutation_kind: 0,
             expected_len: 0,
-=======
             dict_len: usize::MAX,
             dict_epoch: 0,
->>>>>>> main
         })),
     );
     crate::gc::heap::release_roots(roots);
@@ -11199,7 +11180,6 @@ pub(crate) fn function_annotations(function: i64) -> Option<i64> {
     as_function(function).and_then(|func| func.metadata.lock().annotations)
 }
 
-<<<<<<< HEAD
 /// `f.__annotations__`: create (and cache) the empty dictionary CPython
 /// materializes on first access, so repeated reads are the same object.
 pub(crate) fn function_annotations_value(function: i64) -> i64 {
@@ -11269,7 +11249,8 @@ pub(crate) fn function_set_module(function: i64, module: i64) -> bool {
     func.metadata.lock().module = Some(module);
     crate::heap::write_barrier_edge(function, module);
     true
-=======
+}
+
 /// Attribute dictionaries shared by every evaluation of the same generated
 /// function value.
 ///
@@ -11336,7 +11317,6 @@ pub(crate) fn clear_shared_function_attributes() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
->>>>>>> main
 }
 
 /// Reads `name` from a function's attribute dictionary.
@@ -11388,7 +11368,6 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
             }
         }
     }
-<<<<<<< HEAD
     // CPython publishes `shutil.rmtree.avoids_symlink_attacks` as a function
     // attribute. Hydro's native rmtree is path-walk based rather than fd-walk
     // based, so report the conservative `False`.
@@ -11403,8 +11382,6 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
     {
         return Some(FALSE);
     }
-    let dictionary = func.metadata.lock().dict;
-=======
     if let Some(dictionary) = shared_function_attr_dict_existing(function) {
         if let Some(value) = as_dict(dictionary)?
             .iter()
@@ -11413,8 +11390,7 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
             return Some(value);
         }
     }
-    let dictionary = as_function(function)?.metadata.lock().dict;
->>>>>>> main
+    let dictionary = func.metadata.lock().dict;
     if dictionary == NONE {
         return None;
     }
@@ -11459,18 +11435,14 @@ pub(crate) fn function_attribute_names(function: i64) -> Vec<String> {
     let Some(func) = as_function(function) else {
         return Vec::new();
     };
-<<<<<<< HEAD
     if let FunctionBody::BoundMethod { receiver, method } = &func.body {
         if let Some(inner) = crate::core::methods::bound_method_function(*receiver, method) {
             return function_attribute_names(inner);
         }
     }
-    let dictionary = func.metadata.lock().dict;
-=======
     let mut names = Vec::new();
     let shared = shared_function_attr_dict_existing(function);
     let dictionary = shared.unwrap_or_else(|| func.metadata.lock().dict);
->>>>>>> main
     if dictionary == NONE {
         return names;
     }
@@ -12509,6 +12481,29 @@ pub(crate) fn range_length_i64(bounds: &RangeBounds) -> Option<i64> {
     }
 }
 
+/// Number of values in `range(start, stop, step)`, saturating at `i64::MAX`.
+///
+/// This is the clamped length hint: a degenerate `step == 0` is treated as an
+/// empty range and an overflow saturates instead of reporting `None`.
+pub(crate) fn range_len(start: i64, stop: i64, step: i64) -> i64 {
+    if step == 0 {
+        return 0;
+    }
+    let (start, stop, step) = (start as i128, stop as i128, step as i128);
+    let length = if step > 0 {
+        if start >= stop {
+            0
+        } else {
+            (stop - start + step - 1) / step
+        }
+    } else if start <= stop {
+        0
+    } else {
+        (start - stop + (-step) - 1) / (-step)
+    };
+    i64::try_from(length).unwrap_or(i64::MAX)
+}
+
 /// Whether `v` is an exact `int`, including `bool`.
 ///
 /// CPython's `range.__contains__`/`count`/`index` take the arithmetic
@@ -13454,7 +13449,14 @@ extern "C" fn super_init_entry(argv: *const i64) -> i64 {
         let start = match instance_class_value(object) {
             Some(start) => start,
             None if as_class(object).is_some() => object,
-            None => builtin_type_class(object).unwrap_or_else(|| type_class(object)),
+            None => {
+                // A builtin type spelling names its cached native class; the
+                // `type()` value of a scalar is the spelling function, which
+                // maps to the same class.
+                builtin_type_class(object)
+                    .or_else(|| builtin_type_class(type_class(object)))
+                    .unwrap_or_else(|| type_class(object))
+            }
         };
         if as_class(start).is_none() || !class_mro(start).contains(&class) {
             return crate::exc::raise_with_message(
@@ -14721,9 +14723,6 @@ pub(crate) fn descriptor_repr(state: &DescriptorState) -> String {
     if state.kind == DescriptorKind::TypeAnnotations {
         return "<attribute '__annotations__' of 'type' objects>".to_string();
     }
-<<<<<<< HEAD
-    format!("<{}({})>", state.kind.type_name(), repr_depth(state.target))
-=======
     let inner = if let Some(function) = as_function(state.target) {
         function_value_text(function)
     } else if let Some(name) = class_display_name(state.target) {
@@ -14732,7 +14731,6 @@ pub(crate) fn descriptor_repr(state: &DescriptorState) -> String {
         repr_depth(state.target)
     };
     format!("<{}({})>", state.kind.type_name(), inner)
->>>>>>> main
 }
 
 /// CPython-style identity rendering of a generator/coroutine object.
@@ -15965,7 +15963,13 @@ mod tests {
 
         // `type(x)`, `x.__class__` and the source spelling are one value.
         let one = encode_int(1).expect("tagged int");
-        assert_eq!(type_reference(one), int_value);
+        // `type(x)` is the cached native class while the spelling is the
+        // callable builtin function value; both denote the same type, which
+        // the runtime unifies through `builtin_type_token`.
+        assert_eq!(
+            builtin_type_token(type_reference(one)),
+            builtin_type_token(int_value)
+        );
         assert_eq!(type_class(one), int_value);
         assert_eq!(
             crate::core::methods::getattr(one, b"__class__".as_ptr(), "__class__".len()),

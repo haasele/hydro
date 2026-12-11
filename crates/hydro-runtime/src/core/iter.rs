@@ -1,26 +1,21 @@
 //! Runtime iterators for `for ... in` over lists, strings, dicts, tuples,
-<<<<<<< HEAD
-//! sets, ranges, text files and `csv.reader` snapshots (ARCHITECTURE §3.2),
-//! plus the callable iterator built by `iter(callable, sentinel)`, the legacy
-//! sequence iterator used for classes that only define `__getitem__`, and the
-//! lazy combinators behind `filter`/`map`/`zip` and `itertools`.
-=======
 //! sets, ranges, text files, standard streams and `csv.reader` snapshots
 //! (ARCHITECTURE §3.2), plus the callable iterator built by
-//! `iter(callable, sentinel)` and the `__getitem__` sequence protocol used by
-//! classes that define neither `__iter__` nor `__next__`.
->>>>>>> main
+//! `iter(callable, sentinel)`, the legacy sequence iterator used for classes
+//! that only define `__getitem__`, and the lazy combinators behind
+//! `filter`/`map`/`zip` and `itertools`.
 //!
 //! Container iterators are index-based: the target is not copied, so mutations
 //! made during the loop are observed. Iterating a string yields one-character
 //! strings by Unicode scalar value; dicts yield keys in insertion order.
 //! Iterating a file yields its lines (each value keeps its trailing `\n`:
 //! `str` for a text file, `bytes` for a binary file), reading one line per
-<<<<<<< HEAD
-//! step through the file's own cursor. A CSV reader yields a freshly built
-//! list (or dict for `DictReader`) per parsed row. A callable iterator invokes
-//! its zero-argument callable once per step and stops as soon as the result
-//! equals the sentinel (`==`), or once the callable raises `StopIteration`.
+//! step through the file's own cursor. `sys.stdin` yields one line per step
+//! from descriptor 0 and stops at end of file. A CSV reader yields a freshly
+//! built list (or dict for `DictReader`) per parsed row. A callable iterator
+//! invokes its zero-argument callable once per step and stops as soon as the
+//! result equals the sentinel (`==`), or once the callable raises
+//! `StopIteration`.
 //!
 //! The lazy combinators ([`iter_new_filter`], [`iter_new_map`],
 //! [`iter_new_zip`], [`iter_new_zip_longest`], [`iter_new_chain`], ...) keep
@@ -30,13 +25,6 @@
 //! difference between `islice(count(), 3)` terminating and hanging.
 
 use num_bigint::BigInt;
-=======
-//! step through the file's own cursor. `sys.stdin` yields one line per step
-//! from descriptor 0 and stops at end of file. A CSV reader yields a freshly
-//! built list (or dict for `DictReader`) per parsed row. A callable
-//! iterator invokes its zero-argument callable once per step and stops as
-//! soon as the result equals the sentinel (`==`).
->>>>>>> main
 
 use crate::exc::{self, INDEX_ERROR, TYPE_ERROR};
 use crate::value;
@@ -1019,7 +1007,6 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     };
 
     let target = state.target;
-<<<<<<< HEAD
     if state.exhausted {
         return 0;
     }
@@ -1034,7 +1021,7 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
         // through the pending `RuntimeError`, not through the return value.
         mutation_error(kind);
         return 0;
-=======
+    }
     // Snapshot copies first so the mutation checks (which borrow the target)
     // do not conflict with the `state` borrow. `dict_len == usize::MAX` marks
     // a target that is not a dict-like; only those iterators are checked.
@@ -1060,7 +1047,6 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
             state.exhausted = true;
             return 0;
         }
->>>>>>> main
     }
     // Read from the target before updating the index so a failed step never
     // advances the iterator. Files and CSV readers keep their own cursor in
@@ -1208,7 +1194,8 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
                 InstanceStep::Failed => 0,
             };
         }
-        let Some(step) = instance_getitem(target, index) else {
+        let position = usize::try_from(index).unwrap_or(usize::MAX);
+        let Some(step) = instance_getitem(target, position) else {
             exc::raise_with_message(
                 TYPE_ERROR,
                 &format!("'{}' object is not iterable", iterable_type_name(target)),
@@ -1353,7 +1340,6 @@ fn generator_next(generator: i64, out: *mut i64) -> i64 {
     1
 }
 
-<<<<<<< HEAD
 // Lazy combinators
 
 /// `filter(predicate, iterable)` / `itertools.filterfalse(predicate,
@@ -2348,7 +2334,8 @@ fn product_step(state: i64) -> Step {
         crate::ops::int_result(position.saturating_add(1) as i64),
     );
     Step::Item(tuple)
-=======
+}
+
 /// Reads one line (including its newline, if any) from `reader` for
 /// `for line in sys.stdin`.
 ///
@@ -2370,7 +2357,6 @@ fn read_stream_line<R: BufRead>(reader: &mut R) -> std::io::Result<Option<String
 /// Reads one line from the process's standard input.
 fn read_stdin_line() -> std::io::Result<Option<String>> {
     read_stream_line(&mut std::io::stdin().lock())
->>>>>>> main
 }
 
 #[cfg(test)]
@@ -2557,7 +2543,7 @@ mod tests {
     /// `seq[index]` for `0 <= index < 3`, `IndexError` beyond (the shape of
     /// test_hash's `DefaultIterSeq`, which defines only `__len__` and
     /// `__getitem__`).
-    extern "C" fn sequence_getitem_entry(argv: *const i64) -> i64 {
+    extern "C" fn logging_sequence_getitem_entry(argv: *const i64) -> i64 {
         // SAFETY: slot 1 is the already-evaluated index argument. No panics:
         // an unexpected argument or poisoned log is ignored instead of
         // unwinding across `extern "C"`.
@@ -2582,7 +2568,7 @@ mod tests {
             vec![(
                 "__getitem__".to_string(),
                 value::function_new(
-                    sequence_getitem_entry as *const () as usize,
+                    logging_sequence_getitem_entry as *const () as usize,
                     2,
                     "__getitem__".to_string(),
                 ),
@@ -2925,7 +2911,6 @@ mod tests {
         assert_eq!(value::to_string(exc::pending_value()), "boom");
     }
 
-<<<<<<< HEAD
     // Legacy sequence protocol (`SequenceClass` in test_iter).
 
     extern "C" fn sequence_getitem_entry(argv: *const i64) -> i64 {
@@ -3440,7 +3425,8 @@ mod tests {
         }
         assert_eq!(take_all(iterator), vec![int(12), int(10)]);
         assert!(!exc::pending());
-=======
+    }
+
     #[test]
     fn stdin_lines_keep_newlines_and_end_at_eof() {
         let mut input = std::io::Cursor::new(b"a\n\nb".to_vec());
@@ -3488,6 +3474,5 @@ mod tests {
             crate::core::builtins::isinstance(stdin, text_io_base),
             value::TRUE
         );
->>>>>>> main
     }
 }

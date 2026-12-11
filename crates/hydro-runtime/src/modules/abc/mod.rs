@@ -331,7 +331,9 @@ pub(crate) fn is_virtual_instance(value: i64, ancestor: i64) -> bool {
         return false;
     }
     let class = value::type_class(value);
-<<<<<<< HEAD
+    // Native scalars report their builtin spelling, which names the cached
+    // native class the ABC registry stores; resolve it before matching edges.
+    let class = value::builtin_type_class(class).unwrap_or(class);
     // The ABC hook decides before any real or registered edge; a definite
     // `False` from it vetoes a registration, matching `__subclasscheck__`.
     if value::as_class(class).is_some() {
@@ -341,13 +343,6 @@ pub(crate) fn is_virtual_instance(value: i64, ancestor: i64) -> bool {
         if is_virtual_subclass_after_hook(class, ancestor) {
             return true;
         }
-=======
-    // Native scalars report their builtin spelling, which names the cached
-    // native class the ABC registry stores; resolve it before matching edges.
-    let class = value::builtin_type_class(class).unwrap_or(class);
-    if value::as_class(class).is_some() && is_virtual_subclass(class, ancestor) {
-        return true;
->>>>>>> main
     }
     if VIRTUAL_EDGES.load(Ordering::Relaxed) == 0 {
         return false;

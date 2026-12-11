@@ -1671,12 +1671,6 @@ extern "C" {
 /// `gaierror` fallback.
 #[cfg(unix)]
 fn reverse_lookup(host: &str) -> Option<String> {
-<<<<<<< HEAD
-    // CPython's `gethostbyaddr` for a host name resolves in the IPv4 family;
-    // `AF_UNSPEC` may pick a different address per lookup and report a
-    // different PTR name for the same host.
-    let addr = *resolve(host, 0, AF_INET).ok()?.first()?;
-=======
     // CPython's `gethostbyaddr(name)` resolves a *host name* through
     // `gethostbyname`, which is IPv4-only, before the reverse lookup. Asking
     // for AF_UNSPEC first can pick an IPv6 address whose PTR record differs
@@ -1687,7 +1681,6 @@ fn reverse_lookup(host: &str) -> Option<String> {
         _ => resolve(host, 0, AF_UNSPEC).ok()?,
     };
     let addr = *addresses.first()?;
->>>>>>> main
     let (storage, length) = raw_sockaddr(addr);
     // `NI_MAXHOST` is 1025 in glibc and 255 in musl; one buffer covers both.
     let mut buffer = [0u8; 1025];

@@ -167,13 +167,10 @@ fn builtin_fallback(name: &str) -> Option<i64> {
 pub(crate) fn reset() {
     write_globals().clear();
     HAS_ATTRIBUTE_OVERRIDES.store(false, Ordering::Release);
-<<<<<<< HEAD
     USER_MODULE_VERSION.fetch_add(1, Ordering::Release);
-=======
     // Function attribute dictionaries are keyed by generated wrapper; the
     // wrappers belong to the program being dropped.
     crate::value::clear_shared_function_attributes();
->>>>>>> main
     // Only after the map is empty: no collection can find a value whose root
     // was already dropped.
     heap::clear_global_roots();

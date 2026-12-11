@@ -742,20 +742,11 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
             );
         }
         container::dict_view_contains(view, left)
-<<<<<<< HEAD
     } else if value::as_set(right).is_some() {
-        if container::unhashable_name(left).is_some() {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &container::set_element_unhashable_message(left),
-            );
-=======
-    } else if let Some(items) = value::as_set(right) {
         // A mutable set is accepted as a lookup key (CPython freezes it for
         // the probe); every other unhashable keeps the set-element TypeError.
         if let Some(err) = container::set_lookup_error(left) {
             return err;
->>>>>>> main
         }
         container::set_contains_value(right, left)
     } else if let Some(bounds) = value::range_bounds(right) {
@@ -1439,13 +1430,6 @@ fn modulo(a: i64, b: i64) -> i64 {
 }
 
 fn pow(a: i64, b: i64) -> i64 {
-<<<<<<< HEAD
-    // `**` is a protocol hook first: a user `__pow__` on the left operand,
-    // then `__rpow__` on the right one. Without this the numeric paths below
-    // report `TypeError` for every user class.
-    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
-        if let Some(result) = instance_dunder_binop(a, b, "__pow__", "__rpow__") {
-=======
     // `**` is a protocol hook first, like `+`: a user `__pow__` on the left
     // operand, then `__rpow__` on the right one. This makes
     // `None ** TestRpow()` invoke `TestRpow.__rpow__(None)` (test_pow's
@@ -1454,7 +1438,6 @@ fn pow(a: i64, b: i64) -> i64 {
         if let Some(result) = instance_dunder_binop(a, b, "__pow__", "__rpow__") {
             // Both dunders declined: Python's operator protocol raises instead
             // of leaking the `NotImplemented` singleton to user code.
->>>>>>> main
             return if result == value::NOT_IMPLEMENTED && !exc::pending() {
                 arithmetic_type_error("**", a, b)
             } else {
@@ -2446,15 +2429,6 @@ pub(crate) fn unop(op: u32, a: i64) -> i64 {
             }
             unary_type_error("+", a)
         }
-<<<<<<< HEAD
-        OP_NOT => {
-            let truth = crate::core::methods::truth_test(a);
-            if exc::pending() {
-                return value::NONE;
-            }
-            value::bool_value(!truth)
-        }
-=======
         // `not` uses the full instance protocol; a pending exception is
         // reported as `None` and checked by the caller.
         OP_NOT => match value::truthy_value(a) {
@@ -2462,7 +2436,6 @@ pub(crate) fn unop(op: u32, a: i64) -> i64 {
             value::FALSE => value::TRUE,
             _ => value::NONE,
         },
->>>>>>> main
         // `~x == -x - 1`; `as_integer` also accepts `bool`, matching Python.
         OP_INVERT => {
             if let Some(n) = value::as_bigint(a) {

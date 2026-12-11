@@ -1700,18 +1700,6 @@ pub extern "C" fn hydro_unop(op: u32, a: i64) -> i64 {
 
 /// Branch helper: returns `1` for truthy and `0` for falsy (C-style),
 /// unlike `hydro_bool`, which returns the tagged `True`/`False` values.
-<<<<<<< HEAD
-/// A user instance runs its `__bool__`/`__len__`; a pending exception is
-/// reported as `0` and must be observed through `hydro_exc_pending()`.
-#[no_mangle]
-pub extern "C" fn hydro_truthy(v: i64) -> i64 {
-    if value::as_instance(v).is_some() {
-        let truth = methods::truth_test(v);
-        if exc::pending() {
-            return 0;
-        }
-        return i64::from(truth);
-=======
 ///
 /// Evaluates the instance protocol (`__bool__`, then `__len__`). When it
 /// raises, the exception stays pending and the result is `0`; generated code
@@ -1722,9 +1710,7 @@ pub extern "C" fn hydro_truthy(v: i64) -> i64 {
         1
     } else {
         0
->>>>>>> main
     }
-    i64::from(value::truthy(v))
 }
 
 // Builtins

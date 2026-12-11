@@ -334,12 +334,9 @@ fn launch_payload(path: &Path) -> Result<i64, String> {
 }
 
 /// Waits for `pid` and returns the raw wait status. Retries `EINTR`.
-<<<<<<< HEAD
-=======
 ///
 /// Failures keep their errno: callers distinguish `ECHILD` (no such child,
 /// reported to Python as `ChildProcessError`) from other `OSError`s.
->>>>>>> main
 fn waitpid_raw(pid: i64, options: i32) -> Result<(i64, i64), std::io::Error> {
     let Ok(pid) = i32::try_from(pid) else {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));

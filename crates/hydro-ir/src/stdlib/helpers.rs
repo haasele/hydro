@@ -256,11 +256,8 @@ pub(crate) static IO_FUNCTIONS: [FunctionSpec; 18] = [
     ),
     kw("BufferedReader", 1, 2, Type::Any, &["raw", "buffer_size"]),
     kw("BufferedWriter", 1, 2, Type::Any, &["raw", "buffer_size"]),
-<<<<<<< HEAD
     // Read/write buffered stream over a seekable binary raw stream; the
     // runtime maps it to the same read/write file view.
-=======
->>>>>>> main
     kw("BufferedRandom", 1, 2, Type::Any, &["raw", "buffer_size"]),
     // `TextIOWrapper(buffer, encoding=None, errors=None, newline=None,
     // line_buffering=False, write_through=False)`: declared as a function so

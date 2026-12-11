@@ -3276,7 +3276,6 @@ fn builtin_type_method_names(name: &str) -> Option<&'static [&'static str]> {
             "remove",
             "reverse",
             "sort",
-<<<<<<< HEAD
             "__add__",
             "__contains__",
             "__delitem__",
@@ -3299,9 +3298,6 @@ fn builtin_type_method_names(name: &str) -> Option<&'static [&'static str]> {
             "__len__",
             "__mul__",
             "__rmul__",
-=======
-            "__setitem__",
->>>>>>> main
         ],
         "set" => &[
             "add",
@@ -4422,7 +4418,6 @@ fn container_method(type_name: &str, receiver: i64, method: &str, args: &[i64]) 
 /// The default attribute lookup: data descriptors, the instance dictionary,
 /// class attributes and every native receiver kind.
 fn getattr_named(obj: i64, attr: &str) -> i64 {
-<<<<<<< HEAD
     // A subclass of a native container (`class L(list): data = []`) keeps its
     // class attributes and overrides ahead of the builtin container methods.
     if value::as_list(obj).is_some()
@@ -4472,9 +4467,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
     }
     if attr == "__class__" && value::instance_class_value(obj).is_none() {
-=======
-    if attr == "__class__" {
->>>>>>> main
         // A builtin type spelling (`int`, `str`, `object`, ...) is a function
         // value in the runtime but names a real class in Python, so its type
         // is the metaclass of that class, not `function`: `int.__class__` is
@@ -4847,23 +4839,17 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             return obj;
         }
         return match attr {
-<<<<<<< HEAD
-            "__name__" => value::function_name_value(obj),
-            "__qualname__" => value::function_qualname_value(obj),
-=======
             // Every function value is callable; `hasattr(f, "__call__")` and
             // `f.__call__(...)` drive `callable`-style dispatch in the
             // standard library (`unittest.mock._try_iter`).
             "__call__" => obj,
-            "__name__" => value::str_alloc(value::function_name(obj)),
-            "__qualname__" => value::str_alloc(value::function_qualname(obj)),
->>>>>>> main
+            "__name__" => value::function_name_value(obj),
+            "__qualname__" => value::function_qualname_value(obj),
             // `str.__doc__`/`str.__module__` describe the type, not a plain
             // function; `inspect_namespace` reads them off `value.__class__`.
             "__doc__" => function_doc_attribute(obj),
             "__module__" => match function_module_name(obj) {
                 Some(module) => module,
-<<<<<<< HEAD
                 None if value::builtin_type_name(obj).is_some() => {
                     value::str_alloc("builtins".to_string())
                 }
@@ -4882,9 +4868,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                         None => attribute_error(obj, attr),
                     }
                 }
-=======
-                None => attribute_error(obj, attr),
->>>>>>> main
             },
             "__annotations__" => match value::function_annotations(obj) {
                 Some(annotations) => annotations,
@@ -4993,7 +4976,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 | "count"
                 | "index"
                 | "sort"
-<<<<<<< HEAD
                 | "__add__"
                 | "__contains__"
                 | "__delitem__"
@@ -5004,8 +4986,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 | "__len__"
                 | "__mul__"
                 | "__rmul__"
-=======
->>>>>>> main
                 | "__setitem__"
         ) {
             return value::bound_method_new(obj, attr.to_string());
@@ -5242,13 +5222,12 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
         // 3. Class attributes, non-data descriptors and methods.
         let Some(entry) = entry else {
-<<<<<<< HEAD
             // An instance with no `__doc__` of its own reports its type's
             // `__doc__`, exactly like CPython's type-based attribute lookup
             // (`None` when the class body has no docstring).
             if attr == "__doc__" {
                 return getattr_named(class, "__doc__");
-=======
+            }
             // A builtin-container subclass instance inherits the wrapped
             // container's method surface (`class L(list); L().append`), with
             // the bound method still naming the instance as its receiver.
@@ -5256,7 +5235,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 if builtin_type_method_names(type_name).is_some_and(|names| names.contains(&attr)) {
                     return value::bound_method_new(obj, attr.to_string());
                 }
->>>>>>> main
             }
             // A scalar subclass instance inherits the wrapped builtin's
             // attribute surface (`class S(str): pass; S('a').upper`); a
@@ -5726,7 +5704,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     if attr == "__class__" {
         return value::type_class(obj);
     }
-<<<<<<< HEAD
     // Integer values expose their bytes-conversion, bit-length and
     // `__index__` methods as bound-method values (`f = (255).to_bytes`), and
     // the `numbers.Integral` attribute surface. `bool` answers with plain
@@ -5743,23 +5720,11 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             "real" | "numerator" => return normalized(),
             "denominator" => return ops::int_result(1),
             "imag" => return ops::int_result(0),
-            "to_bytes" | "bit_length" | "__index__" | "__round__" | "conjugate" => {
+            "to_bytes" | "bit_length" | "__index__" | "__round__" | "conjugate" | "is_integer" => {
                 return value::bound_method_new(obj, attr.to_string())
             }
             _ => {}
         }
-=======
-    // Integer values expose their bytes-conversion, bit-length, rounding,
-    // integrality and `__index__` methods as bound-method values
-    // (`f = (255).to_bytes`).
-    if is_integer_value(obj)
-        && matches!(
-            attr,
-            "to_bytes" | "bit_length" | "__index__" | "__round__" | "is_integer"
-        )
-    {
-        return value::bound_method_new(obj, attr.to_string());
->>>>>>> main
     }
     attribute_error(obj, attr)
 }
@@ -5872,7 +5837,6 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
     if let Some(result) = crate::modules::argparse::handle_setattr(obj, attr, new_value) {
         return result;
     }
-<<<<<<< HEAD
     if value::is_cell(obj) {
         if attr == "cell_contents" {
             value::cell_set(obj, new_value);
@@ -5908,7 +5872,7 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
                 }
             }
         }
-=======
+    }
     // `collections.defaultdict.default_factory` is a C-level getset slot, not
     // an instance-dict entry: it lives in the native payload. CPython accepts
     // any value (validated when the factory is used) and `del` resets it to
@@ -5919,7 +5883,6 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             crate::heap::write_barrier_edge(obj, new_value);
             return NONE;
         }
->>>>>>> main
     }
     // Exception members (`StopIteration.value`, `__context__`, `__cause__`,
     // `__suppress_context__`) are writable C-level slots, not instance-dict
@@ -7880,19 +7843,13 @@ fn int_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) 
         "bit_length" => int_bit_length(obj, args, keywords),
         "__index__" => int_index(obj, args, keywords),
         "__round__" => int_round(obj, args, keywords),
-<<<<<<< HEAD
         // `numbers.Integral.conjugate()`: an integer is its own conjugate;
         // `bool` answers the plain `int` value, like CPython.
         "conjugate" => {
-=======
-        // Every integer (including `bool`) is integral.
-        "is_integer" => {
->>>>>>> main
             if let Some(err) = check_arity("int", method, args.len(), 0, 0) {
                 return err;
             }
             if !keywords.is_empty() {
-<<<<<<< HEAD
                 return type_error("conjugate() takes no keyword arguments".to_string());
             }
             if obj == value::TRUE || obj == value::FALSE {
@@ -7900,11 +7857,16 @@ fn int_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) 
             } else {
                 obj
             }
-=======
+        }
+        // Every integer (including `bool`) is integral.
+        "is_integer" => {
+            if let Some(err) = check_arity("int", method, args.len(), 0, 0) {
+                return err;
+            }
+            if !keywords.is_empty() {
                 return type_error("is_integer() takes no keyword arguments".to_string());
             }
             value::TRUE
->>>>>>> main
         }
         _ => attribute_error(obj, method),
     }
@@ -8858,45 +8820,6 @@ fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
                 out.push('0');
             }
             out.push_str(rest);
-            value::str_alloc(out)
-        }
-        // `str.expandtabs(tabsize=8)`: tabs advance to the next tab stop,
-        // columns count characters, and LF/CR reset the column. A
-        // non-positive size deletes the tabs.
-        "expandtabs" => {
-            if let Some(err) = check_arity("str", method, args.len(), 0, 1) {
-                return err;
-            }
-            let tabsize = match args.first() {
-                Some(arg) => match int_arg(*arg) {
-                    Ok(n) => n.max(0) as usize,
-                    Err(err) => return err,
-                },
-                None => 8,
-            };
-            let mut out = String::with_capacity(s.len());
-            let mut column = 0usize;
-            for ch in s.chars() {
-                match ch {
-                    '\t' => {
-                        let padding = if tabsize == 0 {
-                            0
-                        } else {
-                            tabsize - column % tabsize
-                        };
-                        out.extend(std::iter::repeat_n(' ', padding));
-                        column = column.saturating_add(padding);
-                    }
-                    '\n' | '\r' => {
-                        out.push(ch);
-                        column = 0;
-                    }
-                    _ => {
-                        out.push(ch);
-                        column = column.saturating_add(1);
-                    }
-                }
-            }
             value::str_alloc(out)
         }
         "split" => {
@@ -11642,12 +11565,6 @@ fn list_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             NONE
         }
-        "__setitem__" => {
-            if let Some(err) = check_arity("list", method, args.len(), 2, 2) {
-                return err;
-            }
-            container::subscript_set(obj, args[0], args[1])
-        }
         "insert" => {
             if let Some(err) = check_arity("list", method, args.len(), 2, 2) {
                 return err;
@@ -13928,7 +13845,6 @@ fn file_lines(v: i64) -> Result<Vec<String>, i64> {
 /// must be `bytes` (or a `bytearray`, which shares the byte accessor),
 /// exactly like `BinaryIO.writelines`.
 fn file_byte_lines(v: i64) -> Result<Vec<Vec<u8>>, i64> {
-<<<<<<< HEAD
     let iterator = crate::iter::iter_of(v);
     if exc::pending() {
         return Err(value::NONE);
@@ -13945,26 +13861,6 @@ fn file_byte_lines(v: i64) -> Result<Vec<Vec<u8>>, i64> {
         if status == 0 {
             break;
         }
-        let Some(data) = value::as_bytes(item) else {
-            crate::heap::release_roots(roots);
-            return Err(type_error(format!(
-                "a bytes-like object is required, not '{}'",
-                value::type_name(item)
-            )));
-        };
-        lines.push(data.to_vec());
-=======
-    let items = value::as_list(v)
-        .or_else(|| value::as_tuple(v))
-        .or_else(|| value::as_set(v));
-    let Some(items) = items else {
-        return Err(type_error(format!(
-            "writelines() argument must be an iterable of bytes, not {}",
-            value::type_name(v)
-        )));
-    };
-    let mut lines = Vec::with_capacity(items.len());
-    for &item in items {
         if let Some(data) = value::as_bytes(item) {
             lines.push(data.to_vec());
             continue;
@@ -13975,14 +13871,17 @@ fn file_byte_lines(v: i64) -> Result<Vec<Vec<u8>>, i64> {
                     lines.push(data);
                     continue;
                 }
-                Err(message) => return Err(exc::raise_with_message(VALUE_ERROR, message)),
+                Err(message) => {
+                    crate::heap::release_roots(roots);
+                    return Err(exc::raise_with_message(VALUE_ERROR, message));
+                }
             }
         }
+        crate::heap::release_roots(roots);
         return Err(type_error(format!(
-            "writelines() argument must be an iterable of bytes, not {}",
+            "a bytes-like object is required, not '{}'",
             value::type_name(item)
         )));
->>>>>>> main
     }
     crate::heap::release_roots(roots);
     Ok(lines)
@@ -19991,7 +19890,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn lock_at_fork_reinit_method_resets_plain_and_reentrant_locks() {
         reset();
         for lock in [value::lock_new(), value::lock_new_reentrant()] {
@@ -20225,139 +20123,12 @@ mod tests {
                     name: "\u{0}capture".to_string(),
                     kind: ParamKind::Positional,
                     default: Some(int(9)),
-=======
-    fn function_attributes_persist_across_function_ref_evaluations() {
-        reset();
-        // Every `FunctionRef` evaluation materialises a new FunctionObj, so
-        // the attribute dictionary has to be keyed by the generated wrapper:
-        // `mock.patch.object = ...` must be visible through the next
-        // evaluation of `mock.patch`.
-        let entry = 0x00d1_57ab_usize;
-        let first = value::function_new(entry, 0, "probe".to_string());
-        let second = value::function_new(entry, 0, "probe".to_string());
-        assert_ne!(first, second);
-        setattr(first, b"object".as_ptr(), 6, int(42));
-        assert!(!crate::exc::pending(), "{}", message());
-        assert_eq!(getattr(second, b"object".as_ptr(), 6), int(42));
-
-        // `__dict__` is the same dictionary for every reference.
-        let left = value::function_dict(first).expect("first function dictionary");
-        let right = value::function_dict(second).expect("second function dictionary");
-        assert_eq!(left, right);
-    }
-
-    /// A native function installed as a class attribute binds its receiver
-    /// only when its declared signature names one.
-    ///
-    /// The `unittest.TestCase` assertion helpers are attached this way: they
-    /// are real methods in CPython, so `case.assertStartsWith(s, prefix)` must
-    /// bind the case and `msg=` must bind by name. A plain C-level callable
-    /// (`class C: f = os.unlink`) declares no receiver and stays unbound.
-    #[test]
-    fn native_class_attributes_bind_only_with_a_self_signature() {
-        reset();
-        let class = value::class_new("Case".to_string(), NONE, Vec::new());
-        let method = value::native_function_new("unittest", "TestCase.assertStartsWith", 3);
-        value::function_set_signature(
-            method,
-            vec![
-                value::ParamMeta {
-                    name: "self".to_string(),
-                    kind: ParamKind::Positional,
-                    default: None,
-                },
-                value::ParamMeta {
-                    name: "value".to_string(),
-                    kind: ParamKind::Positional,
-                    default: None,
-                },
-            ],
-        );
-        value::function_set_full_entry(method, keyword_pair as *const () as usize);
-        value::class_set_attr(class, "check".to_string(), method);
-        let instance = value::instance_new(class);
-
-        let positional = invoke(instance, "check", &[int(7)]);
-        assert!(!crate::exc::pending(), "{}", message());
-        assert_eq!(
-            value::as_tuple(positional).map(|slots| slots.to_vec()),
-            Some(vec![instance, int(7)]),
-            "the class attribute binds the receiver before the argument"
-        );
-
-        let keyword_pairs = [string("value"), int(9)];
-        let keyword = call_kw(
-            instance,
-            b"check".as_ptr(),
-            5,
-            0,
-            std::ptr::null(),
-            1,
-            keyword_pairs.as_ptr(),
-        );
-        assert!(!crate::exc::pending(), "{}", message());
-        assert_eq!(
-            value::as_tuple(keyword).map(|slots| slots.to_vec()),
-            Some(vec![instance, int(9)]),
-            "the receiver binds before a named argument"
-        );
-
-        // `class C: cwd = os.getcwd` keeps the C-level callable unbound: the
-        // read returns the function itself and no receiver is prepended.
-        let unbound = value::native_function_new("os", "getcwd", 0);
-        value::class_set_attr(class, "cwd".to_string(), unbound);
-        assert_eq!(getattr(instance, b"cwd".as_ptr(), 3), unbound);
-        let path = invoke(instance, "cwd", &[]);
-        assert!(!crate::exc::pending(), "{}", message());
-        assert!(value::as_str(path).is_some_and(|path| !path.is_empty()));
-
-        // `int.__str__` is a slot wrapper, not a plain built-in function.
-        // `enum.py` copies it onto an `IntEnum` class, where CPython binds it
-        // like any other method descriptor.
-        let scalar_str = value::native_function_new("builtins", "__scalar_str__", usize::MAX);
-        value::class_set_attr(class, "__str__".to_string(), scalar_str);
-        let read = getattr(instance, b"__str__".as_ptr(), 7);
-        assert!(matches!(
-            value::as_function(read).map(|function| &function.body),
-            Some(value::FunctionBody::BoundMethod { .. })
-        ));
-        assert!(!crate::exc::pending(), "{}", message());
-    }
-
-    /// A decorator wrapper stored as a class attribute has the decorated
-    /// function in its hidden capture prefix and no dedicated slot for the
-    /// receiver, so the receiver belongs in `*args`.
-    ///
-    /// The binder must seed the collected varargs with the receiver while
-    /// still consuming the call's positional arguments and filling
-    /// `**kwargs`; dropping the vararg slot from the positional scan rejected
-    /// every such call as having too many positional arguments.
-    #[test]
-    fn decorated_wrapper_method_binds_receiver_into_varargs() {
-        reset();
-        let class = value::class_new("Wrapped".to_string(), NONE, Vec::new());
-        let wrapper = value::closure_new_with_flags(
-            keyword_triple as *const () as usize,
-            usize::MAX,
-            "wrapper".to_string(),
-            vec![int(99)],
-            0,
-        );
-        value::function_set_signature(
-            wrapper,
-            vec![
-                value::ParamMeta {
-                    name: "\u{0}capture0".to_string(),
-                    kind: ParamKind::KwOnly,
-                    default: Some(int(99)),
->>>>>>> main
                 },
                 value::ParamMeta {
                     name: "args".to_string(),
                     kind: ParamKind::VarArg,
                     default: None,
                 },
-<<<<<<< HEAD
             ],
         );
         value::function_set_full_entry(function, record_two_slots as *const () as usize);
@@ -20562,7 +20333,138 @@ mod tests {
         setattr(plain, b"__code__".as_ptr(), 8, code);
         assert!(!crate::exc::pending(), "{}", message());
         assert_eq!(getattr(plain, b"__code__".as_ptr(), 8), code);
-=======
+    }
+    #[test]
+    fn function_attributes_persist_across_function_ref_evaluations() {
+        reset();
+        // Every `FunctionRef` evaluation materialises a new FunctionObj, so
+        // the attribute dictionary has to be keyed by the generated wrapper:
+        // `mock.patch.object = ...` must be visible through the next
+        // evaluation of `mock.patch`.
+        let entry = 0x00d1_57ab_usize;
+        let first = value::function_new(entry, 0, "probe".to_string());
+        let second = value::function_new(entry, 0, "probe".to_string());
+        assert_ne!(first, second);
+        setattr(first, b"object".as_ptr(), 6, int(42));
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(getattr(second, b"object".as_ptr(), 6), int(42));
+
+        // `__dict__` is the same dictionary for every reference.
+        let left = value::function_dict(first).expect("first function dictionary");
+        let right = value::function_dict(second).expect("second function dictionary");
+        assert_eq!(left, right);
+    }
+
+    /// A native function installed as a class attribute binds its receiver
+    /// only when its declared signature names one.
+    ///
+    /// The `unittest.TestCase` assertion helpers are attached this way: they
+    /// are real methods in CPython, so `case.assertStartsWith(s, prefix)` must
+    /// bind the case and `msg=` must bind by name. A plain C-level callable
+    /// (`class C: f = os.unlink`) declares no receiver and stays unbound.
+    #[test]
+    fn native_class_attributes_bind_only_with_a_self_signature() {
+        reset();
+        let class = value::class_new("Case".to_string(), NONE, Vec::new());
+        let method = value::native_function_new("unittest", "TestCase.assertStartsWith", 3);
+        value::function_set_signature(
+            method,
+            vec![
+                value::ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                value::ParamMeta {
+                    name: "value".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+            ],
+        );
+        value::function_set_full_entry(method, keyword_pair as *const () as usize);
+        value::class_set_attr(class, "check".to_string(), method);
+        let instance = value::instance_new(class);
+
+        let positional = invoke(instance, "check", &[int(7)]);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(
+            value::as_tuple(positional).map(|slots| slots.to_vec()),
+            Some(vec![instance, int(7)]),
+            "the class attribute binds the receiver before the argument"
+        );
+
+        let keyword_pairs = [string("value"), int(9)];
+        let keyword = call_kw(
+            instance,
+            b"check".as_ptr(),
+            5,
+            0,
+            std::ptr::null(),
+            1,
+            keyword_pairs.as_ptr(),
+        );
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(
+            value::as_tuple(keyword).map(|slots| slots.to_vec()),
+            Some(vec![instance, int(9)]),
+            "the receiver binds before a named argument"
+        );
+
+        // `class C: cwd = os.getcwd` keeps the C-level callable unbound: the
+        // read returns the function itself and no receiver is prepended.
+        let unbound = value::native_function_new("os", "getcwd", 0);
+        value::class_set_attr(class, "cwd".to_string(), unbound);
+        assert_eq!(getattr(instance, b"cwd".as_ptr(), 3), unbound);
+        let path = invoke(instance, "cwd", &[]);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert!(value::as_str(path).is_some_and(|path| !path.is_empty()));
+
+        // `int.__str__` is a slot wrapper, not a plain built-in function.
+        // `enum.py` copies it onto an `IntEnum` class, where CPython binds it
+        // like any other method descriptor.
+        let scalar_str = value::native_function_new("builtins", "__scalar_str__", usize::MAX);
+        value::class_set_attr(class, "__str__".to_string(), scalar_str);
+        let read = getattr(instance, b"__str__".as_ptr(), 7);
+        assert!(matches!(
+            value::as_function(read).map(|function| &function.body),
+            Some(value::FunctionBody::BoundMethod { .. })
+        ));
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    /// A decorator wrapper stored as a class attribute has the decorated
+    /// function in its hidden capture prefix and no dedicated slot for the
+    /// receiver, so the receiver belongs in `*args`.
+    ///
+    /// The binder must seed the collected varargs with the receiver while
+    /// still consuming the call's positional arguments and filling
+    /// `**kwargs`; dropping the vararg slot from the positional scan rejected
+    /// every such call as having too many positional arguments.
+    #[test]
+    fn decorated_wrapper_method_binds_receiver_into_varargs() {
+        reset();
+        let class = value::class_new("Wrapped".to_string(), NONE, Vec::new());
+        let wrapper = value::closure_new_with_flags(
+            keyword_triple as *const () as usize,
+            usize::MAX,
+            "wrapper".to_string(),
+            vec![int(99)],
+            0,
+        );
+        value::function_set_signature(
+            wrapper,
+            vec![
+                value::ParamMeta {
+                    name: "\u{0}capture0".to_string(),
+                    kind: ParamKind::KwOnly,
+                    default: Some(int(99)),
+                },
+                value::ParamMeta {
+                    name: "args".to_string(),
+                    kind: ParamKind::VarArg,
+                    default: None,
+                },
                 value::ParamMeta {
                     name: "kwargs".to_string(),
                     kind: ParamKind::KwArg,
@@ -20998,6 +20900,5 @@ mod tests {
         );
         assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
         crate::exc::clear();
->>>>>>> main
     }
 }

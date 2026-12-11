@@ -3468,13 +3468,6 @@ fn functools_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>)
             Some(class) => total_ordering(class),
             None => NONE,
         },
-        // `lru_cache(maxsize=128, typed=False)` and the bare decorator
-        // `lru_cache(func)`. The fixed parameters normally arrive already
-        // bound, but a native caller can still name them here.
-        "lru_cache" => match lru_cache_keyword_args(args, &keywords) {
-            Some(bound) => lru_cache_new(&bound),
-            None => NONE,
-        },
         // `cache(user_function, /)`: CPython makes the parameter
         // positional-only, so a keyword call reports the positional-only
         // error rather than binding it.

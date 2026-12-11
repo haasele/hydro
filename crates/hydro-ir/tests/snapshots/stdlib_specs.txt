@@ -695,7 +695,6 @@ module sys
   const builtin_module_names ty=Tuple
   const stdlib_module_names ty=Set
   const path_hooks ty=List
-  const warnoptions ty=List
   const flags ty=Any
   const _jit ty=Any
   const monitoring ty=Any
@@ -1637,13 +1636,10 @@ module _thread
   const TIMEOUT_MAX ty=Float
 module threading
   fn Thread min=0 max=6 ret=Any params=["target", "args", "name", "daemon", "kwargs", "context"] dynamic_keywords=false
-<<<<<<< HEAD
-=======
   fn Timer min=2 max=4 ret=Any params=["interval", "function", "args", "kwargs"] dynamic_keywords=false
   fn _timer_init min=1 max=5 ret=None params=["self", "interval", "function", "args", "kwargs"] dynamic_keywords=true
   fn _timer_run min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn _timer_cancel min=1 max=1 ret=None params=[] dynamic_keywords=false
->>>>>>> main
   fn Lock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn RLock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn Event min=0 max=0 ret=Any params=[] dynamic_keywords=false

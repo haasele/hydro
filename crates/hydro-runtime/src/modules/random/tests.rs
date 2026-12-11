@@ -283,7 +283,6 @@ fn random_gauss_and_normalvariate_are_seeded_draws() {
     assert!(value::as_instance(get("random", "Random")).is_some());
 }
 
-<<<<<<< HEAD
 #[test]
 fn randrange_and_randint_accept_arbitrary_precision_bounds() {
     exc::init();
@@ -365,7 +364,7 @@ fn randrange_and_randint_accept_arbitrary_precision_bounds() {
     exc::init();
     assert_eq!(call("random", "randint", &[big("9"), big("5")]), NONE);
     assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
-=======
+}
 
 #[test]
 fn random_mt19937_matches_cpython_seeded_sequences() {
@@ -546,6 +545,5 @@ fn random_randrange_sample_and_choices_basics() {
     let rng_ref = value::as_random(rng).unwrap();
     assert_eq!(dispatch(rng_ref, "sample", &[population, int(11)], &[]), NONE);
     assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
-    exc::clear();
->>>>>>> main
+        exc::clear();
 }

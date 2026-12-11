@@ -71,34 +71,10 @@ use crate::modules::abc;
 use crate::ops;
 use crate::value::{self, FunctionBody, ParamMeta, NONE};
 
-<<<<<<< HEAD
 mod specs;
 
 use specs::function_spec;
 
-/// Class name and (optional) single base, in declaration order. CPython's
-/// multi-base classes keep the primary base; see the module docs.
-const CLASSES: &[(&str, Option<&str>)] = &[
-    ("Hashable", None),
-    ("Awaitable", None),
-    ("Coroutine", Some("Awaitable")),
-    ("AsyncIterable", None),
-    ("AsyncIterator", Some("AsyncIterable")),
-    ("AsyncGenerator", Some("AsyncIterator")),
-    ("Iterable", None),
-    ("Iterator", Some("Iterable")),
-    ("Generator", Some("Iterator")),
-    ("Reversible", Some("Iterable")),
-    ("Sized", None),
-    ("Container", None),
-    ("Callable", None),
-    ("Collection", Some("Iterable")),
-    ("Set", Some("Collection")),
-    ("MutableSet", Some("Set")),
-    ("Mapping", Some("Collection")),
-    ("MutableMapping", Some("Mapping")),
-    ("Sequence", Some("Collection")),
-=======
 /// Class name and its bases, in declaration order. The runtime class model
 /// stores the full base tuple, so `Collection(Sized, Iterable, Container)` and
 /// `Sequence(Reversible, Collection)` keep CPython's real ancestry: a native
@@ -124,15 +100,14 @@ const CLASSES: &[(&str, &[&str])] = &[
     ("Mapping", &["Collection"]),
     ("MutableMapping", &["Mapping"]),
     ("Sequence", &["Reversible", "Collection"]),
->>>>>>> main
     // `ByteString` is CPython's read-only bytes-sequence ABC: `__getitem__`
     // and `__len__` are abstract, and `__subclasshook__` matches a candidate
     // declaring both (see [`bytestring_class`]).
     ("ByteString", &["Sequence"]),
     ("MutableSequence", &["Sequence"]),
     ("MappingView", &["Sized"]),
-    ("KeysView", &["MappingView"]),
-    ("ItemsView", &["MappingView"]),
+    ("KeysView", &["MappingView", "Set"]),
+    ("ItemsView", &["MappingView", "Set"]),
     ("ValuesView", &["MappingView"]),
     // PEP 688. Like every name above this one is an `ABCMeta` instance;
     // `Buffer` additionally declares `__buffer__` and its `__subclasshook__`:
@@ -181,27 +156,6 @@ const STRUCTURAL_HOOKS: &[(&str, &[&str])] = &[
     ("Callable", &["__call__"]),
 ];
 
-/// Native classes CPython's `_collections_abc` registers as virtual subclass
-/// of an ABC, mapped to the runtime class `type()` reports for those values.
-///
-/// Hydro has one native iterator class shared by every container iterator, so
-/// the CPython registrations of the individual `*_iterator` types collapse to
-/// `"iterator"`.
-const NATIVE_ABC_REGISTRATIONS: &[(&str, &[&str])] = &[
-    ("Iterator", &["iterator"]),
-    ("Generator", &["generator"]),
-    ("Coroutine", &["coroutine"]),
-    ("AsyncGenerator", &["async_generator"]),
-    ("Sequence", &["tuple", "str", "bytes", "range", "memoryview"]),
-    ("MutableSequence", &["list", "bytearray"]),
-    ("Set", &["frozenset"]),
-    ("MutableSet", &["set"]),
-    ("MutableMapping", &["dict"]),
-    ("KeysView", &["dict_keys"]),
-    ("ItemsView", &["dict_items"]),
-    ("ValuesView", &["dict_values"]),
-];
-
 fn structural_hook_methods(name: &str) -> Option<&'static [&'static str]> {
     STRUCTURAL_HOOKS
         .iter()
@@ -209,20 +163,10 @@ fn structural_hook_methods(name: &str) -> Option<&'static [&'static str]> {
         .map(|(_, methods)| *methods)
 }
 
-fn native_abc_targets(name: &str) -> &'static [&'static str] {
-    NATIVE_ABC_REGISTRATIONS
-        .iter()
-        .find(|(class, _)| *class == name)
-        .map(|(_, targets)| *targets)
-        .unwrap_or(&[])
-}
-
 fn is_abc(name: &str) -> bool {
     CLASSES.iter().any(|(class, _)| *class == name)
 }
 
-<<<<<<< HEAD
-=======
 /// The native class value a registration target name denotes.
 ///
 /// `array` is not a builtin spelling: its class lives in the `array` module,
@@ -286,6 +230,13 @@ fn native_registrations(name: &str) -> &'static [&'static str] {
         "Mapping" | "MutableMapping" => &["dict"],
         "Set" => &["frozenset"],
         "MutableSet" => &["set"],
+        "Iterator" => &["iterator"],
+        "Generator" => &["generator"],
+        "Coroutine" => &["coroutine"],
+        "AsyncGenerator" => &["async_generator"],
+        "KeysView" => &["dict_keys"],
+        "ItemsView" => &["dict_items"],
+        "ValuesView" => &["dict_values"],
         _ => &[],
     }
 }
@@ -300,7 +251,6 @@ fn register_native_subclasses(name: &str, class: i64) {
         let _ = abc::register_from_method(&[class, subclass]);
     }
 }
->>>>>>> main
 
 /// Returns (creating on first use) the class object for `name`.
 ///
@@ -320,14 +270,10 @@ fn class_for(name: &str) -> i64 {
     if let Some(cached) = globals::registry_get(&key) {
         return cached;
     }
-<<<<<<< HEAD
-    let bases = bases_for(name);
-=======
     let bases = base_names(name)
         .iter()
         .map(|&base| class_for(base))
         .collect::<Vec<_>>();
->>>>>>> main
     // Every ABC is an `ABCMeta` instance, exactly like CPython: `register` is
     // not stored in the class namespace but inherited from the metaclass, so
     // `Mapping.register(X)` binds `Mapping` and records into the single
@@ -335,7 +281,6 @@ fn class_for(name: &str) -> i64 {
     // the same way). The metaclass object itself is cached in the process-wide
     // registry, so no thread creates a second one.
     let metaclass = abc::constant("ABCMeta");
-<<<<<<< HEAD
     // The bases are rooted by the registry, but the method values built below
     // are not: root every one until the class owns them.
     let mut roots = vec![heap::root_values(&bases), heap::root_values(&[metaclass])];
@@ -365,55 +310,11 @@ fn class_for(name: &str) -> i64 {
     // Publish the class before any further allocation: the registry roots it
     // for the rest of the heap generation.
     globals::registry_set(&key, class);
-    register_native_abc_edges(name, class);
-=======
-    let mut roots_source = bases.clone();
-    roots_source.push(metaclass);
-    // `bases` and `metaclass` are referenced only by this Rust frame until the
-    // class owns them, so root them across the allocation.
-    let roots = heap::root_values(&roots_source);
-    let class = value::class_new_multi(name.to_string(), bases, metaclass, Vec::new(), Vec::new());
-    heap::release_roots(roots);
-    // Publish the class before any further allocation: the registry roots it
-    // for the rest of the heap generation.
-    globals::registry_set(&key, class);
     // Native containers are virtual subclasses in `_collections_abc`; recording
     // them here makes `isinstance([], Sequence)` and its siblings answer like
     // CPython without a Python-level `__subclasshook__`.
     register_native_subclasses(name, class);
->>>>>>> main
     class
-}
-
-/// Records CPython's `_collections_abc` registrations of native types.
-///
-/// The ABC classes are published first, so the `register` call cannot recurse
-/// into class creation; a structural hook may already accept the target (an
-/// iterator class), in which case `register` is a no-op.
-fn register_native_abc_edges(name: &str, class: i64) {
-    for target in native_abc_targets(name) {
-        let native = value::native_class(target);
-        abc::register_from_method(&[class, native]);
-        if exc::pending() {
-            exc::clear();
-        }
-    }
-}
-
-/// The bases of `name`, in CPython's declaration order.
-///
-/// Most runtime classes keep a single base (the class model stores one); the
-/// mapping views are the exception where CPython's second base carries the
-/// concrete `Set` mixins, so `KeysView`/`ItemsView` are real `Set` subclasses
-/// and inherit the comparison and set-operation bodies.
-fn bases_for(name: &str) -> Vec<i64> {
-    match name {
-        "KeysView" | "ItemsView" => vec![class_for("MappingView"), class_for("Set")],
-        _ => match base_name(name) {
-            Some(base) => vec![class_for(base)],
-            None => Vec::new(),
-        },
-    }
 }
 
 /// The method name (`(method, native body)`) pairs installed on `name`.

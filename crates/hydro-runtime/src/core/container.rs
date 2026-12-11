@@ -12,13 +12,9 @@
 
 use std::collections::HashMap;
 
-<<<<<<< HEAD
 use num_bigint::{BigInt, Sign};
 
-use crate::exc::{self, INDEX_ERROR, KEY_ERROR, TYPE_ERROR, VALUE_ERROR};
-=======
 use crate::exc::{self, INDEX_ERROR, TYPE_ERROR, VALUE_ERROR};
->>>>>>> main
 use crate::value::{self, Num, NONE};
 
 // Literals
@@ -3403,12 +3399,8 @@ fn int_float_eq(i: i64, f: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-<<<<<<< HEAD
-    use crate::value::{encode_int, TRUE};
-=======
     use crate::exc::KEY_ERROR;
-    use crate::value::encode_int;
->>>>>>> main
+    use crate::value::{encode_int, TRUE};
 
     fn int(n: i64) -> i64 {
         encode_int(n).expect("representable")

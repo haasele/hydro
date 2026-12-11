@@ -93,15 +93,10 @@ fn mutable_set_registration_makes_weakset_an_instance() {
     assert_eq!(builtins::issubclass(weak_set, constant("Set")), value::TRUE);
 
     // Registration bumps `get_cache_token()` once; repeating it is
-<<<<<<< HEAD
-    // idempotent and leaves the token alone.
-    let token = abc::call("get_cache_token", &[]);
-=======
     // idempotent and leaves the token alone. The native container edges
     // recorded while materialising the ABCs are the baseline.
     let token = value::as_integer(abc::call("get_cache_token", &[])).unwrap_or(-1);
     assert!(token >= 1);
->>>>>>> main
     assert_eq!(register(mutable_set, weak_set), weak_set);
     assert_eq!(
         value::as_integer(abc::call("get_cache_token", &[])),
@@ -138,14 +133,8 @@ fn mapping_registration_covers_the_dict_and_copy_scenarios() {
         builtins::isinstance(value::instance_new(custom), mapping),
         value::TRUE
     );
-<<<<<<< HEAD
-    // CPython's `_collections_abc` registers `dict` with `MutableMapping`,
-    // so creating that ABC makes a plain dict a mapping and a mutable
-    // mapping (and, through the real base, a `Mapping` as well).
-=======
     // `dict` is a virtual subclass of `MutableMapping` (and therefore of
     // `Mapping`), exactly like CPython.
->>>>>>> main
     assert_eq!(builtins::isinstance(empty, mutable_mapping), value::TRUE);
     assert!(!exc::pending());
 }
@@ -155,7 +144,6 @@ fn sequence_registration_of_native_types_matches_instances() {
     let _guard = guard();
     reset();
     let sequence = constant("Sequence");
-<<<<<<< HEAD
     // `_collections_abc` registers these native constructors with
     // `Sequence`; the registration happens with the ABC class.
     for (item, label) in [
@@ -176,16 +164,6 @@ fn sequence_registration_of_native_types_matches_instances() {
         value::FALSE
     );
     // Re-registering a native type is idempotent and returns its argument.
-=======
-    // `Sequence.register(tuple)`/`(str)`/`(bytes)`/`(range)`/`(memoryview)`
-    // run when the ABC is materialised.
-    let empty = value::tuple_new(Vec::new());
-    assert_eq!(builtins::isinstance(empty, sequence), value::TRUE);
-    assert_eq!(
-        builtins::isinstance(value::str_alloc("x".to_string()), sequence),
-        value::TRUE
-    );
->>>>>>> main
     let tuple_builtin = value::builtin_function_new(hydro_ir::Builtin::Tuple);
     assert_eq!(register(sequence, tuple_builtin), tuple_builtin);
     assert!(!exc::pending());
@@ -255,7 +233,6 @@ fn buffer_registration_and_structural_hook_still_work() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn structural_hooks_match_cpython_check_methods() {
     let _guard = guard();
     reset();
@@ -357,7 +334,9 @@ fn native_types_are_registered_with_their_cpython_abcs() {
 
     let keys = value::dict_view_new(value::dict_new(Vec::new()), value::DictViewKind::Keys);
     assert_eq!(builtins::isinstance(keys, keys_view), value::TRUE);
-=======
+    assert!(!exc::pending());
+}
+#[test]
 fn native_containers_match_the_registered_abcs() {
     let _guard = guard();
     reset();
@@ -392,7 +371,6 @@ fn native_containers_match_the_registered_abcs() {
         value::TRUE
     );
     assert_eq!(builtins::isinstance(array_instance, reversible), value::TRUE);
->>>>>>> main
     assert!(!exc::pending());
 }
 

@@ -156,10 +156,6 @@ pub static SYS: ModuleSpec = ModuleSpec {
         c("stdlib_module_names", Type::Set),
         // `sys.path_hooks`: the path-entry finder hook list.
         c("path_hooks", Type::List),
-        // `warnoptions`: the `-W` command-line warning options. Hydro accepts
-        // no such options, so the list is permanently empty (identity-stable
-        // like CPython's process-wide list). `test_typing` reads it at import.
-        c("warnoptions", Type::List),
         // `sys.flags`: the interpreter's command-line flag namespace.
         c("flags", Type::Any),
         // `sys._jit`: the JIT-control namespace. Hydro compiles whole programs

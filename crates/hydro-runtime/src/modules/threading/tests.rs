@@ -235,7 +235,6 @@ fn thread_construction_supports_kwargs_and_hooks() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn thread_class_exposes_and_runs_the_lifecycle() {
     exc::init();
     // `threading.Thread` is a class value, so the methods are real attributes.
@@ -278,7 +277,9 @@ fn thread_class_exposes_and_runs_the_lifecycle() {
     assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
     assert_eq!(message(), "threads can only be started once");
     exc::clear();
-=======
+}
+
+#[test]
 fn threading_timer_runs_the_target_after_the_interval_and_cancels() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -308,5 +309,4 @@ fn threading_timer_runs_the_target_after_the_interval_and_cancels() {
     assert_eq!(method(cancelled, "start", &[]), NONE);
     assert_eq!(method(cancelled, "join", &[]), NONE);
     assert!(!RAN.load(Ordering::SeqCst), "cancel must suppress the call");
->>>>>>> main
 }

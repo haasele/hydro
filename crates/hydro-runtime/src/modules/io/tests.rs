@@ -614,7 +614,6 @@ fn io_open_keyword_binding_places_encoding_after_buffering() {
     assert!(message().contains("binary mode doesn't take an encoding argument"));
 }
 
-<<<<<<< HEAD
 
 #[test]
 fn textio_writelines_consumes_user_iterables() {
@@ -663,7 +662,8 @@ fn textio_writelines_consumes_user_iterables() {
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     assert!(message().contains("object is not iterable"));
     exc::clear();
-=======
+}
+
 #[cfg(unix)]
 fn pipe_pair() -> (libc::c_int, libc::c_int) {
     let mut fds = [0; 2];
@@ -1241,5 +1241,4 @@ fn raw_open_and_fdopen_do_not_read_ahead() {
         method(file, "close", &[]);
         assert!(!fd_is_open(read_end), "{module}.{function}");
     }
->>>>>>> main
 }
