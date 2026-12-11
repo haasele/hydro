@@ -3242,28 +3242,50 @@ pub(crate) fn call_kw(
         // positional constructor, so `MyError(msg, name=...)` keeps the
         // class identity and the group/OSError parsers see the real class.
         if let Some(tag) = value::exception_tag_of_derived_class(class) {
-            if let Some(result) = call_user_new(class, &args, &keywords) {
-                return result;
-            }
-            let plain = exc::exception_value_from_subclass_call(class, tag, &args, &keywords);
+            let payload = exc::exception_value_from_call(tag, &args, &[]);
             if exc::pending() {
                 return NONE;
             }
-            let Some(data) = value::exception_clone(plain) else {
-                return plain;
+            let Some(data) = value::exception_clone(payload) else {
+                return payload;
             };
             let instance = value::exc_instance_new(class, data);
-            if let Some((kind, init)) = value::class_member(class, "__init__") {
-                if !value::function_signature(init).is_empty()
-                    && value::function_full_entry(init) != 0
+            let mut roots_source = Vec::with_capacity(1 + args.len() + keywords.len());
+            roots_source.push(instance);
+            roots_source.extend_from_slice(&args);
+            roots_source.extend(keywords.iter().map(|(_, item)| *item));
+            let roots = crate::heap::root_values(&roots_source);
+            let result = match value::class_member(class, "__init__") {
+                Some((kind, init))
+                    if !value::function_signature(init).is_empty()
+                        && value::function_full_entry(init) != 0 =>
                 {
                     let _ = methods::call_user_method(
                         instance, class, kind, init, "__init__", &args, &keywords,
                     );
-                    return if exc::pending() { NONE } else { instance };
+                    if exc::pending() {
+                        NONE
+                    } else {
+                        instance
+                    }
                 }
-            }
-            return instance;
+                // `BaseException.__init__` accepts no keywords; a user class
+                // without its own `__init__` inherits that contract, so name
+                // the class exactly like CPython instead of silently dropping
+                // the keyword arguments.
+                _ if !keywords.is_empty() => {
+                    let name = value::class_display_name(class)
+                        .unwrap_or("exception")
+                        .to_string();
+                    exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("{name}() takes no keyword arguments"),
+                    )
+                }
+                _ => instance,
+            };
+            crate::heap::release_roots(roots);
+            return result;
         }
         // `functools.partial` is a real class value (its type checks and PEP
         // 604 union membership need one), so calling the value must still
@@ -4407,6 +4429,24 @@ pub(crate) fn call_kw(
             .enumerate()
             .filter(|(index, param)| param.kind == ParamKind::KwOnly && slots[*index].is_some())
             .count();
+        // Native `__new__` slots (`tuple.__new__`, ...) are C-level
+        // constructors: CPython reports them with the type-qualified name and
+        // the `at most N positional argument(s)` wording, unlike a Python
+        // function (which names only the function and uses `takes N ...`).
+        let native_slot = value::as_function(function).is_some_and(|func| {
+            matches!(&func.body, FunctionBody::Wrapper { entry: 0, .. })
+                && value::function_full_entry(function) != 0
+        });
+        if native_slot {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "{}() takes at most {positional_count} positional argument(s) ({} given)",
+                    value::function_name(function),
+                    args.len()
+                ),
+            );
+        }
         let defaults = signature
             .iter()
             .filter(|param| param.kind.is_positional() && param.default.is_some())
@@ -9200,128 +9240,13 @@ pub(crate) fn map(function: i64, iterable: i64) -> i64 {
 
 /// Multi-iterable body of [`map`]; see [`crate::iter::iter_new_map`].
 pub(crate) fn map_many(function: i64, iterables: &[i64]) -> i64 {
-    map_many_impl(function, iterables, false)
+    iter::iter_new_map(function, iterables)
 }
 
-/// `map(function, iterable, *iterables, strict=...)`: [`map_many`] plus
-/// CPython 3.14's length check.
-///
-/// With `strict`, the first source that runs out must be the only one with
-/// elements left: an earlier source reports itself as shorter, and otherwise
-/// every later source is probed for an extra element, matching CPython's
-/// `map_next` diagnostics (and its `ValueError` tag). The mapping itself stays
-/// eager, like the non-strict form.
+/// `map(function, iterable, *iterables, strict=...)`: the lazy [`map_many`]
+/// iterator plus CPython 3.14's length check.
 pub(crate) fn map_many_strict(function: i64, iterables: &[i64], strict: bool) -> i64 {
-    map_many_impl(function, iterables, strict)
-}
-
-fn map_many_impl(function: i64, iterables: &[i64], strict: bool) -> i64 {
-    if value::as_function(function).is_none() {
-        return exc::raise_with_message(TYPE_ERROR, "map() argument 1 must be callable");
-    }
-    // The callback, every iterator (and their target lists) and the result
-    // list are rooted for the whole loop. The iterators live in this function's
-    // Rust `Vec`, which the conservative collector cannot see, so a collection
-    // triggered by the callback would otherwise reclaim them between steps
-    // (precise mode cannot rely on the stack scan at all). Each iterator is
-    // rooted as it is created, before the next `iter_new` can collect it.
-    // A single `roots` marker releases the callback plus every scoped root
-    // appended below it on all return paths.
-    let roots = crate::heap::root_values(&[function]);
-    let mut iterators = Vec::with_capacity(iterables.len());
-    for &iterable in iterables {
-        let iterator = iter::iter_new(iterable);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        iterators.push(iterator);
-        crate::heap::push_scoped_root(iterator);
-    }
-    let result = value::list_new(Vec::new());
-    crate::heap::push_scoped_root(result);
-    loop {
-        let mut arguments = Vec::with_capacity(iterators.len());
-        // Marker for this row's argument roots. Each item is rooted as soon
-        // as it is produced, before the next iterator steps: multi-iterable
-        // `iter_next` can run user `__next__`/iterable code that collects,
-        // and the accumulated items only live in this Rust `Vec`.
-        let argument_roots = crate::heap::root_values(&[]);
-        for (position, &iterator) in iterators.iter().enumerate() {
-            let mut item = NONE;
-            let status = iter::iter_next(iterator, &mut item);
-            if exc::pending() {
-                crate::heap::release_roots(argument_roots);
-                crate::heap::release_roots(roots);
-                return NONE;
-            }
-            if status == 0 {
-                crate::heap::release_roots(argument_roots);
-                let complete = !strict || map_strict_end(&iterators, position);
-                crate::heap::release_roots(roots);
-                return if complete { result } else { NONE };
-            }
-            arguments.push(item);
-            crate::heap::push_scoped_root(item);
-        }
-        let mapped = call(function, arguments.len(), arguments.as_ptr());
-        crate::heap::release_roots(argument_roots);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        // `mapped` only lives in a Rust local; keep it reachable while
-        // `push` grows the result list's buffer (which may collect).
-        let mapped_roots = crate::heap::root_values(&[mapped]);
-        if let Some(mut items) = value::list_items_mut(result) {
-            items.push(mapped);
-            crate::heap::write_barrier_edge(result, mapped);
-        }
-        crate::heap::release_roots(mapped_roots);
-    }
-}
-
-/// The strict `map` end-of-row check (CPython's `map_next` `check:` block).
-///
-/// `ended` is the position of the first source that ran out for this row. A
-/// source that ran out after an earlier one produced an element is reported as
-/// shorter; only when the first source ended are the remaining ones probed,
-/// and an extra element there reports that source as longer. Returns `false`
-/// (with a pending `ValueError`) on a mismatch, `true` when every source
-/// ended together.
-fn map_strict_end(iterators: &[i64], ended: usize) -> bool {
-    if ended > 0 {
-        map_strict_length_error("shorter", ended);
-        return false;
-    }
-    for (position, &iterator) in iterators.iter().enumerate().skip(1) {
-        let mut item = NONE;
-        let status = iter::iter_next(iterator, &mut item);
-        if exc::pending() {
-            return false;
-        }
-        if status != 0 {
-            map_strict_length_error("longer", position);
-            return false;
-        }
-    }
-    true
-}
-
-/// Raise CPython's `map()` strict length `ValueError`.
-///
-/// `index` is zero-based: `map() argument 2 is shorter than argument 1`,
-/// `map() argument 3 is shorter than arguments 1-2`, and likewise for the
-/// "longer" spelling.
-fn map_strict_length_error(order: &str, index: usize) {
-    let plural = if index == 1 { " " } else { "s 1-" };
-    exc::raise_with_message(
-        VALUE_ERROR,
-        &format!(
-            "map() argument {} is {order} than argument{plural}{index}",
-            index + 1
-        ),
-    );
+    iter::iter_new_map_strict(function, iterables, strict)
 }
 
 /// `filter(function_or_none, iterable)`: a lazy iterator yielding the elements
@@ -9329,22 +9254,7 @@ fn map_strict_length_error(order: &str, index: usize) {
 /// passed). Like CPython, nothing is consumed and the predicate is not called
 /// until the iterator is advanced.
 pub(crate) fn filter(function: i64, iterable: i64) -> i64 {
-    if function != NONE && value::as_function(function).is_none() {
-        return exc::raise_with_message(TYPE_ERROR, "filter() argument 1 must be callable or None");
-    }
-    // `iter_new` validates the iterable and may allocate, so the predicate is
-    // rooted across it; the resulting source is rooted until the filter pair
-    // owns it as a collector edge.
-    let roots = crate::heap::root_values(&[function]);
-    let source = iter::iter_new(iterable);
-    if exc::pending() {
-        crate::heap::release_roots(roots);
-        return NONE;
-    }
-    crate::heap::push_scoped_root(source);
-    let result = value::iter_filter_new(function, source);
-    crate::heap::release_roots(roots);
-    result
+    iter::iter_new_filter(function, iterable, false)
 }
 
 // `all` and dict unpacking

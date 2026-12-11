@@ -1249,15 +1249,15 @@ fn parse_os_error_fields(tag: u32, values: &[i64]) -> Option<OsErrorFields> {
     // written instead of a file name (`PyNumber_Check`).
     let written = tag == BLOCKING_IO_ERROR && filename != NONE && is_number(filename);
     let mut keywords = vec![
-        ("errno".to_string(), errno),
-        ("strerror".to_string(), strerror),
+        (OS_ERRNO_KEY.to_string(), errno),
+        (OS_STRERROR_KEY.to_string(), strerror),
     ];
     let mut args = values.to_vec();
     if filename != NONE {
         if written {
             keywords.push(("characters_written".to_string(), filename));
         } else {
-            keywords.push(("filename".to_string(), filename));
+            keywords.push((OS_FILENAME_KEY.to_string(), filename));
             if filename2 != NONE {
                 keywords.push(("filename2".to_string(), filename2));
             }
@@ -6206,7 +6206,12 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             Some(NONE)
         }
         // CPython's `OSError` member descriptors are writable.
-        "errno" | "strerror" | "filename" | "filename2" if is_os_error_tag(tag) => {
+        "errno" | "strerror" | "filename" if is_os_error_tag(tag) => {
+            let data = exception_data_mut(object)?;
+            set_exception_keyword(data, os_error_member_key(name), new_value);
+            Some(NONE)
+        }
+        "filename2" if is_os_error_tag(tag) => {
             let data = exception_data_mut(object)?;
             set_exception_keyword(data, name, new_value);
             Some(NONE)
@@ -6229,6 +6234,15 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             Some(NONE)
         }
         _ => None,
+    }
+}
+
+/// Storage key of a writable `OSError` member descriptor.
+fn os_error_member_key(name: &str) -> &'static str {
+    match name {
+        "errno" => OS_ERRNO_KEY,
+        "strerror" => OS_STRERROR_KEY,
+        _ => OS_FILENAME_KEY,
     }
 }
 

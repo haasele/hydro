@@ -22948,7 +22948,9 @@ mod tests {
         assert!(names.contains(&"__name__"));
         assert!(names.contains(&"__qualname__"));
         assert!(names.contains(&"count"));
-        assert!(!names.contains(&"__len__"));
+        // The type namespace carries the slot wrappers the type answers,
+        // including `__len__` like CPython's `tuple.__dict__`.
+        assert!(names.contains(&"__len__"));
         let module = members
             .iter()
             .find(|entry| value::as_str(entry.0) == Some("__module__"))

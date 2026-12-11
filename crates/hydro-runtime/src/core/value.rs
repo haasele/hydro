@@ -10442,35 +10442,6 @@ pub(crate) fn iter_callable_new(callable: i64, sentinel: i64) -> i64 {
     result
 }
 
-/// Creates the lazy iterator returned by `filter(predicate, iterable)`.
-///
-/// `source` is already an iterator. Storing `(predicate, source)` in the
-/// iterator's target makes both values collector edges, so a long filter chain
-/// keeps every predicate and source alive until the chain is unreachable,
-/// exactly like CPython's filter object.
-pub(crate) fn iter_filter_new(predicate: i64, source: i64) -> i64 {
-    let inputs = crate::gc::heap::root_values(&[predicate, source]);
-    let pair = tuple_new(vec![predicate, source]);
-    let roots = crate::gc::heap::root_values(&[pair]);
-    let result = alloc(
-        KIND_ITER,
-        ObjData::Iter(Box::new(IterState {
-            target: pair,
-            index: 0,
-            from_callable: false,
-            from_filter: true,
-            exhausted: false,
-            mutation_kind: 0,
-            expected_len: 0,
-            dict_len: usize::MAX,
-            dict_epoch: 0,
-        })),
-    );
-    crate::gc::heap::release_roots(roots);
-    crate::gc::heap::release_roots(inputs);
-    result
-}
-
 /// Allocates a closure cell holding `value`.
 ///
 /// Generated code keeps the cell in the local slot of a variable that a nested
@@ -10657,27 +10628,6 @@ pub(crate) fn str_builder_finish(builder: i64) -> i64 {
     result
 }
 
-/// Cache layout for compiled function canonicalisation: `(wrapper entry,
-/// arity, flags, name)` to `(heap generation, value)`.
-type FunctionValueCache = HashMap<(usize, usize, u32, String), (u64, i64)>;
-
-thread_local! {
-    /// Canonical values for compiled function references, keyed by
-    /// `(wrapper entry, arity, flags, name)` and tagged with the heap
-    /// generation that owns the value.
-    ///
-    /// Codegen materialises a value for every `FunctionRef` expression,
-    /// and a module-level definition has no module-local slot that would keep
-    /// one value alive (`def` statements are declarations in this frontend).
-    /// Without canonicalisation each read of the name produced a fresh
-    /// function object, so attributes and annotation slots stored through one
-    /// read were invisible to the next (`f.events = [...]` followed by
-    /// `f.events` raised `AttributeError`, and `f is f` was false). The entry
-    /// address identifies the compiled function; name, arity and flags keep
-    /// distinct values that ABI callers build over one trampoline apart.
-    static FUNCTION_VALUES: RefCell<FunctionValueCache> = RefCell::new(HashMap::new());
-}
-
 /// Allocates a function value. `wrapper` is the generated entry point and
 /// must be non-zero; `name` is the Python-visible name.
 pub(crate) fn function_new(wrapper: usize, arity: usize, name: String) -> i64 {
@@ -10688,9 +10638,10 @@ pub(crate) fn function_new(wrapper: usize, arity: usize, name: String) -> i64 {
 ///
 /// Generated code evaluates the value at the `def` statement, so the current
 /// source line is that definition's line; it is recorded as the code object's
-/// `co_firstlineno`. A reference to an already-materialised compiled function
-/// returns the same value again, so CPython's one-function-object-per-binding
-/// behaviour holds for module-level definitions.
+/// `co_firstlineno`. Separate evaluations allocate separate objects; their
+/// attribute and annotation storage is shared by generated wrapper entry (see
+/// [`shared_function_attr_dict`]), so `mock.patch.object`-style writes stay
+/// visible through every reference.
 pub(crate) fn function_new_with_flags(
     wrapper: usize,
     arity: usize,
@@ -10698,25 +10649,8 @@ pub(crate) fn function_new_with_flags(
     flags: u32,
 ) -> i64 {
     let metadata = FunctionMetadata::with_definition(&name);
-    let generation = crate::heap::generation();
-    // Entry `0` is the internal sentinel used by runtime-compiled function
-    // bodies and helper values with no generated entry point; those are
-    // distinct functions even when they share a name.
-    let canonical = (wrapper != 0).then(|| (wrapper, arity, flags, name.clone()));
-    if let Some(key) = &canonical {
-        let cached = FUNCTION_VALUES.with(|cache| {
-            cache
-                .borrow()
-                .get(key)
-                .filter(|(cached, _)| *cached == generation)
-                .map(|(_, value)| *value)
-        });
-        if let Some(function) = cached {
-            return function;
-        }
-    }
     let def_line = crate::exc::source_line();
-    let function = alloc(
+    alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
             body: FunctionBody::Wrapper {
@@ -10732,17 +10666,7 @@ pub(crate) fn function_new_with_flags(
             metadata,
             params: Vec::new(),
         }),
-    );
-    if let Some(key) = canonical {
-        // The value is handed to generated code, which keeps it reachable on
-        // the Python side; the cache must not let a collection free it before
-        // that happens.
-        crate::heap::add_thread_root(function);
-        FUNCTION_VALUES.with(|cache| {
-            cache.borrow_mut().insert(key, (generation, function));
-        });
-    }
-    function
+    )
 }
 
 /// Allocates a closure value carrying the given generator/coroutine flags.
@@ -12022,6 +11946,9 @@ pub(crate) fn function_kwdefaults(function: i64) -> i64 {
 pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
     if defaults == NONE {
         function_clear_kwdefaults(function);
+        if let Some(func) = as_function(function) {
+            func.metadata.lock().kwdefaults = Some(NONE);
+        }
         return true;
     }
     let Some(pairs) = as_dict(defaults).map(|pairs| pairs.to_vec()) else {
@@ -12030,6 +11957,10 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
     let Some(func) = function_object_mut(function) else {
         return false;
     };
+    // The call binder reads the assigned mapping through the slot
+    // ([`function_kwdefaults_slot`]), so an explicitly written dictionary takes
+    // precedence over the signature's literal defaults.
+    func.metadata.lock().kwdefaults = Some(defaults);
     for param in &mut func.signature {
         if param.kind != ParamKind::KwOnly {
             continue;

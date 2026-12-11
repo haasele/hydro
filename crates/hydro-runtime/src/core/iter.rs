@@ -1439,6 +1439,11 @@ pub(crate) fn iter_new_filter(predicate: i64, iterable: i64, invert: bool) -> i6
 /// The callable and the iterators are obtained eagerly (CPython's `map_new`),
 /// but no item is consumed until the first `next`.
 pub(crate) fn iter_new_map(function: i64, iterables: &[i64]) -> i64 {
+    iter_new_map_strict(function, iterables, false)
+}
+
+/// [`iter_new_map`] with CPython 3.14's `strict=` length checking.
+pub(crate) fn iter_new_map_strict(function: i64, iterables: &[i64], strict: bool) -> i64 {
     if !is_callable(function) {
         return exc::raise_with_message(TYPE_ERROR, "map() argument 1 must be callable");
     }
@@ -1452,7 +1457,10 @@ pub(crate) fn iter_new_map(function: i64, iterables: &[i64]) -> i64 {
         }
         push_state_item(iterators, iterator);
     }
-    let result = new_native_iterator(TRACK_MAP, vec![function, iterators]);
+    let result = new_native_iterator(
+        TRACK_MAP,
+        vec![function, iterators, value::bool_value(strict)],
+    );
     crate::heap::release_roots(roots);
     result
 }
@@ -1890,17 +1898,31 @@ fn filter_step(state: i64) -> Step {
 fn map_step(state: i64) -> Step {
     let function = state_slot(state, 0);
     let iterators = state_slot(state, 1);
+    let strict = state_slot(state, 2) == value::TRUE;
+    let sources = state_items(iterators);
     let arguments = value::list_new(Vec::new());
     let roots = crate::heap::root_values(&[arguments, iterators]);
-    for iterator in state_items(iterators) {
+    for (position, &iterator) in sources.iter().enumerate() {
         let mut item = value::NONE;
         if iter_next(iterator, &mut item) == 0 {
+            let failed = exc::pending();
+            if failed {
+                crate::heap::release_roots(roots);
+                return Step::Failed;
+            }
+            if strict {
+                map_strict_ended(&sources, position);
+                crate::heap::release_roots(roots);
+                // The probe either raised (a length mismatch) or confirmed
+                // that every remaining source is exhausted too.
+                return if exc::pending() {
+                    Step::Failed
+                } else {
+                    Step::Exhausted
+                };
+            }
             crate::heap::release_roots(roots);
-            return if exc::pending() {
-                Step::Failed
-            } else {
-                Step::Exhausted
-            };
+            return Step::Exhausted;
         }
         push_state_item(arguments, item);
     }
@@ -1912,6 +1934,45 @@ fn map_step(state: i64) -> Step {
     } else {
         Step::Item(result)
     }
+}
+
+/// The strict `map` end-of-row check (CPython's `map_next` `check:` block).
+///
+/// A source that ran out after an earlier one produced an element is reported
+/// as shorter; only when the first source ended are the remaining ones probed
+/// for an extra element, which reports that source as longer.
+fn map_strict_ended(sources: &[i64], ended: usize) {
+    if ended > 0 {
+        map_strict_length_error("shorter", ended);
+        return;
+    }
+    for (position, &iterator) in sources.iter().enumerate().skip(1) {
+        let mut item = value::NONE;
+        let status = iter_next(iterator, &mut item);
+        if exc::pending() {
+            return;
+        }
+        if status != 0 {
+            map_strict_length_error("longer", position);
+            return;
+        }
+    }
+}
+
+/// Raise CPython's `map()` strict length `ValueError`.
+///
+/// `index` is zero-based: `map() argument 2 is shorter than argument 1`,
+/// `map() argument 3 is shorter than arguments 1-2`, and likewise for the
+/// "longer" spelling.
+fn map_strict_length_error(order: &str, index: usize) {
+    let plural = if index == 1 { " " } else { "s 1-" };
+    exc::raise_with_message(
+        exc::VALUE_ERROR,
+        &format!(
+            "map() argument {} is {order} than argument{plural}{index}",
+            index + 1
+        ),
+    );
 }
 
 fn zip_step(state: i64) -> Step {

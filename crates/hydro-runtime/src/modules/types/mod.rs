@@ -82,7 +82,6 @@ const CLASSES: &[&str] = &[
     "ClassType",
     "CoroutineType",
     "EllipsisType",
-    "GenericAlias",
     "GeneratorType",
     "GetSetDescriptorType",
     "LambdaType",
