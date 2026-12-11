@@ -5596,15 +5596,10 @@ fn container_instance_new(class: i64, argc: usize, argv: *const i64) -> Option<i
             _ => None,
         }
     })?;
-    // List subclasses without their own `__new__` share the native storage;
-    // tuple subclasses (namedtuple and friends) keep their generated
-    // construction path.
-    if !matches!(
-        base,
-        ContainerNew::List | ContainerNew::Set | ContainerNew::Frozenset
-    ) {
-        return None;
-    }
+    // Subclasses without their own `__new__` share the native storage.
+    // namedtuple and friends define `__new__`, so the guard below keeps their
+    // generated construction path while a plain `class A(tuple)` allocates
+    // tuple storage like CPython.
     // The exact native class takes the normal builtin constructor path.
     if value::class_display_name(class) == Some(base.name()) {
         return None;
@@ -8735,7 +8730,7 @@ fn class_from_namespace(name: i64, bases: i64, metaclass: i64, namespace: i64) -
         // Class-header keywords arrive as `\0class_kw:`-prefixed namespace
         // entries. They are never methods even when their value is callable;
         // `class_new_multi` splits them back out of the attrs table.
-        if !attr.starts_with('\0') && value::as_function(item).is_some() {
+        if !attr.starts_with('\0') && value::is_python_function(item) {
             methods.push((attr.to_string(), item, MethodKind::Normal));
         } else {
             attrs.push((attr.to_string(), item));
@@ -10497,7 +10492,7 @@ fn instance_of_via_class(value: i64, class: i64) -> Option<bool> {
             Some(
                 declared != real
                     && value::as_class(declared).is_some()
-                    && value::class_mro(declared).contains(&class),
+                    && value::is_subclass_of(declared, class),
             )
         }
     }
@@ -10791,6 +10786,18 @@ fn instance_of(value: i64, class: i64) -> bool {
     if value::is_object_class(class) {
         return true;
     }
+    // Fast path: a real class instance is an instance of every class in its
+    // MRO. This is the overwhelmingly common `isinstance(obj, SomeClass)` case
+    // (and the one AST/dataclass-heavy traversals hit), so answer it before the
+    // virtual-registry and protocol probes below. `is_subclass_of` walks the
+    // recorded linearization without allocating.
+    if value::as_class(class).is_some() {
+        if let Some(instance) = value::as_instance(value) {
+            if value::is_subclass_of(instance.class, class) {
+                return true;
+            }
+        }
+    }
     // Modules are native objects whose type is the cached `types.ModuleType`
     // class; they are not `KIND_INSTANCE` values.
     if value::class_display_name(class) == Some("module") && value::type_name(value) == "module" {
@@ -10845,7 +10852,7 @@ fn instance_of(value: i64, class: i64) -> bool {
     // A user-defined exception instance keeps its Python class identity; its
     // native payload adds the built-in exception ancestry.
     if let Some(exception) = value::as_exc_instance(value) {
-        if value::class_mro(exception.class).contains(&class) {
+        if value::is_subclass_of(exception.class, class) {
             return true;
         }
         return match exc::exception_tag_of_class(class) {
@@ -10861,7 +10868,7 @@ fn instance_of(value: i64, class: i64) -> bool {
         };
     }
     if let Some(instance) = value::as_instance(value) {
-        if value::class_mro(instance.class).contains(&class) {
+        if value::as_class(class).is_some() && value::is_subclass_of(instance.class, class) {
             return true;
         }
         // A user class derived from a native exception class inherits its
@@ -10878,13 +10885,13 @@ fn instance_of(value: i64, class: i64) -> bool {
     // walks the real `io` hierarchy instead of guessing from the mode string.
     if let Some(file) = value::as_file(value) {
         let actual = crate::modules::io_file_class(file.class());
-        return value::class_mro(actual).contains(&class);
+        return value::is_subclass_of(actual, class);
     }
     // The standard streams are `io.TextIOWrapper` objects over descriptor
     // 0/1/2 (see `value::type_class`), so `isinstance(sys.stdin, io.TextIOBase)`
     // walks the same `io` hierarchy.
     if value::as_std_stream(value).is_some() {
-        return value::class_mro(value::type_class(value)).contains(&class);
+        return value::is_subclass_of(value::type_class(value), class);
     }
     // An opaque extension handle is an instance of every Hydro class whose
     // base chain contains the extension type it was constructed from.

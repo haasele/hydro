@@ -1250,7 +1250,7 @@ fn descriptor_method(value: i64, name: &str) -> Option<(i64, MethodKind, i64)> {
     let class = value::as_instance(value)?.class;
     match value::class_lookup(class, name)? {
         value::ClassEntry::Method(kind, function) => Some((class, kind, function)),
-        value::ClassEntry::Attr(function) if value::as_function(function).is_some() => {
+        value::ClassEntry::Attr(function) if value::is_python_function(function) => {
             Some((class, MethodKind::Normal, function))
         }
         value::ClassEntry::Attr(_) => None,
@@ -3038,6 +3038,21 @@ pub(crate) fn call_kw(
             return std_stream_method(obj, &method, &args);
         }
         return keywords.reject("TextIOWrapper", &method);
+    }
+    // `queue.Queue.put(item, block=True, timeout=None)` and
+    // `get(block=True, timeout=None)` bind their named slots.
+    if value::as_queue(obj).is_some() {
+        let (params, min_args): (&[&str], usize) = match method.as_str() {
+            "put" => (&["item", "block", "timeout"], 1),
+            "put_nowait" => (&["item"], 1),
+            "get" => (&["block", "timeout"], 0),
+            "get_nowait" | "qsize" | "empty" | "full" => (&[], 0),
+            _ => return keywords.reject("Queue", &method),
+        };
+        if let Err(err) = keywords.bind("Queue", &method, params, min_args, &mut args) {
+            return err;
+        }
+        return queue_method(obj, &method, &args);
     }
     // Native objects whose methods take no keyword parameters (and every
     // other receiver kind) reject the keywords explicitly.
@@ -5090,9 +5105,14 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     }
     // Builtin scalar receivers expose their type-level method surface as
     // bound methods: `''.join`, `b''.join`, `(1).bit_length`, ...
-    let receiver_type = value::type_name_of(obj);
-    if builtin_type_method_names(&receiver_type).is_some_and(|methods| methods.contains(&attr)) {
-        return value::bound_method_new(obj, attr.to_string());
+    // A plain class instance never matches a builtin type spelling, so skip the
+    // `type_name_of` allocation for it and fall through to the instance branch.
+    if value::as_instance(obj).is_none() {
+        let receiver_type = value::type_name_of(obj);
+        if builtin_type_method_names(&receiver_type).is_some_and(|methods| methods.contains(&attr))
+        {
+            return value::bound_method_new(obj, attr.to_string());
+        }
     }
     if let Some(module) = value::as_module(obj) {
         return crate::modules::module_attr(module, attr);
@@ -5625,6 +5645,15 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     }
     if value::as_thread(obj).is_some() {
         return thread_attr(obj, attr);
+    }
+    if value::as_queue(obj).is_some() {
+        if matches!(
+            attr,
+            "put" | "put_nowait" | "get" | "get_nowait" | "qsize" | "empty" | "full"
+        ) {
+            return value::bound_method_new(obj, attr.to_string());
+        }
+        return attribute_error(obj, attr);
     }
     if value::as_process(obj).is_some() {
         return process_attr(obj, attr);
@@ -10967,6 +10996,83 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             };
             value::bytes_new(stripped.unwrap_or(&data).to_vec())
         }
+        "partition" | "rpartition" => {
+            if let Some(err) = check_arity("bytes", method, args.len(), 1, 1) {
+                return err;
+            }
+            let separator = match bytes_arg(method, 1, args[0]) {
+                Ok(bytes) => bytes,
+                Err(err) => return err,
+            };
+            if separator.is_empty() {
+                return exc::raise_with_message(VALUE_ERROR, "empty separator");
+            }
+            let position = if method == "partition" {
+                find_sub(&data, &separator)
+            } else {
+                rfind_sub(&data, &separator)
+            };
+            match position {
+                Some(index) => value::tuple_new(vec![
+                    value::bytes_new(data[..index].to_vec()),
+                    value::bytes_new(separator.clone()),
+                    value::bytes_new(data[index + separator.len()..].to_vec()),
+                ]),
+                None if method == "partition" => value::tuple_new(vec![
+                    value::bytes_new(data),
+                    value::bytes_new(Vec::new()),
+                    value::bytes_new(Vec::new()),
+                ]),
+                None => value::tuple_new(vec![
+                    value::bytes_new(Vec::new()),
+                    value::bytes_new(Vec::new()),
+                    value::bytes_new(data),
+                ]),
+            }
+        }
+        "translate" => {
+            if let Some(err) = check_arity("bytes", method, args.len(), 1, 2) {
+                return err;
+            }
+            // `bytes.translate(None, delete)` deletes the listed bytes and
+            // leaves everything else unchanged.
+            let table = match args[0] {
+                NONE => None,
+                value => match bytes_arg(method, 1, value) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => return err,
+                },
+            };
+            if let Some(table) = &table {
+                if table.len() != 256 {
+                    return exc::raise_with_message(
+                        VALUE_ERROR,
+                        "translation table must be 256 characters long",
+                    );
+                }
+            }
+            let delete = match args.get(1).copied() {
+                Some(arg) if arg != NONE => match bytes_arg(method, 2, arg) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => return err,
+                },
+                _ => None,
+            };
+            let mut out = Vec::with_capacity(data.len());
+            for byte in &data {
+                if delete
+                    .as_ref()
+                    .is_some_and(|removed| removed.contains(byte))
+                {
+                    continue;
+                }
+                out.push(match &table {
+                    Some(table) => table[*byte as usize],
+                    None => *byte,
+                });
+            }
+            value::bytes_new(out)
+        }
         "count" => {
             if let Some(err) = check_arity("bytes", method, args.len(), 1, 3) {
                 return err;
@@ -11203,6 +11309,75 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                 data.to_ascii_lowercase()
             };
             value::bytes_new(out)
+        }
+        "isalnum" | "isalpha" | "isascii" | "isdigit" | "islower" | "isspace" | "istitle"
+        | "isupper" => {
+            if let Some(err) = check_arity("bytes", method, args.len(), 0, 0) {
+                return err;
+            }
+            let result = match method {
+                "isascii" => data.iter().all(u8::is_ascii),
+                "isalnum" => {
+                    !data.is_empty() && data.iter().all(|byte| byte.is_ascii_alphanumeric())
+                }
+                "isalpha" => !data.is_empty() && data.iter().all(|byte| byte.is_ascii_alphabetic()),
+                "isdigit" => !data.is_empty() && data.iter().all(|byte| byte.is_ascii_digit()),
+                "isspace" => {
+                    !data.is_empty()
+                        && data
+                            .iter()
+                            .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+                }
+                "islower" => {
+                    let mut cased = false;
+                    let mut ok = true;
+                    for byte in &data {
+                        if byte.is_ascii_lowercase() {
+                            cased = true;
+                        } else if byte.is_ascii_uppercase() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok && cased
+                }
+                "isupper" => {
+                    let mut cased = false;
+                    let mut ok = true;
+                    for byte in &data {
+                        if byte.is_ascii_uppercase() {
+                            cased = true;
+                        } else if byte.is_ascii_lowercase() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok && cased
+                }
+                _ => {
+                    let mut cased = false;
+                    let mut ok = true;
+                    let mut previous_cased = false;
+                    for byte in &data {
+                        if byte.is_ascii_uppercase() {
+                            if previous_cased {
+                                ok = false;
+                                break;
+                            }
+                            cased = true;
+                        } else if byte.is_ascii_lowercase() {
+                            if !previous_cased {
+                                ok = false;
+                                break;
+                            }
+                            cased = true;
+                        }
+                        previous_cased = byte.is_ascii_alphabetic();
+                    }
+                    ok && cased
+                }
+            };
+            value::bool_value(result)
         }
         // `bytes` case mapping is ASCII-only: bytes outside `a`-`z`/`A`-`Z`
         // are copied unchanged, unlike `str`'s Unicode mapping.

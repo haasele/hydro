@@ -3471,6 +3471,10 @@ pub(crate) struct Attributes {
     /// held; `index_valid` records whether it reflects the current vector.
     index: Mutex<HashMap<String, usize>>,
     index_valid: AtomicBool,
+    /// Set once any entry has ever been inserted. Only ever flips false→true,
+    /// so `get` can skip both table locks when the table is still empty. A
+    /// stale `true` merely takes the ordinary locked path.
+    has_entries: AtomicBool,
     /// Live instance mapping (`0` when `__dict__` was never materialised).
     live: AtomicI64,
 }
@@ -3486,6 +3490,7 @@ impl Attributes {
             entries: Mutex::new(Vec::new()),
             index: Mutex::new(HashMap::new()),
             index_valid: AtomicBool::new(true),
+            has_entries: AtomicBool::new(false),
             live: AtomicI64::new(0),
         }
     }
@@ -3559,6 +3564,14 @@ impl Attributes {
     /// mirror is only a reflection cache and may lag behind direct
     /// `__dict__` mutations.
     pub(crate) fn get(&self, name: &str) -> Option<i64> {
+        // Fast path: a table that has never stored an entry (and never
+        // materialised `__dict__`) has nothing to find. This is the common case
+        // for a class overlay, which attribute lookup probes on every miss.
+        if !self.has_entries.load(std::sync::atomic::Ordering::Acquire)
+            && self.live.load(std::sync::atomic::Ordering::Acquire) == 0
+        {
+            return None;
+        }
         let reserved = name.starts_with('\u{0}');
         if !reserved {
             if let Some(mapping) = self.live_dict() {
@@ -3584,6 +3597,8 @@ impl Attributes {
 
     /// Stores `name` in a locked table, keeping the first insertion position.
     fn set_entry(&self, entries: &mut Vec<(String, i64)>, owner: i64, name: String, value: i64) {
+        self.has_entries
+            .store(true, std::sync::atomic::Ordering::Release);
         let mut index = self.ensure_index(entries.as_slice());
         match index.get(&name).copied() {
             Some(position) => entries[position].1 = value,
@@ -3868,6 +3883,9 @@ pub(crate) struct ClassState {
     pub(crate) overlay: Attributes,
     /// Names removed through `del Cls.name` after creation.
     pub(crate) deleted: Mutex<Vec<String>>,
+    /// Set once any name has ever been deleted. Only flips false→true, so a
+    /// lookup can skip the `deleted` lock while the tombstone list is empty.
+    has_deleted: AtomicBool,
     /// `__slots__` names; empty when the class has an instance `__dict__`.
     pub(crate) slots: Vec<String>,
     /// Whether instances of the class have a `__dict__`. False for a
@@ -3903,6 +3921,9 @@ impl ClassState {
 
     /// Whether `name` was deleted from this class after creation.
     fn is_deleted(&self, name: &str) -> bool {
+        if !self.has_deleted.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         self.lock_deleted()
             .iter()
             .any(|existing| existing.as_str() == name)
@@ -6703,6 +6724,9 @@ pub(crate) fn class_delete_attr(class: i64, name: &str) -> bool {
         return true;
     }
     if state.attr(name).is_some() || state.method(name).is_some() {
+        state
+            .has_deleted
+            .store(true, std::sync::atomic::Ordering::Release);
         let mut deleted = state.lock_deleted();
         if !deleted.iter().any(|existing| existing.as_str() == name) {
             deleted.push(name.to_string());
@@ -7250,6 +7274,18 @@ pub(crate) fn as_function(v: i64) -> Option<&'static FunctionObj> {
         ObjDataRef::Function(function) => Some(function),
         _ => None,
     }
+}
+
+/// Whether `v` is a function value that binds like a Python-level function
+/// when stored in a class namespace.
+///
+/// Builtin type spellings (`tuple`, `int`, ...) are function values in the
+/// runtime but denote CPython `type` objects: storing one in a class namespace
+/// must leave it unbound (`class C: to_tuple = tuple` gives `C().to_tuple` the
+/// type itself, not a bound method). Every other function value — including
+/// plain builtins such as `len` — keeps the ordinary method binding.
+pub(crate) fn is_python_function(v: i64) -> bool {
+    as_function(v).is_some() && builtin_type_token(v).is_none()
 }
 
 /// Returns the shim handle of an extension-module function value.
@@ -10091,6 +10127,7 @@ fn allocate_class(
             attr_positions,
             overlay: Attributes::new(),
             deleted: Mutex::new(Vec::new()),
+            has_deleted: AtomicBool::new(false),
             slots,
             has_dict,
         }),
