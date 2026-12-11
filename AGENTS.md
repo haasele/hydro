@@ -82,18 +82,18 @@ was not regenerated after this slice.
 
 ### Test counts (canonical — update only here)
 
-`cargo nextest run --workspace` on 2026-11-14: **3294 tests run
-(3294 passed, 1 skipped)**; the per-crate breakdown below sums to 3294:
+`cargo nextest run --workspace` on 2026-12-11: **4007 tests run
+(4007 passed, 1 skipped)**; the per-crate breakdown below sums to 4007:
 
 | Crate | Tests |
 |---|---:|
-| runtime (unit + integration) | 2134 |
-| frontend | 914 |
-| codegen | 79 |
-| IR | 72 |
+| runtime (unit + integration) | 2705 |
+| frontend | 1011 |
+| codegen | 82 |
+| IR | 77 |
 | bindgen | 42 |
 | interpreter | 34 |
-| parser | 19 |
+| parser | 56 |
 | hna | 0 |
 | hna-fixture | 0 |
 | sqlite-hna | 0 |
@@ -109,18 +109,15 @@ Other docs must link here instead of repeating the total.
   harness now sets `HYDRO_STDLIB` to the pinned CPython `Lib` tree; the earlier
   159 count used the toolchain's default subset. Report: `docs/COMPATIBILITY.md`, JSON
   `benchmarks/compat/latest.json`.
-- **Official suite:** **33/398 full-run harness passes** (CPython and Hydro
-  both exit 0; full triage 2026-11-15T01:35:45Z, 1515.9 s). The run has
-  **290 `hydro_fail`**, 56 `expected_fail`, 3 `cpython_fail`
-  (`test_extcall`, `test_unpack`, `test_unpack_ex` fail under the oracle),
-  9 `timeout`, 3 watchdog `memkill` (1500 MB threshold) and **4
-  `zero_tests`** (`test_descrtut`, `test_genexps`, `test_metaclass`,
-  `test_pep646_syntax`), which are deliberately **not** counted as passes.
-  The full regenerated backlog is `docs/CPYTHON_TESTS.md`; the offline
-  manifest still pins **33 verified passes**. `test_yield_from` passes 43/43;
-  a post-run recheck recovered `test_bisect` (46/46), so the current known
-  total is **34**.
-  The strict inventory is [`docs/FULL_COMPAT.md`](docs/FULL_COMPAT.md).
+- **Official suite:** **83/346 relevant `Lib/test` files pass** under Hydro
+  (triage 2026-12-11, `tests/orch/triage-postclusters.{json,md}`; 31 after Wave
+  A, 66 after the first fix-loop wave). Backlog: 236 `hydro_fail`, 25
+  `timeout`, 2 `expected_fail` (the oracle fails too). Nine files that passed
+  before regressed in the merge of the parallel clusters (`test_abc`, the five
+  `test_codecmaps_*`, `test_finalization`, `test_poll`, `test_type_comments`)
+  and are queued for repair. The strict inventory is
+  [`docs/FULL_COMPAT.md`](docs/FULL_COMPAT.md); the generated backlog is
+  `docs/CPYTHON_TESTS.md`.
 - **Ecosystem:** **5/13 cases pass** under JIT and AOT (python-dateutil,
   six, typing-inspection, annotated-types, tzdata). Typing-extensions and
   pydantic-core pass JIT but AOT stops in `enum._proto_member.__set_name__`
