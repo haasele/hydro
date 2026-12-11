@@ -250,6 +250,21 @@ no selected tests), 2 (missing or unusable Hydro, oracle or source tree) and
 differential rules are in [`CPYTHON_TESTS.md`](CPYTHON_TESTS.md) and
 [`COMPAT_STRATEGY.md`](COMPAT_STRATEGY.md).
 
+Every Hydro run is also liveness-monitored (about once a second) instead of
+waiting for the fixed timeout: a run with no CPU progress over the process
+group and no new output for `--idle-seconds` (default 15) is killed as idle,
+and a run that stops advancing unittest verbose progress lines for
+`--stuck-seconds` (default 45) while still burning CPU is killed as stuck.
+`--timeout` (default 60) remains the absolute hard cap, so a healthy long
+runner keeps its full budget. Both early kills keep the `timeout` status and
+record `timeout_reason` and `last_test` in the checkpoint/JSON; the Markdown
+backlog gains a "Timeout details" table. Liveness settings are recorded in
+each entry but are not part of the `--resume` match, so existing checkpoints
+stay valid. Hydro's current `unittest.main()` prints no per-test progress, so
+the stuck rule only applies to runs that do (for example tests driving
+`TextTestRunner(verbosity=2)`); everything else relies on idle detection and
+the hard cap.
+
 ### Reporting a Hydro-vs-CPython difference
 
 A difference is actionable only when CPython 3.14.9 passes the same snippet and
