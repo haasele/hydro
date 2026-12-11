@@ -65,6 +65,20 @@ pub(crate) fn call(
     let Some(method) = decode_name(name, name_len) else {
         return attribute_error(obj, "");
     };
+    // Fast path for zero-argument `str` predicates. `str` is final, so the
+    // generic dispatch below can only reach `str_method`, which copies the
+    // receiver into an owned `String` before doing any allocation. The
+    // predicates neither allocate nor run user code, so they can test the
+    // borrowed text directly and skip the instance/exception/class chain that
+    // precedes the `str` arm. The official suite hammers these in all-code-
+    // point loops; `str_zero_arg_predicate` mirrors `str_method` exactly.
+    if argc == 0 {
+        if let Some(text) = value::as_str(obj) {
+            if let Some(result) = str_zero_arg_predicate(text, &method) {
+                return result;
+            }
+        }
+    }
     // `builtins.str`/`builtins.int` read as native module function values;
     // canonicalise them to the compiler builtin value so the shared type-level
     // dispatch (`int_class_method`, the unbound-method forwarding below, ...)
@@ -8641,6 +8655,46 @@ fn iter_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     }
 }
 
+/// Evaluates the zero-argument `str` predicates on borrowed text.
+///
+/// Returns `None` for any other method so callers can fall through to the
+/// full dispatcher. The results must stay byte-for-byte identical to the
+/// corresponding arms of [`str_method`]; the unit tests compare both paths.
+fn str_zero_arg_predicate(s: &str, method: &str) -> Option<i64> {
+    let result = match method {
+        "isdigit" => !s.is_empty() && s.chars().all(char::is_numeric),
+        "isalpha" => !s.is_empty() && s.chars().all(char::is_alphabetic),
+        "isalnum" => !s.is_empty() && s.chars().all(char::is_alphanumeric),
+        "isspace" => !s.is_empty() && s.chars().all(char::is_whitespace),
+        "isascii" => s.is_ascii(),
+        "isdecimal" => !s.is_empty() && s.chars().all(|ch| ch.is_ascii_digit()),
+        "isnumeric" => !s.is_empty() && s.chars().all(char::is_numeric),
+        "istitle" => is_title_case(s),
+        "isupper" | "islower" => {
+            let upper = method == "isupper";
+            let mut cased = false;
+            let mut matched = true;
+            for ch in s.chars() {
+                let wrong_case = if upper {
+                    ch.is_lowercase()
+                } else {
+                    ch.is_uppercase()
+                };
+                if wrong_case {
+                    matched = false;
+                    break;
+                }
+                if ch.is_uppercase() || ch.is_lowercase() {
+                    cased = true;
+                }
+            }
+            matched && cased
+        }
+        _ => return None,
+    };
+    Some(value::bool_value(result))
+}
+
 fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
     match method {
         "__len__" => {
@@ -15687,6 +15741,54 @@ mod tests {
         // The empty string is false for every predicate.
         for method in ["isdigit", "isalpha", "isalnum", "isspace"] {
             assert_eq!(invoke(string(""), method, &[]), FALSE);
+        }
+    }
+
+    #[test]
+    fn zero_arg_string_predicate_fast_path_matches_dispatch() {
+        reset();
+        let methods = [
+            "isdigit",
+            "isalpha",
+            "isalnum",
+            "isspace",
+            "isascii",
+            "isdecimal",
+            "isnumeric",
+            "istitle",
+            "isupper",
+            "islower",
+        ];
+        let texts = [
+            "",
+            "abc",
+            "ABC",
+            "a1",
+            "12",
+            "1a",
+            " ",
+            "\t\n",
+            "ÀÉ",
+            "àé",
+            "\u{0661}\u{0662}",
+            "²",
+            "Hello World",
+            "Hello world",
+            "HELLO",
+            "hello",
+            "ß",
+            "ǅ",
+            "Ⅷ",
+        ];
+        for method in methods {
+            for text in texts {
+                let obj = string(text);
+                // `invoke` reaches `str_zero_arg_predicate`; `str_method` is
+                // the full arm this fast path must reproduce exactly.
+                let fast = invoke(obj, method, &[]);
+                let full = super::str_method(obj, text.to_string(), method, &[]);
+                assert_eq!(fast, full, "method={method} text={text:?}");
+            }
         }
     }
 

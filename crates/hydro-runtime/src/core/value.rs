@@ -3435,6 +3435,10 @@ pub(crate) struct Attributes {
     live: AtomicI64,
 }
 
+/// Attribute tables up to this size are searched linearly, avoiding the name
+/// index and its hashing for the common small-instance case.
+const SMALL_ATTR_SCAN: usize = 8;
+
 /// Reserved attribute-table key holding the live instance mapping as a GC
 /// edge. Python never observes it as an attribute: visible lookup reads the
 /// mapping itself, and `dir` deduplicates the `__dict__` name it already adds.
@@ -3533,6 +3537,15 @@ impl Attributes {
                 drop(entries);
                 return Attributes::live_lookup(mapping, name);
             }
+        }
+        // Most instances carry only a handful of attributes (namedtuple
+        // payloads and instance state), and a locked linear scan beats taking
+        // the name-index lock and hashing the key.
+        if entries.len() <= SMALL_ATTR_SCAN {
+            return entries
+                .iter()
+                .find(|(key, _)| key.as_str() == name)
+                .map(|(_, value)| *value);
         }
         let index = self.ensure_index(entries.as_slice());
         index
@@ -6600,13 +6613,16 @@ fn class_definition_order(
     attrs: &[(String, i64)],
 ) -> Vec<String> {
     let mut order: Vec<String> = Vec::with_capacity(methods.len() + attrs.len());
+    // Large generated classes (e.g. a 150k-field `namedtuple`) make the naive
+    // linear membership test quadratic; a set keeps creation linear.
+    let mut seen: HashSet<&str> = HashSet::with_capacity(methods.len() + attrs.len());
     for (name, _) in attrs {
-        if !order.iter().any(|existing| existing == name) {
+        if seen.insert(name.as_str()) {
             order.push(name.clone());
         }
     }
     for (name, _, _) in methods {
-        if !order.iter().any(|existing| existing == name) {
+        if seen.insert(name.as_str()) {
             order.push(name.clone());
         }
     }
@@ -9205,9 +9221,18 @@ fn create_class(
     let namespace_root = crate::heap::root_values(&[namespace]);
     // Publish the frozen body in the single definition order shared with
     // `Cls.__dict__`; an attribute wins over a same-named method because the
-    // class statement inserted it last.
+    // class statement inserted it last. Resolve each name through one map
+    // instead of rescanning both tables per name (quadratic for generated
+    // classes with tens of thousands of members).
+    let mut body_values: HashMap<&str, i64> = HashMap::with_capacity(definition_order.len());
+    for (body_name, value) in &attrs {
+        body_values.entry(body_name.as_str()).or_insert(*value);
+    }
+    for (body_name, function, _) in &methods {
+        body_values.entry(body_name.as_str()).or_insert(*function);
+    }
     for body_name in &definition_order {
-        let Some(value) = class_body_value(body_name, &methods, &attrs) else {
+        let Some(&value) = body_values.get(body_name.as_str()) else {
             continue;
         };
         let key = str_alloc(body_name.clone());

@@ -57,6 +57,13 @@ impl FormatError {
             message: message.into(),
         }
     }
+
+    fn overflow_error(message: impl Into<String>) -> FormatError {
+        FormatError {
+            tag: crate::exc::OVERFLOW_ERROR,
+            message: message.into(),
+        }
+    }
 }
 
 /// Conversion flags of an f-string / `str.format` field.
@@ -147,7 +154,12 @@ fn parse_spec(text: &str) -> Result<Spec, FormatError> {
             i += 1;
         }
         let digits: String = chars[precision_start..i].iter().collect();
-        spec.precision = Some(digits.parse().unwrap_or(0));
+        let precision: usize = digits.parse().unwrap_or(usize::MAX);
+        if precision > i32::MAX as usize {
+            // CPython validates the format-spec precision as a C int.
+            return Err(FormatError::value_error("precision too big"));
+        }
+        spec.precision = Some(precision);
     }
 
     if i < chars.len() {
@@ -704,7 +716,14 @@ pub(crate) fn bytes_percent_format(template: &[u8], rhs: i64) -> Result<Vec<u8>,
                 i += 1;
                 let star = percent_star_argument(&mut argidx, arglen, &args)?;
                 if star >= 0 {
-                    precision = Some(usize::try_from(star).unwrap_or(usize::MAX));
+                    // CPython converts `*` precision to a C int and rejects
+                    // anything larger with OverflowError.
+                    if star > i64::from(i32::MAX) {
+                        return Err(FormatError::overflow_error(
+                            "Python int too large to convert to C int",
+                        ));
+                    }
+                    precision = Some(star as usize);
                 }
             } else {
                 let mut value = 0usize;
@@ -1088,6 +1107,15 @@ fn format_bigint(number: &num_bigint::BigInt, spec: &Spec) -> Result<String, For
 }
 
 fn format_float_value(number: f64, spec: &Spec) -> Result<String, FormatError> {
+    // Rust's `f64` formatter panics ("Formatting argument out of range") for
+    // precisions above `u16::MAX`. CPython can render them, but no Python code
+    // may make Hydro abort: report the overflow the `%` protocol expects.
+    if spec
+        .precision
+        .is_some_and(|precision| precision > u16::MAX as usize)
+    {
+        return Err(FormatError::overflow_error("precision too big"));
+    }
     let ty = spec.ty.unwrap_or('\0');
     if !matches!(ty, '\0' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') {
         return Err(unknown_code(ty, "float"));

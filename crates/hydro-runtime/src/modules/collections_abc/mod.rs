@@ -1728,62 +1728,33 @@ fn mutableset_ixor(args: &[i64]) -> i64 {
 
 // Sequence ----------------------------------------------------------------
 
-/// Materialises `[self[i] for i in 0, 1, ...]` up to the first `IndexError`
-/// (CPython's `Sequence.__iter__`).
-fn sequence_items(seq: i64) -> Option<i64> {
-    let list = value::list_new(Vec::new());
-    let marker = heap::root_values(std::slice::from_ref(&list));
-    let mut index = 0i64;
-    loop {
-        let Some(position) = value::encode_int(index) else {
-            exc::raise_with_message(TYPE_ERROR, "sequence index is out of range");
-            heap::release_roots(marker);
-            return None;
-        };
-        let item = container::subscript(seq, position);
-        if exc::pending() {
-            if exc::pending_tag() == INDEX_ERROR as i64 {
-                exc::clear();
-                break;
-            }
-            heap::release_roots(marker);
-            return None;
-        }
-        heap::push_scoped_root(item);
-        container::list_append(list, item);
-        if exc::pending() {
-            heap::release_roots(marker);
-            return None;
-        }
-        index += 1;
-    }
-    heap::release_roots(marker);
-    Some(list)
-}
-
+/// CPython's `Sequence.__iter__` is lazy: it asks for `self[0]`, `self[1]`, ...
+/// and stops when `__getitem__` raises `IndexError`. Materialising the whole
+/// sequence up front would never terminate for a subclass whose `__getitem__`
+/// does not signal the end (CPython's `test_userlist.test_getitemoverwriteiter`
+/// overrides it to return a value for every key), so the mixin delegates to the
+/// runtime's lazy sequence iterator.
 fn sequence_iter(args: &[i64]) -> i64 {
     let _roots = Roots::capture(args);
-    let Some(list) = sequence_items(argument(args, 0)) else {
-        return NONE;
-    };
-    let roots = heap::root_values(std::slice::from_ref(&list));
-    let result = iter::iter_new(list);
-    heap::release_roots(roots);
-    result
+    iter::iter_new_sequence(argument(args, 0))
 }
 
+/// Lazy `Sequence.__reversed__`: read `__len__` once, then walk
+/// `len - 1 .. 0`, reading each position only when the iterator advances.
 fn sequence_reversed(args: &[i64]) -> i64 {
     let _roots = Roots::capture(args);
-    let Some(list) = sequence_items(argument(args, 0)) else {
+    let this = argument(args, 0);
+    let length = builtins::len(this);
+    if exc::pending() {
         return NONE;
+    }
+    let Some(length) = value::as_integer(length) else {
+        return exc::raise_with_message(
+            exc::OVERFLOW_ERROR,
+            "Python int too large to convert to C ssize_t",
+        );
     };
-    let items = value::as_list(list).map(|items| items.to_vec()).unwrap_or_default();
-    let reversed: Vec<i64> = items.into_iter().rev().collect();
-    let reversed_list = value::list_new(reversed);
-    let roots = heap::root_values(std::slice::from_ref(&reversed_list));
-    let result = iter::iter_new(reversed_list);
-    heap::release_roots(roots);
-    result
+    iter::iter_new_reversed_sequence(this, length)
 }
 
 fn sequence_contains(args: &[i64]) -> i64 {

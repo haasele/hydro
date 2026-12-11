@@ -1855,6 +1855,27 @@ fn add_method(args: &[i64]) -> i64 {
     build_like(obj, descr, raw)
 }
 
+/// Builds the repeated payload for `array * n`.
+///
+/// The size computation and the reservation are fallible: a repeat factor
+/// near `sys.maxsize` must raise `MemoryError`, never abort the process with
+/// a capacity overflow or an allocation failure.
+fn repeat_raw(raw: &[u8], count: i64) -> Result<Vec<u8>, i64> {
+    let count = usize::try_from(count).map_err(|_| {
+        exc::raise_with_message(MEMORY_ERROR, "array repeat size exceeds sys.maxsize")
+    })?;
+    let total = raw.len().checked_mul(count).ok_or_else(|| {
+        exc::raise_with_message(MEMORY_ERROR, "array repeat size exceeds sys.maxsize")
+    })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| exc::raise_with_message(MEMORY_ERROR, "array repeat: out of memory"))?;
+    for _ in 0..count {
+        out.extend_from_slice(raw);
+    }
+    Ok(out)
+}
+
 /// `a * n` / `n * a`: repetition.
 fn mul_method(args: &[i64]) -> i64 {
     let Ok((obj, descr)) = receiver(args, "array.__mul__") else {
@@ -1873,11 +1894,10 @@ fn mul_method(args: &[i64]) -> i64 {
         return build_like(obj, descr, Vec::new());
     }
     let raw = raw_snapshot(obj);
-    let mut out = Vec::with_capacity(raw.len().saturating_mul(count as usize));
-    for _ in 0..count {
-        out.extend_from_slice(&raw);
+    match repeat_raw(&raw, count) {
+        Ok(out) => build_like(obj, descr, out),
+        Err(error) => error,
     }
-    build_like(obj, descr, out)
 }
 
 /// `a += b`.
@@ -1922,12 +1942,18 @@ fn imul_method(args: &[i64]) -> i64 {
         ));
     };
     let raw = raw_snapshot(obj);
-    let mut out = Vec::with_capacity(raw.len().saturating_mul(count.max(0) as usize));
-    for _ in 0..count.max(0) {
-        out.extend_from_slice(&raw);
+    let count = count.max(0);
+    if count == 0 {
+        store_raw(obj, Vec::new());
+        return obj;
     }
-    store_raw(obj, out);
-    obj
+    match repeat_raw(&raw, count) {
+        Ok(out) => {
+            store_raw(obj, out);
+            obj
+        }
+        Err(error) => error,
+    }
 }
 
 /// Numeric/unicode ordering of two decoded items.
