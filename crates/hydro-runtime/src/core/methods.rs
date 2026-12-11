@@ -7263,11 +7263,10 @@ fn path_attr(obj: i64, attr: &str) -> i64 {
         // direct `receiver.method()` call path answers these already, but
         // source evaluated by the runtime compiler (dynamically imported
         // modules) reads the attribute first, so the surface must exist.
-        "exists" | "is_file" | "is_dir" | "joinpath" | "as_posix" | "__fspath__" | "absolute"
-        | "resolve" | "stat" | "relative_to" | "rglob" | "glob" | "touch" | "read_text"
-        | "write_text" | "read_bytes" | "write_bytes" | "open" | "mkdir" | "iterdir" => {
-            value::bound_method_new(obj, attr.to_string())
-        }
+        "exists" | "is_file" | "is_dir" | "joinpath" | "as_posix" | "as_uri" | "__fspath__"
+        | "absolute" | "resolve" | "stat" | "relative_to" | "rglob" | "glob" | "touch"
+        | "read_text" | "write_text" | "read_bytes" | "write_bytes" | "open" | "mkdir"
+        | "iterdir" => value::bound_method_new(obj, attr.to_string()),
         _ => attribute_error(obj, attr),
     }
 }
@@ -14682,6 +14681,35 @@ fn path_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 path
             };
             value::str_alloc(text)
+        }
+        "as_uri" => {
+            if let Some(err) = check_arity("Path", method, args.len(), 0, 0) {
+                return err;
+            }
+            if !std::path::Path::new(&path).is_absolute() {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    "relative path can't be expressed as a file URI",
+                );
+            }
+            // `Path.as_uri()` builds `file://` plus the path percent-encoded
+            // with `/` kept literal, like `urllib.parse.quote(..., safe='/')`.
+            let mut uri = String::with_capacity(path.len() + 7);
+            uri.push_str("file://");
+            if cfg!(windows) {
+                uri.push('/');
+            }
+            for byte in path.bytes() {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/')
+                {
+                    uri.push(byte as char);
+                } else if cfg!(windows) && byte == b'\\' {
+                    uri.push('/');
+                } else {
+                    uri.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            value::str_alloc(uri)
         }
         // `os.PathLike` protocol: a path exposes its text through
         // `__fspath__` (the native payload also satisfies `os.fspath`

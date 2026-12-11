@@ -1447,6 +1447,46 @@ fn relative_from_import_falls_back_to_a_late_package_attribute() {
 }
 
 #[test]
+fn linked_ancestor_member_is_stored_in_the_unit_table() {
+    // `pkg.sub` is a linked dependency whose initializer runs before this
+    // unit, so `from pkg.sub import CONST` copies the value into this unit's
+    // global table at import time. Reads then resolve through that table, so
+    // monkeypatching `pkg.sub.inner.CONST` is observed, exactly like a member
+    // imported from any other initialized module.
+    let source = "from pkg.sub import CONST\nx = CONST\n";
+    let mut infer = Infer::new();
+    let mut lowerer = lower_package_submodule(
+        source,
+        &mut infer,
+        vec![user_module("pkg.sub", &[("CONST", UserExport::Global)])],
+        &[],
+    );
+    lowerer.set_dunder_name("pkg.sub.inner");
+    lowerer.set_mirror_all_globals(true);
+    lowerer.set_dynamic_module_bindings(true);
+    let hir = lowerer.lower_module(&parse(source));
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    assert!(diags.is_empty(), "{diags:?}");
+    match &assigned(&hir, "x").kind {
+        HExprKind::GlobalGet { module, name } => {
+            assert_eq!((module.as_str(), name.as_str()), ("pkg.sub.inner", "CONST"))
+        }
+        other => panic!("expected this unit's own global read, got {other:?}"),
+    }
+    // The import statement must publish the value into this unit's table; its
+    // source is the already-initialized ancestor.
+    let stored = global_set_value(&hir.functions[0].body, "CONST")
+        .unwrap_or_else(|| panic!("the import must store CONST in this unit's table"));
+    match &stored.kind {
+        HExprKind::GlobalGet { module, name } => {
+            assert_eq!((module.as_str(), name.as_str()), ("pkg.sub", "CONST"))
+        }
+        other => panic!("expected the source module read for the store, got {other:?}"),
+    }
+}
+
+#[test]
 fn function_local_relative_import_binds_a_linked_sibling_module() {
     // The loader links a function-local *relative* import (the target is part
     // of the importing package), so the binding is a static reference: the

@@ -23,6 +23,9 @@
 
 use hydro_ir::{MethodKind, ParamKind};
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use super::ModuleDef;
 
 use crate::container;
@@ -35,6 +38,7 @@ use crate::value::{self, FALSE, NONE, TRUE};
 /// Cached classes live in the globals registry so repeated module reads share
 /// identity (CPython's classes are singletons).
 const HANDLER_CLASS_KEY: &str = "http.server.BaseHTTPRequestHandler";
+const SIMPLE_HANDLER_CLASS_KEY: &str = "http.server.SimpleHTTPRequestHandler";
 const SERVER_CLASS_KEY: &str = "http.server.HTTPServer";
 const THREADING_SERVER_CLASS_KEY: &str = "http.server.ThreadingHTTPServer";
 const WRITER_CLASS_KEY: &str = "http.server._SocketWriter";
@@ -1053,6 +1057,398 @@ fn handler_class() -> i64 {
 }
 
 // -------------------------------------------------------------------------
+// `SimpleHTTPRequestHandler`
+// -------------------------------------------------------------------------
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decodes one URL path component; invalid escapes stay literal, like
+/// `urllib.parse.unquote`.
+fn percent_decode(component: &str) -> String {
+    let bytes = component.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                out.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-encodes one path component for an `href` (unreserved characters
+/// pass through, the rest become `%XX`).
+fn percent_encode(component: &str) -> String {
+    let mut out = String::with_capacity(component.len());
+    for byte in component.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(character),
+        }
+    }
+    out
+}
+
+/// A small `mimetypes.guess_type` equivalent for the extensions a static file
+/// server commonly serves.
+fn simple_content_type(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "html" | "htm" => "text/html",
+        "txt" => "text/plain",
+        "css" => "text/css",
+        "js" => "text/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "jpg" | "jpeg" => "image/jpeg",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "py" => "text/x-python",
+        "gz" => "application/gzip",
+        "zip" => "application/zip",
+        "tar" => "application/x-tar",
+        _ => "application/octet-stream",
+    }
+}
+
+fn attr_text(obj: i64, name: &str) -> Option<String> {
+    value::as_str(attribute(obj, name)).map(str::to_string)
+}
+
+/// Reads `path`, queues the `200` response and returns the body bytes for
+/// `do_GET` to write.
+fn simple_serve_file(instance: i64, path: &Path) -> i64 {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(_) => {
+            let roots = heap::root_values(&[instance]);
+            invoke(
+                instance,
+                "send_error",
+                &[integer(404), text("File not found")],
+            );
+            heap::release_roots(roots);
+            return NONE;
+        }
+    };
+    let roots = heap::root_values(&[instance]);
+    let length = data.len().to_string();
+    invoke(instance, "send_response", &[integer(200), text("OK")]);
+    if !exc::pending() {
+        invoke(
+            instance,
+            "send_header",
+            &[text("Content-type"), text(simple_content_type(path))],
+        );
+        invoke(
+            instance,
+            "send_header",
+            &[text("Content-Length"), text(&length)],
+        );
+        invoke(instance, "end_headers", &[]);
+    }
+    heap::release_roots(roots);
+    if exc::pending() {
+        return NONE;
+    }
+    value::bytes_new(data)
+}
+
+/// Renders a directory listing and queues the `200` response; returns the body
+/// bytes.
+fn simple_list_directory(instance: i64, path: &Path) -> i64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return NONE;
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    let display = path.to_string_lossy();
+    let escaped = html_escape(&display);
+    let mut body = String::new();
+    body.push_str("<!DOCTYPE HTML>\n<html lang=\"en\">\n<head>\n");
+    body.push_str("<meta charset=\"utf-8\">\n<title>Directory listing for ");
+    body.push_str(&escaped);
+    body.push_str("</title>\n</head>\n<body>\n<h1>Directory listing for ");
+    body.push_str(&escaped);
+    body.push_str("</h1>\n<hr>\n<ul>\n");
+    for name in names {
+        let mut href = percent_encode(&name);
+        let mut label = name.clone();
+        if path.join(&name).is_dir() {
+            href.push('/');
+            label.push('/');
+        }
+        body.push_str("<li><a href=\"");
+        body.push_str(&href);
+        body.push_str("\">");
+        body.push_str(&html_escape(&label));
+        body.push_str("</a></li>\n");
+    }
+    body.push_str("</ul>\n<hr>\n</body>\n</html>\n");
+    let data = body.into_bytes();
+    let roots = heap::root_values(&[instance]);
+    let length = data.len().to_string();
+    invoke(instance, "send_response", &[integer(200), text("OK")]);
+    if !exc::pending() {
+        invoke(
+            instance,
+            "send_header",
+            &[text("Content-type"), text("text/html; charset=utf-8")],
+        );
+        invoke(
+            instance,
+            "send_header",
+            &[text("Content-Length"), text(&length)],
+        );
+        invoke(instance, "end_headers", &[]);
+    }
+    heap::release_roots(roots);
+    if exc::pending() {
+        return NONE;
+    }
+    value::bytes_new(data)
+}
+
+/// `translate_path(path)`: map a URL path to a file below `self.directory`
+/// (or the current directory). `.`/`..` components are dropped, matching
+/// `SimpleHTTPRequestHandler`.
+extern "C" fn simple_translate_path_entry(argv: *const i64) -> i64 {
+    // SAFETY: two declared parameter slots (self, path).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    let instance = args[0];
+    let Some(raw) = value::as_str(args[1]) else {
+        return type_error("translate_path() argument must be str");
+    };
+    let mut path = attr_text(instance, "directory")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let without_query = raw.split(['?', '#']).next().unwrap_or("");
+    for component in without_query.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            continue;
+        }
+        path.push(percent_decode(component));
+    }
+    value::str_alloc(path.to_string_lossy().into_owned())
+}
+
+/// `send_head()`: resolve the request path, serve indexes for a directory, or
+/// return the file's bytes after queuing the response headers.
+extern "C" fn simple_send_head_entry(argv: *const i64) -> i64 {
+    // SAFETY: one declared parameter.
+    let instance = unsafe { *argv };
+    let roots = heap::root_values(&[instance]);
+    let raw_path = attr_text(instance, "path").unwrap_or_default();
+    let translated = invoke(instance, "translate_path", &[attribute(instance, "path")]);
+    if exc::pending() {
+        heap::release_roots(roots);
+        return NONE;
+    }
+    let Some(translated) = value::as_str(translated).map(str::to_string) else {
+        heap::release_roots(roots);
+        return type_error("translate_path() must return str");
+    };
+    let path = PathBuf::from(translated);
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            invoke(
+                instance,
+                "send_error",
+                &[integer(404), text("File not found")],
+            );
+            heap::release_roots(roots);
+            return NONE;
+        }
+    };
+    let result = if metadata.is_dir() {
+        if !raw_path.ends_with('/') {
+            let location = format!("{raw_path}/");
+            invoke(
+                instance,
+                "send_response",
+                &[integer(301), text("Moved Permanently")],
+            );
+            if !exc::pending() {
+                invoke(instance, "send_header", &[text("Location"), text(&location)]);
+                invoke(instance, "end_headers", &[]);
+            }
+            NONE
+        } else {
+            let mut served = NONE;
+            for name in ["index.html", "index.htm"] {
+                let candidate = path.join(name);
+                if candidate.is_file() {
+                    served = simple_serve_file(instance, &candidate);
+                    break;
+                }
+            }
+            if served == NONE && !exc::pending() {
+                served = simple_list_directory(instance, &path);
+            }
+            served
+        }
+    } else {
+        simple_serve_file(instance, &path)
+    };
+    heap::release_roots(roots);
+    result
+}
+
+/// `do_GET()`: run `send_head()` and write its body to `wfile`.
+extern "C" fn simple_do_get_entry(argv: *const i64) -> i64 {
+    // SAFETY: one declared parameter.
+    let instance = unsafe { *argv };
+    let roots = heap::root_values(&[instance]);
+    let body = invoke(instance, "send_head", &[]);
+    if exc::pending() {
+        heap::release_roots(roots);
+        return NONE;
+    }
+    if body != NONE {
+        let body_roots = heap::root_values(&[body]);
+        let writer = attribute(instance, "wfile");
+        if writer != NONE {
+            let writer_roots = heap::root_values(&[writer]);
+            invoke(writer, "write", &[body]);
+            heap::release_roots(writer_roots);
+        }
+        heap::release_roots(body_roots);
+    }
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `do_HEAD()`: the same response as `do_GET` without a body.
+extern "C" fn simple_do_head_entry(argv: *const i64) -> i64 {
+    // SAFETY: one declared parameter.
+    let instance = unsafe { *argv };
+    let roots = heap::root_values(&[instance]);
+    invoke(instance, "send_head", &[]);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `list_directory(path)` called directly: returns the listing bytes.
+extern "C" fn simple_list_directory_entry(argv: *const i64) -> i64 {
+    // SAFETY: two declared parameter slots (self, path).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    let instance = args[0];
+    let Some(path) = value::as_str(args[1]).map(PathBuf::from) else {
+        return type_error("list_directory() argument must be a path string");
+    };
+    let roots = heap::root_values(&[instance]);
+    let result = simple_list_directory(instance, &path);
+    heap::release_roots(roots);
+    result
+}
+
+fn simple_handler_definitions() -> Vec<Definition> {
+    let self_only = || vec![param("self", ParamKind::Positional, None)];
+    vec![
+        (
+            "translate_path",
+            vec![
+                param("self", ParamKind::Positional, None),
+                param("path", ParamKind::Positional, None),
+            ],
+            simple_translate_path_entry,
+        ),
+        ("send_head", self_only(), simple_send_head_entry),
+        ("do_GET", self_only(), simple_do_get_entry),
+        ("do_HEAD", self_only(), simple_do_head_entry),
+        (
+            "list_directory",
+            vec![
+                param("self", ParamKind::Positional, None),
+                param("path", ParamKind::Positional, None),
+            ],
+            simple_list_directory_entry,
+        ),
+    ]
+}
+
+fn simple_handler_class() -> i64 {
+    if let Some(class) = globals::registry_get(SIMPLE_HANDLER_CLASS_KEY) {
+        return class;
+    }
+    let base = handler_class();
+    let roots = heap::root_values(&[base]);
+    let definitions = simple_handler_definitions();
+    let mut methods: Vec<(String, i64, MethodKind)> = Vec::with_capacity(definitions.len());
+    let mut functions: Vec<i64> = Vec::with_capacity(definitions.len());
+    for (name, params, entry) in definitions {
+        let function = method(name, entry, params);
+        functions.push(function);
+        methods.push((name.to_string(), function, MethodKind::Normal));
+    }
+    let function_roots = heap::root_values(&functions);
+    let index_html = text("index.html");
+    let index_htm = text("index.htm");
+    let version = text("SimpleHTTP/0.6");
+    let attr_roots = heap::root_values(&[index_html, index_htm, version]);
+    let index_pages = value::list_new(vec![index_html, index_htm]);
+    let attr_roots_pages = heap::root_values(&[index_pages]);
+    let attrs = vec![
+        ("server_version".to_string(), version),
+        ("index_pages".to_string(), index_pages),
+    ];
+    let class = value::class_new_full(
+        "SimpleHTTPRequestHandler".to_string(),
+        base,
+        methods,
+        attrs,
+    );
+    heap::release_roots(attr_roots_pages);
+    heap::release_roots(attr_roots);
+    heap::release_roots(function_roots);
+    globals::registry_set(SIMPLE_HANDLER_CLASS_KEY, class);
+    heap::release_roots(roots);
+    class
+}
+
+// -------------------------------------------------------------------------
 // `HTTPServer`
 // -------------------------------------------------------------------------
 
@@ -1330,6 +1726,7 @@ fn threading_httpserver_class() -> i64 {
 pub(crate) fn constant(name: &str) -> i64 {
     match name {
         "BaseHTTPRequestHandler" => handler_class(),
+        "SimpleHTTPRequestHandler" => simple_handler_class(),
         "HTTPServer" => httpserver_class(),
         "ThreadingHTTPServer" => threading_httpserver_class(),
         _ => exc::raise_with_message(

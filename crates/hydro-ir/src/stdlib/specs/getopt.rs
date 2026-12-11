@@ -28,6 +28,16 @@ pub static GETOPT: ModuleSpec = ModuleSpec {
         // `do_shorts(opts, optstring, shortopts, args)`.
         f("do_longs", 4, 4, Type::Tuple),
         f("do_shorts", 4, 4, Type::Tuple),
+        // `GetoptError.__init__(self, msg='', opt='')`: the exception class's
+        // CPython constructor, which stores `.msg`/`.opt` and keeps
+        // `args == (msg,)` so `str(error)` is the message.
+        kw(
+            "GetoptError.__init__",
+            1,
+            3,
+            Type::Any,
+            &["self", "msg", "opt"],
+        ),
     ],
     constants: &[
         // `GetoptError`: the `Exception` subclass `getopt` raises; `error` is

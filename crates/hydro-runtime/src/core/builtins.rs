@@ -5874,6 +5874,24 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
             return NONE;
         }
         if let Some((kind, init)) = init_slot {
+            // A native `__init__` the class defines itself (getopt's
+            // `GetoptError.init`) has no Python signature to bind, so dispatch
+            // it through the module call protocol with the receiver in front.
+            if !value::is_object_init(init)
+                && value::class_lookup_owner(class, "__init__") == Some(class)
+                && value::function_signature(init).is_empty()
+                && value::function_full_entry(init) == 0
+            {
+                let mut full = Vec::with_capacity(call_args.len() + 1);
+                match kind {
+                    MethodKind::Staticmethod => {}
+                    MethodKind::Classmethod => full.push(class),
+                    _ => full.push(instance),
+                }
+                full.extend_from_slice(call_args);
+                let _ = call(init, full.len(), full.as_ptr());
+                return if exc::pending() { NONE } else { instance };
+            }
             if !value::function_signature(init).is_empty() && value::function_full_entry(init) != 0
             {
                 let args = call_args.to_vec();

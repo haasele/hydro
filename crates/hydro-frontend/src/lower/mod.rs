@@ -29,8 +29,9 @@ pub const MODULE_NAME: &str = "<module>";
 
 /// Runtime global key holding the unit's unbound-local sentinel. The NUL byte
 /// cannot appear in a Python identifier, so no source binding can collide with
-/// it.
-const UNBOUND_SENTINEL: &str = "\0hydro.unbound";
+/// it. The leading underscore keeps the internal key out of the module's
+/// public namespace (`vars()`/`dir()` filtering and `from module import *`).
+const UNBOUND_SENTINEL: &str = "_\0hydro.unbound";
 
 /// CPython's private-name mangling: an identifier with at least two leading
 /// underscores and at most one trailing underscore inside a class body becomes
@@ -3358,7 +3359,9 @@ impl<'a> Lowerer<'a> {
         }
         // A member of a module that is still initializing is read late from
         // the *source* module's global table (the importer never stores it),
-        // so keep the existing `imported_user_global_expr` late read.
+        // so keep the existing `imported_user_global_expr` late read. A linked
+        // ancestor package whose initializer already ran does store the name in
+        // this unit's table, so it follows the ordinary dynamic path.
         if let Some((module, _)) = self.imported_user_globals.get(name) {
             if self.late_modules.contains(module) || self.pending_modules.contains(module) {
                 return false;
@@ -7973,16 +7976,22 @@ impl<'a> Lowerer<'a> {
                     col,
                 }
             } else if let Some((module, _)) = self.imported_user_globals.get(&binding).cloned() {
-                // A member of a module that is still initializing (an
-                // ancestor package, or a module reached through an import
-                // cycle) cannot be read yet: its initializer runs after this
-                // unit's. The compile-time binding still resolves the name at
-                // use time from the source module's global table, and that
-                // module mirrors its own definitions in its initializer. An
-                // eager store here would read the name before the definition
-                // ran (for example `from . import greeting` in a package
-                // submodule imported before the package body).
-                if self.is_initializing_ancestor(&module) || self.late_modules.contains(&module) {
+                // A member of a module that is still initializing (an ancestor
+                // package, or a module reached through an import cycle) cannot
+                // be read yet: its initializer runs after this unit's. The
+                // compile-time binding still resolves the name at use time from
+                // the source module's global table, and that module mirrors its
+                // own definitions in its initializer. An eager store here would
+                // read the name before the definition ran (for example
+                // `from . import greeting` in a package submodule imported
+                // before the package body). A linked ancestor whose initializer
+                // already ran (this unit does not order after it) stores the
+                // value like any other dependency.
+                let not_ready = self.late_modules.contains(&module)
+                    || self.pending_modules.contains(&module)
+                    || (self.is_initializing_ancestor(&module)
+                        && !self.user_modules.contains_key(&module));
+                if not_ready {
                     continue;
                 }
                 let value = self

@@ -1,0 +1,3 @@
+names = ["gzip"]
+origin = "rust"
+official_tests = ["test_gzip"]
