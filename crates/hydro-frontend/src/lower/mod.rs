@@ -961,6 +961,9 @@ struct ClassPlan {
     /// `__dataclass_fields__` metadata mapping the runtime's
     /// `dataclasses.is_dataclass`/`fields` read.
     dataclass: bool,
+    /// The class uses the `typing.NamedTuple` class form. Like a dataclass it
+    /// consumes its annotations at compile time to synthesize fields.
+    namedtuple: bool,
     /// True when the class body executes statements the static plan cannot
     /// express (`del`, `if`, `for`, `with`, `try`, `raise`, calls, …). Such a
     /// body runs at runtime against a namespace `dict`, preserving CPython's
@@ -1102,6 +1105,10 @@ struct FuncState {
     /// before any store raises `UnboundLocalError`. Parameters and hidden
     /// compiler temporaries are never members.
     unbound: HashSet<LocalId>,
+    /// Members of [`Self::unbound`] that became unbound only through a `del`
+    /// inside the body rather than on entry. The deletion site seeds the
+    /// sentinel itself, so the entry prologue must not seed them again.
+    deleted: HashSet<LocalId>,
     /// Unbound checks produced by reads since the current statement began.
     /// `lower_statements` emits them just before that statement.
     pending_guards: Vec<HStmt>,
@@ -3264,6 +3271,7 @@ impl<'a> Lowerer<'a> {
             genexp_frame: false,
             class_ns: None,
             unbound: HashSet::new(),
+            deleted: HashSet::new(),
             pending_guards: Vec::new(),
         };
         let mut body = Vec::new();
@@ -8775,6 +8783,7 @@ impl<'a> Lowerer<'a> {
             methods,
             attributes,
             dataclass: is_dataclass,
+            namedtuple: is_namedtuple,
             dynamic,
             bindings,
         }
@@ -9349,6 +9358,7 @@ impl<'a> Lowerer<'a> {
             genexp_frame: false,
             class_ns: None,
             unbound: HashSet::new(),
+            deleted: HashSet::new(),
             pending_guards: Vec::new(),
         };
 
@@ -9518,6 +9528,7 @@ impl<'a> Lowerer<'a> {
             genexp_frame: false,
             class_ns: None,
             unbound: HashSet::new(),
+            deleted: HashSet::new(),
             pending_guards: Vec::new(),
         };
         let fs = match scope {
@@ -9828,6 +9839,7 @@ impl<'a> Lowerer<'a> {
             genexp_frame: false,
             class_ns: None,
             unbound: HashSet::new(),
+            deleted: HashSet::new(),
             pending_guards: Vec::new(),
         };
         // Only locals the body can read before a definite store (or after
@@ -9948,7 +9960,9 @@ impl<'a> Lowerer<'a> {
                     .get(target as usize)
                     .map(|local| local.name.as_str())
                     .unwrap_or("");
-                if fs.unbound.contains(&target) || self.unbound_capture_names.contains(name) {
+                if (fs.unbound.contains(&target) && !fs.deleted.contains(&target))
+                    || self.unbound_capture_names.contains(name)
+                {
                     Some(self.unbound_sentinel_expr(line, col))
                 } else {
                     None
@@ -9967,7 +9981,11 @@ impl<'a> Lowerer<'a> {
             .unbound
             .iter()
             .copied()
-            .filter(|target| !fs.cells.contains(target) && !param_ids.contains(target))
+            .filter(|target| {
+                !fs.cells.contains(target)
+                    && !param_ids.contains(target)
+                    && !fs.deleted.contains(target)
+            })
             .collect();
         plain.sort_unstable();
         for target in plain {
@@ -14293,12 +14311,21 @@ impl<'a> Lowerer<'a> {
             // annotated assignment of the class body, evaluated in declaration
             // order and published as an ordinary class attribute. An explicit
             // `__annotations__ = ...` in the body wins, exactly like CPython's
-            // SETUP_ANNOTATIONS only filling a missing slot.
+            // SETUP_ANNOTATIONS only filling a missing slot. A synthesized
+            // dataclass or NamedTuple consumes its annotations at compile time
+            // to build `__dataclass_fields__`, so it publishes no eager
+            // mapping: the field metadata is the authoritative record and its
+            // `__init__`/attributes do not read this map. Without a prelude the
+            // class statement stays the top-level statement instead of being
+            // wrapped. A dataclass with an explicit base keeps the mapping: its
+            // prelude is what evaluates and parks the base before the body,
+            // which the lowered form relies on.
+            let synthesized = plan.namedtuple || (plan.dataclass && plan.bases.is_empty());
             let has_explicit_annotations = plan
                 .attributes
                 .iter()
                 .any(|(attribute, _)| attribute == "__annotations__");
-            if !has_explicit_annotations {
+            if !synthesized && !has_explicit_annotations {
                 if let Some((annotations, statements)) = self.annotation_dict_statements(
                     Self::annotation_entries_for_class(&s.body, Some(name)),
                     fs,
@@ -14968,52 +14995,59 @@ impl<'a> Lowerer<'a> {
         // the runtime evaluates the leaves in source order.
         if fs.class_ns.is_none() {
             let base = fs.pending_guards.len();
-            let mut out = Vec::new();
+            let mut targets = Vec::new();
             for target in &s.targets {
-                let mut leaves = Vec::new();
-                self.collect_delete_targets(target, fs, &mut leaves);
-                for leaf in leaves {
-                    // Receiver/index expressions of an attribute or
-                    // subscript target may have queued unbound checks.
-                    if fs.pending_guards.len() > base {
-                        out.append(&mut fs.pending_guards.split_off(base));
-                    }
-                    match leaf {
-                        HDeleteTarget::Name(local) | HDeleteTarget::Cell(local)
-                            if !fs.is_module =>
-                        {
-                            // `del name` makes the binding unbound again:
-                            // reading it later must raise
-                            // `UnboundLocalError`, and deleting an already
-                            // unbound name raises too.
-                            fs.unbound.insert(local);
-                            out.push(self.unbound_guard(fs, local, line, col));
-                            let sentinel = self.unbound_sentinel_expr(line, col);
-                            out.push(HStmt {
-                                kind: if fs.is_cell(local) {
-                                    HStmtKind::CellAssign {
-                                        target: local,
-                                        value: sentinel,
-                                    }
-                                } else {
-                                    HStmtKind::Assign {
-                                        target: local,
-                                        value: sentinel,
-                                    }
-                                },
-                                line,
-                                col,
-                            });
-                        }
-                        other => out.push(HStmt {
-                            kind: HStmtKind::Delete {
-                                targets: vec![other],
-                            },
-                            line,
-                            col,
-                        }),
+                self.collect_delete_targets(target, fs, &mut targets);
+            }
+            if targets.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            // Receiver/index expressions of an attribute or subscript target
+            // may have queued unbound checks; they run before the deletion.
+            if fs.pending_guards.len() > base {
+                out.append(&mut fs.pending_guards.split_off(base));
+            }
+            // `del name` makes the binding unbound again: the local leaves the
+            // shared `Delete` as a name target (the runtime clears its slot),
+            // then the slot is seeded with the unbound sentinel so a later read
+            // raises `UnboundLocalError`. A deleted closure cell is refilled
+            // through its cell for the same reason.
+            let mut rebound = Vec::new();
+            if !fs.is_module {
+                for target in &targets {
+                    if let HDeleteTarget::Name(local) | HDeleteTarget::Cell(local) = target {
+                        // The deletion site seeds the sentinel itself, so the
+                        // entry prologue must not seed this local again: the
+                        // delete is the statement's own first effect.
+                        fs.unbound.insert(*local);
+                        fs.deleted.insert(*local);
+                        rebound.push(*local);
                     }
                 }
+            }
+            out.push(HStmt {
+                kind: HStmtKind::Delete { targets },
+                line,
+                col,
+            });
+            for local in rebound {
+                let sentinel = self.unbound_sentinel_expr(line, col);
+                out.push(HStmt {
+                    kind: if fs.is_cell(local) {
+                        HStmtKind::CellAssign {
+                            target: local,
+                            value: sentinel,
+                        }
+                    } else {
+                        HStmtKind::Assign {
+                            target: local,
+                            value: sentinel,
+                        }
+                    },
+                    line,
+                    col,
+                });
             }
             return out;
         }
@@ -16974,6 +17008,7 @@ impl<'a> Lowerer<'a> {
             genexp_frame: true,
             class_ns: None,
             unbound: HashSet::new(),
+            deleted: HashSet::new(),
             pending_guards: Vec::new(),
         };
 
@@ -17162,6 +17197,7 @@ impl<'a> Lowerer<'a> {
             genexp_frame: true,
             class_ns: None,
             unbound: HashSet::new(),
+            deleted: HashSet::new(),
             pending_guards: Vec::new(),
         };
         let accum_ref = HExpr {
@@ -21210,6 +21246,7 @@ impl<'a> Lowerer<'a> {
                     genexp_frame: false,
                     class_ns: None,
                     unbound: HashSet::new(),
+                    deleted: HashSet::new(),
                     pending_guards: Vec::new(),
                 };
                 self.lambda_default_exprs(l, &mut binder_scope).into_iter()
@@ -21362,6 +21399,7 @@ impl<'a> Lowerer<'a> {
             genexp_frame: false,
             class_ns: None,
             unbound: HashSet::new(),
+            deleted: HashSet::new(),
             pending_guards: Vec::new(),
         };
         let value = self.expr(&l.body, &mut fs);

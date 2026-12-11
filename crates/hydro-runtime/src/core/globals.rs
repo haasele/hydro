@@ -36,6 +36,17 @@ use crate::value::NONE;
 static GLOBALS: LazyLock<RwLock<HashMap<String, i64>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
+/// Binding insertion order per module.
+///
+/// CPython module dictionaries preserve the order in which names were first
+/// bound, and module-level code can observe it (`globals().items()` drives
+/// e.g. the CPython tools' operator tables). The backing `HashMap` has no
+/// order, so first insertion is recorded here; reassignment keeps the original
+/// position and `del` drops the name. Both maps are always locked GLOBALS
+/// first, then ORDER.
+static ORDER: LazyLock<RwLock<HashMap<String, Vec<String>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
 /// Whether any module attribute override was stored by any thread.
 ///
 /// Attribute resolution runs on every module read and direct module call; the
@@ -54,6 +65,18 @@ fn read_globals() -> RwLockReadGuard<'static, HashMap<String, i64>> {
 /// Writes the store, ignoring poisoning like [`read_globals`].
 fn write_globals() -> RwLockWriteGuard<'static, HashMap<String, i64>> {
     GLOBALS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn read_order() -> RwLockReadGuard<'static, HashMap<String, Vec<String>>> {
+    ORDER
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_order() -> RwLockWriteGuard<'static, HashMap<String, Vec<String>>> {
+    ORDER
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -91,7 +114,20 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     // never observe the map entry before the value is marked reachable.
     heap::add_global_root(value);
     let store_key = key(module, name);
-    write_globals().insert(store_key, value);
+    // Replacing a binding keeps its module-dict position; a first insertion
+    // appends to the module's order.
+    let is_new = {
+        let mut globals = write_globals();
+        let is_new = !globals.contains_key(&store_key);
+        globals.insert(store_key, value);
+        is_new
+    };
+    if is_new {
+        write_order()
+            .entry(module.to_string())
+            .or_default()
+            .push(name.to_string());
+    }
 }
 
 /// Reads `module.name` from the store only, without raising; used by runtime
@@ -126,6 +162,7 @@ pub(crate) fn get(module: &str, name: &str) -> i64 {
 /// may be using. Threads must never call the runtime reset.
 pub(crate) fn reset() {
     write_globals().clear();
+    write_order().clear();
     HAS_ATTRIBUTE_OVERRIDES.store(false, Ordering::Release);
     // Only after the map is empty: no collection can find a value whose root
     // was already dropped.
@@ -219,6 +256,9 @@ pub(crate) fn remove(module: &str, name: &str) -> bool {
     let store_key = key(module, name);
     let removed = write_globals().remove(&store_key).is_some();
     if removed {
+        if let Some(order) = write_order().get_mut(module) {
+            order.retain(|bound| bound != name);
+        }
         remove_from_view(module, name);
     }
     removed
@@ -275,27 +315,40 @@ pub(crate) fn set_value(module: &str, name: &str, value: i64) -> i64 {
     NONE
 }
 
-/// Every `(name, value)` binding of `module`, sorted by name.
+/// Every `(name, value)` binding of `module`, in module-dict insertion order.
 ///
 /// The runtime owns no per-module dict object, so introspection
-/// (`globals()`, `vars(module)`, `dir(module)`) reads this side store. The
-/// reserved registry pseudo-module is a different module name, so its cache
-/// entries never appear here.
+/// (`globals()`, `vars(module)`, `dir(module)`) reads this side store. Names
+/// are reported in first-binding order (CPython's module `__dict__`); any name
+/// the order map does not know (none today) is appended sorted. The reserved
+/// registry pseudo-module is a different module name, so its cache entries
+/// never appear here.
 pub(crate) fn entries(module: &str) -> Vec<(String, i64)> {
     let prefix = format!("{module}\0");
     let globals = read_globals();
-    let mut entries: Vec<(String, i64)> = globals
+    let mut found: HashMap<&str, i64> = globals
         .iter()
-        .filter_map(|(key, value)| {
-            key.strip_prefix(prefix.as_str())
-                .map(|name| (name.to_string(), *value))
-        })
+        .filter_map(|(key, value)| key.strip_prefix(prefix.as_str()).map(|name| (name, *value)))
         .collect();
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut entries = Vec::with_capacity(found.len());
+    let order = read_order();
+    if let Some(names) = order.get(module) {
+        for name in names {
+            if let Some(value) = found.remove(name.as_str()) {
+                entries.push((name.clone(), value));
+            }
+        }
+    }
+    let mut rest: Vec<(&str, i64)> = found.into_iter().collect();
+    rest.sort_by(|left, right| left.0.cmp(right.0));
+    entries.extend(
+        rest.into_iter()
+            .map(|(name, value)| (name.to_string(), value)),
+    );
     entries
 }
 
-/// Binding names of `module`, sorted; see [`entries`].
+/// Binding names of `module`, in insertion order; see [`entries`].
 pub(crate) fn names(module: &str) -> Vec<String> {
     entries(module).into_iter().map(|(name, _)| name).collect()
 }

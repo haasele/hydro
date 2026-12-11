@@ -159,20 +159,24 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             };
             value::bool_value(equal)
         }
+        // CPython's `object.__ne__` slot negates the result of `left == right`
+        // (full rich dispatch) and reports `NotImplemented` when that
+        // comparison declines. A class that stores `__ne__ = object.__ne__`
+        // (for example `unittest.mock._Call`) therefore still compares through
+        // its own `__eq__`.
         "__object_ne__" => {
-            let equal = match (args.first(), args.get(1)) {
-                (Some(left), Some(right)) => {
-                    if value::scalar_payload(*left).is_some()
-                        || value::scalar_payload(*right).is_some()
-                    {
-                        container::equals(*left, *right)
-                    } else {
-                        left == right
-                    }
-                }
-                _ => false,
+            let (Some(left), Some(right)) = (args.first().copied(), args.get(1).copied()) else {
+                return NOT_IMPLEMENTED;
             };
-            value::bool_value(!equal)
+            if value::scalar_payload(left).is_some() || value::scalar_payload(right).is_some() {
+                return value::bool_value(!container::equals(left, right));
+            }
+            match ops::instance_comparison(ops::OP_EQ, left, right) {
+                Some(result) if result != NOT_IMPLEMENTED => {
+                    value::bool_value(!value::truthy(result))
+                }
+                _ => NOT_IMPLEMENTED,
+            }
         }
         "__object_hash__" => {
             // `object.__hash__` is the identity hash; routing through
