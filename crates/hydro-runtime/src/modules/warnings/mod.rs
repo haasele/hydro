@@ -1094,6 +1094,8 @@ fn catch_warnings(args: &[i64], keywords: &[(String, i64)]) -> i64 {
     let mut record = false;
     let mut module = NONE;
     let mut action = NONE;
+    let mut category = NONE;
+    let mut lineno = 0i64;
     let mut append = false;
     if args.len() > 4 {
         return type_error("catch_warnings() takes at most 4 arguments");
@@ -1127,6 +1129,17 @@ fn catch_warnings(args: &[i64], keywords: &[(String, i64)]) -> i64 {
                 action = value;
                 Ok(())
             }
+            "category" => {
+                category = value;
+                Ok(())
+            }
+            "lineno" => match value::as_integer(value) {
+                Some(number) => {
+                    lineno = number;
+                    Ok(())
+                }
+                None => Err(type_error("catch_warnings() lineno must be an int")),
+            },
             "append" => assign_bool(&mut append, value, "append"),
             other => Err(type_error(&format!(
                 "catch_warnings() got an unexpected keyword argument '{other}'"
@@ -1156,11 +1169,23 @@ fn catch_warnings(args: &[i64], keywords: &[(String, i64)]) -> i64 {
             return value_error(&format!("invalid action: {text:?}"));
         }
     }
+    if warning_category(category, WARNING).is_none() {
+        return type_error("catch_warnings() category must be a Warning subclass");
+    }
+    if lineno < 0 {
+        return value_error("catch_warnings() lineno must be an int >= 0");
+    }
     let class = catch_warnings_class();
     let instance = value::instance_new(class);
-    let roots = heap::root_values(&[instance, action]);
+    let roots = heap::root_values(&[instance, action, category]);
     value::instance_setattr(instance, "_record".to_string(), bool_value(record));
     value::instance_setattr(instance, "_action".to_string(), action);
+    value::instance_setattr(instance, "_category".to_string(), category);
+    value::instance_setattr(
+        instance,
+        "_lineno".to_string(),
+        value::encode_int(lineno).unwrap_or(NONE),
+    );
     value::instance_setattr(instance, "_append".to_string(), bool_value(append));
     value::instance_setattr(instance, "_entered".to_string(), value::FALSE);
     value::instance_setattr(instance, "_saved_filters".to_string(), NONE);
@@ -1213,6 +1238,10 @@ fn catch_warnings_enter(instance: i64) -> i64 {
     }
     let record = value::instance_attr(instance, "_record").unwrap_or(value::FALSE) == value::TRUE;
     let action = value::instance_attr(instance, "_action").unwrap_or(NONE);
+    let category = value::instance_attr(instance, "_category").unwrap_or(NONE);
+    let lineno = value::instance_attr(instance, "_lineno")
+        .and_then(value::as_integer)
+        .unwrap_or(0);
     let append = value::instance_attr(instance, "_append").unwrap_or(value::FALSE) == value::TRUE;
     let snapshot = filters();
     let roots = heap::root_values(&[instance, snapshot]);
@@ -1220,7 +1249,7 @@ fn catch_warnings_enter(instance: i64) -> i64 {
     value::instance_setattr(instance, "_saved_filters".to_string(), snapshot);
     heap::release_roots(roots);
     if let Some(text) = string_arg(action) {
-        let result = install_filter(&text, String::new(), NONE, String::new(), 0, append);
+        let result = install_filter(&text, String::new(), category, String::new(), lineno, append);
         if exc::pending() {
             return result;
         }

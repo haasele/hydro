@@ -2498,18 +2498,25 @@ pub(crate) fn call_kw(
     if let Some(s) = value::as_str(obj) {
         return str_method_kw(obj, s.to_string(), &method, &mut args, &keywords);
     }
-    // `hex` binds its optional `sep`/`bytes_per_sep` keywords; every other
-    // bytes/bytearray method takes no keyword parameters. Class instances
+    // `hex` binds its optional `sep`/`bytes_per_sep` keywords; the other
+    // bytes/bytearray methods with named parameters bind here too (`bytes` is
+    // also the receiver of `bytes.decode(encoding=...)`). Class instances
     // (including scalar subclasses, which may override `hex`) keep instance
     // dispatch below.
-    if method == "hex" && value::as_instance(obj).is_none() {
+    if value::as_instance(obj).is_none() {
         if let Some(bytes) = value::as_bytearray(obj) {
             let data = bytes.clone();
-            return hex_keyword_call("bytearray", &data, &args, &keywords.items);
+            if method == "hex" {
+                return hex_keyword_call("bytearray", &data, &args, &keywords.items);
+            }
+            return bytes_method_kw(obj, data, "bytearray", &method, &mut args, &keywords);
         }
         if let Some(bytes) = value::as_bytes(obj) {
             let data = bytes.to_vec();
-            return hex_keyword_call("bytes", &data, &args, &keywords.items);
+            if method == "hex" {
+                return hex_keyword_call("bytes", &data, &args, &keywords.items);
+            }
+            return bytes_method_kw(obj, data, "bytes", &method, &mut args, &keywords);
         }
     }
     if value::as_path(obj).is_some() {
@@ -2983,6 +2990,45 @@ fn str_method_kw(
         return err;
     }
     str_method(obj, s, method, args.as_slice())
+}
+
+/// Keyword dispatch for `bytes`/`bytearray` methods.
+///
+/// The named parameters mirror the `str` table plus `decode(encoding,
+/// errors)`; the binder fills the positional slots the runtime dispatch
+/// already understands.
+fn bytes_method_kw(
+    obj: i64,
+    data: Vec<u8>,
+    kind: &str,
+    method: &str,
+    args: &mut Vec<i64>,
+    keywords: &KeywordArgs,
+) -> i64 {
+    let (params, min_args): (&[&str], usize) = match method {
+        "split" | "rsplit" => (&["sep", "maxsplit"], 0),
+        "splitlines" => (&["keepends"], 0),
+        "expandtabs" => (&["tabsize"], 0),
+        "replace" => (&["old", "new", "count"], 2),
+        "startswith" => (&["prefix", "start", "end"], 1),
+        "endswith" => (&["suffix", "start", "end"], 1),
+        "find" | "index" | "count" => (&["sub", "start", "end"], 1),
+        "strip" | "lstrip" | "rstrip" => (&["chars"], 0),
+        "center" | "ljust" | "rjust" => (&["width", "fillchar"], 1),
+        "decode" => (&["encoding", "errors"], 0),
+        "translate" => (&["table", "delete"], 1),
+        "partition" | "rpartition" => (&["sep"], 1),
+        "removeprefix" | "removesuffix" => (&["prefix"], 1),
+        _ => return keywords.reject(kind, method),
+    };
+    if let Err(err) = keywords.bind(kind, method, params, min_args, args) {
+        return err;
+    }
+    if kind == "bytearray" {
+        bytearray_method(obj, method, args.as_slice())
+    } else {
+        bytes_method(obj, data, method, args.as_slice())
+    }
 }
 
 /// Keyword dispatch for `pathlib.Path` methods. `joinpath(*parts)` takes no
@@ -5060,11 +5106,10 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
     }
     if value::as_socket(obj).is_some() {
-        // Native socket instances are not `KIND_INSTANCE`; synthesize the
-        // bound method surface (context manager included) from the names the
-        // socket dispatcher serves.
-        if crate::modules::socket::method_name(attr) {
-            return value::bound_method_new(obj, attr.to_string());
+        // Native socket instances are not `KIND_INSTANCE`; resolve their data
+        // attributes and bound methods from the socket module.
+        if let Some(attribute) = crate::modules::socket::attribute(obj, attr) {
+            return attribute;
         }
         return attribute_error(obj, attr);
     }
@@ -10250,6 +10295,21 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             }
             value::bytes_new(out)
         }
+        "removeprefix" | "removesuffix" => {
+            if let Some(err) = check_arity("bytes", method, args.len(), 1, 1) {
+                return err;
+            }
+            let affix = match bytes_arg(method, 1, args[0]) {
+                Ok(bytes) => bytes,
+                Err(err) => return err,
+            };
+            let stripped = if method == "removeprefix" {
+                data.strip_prefix(affix.as_slice())
+            } else {
+                data.strip_suffix(affix.as_slice())
+            };
+            value::bytes_new(stripped.unwrap_or(&data).to_vec())
+        }
         "count" => {
             if let Some(err) = check_arity("bytes", method, args.len(), 1, 3) {
                 return err;
@@ -10811,7 +10871,7 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             bytes_method(obj, data, method, args)
         }
         "replace" | "split" | "strip" | "lstrip" | "rstrip" | "join" | "upper" | "lower"
-        | "capitalize" | "swapcase" | "title" => {
+        | "capitalize" | "swapcase" | "title" | "removeprefix" | "removesuffix" => {
             let data = value::as_bytearray(obj).cloned().unwrap_or_default();
             let result = bytes_method(obj, data, method, args);
             if exc::pending() {

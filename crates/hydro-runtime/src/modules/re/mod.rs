@@ -1996,11 +1996,11 @@ fn findall_bytes(source: &[u8], text: &[u8], flags: i64) -> i64 {
     result
 }
 
-/// `re.finditer`: every non-overlapping match as a `Match` object in a list.
+/// `re.finditer`: an iterator over every non-overlapping `Match` object.
 ///
-/// The list is materialised eagerly so the result behaves like an iterable
-/// for `for` loops, `list()` and indexing; each match keeps the same group
-/// layout as [`match_mode`].
+/// CPython returns a lazy iterator, so the matches are materialised eagerly
+/// and wrapped in a list iterator: `next()`, `for` and `list()` all observe
+/// the same sequence, and each match keeps [`match_mode`]'s group layout.
 fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => {
@@ -2017,7 +2017,7 @@ fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
                 }
                 true
             });
-            result
+            value::iter_new(result)
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
             let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text))
@@ -2034,7 +2034,7 @@ fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
                 }
                 true
             });
-            result
+            value::iter_new(result)
         }
         _ => domain_error(source, subject).unwrap_or(NONE),
     }

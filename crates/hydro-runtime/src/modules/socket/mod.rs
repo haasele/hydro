@@ -2803,6 +2803,71 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
     }
 }
 
+/// Attribute read on a native socket instance.
+///
+/// Socket objects are native values, so [`crate::core::methods::getattr`] has
+/// no class dictionary to consult. This exposes the data attributes CPython's
+/// `socket` carries (`family`, `type`, `proto`, `timeout`, `_closed`) and
+/// returns a bound native method for every callable the socket dispatcher
+/// implements, so `sock.close`, `addCleanup(sock.fileno)` and similar
+/// attribute reads work.
+pub(crate) fn attribute(obj: i64, name: &str) -> Option<i64> {
+    const METHODS: &[&str] = &[
+        "bind",
+        "listen",
+        "accept",
+        "connect",
+        "connect_ex",
+        "send",
+        "sendall",
+        "sendto",
+        "recv",
+        "recvfrom",
+        "close",
+        "shutdown",
+        "settimeout",
+        "gettimeout",
+        "setblocking",
+        "getblocking",
+        "setsockopt",
+        "getsockopt",
+        "getsockname",
+        "getpeername",
+        "fileno",
+        "detach",
+        "makefile",
+        "dup",
+        "unwrap",
+        "__enter__",
+        "__exit__",
+    ];
+    let state = value::as_socket(obj)?;
+    match name {
+        "family" => {
+            let inner = state.lock();
+            Some(encode_int(inner.family))
+        }
+        "type" => {
+            let inner = state.lock();
+            Some(encode_int(inner.sock_type))
+        }
+        "proto" => Some(encode_int(0)),
+        "timeout" => {
+            let inner = state.lock();
+            Some(match inner.timeout {
+                Some(limit) => value::float_new(limit.as_secs_f64()),
+                None => NONE,
+            })
+        }
+        "_closed" => {
+            let inner = state.lock();
+            Some(value::bool_value(inner.closed))
+        }
+        _ if METHODS.contains(&name) => Some(value::bound_method_new(obj, name.to_string())),
+        _ => None,
+    }
+}
+
 // -------------------------------------------------------------------------
 // `socket.socket` as a class
 // -------------------------------------------------------------------------
@@ -5645,7 +5710,7 @@ fn context_cert_chain(ctx: i64) -> Vec<Vec<u8>> {
 fn build_client_config(ctx: i64) -> Result<Arc<ClientConfig>, i64> {
     let verify_mode = context_verify_mode(ctx);
     let default_roots = context_bool(ctx, "_default_roots", false);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|error| ssl_error(&error.to_string()))?;
