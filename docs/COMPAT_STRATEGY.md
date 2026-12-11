@@ -70,7 +70,8 @@ Prefer real extension loading over reimplementation when the ABI matches.
 
 - `scripts/test-lowmem.sh` — serialized, logged, memory-guarded nextest runner.
 - `scripts/cpython_triage.py` — resumable official-suite triage with full logs,
-  bounded workers, checkpoint JSONL, and a clustered backlog.
+  bounded workers, checkpoint JSONL, a clustered backlog and liveness-aware
+  early kills (idle/stuck) under the fixed hard cap.
 - `scripts/spec_audit.py` — oracle-driven audit of `ModuleSpec` coverage.
 - `scripts/cpython_compat.py` — authoritative full differential run/manifest.
 - `scripts/stdlib_compat.py`, `scripts/ecosystem_compat.py` — import/ecosystem
