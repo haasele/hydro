@@ -1534,8 +1534,11 @@ def build_alerts(tasks: dict, streams: list[dict], system: dict) -> list[dict]:
     # ledger carries rows {"id": ..., "status": "merged"|"superseded"} for them.
     resolved: set[str] = set()
     for row in tasks.get("ledger", []) or []:
-        if isinstance(row, dict) and row.get("status") in ("merged", "superseded") and row.get("id"):
-            resolved.add(str(row["id"]))
+        if not isinstance(row, dict) or row.get("status") not in ("merged", "superseded"):
+            continue
+        name = row.get("id") or row.get("task")
+        if name and name != "?":
+            resolved.add(str(name))
     for task in tasks.get("results", []):
         if task.get("merged") or str(task.get("id")) in resolved:
             continue
