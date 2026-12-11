@@ -624,13 +624,28 @@ module time
   fn asctime min=0 max=1 ret=Str params=[] dynamic_keywords=false
   fn mktime min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn get_clock_info min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn clock_gettime min=1 max=1 ret=Float params=[] dynamic_keywords=false
+  fn clock_gettime_ns min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn clock_getres min=1 max=1 ret=Float params=[] dynamic_keywords=false
+  fn clock_settime min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn thread_time min=0 max=0 ret=Float params=[] dynamic_keywords=false
+  fn thread_time_ns min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn pthread_getcpuclockid min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn tzset min=0 max=0 ret=None params=[] dynamic_keywords=false
   const struct_time ty=Any
   const tzname ty=Any
   const daylight ty=Int
   const timezone ty=Int
   const altzone ty=Int
-  const _STRUCT_TM_ITEMS ty=List
+  const _STRUCT_TM_ITEMS ty=Int
+  const CLOCK_REALTIME ty=Int
+  const CLOCK_MONOTONIC ty=Int
+  const CLOCK_PROCESS_CPUTIME_ID ty=Int
+  const CLOCK_THREAD_CPUTIME_ID ty=Int
+  const CLOCK_MONOTONIC_RAW ty=Int
+  const CLOCK_REALTIME_COARSE ty=Int
+  const CLOCK_MONOTONIC_COARSE ty=Int
+  const CLOCK_BOOTTIME ty=Int
 module sys
   fn exit min=0 max=1 ret=None params=[] dynamic_keywords=false
   fn exc_info min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
@@ -709,6 +724,7 @@ module sys
   const exec_prefix ty=Str
   const base_exec_prefix ty=Str
   const platlibdir ty=Str
+  const float_repr_style ty=Str
   const int_info ty=Any
   const dont_write_bytecode ty=Bool
   const pycache_prefix ty=Any
@@ -1056,6 +1072,12 @@ module os
   fn ftruncate min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn device_encoding min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn execlp min=2 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn spawnl min=2 max=18446744073709551615 ret=Int params=[] dynamic_keywords=false
+  fn lchmod min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn sendfile min=3 max=4 ret=Int params=[] dynamic_keywords=false
+  fn pathconf min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn _path_splitroot_ex min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _path_normpath min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn forkpty min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
   fn walk min=1 max=2 ret=List params=[] dynamic_keywords=false
   fn set_inheritable min=2 max=2 ret=None params=[] dynamic_keywords=false
@@ -1128,6 +1150,11 @@ module os
   const stat_result ty=Any
   const times_result ty=Any
   const statvfs_result ty=Any
+  const pathconf_names ty=Any
+  const _COPYFILE_DATA ty=Int
+  const P_WAIT ty=Int
+  const P_NOWAIT ty=Int
+  const P_NOWAITO ty=Int
   const supports_dir_fd ty=Set
   const supports_fd ty=Set
   const supports_follow_symlinks ty=Set
@@ -1147,6 +1174,7 @@ module os.path
   fn islink min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn isjunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn samefile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
+  fn samestat min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn expanduser min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn abspath min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn splitext min=1 max=1 ret=Tuple params=[] dynamic_keywords=false
@@ -2008,7 +2036,7 @@ module re
   fn ascii_iscased min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn unicode_iscased min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn template min=1 max=2 ret=Any params=[] dynamic_keywords=false
-  fn finditer min=2 max=3 ret=List params=["pattern", "string", "flags"] dynamic_keywords=false
+  fn finditer min=2 max=3 ret=Any params=["pattern", "string", "flags"] dynamic_keywords=false
   const MAGIC ty=Int
   const MAXREPEAT ty=Int
   const MAXGROUPS ty=Int
@@ -2068,21 +2096,65 @@ module socket
   const AF_UNIX ty=Int
   const AF_INET ty=Int
   const AF_INET6 ty=Int
+  const AF_ALG ty=Int
+  const AF_CAN ty=Int
+  const AF_RDS ty=Int
+  const AF_TIPC ty=Int
+  const AF_VSOCK ty=Int
   const SOCK_STREAM ty=Int
   const SOCK_DGRAM ty=Int
+  const SOCK_RAW ty=Int
+  const SOCK_RDM ty=Int
+  const SOCK_SEQPACKET ty=Int
   const SOCK_NONBLOCK ty=Int
   const SOCK_CLOEXEC ty=Int
   const SOL_SOCKET ty=Int
+  const SOL_TCP ty=Int
   const SO_REUSEADDR ty=Int
   const SO_REUSEPORT ty=Int
   const SO_ERROR ty=Int
+  const SO_OOBINLINE ty=Int
+  const SO_RCVBUF ty=Int
+  const SO_SNDBUF ty=Int
+  const SO_LINGER ty=Int
+  const SO_ACCEPTCONN ty=Int
+  const SO_BROADCAST ty=Int
+  const SO_DONTROUTE ty=Int
+  const SO_KEEPALIVE ty=Int
+  const SO_TYPE ty=Int
+  const IOCTL_VM_SOCKETS_GET_LOCAL_CID ty=Int
+  const SO_VM_SOCKETS_BUFFER_SIZE ty=Int
+  const SO_VM_SOCKETS_BUFFER_MIN_SIZE ty=Int
+  const SO_VM_SOCKETS_BUFFER_MAX_SIZE ty=Int
+  const VMADDR_CID_ANY ty=Int
+  const VMADDR_CID_HOST ty=Int
+  const VMADDR_CID_LOCAL ty=Int
+  const VMADDR_PORT_ANY ty=Int
+  const VM_SOCKETS_INVALID_VERSION ty=Int
+  const AI_PASSIVE ty=Int
+  const AI_NUMERICHOST ty=Int
+  const AI_NUMERICSERV ty=Int
+  const NI_NUMERICHOST ty=Int
+  const NI_NUMERICSERV ty=Int
   const SCM_RIGHTS ty=Int
   const SCM_CREDENTIALS ty=Int
   const IPPROTO_IP ty=Int
   const IPPROTO_TCP ty=Int
   const IPPROTO_UDP ty=Int
   const IPPROTO_IPV6 ty=Int
+  const IPPROTO_SCTP ty=Int
+  const IPPROTO_UDPLITE ty=Int
   const IPV6_V6ONLY ty=Int
+  const IPV6_HOPLIMIT ty=Int
+  const IPV6_RECVHOPLIMIT ty=Int
+  const IPV6_TCLASS ty=Int
+  const IPV6_RECVTCLASS ty=Int
+  const IPV6_MULTICAST_HOPS ty=Int
+  const IPV6_MULTICAST_LOOP ty=Int
+  const IPV6_MULTICAST_IF ty=Int
+  const IPV6_UNICAST_HOPS ty=Int
+  const IPV6_JOIN_GROUP ty=Int
+  const IPV6_LEAVE_GROUP ty=Int
   const TCP_NODELAY ty=Int
   const TCP_MAXSEG ty=Int
   const TCP_CORK ty=Int
@@ -2110,6 +2182,10 @@ module socket
   const MSG_DONTWAIT ty=Int
   const MSG_WAITALL ty=Int
   const MSG_NOSIGNAL ty=Int
+  const MSG_CTRUNC ty=Int
+  const MSG_EOR ty=Int
+  const MSG_MORE ty=Int
+  const MSG_TRUNC ty=Int
   const SocketType ty=Any
   const has_ipv6 ty=Bool
   const _GLOBAL_DEFAULT_TIMEOUT ty=Any
@@ -2144,21 +2220,65 @@ module _socket
   const AF_UNIX ty=Int
   const AF_INET ty=Int
   const AF_INET6 ty=Int
+  const AF_ALG ty=Int
+  const AF_CAN ty=Int
+  const AF_RDS ty=Int
+  const AF_TIPC ty=Int
+  const AF_VSOCK ty=Int
   const SOCK_STREAM ty=Int
   const SOCK_DGRAM ty=Int
+  const SOCK_RAW ty=Int
+  const SOCK_RDM ty=Int
+  const SOCK_SEQPACKET ty=Int
   const SOCK_NONBLOCK ty=Int
   const SOCK_CLOEXEC ty=Int
   const SOL_SOCKET ty=Int
+  const SOL_TCP ty=Int
   const SO_REUSEADDR ty=Int
   const SO_REUSEPORT ty=Int
   const SO_ERROR ty=Int
+  const SO_OOBINLINE ty=Int
+  const SO_RCVBUF ty=Int
+  const SO_SNDBUF ty=Int
+  const SO_LINGER ty=Int
+  const SO_ACCEPTCONN ty=Int
+  const SO_BROADCAST ty=Int
+  const SO_DONTROUTE ty=Int
+  const SO_KEEPALIVE ty=Int
+  const SO_TYPE ty=Int
+  const IOCTL_VM_SOCKETS_GET_LOCAL_CID ty=Int
+  const SO_VM_SOCKETS_BUFFER_SIZE ty=Int
+  const SO_VM_SOCKETS_BUFFER_MIN_SIZE ty=Int
+  const SO_VM_SOCKETS_BUFFER_MAX_SIZE ty=Int
+  const VMADDR_CID_ANY ty=Int
+  const VMADDR_CID_HOST ty=Int
+  const VMADDR_CID_LOCAL ty=Int
+  const VMADDR_PORT_ANY ty=Int
+  const VM_SOCKETS_INVALID_VERSION ty=Int
+  const AI_PASSIVE ty=Int
+  const AI_NUMERICHOST ty=Int
+  const AI_NUMERICSERV ty=Int
+  const NI_NUMERICHOST ty=Int
+  const NI_NUMERICSERV ty=Int
   const SCM_RIGHTS ty=Int
   const SCM_CREDENTIALS ty=Int
   const IPPROTO_IP ty=Int
   const IPPROTO_TCP ty=Int
   const IPPROTO_UDP ty=Int
   const IPPROTO_IPV6 ty=Int
+  const IPPROTO_SCTP ty=Int
+  const IPPROTO_UDPLITE ty=Int
   const IPV6_V6ONLY ty=Int
+  const IPV6_HOPLIMIT ty=Int
+  const IPV6_RECVHOPLIMIT ty=Int
+  const IPV6_TCLASS ty=Int
+  const IPV6_RECVTCLASS ty=Int
+  const IPV6_MULTICAST_HOPS ty=Int
+  const IPV6_MULTICAST_LOOP ty=Int
+  const IPV6_MULTICAST_IF ty=Int
+  const IPV6_UNICAST_HOPS ty=Int
+  const IPV6_JOIN_GROUP ty=Int
+  const IPV6_LEAVE_GROUP ty=Int
   const TCP_NODELAY ty=Int
   const TCP_MAXSEG ty=Int
   const TCP_CORK ty=Int
@@ -2186,6 +2306,10 @@ module _socket
   const MSG_DONTWAIT ty=Int
   const MSG_WAITALL ty=Int
   const MSG_NOSIGNAL ty=Int
+  const MSG_CTRUNC ty=Int
+  const MSG_EOR ty=Int
+  const MSG_MORE ty=Int
+  const MSG_TRUNC ty=Int
   const SocketType ty=Any
   const has_ipv6 ty=Bool
   const _GLOBAL_DEFAULT_TIMEOUT ty=Any
@@ -5062,7 +5186,7 @@ module _sre
   fn ascii_iscased min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn unicode_iscased min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn template min=1 max=2 ret=Any params=[] dynamic_keywords=false
-  fn finditer min=2 max=3 ret=List params=["pattern", "string", "flags"] dynamic_keywords=false
+  fn finditer min=2 max=3 ret=Any params=["pattern", "string", "flags"] dynamic_keywords=false
   const MAGIC ty=Int
   const MAXREPEAT ty=Int
   const MAXGROUPS ty=Int
@@ -5183,6 +5307,12 @@ module posix
   fn ftruncate min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn device_encoding min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn execlp min=2 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn spawnl min=2 max=18446744073709551615 ret=Int params=[] dynamic_keywords=false
+  fn lchmod min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn sendfile min=3 max=4 ret=Int params=[] dynamic_keywords=false
+  fn pathconf min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn _path_splitroot_ex min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _path_normpath min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn forkpty min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
   fn walk min=1 max=2 ret=List params=[] dynamic_keywords=false
   fn set_inheritable min=2 max=2 ret=None params=[] dynamic_keywords=false
@@ -5255,6 +5385,11 @@ module posix
   const stat_result ty=Any
   const times_result ty=Any
   const statvfs_result ty=Any
+  const pathconf_names ty=Any
+  const _COPYFILE_DATA ty=Int
+  const P_WAIT ty=Int
+  const P_NOWAIT ty=Int
+  const P_NOWAITO ty=Int
   const supports_dir_fd ty=Set
   const supports_fd ty=Set
   const supports_follow_symlinks ty=Set
@@ -5274,6 +5409,7 @@ module posixpath
   fn islink min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn isjunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn samefile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
+  fn samestat min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn expanduser min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn abspath min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn splitext min=1 max=1 ret=Tuple params=[] dynamic_keywords=false
@@ -5312,6 +5448,7 @@ module ntpath
   fn islink min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn isjunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn samefile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
+  fn samestat min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn expanduser min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn abspath min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn splitext min=1 max=1 ret=Tuple params=[] dynamic_keywords=false
@@ -6200,48 +6337,6 @@ module _uuid
   const NAMESPACE_URL ty=Str
   const NAMESPACE_OID ty=Str
   const NAMESPACE_X500 ty=Str
-module uuid
-  fn uuid1 min=0 max=2 ret=Any params=["node", "clock_seq"] dynamic_keywords=false
-  fn uuid3 min=2 max=2 ret=Any params=["namespace", "name"] dynamic_keywords=false
-  fn uuid4 min=0 max=0 ret=Any params=[] dynamic_keywords=false
-  fn uuid5 min=2 max=2 ret=Any params=["namespace", "name"] dynamic_keywords=false
-  fn uuid6 min=0 max=2 ret=Any params=["node", "clock_seq"] dynamic_keywords=false
-  fn uuid7 min=0 max=0 ret=Any params=[] dynamic_keywords=false
-  fn uuid8 min=0 max=3 ret=Any params=["a", "b", "c"] dynamic_keywords=false
-  fn getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn main min=0 max=0 ret=None params=[] dynamic_keywords=false
-  fn _uuid7_get_counter_and_tail min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
-  fn _get_command_stdout min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
-  fn _is_universal min=1 max=1 ret=Bool params=[] dynamic_keywords=false
-  fn _parse_mac min=1 max=1 ret=Int params=[] dynamic_keywords=false
-  fn _find_mac_near_keyword min=4 max=4 ret=Int params=[] dynamic_keywords=false
-  fn _find_mac_under_heading min=3 max=3 ret=Int params=[] dynamic_keywords=false
-  fn _ifconfig_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _ip_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _arp_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _netstat_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _lanscan_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _unix_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _windll_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  fn _random_getnode min=0 max=0 ret=Int params=[] dynamic_keywords=false
-  const UUID ty=Any
-  const SafeUUID ty=Any
-  const RESERVED_NCS ty=Str
-  const RFC_4122 ty=Str
-  const RESERVED_MICROSOFT ty=Str
-  const RESERVED_FUTURE ty=Str
-  const NAMESPACE_DNS ty=Any
-  const NAMESPACE_URL ty=Any
-  const NAMESPACE_OID ty=Any
-  const NAMESPACE_X500 ty=Any
-  const NIL ty=Any
-  const MAX ty=Any
-  const _GETTERS ty=List
-  const _generate_time_safe ty=Any
-  const _has_stable_extractable_node ty=Bool
-  const _last_timestamp_v7 ty=Any
-  const _last_counter_v7 ty=Int
-  const __all__ ty=List
 module _bz2
   fn BZ2Compressor min=0 max=1 ret=Any params=["compresslevel"] dynamic_keywords=false
   fn BZ2Decompressor min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -6441,6 +6536,9 @@ module readline
   fn get_current_history_length min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn redisplay min=0 max=1 ret=None params=[] dynamic_keywords=false
   const backend ty=Str
+  const _READLINE_VERSION ty=Int
+  const _READLINE_RUNTIME_VERSION ty=Int
+  const _READLINE_LIBRARY_VERSION ty=Str
 module _curses
   fn initscr min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn endwin min=0 max=0 ret=None params=[] dynamic_keywords=false

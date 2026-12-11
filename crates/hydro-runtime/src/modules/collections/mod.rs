@@ -4499,10 +4499,21 @@ extern "C" fn namedtuple_len(argv: *const i64) -> i64 {
 }
 
 /// `x[index]`: positional field access with Python's negative indices.
+///
+/// CPython's namedtuple is a real tuple subclass, so a slice returns a plain
+/// tuple of the selected fields; materialise the fields into a tuple and reuse
+/// the core slice/subscript logic.
 extern "C" fn namedtuple_getitem(argv: *const i64) -> i64 {
     // SAFETY: the method ABI passes the receiver and the index.
     let instance = unsafe { *argv };
     let index = unsafe { *argv.add(1) };
+    if let Some((start, stop, step)) = slice_value_bounds(index) {
+        let tuple = value::tuple_new(field_values(instance));
+        let roots = heap::root_values(&[tuple]);
+        let sliced = container::slice(tuple, start, stop, step);
+        heap::release_roots(roots);
+        return sliced;
+    }
     let values = field_values(instance);
     let Some(raw) = value::as_integer(index) else {
         return type_error(&format!(

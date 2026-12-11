@@ -80,6 +80,19 @@ fn message() -> String {
     value::to_string(exc::pending_value())
 }
 
+/// Drains an iterator produced by `finditer` into a `Vec`, matching the
+/// element sequence CPython's lazy iterator yields.
+fn collect_iter(iter: i64) -> Vec<i64> {
+    let mut items = Vec::new();
+    let mut out = NONE;
+    while crate::core::iter::iter_next(iter, &mut out) == 1 {
+        items.push(out);
+        out = NONE;
+    }
+    assert!(!exc::pending(), "finditer iterator raised");
+    items
+}
+
 #[test]
 fn str_patterns_keep_str_semantics() {
     exc::init();
@@ -190,7 +203,7 @@ fn bytes_finditer_and_groups() {
     exc::init();
     let matches = call("finditer", &[bytes_value(b"a."), bytes_value(b"abac")]);
     assert!(!exc::pending());
-    let items = value::as_list(matches).unwrap();
+    let items = collect_iter(matches);
     assert_eq!(items.len(), 2);
     assert_eq!(as_bytes(match_method(items[0], "group", &[])), b"ab");
     assert_eq!(as_bytes(match_method(items[1], "group", &[])), b"ac");
@@ -700,7 +713,7 @@ fn finditer_matches_keep_capture_names() {
         "finditer",
         &[text(r"(?P<key>\w+)=(?P<value>\d+)"), text("a=1 b=2")],
     );
-    let items = value::as_list(items).unwrap().to_vec();
+    let items = collect_iter(items);
     assert_eq!(items.len(), 2);
     assert_eq!(
         value::as_str(match_method(items[1], "group", &[text("key")])),
@@ -816,7 +829,7 @@ fn backreferences_expand_urllib_basic_auth_pattern() {
             "{header}"
         );
         let items = call("finditer", &[text(pattern), text(header)]);
-        let items = value::as_list(items).expect("finditer list");
+        let items = collect_iter(items);
         assert_eq!(items.len(), 1, "{header}");
     }
     exc::init();
@@ -887,5 +900,55 @@ fn bytes_patterns_expand_simple_backreferences() {
         as_bytes(match_method(quoted, "group", &[int(2)])),
         b"secret"
     );
+    exc::init();
+}
+
+#[test]
+fn verbose_mode_strips_comments_before_bracket_normalization() {
+    exc::init();
+    // A `[` inside a `#` comment used to be mistaken for a character class,
+    // corrupting the rest of the pattern. This is configparser's SECTCRE.
+    let section = compile_source(
+        r"
+        \[                                 # [
+        (?P<header>.+)                     # very permissive!
+        \]                                 # ]
+        ",
+        VERBOSE,
+    )
+    .expect("verbose pattern compiles");
+    assert!(section.is_match("[one]"));
+
+    // CPython allows a comment to end at end-of-pattern, without a newline.
+    let trailing = compile_source("a  # trailing comment", VERBOSE).expect("compiles");
+    assert!(trailing.is_match("a"));
+
+    // `match`/`fullmatch` wrap the source; the wrapper must not be swallowed
+    // by a trailing comment.
+    let anchored =
+        compile_source(&anchored_pattern("a  # trailing comment", true, VERBOSE), VERBOSE)
+            .expect("compiles");
+    assert!(anchored.is_match("a"));
+
+    // `#` inside a character class stays literal in verbose mode.
+    let class_hash = compile_source("[#]", VERBOSE).expect("compiles");
+    assert!(class_hash.is_match("#"));
+    exc::init();
+}
+
+#[test]
+fn match_group_accepts_multiple_indices() {
+    exc::init();
+    let compiled = call("compile", &[text(r"(?P<key>\w+)=(\w+)")]);
+    let found = call("match", &[compiled, text("key=value")]);
+    let groups = match_method(found, "group", &[text("key"), int(2)]);
+    let items = value::as_tuple(groups).expect("group() returns a tuple");
+    assert_eq!(value::as_str(items[0]), Some("key"));
+    assert_eq!(value::as_str(items[1]), Some("value"));
+
+    // An unknown name among several still reports IndexError.
+    let missing = match_method(found, "group", &[text("key"), text("nope")]);
+    assert!(value::as_tuple(missing).is_none());
+    assert_eq!(exc::pending_tag(), i64::from(INDEX_ERROR));
     exc::init();
 }

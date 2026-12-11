@@ -216,6 +216,29 @@ fn match_group_count(state: &MatchState) -> usize {
     }
 }
 
+/// Resolves a `Match.group`/`start`/`end`/`span` argument to a group number.
+///
+/// An integer selects by position; a string is looked up in `groupindex`; an
+/// unknown name or an out-of-range number is "no such group", exactly like
+/// CPython.
+fn resolve_match_group(state: &MatchState, raw: i64) -> Result<usize, i64> {
+    let group = match raw {
+        NONE => 0,
+        _ => match value::as_integer(raw) {
+            Some(group) if group >= 0 => group as usize,
+            Some(_) => return Err(exc::raise_with_message(INDEX_ERROR, "no such group")),
+            None => match value::as_str(raw).and_then(|name| group_index(state, name)) {
+                Some(group) => group,
+                None => return Err(exc::raise_with_message(INDEX_ERROR, "no such group")),
+            },
+        },
+    };
+    if group >= match_group_count(state) {
+        return Err(exc::raise_with_message(INDEX_ERROR, "no such group"));
+    }
+    Ok(group)
+}
+
 /// Encodes raw bytes as a `String` with one `char` per byte.
 fn latin1_string(bytes: &[u8]) -> String {
     bytes.iter().map(|&byte| char::from(byte)).collect()
@@ -337,6 +360,18 @@ fn compile_source(source: &str, flags: i64) -> Result<Regex, i64> {
             "cannot use LOCALE flag with a str pattern",
         ));
     }
+    // In verbose mode strip `#` comments before the bracket/escape passes:
+    // those passes do not know about comments, so a `[`, `]` or `\` inside a
+    // comment would corrupt how the rest of the pattern is normalised.
+    // CPython also allows a comment to end at end-of-pattern; Rust's verbose
+    // parser rejects that, so removing them here keeps both in agreement.
+    let comment_free;
+    let source = if flags & VERBOSE != 0 {
+        comment_free = strip_verbose_comments(source);
+        comment_free.as_str()
+    } else {
+        source
+    };
     // CPython accepts an unescaped `[` inside a character class (`[^[]` means
     // "not `[`"), while the Rust regex parser treats it as a nested class.
     // Escape that form before handing the pattern to the parser.
@@ -618,6 +653,13 @@ fn compile_bytes_text(pattern: &str, flags: i64) -> Result<regex_bytes::Regex, i
             "cannot use UNICODE flag with a bytes pattern",
         ));
     }
+    let comment_free;
+    let pattern = if flags & VERBOSE != 0 {
+        comment_free = strip_verbose_comments(pattern);
+        comment_free.as_str()
+    } else {
+        pattern
+    };
     let mut normalized =
         escape_literal_braces(&escape_class_brackets(&translate_octal_escapes(pattern)));
     if flags & VERBOSE != 0 {
@@ -873,7 +915,14 @@ fn compile_bytes_engine<F: Fn() -> Vec<char>>(
 }
 
 /// Wraps `source` in a non-capturing anchor; user group numbers are unchanged.
-fn anchored_pattern(source: &str, full: bool) -> String {
+fn anchored_pattern(source: &str, full: bool, flags: i64) -> String {
+    // Strip verbose comments before wrapping: otherwise a trailing `#`
+    // comment would swallow the `)`/`\z` we append, because the wrapper is on
+    // the same logical line as the comment.
+    if flags & VERBOSE != 0 {
+        let stripped = strip_verbose_comments(source);
+        return anchored_pattern(&stripped, full, flags & !VERBOSE);
+    }
     if full {
         format!(r"\A(?:{source})\z")
     } else {
@@ -1590,6 +1639,55 @@ fn escape_class_brackets(source: &str) -> String {
     out
 }
 
+/// Drops `#`-to-end-of-line comments from a verbose-mode pattern.
+///
+/// A `#` starts a comment only outside a character class and when it is not
+/// escaped; the newline terminating a comment is kept so that surrounding
+/// whitespace handling is unchanged. Removing comments up front keeps the
+/// later passes (which reason about brackets and escapes) from mistaking
+/// punctuation inside a comment for pattern syntax.
+fn strip_verbose_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut in_class = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    for ch in source.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                out.push(ch);
+            }
+            continue;
+        }
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            out.push(ch);
+            escaped = true;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            out.push(ch);
+            continue;
+        }
+        if ch == '#' {
+            in_comment = true;
+            continue;
+        }
+        if ch == '[' {
+            in_class = true;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Escapes `#` and whitespace inside character classes for Rust's verbose
 /// mode, which otherwise drops them as comments/insignificant whitespace.
 /// CPython keeps both literal inside `[...]`.
@@ -1768,7 +1866,7 @@ fn match_mode(source: &Source, subject: &Subject, full: bool, anchored: bool, fl
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => {
             let pattern = if anchored {
-                anchored_pattern(source, full)
+                anchored_pattern(source, full, flags)
             } else {
                 source.clone()
             };
@@ -1783,7 +1881,7 @@ fn match_mode(source: &Source, subject: &Subject, full: bool, anchored: bool, fl
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
             let pattern = if anchored {
-                anchored_pattern(&bytes_pattern_text(source), full)
+                anchored_pattern(&bytes_pattern_text(source), full, flags)
             } else {
                 bytes_pattern_text(source)
             };
@@ -1898,11 +1996,11 @@ fn findall_bytes(source: &[u8], text: &[u8], flags: i64) -> i64 {
     result
 }
 
-/// `re.finditer`: every non-overlapping match as a `Match` object in a list.
+/// `re.finditer`: an iterator over every non-overlapping `Match` object.
 ///
-/// The list is materialised eagerly so the result behaves like an iterable
-/// for `for` loops, `list()` and indexing; each match keeps the same group
-/// layout as [`match_mode`].
+/// CPython returns a lazy iterator, so the matches are materialised eagerly
+/// and wrapped in a list iterator: `next()`, `for` and `list()` all observe
+/// the same sequence, and each match keeps [`match_mode`]'s group layout.
 fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => {
@@ -1919,7 +2017,7 @@ fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
                 }
                 true
             });
-            result
+            value::iter_new(result)
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
             let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text))
@@ -1936,7 +2034,7 @@ fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
                 }
                 true
             });
-            result
+            value::iter_new(result)
         }
         _ => domain_error(source, subject).unwrap_or(NONE),
     }
@@ -3022,12 +3120,13 @@ fn scanner_scan(args: &[i64]) -> i64 {
             let Some(phrase) = value::as_str(*phrase_value) else {
                 continue;
             };
-            let engine = match compile_str_engine(&anchored_pattern(phrase, false), flags, || {
-                wildcard_alphabet_str(slice)
-            }) {
-                Ok(engine) => engine,
-                Err(error) => return error,
-            };
+            let engine =
+                match compile_str_engine(&anchored_pattern(phrase, false, flags), flags, || {
+                    wildcard_alphabet_str(slice)
+                }) {
+                    Ok(engine) => engine,
+                    Err(error) => return error,
+                };
             // The combined lexicon is one alternation, so the *first* phrase
             // that matches at this position wins — including a zero-width
             // match, which ends the scan (CPython's `if i == j: break`).
@@ -3246,7 +3345,7 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
                     let pattern = if name == "search" {
                         source.clone()
                     } else {
-                        anchored_pattern(source, name == "fullmatch")
+                        anchored_pattern(source, name == "fullmatch", flags)
                     };
                     let Ok(engine) =
                         compile_str_engine(&pattern, flags, || wildcard_alphabet_str(slice))
@@ -3268,7 +3367,7 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
                     let pattern = if name == "search" {
                         encoded
                     } else {
-                        anchored_pattern(&encoded, name == "fullmatch")
+                        anchored_pattern(&encoded, name == "fullmatch", flags)
                     };
                     let Ok(engine) = compile_bytes_engine_text(&pattern, flags, || {
                         wildcard_alphabet_bytes(slice)
@@ -3546,29 +3645,31 @@ pub(crate) fn match_method(obj: i64, name: &str, args: &[i64]) -> i64 {
         };
         return value::str_alloc(expand_template(state, template, false));
     }
+    if name == "group" && args.len() > 1 {
+        // `group(g1, g2, ...)` returns a tuple of the requested groups.
+        let mut values = Vec::with_capacity(args.len());
+        for &raw in args {
+            let group = match resolve_match_group(state, raw) {
+                Ok(group) => group,
+                Err(err) => return err,
+            };
+            values.push(match state.groups[group] {
+                Some((start, end)) => match_group_value(state, start, end, bytes),
+                None => NONE,
+            });
+        }
+        return value::tuple_new(values);
+    }
     if args.len() > 1 {
         return type_error(&format!(
             "Match.{name}() takes at most 1 argument ({} given)",
             args.len()
         ));
     }
-    let group = match args.first().copied() {
-        None | Some(NONE) => 0,
-        Some(raw) => match value::as_integer(raw) {
-            Some(group) if group >= 0 => group as usize,
-            Some(_) => return exc::raise_with_message(INDEX_ERROR, "no such group"),
-            // Anything else is treated as a group name, like CPython's
-            // `groupindex` lookup: an unknown name (or a non-`str` that is
-            // not an integer) is "no such group".
-            None => match value::as_str(raw).and_then(|name| group_index(state, name)) {
-                Some(group) => group,
-                None => return exc::raise_with_message(INDEX_ERROR, "no such group"),
-            },
-        },
+    let group = match resolve_match_group(state, args.first().copied().unwrap_or(NONE)) {
+        Ok(group) => group,
+        Err(err) => return err,
     };
-    if group >= match_group_count(state) {
-        return exc::raise_with_message(INDEX_ERROR, "no such group");
-    }
     let position = state.groups[group];
     match name {
         "group" => match position {

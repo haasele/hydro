@@ -113,6 +113,16 @@ fn expect_error(tag: i64) {
     hydro_exc_clear();
 }
 
+/// Drains an iterator through the ABI, matching CPython's lazy iteration.
+fn drain_iter(iter: i64) -> Vec<i64> {
+    let mut items = Vec::new();
+    let mut out: i64 = 0;
+    while hydro_iter_next(iter, &mut out) == 1 {
+        items.push(out);
+    }
+    items
+}
+
 fn parser() -> i64 {
     let value = module("argparse", "ArgumentParser", &[]);
     assert_no_error();
@@ -451,14 +461,16 @@ fn regex_finditer_returns_match_objects_with_spans() {
     hydro_runtime_init();
     let matches = module("re", "finditer", &[text("[0-9]+"), text("a1b22")]);
     assert_no_error();
-    assert_int(hydro_len(matches), 2);
+    let matches = drain_iter(matches);
+    assert_no_error();
+    assert_eq!(matches.len(), 2);
 
-    let first = hydro_subscript(matches, int(0));
+    let first = matches[0];
     assert_str(method(first, "group", &[]), "1");
     assert_int(method(first, "start", &[]), 1);
     assert_int(method(first, "end", &[]), 2);
 
-    let second = hydro_subscript(matches, int(1));
+    let second = matches[1];
     assert_str(method(second, "group", &[]), "22");
     assert_int(method(second, "start", &[]), 3);
     assert_int(method(second, "end", &[]), 5);
@@ -468,8 +480,10 @@ fn regex_finditer_returns_match_objects_with_spans() {
     assert_no_error();
     let words = method(pattern, "finditer", &[text("One TWO")]);
     assert_no_error();
-    assert_int(hydro_len(words), 2);
-    assert_str(method(hydro_subscript(words, int(0)), "group", &[]), "One");
+    let words = drain_iter(words);
+    assert_no_error();
+    assert_eq!(words.len(), 2);
+    assert_str(method(words[0], "group", &[]), "One");
 
     // Module-level `finditer` accepts the positional `flags` argument.
     let ignored = module(
@@ -478,7 +492,9 @@ fn regex_finditer_returns_match_objects_with_spans() {
         &[text("A"), text("aA"), int(2 /* IGNORECASE */)],
     );
     assert_no_error();
-    assert_int(hydro_len(ignored), 2);
+    let ignored = drain_iter(ignored);
+    assert_no_error();
+    assert_eq!(ignored.len(), 2);
 
     // Non-string input follows the other module functions.
     module("re", "finditer", &[text("a"), int(1)]);

@@ -2130,6 +2130,35 @@ mod tests {
     }
 
     #[test]
+    fn str_format_item_access() {
+        // `{0[0]}` indexes the positional argument before formatting it, the
+        // shape CPython's own stdlib uses (`"...".format(self.delimiters)`).
+        let delimiters = tuple(&[string(":"), string(";")]);
+        assert_eq!(text(call_format("foo{0[0]}bar", &[delimiters])), "foo:bar");
+        assert_eq!(text(call_format("{0[1]}", &[delimiters])), ";");
+        assert_eq!(text(call_format("{0[0]:>3}", &[delimiters])), "  :");
+        assert_eq!(
+            text(call_format("{[0]}", &[delimiters])),
+            ":",
+            "an automatic field may be indexed too"
+        );
+        let mapping = dict(&[(string("k"), string("v"))]);
+        assert_eq!(text(call_format("{0[k]}", &[mapping])), "v");
+        assert_eq!(
+            text(call_format_kw(
+                "{x[0]}",
+                &[],
+                &[("x".to_string(), delimiters)]
+            )),
+            ":"
+        );
+        assert_eq!(
+            error_tag(call_format("{0[9]}", &[delimiters])),
+            crate::exc::INDEX_ERROR
+        );
+    }
+
+    #[test]
     fn percent_format_positional_cursor() {
         // Each conversion consumes the item at the cursor's current position;
         // an off-by-one here used to index past the end of the tuple.

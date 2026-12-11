@@ -135,6 +135,17 @@ MODULE_PATTERNS = (
 _ACTIVE: set[subprocess.Popen] = set()
 _ACTIVE_LOCK = threading.Lock()
 _STOP = threading.Event()
+# Tests such as `test_audit` spawn one child interpreter per test method and
+# every child recompiles the same script. A per-run directory lets Hydro replay
+# the identical compile diagnostics instead of re-resolving the import graph.
+_COMPILE_CACHE: tempfile.TemporaryDirectory[str] | None = None
+
+
+def compile_cache_dir() -> str:
+    global _COMPILE_CACHE
+    if _COMPILE_CACHE is None:
+        _COMPILE_CACHE = tempfile.TemporaryDirectory(prefix="hydro-compile-cache-")
+    return _COMPILE_CACHE.name
 
 
 def log(message: str) -> None:
@@ -1042,6 +1053,7 @@ def env_for_runs(source: Path) -> tuple[dict[str, str], dict[str, str]]:
     # Compile them to the dynamic operation instead of failing the build;
     # syntax/unsupported-construct diagnostics stay fatal.
     hydro_env["HYDRO_COMPAT_RUNTIME_ERRORS"] = "1"
+    hydro_env["HYDRO_COMPILE_CACHE_DIR"] = compile_cache_dir()
     return cpython_env, hydro_env
 
 

@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_PATH_FUNCTIONS: [FunctionSpec; 29] = [
+pub(crate) static OS_PATH_FUNCTIONS: [FunctionSpec; 30] = [
         f("join", 0, usize::MAX, Type::Str),
         f("basename", 1, 1, Type::Str),
         f("dirname", 1, 1, Type::Str),
@@ -23,6 +23,9 @@ pub(crate) static OS_PATH_FUNCTIONS: [FunctionSpec; 29] = [
         f("isjunction", 1, 1, Type::Bool),
         // `samefile(path1, path2)`: same device and inode.
         f("samefile", 2, 2, Type::Bool),
+        // `samestat(stat1, stat2)`: whether two `stat_result` values describe
+        // the same file (shutil's fast-copy decisions use it).
+        f("samestat", 2, 2, Type::Bool),
         // `expanduser(path)`: `~`/`~user` expanded against the home directory.
         f("expanduser", 1, 1, Type::Str),
         f("abspath", 1, 1, Type::Str),
