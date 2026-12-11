@@ -1309,7 +1309,7 @@ fn decompress_method(args: &[i64]) -> i64 {
                     state.tail.extend_from_slice(&data);
                     Ok(Vec::new())
                 } else {
-                    decompress_into(state, &data, limit)
+                    decompress_into(state, &data, limit, is_incremental)
                 }
             }
             _ => Err(Failure {
@@ -1337,17 +1337,29 @@ fn decompress_method(args: &[i64]) -> i64 {
 
 /// Streaming inflate with CPython's `max_length`/`unconsumed_tail` semantics.
 /// `None` means an unlimited call.
+///
+/// The two decompressor clinics differ in how leftover input is carried:
+/// `_ZlibDecompressor` buffers it internally and prepends it to the next call
+/// (`prepend_tail`), while `zlib.Decompress` exposes it only as
+/// `unconsumed_tail` and expects the caller to pass it back as `data` — it
+/// must therefore *not* retain and prepend it, or every call would duplicate
+/// the tail and grow without bound.
 fn decompress_into(
     state: &mut InflateStream,
     data: &[u8],
     max_length: Option<usize>,
+    prepend_tail: bool,
 ) -> Result<Vec<u8>, Failure> {
     // Data arriving after end-of-stream is preserved as `unused_data`.
     if state.eof {
         state.unused.extend_from_slice(data);
         return Ok(Vec::new());
     }
-    let mut input = std::mem::take(&mut state.tail);
+    let mut input = if prepend_tail {
+        std::mem::take(&mut state.tail)
+    } else {
+        Vec::new()
+    };
     input.extend_from_slice(data);
     let mut out = Vec::new();
     let mut cursor = 0usize;

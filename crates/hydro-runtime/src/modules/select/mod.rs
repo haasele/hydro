@@ -673,7 +673,7 @@ fn poll_poll(args: &[i64]) -> i64 {
 
 /// `poll.__init__`: a poll object is only created by `select.poll()`.
 fn poll_init(_args: &[i64]) -> i64 {
-    type_error("cannot create 'poll' instances")
+    type_error("cannot create 'select.poll' instances")
 }
 
 fn poll_close(args: &[i64]) -> i64 {

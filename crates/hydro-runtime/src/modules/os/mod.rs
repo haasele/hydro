@@ -1076,6 +1076,7 @@ fn os_path_call(function: &str, args: &[i64]) -> i64 {
         "commonprefix" => os_path_commonprefix(args[0]),
         "relpath" => os_path_relpath(args),
         "expandvars" => os_path_expandvars(args[0]),
+        "samestat" => os_path_samestat(args),
         _ => missing_attribute("os.path", function),
     }
 }
@@ -5423,6 +5424,13 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "ftruncate" => os_ftruncate(args),
         "device_encoding" => os_device_encoding(args),
         "execlp" => os_execlp(args),
+        "spawnl" => os_spawnl(args),
+        "pathconf" => os_pathconf(args),
+        "sendfile" => os_sendfile(args),
+        "lchmod" => exc::raise_with_message(
+            exc::NOT_IMPLEMENTED_ERROR,
+            "os.lchmod is not supported on this platform",
+        ),
         "walk" => os_walk(args),
         "access" => os_access(args),
         "urandom" => os_urandom(args),
@@ -6596,6 +6604,234 @@ fn os_execlp(args: &[i64]) -> i64 {
     os_error_from_io("execlp", std::io::Error::last_os_error(), None)
 }
 
+/// `os.spawnl(mode, path, arg0, *args)`: run a program with `spawn(3)`
+/// semantics. Only `P_WAIT` (block and return the exit status) and the
+/// `P_NOWAIT`/`P_NOWAITO` asynchronous forms are meaningful here; the
+/// overlay mode replaces the current process through `execvp`.
+fn os_spawnl(args: &[i64]) -> i64 {
+    let Some(mode) = value::as_integer(args[0]) else {
+        return exc::raise_with_message(TYPE_ERROR, "spawnl() mode must be an integer");
+    };
+    let Some(path) = value::as_str(args[1])
+        .or_else(|| value::as_bytes(args[1]).and_then(|bytes| std::str::from_utf8(bytes).ok()))
+    else {
+        return exc::raise_with_message(TYPE_ERROR, "spawnl() path must be a str");
+    };
+    let mut argv: Vec<String> = Vec::with_capacity(args.len().saturating_sub(2));
+    for argument in &args[2..] {
+        let Some(text) = value::as_str(*argument).or_else(|| {
+            value::as_bytes(*argument).and_then(|bytes| std::str::from_utf8(bytes).ok())
+        }) else {
+            return exc::raise_with_message(TYPE_ERROR, "spawnl() arguments must be str");
+        };
+        argv.push(text.to_string());
+    }
+    if argv.is_empty() {
+        argv.push(path.to_string());
+    }
+    // `P_WAIT` is 0, `P_NOWAIT` is 1 and `P_NOWAITO` 3 on POSIX.
+    if mode == 0 {
+        let status = match std::process::Command::new(path).args(&argv[1..]).status() {
+            Ok(status) => status,
+            Err(error) => return os_error_from_io("spawnl", error, Some(path)),
+        };
+        if let Some(code) = status.code() {
+            return encode_int(i64::from(code));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(signal) = status.signal() {
+                return encode_int(-i64::from(signal));
+            }
+        }
+        return encode_int(0);
+    }
+    match std::process::Command::new(path).args(&argv[1..]).spawn() {
+        Ok(child) => encode_int(i64::from(child.id())),
+        Err(error) => os_error_from_io("spawnl", error, Some(path)),
+    }
+}
+
+/// Linux's `PC_*` name table, matching CPython's `os.pathconf_names`.
+fn pathconf_name_number(name: &str) -> Option<i64> {
+    Some(match name {
+        "PC_LINK_MAX" => 0,
+        "PC_MAX_CANON" => 1,
+        "PC_MAX_INPUT" => 2,
+        "PC_NAME_MAX" => 3,
+        "PC_PATH_MAX" => 4,
+        "PC_PIPE_BUF" => 5,
+        "PC_CHOWN_RESTRICTED" => 6,
+        "PC_NO_TRUNC" => 7,
+        "PC_VDISABLE" => 8,
+        "PC_SYNC_IO" => 9,
+        "PC_ASYNC_IO" => 10,
+        "PC_PRIO_IO" => 11,
+        "PC_SOCK_MAXBUF" => 12,
+        "PC_FILESIZEBITS" => 13,
+        "PC_REC_INCR_XFER_SIZE" => 14,
+        "PC_REC_MAX_XFER_SIZE" => 15,
+        "PC_REC_MIN_XFER_SIZE" => 16,
+        "PC_REC_XFER_ALIGN" => 17,
+        "PC_ALLOC_SIZE_MIN" => 18,
+        "PC_SYMLINK_MAX" => 19,
+        _ => return None,
+    })
+}
+
+/// `os.pathconf_names`: the cached name-to-number mapping.
+fn pathconf_names() -> i64 {
+    const KEY: &str = "os.pathconf_names";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let names = [
+        "PC_LINK_MAX",
+        "PC_MAX_CANON",
+        "PC_MAX_INPUT",
+        "PC_NAME_MAX",
+        "PC_PATH_MAX",
+        "PC_PIPE_BUF",
+        "PC_CHOWN_RESTRICTED",
+        "PC_NO_TRUNC",
+        "PC_VDISABLE",
+        "PC_SYNC_IO",
+        "PC_ASYNC_IO",
+        "PC_PRIO_IO",
+        "PC_SOCK_MAXBUF",
+        "PC_FILESIZEBITS",
+        "PC_REC_INCR_XFER_SIZE",
+        "PC_REC_MAX_XFER_SIZE",
+        "PC_REC_MIN_XFER_SIZE",
+        "PC_REC_XFER_ALIGN",
+        "PC_ALLOC_SIZE_MIN",
+        "PC_SYMLINK_MAX",
+    ];
+    let dict = value::dict_new(Vec::new());
+    let roots = crate::heap::root_values(&[dict]);
+    for name in names {
+        let key = value::str_alloc(name.to_string());
+        let item = encode_int(pathconf_name_number(name).unwrap_or(0));
+        if let Some(mut entries) = value::dict_pairs_mut(dict) {
+            entries.set(key, item);
+        }
+        crate::heap::write_barrier_edge(dict, key);
+    }
+    crate::heap::release_roots(roots);
+    globals::registry_set(KEY, dict);
+    dict
+}
+
+/// `os.pathconf(path, name)`: a POSIX path configuration value.
+fn os_pathconf(args: &[i64]) -> i64 {
+    let Some((path, display)) = os_filesystem_operand(args[0]) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "pathconf() argument 1 must be a path, not an instance",
+        );
+    };
+    let number = if let Some(name) = value::as_str(args[1]) {
+        match pathconf_name_number(name) {
+            Some(number) => number,
+            None => {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("unknown pathconf name: {name}"),
+                )
+            }
+        }
+    } else if let Some(number) = value::as_integer(args[1]) {
+        number
+    } else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "pathconf() argument 2 must be a str or int",
+        );
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
+        };
+        // SAFETY: `c_path` is NUL-terminated and `number` is a valid `_PC_*`.
+        let result = unsafe { libc::pathconf(c_path.as_ptr(), number as libc::c_int) };
+        if result < 0 {
+            return os_error_from_io(
+                "pathconf",
+                std::io::Error::last_os_error(),
+                Some(&display),
+            );
+        }
+        encode_int(result as i64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, display, number);
+        exc::raise_with_message(exc::NOT_IMPLEMENTED_ERROR, "pathconf is not supported")
+    }
+}
+
+/// `os.sendfile(out_fd, in_fd, offset, count)`: copy between descriptors.
+fn os_sendfile(args: &[i64]) -> i64 {
+    let (Some(out), Some(input), Some(offset)) = (
+        value::as_integer(args[0]),
+        value::as_integer(args[1]),
+        value::as_integer(args[2]),
+    ) else {
+        return exc::raise_with_message(TYPE_ERROR, "sendfile() arguments must be integers");
+    };
+    let count = match args.get(3).copied() {
+        None | Some(NONE) => None,
+        Some(argument) => match value::as_integer(argument) {
+            Some(count) if count >= 0 => Some(count),
+            _ => return exc::raise_with_message(TYPE_ERROR, "sendfile() count must be an integer"),
+        },
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let count = count.unwrap_or(i64::from(i32::MAX)) as usize;
+        let mut current = offset;
+        // SAFETY: `sendfile` copies into the destination descriptor; a null
+        // offset pointer is not used, so the current file offset is untouched.
+        let result = unsafe {
+            libc::sendfile(
+                out as libc::c_int,
+                input as libc::c_int,
+                &mut current,
+                count,
+            )
+        };
+        if result < 0 {
+            return os_error_from_io("sendfile", std::io::Error::last_os_error(), None);
+        }
+        encode_int(result as i64)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (out, input, offset, count);
+        exc::raise_with_message(exc::NOT_IMPLEMENTED_ERROR, "sendfile is not supported")
+    }
+}
+
+/// `os.path.samestat(stat1, stat2)`: two `stat_result` values with the same
+/// device and inode describe the same file.
+fn os_path_samestat(args: &[i64]) -> i64 {
+    let field = |instance: i64, name: &str| {
+        value::instance_attr(instance, name).and_then(value::as_integer)
+    };
+    let (Some(left_dev), Some(left_ino)) = (field(args[0], "st_dev"), field(args[0], "st_ino"))
+    else {
+        return FALSE;
+    };
+    let (Some(right_dev), Some(right_ino)) = (field(args[1], "st_dev"), field(args[1], "st_ino"))
+    else {
+        return FALSE;
+    };
+    value::bool_value(left_dev == right_dev && left_ino == right_ino)
+}
+
 /// `os.device_encoding(fd)`: the locale encoding when the descriptor is a
 /// terminal, otherwise `None` (CPython's `nl_langinfo(CODESET)` behaviour is
 /// approximated with the UTF-8 locale this runtime exposes).
@@ -6959,6 +7195,17 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         "environ" => environ_dict(),
         "supports_dir_fd" | "supports_fd" | "supports_follow_symlinks"
         | "supports_effective_ids" => value::set_new(Vec::new()),
+        // `os.pathconf_names`: the name table `pathconf` accepts.
+        "pathconf_names" => pathconf_names(),
+        // `posix._COPYFILE_DATA`: the `copy_file_range`/`sendfile` fastcopy
+        // selector shutil passes to `_fastcopy_fcopyfile`.
+        "_COPYFILE_DATA" => encode_int(2),
+        // `os.DirEntry`: the `scandir` entry class.
+        "DirEntry" => os_dir_entry_class(),
+        // `spawn(3)` modes; `P_OVERLAY` is absent on POSIX, as in CPython.
+        "P_WAIT" => encode_int(0),
+        "P_NOWAIT" => encode_int(1),
+        "P_NOWAITO" => encode_int(3),
         // `os.times_result`: the class of the value returned by `os.times()`.
         "times_result" => times_result_class(),
         // `os.environb`: the raw-bytes environment mapping.
@@ -7017,12 +7264,29 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
     })
 }
 
+/// Attributes that alias a function value from another spelling.
+///
+/// CPython 3.14 implements `posixpath.splitroot`/`normpath` in C and exposes
+/// them as `posix._path_splitroot_ex`/`_path_normpath`; `test_posixpath`
+/// asserts the two names are the *same* function object, so resolve them to
+/// the cached `os.path` values rather than fresh wrappers.
+fn os_getattr_hook(module: &str, name: &str) -> Option<i64> {
+    match (module, name) {
+        ("os", "_path_splitroot_ex") => {
+            Some(value::native_function_cached("os.path", "splitroot", 1))
+        }
+        ("os", "_path_normpath") => Some(value::native_function_cached("os.path", "normpath", 1)),
+        _ => None,
+    }
+}
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call_module: Some(os_call_hook),
     call_kw_module: Some(os_call_kw_hook),
     constant_module: Some(os_constant_hook),
+    getattr_module: Some(os_getattr_hook),
     function_spec: Some(specs::function_spec),
     ..ModuleDef::EMPTY
 };

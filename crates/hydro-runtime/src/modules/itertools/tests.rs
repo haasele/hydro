@@ -12,11 +12,22 @@ fn list_of(items: Vec<i64>) -> i64 {
 }
 
 fn integers(v: i64) -> Vec<i64> {
-    as_list(v)
-        .expect("list result")
-        .iter()
-        .map(|&item| as_integer(item).expect("integer element"))
-        .collect()
+    if let Some(items) = as_list(v) {
+        return items
+            .iter()
+            .map(|&item| as_integer(item).expect("integer element"))
+            .collect();
+    }
+    let iterator = value::iter_new(v);
+    let mut out = Vec::new();
+    loop {
+        let mut item = NONE;
+        if iter::iter_next(iterator, &mut item) == 0 {
+            break;
+        }
+        out.push(as_integer(item).expect("integer element"));
+    }
+    out
 }
 
 #[test]
@@ -150,14 +161,7 @@ fn itertools_and_literal_eval_dispatch() {
     let first = value::list_new(vec![int(1), int(2)]);
     let second = value::list_new(vec![int(3)]);
     let chained = support::call("itertools", "chain", &[first, second]);
-    assert_eq!(
-        value::as_list(chained)
-            .expect("list result")
-            .iter()
-            .map(|item| as_int(*item))
-            .collect::<Vec<_>>(),
-        vec![1, 2, 3]
-    );
+    assert_eq!(integers(chained), vec![1, 2, 3]);
     assert_eq!(
         value::as_tuple(support::call("ast", "literal_eval", &[string("(1, 2)")]))
             .map(|items| items.len()),

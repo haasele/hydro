@@ -666,7 +666,9 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
 
 /// Steps a callable iterator: calls the zero-argument callable and compares
 /// the result with the sentinel (`==`). An equal result (or a previous
-/// exhaustion) ends iteration; the callable's own exceptions propagate.
+/// exhaustion) ends iteration; a `StopIteration` raised by the callable is
+/// treated as exhaustion like CPython's `calliter_iternext`, and every other
+/// exception propagates.
 fn callable_next(iter: i64, pair: i64, exhausted: bool, out: *mut i64) -> i64 {
     if exhausted {
         return 0;
@@ -684,7 +686,14 @@ fn callable_next(iter: i64, pair: i64, exhausted: bool, out: *mut i64) -> i64 {
     let roots = crate::heap::root_values(&[iter, pair, callable, sentinel]);
     let result = crate::core::builtins::call(callable, 0, std::ptr::null());
     if exc::pending() {
+        let stop = exc::pending_tag() == exc::STOP_ITERATION as i64;
         crate::heap::release_roots(roots);
+        if stop {
+            exc::clear();
+            if let Some(state) = value::iter_state_mut(iter) {
+                state.exhausted = true;
+            }
+        }
         return 0;
     }
     let reached_sentinel = crate::container::equals(result, sentinel);

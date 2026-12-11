@@ -123,9 +123,7 @@ use crate::modules::helpers::test_support::*;
             2
         );
         assert!(as_int(get("time", "daylight")) >= 0);
-        let tm_items = value::as_list(get("time", "_STRUCT_TM_ITEMS")).expect("field list");
-        assert_eq!(tm_items.len(), 9);
-        assert_eq!(value::as_str(tm_items[0]), Some("tm_year"));
+        assert_eq!(as_int(get("time", "_STRUCT_TM_ITEMS")), 11);
 
         exc::init();
         assert_eq!(call_value(class, &[value::tuple_new(vec![int(1)])]), NONE);

@@ -7,8 +7,9 @@
 //! matching what the callers in `rich` observe.
 //!
 //! Deliberate limitations, all visible in the returned value:
-//! * `chain`, `cycle`, `repeat`, `accumulate` and `tee` return lists (a single
-//!   pass for `cycle`; `repeat` without a count is capped at
+//! * `chain` returns an iterator over the eagerly concatenated items (CPython
+//!   streams lazily); `cycle`, `repeat`, `accumulate` and `tee` return lists (a
+//!   single pass for `cycle`; `repeat` without a count is capped at
 //!   [`REPEAT_WITHOUT_TIMES`] items);
 //! * `zip_longest` fills shorter iterables with `None` and does not accept the
 //!   keyword-only `fillvalue`;
@@ -304,6 +305,10 @@ fn filterfalse(args: &[i64]) -> i64 {
 }
 
 /// `chain(*iterables)`: concatenates every argument in order.
+///
+/// CPython returns a lazy iterator; the items are concatenated eagerly and the
+/// resulting list is wrapped in a list iterator so `next()`, `for` and `list()`
+/// observe the same sequence and the one-shot iterator protocol holds.
 fn chain(args: &[i64]) -> i64 {
     let result = value::list_new(Vec::new());
     for &iterable in args {
@@ -323,7 +328,7 @@ fn chain(args: &[i64]) -> i64 {
             push_item(result, item);
         }
     }
-    result
+    value::iter_new(result)
 }
 
 /// `chain.from_iterable(iterable)`: flattens one level of nested iterables.
