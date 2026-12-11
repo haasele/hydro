@@ -344,8 +344,10 @@ fn flock_call(_args: &[i64]) -> i64 {
 
 /// `fcntl.lockf(fd, cmd, len=0, start=0, whence=0)`.
 ///
-/// Like CPython, `start` is validated but `lockf(3)` itself has no offset
-/// parameter, so only the descriptor, command and length reach the kernel.
+/// CPython does not call `lockf(3)`; it translates the `LOCK_*` command into a
+/// `struct flock` and issues `F_SETLK` (non-blocking) or `F_SETLKW`. Passing
+/// the raw `LOCK_EX | LOCK_NB` value to `lockf(3)` would be an invalid command
+/// (`EINVAL`), which broke `mailbox`'s locking tests.
 #[cfg(unix)]
 fn lockf_call(args: &[i64]) -> i64 {
     if args.len() < 2 {
@@ -363,54 +365,80 @@ fn lockf_call(args: &[i64]) -> i64 {
     let Some(cmd) = int32_arg("lockf", args, 1, "cmd") else {
         return NONE;
     };
-    let length = match args.get(2).copied() {
-        None => 0,
-        Some(value) => match value::as_integer(value) {
-            Some(number) if number >= 0 => number,
-            Some(_) => {
-                return exc::raise_with_message(OVERFLOW_ERROR, "lockf(): len must be non-negative")
-            }
-            None => return type_error("lockf() argument 'len' must be an integer"),
-        },
+    // `len` and `start` are `off_t` values; a negative length is a legal
+    // reversed range, exactly as in CPython, so they are not range-checked
+    // beyond not fitting `off_t`.
+    let length = match signed_off_arg("lockf", args, 2, "len") {
+        Ok(value) => value,
+        Err(error) => return error,
     };
-    match args.get(3).copied() {
-        None => {}
-        Some(value) => match value::as_integer(value) {
-            Some(number) if number >= 0 => {}
-            Some(_) => {
-                return exc::raise_with_message(
-                    OVERFLOW_ERROR,
-                    "lockf(): start must be non-negative",
-                )
-            }
-            None => return type_error("lockf() argument 'start' must be an integer"),
-        },
-    }
+    let start = match signed_off_arg("lockf", args, 3, "start") {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
     let whence = match args.get(4).copied() {
-        None => 0,
-        Some(value) => match value::as_integer(value) {
-            Some(number) => number,
-            None => return type_error("lockf() argument 'whence' must be an integer"),
+        None => 0i32,
+        Some(_) => match int32_arg("lockf", args, 4, "whence") {
+            Some(whence) => whence,
+            None => return NONE,
         },
     };
-    if !matches!(whence, 0..=2) {
-        return exc::raise_with_message(VALUE_ERROR, "invalid whence");
-    }
-    // `off_t` is 64-bit on LP64 targets and 32-bit on ILP32 ones; compare
-    // against its maximum in `u64` so an oversized `len` still raises instead
-    // of silently truncating. `len` is non-negative here, and going through
-    // `u64` keeps the check meaningful at both widths without an irrefutable
-    // `TryFrom` pattern or an always-false `i64` comparison.
-    if length as u64 > libc::off_t::MAX as u64 {
-        return exc::raise_with_message(OVERFLOW_ERROR, "lockf(): len is out of range");
-    }
-    let length = length as libc::off_t;
-    // SAFETY: `lockf` only reads the descriptor, command and length.
-    let result = unsafe { libc::lockf(fd, cmd, length) };
+    let lock_type = if cmd == libc::LOCK_UN {
+        libc::F_UNLCK
+    } else if cmd & libc::LOCK_SH != 0 {
+        libc::F_RDLCK
+    } else if cmd & libc::LOCK_EX != 0 {
+        libc::F_WRLCK
+    } else {
+        return exc::raise_with_message(VALUE_ERROR, "unrecognized lockf argument");
+    };
+    // SAFETY: `flock` is a plain C struct; zeroing it before assigning every
+    // field is valid.
+    let mut request: libc::flock = unsafe { std::mem::zeroed() };
+    request.l_type = lock_type as libc::c_short;
+    request.l_whence = whence as libc::c_short;
+    request.l_start = start;
+    request.l_len = length;
+    let operation = if cmd & libc::LOCK_NB != 0 {
+        libc::F_SETLK
+    } else {
+        libc::F_SETLKW
+    };
+    // SAFETY: the descriptor and the fully initialized `flock` are valid for
+    // the duration of the call.
+    let result = unsafe { libc::fcntl(fd, operation, &mut request) };
     if result < 0 {
         return raise_last_os_error("lockf");
     }
     NONE
+}
+
+/// Parses an optional signed `off_t` argument (`len`/`start`).
+#[cfg(unix)]
+fn signed_off_arg(
+    function: &str,
+    args: &[i64],
+    index: usize,
+    name: &str,
+) -> Result<libc::off_t, i64> {
+    let Some(&argument) = args.get(index) else {
+        return Ok(0);
+    };
+    match value::as_integer(argument) {
+        Some(number) => libc::off_t::try_from(number).map_err(|_| {
+            exc::raise_with_message(
+                OVERFLOW_ERROR,
+                &format!("{function}(): argument '{name}' is out of range"),
+            )
+        }),
+        None if value::as_bigint(argument).is_some() => Err(exc::raise_with_message(
+            OVERFLOW_ERROR,
+            &format!("{function}(): argument '{name}' is out of range"),
+        )),
+        None => Err(type_error(&format!(
+            "{function}() argument '{name}' must be an integer"
+        ))),
+    }
 }
 
 #[cfg(unix)]

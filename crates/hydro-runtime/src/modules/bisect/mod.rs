@@ -56,7 +56,9 @@ fn sequence_len(sequence: i64) -> Result<usize, i64> {
 }
 
 fn sequence_item(sequence: i64, index: usize) -> Result<i64, i64> {
-    let index = value::encode_int(index as i64).unwrap_or(NONE);
+    // Indices beyond the tagged-immediate range (e.g. searching a `range`
+    // near `sys.maxsize`) must still be real integers, never `None`.
+    let index = ops::int_result(index as i64);
     let item = crate::container::subscript(sequence, index);
     if exc::pending() {
         Err(item)
@@ -66,7 +68,7 @@ fn sequence_item(sequence: i64, index: usize) -> Result<i64, i64> {
 }
 
 fn sequence_insert(sequence: i64, position: usize, value_arg: i64) -> i64 {
-    let position = value::encode_int(position as i64).unwrap_or(NONE);
+    let position = ops::int_result(position as i64);
     let result = crate::methods::call(
         sequence,
         b"insert".as_ptr(),

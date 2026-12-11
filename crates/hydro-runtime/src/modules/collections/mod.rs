@@ -4105,8 +4105,23 @@ fn field_names(class: i64) -> Vec<String> {
         .collect()
 }
 
+/// The tuple payload holding a namedtuple instance's field values, in field
+/// order. Built by `namedtuple_new`; absent only for an instance whose
+/// `__new__` never reached the generated constructor.
+fn payload_values(instance: i64) -> Option<&'static [i64]> {
+    value::as_tuple(value::container_payload(instance)?)
+}
+
 /// Field values of a namedtuple instance in field order.
+///
+/// Reads the tuple payload directly. Reconstructing the values from the
+/// per-field attributes made every `__len__`, index, slice, iteration and
+/// `untokenize` walk O(fields) attribute lookups; the payload is the same
+/// data in the same order and is what CPython's tuple subclass stores.
 fn field_values(instance: i64) -> Vec<i64> {
+    if let Some(values) = payload_values(instance) {
+        return values.to_vec();
+    }
     let Some(state) = value::as_instance(instance) else {
         return Vec::new();
     };
@@ -4178,11 +4193,22 @@ extern "C" fn field_descriptor_get(argv: *const i64) -> i64 {
     if instance == NONE {
         return descriptor;
     }
+    // Field values live in the instance's tuple payload; the descriptor index
+    // is fixed when the namedtuple class is built, so a field read is one
+    // payload lookup instead of a name-keyed instance attribute lookup.
+    if let Some(index) = value::instance_attr(descriptor, "_index").and_then(value::as_integer) {
+        if let Some(values) = payload_values(instance) {
+            if let Ok(position) = usize::try_from(index) {
+                if let Some(&field) = values.get(position) {
+                    return field;
+                }
+            }
+        }
+    }
     let Some(name) = value::instance_attr(descriptor, "_name").and_then(value::as_str) else {
         return NONE;
     };
-    let name = name.to_string();
-    methods::getattr(instance, name.as_ptr(), name.len())
+    value::instance_attr(instance, name).unwrap_or(NONE)
 }
 
 /// `namedtuple(typename, field_names, *, rename=False, defaults=None,
@@ -4304,6 +4330,11 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
     for (index, (name, &name_value)) in names.iter().zip(field_items.iter()).enumerate() {
         let descriptor = keep(live, value::instance_new(descriptor_class));
         value::instance_setattr(descriptor, "_name".to_string(), name_value);
+        value::instance_setattr(
+            descriptor,
+            "_index".to_string(),
+            crate::core::ops::int_result(index as i64),
+        );
         let doc = keep(
             live,
             value::str_alloc(format!("Alias for field number {index}")),
@@ -4469,17 +4500,17 @@ extern "C" fn namedtuple_new_entry(argv: *const i64) -> i64 {
     if value::as_class(class).is_none() {
         return type_error("__new__() argument 'cls' must be a class");
     }
-    let names = field_names(class);
-    let count = names.len();
-    // SAFETY: the dispatcher validated `1 + count` readable slots.
-    let args = unsafe { std::slice::from_raw_parts(argv, count + 1) };
-    let roots = heap::root_values(args);
+    // The field count comes from the `_fields` tuple itself; converting each
+    // name to an owned `String` here was pure overhead on the per-token path.
+    // Field access goes through the `_tuplegetter` descriptors, which read the
+    // payload, so the values are no longer duplicated into instance
+    // attributes.
+    let count = field_name_values(class).len();
+    let values = unsafe { std::slice::from_raw_parts(argv.add(1), count) };
+    let payload = value::tuple_new(values.to_vec());
+    let roots = heap::root_values(std::slice::from_ref(&payload));
     let instance = value::instance_new(class);
-    let instance_roots = heap::root_values(std::slice::from_ref(&instance));
-    for (index, name) in names.into_iter().enumerate() {
-        value::instance_setattr(instance, name, args[index + 1]);
-    }
-    heap::release_roots(instance_roots);
+    value::instance_set_container_payload(instance, payload);
     heap::release_roots(roots);
     instance
 }
@@ -4488,6 +4519,9 @@ extern "C" fn namedtuple_new_entry(argv: *const i64) -> i64 {
 extern "C" fn namedtuple_iter(argv: *const i64) -> i64 {
     // SAFETY: the method ABI passes the receiver in the first slot.
     let instance = unsafe { *argv };
+    if let Some(payload) = value::container_payload(instance) {
+        return iter::iter_new(payload);
+    }
     iter::iter_new(value::list_new(field_values(instance)))
 }
 
@@ -4495,32 +4529,48 @@ extern "C" fn namedtuple_iter(argv: *const i64) -> i64 {
 extern "C" fn namedtuple_len(argv: *const i64) -> i64 {
     // SAFETY: the method ABI passes the receiver in the first slot.
     let instance = unsafe { *argv };
-    value::encode_int(field_values(instance).len() as i64).unwrap_or(NONE)
+    let len = payload_values(instance)
+        .map(|values| values.len())
+        .unwrap_or_else(|| field_values(instance).len());
+    value::encode_int(len as i64).unwrap_or(NONE)
 }
 
 /// `x[index]`: positional field access with Python's negative indices.
 ///
 /// CPython's namedtuple is a real tuple subclass, so a slice returns a plain
-/// tuple of the selected fields; materialise the fields into a tuple and reuse
-/// the core slice/subscript logic.
+/// tuple of the selected fields; reuse the core slice/subscript logic on the
+/// payload tuple directly.
 extern "C" fn namedtuple_getitem(argv: *const i64) -> i64 {
     // SAFETY: the method ABI passes the receiver and the index.
     let instance = unsafe { *argv };
     let index = unsafe { *argv.add(1) };
     if let Some((start, stop, step)) = slice_value_bounds(index) {
-        let tuple = value::tuple_new(field_values(instance));
+        let tuple = match value::container_payload(instance) {
+            Some(payload) => payload,
+            None => value::tuple_new(field_values(instance)),
+        };
         let roots = heap::root_values(&[tuple]);
         let sliced = container::slice(tuple, start, stop, step);
         heap::release_roots(roots);
         return sliced;
     }
-    let values = field_values(instance);
     let Some(raw) = value::as_integer(index) else {
         return type_error(&format!(
             "sequence indices must be integers or slices, not {}",
             value::type_name(index)
         ));
     };
+    // Index straight into the payload slice; copying the fields into a `Vec`
+    // here made every `tok[i]` in `untokenize` allocate.
+    if let Some(values) = payload_values(instance) {
+        let len = values.len() as i64;
+        let position = if raw < 0 { raw + len } else { raw };
+        if position < 0 || position >= len {
+            return exc::raise_with_message(INDEX_ERROR, "tuple index out of range");
+        }
+        return values[position as usize];
+    }
+    let values = field_values(instance);
     let len = values.len() as i64;
     let position = if raw < 0 { raw + len } else { raw };
     if position < 0 || position >= len {
@@ -4593,11 +4643,25 @@ extern "C" fn namedtuple_make(argv: *const i64) -> i64 {
     // SAFETY: the classmethod binder passes the class and the iterable.
     let class = unsafe { *argv };
     let iterable = unsafe { *argv.add(1) };
+    let expected = field_name_values(class).len();
+    // `_make` is called once per token by `tokenize`; a tuple argument needs no
+    // copy, so forward its storage straight to the constructor.
+    if let Some(items) = value::as_tuple(iterable) {
+        if items.len() != expected {
+            return type_error(&format!(
+                "Expected {expected} arguments, got {}",
+                items.len()
+            ));
+        }
+        let roots = heap::root_values(std::slice::from_ref(&iterable));
+        let result = crate::core::builtins::call(class, items.len(), items.as_ptr());
+        heap::release_roots(roots);
+        return result;
+    }
     let items = match crate::core::builtins::star_sequence(iterable) {
         Ok(items) => items,
         Err(err) => return err,
     };
-    let expected = field_names(class).len();
     if items.len() != expected {
         return type_error(&format!(
             "Expected {expected} arguments, got {}",

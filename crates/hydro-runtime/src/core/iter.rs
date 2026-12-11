@@ -422,7 +422,7 @@ fn iterable_type_name(v: i64) -> String {
         .unwrap_or_else(|| value::type_name_of(v))
 }
 
-fn iter_new_sequence(sequence: i64) -> i64 {
+pub(crate) fn iter_new_sequence(sequence: i64) -> i64 {
     let iterator = value::iter_new(sequence);
     if let Some(state) = value::iter_state_mut(iterator) {
         state.mutation_kind = TRACK_SEQUENCE;

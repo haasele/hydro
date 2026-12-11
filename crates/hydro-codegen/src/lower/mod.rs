@@ -1226,6 +1226,13 @@ fn lower_function<M: Module>(
         lower.finish();
     }
 
+    if std::env::var_os("HYDRO_TRACE_COMPILE").is_some() {
+        eprintln!(
+            "TRACE body index={index} name={} params={}",
+            function.name,
+            function.params.len()
+        );
+    }
     module
         .define_function(func_id, &mut ctx)
         .map_err(|e| module_error(&format!("cannot define function {index}"), e))
@@ -1458,6 +1465,14 @@ fn define_wrapper<M: Module>(
         builder.finalize();
     }
 
+    if std::env::var_os("HYDRO_TRACE_COMPILE").is_some() {
+        eprintln!(
+            "TRACE wrapper index={index} name={} params={} gen={}",
+            function.name,
+            function.params.len(),
+            function.is_generator || function.is_async
+        );
+    }
     module
         .define_function(wrapper, &mut ctx)
         .map_err(|e| module_error(&format!("cannot define wrapper {index}"), e))
@@ -1533,6 +1548,14 @@ fn define_full_wrapper<M: Module>(
         builder.ins().return_(&[result]);
         builder.seal_all_blocks();
         builder.finalize();
+    }
+    if std::env::var_os("HYDRO_TRACE_COMPILE").is_some() {
+        eprintln!(
+            "TRACE full_wrapper index={index} name={} params={} gen={}",
+            function.name,
+            function.params.len(),
+            function.is_generator || function.is_async
+        );
     }
     module
         .define_function(wrapper, &mut ctx)
@@ -4180,9 +4203,16 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let start_var = self.temp_var()?;
         let stop_var = self.temp_var()?;
         let step_var = self.temp_var()?;
+        // The counter is a private slot: the body may rebind the user-visible
+        // loop variable (`for i in range(n): i = ...`), and CPython still keeps
+        // iterating from the internal index. Reusing the user local as the
+        // counter would make such a loop depend on the body's last assignment
+        // and can never terminate.
+        let counter_var = self.temp_var()?;
         self.define_var(start_var, start_value)?;
         self.define_var(stop_var, stop_value)?;
         self.define_var(step_var, step_value)?;
+        self.define_var(counter_var, start_value)?;
         self.define_var(local, start_value)?;
         // The bounds now live in permanent root slots.
         self.scratch_release(mark)?;
@@ -4226,7 +4256,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .brif(direction, positive, &[], negative, &[]);
 
         self.switch_to(positive);
-        let current = self.builder.use_var(local);
+        let current = self.builder.use_var(counter_var);
         let limit = self.builder.use_var(stop_var);
         let comparison = if int_counter {
             self.lower_int_comparison(BinOp::Lt, current, limit)?
@@ -4243,7 +4273,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .brif(branch, body_block, &[], else_block, &[]);
 
         self.switch_to(negative);
-        let current = self.builder.use_var(local);
+        let current = self.builder.use_var(counter_var);
         let limit = self.builder.use_var(stop_var);
         let comparison = if int_counter {
             self.lower_int_comparison(BinOp::Gt, current, limit)?
@@ -4266,6 +4296,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             handler_depth,
         });
         self.switch_to(body_block);
+        // Publish this iteration's counter value into the user-visible loop
+        // variable; the rest of the iteration (and `continue`) may rebind it
+        // without disturbing the counter used by the condition and increment.
+        let iteration_value = self.builder.use_var(counter_var);
+        self.define_var(local, iteration_value)?;
         self.lower_stmts(body)?;
         if !self.terminated {
             self.jump(increment);
@@ -4274,13 +4309,16 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.switch_to(increment);
         // Loop backedge (also the `continue` target): poll before advancing.
         self.emit_loop_safepoint();
-        let current = self.builder.use_var(local);
+        let current = self.builder.use_var(counter_var);
         let step_current = self.builder.use_var(step_var);
         let next = if int_counter {
             self.lower_int_arith(BinOp::Add, current, step_current)?
         } else {
             self.lower_binop(BinOp::Add, current, step_current)?
         };
+        self.define_var(counter_var, next)?;
+        // Keep the historical post-loop value of the loop variable (the value
+        // the counter advanced to), matching the pre-existing behaviour.
         self.define_var(local, next)?;
         self.jump(condition);
         self.loops.pop();
@@ -9054,6 +9092,134 @@ fn initializer_entries<'a>(
         .collect()
 }
 
+/// Maximum number of startup registrations emitted into one generated
+/// function.
+///
+/// `hydro_main` registers every linked function and module initializer before
+/// running the program. Emitting one call per entry makes that single function
+/// grow without bound; on a program that links thousands of stdlib functions
+/// Cranelift's register allocator then takes pathologically long. Splitting the
+/// registration work into bounded helpers keeps every generated function small
+/// while preserving the registration order.
+const STARTUP_REGISTER_BATCH: usize = 256;
+
+fn define_startup_helper<M, F>(module: &mut M, name: &str, emit: F) -> Result<FuncId, CodegenError>
+where
+    M: Module,
+    F: FnOnce(&mut M, &mut FunctionBuilder) -> Result<(), CodegenError>,
+{
+    let signature = make_signature(module, &[], None);
+    let id = module
+        .declare_function(name, Linkage::Local, &signature)
+        .map_err(|e| module_error(&format!("cannot declare startup helper {name}"), e))?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = signature;
+    let mut builder_ctx = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        emit(module, &mut builder)?;
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize();
+    }
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| module_error(&format!("cannot define startup helper {name}"), e))?;
+    Ok(id)
+}
+
+/// Emits `register_function` calls for one bounded batch of entries.
+fn emit_function_registration_batch<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    runtime: &Runtime,
+    entries: &[(&str, FuncId, usize)],
+) -> Result<(), CodegenError> {
+    let ptr_ty = module.target_config().pointer_type();
+    for &(name, wrapper, arity) in entries {
+        let reference = declare_ref(module, builder, wrapper);
+        let wrapper_address = builder.ins().func_addr(ptr_ty, reference);
+        let (name_slot, name_len) = make_bytes_slot(builder, name.as_bytes())?;
+        let name = builder.ins().stack_addr(ptr_ty, name_slot, 0);
+        let name_len = builder.ins().iconst(ptr_ty, name_len as i64);
+        let arity = builder.ins().iconst(ptr_ty, arity as i64);
+        call_void_extern(
+            module,
+            builder,
+            runtime.register_function,
+            &[name, name_len, wrapper_address, arity],
+        );
+    }
+    Ok(())
+}
+
+/// Emits `register_module_initializer` calls for one bounded batch of entries.
+fn emit_initializer_registration_batch<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    runtime: &Runtime,
+    entries: &[(&str, FuncId)],
+) -> Result<(), CodegenError> {
+    let ptr_ty = module.target_config().pointer_type();
+    for &(name, symbol) in entries {
+        let reference = declare_ref(module, builder, symbol);
+        let entry = builder.ins().func_addr(ptr_ty, reference);
+        let (name_slot, name_len) = make_bytes_slot(builder, name.as_bytes())?;
+        let name_ptr = builder.ins().stack_addr(ptr_ty, name_slot, 0);
+        let name_len = builder.ins().iconst(ptr_ty, name_len as i64);
+        call_void_extern(
+            module,
+            builder,
+            runtime.register_module_initializer,
+            &[name_ptr, name_len, entry],
+        );
+    }
+    Ok(())
+}
+
+fn emit_function_registrations<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    runtime: &Runtime,
+    entries: &[(&str, FuncId, usize)],
+) -> Result<(), CodegenError> {
+    if entries.len() <= STARTUP_REGISTER_BATCH {
+        return emit_function_registration_batch(module, builder, runtime, entries);
+    }
+    for (batch, chunk) in entries.chunks(STARTUP_REGISTER_BATCH).enumerate() {
+        let name = format!("__hydro_register_functions_{batch}");
+        let helper = define_startup_helper(module, &name, |module, helper_builder| {
+            emit_function_registration_batch(module, helper_builder, runtime, chunk)
+        })?;
+        let reference = declare_ref(module, builder, helper);
+        builder.ins().call(reference, &[]);
+    }
+    Ok(())
+}
+
+fn emit_initializer_registrations<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    runtime: &Runtime,
+    entries: &[(&str, FuncId)],
+) -> Result<(), CodegenError> {
+    if entries.len() <= STARTUP_REGISTER_BATCH {
+        return emit_initializer_registration_batch(module, builder, runtime, entries);
+    }
+    for (batch, chunk) in entries.chunks(STARTUP_REGISTER_BATCH).enumerate() {
+        let name = format!("__hydro_register_initializers_{batch}");
+        let helper = define_startup_helper(module, &name, |module, helper_builder| {
+            emit_initializer_registration_batch(module, helper_builder, runtime, chunk)
+        })?;
+        let reference = declare_ref(module, builder, helper);
+        builder.ins().call(reference, &[]);
+    }
+    Ok(())
+}
+
 fn build_hydro_main<M: Module>(
     module: &mut M,
     program: &Program,
@@ -9085,6 +9251,7 @@ fn build_hydro_main<M: Module>(
         // Register every function (except the module body) before the spawn
         // check: a spawned child resolves its target through this registry
         // and never runs the module body.
+        let mut function_entries = Vec::with_capacity(program.functions.len());
         for (index, function) in program.functions.iter().enumerate() {
             // Closures have captures and cannot be resolved by name in a new
             // process; their wrapper expects capture parameters the registry
@@ -9098,38 +9265,16 @@ fn build_hydro_main<M: Module>(
             let wrapper = *wrappers.get(&(index as FunctionId)).ok_or_else(|| {
                 CodegenError::new(format!("internal error: wrapper {index} was not declared"))
             })?;
-            let reference = declare_ref(module, &mut builder, wrapper);
-            let wrapper_address = builder.ins().func_addr(ptr_ty, reference);
-            let (name_slot, name_len) = make_bytes_slot(&mut builder, function.name.as_bytes())?;
-            let name = builder.ins().stack_addr(ptr_ty, name_slot, 0);
-            let name_len = builder.ins().iconst(ptr_ty, name_len as i64);
-            let arity = builder.ins().iconst(ptr_ty, function.params.len() as i64);
-            call_void_extern(
-                module,
-                &mut builder,
-                runtime.register_function,
-                &[name, name_len, wrapper_address, arity],
-            );
+            function_entries.push((function.name.as_str(), wrapper, function.params.len()));
         }
+        emit_function_registrations(module, &mut builder, runtime, &function_entries)?;
 
         // Publish every compiled module body keyed by its import name before
         // the startup loop (and before the spawn check, so a spawned child can
         // initialize a module a C extension asks for). The registered pointer
         // is the module body itself, not a capture wrapper: an initializer
         // takes no arguments and returns the tagged dummy value.
-        for &(name, symbol) in &initializers {
-            let reference = declare_ref(module, &mut builder, symbol);
-            let entry = builder.ins().func_addr(ptr_ty, reference);
-            let (name_slot, name_len) = make_bytes_slot(&mut builder, name.as_bytes())?;
-            let name_ptr = builder.ins().stack_addr(ptr_ty, name_slot, 0);
-            let name_len = builder.ins().iconst(ptr_ty, name_len as i64);
-            call_void_extern(
-                module,
-                &mut builder,
-                runtime.register_module_initializer,
-                &[name_ptr, name_len, entry],
-            );
-        }
+        emit_initializer_registrations(module, &mut builder, runtime, &initializers)?;
 
         // `-1` means this is a normal start; anything else is the exit code
         // of a spawned child that already ran its single target function.
@@ -9209,7 +9354,8 @@ fn build_hydro_main<M: Module>(
 
     module
         .define_function(id, &mut ctx)
-        .map_err(|e| module_error("cannot define hydro_main", e))
+        .map_err(|e| module_error("cannot define hydro_main", e))?;
+    Ok(())
 }
 
 fn build_c_main<M: Module>(

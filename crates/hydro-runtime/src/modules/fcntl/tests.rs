@@ -177,7 +177,13 @@ fn lockf_locks_and_unlocks_a_file() {
     let fd = int(i64::from(file.as_raw_fd()));
     assert_eq!(call("lockf", &[fd, int(2), int(0)]), NONE);
     assert!(!exc::pending(), "lockf failed: {}", message());
-    assert_eq!(call("lockf", &[fd, int(0), int(0)]), NONE);
+    assert_eq!(call("lockf", &[fd, int(8), int(0)]), NONE);
+    assert!(!exc::pending());
+    // `LOCK_EX | LOCK_NB` must map to a non-blocking `F_SETLK`, not be passed
+    // to `lockf(3)` verbatim (which rejects it with `EINVAL`).
+    assert_eq!(call("lockf", &[fd, int(2 | 4), int(0)]), NONE);
+    assert!(!exc::pending(), "non-blocking lockf failed: {}", message());
+    assert_eq!(call("lockf", &[fd, int(8), int(0)]), NONE);
     assert!(!exc::pending());
     drop(file);
     let _ = std::fs::remove_file(path);
@@ -223,16 +229,25 @@ fn argument_validation_raises_documented_errors() {
     assert_eq!(exc::pending_tag(), i64::from(TYPE_ERROR));
     exc::init();
 
+    // `whence` is handed to the kernel with the rest of the request; an
+    // invalid value surfaces as the `EINVAL` OSError, as in CPython.
     assert_eq!(
         call("lockf", &[int(0), int(2), int(0), int(0), int(7)]),
         NONE
     );
-    assert_eq!(exc::pending_tag(), i64::from(VALUE_ERROR));
-    assert_eq!(message(), "invalid whence");
+    assert_eq!(exc::pending_tag(), i64::from(OS_ERROR));
     exc::init();
 
+    // A negative length is a legal `off_t` value; the kernel rejects this
+    // reversed range with `EINVAL`.
     assert_eq!(call("lockf", &[int(0), int(2), int(-1)]), NONE);
-    assert_eq!(exc::pending_tag(), i64::from(OVERFLOW_ERROR));
+    assert_eq!(exc::pending_tag(), i64::from(OS_ERROR));
+    exc::init();
+
+    // A command with no LOCK_SH/LOCK_EX/LOCK_UN bit is rejected by CPython.
+    assert_eq!(call("lockf", &[int(0), int(0)]), NONE);
+    assert_eq!(exc::pending_tag(), i64::from(VALUE_ERROR));
+    assert_eq!(message(), "unrecognized lockf argument");
     exc::init();
 
     assert_eq!(call("lockf", &[int(0), text("lock")]), NONE);
