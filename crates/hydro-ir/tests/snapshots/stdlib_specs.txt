@@ -642,6 +642,7 @@ module sys
   fn setrecursionlimit min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn _getframemodulename min=0 max=1 ret=Any params=["depth"] dynamic_keywords=false
   fn _getframe min=0 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _clear_internal_caches min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn intern min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn getdefaultencoding min=0 max=0 ret=Str params=[] dynamic_keywords=false
   fn audit min=1 max=18446744073709551615 ret=None params=[] dynamic_keywords=false
@@ -678,6 +679,7 @@ module sys
   const platform ty=Str
   const version ty=Str
   const version_info ty=Tuple
+  const _git ty=Tuple
   const hexversion ty=Int
   const implementation ty=Any
   const hydro_version ty=Str
@@ -1055,6 +1057,7 @@ module os
   fn getpgid min=1 max=1 ret=Int params=["pid"] dynamic_keywords=false
   fn getsid min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn getgroups min=0 max=0 ret=List params=[] dynamic_keywords=false
+  fn listdrives min=0 max=0 ret=List params=[] dynamic_keywords=false
   fn getxattr min=2 max=3 ret=Bytes params=["path", "attribute", "follow_symlinks"] dynamic_keywords=false
   fn setxattr min=3 max=5 ret=None params=["path", "attribute", "value", "flags", "follow_symlinks"] dynamic_keywords=false
   fn listxattr min=0 max=2 ret=List params=["path", "follow_symlinks"] dynamic_keywords=false
@@ -1134,6 +1137,7 @@ module os.path
   fn getatime min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn getctime min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn islink min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn isjunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn samefile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn expanduser min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn abspath min=1 max=1 ret=Str params=[] dynamic_keywords=false
@@ -1206,6 +1210,9 @@ module fcntl
   const F_GETLK ty=Int
   const F_SETLK ty=Int
   const F_SETLKW ty=Int
+  const F_RDLCK ty=Int
+  const F_WRLCK ty=Int
+  const F_UNLCK ty=Int
   const F_GETOWN ty=Int
   const I_PUSH ty=Int
   const F_SETOWN ty=Int
@@ -5120,6 +5127,7 @@ module posix
   fn getpgid min=1 max=1 ret=Int params=["pid"] dynamic_keywords=false
   fn getsid min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn getgroups min=0 max=0 ret=List params=[] dynamic_keywords=false
+  fn listdrives min=0 max=0 ret=List params=[] dynamic_keywords=false
   fn getxattr min=2 max=3 ret=Bytes params=["path", "attribute", "follow_symlinks"] dynamic_keywords=false
   fn setxattr min=3 max=5 ret=None params=["path", "attribute", "value", "flags", "follow_symlinks"] dynamic_keywords=false
   fn listxattr min=0 max=2 ret=List params=["path", "follow_symlinks"] dynamic_keywords=false
@@ -5199,6 +5207,7 @@ module posixpath
   fn getatime min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn getctime min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn islink min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn isjunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn samefile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn expanduser min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn abspath min=1 max=1 ret=Str params=[] dynamic_keywords=false
@@ -5236,6 +5245,7 @@ module ntpath
   fn getatime min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn getctime min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn islink min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn isjunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn samefile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn expanduser min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn abspath min=1 max=1 ret=Str params=[] dynamic_keywords=false

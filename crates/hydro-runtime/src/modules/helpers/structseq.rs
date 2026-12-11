@@ -123,6 +123,26 @@ pub(crate) static INT_INFO_LAYOUT: StructSeqLayout = StructSeqLayout {
     extras: &[],
 };
 
+/// `sys.version_info`: the interpreter's five-field version tuple.
+pub(crate) static VERSION_INFO_LAYOUT: StructSeqLayout = StructSeqLayout {
+    name: "sys.version_info",
+    module: "sys",
+    type_name: "version_info",
+    sequence: &["major", "minor", "micro", "releaselevel", "serial"],
+    unnamed: 0,
+    extras: &[],
+};
+
+/// `sys.hydro_version_info`: the Hydro runtime's own version tuple.
+pub(crate) static HYDRO_VERSION_INFO_LAYOUT: StructSeqLayout = StructSeqLayout {
+    name: "sys.hydro_version_info",
+    module: "sys",
+    type_name: "hydro_version_info",
+    sequence: &["major", "minor", "micro", "releaselevel", "serial"],
+    unnamed: 0,
+    extras: &[],
+};
+
 /// Instance attribute holding a struct sequence's full value tuple (all
 /// fields, including the unnamed and extra ones).
 pub(crate) const STRUCTSEQ_VALUES: &str = "_hydro_structseq_values";
@@ -189,8 +209,16 @@ pub(crate) fn structseq_new(layout: &'static StructSeqLayout, values: Vec<i64>) 
     let instance = value::instance_new(class);
     let roots = heap::root_values(&[instance]);
     let tuple = value::tuple_new(values.clone());
-    let all_roots = heap::root_values(&[tuple]);
+    // A CPython struct sequence is a tuple subclass, so its sequence fields
+    // are also the instance's tuple view (`tuple()`, `len`, C-API consumers).
+    let sequence = if layout.n_sequence() == values.len() {
+        tuple
+    } else {
+        value::tuple_new(values[..layout.n_sequence()].to_vec())
+    };
+    let all_roots = heap::root_values(&[tuple, sequence]);
     value::instance_setattr(instance, STRUCTSEQ_VALUES.to_string(), tuple);
+    value::instance_set_container_payload(instance, sequence);
     for (index, name) in layout.named_slots() {
         value::instance_setattr(instance, name.to_string(), values[index]);
     }
@@ -321,8 +349,14 @@ pub(crate) fn structseq_init(layout: &'static StructSeqLayout, args: &[i64]) -> 
     }
     let roots = heap::root_values(&values);
     let tuple = value::tuple_new(values.clone());
-    let tuple_roots = heap::root_values(&[tuple, instance]);
+    let sequence = if layout.n_sequence() == values.len() {
+        tuple
+    } else {
+        value::tuple_new(values[..layout.n_sequence()].to_vec())
+    };
+    let tuple_roots = heap::root_values(&[tuple, sequence, instance]);
     value::instance_setattr(instance, STRUCTSEQ_VALUES.to_string(), tuple);
+    value::instance_set_container_payload(instance, sequence);
     for (index, name) in layout.named_slots() {
         value::instance_setattr(instance, name.to_string(), values[index]);
     }
@@ -336,9 +370,15 @@ pub(crate) fn structseq_init(layout: &'static StructSeqLayout, args: &[i64]) -> 
 pub(crate) fn structseq_layout_for(instance: i64) -> Option<&'static StructSeqLayout> {
     let class = value::instance_class_value(instance)?;
     let name = value::class_display_name(class)?;
-    [&STAT_RESULT_LAYOUT, &RUSAGE_LAYOUT, &INT_INFO_LAYOUT]
-        .into_iter()
-        .find(|layout| layout.type_name == name)
+    [
+        &STAT_RESULT_LAYOUT,
+        &RUSAGE_LAYOUT,
+        &INT_INFO_LAYOUT,
+        &VERSION_INFO_LAYOUT,
+        &HYDRO_VERSION_INFO_LAYOUT,
+    ]
+    .into_iter()
+    .find(|layout| layout.type_name == name)
 }
 
 /// Dispatches the native struct-sequence methods (`structseq.__len__`, ...).
