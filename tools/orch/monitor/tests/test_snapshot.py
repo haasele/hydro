@@ -192,3 +192,25 @@ class SnapshotTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ResolvedTaskAlertTests(unittest.TestCase):
+    """Merged or superseded tasks must not keep red banners alive."""
+
+    def test_merged_and_superseded_tasks_raise_no_alerts(self):
+        from monitor import sources
+
+        tasks = {
+            "results": [
+                {"id": "A", "status": "red", "stages": [{"stage": "build", "status": "fail"}]},
+                {"id": "B", "status": "rejected", "stages": []},
+                {"id": "C", "status": "red", "stages": []},
+                {"id": "D", "status": "red", "merged": True, "stages": []},
+            ],
+            "ledger": [
+                {"id": "A", "status": "merged"},
+                {"id": "B", "status": "superseded"},
+            ],
+        }
+        texts = [a["text"] for a in sources.build_alerts(tasks, [], {})]
+        self.assertEqual(texts, ["task C is red"])

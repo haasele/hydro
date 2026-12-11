@@ -1530,7 +1530,15 @@ def collect_system(repo: Path) -> dict:
 def build_alerts(tasks: dict, streams: list[dict], system: dict) -> list[dict]:
     """Return banner alerts for the current problems."""
     alerts: list[dict] = []
+    # Tasks that were merged or superseded are history, not problems: the
+    # ledger carries rows {"id": ..., "status": "merged"|"superseded"} for them.
+    resolved: set[str] = set()
+    for row in tasks.get("ledger", []) or []:
+        if isinstance(row, dict) and row.get("status") in ("merged", "superseded") and row.get("id"):
+            resolved.add(str(row["id"]))
     for task in tasks.get("results", []):
+        if task.get("merged") or str(task.get("id")) in resolved:
+            continue
         status = task.get("status")
         if status in ("red", "rejected", "error"):
             alerts.append({"level": "red", "text": f"task {task['id']} is {status}"})
