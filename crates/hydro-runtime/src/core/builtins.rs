@@ -7876,70 +7876,27 @@ fn map_strict_length_error(order: &str, index: usize) {
     );
 }
 
-/// `filter(function_or_none, iterable)`: materialises the elements for which
-/// the predicate is truthy (or the element itself when `None` is passed).
+/// `filter(function_or_none, iterable)`: a lazy iterator yielding the elements
+/// for which the predicate is truthy (or the element itself when `None` is
+/// passed). Like CPython, nothing is consumed and the predicate is not called
+/// until the iterator is advanced.
 pub(crate) fn filter(function: i64, iterable: i64) -> i64 {
-    let predicate = if function == NONE {
-        None
-    } else if value::as_function(function).is_some() {
-        Some(function)
-    } else {
+    if function != NONE && value::as_function(function).is_none() {
         return exc::raise_with_message(TYPE_ERROR, "filter() argument 1 must be callable or None");
-    };
-    // The predicate, iterator (with its target list) and result list are
-    // rooted for the whole loop: they only live in Rust locals, which the
-    // collector cannot see while the predicate runs, and precise mode
-    // disables the conservative stack scan entirely. The single `roots`
-    // marker releases the predicate plus every scoped root appended below it
-    // on all return paths.
+    }
+    // `iter_new` validates the iterable and may allocate, so the predicate is
+    // rooted across it; the resulting source is rooted until the filter pair
+    // owns it as a collector edge.
     let roots = crate::heap::root_values(&[function]);
-    let iterator = iter::iter_new(iterable);
+    let source = iter::iter_new(iterable);
     if exc::pending() {
         crate::heap::release_roots(roots);
         return NONE;
     }
-    crate::heap::push_scoped_root(iterator);
-    let result = value::list_new(Vec::new());
-    crate::heap::push_scoped_root(result);
-    loop {
-        let mut item = NONE;
-        let status = iter::iter_next(iterator, &mut item);
-        if exc::pending() {
-            crate::heap::release_roots(roots);
-            return NONE;
-        }
-        if status == 0 {
-            crate::heap::release_roots(roots);
-            return result;
-        }
-        // `item` is the predicate argument and the value pushed on `keep`; it
-        // must stay reachable across the predicate call and its truthiness
-        // test (`__bool__` can run user code).
-        let item_roots = crate::heap::root_values(&[item]);
-        let keep = match predicate {
-            None => value::truthy(item),
-            Some(function) => {
-                let verdict = call(function, 1, &item);
-                if exc::pending() {
-                    crate::heap::release_roots(item_roots);
-                    crate::heap::release_roots(roots);
-                    return NONE;
-                }
-                // `verdict` is only a Rust local while `truthy` may collect.
-                let verdict_roots = crate::heap::root_values(&[verdict]);
-                let keep = value::truthy(verdict);
-                crate::heap::release_roots(verdict_roots);
-                keep
-            }
-        };
-        if keep {
-            if let Some(mut items) = value::list_items_mut(result) {
-                items.push(item);
-                crate::heap::write_barrier_edge(result, item);
-            }
-        }
-        crate::heap::release_roots(item_roots);
-    }
+    crate::heap::push_scoped_root(source);
+    let result = value::iter_filter_new(function, source);
+    crate::heap::release_roots(roots);
+    result
 }
 
 // `all` and dict unpacking
@@ -10513,6 +10470,20 @@ mod tests {
             .collect()
     }
 
+    /// Drains a native iterator into its integer items.
+    fn drain_integers(iter: i64) -> Vec<i64> {
+        let mut out = Vec::new();
+        loop {
+            let mut item = NONE;
+            let status = crate::core::iter::iter_next(iter, &mut item);
+            assert!(!exc::pending(), "{}", pending_message());
+            if status == 0 {
+                return out;
+            }
+            out.push(value::as_integer(item).expect("integer element"));
+        }
+    }
+
     fn ranged(start: i64, stop: i64, step: i64) -> i64 {
         range_new(int(start), int(stop), int(step))
     }
@@ -11366,19 +11337,25 @@ mod tests {
         let mapped_roots = crate::heap::root_values(&[mapped]);
         assert_eq!(integers(mapped), vec![1, 2, 3, 4]);
 
-        // `filter(function, iterable)` roots the same loop locals.
+        // `filter(function, iterable)` is lazy: building it runs no predicate,
+        // and advancing it roots the same loop locals across callback
+        // collections.
         exc::init();
         let filtered = builtin_call(Builtin::Filter, &[callback, source]);
         assert!(!exc::pending(), "{}", pending_message());
+        assert!(
+            value::as_iter(filtered).is_some(),
+            "filter returns a lazy iterator"
+        );
         // `mapped` is still explicitly rooted here (`mapped_roots`), so the
         // baseline is one above the pre-map count.
         assert_eq!(crate::heap::scoped_root_count(), baseline + 1);
+        let filtered_roots = crate::heap::root_values(&[filtered]);
+        assert_eq!(drain_integers(filtered), vec![1, 2, 3, 4]);
         assert!(
             GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) >= baseline + 3,
-            "filter ran its predicate without rooting the iterator and result"
+            "filter ran its predicate without rooting the iterator and pair"
         );
-        let filtered_roots = crate::heap::root_values(&[filtered]);
-        assert_eq!(integers(filtered), vec![1, 2, 3, 4]);
 
         crate::heap::release_roots(filtered_roots);
         crate::heap::release_roots(mapped_roots);
@@ -12698,7 +12675,10 @@ mod tests {
         );
         exc::init();
 
-        // A callable without parameter names rejects the keywords.
+        // A callable without the named parameter reports the unknown keyword
+        // exactly like a direct call (`str(name=1)`): CPython's
+        // `functools.partial(str, name=1)()` message is
+        // "str() got an unexpected keyword argument 'name'".
         let native = value::builtin_function_new(Builtin::Str);
         let rejected = value::partial_new_with_keywords(
             native,
@@ -12706,7 +12686,10 @@ mod tests {
             vec![("name".to_string(), int(1))],
         );
         assert_eq!(call(rejected, 0, std::ptr::null()), NONE);
-        assert_eq!(pending_message(), "str() does not accept keyword arguments");
+        assert_eq!(
+            pending_message(),
+            "str() got an unexpected keyword argument 'name'"
+        );
         exc::init();
     }
 

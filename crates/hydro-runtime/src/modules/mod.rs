@@ -2233,11 +2233,21 @@ mod tests {
         assert_eq!(as_float(items[0]), 1.0);
         assert_eq!(as_float(items[2]), 3.0);
 
-        // Native function as a filter predicate (`operator.truth`).
+        // Native function as a filter predicate (`operator.truth`). `filter`
+        // is lazy, so drain its iterator.
         let truth = get("operator", "truth");
         let candidates = value::list_new(vec![int(0), int(2), NONE, string("x")]);
         let filtered = crate::builtins::filter(truth, candidates);
-        let items = value::as_list(filtered).expect("list");
+        let mut items = Vec::new();
+        let mut item = NONE;
+        loop {
+            let status = crate::core::iter::iter_next(filtered, &mut item);
+            assert!(!crate::exc::pending());
+            if status == 0 {
+                break;
+            }
+            items.push(item);
+        }
         assert_eq!(items.len(), 2);
     }
     #[test]

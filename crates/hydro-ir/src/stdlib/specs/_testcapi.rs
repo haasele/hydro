@@ -15,6 +15,10 @@ pub static _TESTCAPI: ModuleSpec = ModuleSpec {
         f("remove_mem_hooks", 0, 0, Type::None),
         f("set_nomemory", 1, 2, Type::None),
         f("run_in_subinterp", 1, 1, Type::Any),
+        // The methods of the `awaitType` class above: `__init__(self, obj)`
+        // stores one object and `__await__(self)` returns it.
+        f("awaitType.__init__", 2, 2, Type::None),
+        f("awaitType.__await__", 1, 1, Type::Any),
     ],
     constants: &[
         c("WITH_PYMALLOC", Type::Bool),

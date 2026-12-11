@@ -894,8 +894,9 @@ fn singledispatch_registers_annotated_functions() {
     let dispatcher = new_singledispatch(capture_function(1));
     let int_class = value::type_class(int(0));
 
-    // `@generic.register` (no class) reads the first annotation.
-    let annotated = capture_function(1);
+    // Distinct function values: `capture_function(1)` would return the same
+    // canonical object for every call, sharing its annotation slot.
+    let annotated = value::identity_function_new("annotated");
     let annotations = value::dict_new(vec![(value::str_alloc("arg".to_string()), int_class)]);
     assert!(write_attribute(annotated, "__annotations__", annotations));
     assert_eq!(register(dispatcher, annotated, NONE), annotated);
@@ -907,7 +908,7 @@ fn singledispatch_registers_annotated_functions() {
     assert_eq!(dispatch_method(dispatcher, int_class), annotated);
 
     // A string annotation is resolved through the builtin type names.
-    let text_implementation = capture_function(1);
+    let text_implementation = value::identity_function_new("text_implementation");
     let annotations = value::dict_new(vec![(
         value::str_alloc("value".to_string()),
         value::str_alloc("str".to_string()),
@@ -936,7 +937,7 @@ fn singledispatch_registers_annotated_functions() {
     exc::clear();
 
     // A bare `@register` on a function without annotations is a TypeError.
-    let plain = capture_function(1);
+    let plain = value::identity_function_new("plain");
     register(dispatcher, plain, NONE);
     assert!(exc::pending());
     assert!(
@@ -947,7 +948,7 @@ fn singledispatch_registers_annotated_functions() {
     exc::clear();
 
     // An annotation that is not a class is reported with its parameter.
-    let invalid = capture_function(1);
+    let invalid = value::identity_function_new("invalid");
     let annotations = value::dict_new(vec![(value::str_alloc("arg".to_string()), int(3))]);
     write_attribute(invalid, "__annotations__", annotations);
     register(dispatcher, invalid, NONE);

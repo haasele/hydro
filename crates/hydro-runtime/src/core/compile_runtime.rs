@@ -8397,14 +8397,7 @@ mod async_exec_tests {
         let _guard = crate::heap::heap_reset_test_guard();
         crate::exc::init();
         let globals_ns = exec_source(
-            "caught = None\n\
-             try:\n\
-                 1 / 0\n\
-             except Exception as error:\n\
-                 import sys\n\
-                 caught = sys.exc_info()[1] is error\n\
-             finally:\n\
-                 pass\n",
+            "caught = None\ntry:\n    1 / 0\nexcept Exception as error:\n    import sys\n    caught = sys.exc_info()[1] is error\nfinally:\n    pass\n",
         );
         assert!(!crate::exc::pending(), "exec(try/except) failed");
         let roots = crate::heap::root_values(&[globals_ns]);

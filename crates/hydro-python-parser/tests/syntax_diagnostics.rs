@@ -59,6 +59,27 @@ fn bytes_literals_do_not_concatenate_with_text() {
     Expr::parse("f'' 'x'", "<test>").expect("f-strings concatenate with text");
 }
 
+/// The mixed-literal error must consume the literal it rejects. Returning it
+/// before the token was scanned left the lexer at the same offset, so the
+/// iterator yielded the same error forever (`b'x'''` allocated without bound).
+#[test]
+fn mixed_literal_error_makes_progress() {
+    for source in ["b'x'''", "b'' 'x'''"] {
+        let message = error(source);
+        assert!(
+            message.contains("cannot mix bytes and nonbytes literals"),
+            "{source:?}: {message}"
+        );
+        let tokens =
+            hydro_python_parser::lexer::lex(source, hydro_python_parser::Mode::Module).count();
+        assert!(tokens < 16, "{source:?} lexed into {tokens} tokens");
+    }
+    // A malformed second literal keeps its own tokenizer diagnostic instead of
+    // the mixed-literal error: the scan runs before the mix is reported.
+    assert!(error("b'' 'abc").contains("unterminated string literal"));
+    assert!(!error("b'x' '''").contains("cannot mix bytes and nonbytes literals"));
+}
+
 /// PEP 696 type-parameter defaults are cut out of the token stream; the
 /// parameter list must parse even when the default contains brackets or a
 /// comprehension (test_coroutines' async-comprehension scope cases).

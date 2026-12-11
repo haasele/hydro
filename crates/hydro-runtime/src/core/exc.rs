@@ -1793,20 +1793,18 @@ pub(crate) fn frame_setattr(frame: i64, name: &str, new_value: i64) -> Option<i6
         // code object carries no end line, so a line past the block cannot be
         // rejected here.
         "f_lineno" => {
-            let local = *state
-                .data
-                .trace
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if local == NONE {
+            // CPython validates the value type before consulting the trace
+            // state, and only a trace function that is currently running may
+            // move the line; an attached `f_trace` value alone is not enough.
+            let Some(line) = value::as_integer(new_value) else {
+                return Some(raise_with_message(VALUE_ERROR, "lineno must be an integer"));
+            };
+            if !crate::core::trace::hook_active() {
                 return Some(raise_with_message(
                     VALUE_ERROR,
                     "f_lineno can only be set in a trace function",
                 ));
             }
-            let Some(line) = value::as_integer(new_value) else {
-                return Some(raise_with_message(VALUE_ERROR, "lineno must be an integer"));
-            };
             if line < 1 {
                 return Some(raise_with_message(
                     VALUE_ERROR,
@@ -7275,8 +7273,9 @@ mod tests {
         assert_eq!(pending_tag(), VALUE_ERROR as i64);
         clear();
 
-        // Once a trace callback is attached to the frame the assignment moves
-        // the reported line, which is the line the next trace event observes.
+        // Once a trace callback is running the assignment moves the reported
+        // line, which is the line the next trace event observes.
+        let _hook = crate::core::trace::test_hook_guard();
         let state = value::as_frame(frame).expect("frame object");
         *state
             .data

@@ -3054,6 +3054,15 @@ mod tests {
         NONE
     }
 
+    /// Simulates generated code, which publishes an activation frame before
+    /// its body runs and leaves it when the body returns.
+    extern "C" fn yields_once_in_frame(_argv: *const i64) -> i64 {
+        crate::abi::hydro_frame_enter(b"gen".as_ptr(), 3);
+        yield_value(value::encode_int(1).expect("representable"));
+        crate::abi::hydro_frame_leave();
+        NONE
+    }
+
     /// Simulates a body that does not catch the exception injected at its
     /// suspension point.
     extern "C" fn leaves_exception_pending(_argv: *const i64) -> i64 {
@@ -3812,7 +3821,7 @@ mod tests {
     fn close_releases_finished_arguments_and_frame() {
         exc::init();
         let generator = value::fiber_generator_new(
-            yields_once as *const () as usize,
+            yields_once_in_frame as *const () as usize,
             "gen".to_string(),
             vec![int(42)],
         )

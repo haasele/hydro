@@ -828,14 +828,6 @@ where
                 && !previous.is_any_tstring()
                 && previous.is_any_bytes() != kind.is_any_bytes()
         });
-        if mixed {
-            return Err(LexicalError {
-                error: LexicalErrorType::OtherError(
-                    "cannot mix bytes and nonbytes literals".to_owned(),
-                ),
-                location: start_pos,
-            });
-        }
         for _ in 0..u32::from(kind.prefix_len()) {
             self.next_char();
         }
@@ -916,6 +908,18 @@ where
             }
         }
         let end_pos = self.get_pos();
+        // Report the mix only after the literal has been scanned: a malformed
+        // literal's own diagnostics take precedence (CPython reports the
+        // unterminated string for `b'' 'abc`), and returning here without
+        // consuming input would make the iterator yield this error forever.
+        if mixed {
+            return Err(LexicalError {
+                error: LexicalErrorType::OtherError(
+                    "cannot mix bytes and nonbytes literals".to_owned(),
+                ),
+                location: start_pos,
+            });
+        }
         let tok = Tok::String {
             value: string_content,
             kind,

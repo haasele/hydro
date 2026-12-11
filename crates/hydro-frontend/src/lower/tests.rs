@@ -3613,10 +3613,12 @@ fn fstring_lowers_to_left_associative_str_concatenation() {
         panic!("expected nested concatenation, got {:?}", lhs.kind);
     };
     assert!(matches!(&inner_lhs.kind, HExprKind::Const(Const::Str(s)) if s == "a"));
+    // An interpolation is `format(value, "", 0)`; a type overriding
+    // `__format__` must be honoured even for an empty spec.
     assert!(matches!(
         &inner_rhs.kind,
         HExprKind::Call {
-            callee: Callee::Builtin(Builtin::Str),
+            callee: Callee::Builtin(Builtin::Format),
             ..
         }
     ));
@@ -7063,18 +7065,69 @@ fn find_stmt<'a>(stmts: &'a [HStmt], pred: &dyn Fn(&HStmt) -> bool) -> Option<&'
     None
 }
 
-/// Dictionary keys of an `HExprKind::Dict` literal.
-fn dict_keys(expr: &HExpr) -> Vec<&str> {
-    let HExprKind::Dict(pairs) = &expr.kind else {
-        panic!("expected a dict literal, got {:?}", expr.kind);
-    };
-    pairs
-        .iter()
-        .map(|(key, _)| match &key.kind {
-            HExprKind::Const(Const::Str(name)) => name.as_str(),
-            other => panic!("expected a string key, got {other:?}"),
-        })
-        .collect()
+/// Entries of a `def`/`class` `__annotations__` mapping in source order.
+///
+/// Without `from __future__ import annotations`, the mapping is a hidden
+/// dictionary filled by guarded `SetSubscript` statements (PEP 649 defers an
+/// annotation failure), so the values are recovered from the `try` bodies;
+/// the handler stores the annotation's source text under the same key.
+fn annotation_entries(stmts: &[HStmt]) -> Vec<(&str, &HExpr)> {
+    fn walk<'a>(stmts: &'a [HStmt], out: &mut Vec<(&'a str, &'a HExpr)>) {
+        for stmt in stmts {
+            match &stmt.kind {
+                HStmtKind::SetSubscript { index, value, .. } => {
+                    if let HExprKind::Const(Const::Str(name)) = &index.kind {
+                        out.push((name.as_str(), value));
+                    }
+                }
+                HStmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                }
+                | HStmtKind::While {
+                    body: then_body,
+                    else_body,
+                    ..
+                }
+                | HStmtKind::ForRange {
+                    body: then_body,
+                    else_body,
+                    ..
+                }
+                | HStmtKind::ForEach {
+                    body: then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body, out);
+                    walk(else_body, out);
+                }
+                HStmtKind::Try {
+                    body,
+                    else_body,
+                    finally_body,
+                    ..
+                }
+                | HStmtKind::TryStar {
+                    body,
+                    else_body,
+                    finally_body,
+                    ..
+                } => {
+                    // Only the guarded `try` body holds the successful value;
+                    // the handler stores the source-text fallback.
+                    walk(body, out);
+                    walk(else_body, out);
+                    walk(finally_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    walk(stmts, &mut entries);
+    entries
 }
 
 #[test]
@@ -7221,7 +7274,25 @@ def f(x: int, *args: str, **kwargs: float) -> bool:
     let HStmtKind::SetAttr { value, .. } = &attach.kind else {
         unreachable!()
     };
-    assert_eq!(dict_keys(value), ["x", "args", "kwargs", "return"]);
+    let HExprKind::Local(hidden) = &value.kind else {
+        panic!("expected the hidden annotations dict, got {:?}", value.kind);
+    };
+    let setup = find_stmt(&hir.functions[0].body, &|stmt| {
+        matches!(
+            &stmt.kind,
+            HStmtKind::Assign { target, value }
+                if target == hidden && matches!(value.kind, HExprKind::Dict(_))
+        )
+    })
+    .expect("the hidden annotations dict must be created");
+    assert!(matches!(setup.kind, HStmtKind::Assign { .. }));
+    assert_eq!(
+        annotation_entries(&hir.functions[0].body)
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>(),
+        ["x", "args", "kwargs", "return"]
+    );
 }
 
 #[test]
@@ -7244,15 +7315,14 @@ fn starred_annotation_unpacks_one_element() {
     let HStmtKind::SetAttr { value, .. } = &attach.kind else {
         unreachable!()
     };
-    let HExprKind::Dict(pairs) = &value.kind else {
-        panic!("expected an annotations dict, got {:?}", value.kind);
-    };
-    let args = pairs
-        .iter()
-        .find_map(|(key, value)| {
-            matches!(&key.kind, HExprKind::Const(Const::Str(name)) if name == "args")
-                .then_some(value)
-        })
+    assert!(
+        matches!(&value.kind, HExprKind::Local(_)),
+        "the mapping is a hidden local, got {:?}",
+        value.kind
+    );
+    let args = annotation_entries(&hir.functions[0].body)
+        .into_iter()
+        .find_map(|(name, value)| (name == "args").then_some(value))
         .expect("args annotation");
     let HExprKind::Call {
         callee: Callee::Builtin(Builtin::Next),
@@ -7288,7 +7358,18 @@ def outer():
     let HStmtKind::SetAttr { value, .. } = &attach.kind else {
         unreachable!()
     };
-    assert_eq!(dict_keys(value), ["value", "return"]);
+    assert!(
+        matches!(&value.kind, HExprKind::Local(_)),
+        "the mapping is a hidden local, got {:?}",
+        value.kind
+    );
+    assert_eq!(
+        annotation_entries(&outer.body)
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>(),
+        ["value", "return"]
+    );
 }
 
 #[test]
@@ -9782,8 +9863,15 @@ fn nested_function_in_a_loop_captures_the_current_iteration_value() {
     assert_eq!(*target, get_local);
     assert_eq!(captures, &vec![i_local]);
     assert_eq!(hir.functions[*fid as usize].capture_count, 1);
-    // The body reads the shared cell, not the value from creation time.
-    let HStmtKind::Return(Some(value)) = &hir.functions[*fid as usize].body[0].kind else {
+    // The body reads the shared cell, not the value from creation time; the
+    // unbound guard comes first because the cell starts at the sentinel.
+    let get = &hir.functions[*fid as usize];
+    assert!(
+        matches!(&get.body[0].kind, HStmtKind::If { .. }),
+        "expected the unbound guard: {:?}",
+        get.body
+    );
+    let HStmtKind::Return(Some(value)) = &get.body[1].kind else {
         panic!("expected the closure return");
     };
     assert!(
@@ -9821,9 +9909,18 @@ def outer(n):
         .expect("nested function local current") as LocalId;
 
     // The entry cell exists before the definition, so the closure captures
-    // the cell (not its current, unbound value).
+    // the cell (not its current value). It is seeded with the unbound
+    // sentinel so a read before the loop raises `UnboundLocalError`.
     assert!(
-        matches!(&outer.body[0].kind, HStmtKind::CellInit { target, value } if *target == i_local && value.is_none()),
+        matches!(
+            &outer.body[0].kind,
+            HStmtKind::CellInit { target, value: Some(value) }
+                if *target == i_local
+                    && matches!(
+                        &value.kind,
+                        HExprKind::GlobalGet { name, .. } if name == UNBOUND_SENTINEL
+                    )
+        ),
         "expected the entry cell for i, got {:?}",
         outer.body[0].kind
     );
@@ -9858,7 +9955,13 @@ def outer(n):
         body[0].kind
     );
 
-    let HStmtKind::Return(Some(value)) = &hir.functions[*fid as usize].body[0].kind else {
+    let current = &hir.functions[*fid as usize];
+    assert!(
+        matches!(&current.body[0].kind, HStmtKind::If { .. }),
+        "expected the unbound guard: {:?}",
+        current.body
+    );
+    let HStmtKind::Return(Some(value)) = &current.body[1].kind else {
         panic!("expected the closure return");
     };
     assert!(
@@ -10146,8 +10249,11 @@ def make(n):
     let fact = &hir.functions[*fid as usize];
     assert_eq!(fact.capture_count, 1);
     assert_eq!(fact.params[0].name, "fact");
-    let HStmtKind::Return(Some(value)) = &fact.body[1].kind else {
-        panic!("expected the recursive return, got {:?}", fact.body[1].kind);
+    // The base-case `if`, the unbound guard for the recursive name, then the
+    // recursive return.
+    assert!(matches!(&fact.body[1].kind, HStmtKind::If { .. }));
+    let HStmtKind::Return(Some(value)) = &fact.body[2].kind else {
+        panic!("expected the recursive return, got {:?}", fact.body[2].kind);
     };
     let HExprKind::Bin { rhs, .. } = &value.kind else {
         panic!("expected the recursive product, got {:?}", value.kind);
@@ -10239,15 +10345,32 @@ def outer(n):
     let even_local = local("even");
     let odd_local = local("odd");
 
-    // Both bindings are cells created at entry, so each closure captures the
-    // sibling's cell before either `def` ran.
+    // Both bindings are cells created at entry (seeded with the unbound
+    // sentinel), so each closure captures the sibling's cell before either
+    // `def` ran.
     assert!(
-        matches!(&outer.body[0].kind, HStmtKind::CellInit { target, value } if *target == even_local && value.is_none()),
+        matches!(
+            &outer.body[0].kind,
+            HStmtKind::CellInit { target, value: Some(value) }
+                if *target == even_local
+                    && matches!(
+                        &value.kind,
+                        HExprKind::GlobalGet { name, .. } if name == UNBOUND_SENTINEL
+                    )
+        ),
         "expected the entry cell for even, got {:?}",
         outer.body[0].kind
     );
     assert!(
-        matches!(&outer.body[1].kind, HStmtKind::CellInit { target, value } if *target == odd_local && value.is_none()),
+        matches!(
+            &outer.body[1].kind,
+            HStmtKind::CellInit { target, value: Some(value) }
+                if *target == odd_local
+                    && matches!(
+                        &value.kind,
+                        HExprKind::GlobalGet { name, .. } if name == UNBOUND_SENTINEL
+                    )
+        ),
         "expected the entry cell for odd, got {:?}",
         outer.body[1].kind
     );
@@ -10275,8 +10398,9 @@ def outer(n):
     assert_eq!(odd.capture_count, 1);
     assert_eq!(odd.params[0].name, "even");
 
-    let HStmtKind::Return(Some(value)) = &even.body[1].kind else {
-        panic!("expected the sibling call, got {:?}", even.body[1].kind);
+    assert!(matches!(&even.body[1].kind, HStmtKind::If { .. }));
+    let HStmtKind::Return(Some(value)) = &even.body[2].kind else {
+        panic!("expected the sibling call, got {:?}", even.body[2].kind);
     };
     assert_call_through_cell(value, even.params[0].local, "sibling call");
 }
@@ -10310,14 +10434,31 @@ def outer(step):
     let add_local = local("add");
 
     // `count` and the recursive name `add` are cells; `step` is read-only and
-    // keeps by-value capture, exactly like a closure without recursion.
+    // keeps by-value capture, exactly like a closure without recursion. Both
+    // cells are created at entry and start at the unbound sentinel.
     assert!(
-        matches!(&outer.body[0].kind, HStmtKind::CellInit { target, value } if *target == count_local && value.is_none()),
+        matches!(
+            &outer.body[0].kind,
+            HStmtKind::CellInit { target, value: Some(value) }
+                if *target == count_local
+                    && matches!(
+                        &value.kind,
+                        HExprKind::GlobalGet { name, .. } if name == UNBOUND_SENTINEL
+                    )
+        ),
         "expected the entry cell for count, got {:?}",
         outer.body[0].kind
     );
     assert!(
-        matches!(&outer.body[1].kind, HStmtKind::CellInit { target, value } if *target == add_local && value.is_none()),
+        matches!(
+            &outer.body[1].kind,
+            HStmtKind::CellInit { target, value: Some(value) }
+                if *target == add_local
+                    && matches!(
+                        &value.kind,
+                        HExprKind::GlobalGet { name, .. } if name == UNBOUND_SENTINEL
+                    )
+        ),
         "expected the entry cell for add, got {:?}",
         outer.body[1].kind
     );
@@ -10341,13 +10482,15 @@ def outer(step):
     assert_eq!(names, vec!["count", "step", "add", "n"]);
     let capture_names: Vec<&str> = names[..add.capture_count].to_vec();
     assert_eq!(capture_names, vec!["count", "step", "add"]);
-    assert!(matches!(&add.body[0].kind, HStmtKind::CellAssign { .. }));
+    assert!(matches!(&add.body[0].kind, HStmtKind::If { .. }));
+    assert!(matches!(&add.body[1].kind, HStmtKind::CellAssign { .. }));
 
-    let HStmtKind::If { then_body, .. } = &add.body[1].kind else {
-        panic!("expected the base-case branch, got {:?}", add.body[1].kind);
+    let HStmtKind::If { then_body, .. } = &add.body[2].kind else {
+        panic!("expected the base-case branch, got {:?}", add.body[2].kind);
     };
-    let HStmtKind::Return(Some(value)) = &then_body[0].kind else {
-        panic!("expected the base-case return, got {:?}", then_body[0].kind);
+    assert!(matches!(&then_body[0].kind, HStmtKind::If { .. }));
+    let HStmtKind::Return(Some(value)) = &then_body[1].kind else {
+        panic!("expected the base-case return, got {:?}", then_body[1].kind);
     };
     let HExprKind::Bin { lhs, rhs, .. } = &value.kind else {
         panic!("expected the base-case sum, got {:?}", value.kind);
@@ -19553,8 +19696,9 @@ fn generic_function_publishes_type_params_and_scopes_annotations() {
     assert!(diags.is_empty(), "{diags:?}");
 
     let body = &hir.functions[0].body;
-    // Setup parameter, mirrored binding, then the two signature extras.
-    assert_eq!(body.len(), 4, "{body:?}");
+    // Type-parameter setup, the hidden annotations dict, one guarded entry per
+    // annotation, the mirrored function binding and the two signature extras.
+    assert_eq!(body.len(), 7, "{body:?}");
 
     // The runtime `TypeVar` value is created in a hidden local.
     let HStmtKind::Assign { value, .. } = &body[0].kind else {
@@ -19564,32 +19708,52 @@ fn generic_function_publishes_type_params_and_scopes_annotations() {
     assert_eq!((module, function), ("typing", "TypeVar"));
     assert!(matches!(&args[0].kind, HExprKind::Const(Const::Str(name)) if name == "T"));
 
+    // The annotations mapping is a hidden dictionary (PEP 649: an annotation
+    // that fails to evaluate stores its source text instead of aborting).
+    let HStmtKind::Assign {
+        target: annotations,
+        value,
+        ..
+    } = &body[1].kind
+    else {
+        panic!("expected the annotations dict setup: {body:?}");
+    };
+    assert!(
+        matches!(&value.kind, HExprKind::Dict(entries) if entries.is_empty()),
+        "the annotations dict starts empty: {value:?}"
+    );
+
     // The module-level function is mirrored so the object exists at runtime
     // (a generic definition is mirrored even in an entry unit).
-    let HStmtKind::GlobalSet { name, .. } = &body[1].kind else {
+    let HStmtKind::GlobalSet { name, .. } = &body[4].kind else {
         panic!("expected the mirrored function binding: {body:?}");
     };
     assert_eq!(name, "f");
 
     // Both annotations read the parameter local: the annotation scope sees
     // `T` exactly like CPython's.
-    let HStmtKind::SetAttr { name, value, .. } = &body[2].kind else {
-        panic!("expected the `__annotations__` attribute: {body:?}");
-    };
-    assert_eq!(name, "__annotations__");
-    let HExprKind::Dict(entries) = &value.kind else {
-        panic!("`__annotations__` must be a dict: {value:?}");
-    };
+    let entries = annotation_entries(body);
     assert_eq!(entries.len(), 2, "{entries:?}");
-    let hidden = hidden_local_name(&hir, &entries[0].1).expect("the annotation reads the local");
+    let hidden = hidden_local_name(&hir, entries[0].1).expect("the annotation reads the local");
     assert!(
         hidden.starts_with("$typeparam"),
         "unexpected local name: {hidden}"
     );
-    assert_eq!(hidden_local_name(&hir, &entries[1].1), Some(hidden));
+    assert_eq!(hidden_local_name(&hir, entries[1].1), Some(hidden));
+
+    // The finished dictionary is published on the function object.
+    let HStmtKind::SetAttr { name, value, .. } = &body[5].kind else {
+        panic!("expected the `__annotations__` attribute: {body:?}");
+    };
+    assert_eq!(name, "__annotations__");
+    assert!(
+        matches!(&value.kind, HExprKind::Local(local) if local == annotations),
+        "expected the hidden annotations dict, got {:?}",
+        value.kind
+    );
 
     // The parameter tuple is published on the function object.
-    let HStmtKind::SetAttr { name, value, .. } = &body[3].kind else {
+    let HStmtKind::SetAttr { name, value, .. } = &body[6].kind else {
         panic!("expected the `__type_params__` attribute: {body:?}");
     };
     assert_eq!(name, "__type_params__");

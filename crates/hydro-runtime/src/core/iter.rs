@@ -199,7 +199,7 @@ pub(crate) fn iter_of(obj: i64) -> i64 {
 /// return `None`.
 pub(crate) fn length_hint(iter: i64) -> Option<usize> {
     let state = value::as_iter(iter)?;
-    if state.from_callable {
+    if state.from_callable || state.from_filter {
         return None;
     }
     let target = state.target;
@@ -455,8 +455,13 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
             };
         }
     }
-    let (target, from_callable, exhausted) = match value::as_iter(iter) {
-        Some(state) => (state.target, state.from_callable, state.exhausted),
+    let (target, from_callable, from_filter, exhausted) = match value::as_iter(iter) {
+        Some(state) => (
+            state.target,
+            state.from_callable,
+            state.from_filter,
+            state.exhausted,
+        ),
         None => {
             exc::raise_with_message(
                 TYPE_ERROR,
@@ -467,6 +472,9 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     };
     if from_callable {
         return callable_next(iter, target, exhausted, out);
+    }
+    if from_filter {
+        return filter_next(iter, target, out);
     }
     // A generator target runs user code on resume, so no iterator borrow is
     // held across the switch.
@@ -659,6 +667,57 @@ fn callable_next(iter: i64, pair: i64, exhausted: bool, out: *mut i64) -> i64 {
     // SAFETY: the caller supplied a writable `i64` slot (checked above).
     unsafe { *out = result };
     1
+}
+
+/// Steps a lazy `filter` iterator: advances the source until the predicate is
+/// truthy, then yields that item. The predicate call and the source step run
+/// with the iterator, its `(predicate, source)` pair and the candidate item
+/// rooted, because both may allocate or collect user objects.
+fn filter_next(iter: i64, pair: i64, out: *mut i64) -> i64 {
+    let Some(items) = value::as_tuple(pair) else {
+        exc::raise_with_message(TYPE_ERROR, "'filter' object is not an iterator");
+        return 0;
+    };
+    let (Some(&predicate), Some(&source)) = (items.first(), items.get(1)) else {
+        exc::raise_with_message(TYPE_ERROR, "'filter' object is not an iterator");
+        return 0;
+    };
+    loop {
+        let roots = crate::heap::root_values(&[iter, pair, predicate, source]);
+        let mut item = value::NONE;
+        let status = iter_next(source, &mut item);
+        if exc::pending() {
+            crate::heap::release_roots(roots);
+            return 0;
+        }
+        if status == 0 {
+            crate::heap::release_roots(roots);
+            return 0;
+        }
+        let item_roots = crate::heap::root_values(&[item]);
+        let keep = if predicate == value::NONE {
+            value::truthy(item)
+        } else {
+            let verdict = crate::core::builtins::call(predicate, 1, &item);
+            if exc::pending() {
+                crate::heap::release_roots(item_roots);
+                crate::heap::release_roots(roots);
+                return 0;
+            }
+            let verdict_roots = crate::heap::root_values(&[verdict]);
+            let keep = value::truthy(verdict);
+            crate::heap::release_roots(verdict_roots);
+            keep
+        };
+        crate::heap::release_roots(item_roots);
+        crate::heap::release_roots(roots);
+        if keep {
+            // SAFETY: the caller supplied a writable `i64` slot (checked by
+            // `iter_next`).
+            unsafe { *out = item };
+            return 1;
+        }
+    }
 }
 
 /// Resumes a generator object for `for` loops. The yielded value becomes the

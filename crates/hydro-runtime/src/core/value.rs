@@ -235,12 +235,16 @@ pub(crate) struct HydroObj {
 /// next position to yield; it belongs to one `for` loop. A callable iterator
 /// (`iter(callable, sentinel)`) instead stores the `(callable, sentinel)`
 /// tuple in `target`, so the collector reaches both values through the normal
-/// iterator edge, and sets `from_callable`.
+/// iterator edge, and sets `from_callable`. A lazy `filter(predicate,
+/// iterable)` iterator stores `(predicate, source)` in `target` and sets
+/// `from_filter`; the source is itself an iterator.
 pub(crate) struct IterState {
     pub(crate) target: i64,
     pub(crate) index: usize,
     /// True for `iter(callable, sentinel)`.
     pub(crate) from_callable: bool,
+    /// True for the lazy iterator returned by `filter`.
+    pub(crate) from_filter: bool,
     /// Set once a callable iterator produced the sentinel; later `next` calls
     /// report exhaustion without invoking the callable again.
     pub(crate) exhausted: bool,
@@ -8034,9 +8038,31 @@ fn restore_method_kinds(class: i64, methods: &[(String, i64, MethodKind)]) {
 /// `AttributeError` raised *inside* the hook, which is not mistaken for a
 /// missing hook.
 fn call_set_name(owner: i64, value: i64, name: &str) {
+    // CPython probes the hook with `_PyObject_LookupSpecial`, which consults
+    // the type only and never raises for a missing name. Deciding the type
+    // first keeps an ordinary value from generating (and tracing) a transient
+    // `AttributeError`; probing a class creation with a trace hook installed
+    // would otherwise recurse through traceback materialisation. Opaque
+    // extension objects keep the raising probe because their type is only
+    // known to the extension.
+    let hook_possible = if let Some(instance) = as_instance(value) {
+        Some(class_lookup(instance.class, "__set_name__").is_some())
+    } else if let Some(exception) = as_exc_instance(value) {
+        Some(class_lookup(exception.class, "__set_name__").is_some())
+    } else if as_class(value).is_some() {
+        let metaclass = class_metaclass(value);
+        Some(metaclass != NONE && class_lookup(metaclass, "__set_name__").is_some())
+    } else if as_ext_object(value).is_some() {
+        None
+    } else {
+        Some(false)
+    };
+    if hook_possible == Some(false) {
+        return;
+    }
     // Probe the hook through the regular lookup first. Every value that owns
-    // one answers it; an ordinary class attribute (`1`, a string, a plain
-    // function) reports `AttributeError`, which only the probe swallows.
+    // one answers it; a name the type provides but that is not reachable on
+    // this value reports `AttributeError`, which only the probe swallows.
     let has_hook = crate::core::methods::hasattr(value, b"__set_name__".as_ptr(), 12);
     if crate::exc::pending() {
         // A non-`AttributeError` failure during the lookup propagates and
@@ -8520,6 +8546,7 @@ pub(crate) fn iter_new(target: i64) -> i64 {
             target,
             index: 0,
             from_callable: false,
+            from_filter: false,
             exhausted: false,
         })),
     )
@@ -8538,10 +8565,36 @@ pub(crate) fn iter_callable_new(callable: i64, sentinel: i64) -> i64 {
             target: pair,
             index: 0,
             from_callable: true,
+            from_filter: false,
             exhausted: false,
         })),
     );
     crate::gc::heap::release_roots(roots);
+    result
+}
+
+/// Creates the lazy iterator returned by `filter(predicate, iterable)`.
+///
+/// `source` is already an iterator. Storing `(predicate, source)` in the
+/// iterator's target makes both values collector edges, so a long filter chain
+/// keeps every predicate and source alive until the chain is unreachable,
+/// exactly like CPython's filter object.
+pub(crate) fn iter_filter_new(predicate: i64, source: i64) -> i64 {
+    let inputs = crate::gc::heap::root_values(&[predicate, source]);
+    let pair = tuple_new(vec![predicate, source]);
+    let roots = crate::gc::heap::root_values(&[pair]);
+    let result = alloc(
+        KIND_ITER,
+        ObjData::Iter(Box::new(IterState {
+            target: pair,
+            index: 0,
+            from_callable: false,
+            from_filter: true,
+            exhausted: false,
+        })),
+    );
+    crate::gc::heap::release_roots(roots);
+    crate::gc::heap::release_roots(inputs);
     result
 }
 

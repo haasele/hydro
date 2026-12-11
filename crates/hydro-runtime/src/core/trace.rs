@@ -77,6 +77,22 @@ fn in_hook() -> bool {
     HOOK_DEPTH.with(Cell::get) != 0
 }
 
+/// Whether a trace or profile callback is running on this thread.
+///
+/// CPython's `frame.f_lineno` setter accepts a new line only from inside a
+/// trace function; merely attaching `f_trace` (or any other value) is not
+/// enough, which is why the frame's `f_trace` slot cannot stand in for this.
+pub(crate) fn hook_active() -> bool {
+    in_hook()
+}
+
+/// Enters the hook state for a unit test that needs to model code running
+/// inside a trace function.
+#[cfg(test)]
+pub(crate) fn test_hook_guard() -> impl Drop {
+    HookGuard::enter()
+}
+
 /// Keeps event dispatch from re-entering the hook that is running.
 struct HookGuard;
 
@@ -282,7 +298,13 @@ pub(crate) fn origin_tuple(origin: &[OriginFrame]) -> i64 {
 /// Runs one callback with the current pending exception parked, then restores
 /// it. A callback may raise; its exception replaces the parked one, exactly
 /// like a trace function failing while a frame unwinds.
-fn invoke(callback: i64, frame: i64, event: &[u8], argument: i64) -> i64 {
+///
+/// CPython's `trace_trampoline`/`profile_trampoline` uninstall the hook when
+/// the callback raises (`_PyEval_SetTrace/Profile(NULL)`; the trace trampoline
+/// also clears the frame's `f_trace`). The raising exception still propagates,
+/// but no later event is delivered to the same or any other frame.
+fn invoke(slot: Slot, callback: i64, data: &Arc<FrameData>, event: &[u8], argument: i64) -> i64 {
+    let frame = exc::frame_object(data.clone());
     let event = value::str_from_bytes(event);
     let start = crate::heap::root_values(&[callback, frame, event, argument]);
     // The callback runs with its own exception state. Keep the caller's
@@ -295,6 +317,15 @@ fn invoke(callback: i64, frame: i64, event: &[u8], argument: i64) -> i64 {
     drop(_guard);
     let raised = exc::take_pending_value();
     if raised != NONE {
+        // Only the slot that raised is uninstalled; a trace callback that
+        // fails also drops this frame's local trace function.
+        if matches!(slot, Slot::Trace) {
+            *data
+                .trace
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = NONE;
+        }
+        install(slot, NONE);
         exc::restore_pending_value(raised);
     } else {
         exc::restore_pending_value(saved);
@@ -323,16 +354,15 @@ pub(crate) fn call_event_for(data: Option<Arc<FrameData>>) {
     let Some(data) = data else {
         return;
     };
-    let frame = exc::frame_object(data.clone());
     let in_flight = exc::pending_value();
     if profile != NONE {
-        let _ = invoke(profile, frame, b"call", NONE);
+        let _ = invoke(Slot::Profile, profile, &data, b"call", NONE);
         if exc::pending_value() != in_flight {
             return;
         }
     }
     if trace != NONE {
-        let local = invoke(trace, frame, b"call", NONE);
+        let local = invoke(Slot::Trace, trace, &data, b"call", NONE);
         if exc::pending_value() != in_flight {
             // A raising trace function's exception must not be reported back
             // to the same frame while it unwinds.
@@ -379,9 +409,8 @@ pub(crate) fn line_event() {
     if local == NONE {
         return;
     }
-    let frame = exc::frame_object(data.clone());
     let in_flight = exc::pending_value();
-    let next = invoke(local, frame, b"line", NONE);
+    let next = invoke(Slot::Trace, local, &data, b"line", NONE);
     if exc::pending_value() != in_flight {
         mark_exception(&data, exc::pending_value());
         return;
@@ -412,7 +441,6 @@ pub(crate) fn return_event(argument: i64) {
     let Some(data) = exc::top_frame() else {
         return;
     };
-    let frame = exc::frame_object(data.clone());
     let _forget = ForgetException(&data);
     let mut local = *data
         .trace
@@ -434,7 +462,7 @@ pub(crate) fn return_event(argument: i64) {
         return;
     }
     if profile != NONE {
-        let _ = invoke(profile, frame, b"return", argument);
+        let _ = invoke(Slot::Profile, profile, &data, b"return", argument);
         if exc::pending_value() != in_flight {
             return;
         }
@@ -442,7 +470,7 @@ pub(crate) fn return_event(argument: i64) {
     // The local trace function reports its own frame's return, never the
     // global one; a frame that disabled tracing gets no event.
     if trace != NONE && local != NONE {
-        let _ = invoke(local, frame, b"return", argument);
+        let _ = invoke(Slot::Trace, local, &data, b"return", argument);
     }
 }
 
@@ -544,8 +572,7 @@ fn deliver_exception(data: &Arc<FrameData>, local: i64, exception: i64) -> i64 {
     crate::heap::push_scoped_root(traceback);
     let argument = value::tuple_new(vec![type_, exception, traceback]);
     crate::heap::push_scoped_root(argument);
-    let frame = exc::frame_object(data.clone());
-    let next = invoke(local, frame, b"exception", argument);
+    let next = invoke(Slot::Trace, local, data, b"exception", argument);
     crate::heap::release_roots(start);
     next
 }
@@ -650,9 +677,8 @@ fn profile_c_event(event: &[u8], callable: i64) {
     let Some(data) = exc::top_frame() else {
         return;
     };
-    let frame = exc::frame_object(data);
     // CPython's argument for every `c_*` event is the C callable itself.
-    let _ = invoke(profile, frame, event, callable);
+    let _ = invoke(Slot::Profile, profile, &data, event, callable);
 }
 
 #[cfg(test)]

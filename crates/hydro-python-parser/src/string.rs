@@ -181,21 +181,27 @@ fn fstring_expression_error(
             };
         }
     }
-    if let ParseErrorType::Lexical(LexicalErrorType::OtherError(message)) = &error.error {
-        // Tokenizer diagnostics for the replacement field (invalid numeric
-        // literals, invalid characters, null bytes) are reported verbatim;
-        // they replace the generic f-string message like in CPython.
-        return LexicalError {
-            error: LexicalErrorType::OtherError(message.clone()),
-            location,
-        };
-    }
     if is_lone_starred_expression(expression) {
-        // This message is not prefixed with `f-string:`.
+        // The parser's grammar action reports `cannot use starred expression
+        // here`; CPython's f-string rule has its own un-prefixed wording.
         return LexicalError {
             error: LexicalErrorType::OtherError("can't use starred expression here".to_owned()),
             location,
         };
+    }
+    if let ParseErrorType::Lexical(LexicalErrorType::OtherError(message)) = &error.error {
+        // Tokenizer diagnostics for the replacement field (invalid numeric
+        // literals, invalid characters, null bytes) are reported verbatim;
+        // they replace the generic f-string message like in CPython. The
+        // parser's own star grammar actions are the exception: a lone `*a` is
+        // rewritten above, and CPython reports `**a` with the generic
+        // "valid expression" wording rather than the parser's byte offset.
+        if !message.contains("starred expression here") {
+            return LexicalError {
+                error: LexicalErrorType::OtherError(message.clone()),
+                location,
+            };
+        }
     }
     // `f'{+ lambda:None}'`, `f'{- lambda:None}'` and `f'{~lambda:1}'`: a
     // leading unary operator in front of a lambda is not a parsable prefix,

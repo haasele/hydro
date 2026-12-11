@@ -1112,7 +1112,7 @@ pub extern "C" fn hydro_map_many(argc: u64, argv: *const i64) -> i64 {
     builtins::map_many(arguments[0], &arguments[1..])
 }
 
-/// `filter(function_or_none, iterable)`: materialised filtered list.
+/// `filter(function_or_none, iterable)`: lazy iterator over the kept items.
 #[no_mangle]
 pub extern "C" fn hydro_filter(function: i64, iterable: i64) -> i64 {
     builtins::filter(function, iterable)
@@ -3680,6 +3680,18 @@ mod tests {
         hydro_function_new(wrapper as *const u8, arity, name.as_ptr(), name.len(), 0)
     }
 
+    /// Drains an iterator into the string forms of its items, like
+    /// `value::to_string` on the list the old eager `filter` returned.
+    fn collect_iter(iter: i64) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut item = 0i64;
+        while hydro_iter_next(iter, &mut item) == 1 {
+            out.push(value::to_string(item));
+        }
+        assert_eq!(hydro_exc_pending(), 0);
+        out
+    }
+
     #[test]
     fn function_values_and_indirect_calls() {
         test_init();
@@ -3797,7 +3809,8 @@ mod tests {
         );
 
         assert_eq!(value::to_string(hydro_map(double, r5)), "[0, 2, 4, 6, 8]");
-        assert_eq!(value::to_string(hydro_filter(even, r8)), "[0, 2, 4, 6]");
+        // `filter` is lazy: its result is an iterator, not a materialised list.
+        assert_eq!(collect_iter(hydro_filter(even, r8)), ["0", "2", "4", "6"]);
         assert_eq!(hydro_exc_pending(), 0);
 
         // filter(None, ...) uses item truthiness.
@@ -3812,7 +3825,7 @@ mod tests {
             [zero, one, empty_string, x, empty_list, one_list].as_ptr(),
         );
         let filtered = hydro_filter(hydro_none(), source);
-        assert_eq!(value::to_string(filtered), "[1, 'x', [1]]");
+        assert_eq!(collect_iter(filtered), ["1", "x", "[1]"]);
         assert_eq!(hydro_exc_pending(), 0);
 
         // map accepts any iterable, e.g. a list.
@@ -3906,7 +3919,11 @@ mod tests {
         assert_eq!(value::to_string(hydro_exc_value()), "boom");
         hydro_exc_clear();
 
-        assert_eq!(hydro_filter(fail, source), hydro_none());
+        // `filter` is lazy: the predicate's exception surfaces on iteration.
+        let filtered = hydro_filter(fail, source);
+        assert_eq!(hydro_exc_pending(), 0);
+        let mut out = 0i64;
+        assert_eq!(hydro_iter_next(filtered, &mut out), 0);
         assert_eq!(hydro_exc_pending(), 1);
         assert_eq!(value::to_string(hydro_exc_value()), "boom");
         hydro_exc_clear();
