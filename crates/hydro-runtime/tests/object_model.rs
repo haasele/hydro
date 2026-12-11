@@ -399,11 +399,15 @@ fn memoryview_is_live_read_write_with_tagged_errors() {
     assert_repr(method(view, "tolist", &[]), "[90, 98, 99, 100]");
     assert_repr(method(view, "cast", &[text("c")]), "<memory at 0x0>");
 
-    // Unsupported formats fail with a tagged error.
-    method(view, "cast", &[text("I")]);
-    assert_eq!(hydro_exc_pending(), 1);
-    assert_ne!(hydro_exc_tag(), 0); // NotImplementedError, not ValueError
-    hydro_exc_clear();
+    // The byte window reinterprets as native multi-byte elements; the cast
+    // view reports the requested format and decodes `tolist` through it.
+    let words = method(view, "cast", &[text("I")]);
+    assert_str(getattr(words, "format"), "I");
+    assert_int(getattr(words, "itemsize"), 4);
+    assert_repr(method(words, "tolist", &[]), "[1684234842]");
+    // Invalid formats fail with a tagged error.
+    method(view, "cast", &[text("2I")]);
+    assert_pending_tag(VALUE_ERROR);
 
     // A view over immutable bytes is read-only.
     let readonly = hydro_memoryview_new(bytes_lit(b"xy"));
@@ -838,6 +842,9 @@ fn metaclass_from_bare_type_builtin_and_inheritance() {
     assert_no_error();
     assert_eq!(call_builtin("type", &[d]), meta);
     assert_eq!(call_builtin("isinstance", &[d, meta]), hydro_true());
-    assert_repr(getattr(d, "__mro__"), "(<class 'D'>, <class 'C'>)");
+    assert_repr(
+        getattr(d, "__mro__"),
+        "(<class 'D'>, <class 'C'>, <class 'object'>)",
+    );
     assert_no_error();
 }

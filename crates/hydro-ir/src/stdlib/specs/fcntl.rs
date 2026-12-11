@@ -21,6 +21,10 @@ pub static FCNTL: ModuleSpec = ModuleSpec {
         c("F_GETLK", Type::Int),
         c("F_SETLK", Type::Int),
         c("F_SETLKW", Type::Int),
+        // `struct flock` lock types.
+        c("F_RDLCK", Type::Int),
+        c("F_WRLCK", Type::Int),
+        c("F_UNLCK", Type::Int),
         c("F_GETOWN", Type::Int),
         // Linux exposes the STREAMS push operation even though it fails at
         // runtime; `pty` imports it unconditionally.

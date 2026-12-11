@@ -165,7 +165,11 @@ fn is_close(tok: &Tok) -> bool {
 /// i.e. it directly follows the name of a `def`, `class` or `type` statement.
 ///
 /// The preceding tokens are looked up in `out`, the tokens already emitted:
+<<<<<<< HEAD
 /// earlier iterations take their tokens out of `slots`, so the `def` /
+=======
+/// earlier loop iterations take their tokens out of `slots`, so the `def` /
+>>>>>>> main
 /// `class` / `type` keyword and the statement name are no longer there when
 /// the bracket is classified. Error tokens carry no `Tok` and are skipped.
 fn opens_type_param_list(slots: &Slots, out: &[LexResult], index: usize) -> bool {

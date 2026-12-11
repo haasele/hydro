@@ -44,68 +44,26 @@ fn threading_stack_size(args: &[i64]) -> i64 {
 fn threading_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "stack_size" => threading_stack_size(args),
-        "Thread" => {
-            let target_arg = crate::modules::_thread::optional(args, 0);
-            // `Thread()` (or an explicit `target=None`) runs an empty body,
-            // exactly like CPython's default `run`.
-            let mut target = if target_arg == NONE {
-                value::native_function_new("threading", "_thread_noop", 0)
-            } else {
-                match crate::modules::_thread::callable_argument("Thread()", target_arg) {
-                    Ok(target) => target,
-                    Err(err) => return err,
-                }
-            };
-            let argv = match crate::modules::_thread::argument_sequence("Thread()", crate::modules::_thread::optional(args, 1)) {
-                Ok(argv) => argv,
-                Err(err) => return err,
-            };
-            let name = match crate::modules::_thread::thread_name(
-                "Thread()",
-                crate::modules::_thread::optional(args, 2),
-                "Thread",
-                crate::modules::_thread::default_thread_counter(),
-            ) {
-                Ok(name) => name,
-                Err(err) => return err,
-            };
-            // `daemon=None` inherits `current_thread().daemon`, exactly like
-            // `Thread.__init__`; any other value is stored as a bool.
-            let daemon = match crate::modules::_thread::optional(args, 3) {
-                NONE => current_thread_daemon(),
-                flag => value::truthy(flag),
-            };
-            // `kwargs` binds by name and is merged onto the target call:
-            // binding it as a partial keeps the native thread's positional
-            // argument list and makes `target(*args, **kwargs)` exact.
-            let kwargs_arg = crate::modules::_thread::optional(args, 4);
-            if kwargs_arg != NONE {
-                let Some(pairs) = value::as_dict(kwargs_arg) else {
-                    return exc::raise_with_message(
-                        TYPE_ERROR,
-                        &format!(
-                            "Thread() argument 'kwargs' must be a dict, not {}",
-                            value::type_name(kwargs_arg)
-                        ),
-                    );
-                };
-                let mut keywords = Vec::with_capacity(pairs.len());
-                for &(key, item) in pairs {
-                    let Some(keyword) = value::as_str(key) else {
-                        return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
-                    };
-                    keywords.push((keyword.to_string(), item));
-                }
-                let mut roots_source = Vec::with_capacity(2 + keywords.len());
-                roots_source.push(target);
-                roots_source.push(kwargs_arg);
-                roots_source.extend(keywords.iter().map(|(_, item)| *item));
-                let roots = heap::root_values(&roots_source);
-                target = value::partial_new_with_keywords(target, Vec::new(), keywords);
-                heap::release_roots(roots);
-            }
-            value::thread_new_with_daemon(target, argv, name, daemon)
-        }
+        // `Thread(...)` is the cached class value (see `thread_class`), so a
+        // module call constructs through the class and runs the native
+        // `__init__`. The reduced slot layout (`target`, `args`, `name`,
+        // `daemon`, `kwargs`, `context`) is decoded there.
+        "Thread" => crate::builtins::call(thread_class(), args.len(), args.as_ptr()),
+        "_thread_init" => thread_init(args),
+        "_thread_run" => thread_run(args),
+        "_thread_start" => thread_start(args),
+        "_thread_join" => thread_join(args),
+        "_thread_is_alive" => thread_is_alive(args),
+        "_thread_get_name" => thread_get_name(args),
+        "_thread_set_name" => thread_set_name(args),
+        "_thread_get_daemon" => thread_get_daemon(args),
+        "_thread_set_daemon" => thread_set_daemon(args),
+        "_thread_get_ident" => thread_get_ident(args),
+        "_thread_get_native_id" => thread_get_native_id(args),
+        "Timer" => crate::builtins::call(timer_class(), args.len(), args.as_ptr()),
+        "_timer_init" => timer_init(args),
+        "_timer_run" => timer_run(args),
+        "_timer_cancel" => timer_cancel(args),
         "Lock" => value::lock_new(),
         "RLock" => value::lock_new_reentrant(),
         "Event" | "Condition" => value::event_new(),
@@ -126,6 +84,14 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
         "_semaphore_initial" => semaphore_initial(args),
         "_semaphore_repr" => semaphore_repr(args),
         "_thread_noop" => NONE,
+        // CPython's internal pre-shutdown registration (used by
+        // `concurrent.futures` to drain its worker queues and join the pool
+        // threads). The runtime's `atexit` stack runs at interpreter shutdown,
+        // which is the same point in the lifecycle.
+        "_register_atexit" => {
+            crate::modules::atexit::call("register", args);
+            NONE
+        },
         "excepthook" | "__excepthook__" => threading_excepthook(args),
         // `Barrier` is a class value (see `barrier_class`), so a module call
         // constructs through the class and runs the native `__init__`.
@@ -196,6 +162,603 @@ fn current_thread_daemon() -> bool {
 /// `threading.current_thread()`: the `Thread` object for the running thread.
 fn threading_current_thread() -> i64 {
     threading_thread_for_ident(heap::current_thread_id())
+}
+
+// threading.Thread
+
+/// Serialises the start/attribute transition of a `threading.Thread`
+/// instance, so two racing `start()` calls cannot both spawn.
+static THREAD_START_LOCK: Mutex<()> = Mutex::new(());
+
+/// A native method body of the `threading.Thread` class.
+fn thread_native(name: &'static str, arity: usize) -> i64 {
+    value::native_function_new("threading", name, arity)
+}
+
+/// Reads an instance attribute with `None` as the default.
+fn thread_instance_attr(instance: i64, name: &str) -> i64 {
+    value::instance_attr(instance, name).unwrap_or(NONE)
+}
+
+/// The native thread object stored on a started instance, if any.
+fn thread_native_object(instance: i64) -> Option<i64> {
+    let native = value::instance_attr(instance, "_native")?;
+    value::as_thread(native).map(|_| native)
+}
+
+/// `Thread.__init__(target=None, args=(), name=None, daemon=None,
+/// kwargs=None, context=None)`.
+///
+/// Stores the activity and identity on the instance; `start` spawns the real
+/// native thread and `run` invokes the target with these arguments.
+fn thread_init(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.__init__() missing self");
+    };
+    let target = match crate::modules::_thread::optional(args, 1) {
+        NONE => NONE,
+        target => match crate::modules::_thread::callable_argument("Thread()", target) {
+            Ok(target) => target,
+            Err(err) => return err,
+        },
+    };
+    let raw_args = crate::modules::_thread::optional(args, 2);
+    let argv = match crate::modules::_thread::argument_sequence("Thread()", raw_args) {
+        Ok(argv) => argv,
+        Err(err) => return err,
+    };
+    let name = match crate::modules::_thread::thread_name(
+        "Thread()",
+        crate::modules::_thread::optional(args, 3),
+        "Thread",
+        crate::modules::_thread::default_thread_counter(),
+    ) {
+        Ok(name) => name,
+        Err(err) => return err,
+    };
+    // `daemon=None` inherits `current_thread().daemon`; any other value is
+    // stored as a bool, exactly like CPython's `Thread.__init__`.
+    let daemon = match crate::modules::_thread::optional(args, 4) {
+        NONE => current_thread_daemon(),
+        flag => value::truthy(flag),
+    };
+    let kwargs = match crate::modules::_thread::optional(args, 5) {
+        NONE => NONE,
+        dict if value::as_dict(dict).is_some() => dict,
+        other => {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "Thread() argument 'kwargs' must be a dict, not {}",
+                    value::type_name(other)
+                ),
+            )
+        }
+    };
+    let context = crate::modules::_thread::optional(args, 6);
+    // Store the owned inputs first: the instance then keeps them rooted while
+    // the remaining attributes are allocated.
+    let args_value = if raw_args == NONE {
+        value::tuple_new(argv)
+    } else {
+        raw_args
+    };
+    let roots =
+        heap::root_values(&[instance, target, raw_args, args_value, kwargs, context]);
+    let name_value = value::str_alloc(name);
+    let name_roots = heap::root_values(std::slice::from_ref(&name_value));
+    value::instance_setattr(instance, "_target".to_string(), target);
+    value::instance_setattr(instance, "_args".to_string(), args_value);
+    value::instance_setattr(instance, "_kwargs".to_string(), kwargs);
+    value::instance_setattr(instance, "_name".to_string(), name_value);
+    value::instance_setattr(instance, "_daemon".to_string(), value::bool_value(daemon));
+    value::instance_setattr(instance, "_context".to_string(), context);
+    value::instance_setattr(instance, "_started".to_string(), value::FALSE);
+    value::instance_setattr(instance, "_native".to_string(), NONE);
+    heap::release_roots(name_roots);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `Thread.run()`: call the stored target with `args` and `kwargs`.
+///
+/// A subclass overriding `run` replaces this body entirely; `start` stores
+/// the bound `self.run` on the native thread, so the override is honoured.
+fn thread_run(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.run() missing self");
+    };
+    let target = thread_instance_attr(instance, "_target");
+    if target == NONE {
+        return NONE;
+    }
+    let raw_args = thread_instance_attr(instance, "_args");
+    let argv = match crate::modules::_thread::argument_sequence("Thread.run()", raw_args) {
+        Ok(argv) => argv,
+        Err(err) => return err,
+    };
+    let kwargs = thread_instance_attr(instance, "_kwargs");
+    // The instance keeps the target/arguments rooted; root the callable and
+    // the flattened positional values while the partial takes its copy.
+    let mut roots_source = Vec::with_capacity(argv.len() + 3);
+    roots_source.push(instance);
+    roots_source.push(target);
+    roots_source.push(kwargs);
+    roots_source.extend_from_slice(&argv);
+    let roots = heap::root_values(&roots_source);
+    let callable = if kwargs == NONE {
+        target
+    } else {
+        let pairs = match value::as_dict(kwargs) {
+            Some(pairs) => pairs,
+            None => {
+                heap::release_roots(roots);
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "Thread.run() argument 'kwargs' must be a dict, not {}",
+                        value::type_name(kwargs)
+                    ),
+                );
+            }
+        };
+        let mut keywords = Vec::with_capacity(pairs.len());
+        for &(key, item) in pairs {
+            let Some(keyword) = value::as_str(key) else {
+                heap::release_roots(roots);
+                return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+            };
+            keywords.push((keyword.to_string(), item));
+        }
+        value::partial_new_with_keywords(target, Vec::new(), keywords)
+    };
+    let callable_roots = heap::root_values(std::slice::from_ref(&callable));
+    let _ = crate::builtins::call(callable, argv.len(), argv.as_ptr());
+    heap::release_roots(callable_roots);
+    heap::release_roots(roots);
+    // CPython's `run` never exposes the target's return value.
+    NONE
+}
+
+/// `Thread.start()`: spawn the real OS thread that runs `self.run`.
+fn thread_start(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.start() missing self");
+    };
+    if args.len() > 1 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("Thread.start() takes 1 positional argument ({} given)", args.len()),
+        );
+    }
+    {
+        let _guard = THREAD_START_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if value::truthy(thread_instance_attr(instance, "_started")) {
+            return exc::raise_with_message(RUNTIME_ERROR, "threads can only be started once");
+        }
+        // Mark the instance started before spawning (CPython's started event
+        // is set by the child); a failed spawn rolls the flag back.
+        value::instance_setattr(instance, "_started".to_string(), value::TRUE);
+    }
+    // Resolve `self.run` through the normal attribute protocol so a subclass
+    // override (including one installed later on the instance) runs.
+    let run = crate::core::methods::getattr(instance, b"run".as_ptr(), 3);
+    if exc::pending() {
+        value::instance_setattr(instance, "_started".to_string(), value::FALSE);
+        return NONE;
+    }
+    let name = value::as_str(thread_instance_attr(instance, "_name"))
+        .unwrap_or("Thread")
+        .to_string();
+    let daemon = value::truthy(thread_instance_attr(instance, "_daemon"));
+    let context = thread_instance_attr(instance, "_context");
+    let roots = heap::root_values(&[instance, run]);
+    // An explicit `contextvars.Context` runs the whole body inside it;
+    // otherwise the child starts with the fresh empty context CPython creates
+    // when `sys.flags.thread_inherit_context` is false.
+    let target = if context == NONE {
+        run
+    } else {
+        crate::modules::contextvars::bind_thread_context(context, run)
+    };
+    if exc::pending() {
+        value::instance_setattr(instance, "_started".to_string(), value::FALSE);
+        heap::release_roots(roots);
+        return NONE;
+    }
+    let target_roots = heap::root_values(std::slice::from_ref(&target));
+    let thread = value::thread_new_with_daemon(target, Vec::new(), name, daemon);
+    heap::release_roots(target_roots);
+    let thread_roots = heap::root_values(std::slice::from_ref(&thread));
+    let result = crate::core::methods::call(thread, b"start".as_ptr(), 5, 0, std::ptr::null());
+    if exc::pending() {
+        value::instance_setattr(instance, "_started".to_string(), value::FALSE);
+    } else {
+        value::instance_setattr(instance, "_native".to_string(), thread);
+    }
+    heap::release_roots(thread_roots);
+    heap::release_roots(roots);
+    result
+}
+
+/// `Thread.join(timeout=None)`: wait for the native thread to finish.
+fn thread_join(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.join() missing self");
+    };
+    let Some(native) = thread_native_object(instance) else {
+        return exc::raise_with_message(
+            RUNTIME_ERROR,
+            "cannot join thread before it is started",
+        );
+    };
+    // Joining the current thread would deadlock; CPython rejects it.
+    let id = value::as_thread(native).map(|thread| thread.id.load(Ordering::Acquire));
+    if id == Some(heap::current_thread_id()) {
+        return exc::raise_with_message(RUNTIME_ERROR, "cannot join current thread");
+    }
+    // `join(None)` is the same as `join()`: the native dispatcher only treats
+    // an absent argument as "wait forever".
+    let timeout = args.get(1).copied().unwrap_or(NONE);
+    if timeout == NONE {
+        return crate::core::methods::call(native, b"join".as_ptr(), 4, 0, std::ptr::null());
+    }
+    crate::core::methods::call(native, b"join".as_ptr(), 4, 1, &timeout as *const i64)
+}
+
+/// `Thread.is_alive()`: whether the native thread is between start and finish.
+fn thread_is_alive(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.is_alive() missing self");
+    };
+    let Some(native) = thread_native_object(instance) else {
+        return value::FALSE;
+    };
+    crate::core::methods::call(native, b"is_alive".as_ptr(), 8, 0, std::ptr::null())
+}
+
+/// `Thread.ident`: the Java-style thread id, or `None` before start.
+fn thread_get_ident(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.ident missing self");
+    };
+    let Some(native) = thread_native_object(instance) else {
+        return NONE;
+    };
+    match value::as_thread(native).map(|thread| thread.id.load(Ordering::Acquire)) {
+        Some(id) if id != 0 => ops::int_result(id),
+        _ => NONE,
+    }
+}
+
+/// `Thread.native_id`: Hydro threads expose the same runtime id as `ident`.
+fn thread_get_native_id(args: &[i64]) -> i64 {
+    thread_get_ident(args)
+}
+
+/// `Thread.name` getter.
+fn thread_get_name(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.name missing self");
+    };
+    let name = value::as_str(thread_instance_attr(instance, "_name"))
+        .unwrap_or("Thread")
+        .to_string();
+    value::str_alloc(name)
+}
+
+/// `Thread.name` setter and the deprecated `setName` alias.
+fn thread_set_name(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.name missing self");
+    };
+    let Some(&name) = args.get(1) else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.name requires a value");
+    };
+    let name = match value::as_str(name) {
+        Some(name) => name.to_string(),
+        None => value::to_string(name),
+    };
+    value::instance_setattr(instance, "_name".to_string(), value::str_alloc(name));
+    NONE
+}
+
+/// `Thread.daemon` getter and the deprecated `isDaemon` alias.
+fn thread_get_daemon(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.daemon missing self");
+    };
+    value::bool_value(value::truthy(thread_instance_attr(instance, "_daemon")))
+}
+
+/// `Thread.daemon` setter and the deprecated `setDaemon` alias.
+fn thread_set_daemon(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.daemon missing self");
+    };
+    let Some(&flag) = args.get(1) else {
+        return exc::raise_with_message(TYPE_ERROR, "Thread.daemon requires a value");
+    };
+    if value::truthy(thread_instance_attr(instance, "_started")) {
+        return exc::raise_with_message(RUNTIME_ERROR, "cannot set daemon status of active thread");
+    }
+    value::instance_setattr(
+        instance,
+        "_daemon".to_string(),
+        value::bool_value(value::truthy(flag)),
+    );
+    NONE
+}
+
+/// The cached `threading.Thread` class.
+///
+/// Its methods are native bodies dispatched by this module, so `type(t)`,
+/// `hasattr(threading.Thread, "start")`, `isinstance` and subclassing all see
+/// the real class surface while the concurrency still runs on the runtime's
+/// `_thread` spawning machinery.
+fn thread_class() -> i64 {
+    const KEY: &str = "threading.Thread.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let init = thread_native("_thread_init", 7);
+    let run = thread_native("_thread_run", 1);
+    let start = thread_native("_thread_start", 1);
+    let join = thread_native("_thread_join", 2);
+    value::function_set_params(join, vec!["self".to_string(), "timeout".to_string()]);
+    let is_alive = thread_native("_thread_is_alive", 1);
+    let get_name = thread_native("_thread_get_name", 1);
+    let set_name = thread_native("_thread_set_name", 2);
+    let get_daemon = thread_native("_thread_get_daemon", 1);
+    let set_daemon = thread_native("_thread_set_daemon", 2);
+    let get_ident = thread_native("_thread_get_ident", 1);
+    let get_native_id = thread_native("_thread_get_native_id", 1);
+    let functions = [
+        init,
+        run,
+        start,
+        join,
+        is_alive,
+        get_name,
+        set_name,
+        get_daemon,
+        set_daemon,
+        get_ident,
+        get_native_id,
+    ];
+    let function_roots = heap::root_values(&functions);
+    let methods = vec![
+        ("__init__".to_string(), init, hydro_ir::MethodKind::Normal),
+        ("run".to_string(), run, hydro_ir::MethodKind::Normal),
+        ("start".to_string(), start, hydro_ir::MethodKind::Normal),
+        ("join".to_string(), join, hydro_ir::MethodKind::Normal),
+        (
+            "is_alive".to_string(),
+            is_alive,
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "setDaemon".to_string(),
+            set_daemon,
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "isDaemon".to_string(),
+            get_daemon,
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "setName".to_string(),
+            set_name,
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "getName".to_string(),
+            get_name,
+            hydro_ir::MethodKind::Normal,
+        ),
+    ];
+    let attrs = vec![
+        (
+            "name".to_string(),
+            value::property_new(get_name, set_name, NONE),
+        ),
+        (
+            "daemon".to_string(),
+            value::property_new(get_daemon, set_daemon, NONE),
+        ),
+        (
+            "ident".to_string(),
+            value::property_new(get_ident, NONE, NONE),
+        ),
+        (
+            "native_id".to_string(),
+            value::property_new(get_native_id, NONE, NONE),
+        ),
+    ];
+    let descriptors: Vec<i64> = attrs.iter().map(|(_, descriptor)| *descriptor).collect();
+    let descriptor_roots = heap::root_values(&descriptors);
+    let class = value::class_new_full("Thread".to_string(), NONE, methods, attrs);
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(descriptor_roots);
+    heap::release_roots(function_roots);
+    class
+}
+
+// threading.Timer
+
+/// `threading.Timer(interval, function, args=None, kwargs=None)`: a Thread
+/// whose `run` waits for the interval, then calls `function(*args, **kwargs)`
+/// unless `cancel()` set the finished event. The class derives from the
+/// Python-level Thread base so `start`/`join`/`is_alive` reuse the
+/// `_threadbase_*` machinery; only the constructor, body and cancel hook are
+/// Timer-specific.
+fn timer_class() -> i64 {
+    const KEY: &str = "threading.Timer.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let base = crate::modules::_thread::threading_thread_base();
+    let init = value::native_function_new("threading", "_timer_init", 5);
+    let run = value::native_function_new("threading", "_timer_run", 1);
+    let cancel = value::native_function_new("threading", "_timer_cancel", 1);
+    let roots = heap::root_values(&[base, init, run, cancel]);
+    let methods = vec![
+        ("__init__".to_string(), init),
+        ("run".to_string(), run),
+        ("cancel".to_string(), cancel),
+    ];
+    let class = value::class_new("Timer".to_string(), base, methods);
+    if class != NONE {
+        let class_roots = heap::root_values(std::slice::from_ref(&class));
+        globals::registry_set(KEY, class);
+        heap::release_roots(class_roots);
+    }
+    heap::release_roots(roots);
+    class
+}
+
+/// Converts a Timer interval to seconds; a non-number is rejected now, before
+/// a worker thread ever starts.
+fn timer_seconds(value: i64) -> Option<f64> {
+    let seconds = value::as_float(value).or_else(|| {
+        value::as_integer(value).map(|integer| integer as f64)
+    })?;
+    // `Duration::from_secs_f64` panics on NaN/negative input; a Timer with a
+    // non-finite or negative interval fires immediately in CPython because its
+    // Event wait times out at once.
+    Some(if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    })
+}
+
+/// `Timer.__init__(self, interval, function, args=None, kwargs=None)`.
+fn timer_init(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Timer.__init__() missing self");
+    };
+    let interval = args.get(1).copied().unwrap_or(NONE);
+    let function = args.get(2).copied().unwrap_or(NONE);
+    let Some(seconds) = timer_seconds(interval) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "Timer interval must be a real number, not {}",
+                value::type_name(interval)
+            ),
+        );
+    };
+    let call_args = args.get(3).copied().unwrap_or(NONE);
+    let call_kwargs = args.get(4).copied().unwrap_or(NONE);
+    let finished = value::event_new();
+    let interval_value = value::float_new(seconds);
+    let roots = heap::root_values(&[
+        finished,
+        interval_value,
+        function,
+        call_args,
+        call_kwargs,
+    ]);
+    value::instance_setattr(instance, "interval".to_string(), interval_value);
+    value::instance_setattr(instance, "function".to_string(), function);
+    value::instance_setattr(instance, "args".to_string(), call_args);
+    value::instance_setattr(instance, "kwargs".to_string(), call_kwargs);
+    value::instance_setattr(instance, "finished".to_string(), finished);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `Timer.run(self)`: wait for the interval, then call the target unless it
+/// was cancelled. Runs on the worker thread created by `Thread.start`.
+fn timer_run(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return NONE;
+    };
+    let seconds = value::instance_attr(instance, "interval")
+        .and_then(timer_seconds)
+        .unwrap_or(0.0);
+    let Some(finished) = value::instance_attr(instance, "finished") else {
+        return NONE;
+    };
+    let cancelled = value::as_event(finished)
+        .is_some_and(|event| event.wait(Some(Duration::from_secs_f64(seconds))));
+    if cancelled {
+        return NONE;
+    }
+    let function = value::instance_attr(instance, "function").unwrap_or(NONE);
+    if function == NONE {
+        return NONE;
+    }
+    let call_args = match value::instance_attr(instance, "args").unwrap_or(NONE) {
+        NONE => Vec::new(),
+        argument => match value::as_list(argument).or_else(|| value::as_tuple(argument)) {
+            Some(items) => items.to_vec(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "Timer args must be a sequence, not {}",
+                        value::type_name(argument)
+                    ),
+                )
+            }
+        },
+    };
+    let kwargs = match value::instance_attr(instance, "kwargs").unwrap_or(NONE) {
+        NONE => Vec::new(),
+        argument => match value::as_dict(argument) {
+            Some(pairs) => pairs.to_vec(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "Timer kwargs must be a mapping, not {}",
+                        value::type_name(argument)
+                    ),
+                )
+            }
+        },
+    };
+    let mut roots_source = Vec::with_capacity(1 + call_args.len() + kwargs.len());
+    roots_source.push(function);
+    roots_source.extend_from_slice(&call_args);
+    roots_source.extend(kwargs.iter().map(|(_, item)| *item));
+    let roots = heap::root_values(&roots_source);
+    let mut pairs: Vec<i64> = Vec::with_capacity(kwargs.len() * 2);
+    for (name, item) in &kwargs {
+        let Some(name) = value::as_str(*name) else {
+            heap::release_roots(roots);
+            return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+        };
+        pairs.push(value::str_alloc(name.to_string()));
+        pairs.push(*item);
+    }
+    let _ = crate::core::builtins::call_kw(
+        function,
+        call_args.len(),
+        call_args.as_ptr(),
+        kwargs.len(),
+        pairs.as_ptr(),
+    );
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `Timer.cancel(self)`: wake the worker and suppress the target call.
+fn timer_cancel(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return NONE;
+    };
+    if let Some(event) = value::instance_attr(instance, "finished").and_then(value::as_event) {
+        event.set();
+    }
+    NONE
 }
 
 // threading.Barrier
@@ -1212,6 +1775,10 @@ fn threading_constant(name: &str) -> Option<i64> {
 /// as functions, but the module value must expose the cached classes.
 fn threading_getattr(name: &str) -> Option<i64> {
     match name {
+        // The module value is the class (so `hasattr(threading.Thread,
+        // "start")`, `isinstance` and subclassing work); calls still lower to
+        // the same module dispatch and construct through it.
+        "Thread" => Some(thread_class()),
         "Barrier" => Some(barrier_class()),
         "Semaphore" => Some(semaphore_class(false)),
         "BoundedSemaphore" => Some(semaphore_class(true)),

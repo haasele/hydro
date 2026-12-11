@@ -290,7 +290,7 @@ fn abstractmethod_records_and_abstract_attributes_are_reported() {
         vec![("render".to_string(), function, MethodKind::Normal)],
         Vec::new(),
     );
-    let concrete = value::native_function_new("abc", "abstractmethod", 1);
+    let concrete = value::native_function_new("abc", "render", 1);
     let derived = class_new_multi(
         "Derived".to_string(),
         vec![base],
@@ -398,4 +398,221 @@ fn unknown_names_raise_attribute_error() {
     constant("missing");
     assert!(exc::pending());
     exc::clear();
+}
+
+/// `__subclasshook__(cls, candidate)` answering `'probe' in candidate.__dict__`.
+extern "C" fn probe_subclasshook(argv: *const i64) -> i64 {
+    // SAFETY: the classmethod call passes the ABC and the candidate.
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    let candidate = args[1];
+    let found = value::class_own_lookup(candidate, "probe").is_some();
+    value::bool_value(found)
+}
+
+fn abc_class_named(name: &str) -> i64 {
+    let metaclass = abc_metaclass();
+    class_new_multi(
+        name.to_string(),
+        Vec::new(),
+        metaclass,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+#[test]
+fn subclasshook_is_exposed_and_decides_before_registration() {
+    let _guard = guard();
+    reset();
+    let abc = abc_class_named("HookABC");
+    // The default hook every class inherits answers `NotImplemented`.
+    let default_hook = crate::core::methods::getattr(
+        abc,
+        b"__subclasshook__".as_ptr(),
+        "__subclasshook__".len(),
+    );
+    assert!(!exc::pending());
+    let arg = [abc];
+    assert_eq!(
+        builtins::call(default_hook, 1, arg.as_ptr()),
+        value::NOT_IMPLEMENTED
+    );
+
+    let hook = value::function_new(
+        probe_subclasshook as *const () as usize,
+        2,
+        "__subclasshook__".to_string(),
+    );
+    let hooked = class_new_multi(
+        "Hooked".to_string(),
+        Vec::new(),
+        abc_metaclass(),
+        vec![(
+            "__subclasshook__".to_string(),
+            hook,
+            MethodKind::Classmethod,
+        )],
+        Vec::new(),
+    );
+    // The hook decides for the class itself, without a real or virtual edge.
+    assert!(!is_virtual_subclass(hooked, hooked));
+    assert_eq!(builtins::issubclass(hooked, hooked), value::FALSE);
+    // A candidate carrying the marker attribute matches structurally.
+    let marked = class_new_multi(
+        "Marked".to_string(),
+        Vec::new(),
+        NONE,
+        Vec::new(),
+        vec![("probe".to_string(), value::TRUE)],
+    );
+    assert!(is_virtual_subclass(marked, hooked));
+    assert_eq!(builtins::issubclass(marked, hooked), value::TRUE);
+    // A definite `False` from the hook overrides an explicit registration.
+    let plain = class_new("Plain".to_string(), NONE, Vec::new());
+    assert_eq!(call("ABCMeta.register", &[hooked, plain]), plain);
+    assert!(!is_virtual_subclass(plain, hooked));
+    assert_eq!(builtins::issubclass(plain, hooked), value::FALSE);
+}
+
+#[test]
+fn registration_is_transitive_through_virtual_edges() {
+    let _guard = guard();
+    reset();
+    let a = abc_class_named("A");
+    let b = abc_class_named("B");
+    let c = abc_class_named("C");
+    assert_eq!(call("ABCMeta.register", &[a, b]), b);
+
+    let b1 = class_new("B1".to_string(), b, Vec::new());
+    let c1 = class_new("C1".to_string(), c, Vec::new());
+    assert_eq!(call("ABCMeta.register", &[b1, c1]), c1);
+
+    // B1 is a real subclass of the registered B, so C1 (registered under B1)
+    // is a virtual subclass of A as well.
+    assert!(is_virtual_subclass(c1, a));
+    assert!(!is_virtual_subclass(c, b1));
+    let instance = value::instance_new(c1);
+    assert!(is_virtual_instance(instance, a));
+    assert!(!is_virtual_instance(value::instance_new(c), a));
+}
+
+fn abstract_count(class: i64) -> usize {
+    value::as_set(abstract_methods_getter(&[class]))
+        .map(|names| names.len())
+        .unwrap_or(usize::MAX)
+}
+
+#[test]
+fn update_abstractmethods_recomputes_and_stores_the_set() {
+    let _guard = guard();
+    reset();
+    let foo = value::native_function_new("abc", "abstractmethod", 1);
+    assert_eq!(call("abstractmethod", &[foo]), foo);
+    let base = class_new_multi(
+        "Base".to_string(),
+        Vec::new(),
+        abc_metaclass(),
+        vec![("foo".to_string(), foo, MethodKind::Normal)],
+        Vec::new(),
+    );
+    let derived = class_new_multi(
+        "Derived".to_string(),
+        vec![base],
+        NONE,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(abstract_count(derived), 1);
+    assert_eq!(check_instantiable(derived), Some(NONE));
+    exc::clear();
+
+    // A concrete override assigned at runtime is picked up only when
+    // `update_abstractmethods` recomputes the set.
+    let concrete = value::native_function_new("abc", "render", 1);
+    assert!(value::class_set_attr(
+        derived,
+        "foo".to_string(),
+        concrete
+    ));
+    assert_eq!(call("update_abstractmethods", &[derived]), derived);
+    assert_eq!(abstract_count(derived), 0);
+    assert_eq!(check_instantiable(derived), None);
+    assert!(matches!(
+        value::class_own_lookup(derived, "__abstractmethods__"),
+        Some(value::ClassEntry::Attr(_))
+    ));
+
+    // Deleting the override exposes the base's abstract method again.
+    assert!(value::class_delete_attr(derived, "foo"));
+    assert_eq!(call("update_abstractmethods", &[derived]), derived);
+    assert_eq!(abstract_count(derived), 1);
+    assert_eq!(check_instantiable(derived), Some(NONE));
+    exc::clear();
+
+    // A subclass computes its own set; the base's stored one is not inherited.
+    let concrete_again = value::native_function_new("abc", "render", 1);
+    let child = class_new_multi(
+        "Child".to_string(),
+        vec![derived],
+        NONE,
+        vec![("foo".to_string(), concrete_again, MethodKind::Normal)],
+        Vec::new(),
+    );
+    assert_eq!(abstract_count(child), 0);
+    assert_eq!(check_instantiable(child), None);
+
+    // A non-ABC class without a stored set is left untouched.
+    let plain = class_new("Plain".to_string(), NONE, Vec::new());
+    assert_eq!(call("update_abstractmethods", &[plain]), plain);
+    assert!(value::class_own_lookup(plain, "__abstractmethods__").is_none());
+    assert!(!exc::pending());
+}
+
+#[test]
+fn subclasses_reports_live_direct_subclasses() {
+    let _guard = guard();
+    reset();
+    let parent = abc_class_named("Parent");
+    let child = class_new("Child".to_string(), parent, Vec::new());
+    let other = class_new("Other".to_string(), NONE, Vec::new());
+    // The enumeration walks the live heap, so pin both classes.
+    let roots = heap::root_values(&[parent, child, other]);
+    let list = call("ABCMeta.__subclasses__", &[parent]);
+    heap::release_roots(roots);
+    assert!(!exc::pending());
+    let items = value::as_list(list).expect("list value");
+    assert!(items.contains(&child));
+    assert!(!items.contains(&other));
+    assert!(!items.contains(&parent));
+}
+
+/// The `test_registration_builtins` shape, through the native metaclass: a
+/// base ABC registers `int`, then a real ABC subclass registers the native
+/// `str` spelling, and both instance and subclass checks see the edge from the
+/// ancestor (including a real subclass of `str`).
+#[test]
+fn registration_of_builtin_types_through_a_subclass_is_visible() {
+    let _guard = guard();
+    reset();
+    let a = abc_class_named("A");
+    let int_builtin = value::builtin_function_new(Builtin::Int);
+    assert_eq!(call("ABCMeta.register", &[a, int_builtin]), int_builtin);
+    assert!(is_virtual_instance(ops::int_result(42), a));
+
+    let b = class_new("B".to_string(), a, Vec::new());
+    let str_builtin = value::builtin_function_new(Builtin::Str);
+    assert_eq!(call("ABCMeta.register", &[b, str_builtin]), str_builtin);
+    let empty = str_alloc(String::new());
+    assert!(is_virtual_instance(empty, a));
+    assert!(is_virtual_subclass(value::native_class("str"), a));
+    assert_eq!(
+        builtins::issubclass(value::native_class("str"), a),
+        value::TRUE
+    );
+
+    // `class C(str)` is covered by the `str` registration recorded under B,
+    // which is itself a real subclass of A.
+    let c = class_new("C".to_string(), value::native_class("str"), Vec::new());
+    assert!(is_virtual_subclass(c, a));
+    assert_eq!(builtins::issubclass(c, a), value::TRUE);
 }

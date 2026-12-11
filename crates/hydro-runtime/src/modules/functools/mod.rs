@@ -2488,7 +2488,11 @@ pub(crate) fn total_ordering(class: i64) -> i64 {
     }
     let mut defined: Vec<&'static str> = Vec::with_capacity(ORDERING_ROOTS.len());
     for op in ORDERING_ROOTS {
-        if value::class_lookup(class, op).is_some() {
+        // CPython compares the class attribute with `object`'s: the inherited
+        // default slots do not count as "defined", or every class would look
+        // fully ordered and no derived method would be installed.
+        if value::class_lookup_owner(class, op).is_some_and(|owner| !value::is_object_class(owner))
+        {
             defined.push(op);
         }
     }
@@ -3007,12 +3011,13 @@ fn new_lru_decorator(maxsize: Option<i64>, typed: bool) -> i64 {
 /// that a callable first argument means the decorator is applied directly.
 fn lru_cache_new(args: &[i64]) -> i64 {
     let first = args.first().copied();
+    let typed = args.get(1).is_some_and(|item| value::truthy(*item));
     if let Some(candidate) = first {
         if value::as_integer(candidate).is_none()
             && candidate != NONE
             && is_callable_or_descriptor(candidate)
         {
-            return new_lru_cache(candidate, Some(128), false);
+            return new_lru_cache(candidate, Some(128), typed);
         }
     }
     let maxsize = match first {
@@ -3029,10 +3034,10 @@ fn lru_cache_new(args: &[i64]) -> i64 {
             }
         },
     };
-    let typed = args.get(1).is_some_and(|item| value::truthy(*item));
     new_lru_decorator(maxsize, typed)
 }
 
+<<<<<<< HEAD
 /// `lru_cache(maxsize=128, typed=False)` with the same shorthand as
 /// [`lru_cache_new`], but binding the documented keyword arguments.
 fn lru_cache_new_kw(args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
@@ -3092,6 +3097,52 @@ fn lru_cache_new_kw(args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
     };
     let typed = typed.is_some_and(value::truthy);
     new_lru_decorator(limit, typed)
+=======
+/// Binds `lru_cache(maxsize=128, typed=False)` keywords for the
+/// keyword-aware dispatcher, including the bare `lru_cache(func)` decorator
+/// spelling. Unknown names and names that repeat a positional argument raise
+/// the CPython messages.
+fn lru_cache_keyword_args(args: &[i64], keywords: &[(String, i64)]) -> Option<Vec<i64>> {
+    if args.len() > 2 {
+        exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "lru_cache() takes from 0 to 2 positional arguments but {} were given",
+                args.len()
+            ),
+        );
+        return None;
+    }
+    let mut bound: [Option<i64>; 2] = [None, None];
+    for (index, argument) in args.iter().enumerate() {
+        bound[index] = Some(*argument);
+    }
+    for (name, value) in keywords {
+        let index = match name.as_str() {
+            "maxsize" => 0,
+            "typed" => 1,
+            _ => {
+                exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("lru_cache() got an unexpected keyword argument '{name}'"),
+                );
+                return None;
+            }
+        };
+        if bound[index].is_some() {
+            exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("lru_cache() got multiple values for argument '{name}'"),
+            );
+            return None;
+        }
+        bound[index] = Some(*value);
+    }
+    Some(vec![
+        bound[0].unwrap_or_else(|| encode_int(128)),
+        bound[1].unwrap_or(value::FALSE),
+    ])
+>>>>>>> main
 }
 
 /// Dispatches the `functools` internals, the `partialmethod` class methods and
@@ -3139,7 +3190,15 @@ pub(crate) fn call(function: &str, args: &[i64]) -> Option<i64> {
         // Real memoising wrappers: positional and keyword calls share one
         // cache keyed by the arguments (plus the argument types when `typed`).
         "lru_cache" => lru_cache_new(args),
-        "cache" => new_lru_cache(args[0], None, false),
+        // `cache(user_function, /)`: the positional-only shorthand for
+        // `lru_cache(maxsize=None)`.
+        "cache" => match args {
+            [user_function] => new_lru_cache(*user_function, None, false),
+            _ => exc::raise_with_message(
+                TYPE_ERROR,
+                "cache() missing 1 required positional argument: 'user_function'",
+            ),
+        },
         "_singledispatchmethod_get" => match args {
             [unbound, obj, cls] => new_get(*unbound, *obj, *cls),
             // `inspect` only needs the class value for `isinstance`; a direct
@@ -3414,6 +3473,46 @@ fn cmp_key_eq(args: &[i64]) -> i64 {
 /// `partialmethod` stores them and `cached_property` binds `func`.
 fn functools_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
     match function {
+        // `@lru_cache(maxsize=..., typed=...)`: the keyword names bind to the
+        // two positional parameters, and a lone callable positional argument
+        // still means the decorator is applied directly.
+        "lru_cache" => {
+            let mut maxsize = args.first().copied();
+            let mut typed = args.get(1).copied();
+            for (name, item) in &keywords {
+                let slot = match name.as_str() {
+                    "maxsize" => &mut maxsize,
+                    "typed" => &mut typed,
+                    _ => {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!("lru_cache() got an unexpected keyword argument '{name}'"),
+                        )
+                    }
+                };
+                if slot.is_some() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("lru_cache() got multiple values for argument '{name}'"),
+                    );
+                }
+                *slot = Some(*item);
+            }
+            let mut bound = Vec::new();
+            match (maxsize, typed) {
+                (Some(maxsize), Some(typed)) => {
+                    bound.push(maxsize);
+                    bound.push(typed);
+                }
+                (Some(maxsize), None) => bound.push(maxsize),
+                (None, Some(typed)) => {
+                    bound.push(ops::int_result(128));
+                    bound.push(typed);
+                }
+                (None, None) => {}
+            }
+            lru_cache_new(&bound)
+        }
         "partial" => value::partial_new_with_keywords(args[0], args[1..].to_vec(), keywords),
         "partialmethod" => new_partialmethod(args, &keywords),
         "cached_property" => new_cached_property(args, &keywords),
@@ -3431,7 +3530,30 @@ fn functools_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>)
             Some(class) => total_ordering(class),
             None => NONE,
         },
+<<<<<<< HEAD
         "lru_cache" => lru_cache_new_kw(args, keywords),
+=======
+        // `cache(user_function, /)`: CPython makes the parameter
+        // positional-only, so a keyword call reports the positional-only
+        // error rather than binding it.
+        "cache" => {
+            if let Some((name, _)) = keywords.first() {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "cache() got some positional-only arguments passed as keyword arguments: '{name}'"
+                    ),
+                );
+            }
+            match args {
+                [user_function] => new_lru_cache(*user_function, None, false),
+                _ => exc::raise_with_message(
+                    TYPE_ERROR,
+                    "cache() missing 1 required positional argument: 'user_function'",
+                ),
+            }
+        }
+>>>>>>> main
         _ => exc::raise_with_message(
             TYPE_ERROR,
             &format!("functools.{function}() does not accept keyword arguments"),
@@ -3497,6 +3619,28 @@ fn call_kw_adapter(function: &str, args: &[i64], keywords: &[(String, i64)]) -> 
     functools_call_kw(function, args, keywords.to_vec())
 }
 
+/// Runtime function specs that refine the central table.
+///
+/// `lru_cache` keeps its keyword names instead of having the binder move them
+/// into positional slots (filling an omitted `maxsize` with `None` would
+/// change its default from `128`). The runtime binds `maxsize`/`typed` in
+/// [`lru_cache_keyword_args`], which can also tell an explicit
+/// `maxsize=None` from an omitted one.
+fn function_spec(name: &str) -> Option<&'static hydro_ir::stdlib::FunctionSpec> {
+    static LRU_CACHE: hydro_ir::stdlib::FunctionSpec = hydro_ir::stdlib::FunctionSpec {
+        name: "lru_cache",
+        min_args: 0,
+        max_args: 2,
+        ret: hydro_ir::Type::Any,
+        params: &[],
+        dynamic_keywords: true,
+    };
+    if name == "lru_cache" {
+        return Some(&LRU_CACHE);
+    }
+    specs::function_spec(name)
+}
+
 /// Attribute values the central spec resolves to native classes.
 fn module_attribute(name: &str) -> Option<i64> {
     Some(match name {
@@ -3516,7 +3660,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw: Some(call_kw_adapter),
     constant: Some(|name| Some(constant(name))),
     getattr: Some(module_attribute),
-    function_spec: Some(specs::function_spec),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

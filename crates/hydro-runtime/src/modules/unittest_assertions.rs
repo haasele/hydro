@@ -21,9 +21,12 @@
 //! * The context managers are native classes whose methods dispatch back here:
 //!   `_AssertWarnsContext.__enter__`/`__exit__`,
 //!   `_AssertLogsContext.__enter__`/`__exit__` and
-//!   `_CapturingHandler.handle`. Those five names must be registered in the
-//!   module's native spec table together with the `TestCase.*` names handled by
-//!   [`call`] (see the final report for the exact list).
+//!   `_CapturingHandler.handle`.
+//! * [`install`] does not create the `TestCase` methods; it attaches the
+//!   CPython parameter signature and full-argv trampoline to the method values
+//!   [`crate::modules::unittest::test_case`] already declared, so instance
+//!   access binds the receiver and omitted `msg`/`logger`/`level` slots (and
+//!   the variadic `*args`/`**kwargs` tail of `assertWarns`) bind like CPython.
 //!
 //! `assertWarns` uses the native `warnings.catch_warnings(record=True)`
 //! manager, so it observes exactly the warnings the runtime records.
@@ -64,6 +67,7 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>
     dispatch(function, args, &keywords)
 }
 
+<<<<<<< HEAD
 /// Completes the `_assertNotWarns` helper on a native `TestCase` class.
 ///
 /// The assertion methods this module owns are declared in
@@ -75,11 +79,165 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>
 /// directly, exactly like the signed public assertions.
 pub(crate) fn install(class: i64) {
     let Some(attribute) = value::class_lookup(class, "_assertNotWarns") else {
+=======
+/// Attaches the parameter signatures these assertions need to a native
+/// `TestCase` class.
+///
+/// [`crate::modules::unittest::test_case`] declares the methods themselves in
+/// its class table (a frozen `ClassEntry::Method`, so instance access binds
+/// the receiver). A native method binds keyword arguments and applies omitted
+/// defaults only when its function value carries both a [`value::ParamMeta`]
+/// signature and a full-argv entry; this function pairs each method with its
+/// CPython parameter list and uniform trampoline. Call it right after the
+/// class is built (idempotent: it only rewrites the same metadata).
+pub(crate) fn install(class: i64) {
+    // The CPython signature of each fixed-shape assertion, `self` first.
+    // Optional slots default to `None`, which the implementations read as "not
+    // supplied" — the same value an omitted positional argument carries.
+    macro_rules! opt {
+        () => {
+            Some(NONE)
+        };
+    }
+    sign_method(
+        class,
+        "assertIsSubclass",
+        &[
+            ("self", ParamKind::Positional, None),
+            ("cls", ParamKind::Positional, None),
+            ("superclass", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, opt!()),
+        ],
+        assert_is_subclass_entry as *const () as usize,
+    );
+    sign_method(
+        class,
+        "assertNotIsSubclass",
+        &[
+            ("self", ParamKind::Positional, None),
+            ("cls", ParamKind::Positional, None),
+            ("superclass", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, opt!()),
+        ],
+        assert_not_is_subclass_entry as *const () as usize,
+    );
+    sign_method(
+        class,
+        "assertStartsWith",
+        &[
+            ("self", ParamKind::Positional, None),
+            ("s", ParamKind::Positional, None),
+            ("prefix", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, opt!()),
+        ],
+        assert_starts_with_entry as *const () as usize,
+    );
+    sign_method(
+        class,
+        "assertNotStartsWith",
+        &[
+            ("self", ParamKind::Positional, None),
+            ("s", ParamKind::Positional, None),
+            ("prefix", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, opt!()),
+        ],
+        assert_not_starts_with_entry as *const () as usize,
+    );
+    sign_method(
+        class,
+        "assertEndsWith",
+        &[
+            ("self", ParamKind::Positional, None),
+            ("s", ParamKind::Positional, None),
+            ("suffix", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, opt!()),
+        ],
+        assert_ends_with_entry as *const () as usize,
+    );
+    sign_method(
+        class,
+        "assertNotEndsWith",
+        &[
+            ("self", ParamKind::Positional, None),
+            ("s", ParamKind::Positional, None),
+            ("suffix", ParamKind::Positional, None),
+            ("msg", ParamKind::Positional, opt!()),
+        ],
+        assert_not_ends_with_entry as *const () as usize,
+    );
+    sign_method(
+        class,
+        "assertLogs",
+        &[
+            ("self", ParamKind::Positional, None),
+            ("logger", ParamKind::Positional, opt!()),
+            ("level", ParamKind::Positional, opt!()),
+        ],
+        assert_logs_entry as *const () as usize,
+    );
+    sign_method(
+        class,
+        "assertNoLogs",
+        &[
+            ("self", ParamKind::Positional, None),
+            ("logger", ParamKind::Positional, opt!()),
+            ("level", ParamKind::Positional, opt!()),
+        ],
+        assert_no_logs_entry as *const () as usize,
+    );
+    // `assertWarns(expected_warning, *args, **kwargs)` and its regex variant
+    // are variadic: CPython accepts the context-manager form (no callable) and
+    // the call form (callable plus its arguments), so the binder collects the
+    // tail into `*args`/`**kwargs` and the trampoline expands it again.
+    sign_method(
+        class,
+        "assertWarns",
+        &[
+            ("self", ParamKind::Positional, None),
+            ("expected_warning", ParamKind::Positional, None),
+            ("args", ParamKind::VarArg, None),
+            ("kwargs", ParamKind::KwArg, None),
+        ],
+        assert_warns_entry as *const () as usize,
+    );
+    sign_method(
+        class,
+        "assertWarnsRegex",
+        &[
+            ("self", ParamKind::Positional, None),
+            ("expected_warning", ParamKind::Positional, None),
+            ("expected_regex", ParamKind::Positional, None),
+            ("args", ParamKind::VarArg, None),
+            ("kwargs", ParamKind::KwArg, None),
+        ],
+        assert_warns_regex_entry as *const () as usize,
+    );
+    // `_assertNotWarns` is CPython's private context-manager helper; it shares
+    // the `assertWarns` shape and only inverts the check at exit.
+    sign_method(
+        class,
+        "_assertNotWarns",
+        &[
+            ("self", ParamKind::Positional, None),
+            ("expected_warning", ParamKind::Positional, None),
+            ("args", ParamKind::VarArg, None),
+            ("kwargs", ParamKind::KwArg, None),
+        ],
+        assert_not_warns_entry as *const () as usize,
+    );
+}
+
+/// Stores `params` as the signature of `class`'s `method` attribute and points
+/// its full-argv entry at `entry`.
+fn sign_method(class: i64, method: &str, params: &[(&str, ParamKind, Option<i64>)], entry: usize) {
+    let Some(attribute) = value::class_lookup(class, method) else {
+>>>>>>> main
         return;
     };
     let function = match attribute {
         value::ClassEntry::Method(_, function) | value::ClassEntry::Attr(function) => function,
     };
+<<<<<<< HEAD
     let signature = vec![
         value::ParamMeta {
             name: "self".to_string(),
@@ -97,8 +255,99 @@ pub(crate) fn install(class: i64) {
             default: Some(NONE),
         },
     ];
+=======
+    let signature = params
+        .iter()
+        .map(|(name, kind, default)| value::ParamMeta {
+            name: (*name).to_string(),
+            kind: *kind,
+            default: *default,
+        })
+        .collect();
+>>>>>>> main
     value::function_set_signature(function, signature);
-    value::function_set_full_entry(function, assert_not_warns_entry as *const () as usize);
+    value::function_set_full_entry(function, entry);
+}
+
+/// Full-argv entry for one fixed-shape assertion.
+///
+/// The shared binder supplies exactly one slot per declared parameter, in
+/// declaration order (`self` first), which is the layout [`dispatch`]'s
+/// positional binder already expects.
+macro_rules! fixed_assertion_entries {
+    ($($entry:ident: $method:literal $(, $names:literal)* $(,)?);* $(;)?) => {
+        $(
+            extern "C" fn $entry(arguments: *const i64) -> i64 {
+                let count = [$($names),*].len();
+                // SAFETY: the binder materialises one slot per declared
+                // parameter and this trampoline's signature has that many.
+                let slots = unsafe { std::slice::from_raw_parts(arguments, count) };
+                match dispatch($method, slots, &[]) {
+                    Some(result) => result,
+                    None => missing_method("TestCase", $method),
+                }
+            }
+        )*
+    };
+}
+
+fixed_assertion_entries! {
+    assert_is_subclass_entry: "assertIsSubclass", "self", "cls", "superclass", "msg";
+    assert_not_is_subclass_entry: "assertNotIsSubclass", "self", "cls", "superclass", "msg";
+    assert_starts_with_entry: "assertStartsWith", "self", "s", "prefix", "msg";
+    assert_not_starts_with_entry: "assertNotStartsWith", "self", "s", "prefix", "msg";
+    assert_ends_with_entry: "assertEndsWith", "self", "s", "suffix", "msg";
+    assert_not_ends_with_entry: "assertNotEndsWith", "self", "s", "suffix", "msg";
+    assert_logs_entry: "assertLogs", "self", "logger", "level";
+    assert_no_logs_entry: "assertNoLogs", "self", "logger", "level";
+}
+
+/// Expands the bound `(self, expected_warning, *args, **kwargs)` slots back
+/// into the call shape [`assert_warns`] consumes.
+fn warns_entry(arguments: *const i64, with_regex: bool, not_warns: bool) -> i64 {
+    let count = if with_regex { 5 } else { 4 };
+    // SAFETY: the binder materialises one slot per declared parameter.
+    let slots = unsafe { std::slice::from_raw_parts(arguments, count) };
+    let test_case = slots[0];
+    let expected = slots[1];
+    let (regex, args_index) = if with_regex { (slots[2], 3) } else { (NONE, 2) };
+    let extra = value::as_list(slots[args_index]).map_or(0, |items| items.len());
+    let mut args = Vec::with_capacity(2 + extra);
+    args.push(test_case);
+    args.push(expected);
+    if with_regex {
+        args.push(regex);
+    }
+    if let Some(items) = value::as_list(slots[args_index]) {
+        args.extend_from_slice(items);
+    }
+    let mut keywords = Vec::new();
+    if let Some(pairs) = value::as_dict(slots[args_index + 1]) {
+        for (name, item) in pairs {
+            if let Some(name) = value::as_str(*name) {
+                keywords.push((name.to_string(), *item));
+            }
+        }
+    }
+    // `args` is the authoritative positional list; keep every element visible
+    // while the assertion allocates (the list slot itself is rooted by the
+    // caller's frame).
+    let roots = heap::root_values(&args);
+    let result = assert_warns(&args, &keywords, with_regex, not_warns);
+    heap::release_roots(roots);
+    result
+}
+
+extern "C" fn assert_warns_entry(arguments: *const i64) -> i64 {
+    warns_entry(arguments, false, false)
+}
+
+extern "C" fn assert_warns_regex_entry(arguments: *const i64) -> i64 {
+    warns_entry(arguments, true, false)
+}
+
+extern "C" fn assert_not_warns_entry(arguments: *const i64) -> i64 {
+    warns_entry(arguments, false, true)
 }
 
 fn dispatch(function: &str, args: &[i64], keywords: &[(String, i64)]) -> Option<i64> {
@@ -120,8 +369,9 @@ fn dispatch(function: &str, args: &[i64], keywords: &[(String, i64)]) -> Option<
         "assertNotStartsWith" => Some(assert_tail(args, keywords, Tail::Prefix, false)),
         "assertEndsWith" => Some(assert_tail(args, keywords, Tail::Suffix, true)),
         "assertNotEndsWith" => Some(assert_tail(args, keywords, Tail::Suffix, false)),
-        "assertWarns" => Some(assert_warns(args, keywords, false)),
-        "assertWarnsRegex" => Some(assert_warns(args, keywords, true)),
+        "assertWarns" => Some(assert_warns(args, keywords, false, false)),
+        "assertWarnsRegex" => Some(assert_warns(args, keywords, true, false)),
+        "_assertNotWarns" => Some(assert_warns(args, keywords, false, true)),
         "assertLogs" => Some(assert_logs(args, keywords, false)),
         "assertNoLogs" => Some(assert_logs(args, keywords, true)),
         // Deprecated aliases (removed from CPython 3.12+ but still requested by
@@ -697,7 +947,13 @@ fn expected_name(expected: i64) -> String {
     }
 }
 
-fn new_warns_context(test_case: i64, expected: i64, regex: Option<i64>, msg: Option<i64>) -> i64 {
+fn new_warns_context(
+    test_case: i64,
+    expected: i64,
+    regex: Option<i64>,
+    msg: Option<i64>,
+    not_warns: bool,
+) -> i64 {
     let context = value::instance_new(warns_context_class());
     let roots = heap::root_values(&[context, test_case, expected]);
     value::instance_setattr(context, "test_case".to_string(), test_case);
@@ -705,41 +961,24 @@ fn new_warns_context(test_case: i64, expected: i64, regex: Option<i64>, msg: Opt
     value::instance_setattr(context, "expected_regex".to_string(), regex.unwrap_or(NONE));
     value::instance_setattr(context, "msg".to_string(), msg.unwrap_or(NONE));
     value::instance_setattr(context, "obj_name".to_string(), NONE);
-    value::instance_setattr(context, "not_warns".to_string(), FALSE);
+    value::instance_setattr(
+        context,
+        "not_warns".to_string(),
+        if not_warns { TRUE } else { FALSE },
+    );
     heap::release_roots(roots);
     context
 }
 
-/// Full-argv entry for `_assertNotWarns(self, expected_warning, msg=None)`.
-extern "C" fn assert_not_warns_entry(arguments: *const i64) -> i64 {
-    // SAFETY: the binder supplies one slot per declared parameter (three).
-    let slots = unsafe { std::slice::from_raw_parts(arguments, 3) };
-    assert_not_warns(slots)
-}
-
-/// `TestCase._assertNotWarns(expected_warning, msg=None)`: the context form of
-/// CPython's private helper. `warns_exit_impl` inverts the check when the
-/// context's `not_warns` flag is set.
-fn assert_not_warns(args: &[i64]) -> i64 {
-    let test_case = args.first().copied().unwrap_or(NONE);
-    let expected = args.get(1).copied().unwrap_or(NONE);
-    let msg = args.get(2).copied().filter(|value| *value != NONE);
-    if !valid_warning_argument(expected) {
-        exc::raise_with_message(
-            TYPE_ERROR,
-            "assertWarns() arg 1 must be a warning type or tuple of warning types",
-        );
-        return NONE;
-    }
-    let context = new_warns_context(test_case, expected, None, msg);
-    if context != NONE {
-        value::instance_setattr(context, "not_warns".to_string(), TRUE);
-    }
-    context
-}
-
-fn assert_warns(args: &[i64], keywords: &[(String, i64)], with_regex: bool) -> i64 {
-    let function = if with_regex {
+fn assert_warns(
+    args: &[i64],
+    keywords: &[(String, i64)],
+    with_regex: bool,
+    not_warns: bool,
+) -> i64 {
+    let function = if not_warns {
+        "_assertNotWarns"
+    } else if with_regex {
         "assertWarnsRegex"
     } else {
         "assertWarns"
@@ -809,10 +1048,10 @@ fn assert_warns(args: &[i64], keywords: &[(String, i64)], with_regex: bool) -> i
                 return NONE;
             }
         }
-        return new_warns_context(test_case, expected, regex, msg);
+        return new_warns_context(test_case, expected, regex, msg, not_warns);
     }
     let callable = positionals.remove(0);
-    let context = new_warns_context(test_case, expected, regex, None);
+    let context = new_warns_context(test_case, expected, regex, None, not_warns);
     let obj_name = value::function_name(callable);
     let roots = heap::root_values(&[context, callable]);
     if !obj_name.is_empty() {

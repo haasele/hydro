@@ -20,6 +20,7 @@ fn checker<'a>(prog: &'a LHir, inf: &'a mut Infer) -> Checker<'a> {
         spans: HashMap::new(),
         narrow: HashMap::new(),
         widened: HashSet::new(),
+        deferred_returns: Vec::new(),
     }
 }
 
@@ -2863,6 +2864,21 @@ fn conditional_expression_joins_the_branch_types() {
 }
 
 #[test]
+fn conditional_none_branch_keeps_an_open_else_expression_dynamic() {
+    // `deadline = None if timeout is None else 1.0 + timeout` must not pin the
+    // local to `None`: the else branch is still an open arithmetic result when
+    // the conditional is checked, so a later `deadline - 1.0` has to be
+    // accepted as a dynamic operation.
+    let source = "\
+def wait(timeout):
+    deadline = None if timeout is None else 1.0 + timeout
+    return deadline - 1.0
+";
+    crate::check_source(source, "test.py")
+        .expect("a conditional with a None branch must stay dynamic");
+}
+
+#[test]
 fn bitwise_operands_produce_int_or_dynamic_results() {
     for op in [
         BinOp::BitAnd,
@@ -3362,6 +3378,49 @@ fn percent_formatting_result_keeps_the_format_string_type() {
         .find(|f| f.name == "error")
         .expect("function error");
     assert_eq!(function.ret_ty, Type::Str);
+}
+
+#[test]
+fn str_percent_with_a_tuple_operand_keeps_the_str_result() {
+    // `str % value_or_tuple` is printf-style formatting: every operand shape
+    // (tuple, dict, a single object) is accepted and the result is the format
+    // string's own type. `multiprocessing/connection.py` formats a tuple with
+    // `%d`/`%s` placeholders.
+    assert_eq!(
+        op_result(BinOp::Mod, Type::Str, Type::Tuple),
+        Some(Type::Str)
+    );
+    assert_eq!(
+        op_result(BinOp::Mod, Type::Str, Type::Dict),
+        Some(Type::Str)
+    );
+    assert_eq!(op_result(BinOp::Mod, Type::Str, Type::Int), Some(Type::Str));
+    assert!(check_errors("def f(a, b):\n    return '%d-%s' % (a, b)\n").is_empty());
+    assert!(check_errors("def f(mapping):\n    return '%(name)s' % mapping\n").is_empty());
+}
+
+#[test]
+fn mixed_inferred_returns_do_not_pin_an_operator_result() {
+    // `connection.arbitrary_address` returns a tuple on one branch and a
+    // `%`-formatted string on another. The inferred return type is the join of
+    // the branches, so the still-open `%` result must not be pinned to the
+    // earlier tuple (which reported "str result used where tuple is expected").
+    let source = "\
+def address(family):
+    if family == 'AF_INET':
+        return ('localhost', 0)
+    elif family == 'AF_UNIX':
+        return 'sock'
+    else:
+        return '%d-%s' % (1, 2)
+";
+    assert!(
+        check_errors(source).is_empty(),
+        "{:?}",
+        check_errors(source)
+    );
+    let program = crate::check_source(source, "test.py").expect("mixed returns are dynamic");
+    assert_eq!(program_function(&program, "address").ret_ty, Type::Any);
 }
 
 #[test]
@@ -4019,4 +4078,121 @@ fn range_index_returns_int() {
         diags[0].message.contains("index"),
         "missing argument is diagnosed: {diags:?}"
     );
+}
+
+#[test]
+fn complex_methods_on_literals_resolve() {
+    let source = "a = (1+2j).__getnewargs__()\n\
+                  b = (1+2j).conjugate()\n\
+                  c = (1+2j).__abs__()\n";
+    let program = crate::check_source(source, "test.py").expect("complex methods are known");
+    assert_eq!(assigned_type(&program, 0), Type::Tuple);
+    assert_eq!(assigned_type(&program, 1), Type::Complex);
+    assert_eq!(assigned_type(&program, 2), Type::Float);
+
+    // An unknown method on a complex literal stays a static error.
+    assert_eq!(
+        check_errors("print((1+2j).nope())\n"),
+        vec!["type 'complex' has no method 'nope'"]
+    );
+}
+
+#[test]
+fn int_is_integer_and_round_resolve() {
+    let source = "a = (1).is_integer()\nb = (1).__round__(None)\n";
+    let program = crate::check_source(source, "test.py").expect("int methods are known");
+    assert_eq!(assigned_type(&program, 0), Type::Bool);
+    assert_eq!(assigned_type(&program, 1), Type::Int);
+}
+
+#[test]
+fn dict_update_takes_no_arguments_and_copy_returns_a_dict() {
+    let source = "d = {}\na = d.update()\nb = d.copy()\n";
+    let program = crate::check_source(source, "test.py").expect("update()/copy() typecheck");
+    assert_eq!(assigned_type(&program, 1), Type::None);
+    assert_eq!(assigned_type(&program, 2), Type::Dict);
+    // `update()` is callable without an operand.
+    crate::check_source("d = {}\nd.update()\n", "test.py").expect("update() is optional");
+}
+
+#[test]
+fn bytes_hex_accepts_separator_arguments() {
+    let source = "a = b'ab'.hex('.')\nb = b'ab'.hex('.', 8)\n";
+    let program = crate::check_source(source, "test.py").expect("bytes.hex arguments typecheck");
+    assert_eq!(assigned_type(&program, 0), Type::Str);
+    assert_eq!(assigned_type(&program, 1), Type::Str);
+    assert_eq!(
+        check_errors("b'ab'.hex('.', 8, 1)\n"),
+        vec!["bytes.hex() takes 0 to 2 positional argument(s) (3 given)"]
+    );
+}
+
+#[test]
+fn bytes_tuple_keys_and_item_assignment_defer_for_values() {
+    crate::check_source("m = bytes(1)\nprint(m[()])\n", "test.py")
+        .expect("a bytes-valued receiver defers a tuple key");
+    crate::check_source("m = bytes(1)\nm[0] = 1\n", "test.py")
+        .expect("a bytes-valued receiver defers item assignment");
+
+    // A written-out byte string keeps the static diagnostics.
+    assert_eq!(
+        check_errors("b'ab'[()]\n"),
+        vec!["bytes index must be int, not tuple"]
+    );
+    assert_eq!(
+        check_errors("b'ab'['x']\n"),
+        vec!["bytes index must be int, not str"]
+    );
+    assert_eq!(
+        check_errors("b'ab'[0] = 1\n"),
+        vec!["'bytes' object does not support item assignment"]
+    );
+}
+
+#[test]
+fn ord_accepts_bytes_like_arguments() {
+    let program = crate::check_source("a = ord(b'1')\n", "test.py")
+        .expect("ord accepts a one-byte bytes object");
+    assert_eq!(assigned_type(&program, 0), Type::Int);
+    // Non-str/bytes arguments are still rejected.
+    assert_eq!(
+        check_errors("print(ord(1))\n"),
+        vec!["ord() argument must be str, not int"]
+    );
+}
+
+#[test]
+fn unhashable_values_held_in_locals_defer_to_the_runtime() {
+    for source in [
+        "elem = [1]\ns = {1}\nprint(elem in s)\n",
+        "elem = [1]\ns = {1}\ns.add(elem)\n",
+        "s = {1}\ns.discard(set(range(3)))\n",
+        "key = [1]\nd = {}\nprint(key in d)\n",
+    ] {
+        assert!(check_errors(source).is_empty(), "{source}");
+    }
+
+    // Literal containers keep the static diagnostic.
+    assert_eq!(
+        check_errors("print([1] in {1})\n"),
+        vec!["unhashable type: 'list'"]
+    );
+    assert_eq!(
+        check_errors("s = {1}\ns.add([1])\n"),
+        vec!["unhashable type: 'list'"]
+    );
+    assert_eq!(
+        check_errors("s = {1}\ns.discard({1})\n"),
+        vec!["unhashable type: 'set'"]
+    );
+}
+
+#[test]
+fn concrete_local_reassigned_from_an_inferred_expression_defers() {
+    // `suboffsets = ()` and a later list-valued expression (test_buffer): the
+    // expression is inferred on its own instead of being pinned to the
+    // slot's earlier tuple type.
+    let source = "def f():\n    x = ()\n    x = [1] + [2]\n    return tuple(x)\n";
+    crate::check_source(source, "test.py")
+        .expect("a later list expression must not be pinned to the earlier tuple");
 }

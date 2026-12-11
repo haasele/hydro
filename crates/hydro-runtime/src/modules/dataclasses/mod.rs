@@ -7,6 +7,12 @@
 use super::ModuleDef;
 use super::*;
 
+/// Native dispatch names for the `__class_getitem__` classmethods CPython
+/// installs on `Field` and `InitVar`. They are not module attributes, so the
+/// per-module function table below is their only resolution site.
+const GETITEM_FIELD: &str = "Field.__class_getitem__";
+const GETITEM_INITVAR: &str = "InitVar.__class_getitem__";
+
 fn dataclasses_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "field" => dataclasses_field(args, Vec::new()),
@@ -14,8 +20,19 @@ fn dataclasses_call(function: &str, args: &[i64]) -> i64 {
         "is_dataclass" => dataclasses_is_dataclass(args[0]),
         "fields" => dataclasses_fields(args[0]),
         "asdict" => dataclasses_asdict(args, &[]),
+<<<<<<< HEAD
         "dataclass" => dataclasses_dataclass(args, Vec::new()),
         "make_dataclass" => dataclasses_make_dataclass(args, &[]),
+=======
+        // `Field[int]`/`InitVar[int]`: CPython installs
+        // `__class_getitem__ = classmethod(types.GenericAlias)`, so the bound
+        // owner and the subscript index become the alias origin/arguments.
+        GETITEM_FIELD | GETITEM_INITVAR => {
+            let owner = args.first().copied().unwrap_or(NONE);
+            let index = args.get(1).copied().unwrap_or(NONE);
+            crate::modules::typing::generic_alias_of_class(owner, index)
+        }
+>>>>>>> main
         _ => missing_attribute("dataclasses", function),
     }
 }
@@ -37,6 +54,27 @@ fn dataclasses_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)
     }
 }
 
+/// Builds a `dataclasses` helper class carrying CPython's
+/// `__class_getitem__ = classmethod(types.GenericAlias)` hook, so
+/// `Field[int]`/`InitVar[int]` produce a generic alias instead of
+/// `TypeError: type '...' is not subscriptable`.
+fn dataclasses_getitem_class(name: &str, getitem: &'static str) -> i64 {
+    let function = value::native_function_new("dataclasses", getitem, 2);
+    let roots = heap::root_values(&[function]);
+    let class = value::class_new_full(
+        name.to_string(),
+        NONE,
+        vec![(
+            "__class_getitem__".to_string(),
+            function,
+            hydro_ir::MethodKind::Classmethod,
+        )],
+        Vec::new(),
+    );
+    heap::release_roots(roots);
+    class
+}
+
 /// Cached `dataclasses.Field` class. Instances are the objects `field()`
 /// returns; `isinstance(field(), dataclasses.Field)` and `type(...)` observe
 /// this identity.
@@ -44,8 +82,21 @@ fn dataclasses_field_class() -> i64 {
     if let Some(cached) = globals::registry_get("dataclasses.Field") {
         return cached;
     }
-    let class = value::class_new("Field".to_string(), NONE, Vec::new());
+    let class = dataclasses_getitem_class("Field", GETITEM_FIELD);
     globals::registry_set("dataclasses.Field", class);
+    class
+}
+
+/// Cached `dataclasses.InitVar` class.
+///
+/// CPython defines it as a plain class with the same `__class_getitem__`
+/// classmethod as `Field`; annotations use the subscripted form.
+fn dataclasses_initvar_class() -> i64 {
+    if let Some(cached) = globals::registry_get("dataclasses.InitVar") {
+        return cached;
+    }
+    let class = dataclasses_getitem_class("InitVar", GETITEM_INITVAR);
+    globals::registry_set("dataclasses.InitVar", class);
     class
 }
 
@@ -1793,10 +1844,16 @@ fn field_is_initvar(field: i64) -> bool {
 /// this module's constants.
 fn dataclasses_constant(name: &str) -> Option<i64> {
     match name {
+<<<<<<< HEAD
         // The frontend expands a statically visible `@dataclass`; a module
         // compiled at runtime evaluates the decorator expression, so the
         // module attribute is the real callable.
         "dataclass" => Some(dataclass_function()),
+=======
+        // The `@dataclass` decorator is expanded by the frontend; the runtime
+        // value only has to exist for the import.
+        "dataclass" => Some(NONE),
+>>>>>>> main
         "InitVar" => Some(dataclasses_initvar_class()),
         // `Field` is a real class: `dataclasses.field()` returns instances of
         // it and `isinstance`/`type` observe the cached class.
@@ -1822,13 +1879,27 @@ fn dataclasses_call_kw_hook(
     dataclasses_call_kw(function, args, keywords.to_vec())
 }
 
+/// Arity table for the classmethod hooks the central spec does not model
+/// (they are class attributes, not module functions).
+static CLASS_GETITEM_SPECS: &[stdlib::FunctionSpec] = &[
+    native_member(GETITEM_FIELD, 2, 2),
+    native_member(GETITEM_INITVAR, 2, 2),
+];
+
+fn dataclasses_function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {
+    CLASS_GETITEM_SPECS.iter().find(|spec| spec.name == name)
+}
+
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(dataclasses_call),
     call_kw: Some(dataclasses_call_kw_hook),
     constant: Some(dataclasses_constant),
+<<<<<<< HEAD
     // `dataclasses.dataclass` is also a callable value (the module constant),
     // so a call through that value resolves its arity and keyword support
     // here; the central spec only declares the constant.
+=======
+>>>>>>> main
     function_spec: Some(dataclasses_function_spec),
     ..ModuleDef::EMPTY
 };

@@ -1834,16 +1834,21 @@ fn add_method(args: &[i64]) -> i64 {
         return value::NOT_IMPLEMENTED;
     };
     if !is_array(other) {
-        return value::NOT_IMPLEMENTED;
-    }
-    let Some(other_descr) = code_of(other) else {
-        return value::NOT_IMPLEMENTED;
-    };
-    if other_descr.code != descr.code {
+        // Direct dunder calls report CPython's slot error instead of
+        // returning NotImplemented (the binary operator turns it into the
+        // generic unsupported-operand TypeError).
         return type_error(&format!(
             "can only append array (not \"{}\") to array",
             value::type_name_of(other)
         ));
+    }
+    let Some(other_descr) = code_of(other) else {
+        return type_error("bad argument type for built-in operation");
+    };
+    if other_descr.code != descr.code {
+        // CPython's array_add reports the slot error for a type-code
+        // mismatch (the operands are both arrays but not concatenable).
+        return type_error("bad argument type for built-in operation");
     }
     let mut raw = raw_snapshot(obj);
     raw.extend_from_slice(&raw_snapshot(other));
@@ -1884,16 +1889,16 @@ fn iadd_method(args: &[i64]) -> i64 {
         return value::NOT_IMPLEMENTED;
     };
     if !is_array(other) {
-        return value::NOT_IMPLEMENTED;
-    }
-    let Some(other_descr) = code_of(other) else {
-        return value::NOT_IMPLEMENTED;
-    };
-    if other_descr.code != descr.code {
         return type_error(&format!(
             "can only append array (not \"{}\") to array",
             value::type_name_of(other)
         ));
+    }
+    let Some(other_descr) = code_of(other) else {
+        return type_error("bad argument type for built-in operation");
+    };
+    if other_descr.code != descr.code {
+        return type_error("bad argument type for built-in operation");
     }
     let extra = raw_snapshot(other);
     if !push_raw(obj, &extra) {

@@ -3,6 +3,66 @@
 use super::ModuleDef;
 use super::*;
 
+/// CPython assigns every double-underscore module attribute to the *same*
+/// function object as its canonical spelling (`operator.__abs__ is
+/// operator.abs`). Attribute resolution would otherwise mint a value for the
+/// alias name, so the module hook resolves aliases to their canonical value.
+const DUNDER_ALIASES: [(&str, &str); 46] = [
+    ("__abs__", "abs"),
+    ("__add__", "add"),
+    ("__and__", "and_"),
+    ("__call__", "call"),
+    ("__concat__", "concat"),
+    ("__contains__", "contains"),
+    ("__delitem__", "delitem"),
+    ("__eq__", "eq"),
+    ("__floordiv__", "floordiv"),
+    ("__ge__", "ge"),
+    ("__getitem__", "getitem"),
+    ("__gt__", "gt"),
+    ("__iadd__", "iadd"),
+    ("__iand__", "iand"),
+    ("__iconcat__", "iconcat"),
+    ("__ifloordiv__", "ifloordiv"),
+    ("__ilshift__", "ilshift"),
+    ("__imatmul__", "imatmul"),
+    ("__imod__", "imod"),
+    ("__imul__", "imul"),
+    ("__index__", "index"),
+    ("__inv__", "inv"),
+    ("__invert__", "invert"),
+    ("__ior__", "ior"),
+    ("__ipow__", "ipow"),
+    ("__irshift__", "irshift"),
+    ("__isub__", "isub"),
+    ("__itruediv__", "itruediv"),
+    ("__ixor__", "ixor"),
+    ("__le__", "le"),
+    ("__lshift__", "lshift"),
+    ("__lt__", "lt"),
+    ("__matmul__", "matmul"),
+    ("__mod__", "mod"),
+    ("__mul__", "mul"),
+    ("__ne__", "ne"),
+    ("__neg__", "neg"),
+    ("__not__", "not_"),
+    ("__or__", "or_"),
+    ("__pos__", "pos"),
+    ("__pow__", "pow"),
+    ("__rshift__", "rshift"),
+    ("__setitem__", "setitem"),
+    ("__sub__", "sub"),
+    ("__truediv__", "truediv"),
+    ("__xor__", "xor"),
+];
+
+/// Canonical spelling of an `operator` double-underscore alias.
+fn canonical_name(name: &str) -> Option<&'static str> {
+    DUNDER_ALIASES
+        .iter()
+        .find_map(|&(alias, canonical)| (alias == name).then_some(canonical))
+}
+
 /// The result of `operator.index` when `v` is already an exact integer:
 /// tagged `int` and heap `BigInt` stay as they are, while `bool` becomes the
 /// corresponding `int` (`True.__index__()` is `1`, not `True`), matching
@@ -14,7 +74,17 @@ fn exact_index_value(v: i64) -> Option<i64> {
     match v {
         TRUE => Some(ops::int_result(1)),
         FALSE => Some(ops::int_result(0)),
-        _ => None,
+        _ => {
+            // An `int` subclass is still a `PyLong`: `PyNumber_Index` returns
+            // its underlying exact integer without consulting an overridden
+            // `__index__`.
+            let payload = value::scalar_payload(v)?;
+            if payload != v {
+                exact_index_value(payload)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -30,6 +100,20 @@ fn operator_index(a: i64) -> i64 {
     if let Some(result) = ops::instance_method_call(a, "__index__", &[a]) {
         if exc::pending() {
             return NONE;
+        }
+        // CPython 3.14 deprecates a `__index__` that returns bool; the value
+        // still converts to the corresponding int.
+        if result == TRUE || result == FALSE {
+            let message = value::str_alloc(
+                "In Python 3.14, __index__ returned bool instead of int".to_string(),
+            );
+            let category = exc::exception_class(exc::DEPRECATION_WARNING);
+            let roots = crate::heap::root_values(&[message, category]);
+            let _ = crate::modules::warnings::call("warn", &[message, category]);
+            crate::heap::release_roots(roots);
+            if exc::pending() {
+                return NONE;
+            }
         }
         if let Some(index) = exact_index_value(result) {
             return index;
@@ -115,7 +199,26 @@ fn operator_compare_digest(a: i64, b: i64) -> i64 {
     }
 }
 
+/// The `__text_signature__` value CPython exposes for an `operator` callable.
+///
+/// `inspect` parses this Argument Clinic text before falling back to the
+/// synthesized `__code__` shape, so the module-level factories and the
+/// callable values they produce report the same signatures CPython does.
+/// Every produced getter/caller takes just the receiver.
+pub(crate) fn text_signature(function: &str) -> Option<&'static str> {
+    match function {
+        "attrgetter" => Some("(attr, /, *attrs)"),
+        "itemgetter" => Some("(item, /, *items)"),
+        "methodcaller" => Some("(name, /, *args, **kwargs)"),
+        _ => None,
+    }
+}
+
 fn operator_call(function: &str, args: &[i64]) -> i64 {
+    // A direct `operator.__abs__(x)` module call reaches the dispatcher with
+    // the alias spelling; it runs the canonical body like CPython's shared
+    // function object.
+    let function = canonical_name(function).unwrap_or(function);
     match function {
         "attrgetter" => {
             let mut names = Vec::with_capacity(args.len());
@@ -149,9 +252,11 @@ fn operator_call(function: &str, args: &[i64]) -> i64 {
         "index" => return operator_index(args[0]),
         "_compare_digest" => return operator_compare_digest(args[0], args[1]),
         "length_hint" => return operator_length_hint(args),
-        // `operator.contains(a, b)` is `b in a`; `operator.countOf(a, b)`
-        // counts the items equal to `b`.
+        // `operator.contains(a, b)` is `b in a`; `operator.indexOf(a, b)` and
+        // `operator.countOf(a, b)` are `_PySequence_IterSearch`'s index and
+        // count operations.
         "contains" => return operator_contains(args[0], args[1]),
+        "indexOf" => return operator_index_of(args[0], args[1]),
         "countOf" => return operator_count_of(args[0], args[1]),
         // The subscript protocols, exactly as the `[]` syntax performs them.
         "getitem" => return container::subscript(args[0], args[1]),
@@ -173,21 +278,42 @@ fn operator_call(function: &str, args: &[i64]) -> i64 {
         "le" => Some(ops::OP_LE),
         "gt" => Some(ops::OP_GT),
         "ge" => Some(ops::OP_GE),
+        // CPython exposes the rich comparison functions under both the
+        // operator spelling and the dunder alias (`operator.__lt__ is
+        // operator.lt` is not identity-true there, but both call it).
+        "__eq__" => Some(ops::OP_EQ),
+        "__ne__" => Some(ops::OP_NE),
+        "__lt__" => Some(ops::OP_LT),
+        "__le__" => Some(ops::OP_LE),
+        "__gt__" => Some(ops::OP_GT),
+        "__ge__" => Some(ops::OP_GE),
         "and_" => Some(ops::OP_BIT_AND),
         "or_" => Some(ops::OP_BIT_OR),
         "xor" => Some(ops::OP_BIT_XOR),
         _ => None,
     };
     if let Some(op) = binary {
+        // `None` counts as a PEP 604 union member only when the other operand
+        // is a real type; two bare `None` operands are just the `|` protocol
+        // on `NoneType`, which has no `__or__` (CPython reports the usual
+        // unsupported-operand `TypeError`).
+        if op == ops::OP_BIT_OR && args[0] == NONE && args[1] == NONE {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                "unsupported operand type(s) for |: 'NoneType' and 'NoneType'",
+            );
+        }
         return ops::binop(op, args[0], args[1]);
     }
     match function {
         "neg" => ops::unop(ops::OP_NEG, args[0]),
         "pos" => ops::unop(ops::OP_POS, args[0]),
         "invert" | "inv" => ops::unop(ops::OP_INVERT, args[0]),
+        // `not_` shares the `not` operator's protocol path, so a raising
+        // `__bool__` propagates its exception.
         "not_" => ops::unop(ops::OP_NOT, args[0]),
         "abs" => crate::builtins::abs(args[0]),
-        "truth" => value::bool_value(value::truthy(args[0])),
+        "truth" => value::truthy_value(args[0]),
         _ => missing_attribute("operator", function),
     }
 }
@@ -233,41 +359,54 @@ fn operator_length_hint(args: &[i64]) -> i64 {
     }
 }
 
-/// Types whose containment the `in` operator implements natively (mapping
-/// key lookup, set membership, substring search, range arithmetic, ...).
-fn operator_native_containment(value_arg: i64) -> bool {
-    value::as_list(value_arg).is_some()
-        || value::as_tuple(value_arg).is_some()
-        || value::as_dict(value_arg).is_some()
-        || value::as_defaultdict(value_arg).is_some()
-        || value::as_str(value_arg).is_some()
-        || value::as_bytes(value_arg).is_some()
-        || value::as_memoryview(value_arg).is_some()
-        || value::as_dict_view(value_arg).is_some()
-        || value::as_set(value_arg).is_some()
-        || value::as_range(value_arg).is_some()
+/// `operator.contains(a, b)`: `b in a`.
+///
+/// The `in` operator already implements CPython's complete containment
+/// protocol: builtin containers, a class `__contains__`, and the
+/// `_PySequence_IterSearch` fallback that iterates objects (including the
+/// legacy `__getitem__` protocol and plain iterators).
+fn operator_contains(haystack: i64, needle: i64) -> i64 {
+    ops::binop(ops::OP_IN, needle, haystack)
 }
 
-/// `operator.contains(a, b)`: `b in a`. Builtin containers and objects that
-/// define `__contains__` use the `in` operator directly; anything else falls
-/// back to CPython's `_PySequence_IterSearch`, which iterates and compares
-/// with identity-or-equality.
-fn operator_contains(haystack: i64, needle: i64) -> i64 {
-    if operator_native_containment(haystack) {
-        return ops::binop(ops::OP_IN, needle, haystack);
+/// Starts `_PySequence_IterSearch` over `iterable`.
+///
+/// `operation` names the CPython spellings: `"index"` reports `argument of
+/// type 'X' is not iterable` and `"contains"` reports `argument of type 'X'
+/// is not a container or iterable`; both come from a `TypeError` raised by
+/// `iter()`. Returns `None` when an exception is pending.
+fn sequence_search_start(iterable: i64, operation: &str) -> Option<i64> {
+    let iterator = iter::iter_new(iterable);
+    if !exc::pending() {
+        return Some(iterator);
     }
-    if value::as_instance(haystack).is_some() {
-        let defines_contains = value::instance_class_value(haystack)
-            .and_then(|class| value::class_lookup(class, "__contains__"))
-            .is_some();
-        if defines_contains {
-            return ops::binop(ops::OP_IN, needle, haystack);
-        }
+    if exc::pending_tag() == i64::from(TYPE_ERROR) {
+        exc::clear();
+        let message = if operation == "contains" {
+            format!(
+                "argument of type '{}' is not a container or iterable",
+                value::type_name_of(iterable)
+            )
+        } else {
+            format!(
+                "argument of type '{}' is not iterable",
+                value::type_name_of(iterable)
+            )
+        };
+        exc::raise_with_message(TYPE_ERROR, &message);
     }
-    let iterator = iter::iter_new(haystack);
-    if exc::pending() {
+    None
+}
+
+/// `operator.indexOf(a, b)`: first position of `b` in `a`, or `ValueError`.
+///
+/// This is CPython's `PySequence_Index`: iterate with identity-or-equality and
+/// fail with `sequence.index(x): x not in sequence` when no item matches.
+fn operator_index_of(iterable: i64, needle: i64) -> i64 {
+    let Some(iterator) = sequence_search_start(iterable, "index") else {
         return NONE;
-    }
+    };
+    let mut index: i64 = 0;
     loop {
         let mut item = NONE;
         let status = iter::iter_next(iterator, &mut item);
@@ -275,14 +414,18 @@ fn operator_contains(haystack: i64, needle: i64) -> i64 {
             return NONE;
         }
         if status == 0 {
-            return value::FALSE;
+            return exc::raise_with_message(
+                VALUE_ERROR,
+                "sequence.index(x): x not in sequence",
+            );
         }
-        if container::equals(item, needle) {
-            return value::TRUE;
+        if item == needle || container::equals(item, needle) {
+            return ops::int_result(index);
         }
         if exc::pending() {
             return NONE;
         }
+        index = index.saturating_add(1);
     }
 }
 
@@ -290,10 +433,9 @@ fn operator_contains(haystack: i64, needle: i64) -> i64 {
 /// or equality, matching CPython's `PySequence_Count` (which is why repeated
 /// NaN objects and equal-but-distinct dicts are counted).
 fn operator_count_of(iterable: i64, needle: i64) -> i64 {
-    let iterator = iter::iter_new(iterable);
-    if exc::pending() {
+    let Some(iterator) = sequence_search_start(iterable, "count") else {
         return NONE;
-    }
+    };
     let mut count: i64 = 0;
     loop {
         let mut item = NONE;
@@ -313,10 +455,73 @@ fn operator_count_of(iterable: i64, needle: i64) -> i64 {
     }
 }
 
+/// The `operator` module attributes `module_get_default_named` resolves
+/// itself: a double-underscore alias returns the canonical function value, so
+/// `operator.__abs__ is operator.abs` holds. The value is the registry-cached
+/// native function of the canonical name (see
+/// [`value::native_function_cached`]), which is exactly what a read of the
+/// canonical spelling returns.
+fn getattr_module(module: &str, name: &str) -> Option<i64> {
+    let canonical = canonical_name(name)?;
+    let spec = stdlib::function(module, canonical)?;
+    // Use the same module spelling a canonical read of this import name uses,
+    // so `_operator.__abs__ is _operator.abs` holds as well.
+    let module_name = stdlib::module(module).map(|spec| spec.name).unwrap_or("operator");
+    Some(value::native_function_cached(
+        module_name,
+        spec.name,
+        spec.max_args,
+    ))
+}
+
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(operator_call),
+    getattr_module: Some(getattr_module),
     ..ModuleDef::EMPTY
 };
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    /// Every double-underscore attribute resolves to the canonical value,
+    /// including its user-visible name (`operator.__abs__.__name__ == 'abs'`).
+    #[test]
+    fn dunder_aliases_match_their_canonical_function_value() {
+        crate::exc::init();
+        for (alias, canonical) in DUNDER_ALIASES {
+            let spec = stdlib::function("operator", canonical).expect("canonical operator spec");
+            assert_eq!(spec.name, canonical, "{alias}: canonical name mismatch");
+            let alias_value = getattr_module("operator", alias).expect("alias served");
+            let canonical_value =
+                value::native_function_cached("operator", spec.name, spec.max_args);
+            assert_eq!(alias_value, canonical_value, "{alias} != {canonical}");
+            assert_eq!(value::function_name(alias_value), canonical);
+        }
+        // The accelerator spelling resolves to its own canonical value, the
+        // one a read of `_operator.abs` returns.
+        let alias_value = getattr_module("_operator", "__abs__").expect("_operator alias served");
+        let canonical_value = value::native_function_cached("_operator", "abs", 1);
+        assert_eq!(alias_value, canonical_value);
+    }
+
+    /// A direct module call with the alias spelling runs the canonical body.
+    #[test]
+    fn alias_calls_dispatch_to_the_canonical_body() {
+        crate::exc::init();
+        let argument = crate::ops::int_result(-7);
+        assert_eq!(
+            operator_call("__abs__", &[argument]),
+            operator_call("abs", &[argument])
+        );
+        let pair = value::tuple_new(vec![argument]);
+        let index = crate::ops::int_result(0);
+        assert_eq!(
+            operator_call("__getitem__", &[pair, index]),
+            operator_call("getitem", &[pair, index])
+        );
+    }
+}

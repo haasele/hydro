@@ -81,7 +81,7 @@ pub(crate) use math::floor_sqrt_int;
 #[allow(unused_imports)]
 pub(crate) use pathlib::pathlib_instantiate;
 #[allow(unused_imports)]
-pub(crate) use random::random_method;
+pub(crate) use random::{random_method, random_method_kw};
 #[allow(unused_imports)]
 pub(crate) use sys::{python_hexversion, recursion_limit};
 pub(crate) use threading::THREAD_STACK_SIZE;
@@ -314,7 +314,17 @@ fn resolve_native(
     module: &str,
     function: &str,
 ) -> Option<(&'static str, &'static str, &'static stdlib::FunctionSpec)> {
-    let module_name = stdlib::module(module)?.name;
+    let Some(central) = stdlib::module(module) else {
+        // A fallback-only directory module (`subprocess`) has no central
+        // spec: the vendored Python source is the provider, and the native
+        // dispatcher only serves internal callers. Its directory-local table
+        // supplies both the arity and the interned module name.
+        let definition = registry::lookup(module)?;
+        let spec = definition.function_spec?(function)?;
+        let module_name = registry::canonical_name(module)?;
+        return Some((module_name, spec.name, spec));
+    };
+    let module_name = central.name;
     if let Some(spec) = supplemental_function(module, function) {
         return Some((module_name, spec.name, spec));
     }
@@ -597,7 +607,10 @@ fn alias_target(module: &str) -> Option<&'static str> {
         "_statistics" => "statistics",
         "_queue" => "queue",
         "_bisect" => "bisect",
-        "_heapq" => "heapq",
+        // `_heapq` is deliberately absent: `_heapq.heapify.__module__` must be
+        // `_heapq` (test_heapq checks the accelerator's own spelling), and the
+        // `_heapq` spec already dispatches into the shared heapq
+        // implementation.
         "_struct" => "struct",
         "_asyncio" => "asyncio",
         "_multiprocessing" => "multiprocessing",
@@ -672,7 +685,7 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     // `ntpath` member keeps sharing `os.path`'s platform behaviour through
     // the alias below).
     if module == "ntpath" && name == "splitroot" {
-        return value::native_function_new("ntpath", "splitroot", 1);
+        return value::native_function_cached("ntpath", "splitroot", 1);
     }
     // Accelerator and platform alias modules (`_abc`, `_types`, `posix`,
     // `posixpath`, `_frozen_importlib_external`, ...) expose the members of
@@ -714,7 +727,7 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     }
     if let Some(spec) = stdlib::function(module, name) {
         let module_name = stdlib::module(module).map(|m| m.name).unwrap_or("<module>");
-        return value::native_function_new(module_name, spec.name, spec.max_args);
+        return value::native_function_cached(module_name, spec.name, spec.max_args);
     }
     if stdlib::constant(module, name).is_some() {
         return constant_value(module, name);
@@ -1271,6 +1284,11 @@ const SYS_PATH_CACHE: &str = "sys.path";
 /// `sys.path_importer_cache`: a real dict, cached for stable identity.
 const SYS_PATH_IMPORTER_CACHE: &str = "sys.path_importer_cache";
 
+/// User-module generation already merged into the cached `sys.modules` dict.
+///
+/// Starts at `u64::MAX` so the first read always performs the scan.
+static LAST_USER_MODULE_SYNC: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// `sys.modules`: native modules from [`stdlib::MODULES`] plus every compiled
 /// user module discovered in the globals store, in deterministic order.
 ///
@@ -1308,8 +1326,24 @@ fn sys_modules() -> i64 {
 /// is registered it stays for the rest of the run (like CPython's
 /// `sys.modules`); only [`globals::reset`] clears the registry.
 fn sync_user_modules(modules: i64) {
+    // The globals store is scanned for user modules, which is O(globals) and
+    // therefore far too expensive to repeat on every name resolution (a tight
+    // loop resolving `sorted`/`list` would otherwise rescan the whole store on
+    // every iteration). Skip the scan while no user module global was stored.
+    let version = globals::user_module_version();
+    if LAST_USER_MODULE_SYNC.load(Ordering::Acquire) == version {
+        return;
+    }
+    let mut known: HashSet<String> = value::as_dict(modules)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(key, _)| value::as_str(*key).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     for name in globals::module_names() {
-        if registry_contains(modules, &name) {
+        if !known.insert(name.clone()) {
             continue;
         }
         let key = value::str_alloc(name.clone());
@@ -1318,6 +1352,7 @@ fn sync_user_modules(modules: i64) {
         container::dict_set(modules, key, module);
         crate::heap::release_roots(roots);
     }
+    LAST_USER_MODULE_SYNC.store(version, Ordering::Release);
 }
 
 /// Whether the registry dict already maps `name`, without rebuilding it.
@@ -1719,24 +1754,42 @@ fn sys_implementation() -> i64 {
     implementation
 }
 
-/// Builds `sys.path` from the environment.
+/// Builds `sys.path` from the environment and the running program.
 ///
-/// Order: `HYDRO_SITE_PACKAGES`, the site-packages directories of
-/// `VIRTUAL_ENV` then `CONDA_PREFIX`, `PYTHONPATH` and finally the
-/// pure-Python standard library modules vendored with Hydro (`stdlib/py`, see
-/// [`bundled_stdlib_root`]). The vendored tree comes last so any explicit
+/// The main script's directory comes first, like CPython's `sys.path[0]`.
+/// Official-test helpers such as `test.support.findfile` resolve relative
+/// data files (`subprocessdata/fd_status.py`) against the script directory;
+/// without it they return a relative path that cannot be executed from the
+/// test runner's working directory.
+///
+/// The rest is ordered as before: `HYDRO_SITE_PACKAGES`, the site-packages
+/// directories of `VIRTUAL_ENV` then `CONDA_PREFIX`, `PYTHONPATH` and finally
+/// the pure-Python standard library modules vendored with Hydro (`stdlib/py`,
+/// see [`bundled_stdlib_root`]). The vendored tree comes last so any explicit
 /// environment root shadows it; no other stdlib override variable is
 /// consulted. Empty, missing and non-directory entries are dropped and
 /// duplicates are kept once, so the result is deterministic for a given
 /// environment.
 pub(crate) fn search_path() -> Vec<String> {
-    search_path_from(
+    let mut path = Vec::new();
+    // Only a JIT program has a source file; an AOT binary's argv[0] is the
+    // executable, not a script to resolve imports against.
+    if let Some(source) = crate::concurrency::process::jit_source() {
+        if let Some(directory) = source.parent() {
+            let directory = directory.to_string_lossy().into_owned();
+            if !directory.is_empty() {
+                path.push(directory);
+            }
+        }
+    }
+    path.extend(search_path_from(
         std::env::var_os("HYDRO_SITE_PACKAGES").as_deref(),
         std::env::var_os("PYTHONPATH").as_deref(),
         std::env::var_os("VIRTUAL_ENV").as_deref(),
         std::env::var_os("CONDA_PREFIX").as_deref(),
         bundled_stdlib_root().as_deref(),
-    )
+    ));
+    path
 }
 
 /// Directory of the pure-Python standard library modules vendored with Hydro
@@ -2228,7 +2281,7 @@ mod tests {
         // Native function as a map callback.
         let values = value::list_new(vec![int(1), int(4), int(9)]);
         let mapped = crate::builtins::map(sqrt, values);
-        let items = value::as_list(mapped).expect("list");
+        let items = value::as_list(crate::core::builtins::list_from(mapped)).expect("list");
         assert_eq!(items.len(), 3);
         assert_eq!(as_float(items[0]), 1.0);
         assert_eq!(as_float(items[2]), 3.0);
@@ -2238,6 +2291,7 @@ mod tests {
         let truth = get("operator", "truth");
         let candidates = value::list_new(vec![int(0), int(2), NONE, string("x")]);
         let filtered = crate::builtins::filter(truth, candidates);
+<<<<<<< HEAD
         let mut items = Vec::new();
         let mut item = NONE;
         loop {
@@ -2248,6 +2302,9 @@ mod tests {
             }
             items.push(item);
         }
+=======
+        let items = value::as_list(crate::core::builtins::list_from(filtered)).expect("list");
+>>>>>>> main
         assert_eq!(items.len(), 2);
     }
     #[test]
@@ -2522,7 +2579,7 @@ mod tests {
 
         let values = value::list_new(vec![int(1), int(9)]);
         let mapped = crate::abi::hydro_map(sqrt, values);
-        let items = value::as_list(mapped).expect("list");
+        let items = value::as_list(crate::abi::hydro_list_from(mapped)).expect("list");
         assert_eq!(as_float(items[1]), 3.0);
         exc::init();
         assert_eq!(
@@ -3007,7 +3064,11 @@ mod tests {
                 .name,
             "ABCMeta"
         );
-        assert_eq!(call("abc", "abstractmethod", &[payload]), payload);
+        // `abstractmethod` sets `__isabstractmethod__` on its argument; a
+        // string has no attribute namespace, so CPython reports AttributeError.
+        assert_eq!(call("abc", "abstractmethod", &[payload]), NONE);
+        assert_eq!(exc::pending_tag(), i64::from(crate::exc::ATTRIBUTE_ERROR));
+        exc::clear();
         assert!(value::as_integer(call("abc", "get_cache_token", &[])).is_some());
 
         // `enum` is the vendored `stdlib/enum.py`, so no native surface exists.

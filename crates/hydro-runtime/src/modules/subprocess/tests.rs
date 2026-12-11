@@ -835,6 +835,9 @@ fn call_validates_its_arguments() {
         ),
         NONE
     );
-    assert_eq!(exc::pending_tag(), i64::from(OS_ERROR));
+    assert_eq!(
+        exc::pending_tag(),
+        i64::from(crate::exc::FILE_NOT_FOUND_ERROR)
+    );
     clear_error();
 }

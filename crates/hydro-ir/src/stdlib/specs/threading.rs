@@ -7,17 +7,37 @@ pub static THREADING: ModuleSpec = ModuleSpec {
     functions: &[
         // `Thread(group=None, target=None, name=None, args=(), kwargs=None,
         // *, daemon=None, context=None)`: Hydro uses a reduced slot layout
-        // (`target`, `args`, `name`, `daemon`, `kwargs`) so existing callers
-        // keep their positional order while `kwargs` can be bound by name and
-        // merged onto the target invocation. Every slot defaults to `None`,
-        // so `Thread()` is valid.
+        // (`target`, `args`, `name`, `daemon`, `kwargs`, `context`) so
+        // existing callers keep their positional order while `kwargs` can be
+        // bound by name and merged onto the target invocation and `context`
+        // selects the `contextvars.Context` the body runs in. Every slot
+        // defaults to `None`, so `Thread()` is valid.
         kw(
             "Thread",
             0,
-            5,
+            6,
             Type::Any,
-            &["target", "args", "name", "daemon", "kwargs"],
+            &["target", "args", "name", "daemon", "kwargs", "context"],
         ),
+        // `Timer(interval, function, args=None, kwargs=None)`: a Thread
+        // subclass whose `run` waits for the interval and then calls the
+        // target unless `cancel()` set the finished event first.
+        kw(
+            "Timer",
+            2,
+            4,
+            Type::Any,
+            &["interval", "function", "args", "kwargs"],
+        ),
+        kw_dynamic(
+            "_timer_init",
+            1,
+            5,
+            Type::None,
+            &["self", "interval", "function", "args", "kwargs"],
+        ),
+        f("_timer_run", 1, 1, Type::None),
+        f("_timer_cancel", 1, 1, Type::None),
         f("Lock", 0, 0, Type::Any),
         f("RLock", 0, 0, Type::Any),
         f("Event", 0, 0, Type::Any),
@@ -51,6 +71,26 @@ pub static THREADING: ModuleSpec = ModuleSpec {
         // `Thread()` with no target runs an empty body, exactly like the
         // no-op `run` CPython installs when `target is None`.
         f("_thread_noop", 0, 0, Type::None),
+        // `threading.Thread`'s class-valued native method bodies. `__init__`
+        // decodes the reduced constructor slots; `join` accepts its timeout
+        // by keyword like CPython.
+        kw(
+            "_thread_init",
+            1,
+            7,
+            Type::None,
+            &["self", "target", "args", "name", "daemon", "kwargs", "context"],
+        ),
+        f("_thread_run", 1, 1, Type::None),
+        f("_thread_start", 1, 1, Type::None),
+        kw("_thread_join", 1, 2, Type::None, &["self", "timeout"]),
+        f("_thread_is_alive", 1, 1, Type::Bool),
+        f("_thread_get_name", 1, 1, Type::Str),
+        f("_thread_set_name", 2, 2, Type::None),
+        f("_thread_get_daemon", 1, 1, Type::Bool),
+        f("_thread_set_daemon", 2, 2, Type::None),
+        f("_thread_get_ident", 1, 1, Type::Any),
+        f("_thread_get_native_id", 1, 1, Type::Any),
         // `threading.excepthook(args)` and its saved original: the callable
         // hook invoked for an uncaught worker exception. The default reports
         // through the runtime's exception printer.

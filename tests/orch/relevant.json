@@ -44,10 +44,6 @@
       "first_error": "FAILED <__main__.TestGdbm testMethod=test_bool_empty>: AttributeError: 'Namespace' object has no attribute 'open'",
       "reason": "expected_fail"
     },
-    "test_descr.py": {
-      "first_error": "error[HYD0103]: classmethod() does not accept the keyword argument 'kw'",
-      "reason": "expected_fail"
-    },
     "test_devpoll.py": {
       "first_error": "error[HYD0201]: module 'select' has no attribute 'devpoll'",
       "reason": "expected_fail"
@@ -294,6 +290,7 @@
     "test_decorators.py",
     "test_defaultdict.py",
     "test_deque.py",
+    "test_descr.py",
     "test_descrtut.py",
     "test_dict.py",
     "test_dictcomps.py",

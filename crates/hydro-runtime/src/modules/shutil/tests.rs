@@ -181,7 +181,7 @@ fn copyfile_copies_contents_and_rejects_directories() {
     let directory_arg = text(&directory.to_string_lossy());
     let target_arg = text(&root.join("out.txt").to_string_lossy());
     let result = call("copyfile", &[directory_arg, target_arg]);
-    assert_eq!(error_tag(result), OS_ERROR as i64);
+    assert_eq!(error_tag(result), crate::exc::IS_A_DIRECTORY_ERROR as i64);
 
     // Copying a file onto itself must not truncate it.
     let source_arg = text(&source.to_string_lossy());
@@ -269,7 +269,10 @@ fn rmtree_removes_trees_and_rejects_files() {
     let file = root.join("file.txt");
     fs::write(&file, b"data").expect("write file");
     let file_arg = text(&file.to_string_lossy());
-    assert_eq!(error_tag(call("rmtree", &[file_arg])), OS_ERROR as i64);
+    assert_eq!(
+        error_tag(call("rmtree", &[file_arg])),
+        crate::exc::NOT_A_DIRECTORY_ERROR as i64
+    );
 
     let file_arg = text(&file.to_string_lossy());
     let true_arg = value::TRUE;
@@ -279,7 +282,10 @@ fn rmtree_removes_trees_and_rejects_files() {
 
     let missing = root.join("missing");
     let missing_arg = text(&missing.to_string_lossy());
-    assert_eq!(error_tag(call("rmtree", &[missing_arg])), OS_ERROR as i64);
+    assert_eq!(
+        error_tag(call("rmtree", &[missing_arg])),
+        crate::exc::FILE_NOT_FOUND_ERROR as i64
+    );
     let missing_arg = text(&missing.to_string_lossy());
     assert_eq!(call("rmtree", &[missing_arg, value::TRUE]), NONE);
     fs::remove_dir_all(&root).expect("cleanup");
@@ -533,7 +539,7 @@ fn copystat_reports_a_missing_source() {
     let destination_arg = text(&destination.to_string_lossy());
     assert_eq!(
         error_tag(call("copystat", &[missing_arg, destination_arg])),
-        OS_ERROR as i64
+        crate::exc::FILE_NOT_FOUND_ERROR as i64
     );
     fs::remove_dir_all(&root).expect("cleanup");
 }

@@ -497,8 +497,20 @@ fn ast_parse_reports_syntax_errors_and_unsupported_statements() {
     module_kw("ast", "parse", &[text("(")], &[("mode", text("eval"))]);
     expect_error(SYNTAX_ERROR);
 
+<<<<<<< HEAD
     // `match` is part of the runtime AST surface; a match without a `case`
     // is a syntax error, exactly like CPython.
     module("ast", "parse", &[text("match x:\n    pass\n")]);
     expect_error(SYNTAX_ERROR);
+=======
+    // `def`/`pass` are part of the supported runtime AST surface now (type
+    // comments and the logical statement parser); an unsupported statement
+    // kind still reports the tagged NotImplementedError.
+    let parsed = module("ast", "parse", &[text("def f():\n    pass\n")]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_ne!(parsed, 0);
+
+    module("ast", "parse", &[text("import os\n")]);
+    expect_error(NOT_IMPLEMENTED_ERROR);
+>>>>>>> main
 }

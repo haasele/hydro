@@ -482,6 +482,14 @@ pub struct HTemplateInterpolation {
 /// Positional arguments plus `(name, value)` keyword pairs of a lowered call.
 type LoweredArguments = (Vec<HExpr>, Vec<(String, HExpr)>);
 
+/// How a direct builtin call's operands were lowered: either the positional
+/// slots for a `Callee::Builtin` call, or a complete keyword-call expression
+/// whose runtime binder receives the positional prefix and the named values.
+enum BuiltinCallArguments {
+    Positional(Vec<HExpr>),
+    Keywords(HExpr),
+}
+
 /// Positional arguments, an optional starred operand, keyword pairs and an
 /// optional `**mapping` operand of a lowered call.
 type LoweredCallOperands = (
@@ -936,12 +944,14 @@ struct ClassPlan {
     metaclass: Option<usize>,
     /// Indices of every other named class-header keyword, in source order.
     /// Their values are evaluated when the class statement runs (CPython
-    /// order: bases, then keyword values), but they are not forwarded: Hydro's
-    /// class-creation protocol has no `__init_subclass__` keyword channel and
-    /// its metaclass hooks receive only `(name, bases, namespace)`. A class
-    /// that pairs a metaclass with extra keywords is rejected at compile time
-    /// instead of silently dropping the keywords.
+    /// order: bases, then keyword values) and forwarded to the metaclass and
+    /// `__init_subclass__` through the runtime's reserved namespace entries.
     keywords: Vec<usize>,
+    /// Indices of `**mapping` entries in the class header, in source order.
+    /// The mapping is evaluated at class creation and its string keys are
+    /// merged into the forwarded keywords (a later named keyword overrides
+    /// the mapping entry).
+    keyword_mappings: Vec<usize>,
     /// Indices of the decorator expressions that are applied at runtime,
     /// bottom-up after the class object is created.
     decorators: Vec<usize>,
@@ -969,6 +979,14 @@ struct ClassPlan {
     /// body runs at runtime against a namespace `dict`, preserving CPython's
     /// class-namespace semantics.
     dynamic: bool,
+    /// True when a method (or a nested function it defines) reads or rebinds
+    /// the implicit `__class__` cell, so class creation must publish
+    /// `__classcell__` and fill that cell with the class object.
+    class_cell: bool,
+    /// The class body declares `global __class__` or `nonlocal __class__`.
+    /// Both redirect body assignments away from the class namespace.
+    global_class: bool,
+    nonlocal_class: bool,
     /// Names bound anywhere in a dynamic class body, including nested control
     /// flow. Reads of these names resolve against the runtime namespace.
     bindings: HashSet<String>,
@@ -1025,6 +1043,19 @@ struct ClassMethodBinding {
     decorators: Vec<ast::Expr>,
 }
 
+/// One class-header keyword effect, applied in source order when the class
+/// statement runs.
+enum ClassKeywordAction {
+    /// `metaclass=...` (or a `metaclass` key produced by a `**mapping`):
+    /// selects the class's metaclass.
+    Metaclass(HExpr),
+    /// A named keyword forwarded to the metaclass and `__init_subclass__`.
+    Named(String, HExpr),
+    /// `**mapping`: expanded into forwarded keyword entries when the class is
+    /// created.
+    Mapping(HExpr),
+}
+
 /// Active class-body namespace while lowering a dynamic class body.
 ///
 /// A class body that executes statements keeps CPython's class namespace in a
@@ -1053,6 +1084,7 @@ struct ClassNs {
     /// Qualname of the class whose body is executing. A nested class prepends
     /// it to its own name (`Outer.Inner`), matching CPython.
     qualname: String,
+<<<<<<< HEAD
     /// Names the class body declares `global`. CPython compiles those reads
     /// and writes with `LOAD_GLOBAL`/`STORE_GLOBAL`, bypassing the class
     /// namespace even when an earlier body statement bound the name there.
@@ -1060,6 +1092,17 @@ struct ClassNs {
     /// Names the class body declares `nonlocal`. Their binding is the
     /// enclosing function's cell, not the class namespace (`STORE_DEREF`).
     nonlocals: HashSet<String>,
+=======
+    /// The class body declares `global __class__`: assignments store in the
+    /// module global table and reads resolve there, never in the namespace.
+    global_class: bool,
+    /// The class body declares `nonlocal __class__`: assignments write through
+    /// the enclosing function's `__class__` cell, not the class namespace.
+    nonlocal_class: bool,
+    /// Enclosing function's `__class__` cell, used by a `nonlocal __class__`
+    /// assignment or deletion in the class body.
+    outer_class_cell: Option<LocalId>,
+>>>>>>> main
 }
 
 struct FuncState {
@@ -1086,8 +1129,8 @@ struct FuncState {
     globals: HashSet<String>,
     loop_depth: u32,
     /// True while lowering a lambda body. A lambda is a closure scope like a
-    /// nested function, but `yield` inside it is rejected: the synthetic
-    /// function never runs as a generator.
+    /// nested function; this flag distinguishes it for class-body
+    /// assignment-expression rules.
     in_lambda: bool,
     /// `async def` body being lowered: `await` is allowed.
     is_async: bool,
@@ -1100,6 +1143,7 @@ struct FuncState {
     /// Class-namespace context of a dynamic class body being lowered; `None`
     /// in ordinary module/function scopes.
     class_ns: Option<ClassNs>,
+<<<<<<< HEAD
     /// User locals that start out unbound: function entry seeds them (or
     /// their closure cell) with the module's unbound sentinel, and a read
     /// before any store raises `UnboundLocalError`. Parameters and hidden
@@ -1112,6 +1156,16 @@ struct FuncState {
     /// Unbound checks produced by reads since the current statement began.
     /// `lower_statements` emits them just before that statement.
     pending_guards: Vec<HStmt>,
+=======
+    /// First positional parameter of this function, the operand CPython's
+    /// zero-argument `super()` reads as `arg[0]`.
+    first_arg: Option<LocalId>,
+    /// Hidden boolean local tracking `del <first_arg>`. CPython distinguishes
+    /// a deleted argument slot from a `None` value; Hydro's deletion clears
+    /// the slot to `None`, so the flag preserves the distinction for
+    /// `super()`.
+    first_arg_deleted: Option<LocalId>,
+>>>>>>> main
 }
 
 impl FuncState {
@@ -1824,6 +1878,16 @@ pub(crate) fn static_if_branch(test: &ast::Expr, dunder_name: &str) -> Option<bo
     }
 }
 
+/// Truth value of a literal `True`/`False` guard, for import collection.
+fn static_literal_bool_branch(test: &ast::Expr) -> Option<bool> {
+    if let ast::Expr::Constant(constant) = test {
+        if let ast::Constant::Bool(value) = &constant.value {
+            return Some(*value);
+        }
+    }
+    None
+}
+
 /// Truth value of a guard decided by the host platform alone.
 ///
 /// Every shape names `sys.platform` or `os.name` directly and compares it
@@ -2347,6 +2411,17 @@ pub struct Lowerer<'a> {
     imported_extension_members: HashMap<String, (String, String)>,
     /// User modules visible to this unit, keyed by the name in the import.
     user_modules: HashMap<String, UserModule>,
+    /// Module-level names each visible module re-exports as *another module
+    /// object* (`from . import reduction` in a package submodule), keyed by the
+    /// exporting module's dotted name and then by the exported binding.
+    ///
+    /// CPython exposes the module object through the exporting module's
+    /// namespace, so `from <module> import <name>` binds that same module
+    /// value. Binding the registry value keeps module identity and does not
+    /// depend on the exporter's global-table publication order, which matters
+    /// for a package attribute re-exported by one module and read by another
+    /// (`multiprocessing.connection` reads `context.reduction.ForkingPickler`).
+    imported_module_aliases: HashMap<String, HashMap<String, String>>,
     /// `from X import f [as g]` bindings of user functions: name -> function id.
     imported_user_functions: HashMap<String, FunctionId>,
     /// Linked function bindings whose module-level `try`/`except ImportError`
@@ -2396,6 +2471,13 @@ pub struct Lowerer<'a> {
     /// bodies that could not be linked statically. Reading one resolves the
     /// name at runtime and raises the interpreter's import error.
     deferred_imports: HashMap<String, DeferredImport>,
+    /// Function-local `from <module> import <name>` bindings whose spelling a
+    /// module-level import already claims, keyed by the statement start and
+    /// the binding. CPython binds such an import in the function's own scope,
+    /// so it shadows the module-level binding instead of resolving to it; the
+    /// store executed by the statement resolves the freshly imported name
+    /// through the deferred import machinery.
+    function_shadow_imports: HashMap<(usize, String), DeferredImport>,
     /// Names bound by an import statement inside a `try` body whose handlers
     /// catch `ImportError`, keyed by the statement's source start. The import
     /// statement itself resolves each binding at runtime, so a failed import
@@ -2480,10 +2562,20 @@ pub struct Lowerer<'a> {
     mutated_globals: HashSet<String>,
     /// Mirror every module-level assignment and class definition into the
     /// global table. Enabled for imported units, whose globals are read by
-    /// other compilation units. The entry module leaves it off: it has no
+    /// other compilation units, and for an entry unit that publishes
+    /// doctest/unittest metadata (`__test__`, `doctest.testmod()` or
+    /// `unittest.main()`), because that tooling reads the namespace directly.
+    /// An ordinary entry module leaves it off: it has no
     /// importers, and mirroring every assignment would add a global store to
     /// each top-level loop iteration.
     mirror_all_globals: bool,
+    /// Resolve module-level function bindings through the unit's runtime
+    /// global table at use time. Imported units enable this because another
+    /// module can monkeypatch them through the module object (`pty.select =
+    /// mock`); a statically linked `ModuleCall`/`Callee::Function` would not
+    /// observe the replacement. The entry module keeps static linking (except
+    /// its existing decorated/global paths).
+    dynamic_module_bindings: bool,
     /// `from __future__ import annotations`: annotations are stored as their
     /// source text in `__annotations__` instead of being evaluated eagerly,
     /// matching CPython's stringified-annotation mode. This is what makes
@@ -2519,6 +2611,13 @@ pub struct Lowerer<'a> {
     /// lowers to a [`HExprKind::GlobalGet`]: the value may exist when the read
     /// runs, and a missing one raises at runtime exactly like CPython.
     dynamic_module_globals: bool,
+    /// The unit reads `globals()`/`vars()` or the `builtins` module anywhere,
+    /// so CPython's `LOAD_GLOBAL` fallback (module namespace, then builtins)
+    /// can observe a rebound builtin at runtime. Bare builtin calls whose
+    /// result would otherwise be fixed by static lowering are then resolved
+    /// through the module's runtime name lookup, see
+    /// [`Self::dynamic_builtin_call`].
+    dynamic_builtin_lookup: bool,
     /// `from X import f [as g]` bindings: name -> (module, function spec).
     imported_functions: HashMap<String, (&'static ModuleSpec, &'static FunctionSpec)>,
     /// `from X import c [as d]` bindings: name -> (module, constant spec).
@@ -2614,6 +2713,10 @@ pub struct Lowerer<'a> {
     /// Capture names of methods created with a capture scope, in closure
     /// order. The nested-class lowering turns these into closure values.
     method_captures: HashMap<FunctionId, Vec<String>>,
+    /// Synthesized zero-argument functions whose body raises a fixed
+    /// `RuntimeError`/`TypeError`. Zero-argument `super()` uses them in
+    /// expression position, where the IR has no `raise` expression.
+    error_helpers: HashMap<String, FunctionId>,
     /// Resolve otherwise-unknown module-level names to `GlobalGet` while
     /// lowering a parameter default expression.
     in_default_expr: bool,
@@ -2636,9 +2739,380 @@ pub struct Lowerer<'a> {
     pub diags: Vec<Diagnostic>,
 }
 
-/// Whether the module calls `unittest.main()`, including inside its
-/// `if __name__ == "__main__":` block.
-fn calls_unittest_main(body: &[ast::Stmt]) -> bool {
+/// Textual private-name mangling for class scopes.
+///
+/// CPython rewrites every identifier of the form `__spam` (two leading
+/// underscores, at most one trailing underscore) that occurs lexically inside
+/// a class body — method and nested-function bodies included — to
+/// `_ClassName__spam`, with the class name's leading underscores stripped.
+/// Attribute names take part (`self.__x`), as do local bindings, parameters,
+/// import aliases and pattern captures. Dunder names (`__x__`) and names whose
+/// class name consists only of underscores are left alone.
+///
+/// Lowering resolves names textually and keeps no scope tree of its own, so
+/// mangling runs as an AST pass over a private copy of the module before that
+/// module is lowered. Declarations and references then carry the same names.
+#[derive(Default)]
+struct PrivateNameMangler {
+    /// Class prefixes, innermost last. A prefix is the class name as written
+    /// with its leading underscores removed; empty for a name made only of
+    /// underscores, which disables mangling.
+    classes: Vec<String>,
+    /// Type-parameter names in scope. CPython never mangles them.
+    type_params: Vec<String>,
+}
+
+impl PrivateNameMangler {
+    /// Mangles `name` for the innermost enclosing class, if it applies.
+    fn mangle(&self, name: &ast::Identifier) -> ast::Identifier {
+        let Some(class) = self.classes.last() else {
+            return name.clone();
+        };
+        if class.is_empty() {
+            return name.clone();
+        }
+        let text = name.as_str();
+        if !text.starts_with("__") || text.ends_with("__") {
+            return name.clone();
+        }
+        if self.type_params.iter().any(|param| param == text) {
+            return name.clone();
+        }
+        // CPython prepends `_` and the stripped class name to the identifier
+        // unchanged: `__x` in class `C` becomes `_C__x`, and `___z` becomes
+        // `_C___z`. The identifier's own leading underscores are part of the
+        // result, so there is no extra separator.
+        ast::Identifier::new(format!("_{class}{text}"))
+    }
+
+    fn mangle_option(&self, name: &Option<ast::Identifier>) -> Option<ast::Identifier> {
+        name.as_ref().map(|name| self.mangle(name))
+    }
+
+    /// The class prefix used inside a class body: CPython keeps the name as
+    /// written minus its leading underscores, unlike the binding name, which
+    /// is itself mangled in an enclosing class scope.
+    fn class_prefix(name: &ast::Identifier) -> String {
+        name.as_str().trim_start_matches('_').to_string()
+    }
+
+    fn type_param_names(params: &[ast::TypeParam]) -> Vec<String> {
+        params
+            .iter()
+            .map(|param| match param {
+                ast::TypeParam::TypeVar(param) => param.name.to_string(),
+                ast::TypeParam::ParamSpec(param) => param.name.to_string(),
+                ast::TypeParam::TypeVarTuple(param) => param.name.to_string(),
+            })
+            .collect()
+    }
+
+    /// Adds a definition's type parameters to the skip set, returning the
+    /// previous length so the caller can restore it.
+    fn push_type_params(&mut self, params: &[ast::TypeParam]) -> usize {
+        let saved = self.type_params.len();
+        self.type_params.extend(Self::type_param_names(params));
+        saved
+    }
+}
+
+impl ast::Fold<TextRange> for PrivateNameMangler {
+    type TargetU = TextRange;
+    type Error = std::convert::Infallible;
+    type UserContext = ();
+
+    fn will_map_user(&mut self, _user: &TextRange) {}
+
+    fn map_user(
+        &mut self,
+        user: TextRange,
+        _context: Self::UserContext,
+    ) -> Result<Self::TargetU, Self::Error> {
+        Ok(user)
+    }
+
+    fn fold_expr_name(
+        &mut self,
+        node: ast::ExprName<TextRange>,
+    ) -> Result<ast::ExprName<TextRange>, Self::Error> {
+        let ast::ExprName { id, ctx, range } = node;
+        Ok(ast::ExprName {
+            id: self.mangle(&id),
+            ctx,
+            range,
+        })
+    }
+
+    fn fold_expr_attribute(
+        &mut self,
+        node: ast::ExprAttribute<TextRange>,
+    ) -> Result<ast::ExprAttribute<TextRange>, Self::Error> {
+        let ast::ExprAttribute {
+            value,
+            attr,
+            ctx,
+            range,
+        } = node;
+        Ok(ast::ExprAttribute {
+            value: ast::fold::Foldable::fold(value, self)?,
+            attr: self.mangle(&attr),
+            ctx,
+            range,
+        })
+    }
+
+    fn fold_arg(&mut self, node: ast::Arg<TextRange>) -> Result<ast::Arg<TextRange>, Self::Error> {
+        let ast::Arg {
+            arg,
+            annotation,
+            type_comment,
+            range,
+        } = node;
+        Ok(ast::Arg {
+            arg: self.mangle(&arg),
+            annotation: ast::fold::Foldable::fold(annotation, self)?,
+            type_comment,
+            range,
+        })
+    }
+
+    fn fold_alias(
+        &mut self,
+        node: ast::Alias<TextRange>,
+    ) -> Result<ast::Alias<TextRange>, Self::Error> {
+        Ok(ast::Alias {
+            name: self.mangle(&node.name),
+            asname: self.mangle_option(&node.asname),
+            range: node.range,
+        })
+    }
+
+    fn fold_stmt_global(
+        &mut self,
+        node: ast::StmtGlobal<TextRange>,
+    ) -> Result<ast::StmtGlobal<TextRange>, Self::Error> {
+        Ok(ast::StmtGlobal {
+            names: node.names.iter().map(|name| self.mangle(name)).collect(),
+            range: node.range,
+        })
+    }
+
+    fn fold_stmt_nonlocal(
+        &mut self,
+        node: ast::StmtNonlocal<TextRange>,
+    ) -> Result<ast::StmtNonlocal<TextRange>, Self::Error> {
+        Ok(ast::StmtNonlocal {
+            names: node.names.iter().map(|name| self.mangle(name)).collect(),
+            range: node.range,
+        })
+    }
+
+    fn fold_excepthandler_except_handler(
+        &mut self,
+        node: ast::ExceptHandlerExceptHandler<TextRange>,
+    ) -> Result<ast::ExceptHandlerExceptHandler<TextRange>, Self::Error> {
+        let ast::ExceptHandlerExceptHandler {
+            type_,
+            name,
+            body,
+            range,
+        } = node;
+        Ok(ast::ExceptHandlerExceptHandler {
+            type_: ast::fold::Foldable::fold(type_, self)?,
+            name: self.mangle_option(&name),
+            body: ast::fold::Foldable::fold(body, self)?,
+            range,
+        })
+    }
+
+    fn fold_pattern_match_as(
+        &mut self,
+        node: ast::PatternMatchAs<TextRange>,
+    ) -> Result<ast::PatternMatchAs<TextRange>, Self::Error> {
+        let ast::PatternMatchAs {
+            pattern,
+            name,
+            range,
+        } = node;
+        Ok(ast::PatternMatchAs {
+            pattern: ast::fold::Foldable::fold(pattern, self)?,
+            name: self.mangle_option(&name),
+            range,
+        })
+    }
+
+    fn fold_pattern_match_star(
+        &mut self,
+        node: ast::PatternMatchStar<TextRange>,
+    ) -> Result<ast::PatternMatchStar<TextRange>, Self::Error> {
+        let ast::PatternMatchStar { name, range } = node;
+        Ok(ast::PatternMatchStar {
+            name: self.mangle_option(&name),
+            range,
+        })
+    }
+
+    fn fold_pattern_match_mapping(
+        &mut self,
+        node: ast::PatternMatchMapping<TextRange>,
+    ) -> Result<ast::PatternMatchMapping<TextRange>, Self::Error> {
+        let ast::PatternMatchMapping {
+            keys,
+            patterns,
+            rest,
+            range,
+        } = node;
+        Ok(ast::PatternMatchMapping {
+            keys: ast::fold::Foldable::fold(keys, self)?,
+            patterns: ast::fold::Foldable::fold(patterns, self)?,
+            rest: self.mangle_option(&rest),
+            range,
+        })
+    }
+
+    fn fold_stmt_function_def(
+        &mut self,
+        node: ast::StmtFunctionDef<TextRange>,
+    ) -> Result<ast::StmtFunctionDef<TextRange>, Self::Error> {
+        let ast::StmtFunctionDef {
+            name,
+            args,
+            body,
+            decorator_list,
+            returns,
+            type_comment,
+            type_params,
+            range,
+        } = node;
+        let name = self.mangle(&name);
+        // Decorators evaluate in the enclosing scope, before the function's
+        // own type parameters exist.
+        let decorator_list = ast::fold::Foldable::fold(decorator_list, self)?;
+        let saved = self.push_type_params(&type_params);
+        let type_params = ast::fold::Foldable::fold(type_params, self)?;
+        let args = ast::fold::Foldable::fold(args, self)?;
+        let body = ast::fold::Foldable::fold(body, self)?;
+        let returns = ast::fold::Foldable::fold(returns, self)?;
+        self.type_params.truncate(saved);
+        Ok(ast::StmtFunctionDef {
+            name,
+            args,
+            body,
+            decorator_list,
+            returns,
+            type_comment,
+            type_params,
+            range,
+        })
+    }
+
+    fn fold_stmt_async_function_def(
+        &mut self,
+        node: ast::StmtAsyncFunctionDef<TextRange>,
+    ) -> Result<ast::StmtAsyncFunctionDef<TextRange>, Self::Error> {
+        let ast::StmtAsyncFunctionDef {
+            name,
+            args,
+            body,
+            decorator_list,
+            returns,
+            type_comment,
+            type_params,
+            range,
+        } = node;
+        let name = self.mangle(&name);
+        let decorator_list = ast::fold::Foldable::fold(decorator_list, self)?;
+        let saved = self.push_type_params(&type_params);
+        let type_params = ast::fold::Foldable::fold(type_params, self)?;
+        let args = ast::fold::Foldable::fold(args, self)?;
+        let body = ast::fold::Foldable::fold(body, self)?;
+        let returns = ast::fold::Foldable::fold(returns, self)?;
+        self.type_params.truncate(saved);
+        Ok(ast::StmtAsyncFunctionDef {
+            name,
+            args,
+            body,
+            decorator_list,
+            returns,
+            type_comment,
+            type_params,
+            range,
+        })
+    }
+
+    fn fold_stmt_class_def(
+        &mut self,
+        node: ast::StmtClassDef<TextRange>,
+    ) -> Result<ast::StmtClassDef<TextRange>, Self::Error> {
+        let ast::StmtClassDef {
+            name,
+            bases,
+            keywords,
+            body,
+            decorator_list,
+            type_params,
+            range,
+        } = node;
+        let prefix = Self::class_prefix(&name);
+        let name = self.mangle(&name);
+        let decorator_list = ast::fold::Foldable::fold(decorator_list, self)?;
+        let saved = self.push_type_params(&type_params);
+        let type_params = ast::fold::Foldable::fold(type_params, self)?;
+        // Bases and class keywords evaluate in the enclosing scope (with the
+        // class's type parameters visible), before the class body's own prefix
+        // applies.
+        let bases = ast::fold::Foldable::fold(bases, self)?;
+        let keywords = ast::fold::Foldable::fold(keywords, self)?;
+        self.classes.push(prefix);
+        let body = ast::fold::Foldable::fold(body, self)?;
+        self.classes.pop();
+        self.type_params.truncate(saved);
+        Ok(ast::StmtClassDef {
+            name,
+            bases,
+            keywords,
+            body,
+            decorator_list,
+            type_params,
+            range,
+        })
+    }
+
+    fn fold_stmt_type_alias(
+        &mut self,
+        node: ast::StmtTypeAlias<TextRange>,
+    ) -> Result<ast::StmtTypeAlias<TextRange>, Self::Error> {
+        let ast::StmtTypeAlias {
+            name,
+            type_params,
+            value,
+            range,
+        } = node;
+        let name = ast::fold::Foldable::fold(name, self)?;
+        let saved = self.push_type_params(&type_params);
+        let type_params = ast::fold::Foldable::fold(type_params, self)?;
+        let value = ast::fold::Foldable::fold(value, self)?;
+        self.type_params.truncate(saved);
+        Ok(ast::StmtTypeAlias {
+            name,
+            type_params,
+            value,
+            range,
+        })
+    }
+}
+
+/// Rewrites private (double-underscore) identifiers in class scopes of a
+/// module AST. See [`PrivateNameMangler`].
+fn mangle_private_names(module: &ast::ModModule) -> ast::ModModule {
+    let mut mangler = PrivateNameMangler::default();
+    ast::fold::fold_mod_module(&mut mangler, module.clone())
+        .expect("private-name mangling is infallible")
+}
+
+/// Whether the module calls `module.function(...)` at module level,
+/// including inside its `if __name__ == "__main__":` block.
+fn calls_module_function(body: &[ast::Stmt], module: &str, function: &str) -> bool {
     body.iter().any(|stmt| match stmt {
         ast::Stmt::Expr(stmt) => {
             let ast::Expr::Call(call) = &*stmt.value else {
@@ -2647,14 +3121,38 @@ fn calls_unittest_main(body: &[ast::Stmt]) -> bool {
             let ast::Expr::Attribute(attribute) = &*call.func else {
                 return false;
             };
-            attribute.attr.as_str() == "main"
-                && matches!(&*attribute.value, ast::Expr::Name(name) if name.id.as_str() == "unittest")
+            attribute.attr.as_str() == function
+                && matches!(&*attribute.value, ast::Expr::Name(name) if name.id.as_str() == module)
         }
         ast::Stmt::If(stmt) => {
-            calls_unittest_main(&stmt.body) || calls_unittest_main(&stmt.orelse)
+            calls_module_function(&stmt.body, module, function)
+                || calls_module_function(&stmt.orelse, module, function)
         }
         _ => false,
     })
+}
+
+/// Whether the module calls `unittest.main()`, including inside its
+/// `if __name__ == "__main__":` block.
+fn calls_unittest_main(body: &[ast::Stmt]) -> bool {
+    calls_module_function(body, "unittest", "main")
+}
+
+/// Whether the unit exposes doctest/unittest metadata that test tooling reads
+/// from the module object.
+///
+/// `doctest` builds each example's globals from the module `__dict__`, and
+/// `unittest.main()` loads the tests from the module namespace, so a unit that
+/// publishes `__test__`, calls `doctest.testmod()` or calls
+/// `unittest.main()` must mirror every module-level binding (see
+/// [`Lowerer::lower_module`]).
+fn module_publishes_test_metadata(body: &[ast::Stmt]) -> bool {
+    if calls_unittest_main(body) || calls_module_function(body, "doctest", "testmod") {
+        return true;
+    }
+    let mut globals = HashSet::new();
+    collect_global_names(body, &mut globals);
+    globals.contains("__test__")
 }
 
 impl<'a> Lowerer<'a> {
@@ -2685,6 +3183,7 @@ impl<'a> Lowerer<'a> {
             extension_aliases: HashMap::new(),
             imported_extension_members: HashMap::new(),
             user_modules: HashMap::new(),
+            imported_module_aliases: HashMap::new(),
             imported_user_functions: HashMap::new(),
             infallible_import_functions: HashMap::new(),
             imported_user_globals: HashMap::new(),
@@ -2698,6 +3197,7 @@ impl<'a> Lowerer<'a> {
             extension_star_bindings: Vec::new(),
             extension_star_imports: Vec::new(),
             deferred_imports: HashMap::new(),
+            function_shadow_imports: HashMap::new(),
             optional_imports: HashMap::new(),
             pending_extension_loads: Vec::new(),
             collecting_optional_try: false,
@@ -2717,6 +3217,7 @@ impl<'a> Lowerer<'a> {
             used_globals: HashSet::new(),
             mutated_globals: HashSet::new(),
             mirror_all_globals: false,
+            dynamic_module_bindings: false,
             future_annotations: false,
             needs_unbound_sentinel: false,
             unbound_capture_names: HashSet::new(),
@@ -2724,6 +3225,7 @@ impl<'a> Lowerer<'a> {
             session_globals: HashSet::new(),
             module_getattr: false,
             dynamic_module_globals: false,
+            dynamic_builtin_lookup: false,
             imported_functions: HashMap::new(),
             imported_constants: HashMap::new(),
             unpack_counter: 0,
@@ -2754,6 +3256,7 @@ impl<'a> Lowerer<'a> {
             class_method_starts: Vec::new(),
             method_capture_scope: None,
             method_captures: HashMap::new(),
+            error_helpers: HashMap::new(),
             in_default_expr: false,
             name_fallback_depth: 0,
             pattern_global_names: HashMap::new(),
@@ -2819,9 +3322,59 @@ impl<'a> Lowerer<'a> {
     /// runtime global table. Imported units enable this because an importer
     /// may read any exported name. The entry module leaves it disabled: only
     /// the names its own functions read are mirrored (see
-    /// `collect_function_read_globals`).
+    /// `collect_function_read_globals`), unless it publishes doctest/unittest
+    /// metadata (`__test__`, `doctest.testmod()` or `unittest.main()`);
+    /// [`Self::lower_module`] enables the mirror for such a unit because the
+    /// tooling reads its namespace directly.
     pub fn set_mirror_all_globals(&mut self, enabled: bool) {
         self.mirror_all_globals = enabled;
+    }
+
+    /// Resolves module-level function bindings through the unit's runtime
+    /// global table at use time. Imported units enable this because a module
+    /// can be monkeypatched through its module object between calls; the entry
+    /// module keeps static linking.
+    pub fn set_dynamic_module_bindings(&mut self, enabled: bool) {
+        self.dynamic_module_bindings = enabled;
+    }
+
+    /// Whether `name` is a module-level binding that must be re-read from the
+    /// runtime global table at use time when [`Self::dynamic_module_bindings`]
+    /// is enabled. Module aliases are excluded: calling a module stays a
+    /// compile-time diagnostic. Only *top-level* imports qualify: a nested
+    /// import is a function-local binding and keeps its static link.
+    fn dynamic_module_binding(&self, name: &str) -> bool {
+        if !self.dynamic_module_bindings {
+            return false;
+        }
+        if self.module_aliases.contains_key(name)
+            || self.user_module_aliases.contains_key(name)
+            || self.extension_aliases.contains_key(name)
+        {
+            return false;
+        }
+        // Module-level definitions and values of this unit are mirrored.
+        if self.fn_ids.contains_key(name) || self.global_names.contains(name) {
+            return true;
+        }
+        // Only a top-level import is a module attribute; a nested import is a
+        // function-local binding and keeps its static/local link.
+        if !self.top_level_imports.contains(name) {
+            return false;
+        }
+        // A member of a module that is still initializing is read late from
+        // the *source* module's global table (the importer never stores it),
+        // so keep the existing `imported_user_global_expr` late read.
+        if let Some((module, _)) = self.imported_user_globals.get(name) {
+            if self.late_modules.contains(module) || self.pending_modules.contains(module) {
+                return false;
+            }
+        }
+        self.imported_user_functions.contains_key(name)
+            || self.imported_user_globals.contains_key(name)
+            || self.imported_functions.contains_key(name)
+            || self.imported_constants.contains_key(name)
+            || self.imported_extension_members.contains_key(name)
     }
 
     /// Compiles this unit as a REPL/session fragment.
@@ -2874,6 +3427,15 @@ impl<'a> Lowerer<'a> {
     /// Makes resolved user modules (and their exported functions) visible.
     pub fn set_user_modules(&mut self, modules: HashMap<String, UserModule>) {
         self.user_modules = modules;
+    }
+
+    /// Declares which module object each visible module re-exports under a
+    /// module-level name (see [`Self::imported_module_aliases`]).
+    pub fn set_imported_module_aliases(
+        &mut self,
+        aliases: HashMap<String, HashMap<String, String>>,
+    ) {
+        self.imported_module_aliases = aliases;
     }
 
     /// Names user modules this unit imports without a direct link because they
@@ -2985,6 +3547,14 @@ impl<'a> Lowerer<'a> {
         self.dynamic_module_globals
     }
 
+    /// Whether module-level bindings must be mirrored into the runtime global
+    /// table even when no static read was seen: imported units, units that
+    /// expose their namespace through `globals()`/`vars()`, and units whose
+    /// doctest/unittest metadata makes that namespace an input to the tooling.
+    fn mirrors_module_globals(&self) -> bool {
+        self.mirror_all_globals || self.dynamic_module_globals
+    }
+
     /// Whether the unit defines a module-level PEP 562 `__getattr__`.
     pub fn exports_module_getattr(&self) -> bool {
         self.module_getattr
@@ -2995,6 +3565,21 @@ impl<'a> Lowerer<'a> {
     /// that are absent from [`Self::exported_names`] as lazy extension reads.
     pub fn exported_extension_stars(&self) -> Vec<String> {
         self.extension_stars.clone()
+    }
+
+    /// Names this unit exports to importers as *module objects*: top-level
+    /// import bindings that name a submodule (`from . import reduction`,
+    /// `from . import sub as s`). Importers bind these to the module value
+    /// itself instead of reading this unit's global table.
+    pub fn exported_module_aliases(&self) -> HashMap<String, String> {
+        self.top_level_imports
+            .iter()
+            .filter_map(|name| {
+                self.user_module_aliases
+                    .get(name)
+                    .map(|module| (name.clone(), module.clone()))
+            })
+            .collect()
     }
 
     /// Names this unit exports to importers: top-level functions plus every
@@ -3052,6 +3637,25 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn lower_module(&mut self, module: &ast::ModModule) -> LHir {
+        // Private names in class scopes are mangled textually before anything
+        // else looks at the module, so declarations and references agree.
+        let mangled;
+        let module = if self.source.contains("__") {
+            mangled = mangle_private_names(module);
+            &mangled
+        } else {
+            module
+        };
+        // doctest resolves each example's globals from the module namespace and
+        // `unittest.main()` loads the tests from it, so a unit that publishes
+        // `__test__`, calls `doctest.testmod()` or calls `unittest.main()` must
+        // mirror every module-level binding like an imported unit: otherwise
+        // its imports, functions and classes are absent from the namespace the
+        // tooling inspects and every example raises `NameError`. Ordinary
+        // entry programs keep the cheaper used-globals policy.
+        if self.dunder_name == "__main__" && module_publishes_test_metadata(&module.body) {
+            self.mirror_all_globals = true;
+        }
         // A lowerer compiles exactly one unit. Only the session table seeded by
         // `set_session_globals` may survive into this unit's global-name set:
         // names left behind by a previous compilation would otherwise turn
@@ -3158,6 +3762,16 @@ impl<'a> Lowerer<'a> {
         collect_import_bindings(&module.body, &mut module_bound);
         self.dynamic_module_globals =
             self.module_getattr || module_uses_dynamic_globals(&module.body, &module_bound);
+        // A unit that mentions the namespace helpers anywhere (module, class
+        // or function body) can rebind a builtin at runtime, either through
+        // `globals()`/`vars()` or by assigning `builtins.name`. CPython
+        // resolves every global name through the module namespace and then
+        // the builtins namespace, so static builtin lowering would ignore
+        // such a rebinding (`len` stays the native function). Only those
+        // units pay for the runtime lookup; unrelated modules keep the static
+        // builtin calls.
+        self.dynamic_builtin_lookup =
+            self.dynamic_module_globals || unit_reads_runtime_namespace(&module.body);
 
         self.collect_top_imports(&module.body);
         self.collect_nested_imports(&module.body, true, ImportScope::Module);
@@ -3270,9 +3884,14 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: false,
             class_ns: None,
+<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
+=======
+            first_arg: None,
+            first_arg_deleted: None,
+>>>>>>> main
         };
         let mut body = Vec::new();
         // `(body index, store start, store end, module)` for every module-level
@@ -3347,7 +3966,7 @@ impl<'a> Lowerer<'a> {
                 // (`from .version import __version__`), and importers read
                 // them through the module value at runtime.
                 ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_)
-                    if !self.session_mode && !self.mirror_all_globals =>
+                    if !self.session_mode && !self.mirrors_module_globals() =>
                 {
                     // A linked import normally runs at compile time and emits
                     // no IR. An extension star import is the exception: the
@@ -3690,7 +4309,7 @@ impl<'a> Lowerer<'a> {
                 }
                 ast::Stmt::ClassDef(c) => {
                     let name = c.name.to_string();
-                    let plan = self.register_class(c);
+                    let plan = self.register_class(c, top_level);
                     self.class_defs.insert(start, plan);
                     if !top_level {
                         // The class object is created only when the enclosing
@@ -4135,7 +4754,10 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
     ) {
         let name = function.name.to_string();
-        if !name.starts_with("test") {
+        // pytest's default collection pattern is the glob `test_*`, so a
+        // module-level function named exactly `test` (test_decimal's CLI
+        // helper) is not a test and must not require fixtures.
+        if !name.starts_with("test_") {
             return;
         }
         let skip = pytest_skip(&function.decorator_list);
@@ -4457,8 +5079,9 @@ impl<'a> Lowerer<'a> {
     /// initializing when the importer is lowered (an ancestor package, or a
     /// module reached by a deferred import that closes a cycle). Those members
     /// are read by name from the module's global table, whose function entries
-    /// this statement creates. Only imported units mirror, because only they
-    /// have importers.
+    /// this statement creates. Imported units mirror because they have
+    /// importers; an entry unit that exposes doctest/unittest metadata does too
+    /// (see [`Self::mirrors_module_globals`]).
     ///
     /// A PEP 695 generic function is mirrored unconditionally: its parameter
     /// list has runtime values that must be published as `__type_params__` on
@@ -4479,7 +5102,10 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
         body: &mut Vec<HStmt>,
     ) {
-        if !self.mirror_all_globals && decl.type_params.is_empty() && decl.name != "load_tests" {
+        if !self.mirrors_module_globals()
+            && decl.type_params.is_empty()
+            && decl.name != "load_tests"
+        {
             return;
         }
         let Some(&fid) = def_ids.get(&start) else {
@@ -4589,7 +5215,8 @@ impl<'a> Lowerer<'a> {
         let self_imported_docstring =
             docstring_source.is_some_and(|(module, _)| module == &self.dunder_name);
 
-        // Imported units publish the metadata globals CPython installs on
+        // Imported units (and an entry unit that mirrors its namespace for
+        // doctest/unittest) publish the metadata globals CPython installs on
         // every module, so an importer can read `pkg.mod.__spec__` without the
         // unit ever naming it. REPL fragments are not imported and keep the
         // conditional binding.
@@ -4681,10 +5308,15 @@ impl<'a> Lowerer<'a> {
             inits.push(self.dunder_global_set("__file__", local, Ty::Concrete(Type::Str)));
         }
 
-        // Only imported units register in the runtime module registry. The
-        // entry module and REPL fragments are `__main__` and have no importer,
-        // so they keep the historical conditional binding.
-        let registers_module = self.mirror_all_globals && self.dunder_name != "__main__";
+        // Imported units register in the runtime module registry so an
+        // importer can resolve them, including empty submodules. The entry
+        // program registers too once it mirrors its namespace: the registry
+        // discovers compiled units from the globals they publish, and CPython
+        // always has `sys.modules["__main__"]`. A `__main__` session fragment
+        // shares one global table and is not a module, so it keeps the
+        // conditional binding.
+        let registers_module =
+            self.mirror_all_globals && (!self.session_mode || self.dunder_name != "__main__");
         if registers_module || self.dunder_loads(body, "__name__") {
             let local = self.dunder_local(module_locals, "__name__", Ty::Concrete(Type::Str));
             let value = Self::dunder_const(Const::Str(self.dunder_name.clone()));
@@ -4958,9 +5590,19 @@ impl<'a> Lowerer<'a> {
     /// With `from __future__ import annotations` this is the expression's
     /// source text, matching CPython's stringified mode; otherwise the
     /// expression is evaluated in the declaring scope (Hydro's eager
+<<<<<<< HEAD
     /// annotation model). Callers wrap the evaluation so a `NameError` for a
     /// not-yet-bound name stores the source text instead of aborting the
     /// definition (see [`Self::annotation_dict_statements`]).
+=======
+    /// annotation model).
+    ///
+    /// A starred annotation (`def f(*args: *Ts)`) is PEP 646's spelling of
+    /// `typing.Unpack[Ts]`: CPython evaluates the star as that subscript
+    /// rather than as an unpacking expression, so the same lowering applies
+    /// here. Any other starred expression still reports the Phase 1
+    /// unsupported diagnostic in [`Self::expr`].
+>>>>>>> main
     fn annotation_value(&mut self, annotation: &ast::Expr, fs: &mut FuncState) -> HExpr {
         if self.future_annotations {
             let (line, col) = self.span(annotation.range());
@@ -4971,6 +5613,7 @@ impl<'a> Lowerer<'a> {
                 col,
             };
         }
+<<<<<<< HEAD
         // PEP 646: `*args: *iterable` evaluates the annotation as the
         // single-element unpack `(*iterable,)[0]`. Hydro has no expression
         // form for unpacking, so the value is `next(iter(iterable))`: it
@@ -4984,15 +5627,31 @@ impl<'a> Lowerer<'a> {
                 kind: HExprKind::Call {
                     callee: Callee::Builtin(Builtin::Iter),
                     args: vec![iterable],
+=======
+        if let ast::Expr::Starred(starred) = annotation {
+            let (line, col) = self.span(annotation.range());
+            let unpack = HExpr {
+                kind: HExprKind::ModuleAttr {
+                    module: "typing".to_string(),
+                    name: "Unpack".to_string(),
+>>>>>>> main
                 },
                 ty: Ty::Concrete(Type::Any),
                 line,
                 col,
             };
+<<<<<<< HEAD
             return HExpr {
                 kind: HExprKind::Call {
                     callee: Callee::Builtin(Builtin::Next),
                     args: vec![iterator],
+=======
+            let index = self.expr(&starred.value, fs);
+            return HExpr {
+                kind: HExprKind::Subscript {
+                    object: Box::new(unpack),
+                    index: Box::new(index),
+>>>>>>> main
                 },
                 ty: Ty::Concrete(Type::Any),
                 line,
@@ -5256,7 +5915,8 @@ impl<'a> Lowerer<'a> {
                 }
                 ast::Stmt::ImportFrom(s) => self.collect_import_from(s, false, ImportScope::Module),
                 ast::Stmt::If(s) => {
-                    let branch = static_if_branch(&s.test, &self.dunder_name);
+                    let branch = static_if_branch(&s.test, &self.dunder_name)
+                        .or_else(|| static_literal_bool_branch(&s.test));
                     match branch {
                         Some(true) => self.collect_top_imports(&s.body),
                         Some(false) => self.collect_top_imports(&s.orelse),
@@ -5353,7 +6013,8 @@ impl<'a> Lowerer<'a> {
                     self.collect_nested_imports(&s.body, false, ImportScope::Class)
                 }
                 ast::Stmt::If(s) => {
-                    let branch = static_if_branch(&s.test, &self.dunder_name);
+                    let branch = static_if_branch(&s.test, &self.dunder_name)
+                        .or_else(|| static_literal_bool_branch(&s.test));
                     match branch {
                         Some(true) => self.collect_nested_imports(&s.body, false, scope),
                         Some(false) => self.collect_nested_imports(&s.orelse, false, scope),
@@ -5408,27 +6069,34 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Records the import bindings of the platform branch that never runs.
+    /// Records the import bindings of the branch that never runs.
     ///
-    /// Folding a platform `if` keeps the dead branch out of the HIR, but
-    /// CPython still compiles it, so an `import` there binds the name in its
-    /// scope. A live read of that name — `test.support.os_helper` references
-    /// `msvcrt` in a `finally:` that only the dead Windows branch arms — must
-    /// therefore resolve instead of becoming a compile error. Nothing is
-    /// linked and no statement is emitted: the binding is deferred, so
-    /// evaluating it raises the runtime import error rather than fabricating a
-    /// module.
+    /// Folding a statically decidable `if` keeps the dead branch out of the
+    /// HIR, but CPython still compiles it, so an `import` there binds the name
+    /// in its scope. A live read of that name — `test.support.os_helper`
+    /// references `msvcrt` in a `finally:` that only the dead Windows branch
+    /// arms — must therefore resolve instead of becoming a compile error.
+    /// Nothing is linked and no statement is emitted: the binding is deferred,
+    /// so evaluating it raises the runtime import error rather than
+    /// fabricating a module.
     ///
-    /// Only host-platform guards are honoured; a `TYPE_CHECKING` or
-    /// `__name__ == "__main__"` dead branch binds nothing at runtime, so a
-    /// read of a name imported there stays a diagnostic.
+    /// Host-platform guards and literal `True`/`False` guards are honoured; a
+    /// `TYPE_CHECKING` or `__name__ == "__main__"` dead branch binds nothing
+    /// at runtime, so a read of a name imported there stays a diagnostic.
     fn collect_dead_platform_imports(
         &mut self,
         test: &ast::Expr,
         body: &[ast::Stmt],
         orelse: &[ast::Stmt],
     ) {
-        let Some(runs) = static_platform_condition(test) else {
+        let runs = if let Some(runs) = static_platform_condition(test) {
+            runs
+        } else if let ast::Expr::Constant(constant) = test {
+            match &constant.value {
+                ast::Constant::Bool(value) => *value,
+                _ => return,
+            }
+        } else {
             return;
         };
         let dead = if runs { orelse } else { body };
@@ -5539,6 +6207,76 @@ impl<'a> Lowerer<'a> {
             self.module_getattr = true;
         }
         true
+    }
+
+    /// Claims an import binding, recording a function-local shadow when a
+    /// module-level import already claimed the name.
+    ///
+    /// A `from <module> import <name>` executed inside a function binds that
+    /// function's local, so CPython lets it shadow a module-level import of
+    /// the same spelling. The binding tables are module-scoped, so the nested
+    /// binding cannot replace the top-level one there; remember the statement
+    /// target instead and let [`Self::lower_function_import_from`] bind it in
+    /// the function's own scope, while every other scope keeps resolving the
+    /// module-level import.
+    fn claim_import_binding_or_shadow(
+        &mut self,
+        key: (usize, &str),
+        module: &str,
+        member: &str,
+        path: Option<&str>,
+        nested: bool,
+        shadow: bool,
+    ) -> bool {
+        let (statement, binding) = key;
+        if self.claim_import_binding(binding, nested) {
+            return true;
+        }
+        // Only a function binds an import in its own scope. A module-level
+        // import inside a compound body, or a class-body import, resolves
+        // through the enclosing scope's tables.
+        if shadow {
+            self.record_function_shadow((statement, binding), module, member, path);
+        }
+        false
+    }
+
+    /// Records the deferred binding stored by a shadowed function-local
+    /// import.
+    fn record_function_shadow(
+        &mut self,
+        key: (usize, &str),
+        module: &str,
+        member: &str,
+        path: Option<&str>,
+    ) {
+        let (statement, binding) = key;
+        let submodule = format!("{module}.{member}");
+        let deferred = if self.deferred_modules.contains(&submodule) {
+            DeferredImport {
+                module: submodule,
+                member: None,
+                path: None,
+            }
+        } else {
+            // An extension module is materialised from its shared object;
+            // `from <module> import <member>` reads the member through it.
+            let path =
+                path.map(|path| path.to_string())
+                    .or_else(|| match self.find_extension(module) {
+                        ExtensionLookup::Found { path, .. } => {
+                            Some(path.to_string_lossy().into_owned())
+                        }
+                        _ => None,
+                    });
+            DeferredImport {
+                module: module.to_string(),
+                member: Some(member.to_string()),
+                path,
+            }
+        };
+        self.function_shadow_imports
+            .insert((statement, binding.to_string()), deferred);
     }
 
     /// Binds `from <module> import <member>` to a runtime read of the source
@@ -5940,7 +6678,14 @@ impl<'a> Lowerer<'a> {
                     Some(name) => name.as_str(),
                     None => member,
                 };
-                if !self.claim_import_binding(binding, nested) {
+                if !self.claim_import_binding_or_shadow(
+                    (statement, binding),
+                    "__main__",
+                    member,
+                    None,
+                    nested,
+                    scope == ImportScope::Function,
+                ) {
                     continue;
                 }
                 self.record_deferred(
@@ -5979,6 +6724,20 @@ impl<'a> Lowerer<'a> {
                 } else if !self.claim_import_binding(binding, nested) {
                     continue;
                 }
+                // A member that names a linked pure-Python submodule of the
+                // native package (`from unittest import mock`) is the compiled
+                // module, not the native constant the parent spec declares
+                // under the same name. Binding it as a module alias makes
+                // `mock.patch(...)` resolve the linked unit's exports; the
+                // native constant would materialise an empty placeholder
+                // module value.
+                let submodule = format!("{imported}.{member}");
+                if self.user_modules.contains_key(&submodule) {
+                    self.forget_module_binding(binding);
+                    self.user_module_aliases
+                        .insert(binding.to_string(), submodule);
+                    continue;
+                }
                 match module_member(module, member) {
                     Some(ModuleMember::Function(function)) => {
                         self.imported_functions
@@ -5988,7 +6747,35 @@ impl<'a> Lowerer<'a> {
                         self.imported_constants
                             .insert(binding.to_string(), (module, constant));
                     }
-                    None => self.error_unknown_member(alias.range, module, member),
+                    // A native spec describes the flat module surface. A
+                    // native package that also vendors a source package
+                    // (`multiprocessing/__init__.py` importing
+                    // `from . import context`) names its children with
+                    // ordinary relative imports: a member that is a linked
+                    // submodule unit binds the module itself. A name the
+                    // compiled package initializer installs at runtime
+                    // (`globals().update(...)` filling `multiprocessing`'s
+                    // namespace from the default context) binds a runtime
+                    // global read, exactly like a user module.
+                    None => {
+                        let submodule = format!("{imported}.{member}");
+                        if self.user_modules.contains_key(&submodule)
+                            || self.late_modules.contains(&submodule)
+                        {
+                            self.user_module_aliases
+                                .insert(binding.to_string(), submodule);
+                            continue;
+                        }
+                        if self
+                            .user_modules
+                            .get(imported)
+                            .is_some_and(|module| module.dynamic_globals)
+                        {
+                            self.bind_user_global(binding, imported, member);
+                            continue;
+                        }
+                        self.error_unknown_member(alias.range, module, member)
+                    }
                 }
             }
             return;
@@ -6027,7 +6814,14 @@ impl<'a> Lowerer<'a> {
                     Some(name) => name.as_str(),
                     None => member,
                 };
-                if !self.claim_import_binding(binding, nested) {
+                if !self.claim_import_binding_or_shadow(
+                    (statement, binding),
+                    imported,
+                    member,
+                    None,
+                    nested,
+                    scope == ImportScope::Function,
+                ) {
                     continue;
                 }
                 // A later binding of the same name replaces an earlier one,
@@ -6090,6 +6884,23 @@ impl<'a> Lowerer<'a> {
                         continue;
                     }
                     ExtensionLookup::Missing => {}
+                }
+                // The source unit bound this name to *another module object*
+                // (`from . import reduction` in `context.py`): the attribute
+                // is that module, so bind the module value itself. Reading the
+                // source unit's global table would depend on its initializer
+                // having published the binding before this read runs.
+                let reexported_module = if self_package {
+                    self.user_module_aliases.get(member).cloned()
+                } else {
+                    self.imported_module_aliases
+                        .get(imported)
+                        .and_then(|aliases| aliases.get(member))
+                        .cloned()
+                };
+                if let Some(module) = reexported_module {
+                    self.user_module_aliases.insert(binding.to_string(), module);
+                    continue;
                 }
                 let export = if self_package {
                     self.self_export(member)
@@ -6242,7 +7053,14 @@ impl<'a> Lowerer<'a> {
                     Some(name) => name.as_str(),
                     None => member,
                 };
-                if !self.claim_import_binding(binding, nested) {
+                if !self.claim_import_binding_or_shadow(
+                    (statement, binding),
+                    imported,
+                    member,
+                    None,
+                    nested,
+                    scope == ImportScope::Function,
+                ) {
                     continue;
                 }
                 self.imported_user_getattrs.remove(binding);
@@ -6303,14 +7121,15 @@ impl<'a> Lowerer<'a> {
         match self.find_extension(imported) {
             ExtensionLookup::Found { path, .. } => {
                 let path = path.to_string_lossy().into_owned();
-                self.collect_extension_members(s, &path, nested);
+                self.collect_extension_members(s, imported, &path, nested, scope);
             }
             ExtensionLookup::Incompatible { path, reason }
                 if self.may_defer_at(imported, nested) =>
             {
                 // Optional import of an unloadable wheel: defer every binding
                 // so the runtime raises the import error inside the `try`.
-                let _ = (path, reason);
+                let _ = reason;
+                let incompatible_path = path.to_string_lossy().into_owned();
                 for alias in &s.names {
                     let member = alias.name.as_str();
                     if member == "*" {
@@ -6327,7 +7146,14 @@ impl<'a> Lowerer<'a> {
                         Some(name) => name.as_str(),
                         None => member,
                     };
-                    if !self.claim_import_binding(binding, nested) {
+                    if !self.claim_import_binding_or_shadow(
+                        (statement, binding),
+                        imported,
+                        member,
+                        Some(incompatible_path.as_str()),
+                        nested,
+                        scope == ImportScope::Function,
+                    ) {
                         continue;
                     }
                     self.record_deferred(
@@ -6369,7 +7195,14 @@ impl<'a> Lowerer<'a> {
                         Some(name) => name.as_str(),
                         None => member,
                     };
-                    if !self.claim_import_binding(binding, nested) {
+                    if !self.claim_import_binding_or_shadow(
+                        (statement, binding),
+                        imported,
+                        member,
+                        None,
+                        nested,
+                        scope == ImportScope::Function,
+                    ) {
                         continue;
                     }
                     if self.may_defer_from(imported, member, nested) {
@@ -6591,6 +7424,22 @@ impl<'a> Lowerer<'a> {
                     });
                 continue;
             }
+            if let Some(module) = self
+                .imported_module_aliases
+                .get(module_name)
+                .and_then(|aliases| aliases.get(&name))
+                .cloned()
+            {
+                // The source exported a module object it imported; the star
+                // binding is that module itself.
+                self.user_module_aliases
+                    .insert(name.clone(), module.clone());
+                self.star_bindings
+                    .entry(statement)
+                    .or_default()
+                    .push(StarBinding::Module { name, module });
+                continue;
+            }
             match module.exports.get(&name).copied() {
                 Some(UserExport::Function(id)) => {
                     self.imported_user_functions.insert(name.clone(), id);
@@ -6654,6 +7503,18 @@ impl<'a> Lowerer<'a> {
                     continue;
                 }
                 self.imported_user_getattrs.remove(&name);
+                if let Some(module) = self.user_module_aliases.get(&name).cloned() {
+                    // The package's own namespace re-exports a submodule
+                    // object; the star binding is that module.
+                    self.star_bindings
+                        .entry(statement)
+                        .or_default()
+                        .push(StarBinding::Module {
+                            name: name.clone(),
+                            module,
+                        });
+                    continue;
+                }
                 match self.self_export(&name) {
                     Some(UserExport::Function(id)) => {
                         self.imported_user_functions.insert(name.clone(), id);
@@ -6713,6 +7574,12 @@ impl<'a> Lowerer<'a> {
     fn resolve_self_imports(&mut self) {
         for (binding, member, range) in std::mem::take(&mut self.pending_self_imports) {
             self.imported_user_getattrs.remove(&binding);
+            if let Some(module) = self.user_module_aliases.get(&member).cloned() {
+                // The package re-exported a submodule object it imported
+                // earlier; `from . import name` binds that module.
+                self.user_module_aliases.insert(binding, module);
+                continue;
+            }
             match self.self_export(&member) {
                 Some(UserExport::Function(id)) => {
                     self.imported_user_functions.insert(binding, id);
@@ -6802,7 +7669,15 @@ impl<'a> Lowerer<'a> {
     /// stays a lazy member read. The statement also teaches the runtime to
     /// copy the extension's real public namespace into the module globals, so
     /// `globals()` observes the same names CPython's `import *` binds.
-    fn collect_extension_members(&mut self, s: &ast::StmtImportFrom, path: &str, nested: bool) {
+    fn collect_extension_members(
+        &mut self,
+        s: &ast::StmtImportFrom,
+        module: &str,
+        path: &str,
+        nested: bool,
+        scope: ImportScope,
+    ) {
+        let statement = u32::from(s.range.start()) as usize;
         for alias in &s.names {
             let member = alias.name.as_str();
             if member == "*" {
@@ -6824,7 +7699,6 @@ impl<'a> Lowerer<'a> {
                 // on what `import *` binds (`numpy/_core/multiarray.py` reads
                 // ufuncs such as `absolute` through `globals()` even though
                 // they are absent from its own `__all__`).
-                let statement = u32::from(s.range.start()) as usize;
                 if !self
                     .extension_star_imports
                     .iter()
@@ -6871,7 +7745,14 @@ impl<'a> Lowerer<'a> {
                 Some(name) => name.as_str(),
                 None => member,
             };
-            if !self.claim_import_binding(binding, nested) {
+            if !self.claim_import_binding_or_shadow(
+                (statement, binding),
+                module,
+                member,
+                Some(path),
+                nested,
+                scope == ImportScope::Function,
+            ) {
                 continue;
             }
             self.imported_extension_members
@@ -6899,7 +7780,7 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) {
-        let mirror = self.session_mode || self.mirror_all_globals;
+        let mirror = self.session_mode || self.mirrors_module_globals();
         // A linked function imported inside an `ImportError` try binds
         // directly: the compiler checks `infallible_import_functions` before
         // any local slot, so the module body never reads the local and the
@@ -7979,6 +8860,15 @@ impl<'a> Lowerer<'a> {
         name: String,
         captures: &[(String, bool)],
     ) -> Option<FunctionId> {
+        // A method that reads or rebinds `__class__` receives its defining
+        // class's implicit cell as the first closure capture. CPython creates
+        // that cell for the class statement, not for the enclosing scope, so
+        // it comes before (and replaces) any same-named enclosing capture.
+        let mut captures = captures.to_vec();
+        if self.method_needs_defining_class_cell(decl) {
+            captures.retain(|(capture, _)| capture != "__class__");
+            captures.insert(0, ("__class__".to_string(), true));
+        }
         let capture_names: Vec<String> = captures.iter().map(|(name, _)| name.clone()).collect();
         let capture_cells: Vec<bool> = captures.iter().map(|(_, cell)| *cell).collect();
         let id = self.create_function_with_captures(
@@ -8016,6 +8906,24 @@ impl<'a> Lowerer<'a> {
             }
         }
         plan
+    }
+
+    /// Whether a method must receive its defining class's implicit
+    /// `__class__` cell.
+    ///
+    /// Beyond the explicit `__class__` cases in [`method_needs_class_cell`], a
+    /// class registered inside a function needs the cell for every method with
+    /// a direct zero-argument `super()`: the class is bound in that function,
+    /// not the module globals, so the call has no class value to pass. The
+    /// cell holds the defining class for each class statement, which keeps
+    /// sibling classes in one function scope independent (a shared cell would
+    /// be overwritten by the next class creation) and starts `super()` after
+    /// the class whose body contains the call even when a class hook or a
+    /// `super()` chain reaches the method. Module-level classes keep passing
+    /// their global class binding and publish no cell.
+    fn method_needs_defining_class_cell(&self, decl: &FnDecl<'_>) -> bool {
+        method_needs_class_cell(decl)
+            || (self.method_capture_scope.is_some() && body_has_zero_arg_super(decl.body))
     }
 
     /// Shared signature lowering. `global` controls the module-level checks
@@ -8320,9 +9228,10 @@ impl<'a> Lowerer<'a> {
     /// binding kind and needs no runtime evaluation. Any other shape —
     /// a generic decorator, or several decorators on the same method — is
     /// evaluated and applied at runtime, bottom-up, exactly like CPython. The
-    /// known no-op decorators (`@lru_cache(maxsize=…)`, `@abstractmethod`,
-    /// pytest markers, ...) are still ignored without evaluating arguments,
-    /// which keeps them free of runtime support.
+    /// known no-op decorators (`@lru_cache(maxsize=…)`, `@overload`, pytest
+    /// markers, ...) are still ignored without evaluating arguments, which
+    /// keeps them free of runtime support. `@abstractmethod` is not a no-op:
+    /// the runtime marks the function abstract, so it is evaluated.
     fn method_decorator_plan(&self, decorators: &[ast::Expr]) -> MethodDecorators {
         let (kind, applied) = classify_method_decorators(decorators);
         let runtime = if applied.len() == 1 {
@@ -8353,7 +9262,12 @@ impl<'a> Lowerer<'a> {
     /// or with a runtime method decorator always takes that runtime path. The
     /// returned plan is used to lower the class statement and its method
     /// bodies later.
-    fn register_class<'s>(&mut self, s: &'s ast::StmtClassDef) -> ClassPlan {
+    ///
+    /// Only a `module_level` class registers its `__init__` under the bare
+    /// name for the static constructor binder: a class nested in a function or
+    /// class body is shadowed by the enclosing scope's binding, so its
+    /// signature could only mis-bind unrelated module-level calls.
+    fn register_class<'s>(&mut self, s: &'s ast::StmtClassDef, module_level: bool) -> ClassPlan {
         let class = s.name.to_string();
         self.class_names.insert(class.clone());
         // `@dataclass` and `@dataclass(...)` are consumed at compile time: the
@@ -8393,6 +9307,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut metaclass = None;
         let mut keywords = Vec::new();
+        let mut keyword_mappings: Vec<usize> = Vec::new();
         for (index, keyword) in s.keywords.iter().enumerate() {
             match keyword.arg.as_ref().map(|name| name.as_str()) {
                 Some("metaclass") if metaclass.is_none() => {
@@ -8402,21 +9317,24 @@ impl<'a> Lowerer<'a> {
                     self.error_at_code(keyword.range, codes::CALL, "duplicate metaclass keyword")
                 }
                 Some(_) => keywords.push(index),
-                // `class C(**mapping)`: the mapping cannot be validated or
-                // forwarded without a keyword channel to the metaclass /
-                // `__init_subclass__`, so keep the precise diagnostic instead
-                // of evaluating it and dropping the bindings.
-                None => self.error_at_code(
-                    keyword.range,
-                    codes::UNSUPPORTED,
-                    "class keyword '**' is not supported; pass keywords by name in a class header",
-                ),
+                // `class C(**mapping)`: the mapping is evaluated at class
+                // creation and merged into the forwarded keywords. This
+                // requires the runtime namespace path (static class
+                // statements carry a fixed attribute list).
+                None => keyword_mappings.push(index),
             }
         }
 
         // Every base expression is evaluated in source order and passed to the
-        // runtime, which resolves the MRO (C3) and validates the operands.
+        // runtime, which resolves the MRO (C3) and validates the operands. A
+        // `*iterable` base contributes its items in source order and therefore
+        // needs the runtime expansion of the namespace path; the static
+        // `ClassDef` statement carries a fixed base list.
         let bases: Vec<usize> = (0..s.bases.len()).collect();
+        let has_starred_base = s
+            .bases
+            .iter()
+            .any(|base| matches!(base, ast::Expr::Starred(_)));
         // `class Point(NamedTuple):` gets a synthesized `__init__` exactly like
         // a dataclass. Only the class form is supported (no functional form).
         let is_namedtuple = s
@@ -8428,16 +9346,46 @@ impl<'a> Lowerer<'a> {
         let mut fields: Vec<DataclassField<'s>> = Vec::new();
         let mut attributes: Vec<(String, usize)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+<<<<<<< HEAD
         // `_: dataclasses.KW_ONLY` switches the following dataclass fields to
         // keyword-only parameters; the sentinel itself is never a field.
         let mut kw_only = false;
+=======
+        // A method that reads or rebinds the implicit `__class__` cell needs
+        // the cell created in this scope, published as `__classcell__`, and
+        // passed to the method as a closure capture. The static `ClassDef`
+        // statement carries no method captures, so such a class takes the
+        // runtime namespace path.
+        //
+        // A class registered inside a function also needs the cell when one of
+        // its methods uses zero-argument `super()`: the class name is not a
+        // module global then, so the call must start from the defining class
+        // carried by this class statement's cell. Sibling classes in one
+        // function scope each publish their own cell; sharing one would make
+        // the last class created overwrite the others' defining class.
+        let class_cell = class_body_needs_class_cell(&s.body)
+            || (self.method_capture_scope.is_some() && class_body_uses_zero_arg_super(&s.body));
+        let (global_class, nonlocal_class) = class_body_class_declarations(&s.body);
+>>>>>>> main
         // A class registered from inside a function or a class method carries
         // captures, and a method with a generic decorator needs its decorated
         // value built at runtime: both shapes execute the class body through
         // the namespace-dict path, exactly like CPython's `__build_class__`.
         let dynamic = class_body_needs_namespace(&s.body)
             || self.method_capture_scope.is_some()
-            || class_body_has_runtime_method_decorators(&s.body);
+            || class_body_has_runtime_method_decorators(&s.body)
+            // A `**mapping` header needs the runtime namespace to expand its
+            // keys into keywords at class-creation time.
+            || !keyword_mappings.is_empty()
+            // A `*iterable` base expands into a runtime-sized base tuple.
+            || has_starred_base
+            // Methods capturing the implicit `__class__` cell need the
+            // closure-aware namespace path, and `global`/`nonlocal
+            // __class__` declarations redirect body stores away from the
+            // namespace.
+            || class_cell
+            || global_class
+            || nonlocal_class;
         for (idx, stmt) in s.body.iter().enumerate() {
             if dynamic {
                 // A dynamic body only needs its annotated fields here; every
@@ -8753,6 +9701,11 @@ impl<'a> Lowerer<'a> {
             });
         }
 
+        // A class nested in a function or class body is shadowed by its local
+        // slot (or class-body binding), so its constructor signature could only
+        // ever be used by the static binder when the class itself is module
+        // level; registering it under the bare name leaks the nested class's
+        // shape into unrelated module-level constructor calls.
         // Constructor calls of this unit bind keywords and omitted defaults
         // against the registered `__init__` signature. `fid_base` is added so
         // `call_signature` resolves the id in multi-module programs too.
@@ -8767,11 +9720,13 @@ impl<'a> Lowerer<'a> {
             })
             .map(|method| method.function)
         {
-            let init = self.fid_base + init;
-            self.class_inits.insert(class.clone(), init);
-            if let Some(signature) = self.call_signature(init) {
-                self.class_signatures
-                    .insert(class.clone(), (init, signature));
+            if module_level {
+                let init = self.fid_base + init;
+                self.class_inits.insert(class.clone(), init);
+                if let Some(signature) = self.call_signature(init) {
+                    self.class_signatures
+                        .insert(class.clone(), (init, signature));
+                }
             }
         }
 
@@ -8779,12 +9734,16 @@ impl<'a> Lowerer<'a> {
             bases,
             metaclass,
             keywords,
+            keyword_mappings,
             decorators,
             methods,
             attributes,
             dataclass: is_dataclass,
             namedtuple: is_namedtuple,
             dynamic,
+            class_cell,
+            global_class,
+            nonlocal_class,
             bindings,
         }
     }
@@ -8803,7 +9762,7 @@ impl<'a> Lowerer<'a> {
                     if self.class_defs.contains_key(&start) {
                         continue;
                     }
-                    let plan = self.register_class(c);
+                    let plan = self.register_class(c, false);
                     self.class_defs.insert(start, plan);
                 }
                 ast::Stmt::FunctionDef(_) | ast::Stmt::AsyncFunctionDef(_) => {}
@@ -9357,9 +10316,14 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: false,
             class_ns: None,
+<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
+=======
+            first_arg: None,
+            first_arg_deleted: None,
+>>>>>>> main
         };
 
         let self_expr = HExpr {
@@ -9527,9 +10491,14 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: false,
             class_ns: None,
+<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
+=======
+            first_arg: None,
+            first_arg_deleted: None,
+>>>>>>> main
         };
         let fs = match scope {
             Some(scope) => scope,
@@ -9838,9 +10807,14 @@ impl<'a> Lowerer<'a> {
             is_generator: function.is_generator,
             genexp_frame: false,
             class_ns: None,
+<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
+=======
+            first_arg: None,
+            first_arg_deleted: None,
+>>>>>>> main
         };
         // Only locals the body can read before a definite store (or after
         // `del`) need the sentinel and the read check. Ordinary functions
@@ -9905,6 +10879,18 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        // CPython's zero-argument `super()` reads the frame's first argument
+        // and reports a deleted slot separately from a `None` value. Hydro's
+        // `del name` clears the slot, so a hidden flag preserves the
+        // distinction when this body actually uses the zero-argument form.
+        fs.first_arg = self.first_positional_local(fs.fid);
+        let deleted_flag = if fs.first_arg.is_some() && body_has_zero_arg_super(body) {
+            Some(self.hidden_temp(&mut fs, "$arg0deleted", Type::Bool).0)
+        } else {
+            None
+        };
+        fs.first_arg_deleted = deleted_flag;
+
         let saved_method = self.current_class_method.clone();
         self.current_class_method = self.class_methods.get(&fid).cloned();
         // A method's body is lexically inside its class. Nested functions,
@@ -9942,8 +10928,10 @@ impl<'a> Lowerer<'a> {
             let function = &self.functions[fid as usize];
             (function.line, function.col)
         };
+        let mut entry = Vec::new();
         let mut owned: Vec<LocalId> = fs.cells.difference(&fs.cell_aliases).copied().collect();
         owned.sort_unstable();
+<<<<<<< HEAD
         let mut init = Vec::new();
         let mut needs_sentinel = false;
         for target in owned {
@@ -9972,11 +10960,22 @@ impl<'a> Lowerer<'a> {
                 needs_sentinel = true;
             }
             init.push(HStmt {
+=======
+        for target in owned {
+            let value = param_ids.contains(&target).then_some(HExpr {
+                kind: HExprKind::Local(target),
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            });
+            entry.push(HStmt {
+>>>>>>> main
                 kind: HStmtKind::CellInit { target, value },
                 line,
                 col,
             });
         }
+<<<<<<< HEAD
         let mut plain: Vec<LocalId> = fs
             .unbound
             .iter()
@@ -9994,17 +10993,35 @@ impl<'a> Lowerer<'a> {
                 kind: HStmtKind::Assign {
                     target,
                     value: self.unbound_sentinel_expr(line, col),
+=======
+        if let Some(flag) = deleted_flag {
+            entry.push(HStmt {
+                kind: HStmtKind::Assign {
+                    target: flag,
+                    value: HExpr {
+                        kind: HExprKind::Const(Const::Bool(false)),
+                        ty: Ty::Concrete(Type::Bool),
+                        line,
+                        col,
+                    },
+>>>>>>> main
                 },
                 line,
                 col,
             });
         }
+<<<<<<< HEAD
         if needs_sentinel {
             self.needs_unbound_sentinel = true;
         }
         if !init.is_empty() {
             init.append(&mut result);
             result = init;
+=======
+        if !entry.is_empty() {
+            entry.append(&mut result);
+            result = entry;
+>>>>>>> main
         }
         if let Some(docstring) = leading_docstring {
             result.insert(0, docstring);
@@ -10132,6 +11149,23 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(kwarg) = &decl.args.kwarg {
             nested_locals.insert(kwarg.arg.to_string());
+        }
+
+        // Zero-argument `super()` and `nonlocal __class__` need the defining
+        // class's implicit cell even though the body never spells the name:
+        // CPython's compiler makes `__class__` a free variable of such a
+        // function. Add it to the capture set so an enclosing method's cell
+        // passes through.
+        if !nested_locals.contains("__class__")
+            && (body_has_zero_arg_super(decl.body)
+                || body_has_nested_zero_arg_super(decl.body)
+                || body_declares_nonlocal_class(decl.body))
+            && fs
+                .lookup("__class__")
+                .is_some_and(|local| fs.is_cell(local))
+            && !loaded.iter().any(|name| name == "__class__")
+        {
+            loaded.push("__class__".to_string());
         }
 
         // A nested function that reads its own name recurses through the
@@ -10356,7 +11390,12 @@ impl<'a> Lowerer<'a> {
     /// be decided while lowering a dependency. The entry module (and a
     /// single-source check) has no importers and only mirrors the names its own
     /// functions read, keeping top-level loops free of a global store per
-    /// iteration. The global store reads the just-assigned local, so the
+    /// iteration — unless it exposes doctest/unittest metadata, which mirrors
+    /// the whole namespace (see [`Self::mirrors_module_globals`]).
+    /// Module-protocol names ([`is_module_protocol_name`], for example
+    /// `__test__` or a `__name__` reassignment) are always mirrored because
+    /// tooling reads them from the module namespace.
+    /// The global store reads the just-assigned local, so the
     /// right-hand side is evaluated exactly once even when it has side effects.
     /// Compound module-level blocks (`if`, `for`, `try`, ...) lower through
     /// [`Self::lower_block`], so conditional assignments are mirrored on the
@@ -10371,7 +11410,11 @@ impl<'a> Lowerer<'a> {
         let targets = if fs.is_module {
             global_assignment_targets(stmt, &h)
                 .into_iter()
-                .filter(|(name, _)| self.mirror_all_globals || self.used_globals.contains(name))
+                .filter(|(name, _)| {
+                    self.mirrors_module_globals()
+                        || self.used_globals.contains(name)
+                        || is_module_protocol_name(name)
+                })
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -10380,7 +11423,7 @@ impl<'a> Lowerer<'a> {
         let class_global = match &h.kind {
             HStmtKind::ClassDef { target, name, .. }
                 if fs.is_module
-                    && (self.mirror_all_globals || self.used_globals.contains(name)) =>
+                    && (self.mirrors_module_globals() || self.used_globals.contains(name)) =>
             {
                 Some((name.clone(), *target))
             }
@@ -10437,7 +11480,11 @@ impl<'a> Lowerer<'a> {
     ///
     /// Collection records the member globally; without a local binding a
     /// function-local import would be shadowed by an unrelated module-level
-    /// `import module` of the same spelling.
+    /// `import module` of the same spelling. When a module-level import
+    /// already claims the name, collection records the statement's own target
+    /// instead (see [`Self::claim_import_binding_or_shadow`]): CPython binds
+    /// the function-local import in its own scope, so the statement stores the
+    /// freshly imported name and every later read in the function sees it.
     fn lower_function_import_from(
         &mut self,
         s: &ast::StmtImportFrom,
@@ -10452,9 +11499,15 @@ impl<'a> Lowerer<'a> {
             &self.package,
         )
         .ok()?;
-        // Only native modules have a compile-time member value to bind. A
-        // deferred user import keeps its existing late-binding path.
-        stdlib::module(&module_name)?;
+        // A native member always binds a local slot, exactly like the
+        // compile-time module member it names. A user or deferred binding
+        // already resolves through the module tables at the use site, so it
+        // only needs a statement of its own where that would be wrong: a
+        // declared `global` (the value must be published into the module
+        // namespace), or a spelling a module-level import already claims (the
+        // function-local import must shadow it).
+        let native = stdlib::module(&module_name).is_some();
+        let statement = u32::from(s.range.start()) as usize;
         let mut body = Vec::new();
         for alias in &s.names {
             if alias.name.as_str() == "*" {
@@ -10464,9 +11517,49 @@ impl<'a> Lowerer<'a> {
                 Some(name) => name.as_str(),
                 None => alias.name.as_str(),
             };
-            let value = if let Some((module, function)) =
-                self.imported_functions.get(binding).copied()
+            if !native && !fs.is_global(binding) && !self.top_level_imports.contains(binding) {
+                continue;
+            }
+            // The value a read of `binding` resolves to, in the same
+            // precedence the name lookup uses. The statement must bind it
+            // where CPython would: a declared `global` writes the module
+            // namespace (`concurrent.futures.__getattr__` declares the
+            // executors global and then imports them inside the function),
+            // every other binding is a function local.
+            //
+            // A binding shadowed by a module-level import resolves from this
+            // statement's own deferred target first: the module-level binding
+            // tables still hold the top-level import, which must not be stored
+            // in the local slot.
+            let value = if let Some(shadow) = self
+                .function_shadow_imports
+                .get(&(statement, binding.to_string()))
+                .cloned()
             {
+                self.deferred_import_expr(
+                    &shadow.module,
+                    shadow.member.as_deref(),
+                    shadow.path.as_deref(),
+                    line,
+                    col,
+                )
+            } else if let Some(&function) = self.infallible_import_functions.get(binding) {
+                HExpr {
+                    kind: HExprKind::FunctionRef(function),
+                    ty: Ty::Concrete(Type::Function),
+                    line,
+                    col,
+                }
+            } else if let Some(&function) = self.imported_user_functions.get(binding) {
+                HExpr {
+                    kind: HExprKind::FunctionRef(function),
+                    ty: Ty::Concrete(Type::Function),
+                    line,
+                    col,
+                }
+            } else if let Some(value) = self.imported_user_global_expr(binding, line, col) {
+                value
+            } else if let Some((module, function)) = self.imported_functions.get(binding).copied() {
                 HExpr {
                     kind: HExprKind::ModuleAttr {
                         module: module.name.to_string(),
@@ -10486,9 +11579,44 @@ impl<'a> Lowerer<'a> {
                     line,
                     col,
                 }
+            } else if let Some((path, member)) = self.imported_extension_members.get(binding) {
+                HExpr {
+                    kind: HExprKind::ExtensionAttr {
+                        path: path.clone(),
+                        member: member.clone(),
+                    },
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                }
+            } else if let Some(module) = self.module_aliases.get(binding).copied() {
+                self.module_ref_expr(module.name, line, col)
+            } else if let Some(module) = self.user_module_aliases.get(binding).cloned() {
+                self.module_ref_expr(&module, line, col)
+            } else if let Some(deferred) = self.deferred_imports.get(binding).cloned() {
+                self.deferred_import_expr(
+                    &deferred.module,
+                    deferred.member.as_deref(),
+                    deferred.path.as_deref(),
+                    line,
+                    col,
+                )
             } else {
                 continue;
             };
+            if fs.is_global(binding) {
+                self.used_globals.insert(binding.to_string());
+                body.push(HStmt {
+                    kind: HStmtKind::GlobalSet {
+                        module: self.dunder_name.clone(),
+                        name: binding.to_string(),
+                        value,
+                    },
+                    line,
+                    col,
+                });
+                continue;
+            }
             let local = self.walrus_local(fs, binding);
             body.push(HStmt {
                 kind: HStmtKind::Assign {
@@ -12887,12 +14015,107 @@ impl<'a> Lowerer<'a> {
             && !self.user_module_aliases.contains_key("globals")
     }
 
-    /// Materialise zero-argument `super()` for the enclosing method.
+    /// First positional parameter of `fid` after its closure captures.
     ///
-    /// The runtime's `$super_new` helper needs the receiver and, to start at
-    /// the right MRO position, the class whose body contains the call. We pass
-    /// the defining class explicitly so inherited methods resolve correctly
-    /// for subclass instances and across multiple inheritance.
+    /// CPython's zero-argument `super()` reads the defining frame's first
+    /// argument (`arg[0]`), whatever its name; captures are not arguments.
+    fn first_positional_local(&self, fid: FunctionId) -> Option<LocalId> {
+        let function = self.functions.get(fid as usize)?;
+        function
+            .params
+            .iter()
+            .skip(function.capture_count)
+            .find(|param| param.kind.is_positional())
+            .map(|param| param.local)
+    }
+
+    /// A synthesized zero-argument function whose body raises `message`.
+    ///
+    /// Zero-argument `super()` needs expression-level errors (the IR has no
+    /// `raise` expression), and the compiler cannot reject these programs:
+    /// CPython compiles them and raises at call time. Calling a helper keeps
+    /// the raising code inline in the expression, including inside `and`/`if`
+    /// conditions.
+    fn super_error_helper(&mut self, message: &str, line: u32, col: u32) -> HExpr {
+        let id = if let Some(id) = self.error_helpers.get(message) {
+            *id
+        } else {
+            let id = self.functions.len() as FunctionId;
+            self.functions.push(HFunction {
+                name: format!("$hydro_super_error:{message}"),
+                params: Vec::new(),
+                capture_count: 0,
+                ret_ty: Ty::Concrete(Type::Any),
+                locals: Vec::new(),
+                body: vec![HStmt {
+                    kind: HStmtKind::Raise {
+                        exc: Some(ExcKind::RuntimeError),
+                        msg: Some(HExpr {
+                            kind: HExprKind::Const(Const::Str(message.to_string())),
+                            ty: Ty::Concrete(Type::Str),
+                            line,
+                            col,
+                        }),
+                        cause: None,
+                    },
+                    line,
+                    col,
+                }],
+                is_async: false,
+                is_generator: false,
+                is_module: false,
+                line,
+                col,
+            });
+            self.error_helpers.insert(message.to_string(), id);
+            id
+        };
+        HExpr {
+            kind: HExprKind::Call {
+                callee: Callee::Function(self.fid_base + id),
+                args: Vec::new(),
+            },
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        }
+    }
+
+    /// `raise RuntimeError(message) if test else fallback`.
+    fn guard_raise(
+        &mut self,
+        test: HExpr,
+        message: &str,
+        fallback: HExpr,
+        line: u32,
+        col: u32,
+    ) -> HExpr {
+        let raised = self.super_error_helper(message, line, col);
+        HExpr {
+            kind: HExprKind::IfExp {
+                test: Box::new(test),
+                then: Box::new(raised),
+                orelse: Box::new(fallback),
+            },
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        }
+    }
+
+    /// Materialise zero-argument `super()`.
+    ///
+    /// CPython compiles `super()` in any scope and validates it at call time.
+    /// The runtime `$super_new` helper materialises the proxy: it takes the
+    /// receiver and, to start at the right MRO position, the class whose body
+    /// contains the call. That class comes from the implicit `__class__` cell
+    /// when the defining scope has one; module-level methods without an
+    /// explicit `__class__` reference keep passing their class global.
+    ///
+    /// The CPython error order is preserved: a frame without a first argument
+    /// reports `no arguments`, a deleted first argument `arg[0] deleted`, an
+    /// empty `__class__` cell `empty __class__ cell`, and a function that is
+    /// not a method reports `__class__ cell not found`.
     fn lower_super_proxy(
         &mut self,
         fs: &mut FuncState,
@@ -12900,32 +14123,21 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) -> HExpr {
-        // `super()` binds the method's first parameter as the receiver, even
-        // when it is not named `self`/`cls` (CPython uses the code object's
-        // first argument). `__new__(type, ...)` is the common such method.
-        let method_first = self
-            .current_class_method
-            .as_ref()
-            .map(|(_, _, first)| first.clone());
-        // The declared first parameter is authoritative: `__new__(metacls, …)`
-        // and other non-`self` receivers must bind that local, not an
-        // unrelated `cls` name that happens to be in the parameter list.
-        let receiver_name = method_first
-            .as_deref()
-            .filter(|first| !first.is_empty() && fs.lookup(first).is_some())
-            .or_else(|| fs.lookup("self").is_some().then_some("self"))
-            .or_else(|| fs.lookup("cls").is_some().then_some("cls"))
-            .unwrap_or("self");
-        let Some(receiver_local) = fs.lookup(receiver_name) else {
-            self.error_at_code(
-                range,
-                codes::NAME,
-                "zero-argument super() is only supported inside a method with a receiver parameter",
-            );
-            return self.error_expr(range);
+        let class_cell = fs.lookup("__class__").filter(|local| fs.is_cell(*local));
+        let Some(receiver_local) = self.first_positional_local(fs.fid) else {
+            return self.super_error_helper("super(): no arguments", line, col);
         };
+        let receiver = self.local_read(fs, receiver_local, Ty::Concrete(Type::Any), line, col);
         let mut args = Vec::new();
-        if let Some((class, _, _)) = self.current_class_method.clone() {
+        if let Some(cell) = class_cell {
+            // The cell holds the defining class once class creation filled it.
+            args.push(HExpr {
+                kind: HExprKind::CellGet(cell),
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            });
+        } else if let Some((class, _, _)) = self.current_class_method.clone() {
             if self.global_names.contains(&class) {
                 self.used_globals.insert(class.clone());
                 args.push(HExpr {
@@ -12939,21 +14151,158 @@ impl<'a> Lowerer<'a> {
                 });
             }
         }
-        HExpr {
-            kind: HExprKind::MethodCall {
-                object: Box::new(HExpr {
-                    kind: HExprKind::Local(receiver_local),
-                    ty: Ty::Concrete(Type::Any),
+        let mut result = if class_cell.is_none() && self.current_class_method.is_none() {
+            // A plain function has no class to start the MRO from.
+            self.super_error_helper("super(): __class__ cell not found", line, col)
+        } else {
+            HExpr {
+                kind: HExprKind::MethodCall {
+                    object: Box::new(receiver),
+                    method: "$super_new".to_string(),
+                    args,
+                    star: None,
+                    keywords: Vec::new(),
+                    double_star: None,
+                },
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            }
+        };
+        // CPython validates the empty `__class__` cell before the deleted
+        // argument slot (a method called without its receiver and with a
+        // deleted cell reports the empty cell).
+        if let Some(flag) = fs.first_arg_deleted {
+            let deleted = HExpr {
+                kind: HExprKind::Local(flag),
+                ty: Ty::Concrete(Type::Bool),
+                line,
+                col,
+            };
+            result = self.guard_raise(deleted, "super(): arg[0] deleted", result, line, col);
+        }
+        if let Some(cell) = class_cell {
+            let empty = HExpr {
+                kind: HExprKind::Bin {
+                    op: hydro_ir::BinOp::Is,
+                    lhs: Box::new(HExpr {
+                        kind: HExprKind::CellGet(cell),
+                        ty: Ty::Concrete(Type::Any),
+                        line,
+                        col,
+                    }),
+                    rhs: Box::new(self.none_expr(line, col)),
+                },
+                ty: Ty::Concrete(Type::Bool),
+                line,
+                col,
+            };
+            result = self.guard_raise(empty, "super(): empty __class__ cell", result, line, col);
+        }
+        let _ = range;
+        result
+    }
+
+    /// Expand one `class C(**mapping)` entry into the runtime's reserved
+    /// NUL-prefixed class-keyword entries of the class namespace.
+    ///
+    /// The mapping is evaluated once, then every `(name, value)` pair stores
+    /// `namespace["\0class_kw:" + name] = value`. A `metaclass` key instead
+    /// selects the class's metaclass (CPython consumes it as a keyword). A
+    /// later named header keyword stores its own entry afterwards and
+    /// therefore overrides the expansion. A non-string key fails at the
+    /// concatenation, like CPython's "keywords must be strings".
+    fn class_keyword_mapping_stmt(
+        &mut self,
+        fs: &mut FuncState,
+        ns: &HExpr,
+        mapping: HExpr,
+        meta: LocalId,
+        line: u32,
+        col: u32,
+    ) -> HStmt {
+        let (item, item_ref) = self.hidden_temp(fs, "$classkwitem", Type::Any);
+        let raw_key = HExpr {
+            kind: HExprKind::Subscript {
+                object: Box::new(item_ref.clone()),
+                index: Box::new(HExpr {
+                    kind: HExprKind::Const(Const::Int(0)),
+                    ty: Ty::Concrete(Type::Int),
                     line,
                     col,
                 }),
-                method: "$super_new".to_string(),
-                args,
-                star: None,
-                keywords: Vec::new(),
-                double_star: None,
             },
             ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        };
+        let value = HExpr {
+            kind: HExprKind::Subscript {
+                object: Box::new(item_ref),
+                index: Box::new(HExpr {
+                    kind: HExprKind::Const(Const::Int(1)),
+                    ty: Ty::Concrete(Type::Int),
+                    line,
+                    col,
+                }),
+            },
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        };
+        let is_metaclass = HExpr {
+            kind: HExprKind::Bin {
+                op: BinOp::Eq,
+                lhs: Box::new(raw_key.clone()),
+                rhs: Box::new(HExpr {
+                    kind: HExprKind::Const(Const::Str("metaclass".to_string())),
+                    ty: Ty::Concrete(Type::Str),
+                    line,
+                    col,
+                }),
+            },
+            ty: Ty::Concrete(Type::Bool),
+            line,
+            col,
+        };
+        let prefix = HExpr {
+            kind: HExprKind::Const(Const::Str("\0class_kw:".to_string())),
+            ty: Ty::Concrete(Type::Str),
+            line,
+            col,
+        };
+        let key = self.bin_expr(BinOp::Add, prefix, raw_key, Type::Str, line, col);
+        let iterable = self.method_call_expr(mapping, "items", Vec::new(), line, col);
+        HStmt {
+            kind: HStmtKind::ForEach {
+                var: item,
+                iterable,
+                body: vec![HStmt {
+                    kind: HStmtKind::If {
+                        cond: is_metaclass,
+                        then_body: vec![HStmt {
+                            kind: HStmtKind::Assign {
+                                target: meta,
+                                value: value.clone(),
+                            },
+                            line,
+                            col,
+                        }],
+                        else_body: vec![HStmt {
+                            kind: HStmtKind::SetSubscript {
+                                object: ns.clone(),
+                                index: key,
+                                value,
+                            },
+                            line,
+                            col,
+                        }],
+                    },
+                    line,
+                    col,
+                }],
+                else_body: Vec::new(),
+            },
             line,
             col,
         }
@@ -12988,12 +14337,86 @@ impl<'a> Lowerer<'a> {
         } = emission;
         let mut statements = Vec::new();
         // Bases, in source order, then every keyword value in source order.
+        // A `*iterable` base (PEP 448 class bases) expands at runtime: the
+        // items it yields join the explicit bases in source order, so the
+        // sequence is accumulated in a list and frozen into the bases tuple
+        // afterwards. Without a starred base the tuple is built directly, as
+        // before, so no extra list is allocated.
+        let has_starred_base = plan
+            .bases
+            .iter()
+            .any(|index| matches!(s.bases.get(*index), Some(ast::Expr::Starred(_))));
+        let base_list = if has_starred_base {
+            let (list, list_ref) = self.hidden_temp(fs, "$classbases", Type::List);
+            statements.push(HStmt {
+                kind: HStmtKind::Assign {
+                    target: list,
+                    value: HExpr {
+                        kind: HExprKind::List(Vec::new()),
+                        ty: Ty::Concrete(Type::List),
+                        line,
+                        col,
+                    },
+                },
+                line,
+                col,
+            });
+            Some(list_ref)
+        } else {
+            None
+        };
         let mut base_refs = Vec::new();
         for index in &plan.bases {
             let Some(base) = s.bases.get(*index) else {
                 continue;
             };
+            if let ast::Expr::Starred(star) = base {
+                let Some(list_ref) = base_list.as_ref() else {
+                    continue;
+                };
+                // CPython iterates the operand left to right, at this point of
+                // the header, so every item lands between the surrounding
+                // bases. A non-iterable operand fails inside `for`, like
+                // CPython's "argument of type ... is not iterable".
+                let iterable = self.expr(&star.value, fs);
+                let (item, item_ref) = self.hidden_temp(fs, "$classbaseitem", Type::Any);
+                statements.push(HStmt {
+                    kind: HStmtKind::ForEach {
+                        var: item,
+                        iterable,
+                        body: vec![HStmt {
+                            kind: HStmtKind::Expr(self.method_call_expr(
+                                list_ref.clone(),
+                                "append",
+                                vec![item_ref],
+                                line,
+                                col,
+                            )),
+                            line,
+                            col,
+                        }],
+                        else_body: Vec::new(),
+                    },
+                    line,
+                    col,
+                });
+                continue;
+            }
             let value = self.expr(base, fs);
+            if let Some(list_ref) = base_list.as_ref() {
+                statements.push(HStmt {
+                    kind: HStmtKind::Expr(self.method_call_expr(
+                        list_ref.clone(),
+                        "append",
+                        vec![value],
+                        line,
+                        col,
+                    )),
+                    line,
+                    col,
+                });
+                continue;
+            }
             let (temp, temp_ref) = self.hidden_temp(fs, "$classbase", Type::Any);
             statements.push(HStmt {
                 kind: HStmtKind::Assign {
@@ -13005,12 +14428,74 @@ impl<'a> Lowerer<'a> {
             });
             base_refs.push(temp_ref);
         }
-        let metaclass = if plan.keywords.is_empty() {
-            // Only `metaclass=` can be present; keep its dedicated temp.
-            match plan.metaclass.and_then(|index| s.keywords.get(index)) {
-                Some(keyword) => {
+        // The bases operand `ClassFromNamespace` receives is always a tuple;
+        // `tuple(list)` freezes the accumulated bases, keeping the evaluation
+        // of every base (and every starred expansion) before the class body.
+        let bases_expr = match base_list {
+            Some(list_ref) => HExpr {
+                kind: HExprKind::Call {
+                    callee: Callee::Builtin(Builtin::Tuple),
+                    args: vec![list_ref],
+                },
+                ty: Ty::Concrete(Type::Tuple),
+                line,
+                col,
+            },
+            None => HExpr {
+                kind: HExprKind::Tuple(base_refs),
+                ty: Ty::Concrete(Type::Tuple),
+                line,
+                col,
+            },
+        };
+        let (metaclass, keyword_actions, meta_local) =
+            if plan.keywords.is_empty() && plan.keyword_mappings.is_empty() {
+                // Only `metaclass=` can be present; keep its dedicated temp.
+                let metaclass = match plan.metaclass.and_then(|index| s.keywords.get(index)) {
+                    Some(keyword) => {
+                        let value = self.expr(&keyword.value, fs);
+                        let (temp, temp_ref) = self.hidden_temp(fs, "$classmeta", Type::Any);
+                        statements.push(HStmt {
+                            kind: HStmtKind::Assign {
+                                target: temp,
+                                value,
+                            },
+                            line,
+                            col,
+                        });
+                        temp_ref
+                    }
+                    None => HExpr {
+                        kind: HExprKind::Const(Const::None),
+                        ty: Ty::Concrete(Type::None),
+                        line,
+                        col,
+                    },
+                };
+                (metaclass, Vec::new(), None)
+            } else {
+                // CPython evaluates keyword values in source order. Named
+                // keywords (TypedDict's `total=False`, `__init_subclass__`
+                // arguments, ...) and `**mapping` entries are published into
+                // the class namespace under the runtime's reserved
+                // NUL-prefixed keys; a `metaclass` keyword or mapping key,
+                // however, selects the metaclass and is not forwarded.
+                let mut actions: Vec<ClassKeywordAction> = Vec::new();
+                for (index, keyword) in s.keywords.iter().enumerate() {
+                    let is_metaclass = plan.metaclass == Some(index);
+                    let is_mapping = plan.keyword_mappings.contains(&index);
+                    if !is_metaclass && !is_mapping && !plan.keywords.contains(&index) {
+                        continue;
+                    }
                     let value = self.expr(&keyword.value, fs);
-                    let (temp, temp_ref) = self.hidden_temp(fs, "$classmeta", Type::Any);
+                    let prefix = if is_metaclass {
+                        "$classmeta"
+                    } else if is_mapping {
+                        "$classkwmap"
+                    } else {
+                        "$classkw"
+                    };
+                    let (temp, temp_ref) = self.hidden_temp(fs, prefix, Type::Any);
                     statements.push(HStmt {
                         kind: HStmtKind::Assign {
                             target: temp,
@@ -13019,57 +14504,35 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     });
-                    temp_ref
+                    if is_metaclass {
+                        actions.push(ClassKeywordAction::Metaclass(temp_ref));
+                    } else if is_mapping {
+                        actions.push(ClassKeywordAction::Mapping(temp_ref));
+                    } else {
+                        let name = keyword.arg.as_ref().map(|name| name.as_str()).unwrap_or("");
+                        actions.push(ClassKeywordAction::Named(name.to_string(), temp_ref));
+                    }
                 }
-                None => HExpr {
-                    kind: HExprKind::Const(Const::None),
-                    ty: Ty::Concrete(Type::None),
-                    line,
-                    col,
-                },
-            }
-        } else {
-            // CPython evaluates keyword values in source order, including the
-            // metaclass value. Extra keywords (TypedDict's `total=False`,
-            // typing's `_root=True`, ...) are evaluated for their side
-            // effects; Hydro's class protocol has no `__init_subclass__`
-            // keyword channel, and `register_class` rejects the combination
-            // with an explicit metaclass.
-            let mut metaclass = None;
-            for (index, keyword) in s.keywords.iter().enumerate() {
-                let is_metaclass = plan.metaclass == Some(index);
-                if !is_metaclass && !plan.keywords.contains(&index) {
-                    continue;
-                }
-                if keyword.arg.is_none() {
-                    continue;
-                }
-                let value = self.expr(&keyword.value, fs);
-                let prefix = if is_metaclass {
-                    "$classmeta"
-                } else {
-                    "$classkw"
-                };
-                let (temp, temp_ref) = self.hidden_temp(fs, prefix, Type::Any);
+                // The effective metaclass starts as `None`; each `metaclass`
+                // action (explicit keyword or a `**mapping` key) assigns this
+                // local in source order before class creation.
+                let (meta_local, _) = self.hidden_temp(fs, "$classmetafinal", Type::Any);
                 statements.push(HStmt {
                     kind: HStmtKind::Assign {
-                        target: temp,
-                        value,
+                        target: meta_local,
+                        value: self.none_expr(line, col),
                     },
                     line,
                     col,
                 });
-                if is_metaclass {
-                    metaclass = Some(temp_ref);
-                }
-            }
-            metaclass.unwrap_or(HExpr {
-                kind: HExprKind::Const(Const::None),
-                ty: Ty::Concrete(Type::None),
-                line,
-                col,
-            })
-        };
+                let metaclass = HExpr {
+                    kind: HExprKind::Local(meta_local),
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                };
+                (metaclass, actions, Some(meta_local))
+            };
         // The class namespace itself.
         let (ns, ns_ref) = self.hidden_temp(fs, "$classns", Type::Dict);
         statements.push(HStmt {
@@ -13134,6 +14597,48 @@ impl<'a> Lowerer<'a> {
                 col,
             });
         }
+        // Extra class-header keywords travel through the namespace under the
+        // runtime's reserved NUL-prefixed keys; `ClassFromNamespace` strips
+        // them and forwards them to the metaclass and `__init_subclass__`.
+        // Named keywords and `**mapping` expansions keep their source order; a
+        // `metaclass` keyword selects the metaclass instead of being
+        // forwarded.
+        for action in keyword_actions {
+            match action {
+                ClassKeywordAction::Metaclass(value) => statements.push(HStmt {
+                    kind: HStmtKind::Assign {
+                        target: meta_local.expect("metaclass actions have a resolution slot"),
+                        value,
+                    },
+                    line,
+                    col,
+                }),
+                ClassKeywordAction::Named(key, value) => statements.push(HStmt {
+                    kind: HStmtKind::SetSubscript {
+                        object: ns_ref.clone(),
+                        index: HExpr {
+                            kind: HExprKind::Const(Const::Str(format!("\0class_kw:{key}"))),
+                            ty: Ty::Concrete(Type::Str),
+                            line,
+                            col,
+                        },
+                        value,
+                    },
+                    line,
+                    col,
+                }),
+                ClassKeywordAction::Mapping(value) => {
+                    statements.push(self.class_keyword_mapping_stmt(
+                        fs,
+                        &ns_ref,
+                        value,
+                        meta_local.expect("metaclass actions have a resolution slot"),
+                        line,
+                        col,
+                    ));
+                }
+            }
+        }
         // Synthesized methods (the dataclass `__init__`) exist before the
         // body runs, so a body definition can still replace them.
         for method in &plan.methods {
@@ -13172,6 +14677,7 @@ impl<'a> Lowerer<'a> {
                 })
             })
             .collect();
+<<<<<<< HEAD
         // A class body is its own symbol-table scope: `global`/`nonlocal`
         // declarations there only affect the body (never the enclosing
         // function or a sibling function), and they change how its
@@ -13198,6 +14704,53 @@ impl<'a> Lowerer<'a> {
                 );
             }
         }
+=======
+        // CPython's class body owns an implicit `__class__` cell when a method
+        // needs it. The cell starts with the enclosing scope's class (a class
+        // body's `LOAD_FROM_DICT_OR_DEREF` reads that before the new class
+        // exists) and `type.__new__` fills it once the class object is
+        // allocated. Methods capture this cell instead of the enclosing one.
+        let outer_class_local = fs.lookup("__class__");
+        let outer_class_cell = outer_class_local.filter(|local| fs.is_cell(*local));
+        let mut class_cell_local = None;
+        if plan.class_cell {
+            let outer_value = match outer_class_local {
+                Some(local) if fs.is_cell(local) => HExpr {
+                    kind: HExprKind::CellGet(local),
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                },
+                Some(local) => HExpr {
+                    kind: HExprKind::Local(local),
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                },
+                None => self.none_expr(line, col),
+            };
+            let (cell, _) = self.hidden_temp(fs, "$classcell", Type::Any);
+            // The cell is allocated by the class statement, not by the
+            // function prologue; marking it as an alias keeps the prologue
+            // from allocating a second one.
+            fs.cells.insert(cell);
+            fs.cell_aliases.insert(cell);
+            statements.push(HStmt {
+                kind: HStmtKind::CellInit {
+                    target: cell,
+                    value: Some(outer_value),
+                },
+                line,
+                col,
+            });
+            class_cell_local = Some(cell);
+        }
+        let saved_class_local = class_cell_local.map(|cell| {
+            let previous = fs.locals.get("__class__").copied();
+            fs.locals.insert("__class__".to_string(), cell);
+            previous
+        });
+>>>>>>> main
         let previous = fs.class_ns.take();
         // Names the class machinery itself installs in the namespace before or
         // while the body runs; a body read must find them there.
@@ -13220,8 +14773,14 @@ impl<'a> Lowerer<'a> {
             default_lookup: false,
             methods,
             qualname,
+<<<<<<< HEAD
             globals: class_globals,
             nonlocals: class_nonlocals,
+=======
+            global_class: plan.global_class,
+            nonlocal_class: plan.nonlocal_class,
+            outer_class_cell,
+>>>>>>> main
         });
         let saved_mangle = self.class_mangle.replace(name.to_string());
         let body = self.lower_block(&s.body, fs);
@@ -13232,7 +14791,19 @@ impl<'a> Lowerer<'a> {
             .dataclass
             .then(|| self.dataclass_fields_metadata(s, fs, line, col));
         fs.class_ns = previous;
+<<<<<<< HEAD
         self.class_mangle = saved_mangle;
+=======
+        match saved_class_local {
+            Some(Some(local)) => {
+                fs.locals.insert("__class__".to_string(), local);
+            }
+            Some(None) => {
+                fs.locals.remove("__class__");
+            }
+            None => {}
+        }
+>>>>>>> main
         statements.extend(body);
         if let Some(metadata) = dataclass_metadata {
             statements.push(HStmt {
@@ -13269,6 +14840,30 @@ impl<'a> Lowerer<'a> {
                 col,
             });
         }
+        if let Some(cell) = class_cell_local {
+            // CPython's compiler stores the implicit cell in the namespace
+            // under `__classcell__`; `type.__new__` consumes it, fills it and
+            // drops it from the class `__dict__`.
+            statements.push(HStmt {
+                kind: HStmtKind::SetSubscript {
+                    object: ns_ref.clone(),
+                    index: HExpr {
+                        kind: HExprKind::Const(Const::Str("__classcell__".to_string())),
+                        ty: Ty::Concrete(Type::Str),
+                        line,
+                        col,
+                    },
+                    value: HExpr {
+                        kind: HExprKind::Local(cell),
+                        ty: Ty::Concrete(Type::Any),
+                        line,
+                        col,
+                    },
+                },
+                line,
+                col,
+            });
+        }
         let class_value = HExpr {
             kind: HExprKind::Call {
                 callee: Callee::Builtin(Builtin::ClassFromNamespace),
@@ -13279,12 +14874,7 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     },
-                    HExpr {
-                        kind: HExprKind::Tuple(base_refs),
-                        ty: Ty::Concrete(Type::Tuple),
-                        line,
-                        col,
-                    },
+                    bases_expr,
                     metaclass,
                     ns_ref.clone(),
                 ],
@@ -13301,7 +14891,107 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         });
-        if mirror && (self.mirror_all_globals || self.used_globals.contains(name)) {
+        if let Some(cell) = class_cell_local {
+            // A metaclass `__new__` that does not propagate `__classcell__`
+            // to `type.__new__` leaves the cell empty; CPython's
+            // `__build_class__` reports that after class creation. A cell
+            // filled with another class is the wrong-cell error.
+            let class_value_expr = HExpr {
+                kind: HExprKind::Local(target),
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            };
+            let created = HExpr {
+                kind: HExprKind::Bin {
+                    op: hydro_ir::BinOp::IsNot,
+                    lhs: Box::new(class_value_expr.clone()),
+                    rhs: Box::new(self.none_expr(line, col)),
+                },
+                ty: Ty::Concrete(Type::Bool),
+                line,
+                col,
+            };
+            let cell_value = || HExpr {
+                kind: HExprKind::CellGet(cell),
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            };
+            let cell_empty = HExpr {
+                kind: HExprKind::Bin {
+                    op: hydro_ir::BinOp::Is,
+                    lhs: Box::new(cell_value()),
+                    rhs: Box::new(self.none_expr(line, col)),
+                },
+                ty: Ty::Concrete(Type::Bool),
+                line,
+                col,
+            };
+            let cell_wrong = HExpr {
+                kind: HExprKind::Bin {
+                    op: hydro_ir::BinOp::IsNot,
+                    lhs: Box::new(cell_value()),
+                    rhs: Box::new(class_value_expr.clone()),
+                },
+                ty: Ty::Concrete(Type::Bool),
+                line,
+                col,
+            };
+            let raise_message = |message: String, exc: ExcKind| HStmt {
+                kind: HStmtKind::Raise {
+                    exc: Some(exc),
+                    msg: Some(HExpr {
+                        kind: HExprKind::Const(Const::Str(message)),
+                        ty: Ty::Concrete(Type::Str),
+                        line,
+                        col,
+                    }),
+                    cause: None,
+                },
+                line,
+                col,
+            };
+            statements.push(HStmt {
+                kind: HStmtKind::If {
+                    cond: created,
+                    then_body: vec![
+                        HStmt {
+                            kind: HStmtKind::If {
+                                cond: cell_empty,
+                                then_body: vec![raise_message(
+                                    format!(
+                                        "__class__ not set defining '{name}'. Was __classcell__ propagated to type.__new__?"
+                                    ),
+                                    ExcKind::RuntimeError,
+                                )],
+                                else_body: Vec::new(),
+                            },
+                            line,
+                            col,
+                        },
+                        HStmt {
+                            kind: HStmtKind::If {
+                                cond: cell_wrong,
+                                then_body: vec![raise_message(
+                                    format!(
+                                        "__class__ set to another class defining '{name}'"
+                                    ),
+                                    ExcKind::TypeError,
+                                )],
+                                else_body: Vec::new(),
+                            },
+                            line,
+                            col,
+                        },
+                    ],
+                    else_body: Vec::new(),
+                },
+                line,
+                col,
+            });
+        }
+        if mirror && (self.mirrors_module_globals() || self.used_globals.contains(name)) {
             statements.push(HStmt {
                 kind: HStmtKind::GlobalSet {
                     module: self.dunder_name.clone(),
@@ -13904,7 +15594,7 @@ impl<'a> Lowerer<'a> {
         // path and the extra-keyword path emit their own mirror.
         if fs.is_module && !plan.dynamic && plan.keywords.is_empty() {
             let name = s.name.to_string();
-            if self.mirror_all_globals || self.used_globals.contains(&name) {
+            if self.mirrors_module_globals() || self.used_globals.contains(&name) {
                 if let Some(target) = fs.lookup(&name) {
                     let ty = self.functions[fs.fid as usize]
                         .locals
@@ -14026,7 +15716,7 @@ impl<'a> Lowerer<'a> {
             .map(|(name, local)| (name.clone(), fs.is_cell(*local)))
             .collect();
         let saved_scope = self.method_capture_scope.replace(scope);
-        let plan = self.register_class(s);
+        let plan = self.register_class(s, false);
         self.method_capture_scope = saved_scope;
         // Lower the method bodies of this class and of any class nested in its
         // body now; the module-level pass never reaches them. The class body's
@@ -14536,7 +16226,7 @@ impl<'a> Lowerer<'a> {
         self.attach_method_annotations(&mut statements, target, method_annotations, line, col);
         // `push_lowered_stmt` mirrors a bare `ClassDef`; the wrapper hides it,
         // so a module-level class mirrors its own binding here.
-        if fs.is_module && (self.mirror_all_globals || self.used_globals.contains(name)) {
+        if fs.is_module && (self.mirrors_module_globals() || self.used_globals.contains(name)) {
             let ty = self.functions[fs.fid as usize]
                 .locals
                 .get(target as usize)
@@ -14821,6 +16511,7 @@ impl<'a> Lowerer<'a> {
                         value,
                     })
                 } else if let Some(class_ns) = &fs.class_ns {
+<<<<<<< HEAD
                     if class_nonlocal {
                         let Some(local) = fs.lookup(name_text) else {
                             self.error_name(
@@ -14842,6 +16533,32 @@ impl<'a> Lowerer<'a> {
                                 value,
                             }
                         });
+=======
+                    // `global __class__` and `nonlocal __class__` declared by
+                    // the class body redirect its assignment away from the
+                    // namespace: CPython's class scope has no local binding
+                    // for them.
+                    if name_text == "__class__" {
+                        let global_class = class_ns.global_class;
+                        let nonlocal_class = class_ns.nonlocal_class;
+                        let outer_class_cell = class_ns.outer_class_cell;
+                        if global_class {
+                            self.used_globals.insert(name_text.to_string());
+                            return Some(HStmtKind::GlobalSet {
+                                module: self.dunder_name.clone(),
+                                name: name_text.to_string(),
+                                value,
+                            });
+                        }
+                        if nonlocal_class {
+                            if let Some(cell) = outer_class_cell {
+                                return Some(HStmtKind::CellAssign {
+                                    target: cell,
+                                    value,
+                                });
+                            }
+                        }
+>>>>>>> main
                     }
                     // A dynamic class body binds through `STORE_NAME`: the
                     // name always lands in the class namespace, shadowing any
@@ -15051,7 +16768,12 @@ impl<'a> Lowerer<'a> {
             }
             return out;
         }
+<<<<<<< HEAD
         let mut out = Vec::new();
+=======
+        let mut targets = Vec::with_capacity(s.targets.len());
+        let mut deleted_first_arg = false;
+>>>>>>> main
         for target in &s.targets {
             self.lower_delete_target(target, fs, line, col, &mut out);
         }
@@ -15155,6 +16877,7 @@ impl<'a> Lowerer<'a> {
                             name: text.to_string(),
                         });
                     }
+<<<<<<< HEAD
                 } else if fs.is_module {
                     if self.forget_module_binding(text) {
                         // An import binding lives only in the compile-time
@@ -15168,6 +16891,51 @@ impl<'a> Lowerer<'a> {
                     if was_function && !self.mirror_all_globals && !self.used_globals.contains(text)
                     {
                         return None;
+=======
+                    if let Some(local) = fs.lookup(text) {
+                        targets.push(if fs.is_cell(local) {
+                            HDeleteTarget::Cell(local)
+                        } else {
+                            HDeleteTarget::Name(local)
+                        });
+                        if fs.first_arg == Some(local) {
+                            deleted_first_arg = true;
+                        }
+                        // A module-body name is mirrored into the runtime
+                        // global table (see `push_lowered_stmt`), so a later
+                        // read from a function must miss it too.
+                        if fs.is_module
+                            && (self.mirrors_module_globals() || self.used_globals.contains(text))
+                        {
+                            targets.push(HDeleteTarget::Global {
+                                module: self.dunder_name.clone(),
+                                name: text.to_string(),
+                            });
+                        }
+                        continue;
+                    }
+                    if fs.is_module {
+                        if self.forget_module_binding(text) {
+                            // An import binding lives only in the compile-time
+                            // tables; it was never stored in the runtime
+                            // global table.
+                            continue;
+                        }
+                        // A statically linked function without a mirrored
+                        // global has no runtime binding to remove.
+                        let was_function = self.fn_ids.remove(text).is_some();
+                        if was_function
+                            && !self.mirrors_module_globals()
+                            && !self.used_globals.contains(text)
+                        {
+                            continue;
+                        }
+                        targets.push(HDeleteTarget::Global {
+                            module: self.dunder_name.clone(),
+                            name: text.to_string(),
+                        });
+                        continue;
+>>>>>>> main
                     }
                     targets.push(HDeleteTarget::Global {
                         module: self.dunder_name.clone(),
@@ -15188,7 +16956,37 @@ impl<'a> Lowerer<'a> {
         if targets.is_empty() {
             return None;
         }
+<<<<<<< HEAD
         Some(targets)
+=======
+        let delete = HStmt {
+            kind: HStmtKind::Delete { targets },
+            line,
+            col,
+        };
+        if !deleted_first_arg {
+            return Some(delete);
+        }
+        let Some(flag) = fs.first_arg_deleted else {
+            return Some(delete);
+        };
+        // CPython unbinds the argument slot; Hydro clears it to `None`. The
+        // flag keeps `super()` able to report `arg[0] deleted`.
+        let mark = HStmt {
+            kind: HStmtKind::Assign {
+                target: flag,
+                value: HExpr {
+                    kind: HExprKind::Const(Const::Bool(true)),
+                    ty: Ty::Concrete(Type::Bool),
+                    line,
+                    col,
+                },
+            },
+            line,
+            col,
+        };
+        Some(if_true_block(vec![delete, mark], line, col))
+>>>>>>> main
     }
 
     /// Lower an attribute, subscript or slice deletion target.
@@ -15243,6 +17041,7 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
         line: u32,
         col: u32,
+<<<<<<< HEAD
         out: &mut Vec<HStmt>,
     ) {
         let Some(ns) = fs.class_ns.as_ref().map(|state| state.ns) else {
@@ -15264,6 +17063,97 @@ impl<'a> Lowerer<'a> {
                         targets: vec![HDeleteTarget::Global {
                             module: self.dunder_name.clone(),
                             name: name.id.to_string(),
+=======
+    ) -> Option<HStmt> {
+        let ns = fs.class_ns.as_ref()?.ns;
+        let mut statements = Vec::new();
+        for target in &s.targets {
+            if let ast::Expr::Name(name) = target {
+                let (name_line, name_col) = self.span(name.range);
+                if name.id.as_str() == "__class__" {
+                    let class_ns = fs.class_ns.as_ref()?;
+                    let global_class = class_ns.global_class;
+                    let nonlocal_class = class_ns.nonlocal_class;
+                    let outer_class_cell = class_ns.outer_class_cell;
+                    if global_class {
+                        self.used_globals.insert("__class__".to_string());
+                        statements.push(HStmt {
+                            kind: HStmtKind::Delete {
+                                targets: vec![HDeleteTarget::Global {
+                                    module: self.dunder_name.clone(),
+                                    name: "__class__".to_string(),
+                                }],
+                            },
+                            line: name_line,
+                            col: name_col,
+                        });
+                        continue;
+                    }
+                    if nonlocal_class {
+                        if let Some(cell) = outer_class_cell {
+                            statements.push(HStmt {
+                                kind: HStmtKind::Delete {
+                                    targets: vec![HDeleteTarget::Cell(cell)],
+                                },
+                                line: name_line,
+                                col: name_col,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                let namespace = HExpr {
+                    kind: HExprKind::Local(ns),
+                    ty: Ty::Concrete(Type::Dict),
+                    line: name_line,
+                    col: name_col,
+                };
+                let key = HExpr {
+                    kind: HExprKind::Const(Const::Str(name.id.to_string())),
+                    ty: Ty::Concrete(Type::Str),
+                    line: name_line,
+                    col: name_col,
+                };
+                let present = HExpr {
+                    kind: HExprKind::Bin {
+                        op: BinOp::In,
+                        lhs: Box::new(key.clone()),
+                        rhs: Box::new(namespace.clone()),
+                    },
+                    ty: Ty::Concrete(Type::Bool),
+                    line: name_line,
+                    col: name_col,
+                };
+                statements.push(HStmt {
+                    kind: HStmtKind::If {
+                        cond: present,
+                        then_body: vec![HStmt {
+                            kind: HStmtKind::Delete {
+                                targets: vec![HDeleteTarget::Subscript {
+                                    object: namespace,
+                                    index: key,
+                                }],
+                            },
+                            line: name_line,
+                            col: name_col,
+                        }],
+                        else_body: vec![HStmt {
+                            kind: HStmtKind::Raise {
+                                exc: Some(ExcKind::NameError),
+                                msg: Some(HExpr {
+                                    kind: HExprKind::Const(Const::Str(format!(
+                                        "name '{}' is not defined",
+                                        name.id
+                                    ))),
+                                    ty: Ty::Concrete(Type::Str),
+                                    line: name_line,
+                                    col: name_col,
+                                }),
+                                cause: None,
+                            },
+                            line: name_line,
+                            col: name_col,
+>>>>>>> main
                         }],
                     },
                     line,
@@ -15436,7 +17326,7 @@ impl<'a> Lowerer<'a> {
             };
             then_body.push(HStmt { kind, line, col });
             for (name, local) in stores {
-                if !self.mirror_all_globals && !self.used_globals.contains(&name) {
+                if !self.mirrors_module_globals() && !self.used_globals.contains(&name) {
                     continue;
                 }
                 let ty = self.functions[fs.fid as usize].locals[local as usize].ty;
@@ -15569,7 +17459,7 @@ impl<'a> Lowerer<'a> {
         let ast::Expr::Name(name) = target else {
             return None;
         };
-        if !self.mirror_all_globals && !self.used_globals.contains(name.id.as_str()) {
+        if !self.mirrors_module_globals() && !self.used_globals.contains(name.id.as_str()) {
             return None;
         }
         let (local, cell) = match kind {
@@ -15863,6 +17753,27 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // `@obj.maker(arg)`: CPython reads `obj.maker` (running `__getattr__`)
+        // before it evaluates the arguments. A direct method call dispatches
+        // at call time instead, which reverses that order, so the attribute is
+        // read into a value first and the arguments are lowered for a normal
+        // indirect call.
+        if let ast::Expr::Call(call) = decorator {
+            if let ast::Expr::Attribute(attribute) = &*call.func {
+                let (line, col) = self.span(decorator.range());
+                let object = self.expr(&attribute.value, fs);
+                let callee = HExpr {
+                    kind: HExprKind::GetAttr {
+                        object: Box::new(object),
+                        name: attribute.attr.to_string(),
+                    },
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                };
+                return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+            }
+        }
         self.expr(decorator, fs)
     }
 
@@ -16079,7 +17990,7 @@ impl<'a> Lowerer<'a> {
             return;
         };
         self.apply_decorator_temps(&temps, target, fs, out, line, col);
-        if self.mirror_all_globals || self.used_globals.contains(&name) {
+        if self.mirrors_module_globals() || self.used_globals.contains(&name) {
             let ty = self.functions[fs.fid as usize]
                 .locals
                 .get(target as usize)
@@ -17007,9 +18918,14 @@ impl<'a> Lowerer<'a> {
             is_generator: true,
             genexp_frame: true,
             class_ns: None,
+<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
+=======
+            first_arg: None,
+            first_arg_deleted: None,
+>>>>>>> main
         };
 
         let mut saved = Vec::new();
@@ -17196,9 +19112,14 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: true,
             class_ns: None,
+<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
+=======
+            first_arg: None,
+            first_arg_deleted: None,
+>>>>>>> main
         };
         let accum_ref = HExpr {
             kind: HExprKind::Local(accum),
@@ -17921,7 +19842,7 @@ impl<'a> Lowerer<'a> {
         bindings
             .iter()
             .filter(|(name, _)| {
-                self.mirror_all_globals || self.used_globals.contains(name.as_str())
+                self.mirrors_module_globals() || self.used_globals.contains(name.as_str())
             })
             .map(|(name, local)| {
                 let ty = self
@@ -18808,6 +20729,121 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Whether the context manager is missing the named protocol method.
+    fn with_protocol_missing(
+        &mut self,
+        object: &HExpr,
+        method: &str,
+        line: u32,
+        col: u32,
+    ) -> HExpr {
+        let name = HExpr {
+            kind: HExprKind::Const(Const::Str(method.to_string())),
+            ty: Ty::Concrete(Type::Str),
+            line,
+            col,
+        };
+        let present = self.builtin_expr(
+            Builtin::Hasattr,
+            vec![object.clone(), name],
+            Type::Bool,
+            line,
+            col,
+        );
+        self.not_expr(present, line, col)
+    }
+
+    /// `raise TypeError(repr($with) + " does not support the context manager
+    /// protocol (missed <method> method)")`.
+    fn with_missing_protocol_raise(
+        &mut self,
+        object: &HExpr,
+        method: &str,
+        line: u32,
+        col: u32,
+    ) -> HStmt {
+        let repr = self.builtin_expr(Builtin::Repr, vec![object.clone()], Type::Str, line, col);
+        let suffix = HExpr {
+            kind: HExprKind::Const(Const::Str(format!(
+                " does not support the context manager protocol (missed {method} method)"
+            ))),
+            ty: Ty::Concrete(Type::Str),
+            line,
+            col,
+        };
+        let message = self.bin_expr(BinOp::Add, repr, suffix, Type::Str, line, col);
+        HStmt {
+            kind: HStmtKind::Raise {
+                exc: Some(ExcKind::TypeError),
+                msg: Some(message),
+                cause: None,
+            },
+            line,
+            col,
+        }
+    }
+
+    /// Convert the `AttributeError` a native method call raises on a value
+    /// that does not implement the context manager protocol into CPython's
+    /// `TypeError`.
+    ///
+    /// The call itself stays the fast `MethodCall` path: native managers
+    /// (`_thread.lock`, `queue.Queue`, file objects, ...) dispatch through
+    /// their method tables, which `hasattr`/`getattr` do not necessarily
+    /// expose, while a missing method raises the same `AttributeError` as a
+    /// plain attribute read. The guard therefore wraps the call rather than
+    /// pre-checking it, and only converts when the owning object really lacks
+    /// the protocol method; an `AttributeError` raised *inside* a user method
+    /// is re-raised unchanged.
+    fn with_protocol_guard(&mut self, stmt: HStmt, object: &HExpr, line: u32, col: u32) -> HStmt {
+        let exit_missing = self.with_protocol_missing(object, "__exit__", line, col);
+        let enter_missing = self.with_protocol_missing(object, "__enter__", line, col);
+        // CPython resolves `__exit__` first, so when both are missing the
+        // message names `__exit__`.
+        let enter_check = HStmt {
+            kind: HStmtKind::If {
+                cond: enter_missing,
+                then_body: vec![self.with_missing_protocol_raise(object, "__enter__", line, col)],
+                else_body: vec![HStmt {
+                    kind: HStmtKind::Raise {
+                        exc: None,
+                        msg: None,
+                        cause: None,
+                    },
+                    line,
+                    col,
+                }],
+            },
+            line,
+            col,
+        };
+        let handler_body = HStmt {
+            kind: HStmtKind::If {
+                cond: exit_missing,
+                then_body: vec![self.with_missing_protocol_raise(object, "__exit__", line, col)],
+                else_body: vec![enter_check],
+            },
+            line,
+            col,
+        };
+        HStmt {
+            kind: HStmtKind::Try {
+                body: vec![stmt],
+                handlers: vec![HHandler {
+                    exc: Some(ExcKind::AttributeError),
+                    exc_expr: None,
+                    binding: None,
+                    binding_cell: false,
+                    body: vec![handler_body],
+                }],
+                else_body: Vec::new(),
+                finally_body: Vec::new(),
+            },
+            line,
+            col,
+        }
+    }
+
     /// Lower `with a as x, b as y:` into nested `try` blocks.
     fn lower_with(
         &mut self,
@@ -18826,17 +20862,33 @@ impl<'a> Lowerer<'a> {
     /// ```text
     /// $with = <context expression>
     /// $wexc = None
-    /// [<target> =] $with.__enter__()
+    /// try:                        # protocol guard: AttributeError -> TypeError
+    ///     [<target> =] $with.__enter__()
+    /// except AttributeError:
+    ///     raise TypeError(... missed __exit__ / __enter__ ...)
     /// try:
     ///     <body>
     /// except BaseException as $wexc:
-    ///     if not $with.__exit__(type($wexc), $wexc, None):
-    ///         raise
+    ///     try:                    # same guard around the exception exit
+    ///         if not $with.__exit__(type($wexc), $wexc, None):
+    ///             raise
+    ///     except AttributeError:
+    ///         raise TypeError(...)
     /// finally:
     ///     if $wexc is None:
-    ///         $with.__exit__(None, None, None)
+    ///         try:                # and around the normal exit
+    ///             $with.__exit__(None, None, None)
+    ///         except AttributeError:
+    ///             raise TypeError(...)
     /// ```
     ///
+    /// The guards convert the `AttributeError` of a missing protocol method
+    /// into CPython's `TypeError` naming the method (`__exit__` is reported
+    /// first, matching `BEFORE_WITH`). They wrap the calls instead of
+    /// pre-checking `hasattr`: native managers (`_thread.lock`,
+    /// `queue.Queue`, files, ...) dispatch through method tables that
+    /// attribute lookup does not expose. An `AttributeError` raised inside a
+    /// user protocol method re-raises unchanged.
     /// The entry runs before the `try`, so a failing `__enter__` never calls
     /// `__exit__`. The `finally` arm covers normal completion, `break`,
     /// `continue` and `return`, so exactly one `__exit__` call happens on
@@ -19049,12 +21101,14 @@ impl<'a> Lowerer<'a> {
                 col,
             ));
             // `with EXPR:` calls `__enter__()` even without an `as` target;
-            // the result is bound to the target when one is given.
-            let enter = self.method_call_expr(temp_ref, "__enter__", Vec::new(), line, col);
+            // the result is bound to the target when one is given. A missing
+            // protocol method surfaces as CPython's `TypeError` through the
+            // guard.
+            let enter = self.method_call_expr(temp_ref.clone(), "__enter__", Vec::new(), line, col);
             if let Some(stmt) =
                 self.with_target_stmt(item.optional_vars.as_deref(), enter, fs, line, col)
             {
-                prelude.push(stmt);
+                prelude.push(self.with_protocol_guard(stmt, &temp_ref, line, col));
             }
 
             // `except BaseException as $wexc: if not __exit__(...): raise`
@@ -19102,6 +21156,8 @@ impl<'a> Lowerer<'a> {
                 col,
             };
 
+            let suppress_check = self.with_protocol_guard(suppress_check, &temp_ref, line, col);
+
             // `finally: if $wexc is None: __exit__(None, None, None)`
             let exc_is_none = HExpr {
                 kind: HExprKind::Bin {
@@ -19129,14 +21185,16 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             );
+            let normal_exit = HStmt {
+                kind: HStmtKind::Expr(exit_normally),
+                line,
+                col,
+            };
+            let normal_exit = self.with_protocol_guard(normal_exit, &temp_ref, line, col);
             let normal_guard = HStmt {
                 kind: HStmtKind::If {
                     cond: exc_is_none,
-                    then_body: vec![HStmt {
-                        kind: HStmtKind::Expr(exit_normally),
-                        line,
-                        col,
-                    }],
+                    then_body: vec![normal_exit],
                     else_body: Vec::new(),
                 },
                 line,
@@ -19852,6 +21910,7 @@ impl<'a> Lowerer<'a> {
                     let ty = self.infer.fresh();
                     return self.local_read(fs, local, ty, line, col);
                 }
+<<<<<<< HEAD
                 // A dynamic class body keeps its namespace in a runtime dict.
                 // CPython resolves every body read with `LOAD_NAME`: the
                 // namespace first, then the enclosing globals/closure/builtins
@@ -19861,6 +21920,56 @@ impl<'a> Lowerer<'a> {
                     let state = fs.class_ns.as_ref().expect("class namespace checked above");
                     if state.globals.contains(name) {
                         self.used_globals.insert(name.to_string());
+=======
+                // A dynamic class body keeps its namespace in a runtime dict;
+                // every name bound anywhere in the body reads from it first
+                // (CPython's `LOAD_NAME` order), before module bindings and
+                // builtins.
+                if let Some(class_ns) = &fs.class_ns {
+                    // `global __class__` / `nonlocal __class__` in a class
+                    // body bypass the class namespace, exactly like CPython's
+                    // `LOAD_GLOBAL` / free-variable load.
+                    if name == "__class__" {
+                        let global_class = class_ns.global_class;
+                        let nonlocal_class = class_ns.nonlocal_class;
+                        let outer_class_cell = class_ns.outer_class_cell;
+                        if global_class {
+                            self.used_globals.insert(name.to_string());
+                            return HExpr {
+                                kind: HExprKind::GlobalGet {
+                                    module: self.dunder_name.clone(),
+                                    name: name.to_string(),
+                                },
+                                ty: Ty::Concrete(Type::Any),
+                                line,
+                                col,
+                            };
+                        }
+                        if nonlocal_class {
+                            if let Some(cell) = outer_class_cell {
+                                return HExpr {
+                                    kind: HExprKind::CellGet(cell),
+                                    ty: Ty::Concrete(Type::Any),
+                                    line,
+                                    col,
+                                };
+                            }
+                        }
+                    }
+                    if class_ns.bindings.contains(name) {
+                        let namespace = HExpr {
+                            kind: HExprKind::Local(class_ns.ns),
+                            ty: Ty::Concrete(Type::Dict),
+                            line,
+                            col,
+                        };
+                        let key = HExpr {
+                            kind: HExprKind::Const(Const::Str(name.to_string())),
+                            ty: Ty::Concrete(Type::Str),
+                            line,
+                            col,
+                        };
+>>>>>>> main
                         return HExpr {
                             kind: HExprKind::GlobalGet {
                                 module: self.dunder_name.clone(),
@@ -19953,6 +22062,20 @@ impl<'a> Lowerer<'a> {
                 } else if self.decorated_functions.contains_key(name) {
                     // The name binds the decorator's result, mirrored into the
                     // runtime global table when the module body ran.
+                    self.used_globals.insert(name.to_string());
+                    HExpr {
+                        kind: HExprKind::GlobalGet {
+                            module: self.dunder_name.clone(),
+                            name: name.to_string(),
+                        },
+                        ty: Ty::Concrete(Type::Any),
+                        line,
+                        col,
+                    }
+                } else if self.dynamic_module_bindings && self.dynamic_module_binding(name) {
+                    // An imported unit's binding may be monkeypatched through
+                    // the module object, so the read goes through the runtime
+                    // global table.
                     self.used_globals.insert(name.to_string());
                     HExpr {
                         kind: HExprKind::GlobalGet {
@@ -20513,6 +22636,16 @@ impl<'a> Lowerer<'a> {
                 if let Some(module) = self.resolve_user_module(&a.value, fs) {
                     let member = a.attr.as_str();
                     let (member_line, member_col) = self.span(a.range);
+                    if let Some(module_name) = self
+                        .imported_module_aliases
+                        .get(&module.name)
+                        .and_then(|aliases| aliases.get(member))
+                        .cloned()
+                    {
+                        // The attribute is a module object the source
+                        // re-exported; bind that module value.
+                        return self.module_ref_expr(&module_name, line, col);
+                    }
                     return match module.exports.get(member) {
                         Some(UserExport::Function(id)) => HExpr {
                             kind: HExprKind::FunctionRef(*id),
@@ -21066,6 +23199,12 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) -> HExpr {
+        // A `yield`/`yield from` in the body makes the lambda a generator
+        // function, exactly like a nested `def`: calling the lambda creates a
+        // generator object and the expression's value is produced on resume.
+        // The scan stops at nested lambdas and comprehensions, so only this
+        // lambda's own yields count.
+        let is_generator = expr_has_yield(&l.body);
         // Free names in first-use order that this scope binds: the captures.
         // Names bound by the lambda itself were already removed.
         //
@@ -21245,9 +23384,14 @@ impl<'a> Lowerer<'a> {
                     is_generator: false,
                     genexp_frame: false,
                     class_ns: None,
+<<<<<<< HEAD
                     unbound: HashSet::new(),
                     deleted: HashSet::new(),
                     pending_guards: Vec::new(),
+=======
+                    first_arg: None,
+                    first_arg_deleted: None,
+>>>>>>> main
                 };
                 self.lambda_default_exprs(l, &mut binder_scope).into_iter()
             }
@@ -21398,9 +23542,14 @@ impl<'a> Lowerer<'a> {
             is_generator,
             genexp_frame: false,
             class_ns: None,
+<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
+=======
+            first_arg: None,
+            first_arg_deleted: None,
+>>>>>>> main
         };
         let value = self.expr(&l.body, &mut fs);
         let (body_line, body_col) = self.span(l.body.range());
@@ -22550,6 +24699,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+<<<<<<< HEAD
     /// The builtin a class-body read of `name` falls back to when the class
     /// namespace does not hold the name, or `None` when an enclosing or
     /// imported binding shadows the builtin.
@@ -22694,6 +24844,22 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         }
+=======
+    /// Whether `object.method(...)` may keep the static method-dispatch ABI.
+    ///
+    /// CPython reads `object.method` before it evaluates the arguments. The
+    /// method ABI resolves the attribute inside the call, which reverses that
+    /// order when the receiver answers the name with `__getattr__` (or a
+    /// property getter). A receiver whose static type is a known native value
+    /// cannot hide its methods behind such a hook, so it keeps the fast
+    /// method-table dispatch; an unknown, `Any` or not-yet-inferred receiver
+    /// reads the attribute first and calls the resulting value.
+    fn keeps_static_method_dispatch(&mut self, object: &HExpr) -> bool {
+        matches!(
+            self.infer.resolve(object.ty),
+            Ty::Concrete(ty) if !matches!(ty, Type::Any | Type::Never)
+        )
+>>>>>>> main
     }
 
     fn call_expr(
@@ -22732,43 +24898,50 @@ impl<'a> Lowerer<'a> {
                             // forms remain unsupported.
                             // CPython binds the first parameter regardless of
                             // its name (`def __init__(this): super().__init__()`).
-                            let receiver = fs.lookup("self").or_else(|| {
-                                self.functions[fs.fid as usize]
-                                    .params
-                                    .first()
-                                    .map(|param| param.local)
-                            });
-                            let Some(local) = receiver else {
-                                self.error_at_code(
-                                    call.range(),
-                                    codes::NAME,
-                                    "super().__init__() requires a method receiver parameter",
-                                );
-                                return HExpr {
-                                    kind: HExprKind::Const(Const::None),
-                                    ty: Ty::Concrete(Type::None),
-                                    line,
-                                    col,
-                                };
-                            };
-                            let receiver = HExpr {
-                                kind: HExprKind::Local(local),
-                                ty: self.infer.fresh(),
-                                line,
-                                col,
-                            };
-                            // The operand groups stay intact: the runtime
-                            // method ABI flattens a trailing `*star` and a
-                            // `**mapping` before `$super_init` binds the base
-                            // signature, exactly like `obj.method(...)`.
+                            // A scope without one still compiles; the runtime
+                            // raises the same `super()` error as the bare form.
+                            let receiver = self.first_positional_local(fs.fid);
+                            let in_method = self.current_class_method.is_some()
+                                || fs
+                                    .lookup("__class__")
+                                    .is_some_and(|local| fs.is_cell(local));
                             let Some((args, star, keywords, double_star)) =
                                 self.call_operands(call, fs)
                             else {
                                 return self.error_expr(call.range);
                             };
+                            let object = match receiver.filter(|_| in_method) {
+                                Some(local) => HExpr {
+                                    kind: HExprKind::Local(local),
+                                    ty: self.infer.fresh(),
+                                    line,
+                                    col,
+                                },
+                                None => {
+                                    let proxy =
+                                        self.lower_super_proxy(fs, super_call.range, line, col);
+                                    return HExpr {
+                                        kind: HExprKind::MethodCall {
+                                            object: Box::new(proxy),
+                                            method: "__init__".to_string(),
+                                            args,
+                                            star: star.map(Box::new),
+                                            keywords,
+                                            double_star: double_star.map(Box::new),
+                                        },
+                                        ty: self.infer.fresh(),
+                                        line,
+                                        col,
+                                    };
+                                }
+                            };
+                            // The operand groups stay intact: the runtime
+                            // method ABI flattens a trailing `*star` and a
+                            // `**mapping` before `$super_init` binds the base
+                            // signature, exactly like `obj.method(...)`.
                             return HExpr {
                                 kind: HExprKind::MethodCall {
-                                    object: Box::new(receiver),
+                                    object: Box::new(object),
                                     method: "$super_init".to_string(),
                                     args,
                                     star: star.map(Box::new),
@@ -22976,11 +25149,22 @@ impl<'a> Lowerer<'a> {
                     && self.resolve_deferred_import(&call.func, fs).is_none()
                 {
                     let object = self.expr(&attr.value, fs);
+                    // `__class__` is an attribute of the type object, not a
+                    // method of the instance; read it through the attribute
+                    // getter and call the resulting value.
+                    if attr.attr.as_str() == "__class__" {
+                        let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
+                        return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+                    }
                     // `tuple.__new__` and the rest of the builtin type's class
                     // protocol are served by the runtime attribute getter, not
                     // by the method tables: read the function value and call
                     // it through the general starred-call ABI.
                     if is_builtin_type_protocol_read(&object, attr.attr.as_str()) {
+                        let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
+                        return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+                    }
+                    if !self.keeps_static_method_dispatch(&object) {
                         let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
                         return self.lower_dynamic_callee_call(callee, call, fs, line, col);
                     }
@@ -23059,6 +25243,13 @@ impl<'a> Lowerer<'a> {
                     };
                 }
                 let object = self.expr(&attr.value, fs);
+                // `__class__` is an attribute of the type object, not a
+                // method of the instance; read it through the attribute
+                // getter and call the resulting value.
+                if attr.attr.as_str() == "__class__" {
+                    let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
+                    return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+                }
                 // A builtin type name is a callable function value at runtime;
                 // its class protocol (`tuple.__new__`, `int.mro`, ...) is
                 // reachable only through the attribute getter
@@ -23085,6 +25276,10 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     };
+                }
+                if !self.keeps_static_method_dispatch(&object) {
+                    let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
+                    return self.lower_dynamic_callee_call(callee, call, fs, line, col);
                 }
                 let Some((args, star, keywords, double_star)) = self.call_operands(call, fs) else {
                     return self.error_expr(call.range);
@@ -23323,6 +25518,45 @@ impl<'a> Lowerer<'a> {
             // The decorator may have replaced the function with any callable,
             // so the call goes through the module global and the runtime call
             // protocol (keywords included).
+            self.used_globals.insert(name.to_string());
+            let (callee_line, callee_col) = self.span(name_expr.range);
+            let callee = HExpr {
+                kind: HExprKind::GlobalGet {
+                    module: self.dunder_name.clone(),
+                    name: name.to_string(),
+                },
+                ty: Ty::Concrete(Type::Any),
+                line: callee_line,
+                col: callee_col,
+            };
+            if call_has_dynamic_arguments(call) {
+                return self.lower_dynamic_call(call, fs, line, col);
+            }
+            if !call.keywords.is_empty() {
+                let Some(result) = self.call_kw_expr(callee, call, fs, line, col) else {
+                    return self.error_expr(call.range);
+                };
+                return result;
+            }
+            let Some(args) = self.plain_call_args(call, fs) else {
+                return self.error_expr(call.range);
+            };
+            return HExpr {
+                kind: HExprKind::IndirectCall {
+                    callee: Box::new(callee),
+                    args,
+                    star: None,
+                },
+                ty: self.infer.fresh(),
+                line,
+                col,
+            };
+        }
+
+        if self.dynamic_module_bindings && self.dynamic_module_binding(name) {
+            // An imported unit's binding may be monkeypatched through the
+            // module object, so the call re-reads the runtime global table and
+            // goes through the runtime call protocol (keywords included).
             self.used_globals.insert(name.to_string());
             let (callee_line, callee_col) = self.span(name_expr.range);
             let callee = HExpr {
@@ -23795,9 +26029,33 @@ impl<'a> Lowerer<'a> {
             };
         }
 
-        // A builtin call binds the few keywords it supports (`max(key=...)`,
-        // `min(key=...)`) and rejects the rest.
+        // A builtin call binds the keywords it can check statically
+        // (`max(key=...)`, `min(key=...)`, `sorted(...)`); every other named
+        // operand is forwarded to the runtime keyword binder, which implements
+        // the builtin's real signature and raises CPython's `TypeError` for an
+        // unsupported name (`bool(x=1)`).
         if let Some(builtin) = builtin_by_name(name).filter(|_| !self.unit_shadows_builtin(name)) {
+            // A unit that can rebind names at runtime resolves a bare builtin
+            // call through the module namespace first and the `builtins`
+            // module second, exactly like CPython's `LOAD_GLOBAL`
+            // (`globals()`-installed `len` and `builtins.len = ...` must win).
+            // Only plain function builtins take this path: type spellings and
+            // the frame-sensitive builtins (`super`, `locals`, `globals`,
+            // `eval`, `exec`, ...) keep their static lowering.
+            if self.dynamic_builtin_lookup && is_dynamic_builtin_callable(builtin) {
+                self.used_globals.insert(name.to_string());
+                let (callee_line, callee_col) = self.span(name_expr.range);
+                let callee = HExpr {
+                    kind: HExprKind::GlobalGet {
+                        module: self.dunder_name.clone(),
+                        name: name.to_string(),
+                    },
+                    ty: Ty::Concrete(Type::Any),
+                    line: callee_line,
+                    col: callee_col,
+                };
+                return self.lower_dynamic_callee_call(callee, call, fs, line, col);
+            }
             // `print(*args, sep=, end=, file=, flush=)` is the one builtin
             // whose keywords the runtime binder implements. Lower it through
             // the keyword call ABI (the builtin function value), keeping the
@@ -23893,6 +26151,7 @@ impl<'a> Lowerer<'a> {
                     col,
                 };
             }
+<<<<<<< HEAD
             // A call inside a function body that the static builtin binder
             // would reject for a reason CPython reports when the call runs
             // (`max()`, `round(number=...)`, `sum(..., start=...)`) is valid
@@ -23910,7 +26169,14 @@ impl<'a> Lowerer<'a> {
                 return self.lower_dynamic_callee_call(callee, call, fs, line, col);
             }
             let Some(mut args) = self.builtin_call_arguments(builtin, call, fs, line, col) else {
+=======
+            let Some(operands) = self.builtin_call_arguments(builtin, call, fs, line, col) else {
+>>>>>>> main
                 return self.error_expr(call.range);
+            };
+            let mut args = match operands {
+                BuiltinCallArguments::Positional(args) => args,
+                BuiltinCallArguments::Keywords(expr) => return expr,
             };
             if builtin == Builtin::Globals {
                 // `globals()` needs the owning module's namespace. The unit
@@ -25853,6 +28119,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+<<<<<<< HEAD
     /// Whether [`Self::builtin_call_arguments`] would reject `call` for a
     /// reason CPython reports only when the call executes: an unknown or
     /// duplicate keyword, too many positional arguments or no argument at all
@@ -25983,6 +28250,70 @@ impl<'a> Lowerer<'a> {
             }
         }
         accepts_key && call.args.is_empty()
+=======
+    /// Lower a builtin call with keywords the compiler does not bind itself to
+    /// the runtime keyword binder (`hydro_call_kw` on the builtin value).
+    ///
+    /// The keywords travel in source order after the positional prefix; the
+    /// runtime implements each builtin's real signature and reports CPython's
+    /// `TypeError` for names it does not accept (`bool(x=1)`, `float(x=1)`,
+    /// ...), instead of the compiler rejecting the call. A `**mapping` is not
+    /// supported in this call form; a duplicate name is a syntax error and is
+    /// reported here for the same reason as `print`'s.
+    fn lower_builtin_keywords(
+        &mut self,
+        builtin: Builtin,
+        call: &ast::ExprCall,
+        fs: &mut FuncState,
+        line: u32,
+        col: u32,
+    ) -> Option<HExpr> {
+        let args = self.plain_call_args(call, fs)?;
+        let mut keywords: Vec<(String, HExpr)> = Vec::with_capacity(call.keywords.len());
+        for keyword in &call.keywords {
+            let Some(name) = keyword.arg.as_ref() else {
+                self.error_at_code(
+                    keyword.range,
+                    codes::CALL,
+                    format!(
+                        "{}() does not accept **mapping arguments in this position",
+                        builtin.name()
+                    ),
+                );
+                return None;
+            };
+            if keywords
+                .iter()
+                .any(|(existing, _)| existing.as_str() == name.as_str())
+            {
+                self.error_at_code(
+                    keyword.range,
+                    codes::CALL,
+                    format!(
+                        "{}() got multiple values for keyword argument '{name}'",
+                        builtin.name()
+                    ),
+                );
+                return None;
+            }
+            keywords.push((name.to_string(), self.expr(&keyword.value, fs)));
+        }
+        Some(HExpr {
+            kind: HExprKind::CallKw {
+                callee: Box::new(HExpr {
+                    kind: HExprKind::BuiltinRef(builtin),
+                    ty: Ty::Concrete(Type::Function),
+                    line,
+                    col,
+                }),
+                args,
+                keywords,
+            },
+            ty: self.infer.fresh(),
+            line,
+            col,
+        })
+>>>>>>> main
     }
 
     fn builtin_call_arguments(
@@ -25992,7 +28323,7 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
         line: u32,
         col: u32,
-    ) -> Option<Vec<HExpr>> {
+    ) -> Option<BuiltinCallArguments> {
         let mut args = self.plain_call_args(call, fs)?;
         // `property(fget, fset, fdel, doc)`: the four components may also be
         // passed by name, with gaps filled by `None`.
@@ -26048,7 +28379,7 @@ impl<'a> Lowerer<'a> {
             }
             // `property()` with no arguments builds a blank descriptor; the
             // slots stay unset and attributes are assigned afterwards.
-            return Some(
+            return Some(BuiltinCallArguments::Positional(
                 slots
                     .into_iter()
                     .take(provided)
@@ -26061,7 +28392,7 @@ impl<'a> Lowerer<'a> {
                         })
                     })
                     .collect(),
-            );
+            ));
         }
         // `eval(source, globals=None, locals=None)` and
         // `exec(source, globals=None, locals=None, /, *, closure=None)`
@@ -26133,13 +28464,24 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             };
-            return Some(
+            return Some(BuiltinCallArguments::Positional(
                 slots
                     .into_iter()
                     .take(provided)
                     .map(|slot| slot.unwrap_or_else(none))
                     .collect(),
-            );
+            ));
+        }
+        // `int(x=0, base=10)` and `round(number, ndigits=None)` implement
+        // their real signatures in the runtime keyword binder: `int` rejects
+        // the positional-only `x` name while accepting `base`, and `round`
+        // binds both parameters by name. Route the calls there before the
+        // generic parameter-slot binder below (which would accept `int(x=)`
+        // and cannot parse `round`).
+        if !call.keywords.is_empty() && matches!(builtin, Builtin::Int | Builtin::Round) {
+            return Some(BuiltinCallArguments::Keywords(
+                self.lower_builtin_keywords(builtin, call, fs, line, col)?,
+            ));
         }
         // Builtins whose `builtins` spec names their parameters bind keywords
         // through the same positional-slot binder as native module functions:
@@ -26151,7 +28493,7 @@ impl<'a> Lowerer<'a> {
                 if !spec.params.is_empty() && !spec.dynamic_keywords {
                     let (args, keywords) = self.module_arguments(call, fs, spec, line, col)?;
                     debug_assert!(keywords.is_empty());
-                    return Some(args);
+                    return Some(BuiltinCallArguments::Positional(args));
                 }
             }
         }
@@ -26206,6 +28548,15 @@ impl<'a> Lowerer<'a> {
                 reverse = Some(self.expr(&keyword.value, fs));
                 continue;
             }
+            // `max`/`min`/`sorted` bind their keywords statically; any other
+            // builtin keeps the names for the runtime binder, which implements
+            // the real signature and raises CPython's `TypeError` for an
+            // unsupported name (`bool(x=1)`, `list(sequence=[])`, ...).
+            if !accepts_key {
+                return Some(BuiltinCallArguments::Keywords(
+                    self.lower_builtin_keywords(builtin, call, fs, line, col)?,
+                ));
+            }
             self.error_at_code(
                 keyword.range,
                 codes::CALL,
@@ -26243,7 +28594,7 @@ impl<'a> Lowerer<'a> {
             if args.len() == 2 {
                 args.push(reverse.unwrap_or_else(none));
             }
-            return Some(args);
+            return Some(BuiltinCallArguments::Positional(args));
         }
         if accepts_key {
             if args.is_empty() {
@@ -26256,7 +28607,7 @@ impl<'a> Lowerer<'a> {
             }
             args.push(key.unwrap_or_else(none));
         }
-        Some(args)
+        Some(BuiltinCallArguments::Positional(args))
     }
 
     // ------------------------------------------------------------------
@@ -26404,6 +28755,42 @@ fn is_builtin_type_spelling(builtin: Builtin) -> bool {
             | Builtin::MemoryView
             | Builtin::Type
     )
+}
+
+/// Whether a bare call of `builtin` may be resolved through the runtime
+/// namespace chain (`module globals`, then the `builtins` module).
+///
+/// A unit that can rebind names at runtime (`globals()`, `builtins.len = ...`)
+/// must observe the new value, so plain function builtins are looked up like
+/// CPython's `LOAD_GLOBAL` instead of being linked statically. Builtin type
+/// spellings keep their class protocol, and the frame-sensitive builtins
+/// (`super`, `locals`, `globals`, `eval`, `exec`, ...) need the static
+/// lowering that supplies their hidden context.
+fn is_dynamic_builtin_callable(builtin: Builtin) -> bool {
+    !is_builtin_type_spelling(builtin)
+        && !matches!(
+            builtin,
+            Builtin::Print
+                | Builtin::Type
+                | Builtin::Object
+                | Builtin::Super
+                | Builtin::Classmethod
+                | Builtin::Staticmethod
+                | Builtin::Property
+                | Builtin::Import
+                | Builtin::Globals
+                | Builtin::Locals
+                | Builtin::Dir
+                | Builtin::Vars
+                | Builtin::Eval
+                | Builtin::Exec
+                | Builtin::Compile
+                | Builtin::Input
+                | Builtin::GetIpython
+                | Builtin::DictMerge
+                | Builtin::ClassFromNamespace
+                | Builtin::GlobalSetDynamic
+        )
 }
 
 /// Class-protocol attributes of a builtin type name.
@@ -26920,6 +29307,21 @@ fn is_overload_decorator(expr: &ast::Expr) -> bool {
     decorator_final_name(expr).as_deref() == Some("overload")
 }
 
+/// Whether a module-level `def` keeps the compiled function as its binding.
+///
+/// Every decorator except the known no-op ones (`@overload`, pytest markers)
+/// is applied at runtime, so CPython rebinds the name to the decorator's
+/// result. Lowering publishes such a name through the module global table
+/// ([`Lowerer::exported_names`] returns `UserExport::Global` for it), so a
+/// `from mod import name` is a value read that needs `mod`'s initializer to
+/// have run, not a direct function handle. The initializer-order pass uses
+/// this to keep an importer of the name after its defining module.
+pub(crate) fn module_def_binds_function_handle(decorators: &[ast::Expr]) -> bool {
+    decorators
+        .iter()
+        .all(|decorator| is_overload_decorator(decorator) || is_pytest_decorator(decorator))
+}
+
 /// `@name.setter` / `@name.deleter`: these derive a new property from the
 /// getter, so they must execute in the class body like any other decorator.
 fn is_property_accessor_decorator(expr: &ast::Expr) -> bool {
@@ -27103,7 +29505,7 @@ fn pytest_mode() -> bool {
 fn is_ignored_function_decorator(expr: &ast::Expr) -> bool {
     matches!(
         decorator_final_name(expr).as_deref(),
-        Some("lru_cache" | "cache" | "wraps" | "abstractmethod" | "overload" | "runtime_checkable")
+        Some("lru_cache" | "cache" | "wraps" | "overload" | "runtime_checkable")
     ) || is_pytest_decorator(expr)
 }
 
@@ -27670,6 +30072,329 @@ fn try_parts_have_yield(
         })
         || body_has_yield(orelse)
         || body_has_yield(finalbody)
+}
+
+/// True when `expr` contains a zero-argument `super()` call outside a nested
+/// scope. Nested functions, classes and lambdas are separate frames.
+fn expr_has_zero_arg_super(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Call(c) => {
+            (matches!(
+                &*c.func,
+                ast::Expr::Name(name)
+                    if name.id.as_str() == "super"
+            ) && c.args.is_empty()
+                && c.keywords.is_empty())
+                || expr_has_zero_arg_super(&c.func)
+                || c.args.iter().any(expr_has_zero_arg_super)
+                || c.keywords
+                    .iter()
+                    .any(|keyword| expr_has_zero_arg_super(&keyword.value))
+        }
+        ast::Expr::BoolOp(b) => b.values.iter().any(expr_has_zero_arg_super),
+        ast::Expr::NamedExpr(n) => expr_has_zero_arg_super(&n.value),
+        ast::Expr::BinOp(b) => {
+            expr_has_zero_arg_super(&b.left) || expr_has_zero_arg_super(&b.right)
+        }
+        ast::Expr::UnaryOp(u) => expr_has_zero_arg_super(&u.operand),
+        ast::Expr::IfExp(i) => {
+            expr_has_zero_arg_super(&i.test)
+                || expr_has_zero_arg_super(&i.body)
+                || expr_has_zero_arg_super(&i.orelse)
+        }
+        ast::Expr::Dict(d) => {
+            d.keys.iter().flatten().any(expr_has_zero_arg_super)
+                || d.values.iter().any(expr_has_zero_arg_super)
+        }
+        ast::Expr::Set(s) => s.elts.iter().any(expr_has_zero_arg_super),
+        ast::Expr::Compare(c) => {
+            expr_has_zero_arg_super(&c.left) || c.comparators.iter().any(expr_has_zero_arg_super)
+        }
+        ast::Expr::FormattedValue(f) => {
+            expr_has_zero_arg_super(&f.value)
+                || f.format_spec
+                    .as_deref()
+                    .is_some_and(expr_has_zero_arg_super)
+        }
+        ast::Expr::JoinedStr(s) => s.values.iter().any(expr_has_zero_arg_super),
+        ast::Expr::Await(a) => expr_has_zero_arg_super(&a.value),
+        ast::Expr::Attribute(a) => expr_has_zero_arg_super(&a.value),
+        ast::Expr::Subscript(s) => {
+            expr_has_zero_arg_super(&s.value) || expr_has_zero_arg_super(&s.slice)
+        }
+        ast::Expr::Starred(s) => expr_has_zero_arg_super(&s.value),
+        ast::Expr::List(l) => l.elts.iter().any(expr_has_zero_arg_super),
+        ast::Expr::Tuple(t) => t.elts.iter().any(expr_has_zero_arg_super),
+        ast::Expr::Slice(s) => [s.lower.as_deref(), s.upper.as_deref(), s.step.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(expr_has_zero_arg_super),
+        ast::Expr::Yield(y) => y.value.as_deref().is_some_and(expr_has_zero_arg_super),
+        ast::Expr::YieldFrom(y) => expr_has_zero_arg_super(&y.value),
+        // Nested scopes and constant/name leaves.
+        ast::Expr::Lambda(_)
+        | ast::Expr::ListComp(_)
+        | ast::Expr::SetComp(_)
+        | ast::Expr::DictComp(_)
+        | ast::Expr::GeneratorExp(_)
+        | ast::Expr::Constant(_)
+        | ast::Expr::Name(_) => false,
+    }
+}
+
+/// True when `stmts` contains a zero-argument `super()` call in the current
+/// frame. Nested definitions are separate frames and are not visited.
+fn body_has_zero_arg_super(stmts: &[ast::Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        ast::Stmt::Expr(s) => expr_has_zero_arg_super(&s.value),
+        ast::Stmt::Assign(s) => {
+            expr_has_zero_arg_super(&s.value) || s.targets.iter().any(expr_has_zero_arg_super)
+        }
+        ast::Stmt::AugAssign(s) => {
+            expr_has_zero_arg_super(&s.target) || expr_has_zero_arg_super(&s.value)
+        }
+        ast::Stmt::AnnAssign(s) => s.value.as_deref().is_some_and(expr_has_zero_arg_super),
+        ast::Stmt::TypeAlias(s) => expr_has_zero_arg_super(&s.value),
+        ast::Stmt::Return(s) => s.value.as_deref().is_some_and(expr_has_zero_arg_super),
+        ast::Stmt::Delete(s) => s.targets.iter().any(expr_has_zero_arg_super),
+        ast::Stmt::Raise(s) => {
+            s.exc.as_deref().is_some_and(expr_has_zero_arg_super)
+                || s.cause.as_deref().is_some_and(expr_has_zero_arg_super)
+        }
+        ast::Stmt::Assert(s) => {
+            expr_has_zero_arg_super(&s.test)
+                || s.msg.as_deref().is_some_and(expr_has_zero_arg_super)
+        }
+        ast::Stmt::If(s) => {
+            expr_has_zero_arg_super(&s.test)
+                || body_has_zero_arg_super(&s.body)
+                || body_has_zero_arg_super(&s.orelse)
+        }
+        ast::Stmt::While(s) => {
+            expr_has_zero_arg_super(&s.test)
+                || body_has_zero_arg_super(&s.body)
+                || body_has_zero_arg_super(&s.orelse)
+        }
+        ast::Stmt::For(s) => {
+            expr_has_zero_arg_super(&s.iter)
+                || expr_has_zero_arg_super(&s.target)
+                || body_has_zero_arg_super(&s.body)
+                || body_has_zero_arg_super(&s.orelse)
+        }
+        ast::Stmt::AsyncFor(s) => {
+            expr_has_zero_arg_super(&s.iter)
+                || expr_has_zero_arg_super(&s.target)
+                || body_has_zero_arg_super(&s.body)
+                || body_has_zero_arg_super(&s.orelse)
+        }
+        ast::Stmt::With(s) => {
+            s.items
+                .iter()
+                .any(|item| expr_has_zero_arg_super(&item.context_expr))
+                || body_has_zero_arg_super(&s.body)
+        }
+        ast::Stmt::AsyncWith(s) => {
+            s.items
+                .iter()
+                .any(|item| expr_has_zero_arg_super(&item.context_expr))
+                || body_has_zero_arg_super(&s.body)
+        }
+        ast::Stmt::Try(s) => {
+            body_has_zero_arg_super(&s.body)
+                || s.handlers.iter().any(|handler| {
+                    let ast::ExceptHandler::ExceptHandler(h) = handler;
+                    body_has_zero_arg_super(&h.body)
+                })
+                || body_has_zero_arg_super(&s.orelse)
+                || body_has_zero_arg_super(&s.finalbody)
+        }
+        ast::Stmt::TryStar(s) => {
+            body_has_zero_arg_super(&s.body)
+                || s.handlers.iter().any(|handler| {
+                    let ast::ExceptHandler::ExceptHandler(h) = handler;
+                    body_has_zero_arg_super(&h.body)
+                })
+                || body_has_zero_arg_super(&s.orelse)
+                || body_has_zero_arg_super(&s.finalbody)
+        }
+        ast::Stmt::Match(s) => {
+            expr_has_zero_arg_super(&s.subject)
+                || s.cases.iter().any(|case| {
+                    case.guard.as_deref().is_some_and(expr_has_zero_arg_super)
+                        || body_has_zero_arg_super(&case.body)
+                })
+        }
+        _ => false,
+    })
+}
+
+/// Zero-argument `super()` in a function nested inside `stmts`.
+///
+/// CPython hands the enclosing class's `__class__` cell to any nested function
+/// that uses zero-argument `super()`, so a method containing such a function
+/// needs the implicit cell even when its own body never names `__class__`.
+fn body_has_nested_zero_arg_super(stmts: &[ast::Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        ast::Stmt::FunctionDef(f) => {
+            body_has_zero_arg_super(&f.body) || body_has_nested_zero_arg_super(&f.body)
+        }
+        ast::Stmt::AsyncFunctionDef(f) => {
+            body_has_zero_arg_super(&f.body) || body_has_nested_zero_arg_super(&f.body)
+        }
+        // A nested class has its own `__class__` cell; its methods do not see
+        // the enclosing method's cell.
+        ast::Stmt::ClassDef(_) => false,
+        other => class_body_blocks(other)
+            .iter()
+            .any(|block| body_has_nested_zero_arg_super(block)),
+    })
+}
+
+/// Whether a function defined in a class body needs the implicit `__class__`
+/// cell (CPython's `__classcell__`).
+///
+/// A method reads the cell when its body (or a nested function it defines)
+/// loads or rebinds `__class__`, or when a nested function uses zero-argument
+/// `super()`. A direct zero-argument `super()` in the method body does not
+/// need the cell at module level: the frontend passes the class binding
+/// explicitly and keeps the existing lowering. A class registered inside a
+/// function additionally asks for the cell through
+/// [`Lowerer::method_needs_defining_class_cell`], because its class is not a
+/// module global.
+fn method_needs_class_cell(decl: &FnDecl<'_>) -> bool {
+    let mut nonlocals = Vec::new();
+    collect_scope_nonlocals(decl.body, &mut nonlocals);
+    if nonlocals
+        .iter()
+        .any(|(name, _)| name.as_str() == "__class__")
+    {
+        return true;
+    }
+    if function_free_names(decl.body, decl.args)
+        .iter()
+        .any(|name| name == "__class__")
+    {
+        return true;
+    }
+    // A nested class body's `nonlocal __class__` writes this method's cell,
+    // and a nested function's zero-argument `super()` reads it.
+    body_declares_nonlocal_class(decl.body) || body_has_nested_zero_arg_super(decl.body)
+}
+
+/// Whether any scope nested inside `stmts` declares `nonlocal __class__`.
+///
+/// The declaration needs a `__class__` cell in the enclosing function scope,
+/// exactly like a direct `nonlocal __class__` in that scope.
+fn body_declares_nonlocal_class(stmts: &[ast::Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        ast::Stmt::Nonlocal(s) => s.names.iter().any(|name| name.as_str() == "__class__"),
+        ast::Stmt::FunctionDef(f) => body_declares_nonlocal_class(&f.body),
+        ast::Stmt::AsyncFunctionDef(f) => body_declares_nonlocal_class(&f.body),
+        ast::Stmt::ClassDef(c) => body_declares_nonlocal_class(&c.body),
+        other => class_body_blocks(other)
+            .iter()
+            .any(|block| body_declares_nonlocal_class(block)),
+    })
+}
+
+/// Whether any method of a class body needs the implicit `__class__` cell.
+fn class_body_needs_class_cell(body: &[ast::Stmt]) -> bool {
+    for stmt in body {
+        match stmt {
+            ast::Stmt::FunctionDef(f) => {
+                if method_needs_class_cell(&FnDecl::from_def(f)) {
+                    return true;
+                }
+            }
+            ast::Stmt::AsyncFunctionDef(f) => {
+                if method_needs_class_cell(&FnDecl::from_async_def(f)) {
+                    return true;
+                }
+            }
+            // A nested class owns its own cell.
+            ast::Stmt::ClassDef(_) => {}
+            other => {
+                if class_body_blocks(other)
+                    .iter()
+                    .any(|block| class_body_needs_class_cell(block))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether any method of a class body (including the methods of a dynamic
+/// body's conditional branches) uses zero-argument `super()` in its own
+/// frame.
+///
+/// A class statement outside a function has nothing to publish the cell to
+/// beyond the methods that name `__class__` themselves; its zero-argument
+/// `super()` keeps passing the module-level class binding. A class statement
+/// inside a function has no such binding, so its method bodies need the
+/// statement's own cell.
+fn class_body_uses_zero_arg_super(body: &[ast::Stmt]) -> bool {
+    for stmt in body {
+        match stmt {
+            ast::Stmt::FunctionDef(f) => {
+                if body_has_zero_arg_super(&f.body) {
+                    return true;
+                }
+            }
+            ast::Stmt::AsyncFunctionDef(f) => {
+                if body_has_zero_arg_super(&f.body) {
+                    return true;
+                }
+            }
+            // A nested class owns its own cell.
+            ast::Stmt::ClassDef(_) => {}
+            other => {
+                if class_body_blocks(other)
+                    .iter()
+                    .any(|block| class_body_uses_zero_arg_super(block))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `global __class__` / `nonlocal __class__` declared directly by a class
+/// body (not by a method). Both redirect body assignments around the class
+/// namespace.
+fn class_body_class_declarations(body: &[ast::Stmt]) -> (bool, bool) {
+    let mut global_class = false;
+    let mut nonlocal_class = false;
+    for stmt in body {
+        match stmt {
+            ast::Stmt::Global(s) => {
+                if s.names.iter().any(|name| name.as_str() == "__class__") {
+                    global_class = true;
+                }
+            }
+            ast::Stmt::Nonlocal(s) => {
+                if s.names.iter().any(|name| name.as_str() == "__class__") {
+                    nonlocal_class = true;
+                }
+            }
+            // Declarations inside nested functions/classes belong to those
+            // scopes.
+            ast::Stmt::FunctionDef(_) | ast::Stmt::AsyncFunctionDef(_) | ast::Stmt::ClassDef(_) => {
+            }
+            other => {
+                for block in class_body_blocks(other) {
+                    let (inner_global, inner_nonlocal) = class_body_class_declarations(block);
+                    global_class |= inner_global;
+                    nonlocal_class |= inner_nonlocal;
+                }
+            }
+        }
+    }
+    (global_class, nonlocal_class)
 }
 
 /// True when `expr` contains a `yield` (or `yield from`) outside a nested
@@ -29062,6 +31787,31 @@ fn global_assignment_targets(stmt: &ast::Stmt, h: &HStmt) -> Vec<(String, LocalI
     }
 }
 
+/// Names whose module-level binding belongs to the module object's protocol
+/// rather than to the program's own data flow.
+///
+/// Tooling reads these straight from the module namespace (`doctest`'s
+/// `__test__`, importlib's metadata, `globals()` consumers), so a unit that
+/// runs as the entry module must publish them even when no function of the
+/// unit reads them.
+fn is_module_protocol_name(name: &str) -> bool {
+    matches!(
+        name,
+        "__name__"
+            | "__doc__"
+            | "__package__"
+            | "__loader__"
+            | "__spec__"
+            | "__file__"
+            | "__cached__"
+            | "__path__"
+            | "__all__"
+            | "__test__"
+            | "__annotations__"
+            | "__builtins__"
+    )
+}
+
 /// The module-global binding created by a lowered `type` statement.
 fn type_alias_global_target(s: &ast::StmtTypeAlias, target: LocalId) -> Vec<(String, LocalId)> {
     match &*s.name {
@@ -29594,6 +32344,15 @@ fn walk_free_stmts(
                 walk_free_target(&s.target, shadowed, out, seen);
                 walk_free_expr(&s.value, shadowed, out, seen);
             }
+            // `del x.attr` / `del x[key]` evaluate `x` in this scope; only a
+            // bare `del name` binds instead of loading. A class defined in a
+            // function whose method does `del C.attr` therefore makes `C` a
+            // free name of the method (and a cell of the enclosing function).
+            ast::Stmt::Delete(s) => {
+                for target in &s.targets {
+                    walk_free_target(target, shadowed, out, seen);
+                }
+            }
             ast::Stmt::If(s) => {
                 walk_free_expr(&s.test, shadowed, out, seen);
                 walk_free_stmts(&s.body, shadowed, out, seen);
@@ -29767,11 +32526,22 @@ fn class_free_names(c: &ast::StmtClassDef) -> Vec<String> {
         match stmt {
             ast::Stmt::FunctionDef(f) => {
                 for name in function_free_names(&f.body, f.args.as_ref()) {
+                    // A method's `__class__` (including `nonlocal __class__`
+                    // and an explicit read) resolves to the class statement's
+                    // own implicit cell, which the class creation fills. It is
+                    // never a free name of the enclosing scope, so it must not
+                    // make an enclosing function capture its class cell.
+                    if name == "__class__" {
+                        continue;
+                    }
                     record_name_load(&name, &empty, &mut out, &mut seen);
                 }
             }
             ast::Stmt::AsyncFunctionDef(f) => {
                 for name in function_free_names(&f.body, f.args.as_ref()) {
+                    if name == "__class__" {
+                        continue;
+                    }
                     record_name_load(&name, &empty, &mut out, &mut seen);
                 }
             }
@@ -30107,6 +32877,25 @@ fn module_uses_dynamic_globals(stmts: &[ast::Stmt], shadowed: &HashSet<String>) 
     stmts
         .iter()
         .any(|stmt| stmt_uses_dynamic_globals(stmt, shadowed))
+}
+
+/// Whether any scope of the unit reads a name that can rebind a builtin at
+/// runtime: `globals`, `vars`, the `builtins` module or `__builtins__`.
+///
+/// The walk covers module-level code, class bodies and every function/method
+/// body (see [`collect_free_name_loads`]), because `globals()` and
+/// `builtins.name = value` inside a method still affect that module's name
+/// resolution. A local variable with one of those spellings only costs the
+/// dynamic path, never a wrong result, so the scan stays syntactic.
+fn unit_reads_runtime_namespace(stmts: &[ast::Stmt]) -> bool {
+    let mut loads = Vec::new();
+    collect_free_name_loads(stmts, &mut loads);
+    loads.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "globals" | "vars" | "builtins" | "__builtins__"
+        )
+    })
 }
 
 fn stmt_uses_dynamic_globals(stmt: &ast::Stmt, shadowed: &HashSet<String>) -> bool {

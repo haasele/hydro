@@ -187,15 +187,27 @@ use crate::modules::helpers::test_support::*;
             .iter()
             .any(|entry| value::as_bytes(*entry) == Some(&b"alpha.txt"[..])));
 
+<<<<<<< HEAD
         // A missing directory reports the errno-mapped subclass with the
         // directory in the message.
+=======
+        // A missing directory reports FileNotFoundError with the directory in
+        // the message.
+>>>>>>> main
         let missing = root.join("does-not-exist");
         exc::init();
         assert_eq!(
             call("os", "listdir", &[string(&missing.to_string_lossy())]),
             NONE
         );
+<<<<<<< HEAD
         assert_eq!(exc::pending_tag(), exc::FILE_NOT_FOUND_ERROR as i64);
+=======
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::FILE_NOT_FOUND_ERROR as i64
+        );
+>>>>>>> main
         let missing_text = missing.to_string_lossy().into_owned();
         assert!(message().contains(missing_text.as_str()), "{}", message());
 
@@ -744,7 +756,14 @@ use crate::modules::helpers::test_support::*;
             ),
             NONE
         );
+<<<<<<< HEAD
         assert_eq!(exc::pending_tag(), exc::FILE_EXISTS_ERROR as i64);
+=======
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::FILE_EXISTS_ERROR as i64
+        );
+>>>>>>> main
         assert!(message().contains("[Errno 17]"), "{}", message());
         exc::clear();
 
@@ -873,7 +892,14 @@ use crate::modules::helpers::test_support::*;
             ),
             NONE
         );
+<<<<<<< HEAD
         assert_eq!(exc::pending_tag(), crate::exc::FILE_NOT_FOUND_ERROR as i64);
+=======
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::FILE_NOT_FOUND_ERROR as i64
+        );
+>>>>>>> main
         let text = message();
         assert!(text.starts_with("[Errno 2]"), "{text}");
         assert!(text.contains("/nonexistent/hydro-open-test"), "{text}");
@@ -1269,6 +1295,103 @@ use crate::modules::helpers::test_support::*;
         );
     }
 
+    /// Builds an instance whose `__fspath__` returns the value bound to its
+    /// `_path` attribute, the way a user path-like class would.
+    #[cfg(unix)]
+    fn path_like_instance(path: i64) -> i64 {
+        let class = value::class_new(
+            "HydroPathLike".to_string(),
+            NONE,
+            vec![(
+                "__fspath__".to_string(),
+                value::attribute_getter_new(vec!["_path".to_string()]),
+            )],
+        );
+        let instance = value::instance_new(class);
+        value::instance_setattr(instance, "_path".to_string(), path);
+        instance
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_fspath_resolves_path_like_instances_for_os_path_functions() {
+        exc::init();
+        let path = path_like_instance(string("/a/b"));
+        assert_eq!(value::as_str(call("os", "fspath", &[path])), Some("/a/b"));
+        assert_eq!(
+            value::as_str(call("os.path", "dirname", &[path])),
+            Some("/a")
+        );
+        assert_eq!(
+            value::as_str(call("os.path", "basename", &[path])),
+            Some("b")
+        );
+        let split = call("os.path", "split", &[path]);
+        let items = value::as_tuple(split).expect("split tuple");
+        assert_eq!(value::as_str(items[0]), Some("/a"));
+        assert_eq!(value::as_str(items[1]), Some("b"));
+        assert_eq!(call("os.path", "isabs", &[path]), TRUE);
+        assert_eq!(
+            value::as_str(call("os.path", "join", &[path, string("c")])),
+            Some("/a/b/c")
+        );
+        assert_eq!(
+            value::as_str(call("os.path", "abspath", &[path])),
+            Some("/a/b")
+        );
+        assert_eq!(
+            value::as_str(call("os.path", "normpath", &[path])),
+            Some("/a/b")
+        );
+        assert_eq!(
+            value::as_bytes(call("os", "fsencode", &[path])),
+            Some(&b"/a/b"[..])
+        );
+        assert!(!exc::pending(), "{}", message());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_path_functions_keep_bytes_returned_by_fspath() {
+        exc::init();
+        let path = path_like_instance(value::bytes_new(b"/a/b".to_vec()));
+        assert_eq!(
+            value::as_bytes(call("os.path", "dirname", &[path])),
+            Some(&b"/a"[..])
+        );
+        assert_eq!(
+            value::as_bytes(call("os.path", "basename", &[path])),
+            Some(&b"b"[..])
+        );
+        let split = call("os.path", "split", &[path]);
+        let items = value::as_tuple(split).expect("split tuple");
+        assert_eq!(value::as_bytes(items[0]), Some(&b"/a"[..]));
+        assert_eq!(value::as_bytes(items[1]), Some(&b"b"[..]));
+        assert_eq!(call("os.path", "isabs", &[path]), TRUE);
+        assert_eq!(
+            value::as_bytes(call(
+                "os.path",
+                "join",
+                &[path, value::bytes_new(b"c".to_vec())]
+            )),
+            Some(&b"/a/b/c"[..])
+        );
+        assert!(!exc::pending(), "{}", message());
+    }
+
+    #[test]
+    fn os_path_functions_reject_instances_without_fspath() {
+        exc::init();
+        let class = value::class_new("NotPathLike".to_string(), NONE, Vec::new());
+        let instance = value::instance_new(class);
+        assert_eq!(call("os.path", "dirname", &[instance]), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            message(),
+            "dirname() argument must be a path string, not instance"
+        );
+    }
+
     #[test]
     fn os_process_filesystem_and_descriptor_primitives() {
         exc::init();
@@ -1438,7 +1561,7 @@ use crate::modules::helpers::test_support::*;
         method(stream, "close", &[]);
         assert_eq!(std::fs::read(&path).expect("read back"), b"xyz");
 
-        // Read mode snapshots the descriptor and decodes it as requested.
+        // Read mode wraps the descriptor lazily and decodes on read.
         let fd = as_int(call(
             "os",
             "open",
@@ -1461,6 +1584,132 @@ use crate::modules::helpers::test_support::*;
             let target = call("os", "readlink", &[string(&link_text)]);
             assert_eq!(value::as_str(target), Some(path_text.as_str()));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_fdopen_wraps_read_descriptors_lazily_and_owns_them() {
+        exc::init();
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is valid storage for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+
+        // A non-blocking read end with no data yet: the eager implementation
+        // read to end-of-file at open time and raised EAGAIN here.
+        let flags = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
+        assert!(flags != -1, "F_GETFL on a fresh pipe");
+        assert_eq!(
+            unsafe { libc::fcntl(read_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let stream = call_kw(
+            "os",
+            "fdopen",
+            &[int(i64::from(read_fd))],
+            &[("mode", string("rb"))],
+        );
+        assert!(!exc::pending(), "{}", message());
+        assert!(value::as_file(stream).is_some());
+
+        // Clear O_NONBLOCK again, then write; closing the writer makes the
+        // lazy read see end-of-file after the payload.
+        assert_eq!(
+            unsafe { libc::fcntl(read_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) },
+            0
+        );
+        let payload = b"pipe-bytes";
+        assert_eq!(
+            unsafe { libc::write(write_fd, payload.as_ptr().cast(), payload.len()) },
+            payload.len() as libc::ssize_t
+        );
+        assert_eq!(unsafe { libc::close(write_fd) }, 0);
+        let data = method(stream, "read", &[]);
+        assert_eq!(value::as_bytes(data), Some(payload.as_slice()));
+        // The stream keeps the caller's descriptor, not a snapshot.
+        assert_eq!(as_int(method(stream, "fileno", &[])), i64::from(read_fd));
+
+        // Closing the stream closes the descriptor (`closefd=True`).
+        method(stream, "close", &[]);
+        assert_eq!(unsafe { libc::fcntl(read_fd, libc::F_GETFD) }, -1);
+
+        // A closed descriptor is rejected before any owned handle is built.
+        exc::init();
+        let rejected = call_kw(
+            "os",
+            "fdopen",
+            &[int(i64::from(read_fd))],
+            &[("mode", string("rb"))],
+        );
+        assert_eq!(rejected, NONE);
+        assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+        exc::init();
+
+        // Text mode decodes the written bytes on read, not at open time.
+        let mut text_fds = [0; 2];
+        // SAFETY: `text_fds` is valid storage for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(text_fds.as_mut_ptr()) }, 0);
+        let expected = "héllo";
+        let bytes = expected.as_bytes();
+        assert_eq!(
+            unsafe { libc::write(text_fds[1], bytes.as_ptr().cast(), bytes.len()) },
+            bytes.len() as libc::ssize_t
+        );
+        assert_eq!(unsafe { libc::close(text_fds[1]) }, 0);
+        let text_stream = call_kw(
+            "os",
+            "fdopen",
+            &[int(i64::from(text_fds[0]))],
+            &[("mode", string("r"))],
+        );
+        assert!(!exc::pending(), "{}", message());
+        assert_eq!(
+            value::as_str(method(text_stream, "read", &[])),
+            Some(expected)
+        );
+        method(text_stream, "close", &[]);
+        assert_eq!(unsafe { libc::fcntl(text_fds[0], libc::F_GETFD) }, -1);
+
+        // An explicit encoding is applied when the text is read.
+        let mut latin_fds = [0; 2];
+        // SAFETY: `latin_fds` is valid storage for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(latin_fds.as_mut_ptr()) }, 0);
+        assert_eq!(
+            unsafe { libc::write(latin_fds[1], b"\xe9".as_ptr().cast(), 1) },
+            1
+        );
+        assert_eq!(unsafe { libc::close(latin_fds[1]) }, 0);
+        let latin_stream = call_kw(
+            "os",
+            "fdopen",
+            &[int(i64::from(latin_fds[0]))],
+            &[("mode", string("r")), ("encoding", string("latin-1"))],
+        );
+        assert!(!exc::pending(), "{}", message());
+        assert_eq!(
+            value::as_str(method(latin_stream, "read", &[])),
+            Some("é")
+        );
+        method(latin_stream, "close", &[]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn os_write_accepts_a_memoryview() {
+        exc::init();
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is valid storage for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let view = value::memoryview_abi(value::bytes_new(b"abc".to_vec()));
+        let written = call("os", "write", &[int(i64::from(fds[1])), view]);
+        assert_eq!(as_int(written), 3);
+        let mut buffer = [0u8; 8];
+        // SAFETY: `buffer` is a valid destination and `fds[0]` is readable.
+        let read = unsafe { libc::read(fds[0], buffer.as_mut_ptr().cast(), buffer.len()) };
+        assert_eq!(read, 3);
+        assert_eq!(&buffer[..3], b"abc");
+        assert_eq!(unsafe { libc::close(fds[0]) }, 0);
+        assert_eq!(unsafe { libc::close(fds[1]) }, 0);
     }
 
     #[test]
@@ -1490,6 +1739,36 @@ use crate::modules::helpers::test_support::*;
     }
 
     #[test]
+    fn os_chdir_failure_exposes_cpython_members() {
+        exc::init();
+        let path = "/_this/pa.th/does/not/exist";
+        assert_eq!(call("os", "chdir", &[string(path)]), NONE);
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::FILE_NOT_FOUND_ERROR as i64
+        );
+        let failure = exc::pending_value();
+        assert_eq!(
+            value::as_integer(exc::exception_attr(failure, "errno").expect("errno")),
+            Some(2)
+        );
+        assert_eq!(
+            value::as_str(exc::exception_attr(failure, "strerror").expect("strerror")),
+            Some("No such file or directory")
+        );
+        assert_eq!(
+            value::as_str(exc::exception_attr(failure, "filename").expect("filename")),
+            Some(path)
+        );
+        assert!(
+            value::to_string(failure).contains("[Errno 2]"),
+            "{}",
+            value::to_string(failure)
+        );
+        exc::init();
+    }
+
+    #[test]
     fn os_unlink_removes_files_and_honours_dir_fd() {
         exc::init();
         let root = temp_root("unlink");
@@ -1499,7 +1778,14 @@ use crate::modules::helpers::test_support::*;
         assert_eq!(call("os", "unlink", &[argument]), NONE);
         assert!(!path.exists());
         assert_eq!(call("os", "remove", &[argument]), NONE);
+<<<<<<< HEAD
         assert_eq!(exc::pending_tag(), exc::FILE_NOT_FOUND_ERROR as i64);
+=======
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::FILE_NOT_FOUND_ERROR as i64
+        );
+>>>>>>> main
         exc::clear();
         // A non-None dir_fd has no descriptor-relative form here.
         assert_eq!(call("os", "unlink", &[argument, int(1)]), NONE);
@@ -1509,6 +1795,7 @@ use crate::modules::helpers::test_support::*;
     }
 
     #[test]
+<<<<<<< HEAD
     fn os_unlink_missing_path_raises_file_not_found() {
         exc::init();
         let root = temp_root("unlink-enoent");
@@ -1555,10 +1842,85 @@ use crate::modules::helpers::test_support::*;
         );
         exc::clear();
         std::fs::remove_dir_all(&root).expect("remove scratch directory");
+=======
+    fn os_get_exec_path_uses_environment_and_mapping_path() {
+        exc::init();
+        let default = call("os", "get_exec_path", &[]);
+        assert!(!exc::pending());
+        let entries = value::as_list(default).expect("get_exec_path list");
+        assert!(
+            entries.iter().any(|entry| value::as_str(*entry) == Some("/usr/bin")),
+            "PATH must name /usr/bin"
+        );
+
+        exc::init();
+        let env = value::dict_new(vec![(string("PATH"), string("/a:/b"))]);
+        let mapped = call("os", "get_exec_path", &[env]);
+        assert!(!exc::pending());
+        let entries = value::as_list(mapped).expect("mapped get_exec_path list");
+        let parts: Vec<_> = entries.iter().map(|entry| value::as_str(*entry)).collect();
+        assert_eq!(parts, vec![Some("/a"), Some("/b")]);
+
+        exc::init();
+        let both = value::dict_new(vec![
+            (string("PATH"), string("/a")),
+            (
+                value::bytes_new(b"PATH".to_vec()),
+                value::bytes_new(b"/b".to_vec()),
+            ),
+        ]);
+        assert_eq!(call("os", "get_exec_path", &[both]), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "env cannot contain 'PATH' and b'PATH' keys");
+    }
+
+    #[test]
+    fn os_confstr_reports_cs_path_and_rejects_unknown_names() {
+        exc::init();
+        let path = call("os", "confstr", &[string("CS_PATH")]);
+        assert!(!exc::pending());
+        assert!(
+            value::as_str(path).is_some_and(|path| !path.is_empty()),
+            "CS_PATH must be non-empty"
+        );
+
+        exc::init();
+        assert_eq!(call("os", "confstr", &[string("CS_NOPE")]), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "unrecognized configuration name");
+    }
+
+    #[test]
+    fn os_wait_status_predicates_decode_a_stopped_status() {
+        exc::init();
+        // A stopped child: signal 19 (SIGSTOP on Linux) and the 0x7f marker.
+        let stopped = int(0x137f);
+        assert_eq!(
+            call("os", "WIFSTOPPED", &[stopped]),
+            value::TRUE,
+            "WIFSTOPPED"
+        );
+        assert_eq!(
+            as_int(call("os", "WSTOPSIG", &[stopped])),
+            19,
+            "WSTOPSIG"
+        );
+        assert_eq!(
+            call("os", "WIFEXITED", &[stopped]),
+            value::FALSE,
+            "WIFEXITED"
+        );
+
+        exc::init();
+        assert_eq!(call("os", "WIFSTOPPED", &[int(-1)]), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "invalid wait status");
+>>>>>>> main
     }
 
     #[cfg(unix)]
     #[test]
+<<<<<<< HEAD
     fn os_waitpid_echild_raises_child_process_error() {
         exc::init();
         // nextest runs every test in its own process, so no child is
@@ -1578,6 +1940,312 @@ use crate::modules::helpers::test_support::*;
                 && rendered.contains("No child processes"),
             "{rendered}"
         );
+=======
+    fn os_posix_spawn_dups_stdout_and_reaps_the_child() {
+        exc::init();
+        let mut fds: [libc::c_int; 2] = [-1; 2];
+        // SAFETY: `fds` is valid storage for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let actions = value::list_new(vec![
+            value::tuple_new(vec![int(2), int(i64::from(fds[1])), int(1)]),
+            value::tuple_new(vec![int(1), int(i64::from(fds[1]))]),
+            value::tuple_new(vec![int(1), int(i64::from(fds[0]))]),
+        ]);
+        let argv = value::list_new(vec![string("echo"), string("hydro-spawn")]);
+        let roots = crate::heap::root_values(&[actions, argv]);
+        let pid = as_int(call_kw(
+            "os",
+            "posix_spawn",
+            &[string("/bin/echo"), argv, NONE],
+            &[("file_actions", actions)],
+        ));
+        crate::heap::release_roots(roots);
+        assert!(!exc::pending());
+
+        // SAFETY: the parent no longer needs its write end.
+        unsafe { libc::close(fds[1]) };
+        let mut output = Vec::new();
+        loop {
+            let mut buffer = [0u8; 64];
+            // SAFETY: `buffer` is writable and `fds[0]` is an open descriptor.
+            let read = unsafe {
+                libc::read(
+                    fds[0],
+                    buffer.as_mut_ptr().cast::<libc::c_void>(),
+                    buffer.len(),
+                )
+            };
+            let interrupted = read < 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+            if read > 0 {
+                output.extend_from_slice(&buffer[..read as usize]);
+            } else if !interrupted {
+                break;
+            }
+        }
+        // SAFETY: the read end is no longer needed.
+        unsafe { libc::close(fds[0]) };
+        assert_eq!(String::from_utf8_lossy(&output).trim(), "hydro-spawn");
+
+        let mut status: libc::c_int = 0;
+        // SAFETY: `pid` names the child and `status` is writable.
+        let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        assert_eq!(waited, pid as libc::pid_t);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+    }
+
+    #[test]
+    fn os_waitpid_without_a_child_raises_child_process_error() {
+        exc::init();
+        // A pid far above Linux's `pid_max` cannot be a child of this process,
+        // so `waitpid` reports ECHILD without racing other tests for a child.
+        let unknown = int(i64::from(i32::MAX - 1));
+        assert_eq!(
+            call("os", "waitpid", &[unknown, int(i64::from(libc::WNOHANG))]),
+            NONE
+        );
+        assert_eq!(
+            exc::pending_tag(),
+            crate::exc::CHILD_PROCESS_ERROR as i64
+        );
+        assert_eq!(message(), "[Errno 10] No child processes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_posix_spawn_validates_the_environment() {
+        let spawn = |env: i64| {
+            exc::init();
+            let argv = value::list_new(vec![string("true")]);
+            call("os", "posix_spawn", &[string("/bin/true"), argv, env])
+        };
+
+        // A name containing `=` would smuggle a second separator into the
+        // entry; `parse_envlist` rejects it before any process is created.
+        let env = value::dict_new(vec![(string("A=B"), string("x"))]);
+        assert_eq!(spawn(env), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "illegal environment variable name");
+
+        let env = value::dict_new(vec![(value::bytes_new(b"A\0B".to_vec()), string("x"))]);
+        assert_eq!(spawn(env), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "embedded null byte");
+
+        let env = value::dict_new(vec![(string("A"), value::bytes_new(b"x\0y".to_vec()))]);
+        assert_eq!(spawn(env), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert_eq!(message(), "embedded null byte");
+
+        // `=` in the value is data, not a separator, and the pair is passed
+        // through to the child.
+        exc::init();
+        let env = value::dict_new(vec![(string("A"), string("x=y"))]);
+        let pid = as_int(spawn(env));
+        assert!(!exc::pending(), "{}", message());
+        let mut status: libc::c_int = 0;
+        // SAFETY: `pid` names the child and `status` is writable.
+        let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
+        assert_eq!(waited, pid as libc::pid_t);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_getsid_matches_the_calling_process() {
+        exc::init();
+        let pid = as_int(call("os", "getpid", &[]));
+        let session = call("os", "getsid", &[int(pid)]);
+        let explicit_zero = call("os", "getsid", &[int(0)]);
+        assert!(!exc::pending(), "{}", message());
+        assert_eq!(as_int(session), as_int(explicit_zero));
+
+        // Non-integer arguments and out-of-range pids are rejected.
+        exc::init();
+        assert_eq!(call("os", "getsid", &[string("pid")]), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        exc::clear();
+        exc::init();
+        assert_eq!(call("os", "getsid", &[int(1i64 << 40)]), NONE);
+        assert_eq!(exc::pending_tag(), OVERFLOW_ERROR as i64);
+        exc::clear();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_getgroups_returns_a_list_of_group_ids() {
+        exc::init();
+        let groups = call("os", "getgroups", &[]);
+        assert!(!exc::pending(), "{}", message());
+        let items = value::as_list(groups).expect("getgroups list");
+        for group in items {
+            assert!(as_int(*group) >= 0);
+        }
+    }
+
+    #[test]
+    fn os_dup2_inheritable_keyword_controls_cloexec() {
+        exc::init();
+        let path = std::env::temp_dir().join(format!("hydro-os-dup2-{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path_value = string(&path.to_string_lossy());
+        let flags = as_int(get("os", "O_WRONLY"))
+            | as_int(get("os", "O_CREAT"))
+            | as_int(get("os", "O_TRUNC"));
+        let source = as_int(call("os", "open", &[path_value, int(flags), int(0o600)]));
+        let target = as_int(call("os", "open", &[path_value, int(flags), int(0o600)]));
+        assert!(source >= 0 && target >= 0, "{}", message());
+
+        let cloexec = |fd: i64| {
+            // SAFETY: `fd` is a live descriptor opened above.
+            let flags = unsafe { libc::fcntl(fd as libc::c_int, libc::F_GETFD) };
+            flags & libc::FD_CLOEXEC != 0
+        };
+
+        assert_eq!(
+            as_int(call_kw(
+                "os",
+                "dup2",
+                &[int(source), int(target)],
+                &[("inheritable", value::FALSE)]
+            )),
+            target
+        );
+        assert!(cloexec(target), "inheritable=False must set FD_CLOEXEC");
+
+        assert_eq!(
+            as_int(call_kw(
+                "os",
+                "dup2",
+                &[int(source), int(target)],
+                &[("inheritable", value::TRUE)]
+            )),
+            target
+        );
+        assert!(
+            !cloexec(target),
+            "inheritable=True must clear FD_CLOEXEC"
+        );
+
+        // SAFETY: both descriptors were opened above and are closed once.
+        unsafe {
+            libc::close(source as libc::c_int);
+            libc::close(target as libc::c_int);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn os_environb_exposes_raw_bytes_and_copies_independently() {
+        exc::init();
+        std::env::set_var("HYDRO_TEST_OS_ENVIRONB", "value");
+        let environb = get("os", "environb");
+        std::env::remove_var("HYDRO_TEST_OS_ENVIRONB");
+        assert!(!exc::pending(), "{}", message());
+
+        let lookup = |dict: i64, key: &[u8]| {
+            value::as_dict(dict).and_then(|entries| {
+                entries.iter().find_map(|(name, item)| {
+                    (value::as_bytes(*name) == Some(key)).then_some(*item)
+                })
+            })
+        };
+
+        if std::env::var_os("PATH").is_some() {
+            let path = lookup(environb, b"PATH").expect("environb must contain b'PATH'");
+            assert!(value::as_str(path).is_none(), "environb values are bytes");
+        }
+
+        let stored = lookup(environb, b"HYDRO_TEST_OS_ENVIRONB").expect("snapshot entry");
+        assert_eq!(value::as_bytes(stored), Some(&b"value"[..]));
+
+        // `copy()` yields an independent bytes-keyed dict.
+        let copy = method(environb, "copy", &[]);
+        assert!(value::as_dict(copy).is_some());
+        let key = value::bytes_new(b"HYDRO_TEST_OS_ENVIRONB_COPY".to_vec());
+        let item = value::bytes_new(b"copied".to_vec());
+        method(copy, "__setitem__", &[key, item]);
+        assert_eq!(
+            value::as_bytes(method(copy, "__getitem__", &[key])),
+            Some(&b"copied"[..])
+        );
+        assert!(
+            lookup(environb, b"HYDRO_TEST_OS_ENVIRONB_COPY").is_none(),
+            "mutating the copy must not touch the environment snapshot"
+        );
+
+        // `os.getenvb` reads the same raw bytes and honours a default.
+        let name = value::bytes_new(b"HYDRO_TEST_OS_ENVIRONB_GET".to_vec());
+        std::env::set_var("HYDRO_TEST_OS_ENVIRONB_GET", "raw");
+        let fetched = call("os", "getenvb", &[name]);
+        std::env::remove_var("HYDRO_TEST_OS_ENVIRONB_GET");
+        assert_eq!(value::as_bytes(fetched), Some(&b"raw"[..]));
+        assert_eq!(
+            value::as_bytes(call("os", "getenvb", &[name, value::bytes_new(b"fallback".to_vec())])),
+            Some(&b"fallback"[..])
+        );
+
+        // The bytes environ rejects a `str` name, like CPython's `_check_bytes`.
+        exc::init();
+        assert_eq!(call("os", "getenvb", &[string("PATH")]), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(message(), "bytes expected, not str");
+        exc::clear();
+    }
+
+    #[test]
+    fn os_path_bytes_operands_preserve_the_bytes_type() {
+        exc::init();
+        let bytes = |text: &[u8]| value::bytes_new(text.to_vec());
+
+        let dirname = call("os.path", "dirname", &[bytes(b"/bin/echo")]);
+        assert_eq!(value::as_bytes(dirname), Some(&b"/bin"[..]));
+        let basename = call("os.path", "basename", &[bytes(b"/bin/echo")]);
+        assert_eq!(value::as_bytes(basename), Some(&b"echo"[..]));
+        let joined = call("os.path", "join", &[bytes(b"/a"), bytes(b"b")]);
+        assert_eq!(value::as_bytes(joined), Some(&b"/a/b"[..]));
+        let absolute_join = call("os.path", "join", &[bytes(b"/a"), bytes(b"/b")]);
+        assert_eq!(value::as_bytes(absolute_join), Some(&b"/b"[..]));
+
+        let split = call("os.path", "split", &[bytes(b"/bin/echo")]);
+        let parts = value::as_tuple(split).expect("split tuple");
+        assert_eq!(value::as_bytes(parts[0]), Some(&b"/bin"[..]));
+        assert_eq!(value::as_bytes(parts[1]), Some(&b"echo"[..]));
+
+        let splitext = call("os.path", "splitext", &[bytes(b"/bin/echo.py")]);
+        let parts = value::as_tuple(splitext).expect("splitext tuple");
+        assert_eq!(value::as_bytes(parts[0]), Some(&b"/bin/echo"[..]));
+        assert_eq!(value::as_bytes(parts[1]), Some(&b".py"[..]));
+
+        assert_eq!(call("os.path", "isabs", &[bytes(b"/x")]), value::TRUE);
+        assert_eq!(call("os.path", "isabs", &[bytes(b"x")]), value::FALSE);
+        let unchanged = call("os.path", "normcase", &[bytes(b"/X")]);
+        assert_eq!(value::as_bytes(unchanged), Some(&b"/X"[..]));
+
+        // str operands keep their byte-for-byte behaviour.
+        assert_eq!(
+            value::as_str(call("os.path", "dirname", &[string("/bin/echo")])),
+            Some("/bin")
+        );
+        assert_eq!(
+            value::as_str(call("os.path", "join", &[string("/a"), string("b")])),
+            Some("/a/b")
+        );
+
+        // Mixing the two types is a TypeError, like `posixpath.join`.
+        assert_eq!(
+            call("os.path", "join", &[string("/a"), bytes(b"b")]),
+            NONE
+        );
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        exc::clear();
+
+        // Non-path operands still raise.
+        assert_eq!(call("os.path", "basename", &[int(1)]), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+>>>>>>> main
         exc::clear();
     }
 

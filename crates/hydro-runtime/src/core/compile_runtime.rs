@@ -543,6 +543,7 @@ fn dict_set_str(dict: i64, roots: &mut Roots, name: &str, item: i64) -> i64 {
     container::dict_set(dict, key, item)
 }
 
+<<<<<<< HEAD
 /// The builtin a callable value denotes, whether it is the canonical `Builtin`
 /// singleton or the `builtins` module's `Native` function wrapper (name lookup
 /// through the module produces the latter).
@@ -555,6 +556,142 @@ fn builtin_of_callable(function: i64) -> Option<Builtin> {
         }
         _ => None,
     }
+=======
+/// Whether `value` can serve as an `exec`/`eval` namespace mapping.
+///
+/// CPython requires a `dict` (or subclass) for the globals argument and any
+/// mapping for locals; the runtime treats the dict family uniformly, including
+/// `defaultdict` and user `dict` subclasses (whose `__missing__` and
+/// `__setitem__` hooks are honoured by the helpers below).
+fn is_namespace_mapping(candidate: i64) -> bool {
+    value::as_dict(candidate).is_some()
+        || value::as_defaultdict(candidate).is_some()
+        || value::as_instance(candidate)
+            .is_some_and(|state| value::is_native_dict_subclass(state.class))
+}
+
+/// Reads `name` from one of the mapping namespaces `exec`/`eval` accept,
+/// invoking a `dict` subclass's `__missing__` exactly like CPython's item
+/// lookup. `None` means the name is absent (or the hook raised).
+fn namespace_lookup(namespace: i64, name: &str) -> Option<i64> {
+    if let Some(item) = namespace_entry(namespace, name) {
+        return Some(item);
+    }
+    let class = value::as_instance(namespace)?.class;
+    if !value::is_native_dict_subclass(class) {
+        return None;
+    }
+    let Some(value::ClassEntry::Method(_, function)) = value::class_lookup(class, "__missing__")
+    else {
+        return None;
+    };
+    // A native mapping hook (`defaultdict.__missing__`) is served by the
+    // container paths; only a Python-level hook is callable here.
+    if value::is_native_dict_method(function) {
+        return None;
+    }
+    let key = value::str_alloc(name.to_string());
+    let roots = heap::root_values(std::slice::from_ref(&key));
+    let args = [key];
+    let result = methods::call(
+        namespace,
+        b"__missing__".as_ptr(),
+        11,
+        args.len(),
+        args.as_ptr(),
+    );
+    heap::release_roots(roots);
+    (!exc::pending()).then_some(result)
+}
+
+/// Storage-only lookup: never invokes `__missing__`. Used for frame setup
+/// (`__builtins__` and `__name__`), matching CPython's `PyDict_GetItem`
+/// there, so a lookup miss cannot run the mapping's Python hooks.
+fn namespace_entry(namespace: i64, name: &str) -> Option<i64> {
+    value::mapping_pairs(namespace)?
+        .iter()
+        .find_map(|(key, item)| (value::as_str(*key) == Some(name)).then_some(*item))
+}
+
+/// Writes `key -> item` into a namespace mapping without allocating the key.
+///
+/// A `dict` subclass that overrides `__setitem__` is called through its method;
+/// otherwise the value lands in the mapping's own storage, matching
+/// CPython's `STORE_NAME` behaviour.
+fn namespace_insert(namespace: i64, key: i64, item: i64) -> bool {
+    if value::as_dict(namespace).is_some() {
+        container::dict_set(namespace, key, item);
+        return true;
+    }
+    let Some(class) = value::as_instance(namespace).map(|state| state.class) else {
+        return false;
+    };
+    if let Some(value::ClassEntry::Method(_, function)) = value::class_lookup(class, "__setitem__")
+    {
+        if !value::is_native_dict_method(function) {
+            let args = [key, item];
+            let _ = methods::call(
+                namespace,
+                b"__setitem__".as_ptr(),
+                11,
+                args.len(),
+                args.as_ptr(),
+            );
+            return !exc::pending();
+        }
+    }
+    if !value::is_native_dict_subclass(class) {
+        return false;
+    }
+    let Some(storage) = value::native_dict_data(namespace, true) else {
+        return false;
+    };
+    container::dict_set(storage, key, item);
+    true
+}
+
+/// Writes `name -> item` into `namespace`, rooting the fresh key.
+fn namespace_set(namespace: i64, roots: &mut Roots, name: &str, item: i64) -> bool {
+    let key = value::str_alloc(name.to_string());
+    roots.push(key);
+    roots.push(item);
+    namespace_insert(namespace, key, item)
+}
+
+/// The builtins namespace a dynamic frame resolves missing builtin names in:
+/// `globals["__builtins__"]` when present (a dict or a module), else the
+/// process-wide builtins module (`NONE` marks that fallback).
+fn builtins_namespace(globals_ns: i64) -> i64 {
+    let Some(item) = namespace_entry(globals_ns, "__builtins__") else {
+        return value::NONE;
+    };
+    if item == value::NONE {
+        return value::NONE;
+    }
+    if is_namespace_mapping(item) {
+        return item;
+    }
+    if let Some(module) = value::as_module(item) {
+        let name = module.name().to_string();
+        if !name.is_empty() {
+            return modules::module_dict(&name);
+        }
+    }
+    value::NONE
+}
+
+/// Installs the builtins namespace CPython puts in a fresh `exec`/`eval`
+/// globals mapping: the builtins module's dictionary.
+fn inject_builtins(globals_ns: i64) {
+    if namespace_entry(globals_ns, "__builtins__").is_some() {
+        return;
+    }
+    let builtins = modules::module_dict("builtins");
+    let key = value::str_alloc("__builtins__".to_string());
+    let roots = heap::root_values(&[key, builtins]);
+    namespace_insert(globals_ns, key, builtins);
+    heap::release_roots(roots);
+>>>>>>> main
 }
 
 /// Encodes a small Rust integer as a tagged runtime integer.
@@ -581,6 +718,7 @@ fn line_of_offset(source: &str, offset: rustpython_parser::text_size::TextSize) 
     1 + source[..offset].matches('\n').count()
 }
 
+<<<<<<< HEAD
 fn line_start_of(source: &str, offset: usize) -> usize {
     let offset = offset.min(source.len());
     source[..offset].rfind('\n').map_or(0, |index| index + 1)
@@ -3924,8 +4062,15 @@ fn mixed_except_issue(text: &str) -> Option<Issue> {
     None
 }
 
+=======
+/// `globals()['__name__']`, used to stamp `__module__` on classes and
+/// functions defined by dynamic code. Frame setup reads it with a plain
+/// storage lookup: CPython's `PyDict_GetItem` bypasses a `dict` subclass's
+/// `__missing__`, so evaluating code with such a mapping must not run the
+/// hook for `__name__`.
+>>>>>>> main
 fn module_label(globals: i64) -> String {
-    dict_lookup(globals, "__name__")
+    namespace_entry(globals, "__name__")
         .and_then(value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| "__main__".to_string())
@@ -4320,6 +4465,7 @@ fn missing_module_name(exception: i64) -> Option<String> {
 struct Interp {
     globals: i64,
     locals: i64,
+<<<<<<< HEAD
     /// Whether this activation is a module body, a class body, a function body
     /// or a comprehension scope.
     scope: InterpScope,
@@ -4327,6 +4473,11 @@ struct Interp {
     /// every other activation this is `locals`; a comprehension inherits the
     /// nearest enclosing non-comprehension namespace (PEP 572).
     walrus: i64,
+=======
+    /// Builtins namespace of this frame: `globals["__builtins__"]` when the
+    /// caller supplied one, else `NONE` for the process-wide builtins module.
+    builtins: i64,
+>>>>>>> main
     /// Module key mirrored into the global store and its `globals()` view when
     /// the caller supplied no explicit namespace. `None` for explicit dicts and
     /// for function bodies.
@@ -4381,8 +4532,12 @@ impl Interp {
         Interp {
             globals: globals_ns,
             locals: locals_ns,
+<<<<<<< HEAD
             scope: InterpScope::Function,
             walrus: locals_ns,
+=======
+            builtins: builtins_namespace(globals_ns),
+>>>>>>> main
             module,
             captures,
             handled: Vec::new(),
@@ -4449,7 +4604,7 @@ impl Interp {
     }
 
     fn lookup(&mut self, name: &str) -> Option<i64> {
-        if let Some(item) = dict_lookup(self.locals, name) {
+        if let Some(item) = namespace_lookup(self.locals, name) {
             return Some(item);
         }
         for env in &self.captures {
@@ -4457,8 +4612,17 @@ impl Interp {
                 return Some(item);
             }
         }
-        if let Some(item) = dict_lookup(self.globals, name) {
+        if let Some(item) = namespace_lookup(self.globals, name) {
             return Some(item);
+        }
+        // An explicit `__builtins__` namespace replaces the builtins module
+        // entirely, exactly like CPython's frame `f_builtins`.
+        if self.builtins != value::NONE {
+            let item = namespace_lookup(self.builtins, name);
+            if exc::pending() {
+                exc::clear();
+            }
+            return item;
         }
         let item = modules::module_get_by_name("builtins", name);
         if exc::pending() {
@@ -4473,7 +4637,7 @@ impl Interp {
     fn bind(&mut self, name: &str, item: i64) {
         self.roots.push(item);
         if self.global_names.iter().any(|candidate| candidate == name) {
-            let _ = dict_set_str(self.globals, &mut self.roots, name, item);
+            let _ = namespace_set(self.globals, &mut self.roots, name, item);
             self.mirror(name, item);
         } else if self
             .nonlocal_names
@@ -4484,7 +4648,7 @@ impl Interp {
             let target = self.captures[0];
             let _ = dict_set_str(target, &mut self.roots, name, item);
         } else {
-            let _ = dict_set_str(self.locals, &mut self.roots, name, item);
+            let _ = namespace_set(self.locals, &mut self.roots, name, item);
             self.mirror(name, item);
         }
     }
@@ -4580,14 +4744,24 @@ impl Interp {
             ast::Stmt::Expr(node) => {
                 let item = self.eval(&node.value)?;
                 if self.single {
+                    // CPython's interactive/`single` mode compiles an
+                    // expression statement to `PRINT_EXPR`, which calls
+                    // `sys.displayhook(value)` -- for every expression,
+                    // `None` included. The hook is resolved on each call, so
+                    // a program that rebinds `sys.displayhook` (or redirects
+                    // the `sys.stdout` the default hook writes through, as
+                    // doctest's capture does) observes its own setting.
                     self.roots.push(item);
-                    if item != value::NONE {
-                        let text = value::str_alloc(value::repr(item));
-                        self.roots.push(text);
-                        let _ = runtime_builtins::print(1, &text);
-                        if exc::pending() {
-                            return Err(Flow::Raise);
-                        }
+                    let hook = modules::module_get_by_name("sys", "displayhook");
+                    if exc::pending() {
+                        return Err(Flow::Raise);
+                    }
+                    let hook_roots = heap::root_values(std::slice::from_ref(&hook));
+                    let arguments = [item];
+                    let _ = runtime_builtins::call(hook, 1, arguments.as_ptr());
+                    heap::release_roots(hook_roots);
+                    if exc::pending() {
+                        return Err(Flow::Raise);
                     }
                     self.last_value = item;
                 }
@@ -5773,6 +5947,13 @@ impl Interp {
         }
         let function = value::function_new_with_flags(0, arity, name, flags);
         self.roots.push(function);
+        // CPython stamps a freshly defined function with
+        // `globals()['__name__']`; mirror the rule the evaluator already uses
+        // for dynamic class bodies so `f.__module__` names the defining module
+        // instead of being synthesized later by the attribute fallback.
+        let module = value::str_alloc(module_label(self.globals));
+        self.roots.push(module);
+        value::function_set_module(function, module);
         value::function_set_full_entry(function, dyn_full_entry as *const () as usize);
         value::function_set_signature(function, signature);
         value::function_set_params(function, visible_names);
@@ -5803,6 +5984,23 @@ impl Interp {
                     name: "super",
                 }
         )
+    }
+
+    /// Whether `function` is the builtin `builtin`/`name` pair, in either the
+    /// compiler form (`Builtin`) or the module-value form native lookups
+    /// produce.
+    fn is_named_builtin(function: i64, builtin: Builtin, name: &str) -> bool {
+        let Some(function) = value::as_function(function) else {
+            return false;
+        };
+        match &function.body {
+            value::FunctionBody::Builtin(candidate) => *candidate == builtin,
+            value::FunctionBody::Native {
+                module,
+                name: native,
+            } => *module == "builtins" && *native == name,
+            _ => false,
+        }
     }
 
     fn call_value(
@@ -6224,6 +6422,7 @@ impl Interp {
                 }
             }
         }
+<<<<<<< HEAD
         // A missing (or explicit `None`) globals argument means the call
         // inherits the caller's frame namespaces, which the evaluator must
         // supply itself because no generated activation describes it.
@@ -6235,6 +6434,30 @@ impl Interp {
                 Some(Builtin::Eval) => return self.call_nested_eval(&args),
                 Some(Builtin::Exec) => return self.call_nested_exec(&args),
                 _ => {}
+=======
+        // Inside dynamically executed code the namespace builtins are
+        // caller-relative: `globals()`/`locals()`/`vars()` read this
+        // activation's namespaces and `eval`/`exec` default to them, exactly
+        // as CPython's frame-relative builtins do. The static path lowers
+        // these calls directly; here the callee is a builtin function value.
+        if keywords.is_empty() {
+            if Self::is_named_builtin(function, Builtin::Globals, "globals") {
+                if args.is_empty() {
+                    return Ok(self.globals);
+                }
+            } else if Self::is_named_builtin(function, Builtin::Locals, "locals")
+                || Self::is_named_builtin(function, Builtin::Vars, "vars")
+            {
+                if args.is_empty() {
+                    return Ok(self.locals);
+                }
+            } else if (Self::is_named_builtin(function, Builtin::Eval, "eval")
+                || Self::is_named_builtin(function, Builtin::Exec, "exec"))
+                && args.len() == 1
+            {
+                args.push(self.globals);
+                args.push(self.locals);
+>>>>>>> main
             }
         }
         if args.is_empty()
@@ -7155,17 +7378,18 @@ fn resolve_namespaces(
     builtin: &str,
     scope: Option<&CallerScope>,
 ) -> Result<(i64, i64, Option<String>), i64> {
-    for (label, namespace) in [("globals", globals_arg), ("locals", locals_arg)] {
-        if namespace != value::NONE && value::as_dict(namespace).is_none() {
-            return Err(exc::raise_with_message(
-                ExcKind::TypeError.tag(),
-                &format!(
-                    "{builtin}() {label} must be a dict, not '{}'",
-                    value::type_name(namespace)
-                ),
-            ));
-        }
+    // CPython accepts a `dict` subclass as the globals mapping; its
+    // `__missing__` hook participates in global name resolution.
+    if globals_arg != value::NONE && !is_namespace_mapping(globals_arg) {
+        return Err(exc::raise_with_message(
+            ExcKind::TypeError.tag(),
+            &format!(
+                "{builtin}() globals must be a dict, not '{}'",
+                value::type_name(globals_arg)
+            ),
+        ));
     }
+<<<<<<< HEAD
     let (globals_ns, mirror) = if globals_arg == value::NONE {
         match scope {
             Some(scope) => (scope.globals, scope.mirror.clone()),
@@ -7173,12 +7397,38 @@ fn resolve_namespaces(
                 Some(module) => (globals::view(&module), Some(module)),
                 None => (value::dict_new(Vec::new()), None),
             },
+=======
+    if locals_arg != value::NONE && !is_namespace_mapping(locals_arg) {
+        return Err(exc::raise_with_message(
+            ExcKind::TypeError.tag(),
+            &format!(
+                "{builtin}() locals must be a mapping, not '{}'",
+                value::type_name(locals_arg)
+            ),
+        ));
+    }
+    // An omitted globals mapping means the calling frame's globals, and an
+    // omitted locals mapping means the calling frame's locals (CPython's
+    // `eval`/`exec` default). At module level `locals is globals`.
+    let caller = if globals_arg == value::NONE {
+        caller_namespaces()
+    } else {
+        None
+    };
+    let (globals_ns, mirror, frame_locals) = if globals_arg == value::NONE {
+        match caller {
+            Some((frame_globals, frame_locals, module)) => {
+                (frame_globals, module, Some(frame_locals))
+            }
+            None => (value::dict_new(Vec::new()), None, None),
+>>>>>>> main
         }
     } else {
-        (globals_arg, None)
+        (globals_arg, None, None)
     };
     let locals_ns = if locals_arg != value::NONE {
         locals_arg
+<<<<<<< HEAD
     } else if globals_arg == value::NONE {
         // CPython's frame rule: `eval(source)` / `exec(source)` with no
         // explicit namespaces see the caller's globals *and locals*. A
@@ -7193,8 +7443,35 @@ fn resolve_namespaces(
     } else {
         // `eval(source, globals)`: locals default to the same mapping.
         globals_ns
+=======
+    } else if globals_arg != value::NONE {
+        globals_ns
+    } else {
+        frame_locals.unwrap_or(globals_ns)
+>>>>>>> main
     };
     Ok((globals_ns, locals_ns, mirror))
+}
+
+/// The calling frame's globals and locals, when there is an active frame.
+///
+/// `f_globals` is the live module view; `f_locals` is materialised from the
+/// activation slots (a module-level frame reuses its globals, like CPython).
+/// Values the caller must keep alive are rooted by the caller.
+fn caller_namespaces() -> Option<(i64, i64, Option<String>)> {
+    let frame = crate::exc::frame_at(0)?;
+    let module = frame.module_name();
+    let (globals_ns, mirror) = if module.is_empty() {
+        (value::dict_new(Vec::new()), None)
+    } else {
+        (globals::view(&module), Some(module))
+    };
+    let locals_ns = if frame.code_name() == "<module>" {
+        globals_ns
+    } else {
+        crate::exc::frame_locals(&frame)
+    };
+    Some((globals_ns, locals_ns, mirror))
 }
 
 // ---------------------------------------------------------------------------
@@ -7546,6 +7823,7 @@ fn exec_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
     }
     let globals_arg = args.get(1).copied().unwrap_or(value::NONE);
     let locals_arg = args.get(2).copied().unwrap_or(value::NONE);
+<<<<<<< HEAD
     let (globals_ns, locals_ns, mirror) =
         match resolve_namespaces(globals_arg, locals_arg, "exec", scope) {
             Ok(namespaces) => namespaces,
@@ -7555,6 +7833,31 @@ fn exec_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
         match unit_for_code(args[0]) {
             Some(unit) => run_unit(&unit, globals_ns, locals_ns, mirror),
             None => return unsupported_code_object("exec", args[0]),
+=======
+    let (globals_ns, locals_ns, mirror) = match resolve_namespaces(globals_arg, locals_arg, "exec")
+    {
+        Ok(namespaces) => namespaces,
+        Err(raised) => return raised,
+    };
+    // Keep both namespaces (and a frame locals snapshot) alive across parsing
+    // and execution; `run_unit` roots them only after the source is parsed.
+    let roots = heap::root_values(&[globals_ns, locals_ns]);
+    if globals_arg != value::NONE {
+        // CPython installs the builtins namespace in a caller-supplied globals
+        // mapping when it is missing; new code resolves builtins through it.
+        inject_builtins(globals_ns);
+    }
+    let result = if value::as_code(args[0]).is_some() {
+        match unit_for_code(args[0]) {
+            Some(unit) => run_unit(&unit, globals_ns, locals_ns, mirror),
+            None => {
+                let _ = exc::raise_with_message(
+                    ExcKind::RuntimeError.tag(),
+                    "exec(): this code object is not a runtime-compiled unit",
+                );
+                Err(Flow::Raise)
+            }
+>>>>>>> main
         }
     } else {
         match source_text(args[0]) {
@@ -7566,9 +7869,13 @@ fn exec_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
                 locals_ns,
                 mirror,
             ),
-            Err(error) => return report_source_error(error),
+            Err(error) => {
+                let _ = report_source_error(error);
+                Err(Flow::Raise)
+            }
         }
     };
+    heap::release_roots(roots);
     match result {
         Ok(_) | Err(Flow::Return(_)) => value::NONE,
         Err(_) => value::NONE,
@@ -7592,6 +7899,7 @@ fn eval_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
     }
     let globals_arg = args.get(1).copied().unwrap_or(value::NONE);
     let locals_arg = args.get(2).copied().unwrap_or(value::NONE);
+<<<<<<< HEAD
     let (globals_ns, locals_ns, mirror) =
         match resolve_namespaces(globals_arg, locals_arg, "eval", scope) {
             Ok(namespaces) => namespaces,
@@ -7601,6 +7909,31 @@ fn eval_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
         match unit_for_code(args[0]) {
             Some(unit) => run_unit(&unit, globals_ns, locals_ns, mirror),
             None => return unsupported_code_object("eval", args[0]),
+=======
+    let (globals_ns, locals_ns, mirror) = match resolve_namespaces(globals_arg, locals_arg, "eval")
+    {
+        Ok(namespaces) => namespaces,
+        Err(raised) => return raised,
+    };
+    // Keep both namespaces (and a frame locals snapshot) alive across parsing
+    // and execution; `run_unit` roots them only after the source is parsed.
+    let roots = heap::root_values(&[globals_ns, locals_ns]);
+    if globals_arg != value::NONE {
+        // CPython installs the builtins namespace in a caller-supplied globals
+        // mapping when it is missing; new code resolves builtins through it.
+        inject_builtins(globals_ns);
+    }
+    let result = if value::as_code(args[0]).is_some() {
+        match unit_for_code(args[0]) {
+            Some(unit) => run_unit(&unit, globals_ns, locals_ns, mirror),
+            None => {
+                let _ = exc::raise_with_message(
+                    ExcKind::RuntimeError.tag(),
+                    "eval(): this code object is not a runtime-compiled unit",
+                );
+                Err(Flow::Raise)
+            }
+>>>>>>> main
         }
     } else {
         match source_text(args[0]) {
@@ -7612,9 +7945,13 @@ fn eval_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
                 locals_ns,
                 mirror,
             ),
-            Err(error) => return report_source_error(error),
+            Err(error) => {
+                let _ = report_source_error(error);
+                Err(Flow::Raise)
+            }
         }
     };
+    heap::release_roots(roots);
     match result {
         Ok(item) | Err(Flow::Return(item)) => item,
         Err(_) => value::NONE,
@@ -7622,6 +7959,7 @@ fn eval_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
 }
 
 #[cfg(test)]
+<<<<<<< HEAD
 mod validation_tests {
     use super::*;
 
@@ -8403,5 +8741,81 @@ mod async_exec_tests {
         let roots = crate::heap::root_values(&[globals_ns]);
         assert_eq!(dict_lookup(globals_ns, "caught"), Some(value::TRUE));
         crate::heap::release_roots(roots);
+=======
+mod tests {
+    use super::*;
+    use crate::value::{encode_int, NONE};
+
+    thread_local! {
+        /// Values the test's `sys.displayhook` observed, in call order.
+        static DISPLAYED: std::cell::RefCell<Vec<i64>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    extern "C" fn record_display(args: *const i64) -> i64 {
+        // SAFETY: called with `(value,)` for a one-argument hook.
+        let values = unsafe { std::slice::from_raw_parts(args, 1) };
+        DISPLAYED.with(|seen| seen.borrow_mut().push(values[0]));
+        NONE
+    }
+
+    fn string(text: &str) -> i64 {
+        value::str_from_bytes(text.as_bytes())
+    }
+
+    fn take_displayed() -> Vec<i64> {
+        DISPLAYED.with(|seen| std::mem::take(&mut *seen.borrow_mut()))
+    }
+
+    fn pending_message() -> String {
+        value::to_string(exc::pending_value())
+    }
+
+    /// Compiles `source` exactly like doctest does (`compile(..., 'single')`)
+    /// and runs the code object against `namespace`.
+    fn exec_single(source: &str, namespace: i64) {
+        let code = builtin_compile(&[string(source), string("<doctest>"), string("single")]);
+        assert!(!exc::pending(), "{}", pending_message());
+        let _ = builtin_exec(&[code, namespace]);
+        assert!(!exc::pending(), "{}", pending_message());
+    }
+
+    #[test]
+    fn single_mode_examples_share_a_namespace_and_use_sys_displayhook() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        globals::reset();
+        take_displayed();
+        let hook = value::function_new(
+            record_display as *const () as usize,
+            1,
+            "displayhook".to_string(),
+        );
+        globals::set_attribute_override("sys", "displayhook", hook);
+
+        // Doctest compiles every example separately and passes the same globs
+        // dict, so a later example must observe an earlier assignment.
+        let namespace = value::dict_new(Vec::new());
+        exec_single("a = 5\n", namespace);
+        exec_single("a\n", namespace);
+        // PRINT_EXPR runs for every expression statement, `None` included,
+        // and for expression statements nested in a compound statement.
+        exec_single("None\n", namespace);
+        exec_single("for i in range(2):\n    i\n", namespace);
+
+        let displayed = take_displayed();
+        assert_eq!(
+            displayed,
+            vec![
+                encode_int(5).unwrap(),
+                NONE,
+                encode_int(0).unwrap(),
+                encode_int(1).unwrap()
+            ]
+        );
+
+        globals::remove_attribute_override("sys", "displayhook");
+        assert!(!exc::pending());
+>>>>>>> main
     }
 }

@@ -37,6 +37,8 @@ pub static SYS: ModuleSpec = ModuleSpec {
         // `sys._getframe()` rejects keywords in CPython (it is C-level), so
         // this stays positional-only.
         f("_getframe", 0, 1, Type::Any),
+        // `sys._clear_internal_caches()`: a cache flush no-op here.
+        f("_clear_internal_caches", 0, 0, Type::None),
         f("intern", 1, 1, Type::Str),
         f("getdefaultencoding", 0, 0, Type::Str),
         // `sys.audit(event, *args)`: raises if a hook vetoes the event; the
@@ -99,6 +101,9 @@ pub static SYS: ModuleSpec = ModuleSpec {
     ],
     constants: &[
         c("argv", Type::List),
+        // `sys.warnoptions`: the warning filters requested by the
+        // environment (identity-stable list).
+        c("warnoptions", Type::List),
         // `sys.float_info`: the platform IEEE-754 binary64 limits.
         c("float_info", Type::Any),
         // `sys.float_repr_style`: "short" for this build's repr algorithm.
@@ -124,6 +129,9 @@ pub static SYS: ModuleSpec = ModuleSpec {
         c("platform", Type::Str),
         c("version", Type::Str),
         c("version_info", Type::Tuple),
+        // `sys._git`: the `(implementation, branch, revision)` build tuple
+        // read by `platform`.
+        c("_git", Type::Tuple),
         // `sys.hexversion`: the packed `0xMMmmppF0` version number.
         c("hexversion", Type::Int),
         // `sys.implementation`: a namespace with `name`, `cache_tag`,
@@ -202,6 +210,7 @@ mod tests {
     fn sys_implementation_specs_are_registered() {
         assert_eq!(constant("sys", "implementation").unwrap().ty, Type::Any);
         assert_eq!(constant("sys", "hexversion").unwrap().ty, Type::Int);
+<<<<<<< HEAD
         let depth = function("sys", "get_coroutine_origin_tracking_depth").expect("get depth spec");
         assert_eq!((depth.min_args, depth.max_args), (0, 0));
         assert_eq!(depth.ret, Type::Int);
@@ -214,5 +223,8 @@ mod tests {
             function("sys", "getprofile").expect("getprofile spec").ret,
             Type::Any
         );
+=======
+        assert_eq!(constant("sys", "warnoptions").unwrap().ty, Type::List);
+>>>>>>> main
     }
 }

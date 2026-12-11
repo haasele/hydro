@@ -51,8 +51,11 @@ fn function_docstring(function: &hydro_ir::Function) -> Option<String> {
 }
 
 impl Interp {
-    pub(crate) fn truthy(&self, value: i64) -> bool {
-        abi::hydro_truthy(value) != 0
+    /// `PyObject_IsTrue` for a boolean context: a raising `__bool__`/`__len__`
+    /// leaves a pending exception, which unwinds as [`Signal::Raise`].
+    pub(crate) fn truthy(&self, value: i64) -> Result<bool, Signal> {
+        let truth = abi::hydro_truthy(value) != 0;
+        self.check(truth)
     }
 
     pub(crate) fn eval(&mut self, expr: &Expr) -> Result<i64, Signal> {
@@ -130,7 +133,7 @@ impl Interp {
             ExprKind::BoolOp { op, lhs, rhs } => {
                 let value = self.eval(lhs)?;
                 self.scratch_push(value);
-                let truth = self.truthy(value);
+                let truth = self.truthy(value)?;
                 let take_rhs = match op {
                     BoolOp::And => truth,
                     BoolOp::Or => !truth,
@@ -143,7 +146,7 @@ impl Interp {
             }
             ExprKind::IfExp { test, then, orelse } => {
                 let value = self.eval(test)?;
-                if self.truthy(value) {
+                if self.truthy(value)? {
                     self.eval(then)
                 } else {
                     self.eval(orelse)
@@ -1081,7 +1084,7 @@ impl Interp {
             let mut matched = true;
             for condition in &clause.conditions {
                 let value = self.eval(condition)?;
-                if !self.truthy(value) {
+                if !self.truthy(value)? {
                     matched = false;
                     break;
                 }

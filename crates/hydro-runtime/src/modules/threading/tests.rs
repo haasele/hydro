@@ -205,14 +205,14 @@ fn semaphores_count_and_validate_releases() {
 
 #[test]
 fn thread_construction_supports_kwargs_and_hooks() {
-    // `Thread()` with no target is valid and carries the no-op body.
+    // `Thread()` with no target is valid; its default `run` does nothing.
     let thread = call("threading", "Thread", &[]);
-    assert!(value::as_thread(thread).is_some());
+    assert!(value::as_instance(thread).is_some());
 
-    // `kwargs` binds and becomes a partial over the (no-op) target.
+    // `kwargs` binds and is stored for the default `run` to forward.
     let kwargs = value::dict_new(vec![(string("x"), int(1))]);
     let keyword_thread = call_kw("threading", "Thread", &[], &[("kwargs", kwargs)]);
-    assert!(value::as_thread(keyword_thread).is_some());
+    assert!(value::as_instance(keyword_thread).is_some());
     assert_eq!(
         call_kw("threading", "Thread", &[], &[("kwargs", int(1))]),
         NONE
@@ -232,4 +232,81 @@ fn thread_construction_supports_kwargs_and_hooks() {
         ),
         NONE
     );
+}
+
+#[test]
+fn thread_class_exposes_and_runs_the_lifecycle() {
+    exc::init();
+    // `threading.Thread` is a class value, so the methods are real attributes.
+    let class = get("threading", "Thread");
+    assert!(value::as_class(class).is_some());
+    for name in ["start", "join", "is_alive", "run"] {
+        assert_eq!(
+            crate::core::methods::hasattr(class, name.as_ptr(), name.len()),
+            TRUE,
+            "threading.Thread.{name}"
+        );
+    }
+
+    // A target-less thread is constructible; it has not started yet.
+    let thread = call("threading", "Thread", &[]);
+    assert!(value::as_instance(thread).is_some());
+    assert_eq!(method(thread, "is_alive", &[]), FALSE);
+    assert_eq!(attribute(thread, "ident"), NONE);
+    assert_eq!(attribute(thread, "native_id"), NONE);
+    assert_eq!(attribute(thread, "daemon"), FALSE);
+    assert!(value::as_str(attribute(thread, "name")).is_some());
+
+    // Joining before start is an error.
+    assert_eq!(method(thread, "join", &[]), NONE);
+    assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
+    exc::clear();
+
+    // The real native thread runs `_thread_noop` and joins cleanly.
+    let target = get("threading", "_thread_noop");
+    let thread = call("threading", "Thread", &[target]);
+    assert_eq!(method(thread, "start", &[]), NONE);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(method(thread, "join", &[]), NONE);
+    assert_eq!(method(thread, "is_alive", &[]), FALSE);
+    assert!(value::as_integer(attribute(thread, "ident")).is_some());
+    assert!(value::as_integer(attribute(thread, "native_id")).is_some());
+
+    // Starting twice is rejected.
+    assert_eq!(method(thread, "start", &[]), NONE);
+    assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
+    assert_eq!(message(), "threads can only be started once");
+    exc::clear();
+}
+
+#[test]
+fn threading_timer_runs_the_target_after_the_interval_and_cancels() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static RAN: AtomicBool = AtomicBool::new(false);
+    extern "C" fn mark(_argv: *const i64) -> i64 {
+        RAN.store(true, Ordering::SeqCst);
+        NONE
+    }
+
+    exc::init();
+    let target = value::function_new(mark as *const () as usize, 0, "mark".to_string());
+    let timer = call("threading", "Timer", &[value::float_new(0.01), target]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(method(timer, "start", &[]), NONE);
+    assert_eq!(method(timer, "join", &[]), NONE);
+    assert!(
+        RAN.load(Ordering::SeqCst),
+        "Timer.run must call the target after the interval"
+    );
+
+    // A cancelled timer still starts a thread, but its body returns as soon
+    // as the finished event is set instead of calling the target.
+    RAN.store(false, Ordering::SeqCst);
+    let cancelled = call("threading", "Timer", &[value::float_new(30.0), target]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(method(cancelled, "cancel", &[]), NONE);
+    assert_eq!(method(cancelled, "start", &[]), NONE);
+    assert_eq!(method(cancelled, "join", &[]), NONE);
+    assert!(!RAN.load(Ordering::SeqCst), "cancel must suppress the call");
 }

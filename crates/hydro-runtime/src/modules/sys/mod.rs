@@ -286,6 +286,9 @@ fn constant(name: &str) -> Option<i64> {
         // permanently empty (and identity-stable, like `sys.path`).
         "path_hooks" => Some(sys_path_hooks()),
         "argv" => Some(argv_list()),
+        // `sys.warnoptions`: warning filters from `PYTHONWARNINGS`, as a
+        // stable list so callers that inspect or restore it share identity.
+        "warnoptions" => Some(sys_warnoptions()),
         // Runtime module registry (identity-stable for repeated reads).
         "path" => Some(crate::modules::sys_path()),
         "path_importer_cache" => Some(crate::modules::sys_path_importer_cache()),
@@ -321,27 +324,46 @@ fn constant(name: &str) -> Option<i64> {
             "{PYTHON_VERSION_STRING} (Hydro {})",
             env!("CARGO_PKG_VERSION")
         ))),
-        "version_info" => Some(value::tuple_new(vec![
-            crate::modules::encode_int(i64::from(PYTHON_VERSION.0)),
-            crate::modules::encode_int(i64::from(PYTHON_VERSION.1)),
-            crate::modules::encode_int(i64::from(PYTHON_VERSION.2)),
-            value::str_from_bytes(b"final"),
-            crate::modules::encode_int(0),
-        ])),
+        "version_info" => Some(structseq_new(
+            &VERSION_INFO_LAYOUT,
+            vec![
+                crate::modules::encode_int(i64::from(PYTHON_VERSION.0)),
+                crate::modules::encode_int(i64::from(PYTHON_VERSION.1)),
+                crate::modules::encode_int(i64::from(PYTHON_VERSION.2)),
+                value::str_from_bytes(b"final"),
+                crate::modules::encode_int(0),
+            ],
+        )),
         "hexversion" => Some(crate::modules::encode_int(python_hexversion())),
         "implementation" => Some(crate::modules::sys_implementation()),
         "hydro_version" => Some(value::str_from_bytes(env!("CARGO_PKG_VERSION").as_bytes())),
-        "hydro_version_info" => Some(value::tuple_new(vec![
-            crate::modules::encode_int(0),
-            crate::modules::encode_int(1),
-            crate::modules::encode_int(0),
-            value::str_from_bytes(b"dev"),
-            crate::modules::encode_int(0),
+        "hydro_version_info" => Some(structseq_new(
+            &HYDRO_VERSION_INFO_LAYOUT,
+            vec![
+                crate::modules::encode_int(0),
+                crate::modules::encode_int(1),
+                crate::modules::encode_int(0),
+                value::str_from_bytes(b"dev"),
+                crate::modules::encode_int(0),
+            ],
+        )),
+        // `sys._git`: the build's source-control tag tuple
+        // `(implementation, branch, revision)` that `platform` reads.
+        "_git" => Some(value::tuple_new(vec![
+            value::str_from_bytes(b"Hydro"),
+            value::str_from_bytes(b""),
+            value::str_from_bytes(b""),
         ])),
+<<<<<<< HEAD
         // `sys.maxsize` is `Py_ssize_t`'s maximum. The tagged integer format
         // cannot hold it (61 bits), so the value is a bigint that behaves like
         // any other integer in arithmetic and comparisons.
         "maxsize" => Some(value::bigint_new(BigInt::from(i64::MAX))),
+=======
+        // CPython on a 64-bit build: `PY_SSIZE_T_MAX`, i.e. `2^63 - 1`. It
+        // does not fit the tagged integer, so it is promoted to a `BigInt`.
+        "maxsize" => Some(crate::core::ops::int_result(i64::MAX)),
+>>>>>>> main
         // `sys.maxunicode`: the maximum Unicode code point in a strict UTF-8
         // build, `0x10FFFF`.
         "maxunicode" => Some(crate::modules::encode_int(0x10FFFF)),
@@ -832,6 +854,28 @@ fn sys_path_hooks() -> i64 {
     hooks
 }
 
+/// `sys.warnoptions`: the warning filter strings requested through
+/// `PYTHONWARNINGS`, split on commas. The cached list keeps CPython's stable
+/// identity and is an ordinary, mutable `list`.
+fn sys_warnoptions() -> i64 {
+    const KEY: &str = "sys.warnoptions";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let options = value::list_new(Vec::new());
+    if let Ok(configured) = std::env::var("PYTHONWARNINGS") {
+        for option in configured.split(',') {
+            if option.is_empty() {
+                continue;
+            }
+            let item = value::str_alloc(option.to_string());
+            container::list_append(options, item);
+        }
+    }
+    globals::registry_set(KEY, options);
+    options
+}
+
 /// Shared `sys.stdin`/`stdout`/`stderr` value.
 ///
 /// CPython's standard streams are stable objects: repeated reads return the
@@ -1004,6 +1048,10 @@ fn sys_call(function: &str, args: &[i64]) -> i64 {
         "unraisablehook" => sys_unraisablehook(args),
         // `sys._jit.is_enabled()`: the bytecode JIT is never running here.
         "_jit.is_enabled" => FALSE,
+        // `sys._clear_internal_caches()`: CPython clears its lookup caches.
+        // Hydro keeps no such per-interpreter caches, so the call is a
+        // documented no-op.
+        "_clear_internal_caches" => NONE,
         "audit" => sys_audit(args),
         "addaudithook" => sys_addaudithook(args),
         "_monitoring_register_callback" => sys_monitoring_register_callback(args),

@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from orchlib.harness import (
+    COORDINATION_SECTION,
     PROMPT_FILE_LIMIT,
     build_command,
     build_fix_prompt,
@@ -90,7 +91,7 @@ class PromptTests(unittest.TestCase):
             "Done means:",
             "cargo fmt --all -- --check",
             "cargo clippy --workspace --all-targets -- -D warnings",
-            "cargo nextest run --workspace",
+            "cargo nextest run --no-fail-fast --workspace",
         ]
         for text in expected:
             with self.subTest(text=text):
@@ -101,12 +102,32 @@ class PromptTests(unittest.TestCase):
         task = make_task("cmd", gate=["clippy", "nextest"], crates=["a", "b"])
         footer = build_footer(task)
         self.assertIn("cargo clippy -p a -p b --all-targets -- -D warnings", footer)
-        self.assertIn("cargo nextest run -p a -p b", footer)
+        self.assertIn("cargo nextest run --no-fail-fast -p a -p b", footer)
 
     def test_footer_renders_empty_gate(self):
         """Test footer renders empty gate."""
         footer = build_footer(make_task("cmd", gate=[]))
         self.assertIn("commands pass: none.", footer)
+
+    def test_prompt_appends_coordination_section(self):
+        """Both harness prompts explain the machine-wide cargo slots."""
+        for harness_name in ("omp", "cmd"):
+            with self.subTest(harness=harness_name):
+                prompt = build_prompt(make_task(harness_name))
+                self.assertIn("Coordination:", prompt)
+                self.assertIn(COORDINATION_SECTION.strip(), prompt)
+                self.assertIn("build-slot shim", prompt)
+                self.assertIn("Do not kill or retry", prompt)
+                self.assertIn("parallel", prompt)
+                self.assertIn("orch.py board", prompt)
+                self.assertIn("orch.py slots", prompt)
+                self.assertIn("orch.py say", prompt)
+
+    def test_coordination_section_stays_short(self):
+        """The coordination block stays under twelve lines."""
+        lines = COORDINATION_SECTION.strip().splitlines()
+        self.assertLessEqual(len(lines), 11)
+        self.assertGreaterEqual(len(lines), 3)
 
     def test_fix_prompt_contains_stage_and_log(self):
         """Test fix prompt contains stage and log."""
@@ -124,14 +145,19 @@ class PromptTests(unittest.TestCase):
         self.assertNotIn("orchestrate", prompt.lower())
 
     def test_build_command_omp(self):
-        """Test build command omp."""
+        """Test build command omp runs RPC mode with the prompt on stdin."""
         task = make_task("omp")
         command = build_command(task, "the prompt")
         self.assertEqual(command[0], "omp")
+        self.assertEqual(command[command.index("--mode") + 1], "rpc")
+        self.assertIn("--no-session", command)
+        self.assertIn("--auto-approve", command)
+        self.assertEqual(command[command.index("--thinking") + 1], "max")
+        self.assertNotIn("-p", command)
+        self.assertNotIn("the prompt", command)
         self.assertIn("--max-time", command)
         self.assertEqual(command[command.index("--max-time") + 1], "180m")
         self.assertEqual(command[command.index("--max-cost") + 1], "30")
-        self.assertEqual(command[-1], "the prompt")
 
     def test_build_command_cmd(self):
         """Test build command cmd."""
@@ -163,7 +189,11 @@ class PromptTests(unittest.TestCase):
             self.assertTrue(large.startswith("@"))
             self.assertTrue((task_dir / "prompt-fix1.txt").is_file())
             cmd_large = prepare_prompt_arg(make_task("cmd"), large_text, task_dir, 0)
-            self.assertEqual(cmd_large, large_text)
+            self.assertNotEqual(cmd_large, large_text)
+            self.assertIn("prompt.txt", cmd_large)
+            self.assertLess(len(cmd_large), 500)
+            cmd_small = prepare_prompt_arg(make_task("cmd"), "tiny", task_dir, 2)
+            self.assertEqual(cmd_small, "tiny")
 
 
 class HarnessOutputTests(unittest.TestCase):
@@ -312,3 +342,13 @@ class ModelFieldTest(unittest.TestCase):
         self.assertNotIn("--model", build_command(Task(**base), "p"))
         command = build_command(Task(model="meta/muse-ember-1.1:free", **base), "p")
         self.assertEqual(command[command.index("--model") + 1], "meta/muse-ember-1.1:free")
+
+
+class FixPromptLimitsTest(unittest.TestCase):
+    """The fix prompt must stay small even when a gate log has huge lines."""
+
+    def test_fix_prompt_log_is_capped(self):
+        from orchlib.harness import build_fix_prompt
+        out = build_fix_prompt(make_task("cmd"), "nextest", "x" * 500000, 1)
+        self.assertLess(len(out), 60000)
+        self.assertIn("truncated", out)

@@ -316,6 +316,10 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("UserList.__eq__", 2, 2),
     ),
     (
+        "UserList.__ne__",
+        native_member("UserList.__ne__", 2, 2),
+    ),
+    (
         "UserList.__add__",
         native_member("UserList.__add__", 2, 2),
     ),

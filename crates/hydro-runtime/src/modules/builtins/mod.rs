@@ -184,11 +184,31 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             // inherited `__object_hash__` slot and recurse forever.
             match args.first() {
                 Some(receiver) => {
+                    // A scalar subclass instance hashes like the scalar it
+                    // wraps: `class S(str)` inherits this slot, so the
+                    // payload decides instead of the instance address. A
+                    // class that defines its own `__hash__` uses that slot
+                    // and never reaches this arm.
+                    if let Some(payload) = value::scalar_payload(*receiver) {
+                        if payload != *receiver {
+                            if let Some(result) = container::py_numeric_hash(payload) {
+                                return ops::int_result(result);
+                            }
+                            return ops::int_result((container::key_hash(payload) >> 4) as i64);
+                        }
+                    }
                     ops::int_result((container::identity_hash(*receiver) >> 4) as i64)
                 }
                 None => NONE,
             }
         }
+        // `frozenset.__hash__` is the content hash; the fold is the same one
+        // dict/set membership uses, so equal frozensets always bucket alike
+        // regardless of insertion order.
+        "__frozenset_hash__" => match args.first() {
+            Some(receiver) => ops::int_result((container::key_hash(*receiver) >> 4) as i64),
+            None => NONE,
+        },
         "__object_dir__" => dir(args),
         "__object_sizeof__" => value::encode_int(0).unwrap_or(NONE),
         "__object_reduce_ex__" => NONE,
@@ -318,6 +338,7 @@ pub(crate) fn constant(name: &str) -> i64 {
         // Python 3.15's immutable mapping, provided for pydantic 2.14's
         // version-gated import and its handler tables.
         "frozendict" => frozendict_class(),
+<<<<<<< HEAD
         _ => match exception_tag(name) {
             Some(tag) => exc::exception_class(tag),
             // CPython 3.14 additions without an `ExcKind` tag
@@ -328,6 +349,22 @@ pub(crate) fn constant(name: &str) -> i64 {
                 None => missing_attribute(name),
             },
         },
+=======
+        _ => {
+            // Builtin type spellings (`str`, `int`, ...) denote the same type
+            // as their cached native class. Resolving them here keeps module
+            // attribute lookups and internal callers on one value per type.
+            if let Some(builtin) = hydro_ir::Builtin::from_name(name) {
+                if value::is_builtin_type(&builtin) {
+                    return value::native_class(builtin.name());
+                }
+            }
+            match exception_tag(name) {
+                Some(tag) => exc::exception_class(tag),
+                None => missing_attribute(name),
+            }
+        }
+>>>>>>> main
     }
 }
 
@@ -1358,11 +1395,18 @@ fn constant_hook(name: &str) -> Option<i64> {
     Some(constant(name))
 }
 
-/// Materialises `builtins.object` and the runtime-only `eval`/`exec` function
-/// values the central spec cannot express.
+/// Materialises builtin type values the central spec names as functions.
+///
+/// `complex` and `slice` are cached class objects in the runtime, so the
+/// module attribute must be the class itself (`type(1j) is builtins.complex`
+/// and `isinstance(1j, builtins.complex)`); the callable spec remains the
+/// construction path. `object` and the runtime-only `eval`/`exec` function
+/// values are also served here.
 fn attribute(name: &str) -> Option<i64> {
     match name {
         "object" => Some(value::object_class()),
+        "complex" => Some(core_builtins::complex_class()),
+        "slice" => Some(core_builtins::slice_class()),
         "eval" => Some(value::builtin_function_new(Builtin::Eval)),
         "exec" => Some(value::builtin_function_new(Builtin::Exec)),
         // Native exception slots installed on every exception class. Method

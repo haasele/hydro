@@ -12,7 +12,9 @@
 
 use std::collections::HashMap;
 
-use crate::exc::{self, INDEX_ERROR, KEY_ERROR, TYPE_ERROR, VALUE_ERROR};
+use num_bigint::{BigInt, Sign};
+
+use crate::exc::{self, INDEX_ERROR, TYPE_ERROR, VALUE_ERROR};
 use crate::value::{self, Num, NONE};
 
 // Literals
@@ -90,21 +92,72 @@ pub(crate) fn set_from(iterable: i64) -> i64 {
         return NONE;
     }
     let result = value::set_new(Vec::new());
+    // The result lives in a Rust local while the loop runs, so the collector
+    // cannot see it; root it (and every element before it is hashed).
+    let result_root = crate::heap::root_values(&[result]);
+    let mut index: HashMap<u64, Vec<u32>> = HashMap::new();
     loop {
         let mut item = NONE;
         let status = crate::iter::iter_next(iterator, &mut item);
         if exc::pending() {
+            crate::heap::release_roots(result_root);
             return NONE;
         }
         if status == 0 {
             break;
         }
         if unhashable_name(item).is_some() {
+            crate::heap::release_roots(result_root);
             return type_error(set_element_unhashable_message(item));
         }
-        insert_set_item(result, item);
+        // `key_hash`/`equals` may allocate or run a user `__hash__`/`__eq__`,
+        // which can collect; keep the item reachable for that window.
+        let item_root = crate::heap::root_values(&[item]);
+        let ok = set_insert_indexed(result, &mut index, item);
+        crate::heap::release_roots(item_root);
+        if !ok {
+            crate::heap::release_roots(result_root);
+            return NONE;
+        }
     }
+    crate::heap::release_roots(result_root);
     result
+}
+
+/// Appends `item` to a freshly built `set` unless an equal element was already
+/// appended, using a hash index over the positions appended so far.
+///
+/// The caller roots `item` before the call, because `key_hash`/`equals` may
+/// allocate or raise. Returns `false` when they raised a pending exception.
+/// `index` must describe only elements this builder appended to `set`, so the
+/// recorded positions match the set's first-occurrence order.
+fn set_insert_indexed(set: i64, index: &mut HashMap<u64, Vec<u32>>, item: i64) -> bool {
+    let hash = key_hash(item);
+    if exc::pending() {
+        return false;
+    }
+    if let Some(bucket) = index.get(&hash) {
+        let items = value::as_set(set).unwrap_or(&[]);
+        for &position in bucket {
+            if equals(items[position as usize], item) {
+                return true;
+            }
+            if exc::pending() {
+                return false;
+            }
+        }
+    }
+    if exc::pending() {
+        return false;
+    }
+    if let Some(mut items) = value::set_items_mut(set) {
+        let position = items.len() as u32;
+        items.push(item);
+        crate::heap::write_barrier_edge(set, item);
+        drop(items);
+        index.entry(hash).or_default().push(position);
+    }
+    true
 }
 
 /// Returns the pending-exception value for the first unhashable element.
@@ -122,10 +175,22 @@ fn build_set(items: Vec<i64>) -> i64 {
     if let Some(err) = hashability_error(&items) {
         return err;
     }
+    // Both the result and the candidate items live in Rust locals the
+    // collector cannot scan; root the candidates before allocating the result
+    // because hashing/equality may collect.
+    let items_root = crate::heap::root_values(&items);
     let result = value::set_new(Vec::new());
+    let result_root = crate::heap::root_values(&[result]);
+    let mut index: HashMap<u64, Vec<u32>> = HashMap::new();
     for item in items {
-        insert_set_item(result, item);
+        if !set_insert_indexed(result, &mut index, item) {
+            crate::heap::release_roots(result_root);
+            crate::heap::release_roots(items_root);
+            return NONE;
+        }
     }
+    crate::heap::release_roots(result_root);
+    crate::heap::release_roots(items_root);
     result
 }
 
@@ -156,22 +221,46 @@ pub(crate) fn frozenset_from(iterable: i64) -> i64 {
 
 /// Inserts `item` into `set` unless Python equality says it is present.
 pub(crate) fn insert_set_item(set: i64, item: i64) {
-    if let Some(mut items) = value::set_items_mut(set) {
-        if set_find(&items, item).is_none() {
-            items.push(item);
+    if let Some(mut data) = value::set_data_mut(set) {
+        if data.insert(item) {
             crate::heap::write_barrier_edge(set, item);
         }
     }
 }
 
 /// First position of `target` under Python equality.
+///
+/// A mutable `set` operand is converted to the equal `frozenset` form first,
+/// matching CPython's set lookups (`__contains__`, `discard`, `remove`), which
+/// freeze the operand before hashing it.
 pub(crate) fn set_find(items: &[i64], target: i64) -> Option<usize> {
-    items.iter().position(|&item| equals(item, target))
+    if !value::is_plain_set(target) {
+        return items.iter().position(|&item| equals(item, target));
+    }
+    // The conversion allocates, so keep the operand and its frozen form
+    // reachable while `equals` may allocate through a user `__eq__`.
+    let start = crate::heap::root_values(&[target]);
+    let frozen = value::frozenset_from_set(target);
+    let start_frozen = crate::heap::root_values(&[frozen]);
+    let found = items.iter().position(|&item| equals(item, frozen));
+    crate::heap::release_roots(start_frozen);
+    crate::heap::release_roots(start);
+    found
 }
 
 /// Membership under Python equality.
 pub(crate) fn set_contains(items: &[i64], target: i64) -> bool {
     set_find(items, target).is_some()
+}
+
+/// First position of `target` in the indexed payload of `set`.
+pub(crate) fn set_find_value(set: i64, target: i64) -> Option<usize> {
+    value::set_data(set).and_then(|data| data.find(target))
+}
+
+/// Membership of `target` in the indexed payload of `set`.
+pub(crate) fn set_contains_value(set: i64, target: i64) -> bool {
+    value::set_data(set).is_some_and(|data| data.contains(target))
 }
 
 /// Length of a value that can be unpacked without consuming an iterator.
@@ -379,6 +468,11 @@ pub(crate) fn unpack_star(value: i64, before: usize, after: usize) -> i64 {
 pub(crate) struct DictData {
     entries: Vec<(i64, i64)>,
     index: HashMap<u64, Vec<u32>>,
+    /// Bumped whenever the set of keys changes (a new key is appended, a pair
+    /// is removed, or a non-empty dict is cleared). Value overwrites leave it
+    /// untouched, so a dict iterator can tell a safe overwrite from a key
+    /// insertion/removal (CPython's `dictionary changed keys` check).
+    epoch: u64,
 }
 
 impl DictData {
@@ -389,6 +483,7 @@ impl DictData {
         let mut data = DictData {
             entries: Vec::with_capacity(entries.len()),
             index: HashMap::with_capacity(entries.len()),
+            epoch: 0,
         };
         for (key, value) in entries {
             data.set(key, value);
@@ -431,6 +526,7 @@ impl DictData {
 
     /// Appends `key` (known to be absent) and indexes its position.
     fn push_entry(&mut self, hash: u64, key: i64, value: i64) {
+        self.epoch = self.epoch.wrapping_add(1);
         let position = self.entries.len() as u32;
         self.entries.push((key, value));
         self.index.entry(hash).or_default().push(position);
@@ -441,12 +537,16 @@ impl DictData {
     pub(crate) fn remove(&mut self, key: i64) -> Option<(i64, i64)> {
         let position = self.find(key)?;
         let pair = self.entries.remove(position);
+        self.epoch = self.epoch.wrapping_add(1);
         self.reindex();
         Some(pair)
     }
 
     /// Drops every entry and clears the index.
     pub(crate) fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         self.entries.clear();
         self.index.clear();
     }
@@ -460,6 +560,11 @@ impl DictData {
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Monotonic counter of key-set changes (see the private `epoch` field).
+    pub(crate) fn key_epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -476,6 +581,123 @@ impl DictData {
                 .push(position as u32);
         }
     }
+}
+
+/// Insertion-ordered unique elements with a hash index over them, so
+/// construction and membership do not degrade to quadratic deep equality.
+///
+/// The index is rebuilt lazily after a mutation path that hands out the raw
+/// `Vec` (see [`SetData::invalidate`]); programs that only insert through the
+/// set API keep it current.
+pub(crate) struct SetData {
+    pub(crate) items: Vec<i64>,
+    index: Option<HashMap<u64, Vec<u32>>>,
+}
+
+impl SetData {
+    /// Builds a set from `items`, keeping the first occurrence of each element
+    /// under Python equality.
+    pub(crate) fn new(items: Vec<i64>) -> SetData {
+        let mut data = SetData {
+            items: Vec::with_capacity(items.len()),
+            index: Some(HashMap::with_capacity(items.len())),
+        };
+        for item in items {
+            data.insert(item);
+        }
+        data
+    }
+
+    pub(crate) fn items(&self) -> &[i64] {
+        &self.items
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Position of the element equal to `target` under Python equality.
+    pub(crate) fn find(&self, target: i64) -> Option<usize> {
+        let Some(index) = &self.index else {
+            return self.items.iter().position(|&item| equals(item, target));
+        };
+        let bucket = index.get(&set_element_hash(target))?;
+        bucket.iter().copied().find_map(|position| {
+            let position = position as usize;
+            equals(self.items[position], target).then_some(position)
+        })
+    }
+
+    pub(crate) fn contains(&self, target: i64) -> bool {
+        self.find(target).is_some()
+    }
+
+    /// Appends `item` unless an equal element is already present.
+    pub(crate) fn insert(&mut self, item: i64) -> bool {
+        if self.contains(item) {
+            return false;
+        }
+        let position = self.items.len() as u32;
+        self.items.push(item);
+        if let Some(index) = &mut self.index {
+            index
+                .entry(set_element_hash(item))
+                .or_default()
+                .push(position);
+        }
+        true
+    }
+
+    /// Removes the element at `position`, rebuilding the index because the
+    /// removal shifts every later position.
+    pub(crate) fn remove(&mut self, position: usize) -> i64 {
+        let item = self.items.remove(position);
+        self.reindex();
+        item
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+        if let Some(index) = &mut self.index {
+            index.clear();
+        }
+    }
+
+    /// Drops the index; the next [`SetData::find`] falls back to linear search
+    /// (and further inserts keep the index absent).
+    pub(crate) fn invalidate(&mut self) {
+        self.index = None;
+    }
+
+    fn reindex(&mut self) {
+        let Some(index) = &mut self.index else {
+            return;
+        };
+        index.clear();
+        index.reserve(self.items.len());
+        for (position, &item) in self.items.iter().enumerate() {
+            index
+                .entry(set_element_hash(item))
+                .or_default()
+                .push(position as u32);
+        }
+    }
+}
+
+/// Bucket hash for a set element, using the value `hash()` exposes.
+///
+/// [`key_hash`] is the runtime's internal dict-key hash, but a user
+/// `__hash__` can legitimately return the public `hash(other)` of another
+/// object (`__hash__ = lambda self: hash('halibut')`). Bucketing through the
+/// public hash keeps such a key in the same bucket as the object it compares
+/// equal to, which is what CPython guarantees.
+fn set_element_hash(v: i64) -> u64 {
+    let tagged = crate::builtins::hash(v);
+    value::as_integer(tagged).map_or(0, |hash| hash as u64)
 }
 
 /// Read side of a `(key, value)` table: the hashed [`DictData`] and the plain
@@ -559,6 +781,15 @@ const HASH_IDENTITY: u64 = FNV_OFFSET ^ 0x07;
 const HASH_PATH: u64 = FNV_OFFSET ^ 0x08;
 const HASH_BUILTIN_TYPE: u64 = FNV_OFFSET ^ 0x09;
 const HASH_FROZENSET: u64 = FNV_OFFSET ^ 0x0a;
+/// Non-real `complex` keys (`imag != 0`), so `1+2j` never shares a bucket with
+/// the numerically different real values. A complex value with `imag == 0.0`
+/// hashes into the numeric bucket of its real part instead, exactly like
+/// CPython's `complex.__hash__` (`hash(1+0j) == hash(1)`).
+const HASH_COMPLEX: u64 = FNV_OFFSET ^ 0x0b;
+/// Bound-method keys (receiver identity plus underlying-callable identity).
+const HASH_BOUND_METHOD: u64 = FNV_OFFSET ^ 0x0c;
+const HASH_BOUND_METHOD_FUNCTION: u64 = FNV_OFFSET ^ 0x0d;
+const HASH_BOUND_METHOD_NAME: u64 = FNV_OFFSET ^ 0x0e;
 
 #[inline]
 fn fnv_mix(hash: u64, word: u64) -> u64 {
@@ -608,11 +839,24 @@ pub(crate) fn key_hash(v: i64) -> u64 {
         }
         return hash;
     }
-    if let Some((start, stop, step)) = value::as_range(v) {
-        return fnv_mix(
-            fnv_mix(fnv_mix(HASH_RANGE, start as u64), stop as u64),
-            step as u64,
-        );
+    if let Some(bounds) = value::range_bounds(v) {
+        // CPython hashes the canonical key `(len, start, step)`: the length of
+        // a range is hashed always, the start only for a non-empty range and
+        // the step only when there are at least two members. Equal ranges
+        // therefore share a bucket even when their raw bounds differ
+        // (`range(0, 5, 2)`/`range(0, 6, 2)`, `range(5, 6)`/`range(5, 6, 2)`).
+        // The `i64` and arbitrary-precision payloads hash the same key here, so
+        // `range(-2, 10, 2**100) == range(-2, -1)` (both one member) also
+        // lands in one bucket.
+        let len = bounds.length();
+        let mut hash = fnv_mix(HASH_RANGE, py_hash_bigint(&len) as u64);
+        if len.sign() != Sign::NoSign {
+            hash = fnv_mix(hash, py_hash_bigint(&bounds.start()) as u64);
+            if len != BigInt::from(1) {
+                hash = fnv_mix(hash, py_hash_bigint(&bounds.step()) as u64);
+            }
+        }
+        return hash;
     }
     if v == NONE {
         return HASH_NONE;
@@ -622,6 +866,21 @@ pub(crate) fn key_hash(v: i64) -> u64 {
     // Both hash by the type name so dict lookup and [`equals`] agree.
     if let Some(token) = value::builtin_type_token(v) {
         return fnv_bytes(HASH_BUILTIN_TYPE, token.as_bytes());
+    }
+    // `complex` values are native instances of the cached `complex` class,
+    // whose implicit `__hash__` is `None`. They must not reach the generic
+    // instance arm (which would call that slot and raise `TypeError`): CPython
+    // hashes them numerically. A real value (`imag == 0.0`) shares the numeric
+    // bucket with its real part, so a dict keyed by `1` is found by `1+0j`;
+    // every other complex value uses its own domain to stay clear of reals.
+    if crate::builtins::is_complex_instance(v) {
+        let (real, imag) = crate::builtins::complex_components(v).unwrap_or((0.0, 0.0));
+        let real_hash = numeric_hash_f64(real);
+        return if imag == 0.0 {
+            real_hash
+        } else {
+            fnv_mix(fnv_mix(HASH_COMPLEX, real_hash), numeric_hash_f64(imag))
+        };
     }
     // A user instance participates through its class's `__hash__` slot.
     // Dict/set lookup must use that value or equal keys with a shared hash
@@ -642,6 +901,22 @@ pub(crate) fn key_hash(v: i64) -> u64 {
                 return hash as u64;
             }
         }
+    }
+    // A bound method hashes by receiver and underlying callable, matching the
+    // structural equality in `ops::compare`: two accesses of `a.f` share a
+    // bucket, as do two class names that resolve to one function, while
+    // methods of different receivers or names do not.
+    if let Some((receiver, target)) = crate::ops::bound_method_parts(v) {
+        let hash = fnv_mix(HASH_BOUND_METHOD, identity_hash(receiver));
+        return match target {
+            crate::ops::BoundTarget::Function(function) => fnv_mix(
+                fnv_mix(hash, HASH_BOUND_METHOD_FUNCTION),
+                identity_hash(function),
+            ),
+            crate::ops::BoundTarget::Name(name) => {
+                fnv_bytes(fnv_mix(hash, HASH_BOUND_METHOD_NAME), name.as_bytes())
+            }
+        };
     }
     identity_hash(v)
 }
@@ -678,12 +953,195 @@ fn numeric_hash(v: i64) -> Option<u64> {
     } else {
         value::as_float(v)?
     };
+    Some(numeric_hash_f64(value))
+}
+
+/// Bucket of one `f64` numeric value: its bit pattern, canonicalising `-0.0`.
+///
+/// Shared by the int/float/bigint path and the `complex` component hash, so a
+/// complex value with `imag == 0.0` lands in the same bucket as its real part.
+fn numeric_hash_f64(value: f64) -> u64 {
     let bits = if value == 0.0 {
         0.0f64.to_bits()
     } else {
         value.to_bits()
     };
-    Some(fnv_mix(HASH_NUMERIC, bits))
+    fnv_mix(HASH_NUMERIC, bits)
+}
+
+/// CPython's numeric hash modulus (`2**61 - 1` on 64-bit builds).
+pub(crate) const PYHASH_MODULUS: u64 = (1 << 61) - 1;
+/// CPython's `_PyHASH_INF`: the hash of an infinity and the fallback for a
+/// rational whose denominator is not invertible modulo the modulus.
+pub(crate) const PYHASH_INF: i64 = 314159;
+
+/// CPython's `_Py_HashDouble`.
+///
+/// `identity` is the runtime's generic identity hash, used for NaN exactly
+/// like CPython's `PyObject_GenericHash` (the hash of NaN is based on the
+/// object identity, not its value).
+pub(crate) fn py_hash_f64(v: f64, identity: u64) -> i64 {
+    if v.is_nan() {
+        return identity as i64;
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { PYHASH_INF } else { -PYHASH_INF };
+    }
+    // `frexp`: split `v = m * 2**e` with `|m|` in `[0.5, 1)`.
+    let (mut m, mut e) = frexp(v);
+    let sign = if m < 0.0 {
+        m = -m;
+        -1i64
+    } else {
+        1i64
+    };
+    let mut x: u64 = 0;
+    while m != 0.0 {
+        x = ((x << 28) & PYHASH_MODULUS) | (x >> (61 - 28));
+        m *= 268_435_456.0; // 2**28
+        e -= 28;
+        let y = m as u64;
+        m -= y as f64;
+        x += y;
+        if x >= PYHASH_MODULUS {
+            x -= PYHASH_MODULUS;
+        }
+    }
+    let e = if e >= 0 {
+        e % 61
+    } else {
+        61 - 1 - ((-1 - e) % 61)
+    };
+    let e = e as u32;
+    x = ((x << e) & PYHASH_MODULUS) | (x >> (61 - e));
+    let mut result = x.wrapping_mul(sign as u64) as i64;
+    if result == -1 {
+        result = -2;
+    }
+    result
+}
+
+/// `frexp(v)` for finite `v`: `(m, e)` with `v == m * 2**e` and `|m|` in
+/// `[0.5, 1)` (`(0, 0)` for zero).
+fn frexp(v: f64) -> (f64, i32) {
+    if v == 0.0 {
+        return (v, 0);
+    }
+    let sign = v.is_sign_negative();
+    let bits = v.abs().to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (mantissa, power, bits) = if exponent == 0 {
+        // Subnormal: the highest set bit of the fraction is the leading one.
+        let leading = 63 - fraction.leading_zeros() as i32;
+        (fraction as f64, -1074, leading + 1)
+    } else {
+        (((1u64 << 52) | fraction) as f64, exponent - 1075, 53)
+    };
+    let m = (mantissa / (1u64 << bits) as f64) * if sign { -1.0 } else { 1.0 };
+    (m, power + bits)
+}
+
+/// CPython's `long_hash`: the magnitude reduced modulo `2**61 - 1` with the
+/// sign reapplied, mapping the invalid value `-1` to `-2`.
+pub(crate) fn py_hash_bigint(n: &BigInt) -> i64 {
+    let modulus = BigInt::from(PYHASH_MODULUS);
+    let magnitude_value = BigInt::from_biguint(Sign::Plus, n.magnitude().clone());
+    let mut magnitude = magnitude_value % &modulus;
+    if magnitude.sign() == Sign::Minus {
+        magnitude += &modulus;
+    }
+    let value = i64::try_from(magnitude).unwrap_or(0);
+    let result = if n.sign() == Sign::Minus {
+        -value
+    } else {
+        value
+    };
+    if result == -1 {
+        -2
+    } else {
+        result
+    }
+}
+
+/// CPython's hash of an exact integer.
+pub(crate) fn py_hash_int(n: i64) -> i64 {
+    let magnitude = n.unsigned_abs() % PYHASH_MODULUS;
+    let result = if n < 0 {
+        -(magnitude as i64)
+    } else {
+        magnitude as i64
+    };
+    if result == -1 {
+        -2
+    } else {
+        result
+    }
+}
+
+/// The numeric hash of a tagged value when it is an int/bool/bigint/float.
+pub(crate) fn py_numeric_hash(v: i64) -> Option<i64> {
+    if let Some(n) = value::as_integer(v) {
+        return Some(py_hash_int(n));
+    }
+    if let Some(n) = value::as_bigint(v) {
+        return Some(py_hash_bigint(n));
+    }
+    if let Some(f) = value::as_float(v) {
+        return Some(py_hash_f64(f, identity_hash(v)));
+    }
+    None
+}
+
+/// CPython's `complex_hash`: the real and imaginary hashes combined with
+/// `_PyHASH_IMAG` (1000003), so `hash(x + 0j) == hash(x)`.
+pub(crate) fn py_hash_complex(real: f64, imag: f64, identity: u64) -> i64 {
+    let real_hash = py_hash_f64(real, identity);
+    if real_hash == -1 {
+        return -1;
+    }
+    let imag_hash = py_hash_f64(imag, identity);
+    if imag_hash == -1 {
+        return -1;
+    }
+    let combined = (real_hash as u64).wrapping_add(1_000_003u64.wrapping_mul(imag_hash as u64));
+    let combined = if combined == u64::MAX {
+        u64::MAX - 1
+    } else {
+        combined
+    };
+    combined as i64
+}
+
+/// CPython's rational hash: `|numerator| * inverse(denominator) mod P`, with
+/// the sign of the numerator. A denominator sharing a factor with the modulus
+/// has no inverse and hashes like infinity.
+pub(crate) fn py_hash_ratio(numerator: &BigInt, denominator: &BigInt) -> i64 {
+    let modulus = BigInt::from(PYHASH_MODULUS);
+    let denominator = ((denominator % &modulus) + &modulus) % &modulus;
+    let magnitude = if denominator.sign() == Sign::NoSign {
+        return if numerator.sign() == Sign::Minus {
+            -PYHASH_INF
+        } else {
+            PYHASH_INF
+        };
+    } else {
+        let inverse = denominator.modpow(&(&modulus - BigInt::from(2)), &modulus);
+        let magnitude_value = BigInt::from_biguint(Sign::Plus, numerator.magnitude().clone());
+        let abs = ((magnitude_value % &modulus) + &modulus) % &modulus;
+        (abs * inverse) % &modulus
+    };
+    let value = i64::try_from(magnitude).unwrap_or(0);
+    let result = if numerator.sign() == Sign::Minus {
+        -value
+    } else {
+        value
+    };
+    if result == -1 {
+        -2
+    } else {
+        result
+    }
 }
 
 /// Type name of an unhashable object (`list`, `dict`, `iterator`, a bytes-like
@@ -736,6 +1194,25 @@ pub(crate) fn dict_key_unhashable_message(key: i64) -> String {
     let outer = value::type_name(key);
     let inner = unhashable_name(key).unwrap_or(outer);
     format!("cannot use '{outer}' as a dict key (unhashable type: '{inner}')")
+}
+
+/// Why `item` cannot be a set *lookup* operand (`in`, `discard`, `remove`), if
+/// it cannot.
+///
+/// Unlike insertion and hashing, CPython converts a mutable `set` operand to a
+/// `frozenset` before a membership lookup (`set_contains_key`, `set_discard`,
+/// `set_remove`), so `set() in {1}` answers `False` and `{1}.discard(set())`
+/// succeeds even though `hash(set())` raises. `set.add` keeps rejecting a
+/// mutable set. Every other unhashable value reports CPython 3.14's contextual
+/// `TypeError`.
+pub(crate) fn set_lookup_error(item: i64) -> Option<i64> {
+    if value::is_plain_set(item) {
+        // A mutable set only participates as the immutable form; equality
+        // already compares set and frozenset contents alike.
+        return None;
+    }
+    unhashable_name(item)
+        .map(|_| exc::raise_with_message(TYPE_ERROR, &set_element_unhashable_message(item)))
 }
 
 /// Number of entries a live `dict` view observes.
@@ -824,21 +1301,36 @@ pub(crate) fn is_set_like(v: i64) -> bool {
 /// `a & b`, `a | b`, `a - b` and `a ^ b` over sets and `dict` views.
 ///
 /// Returns `None` when either operand is not set-like, so the caller keeps its
-/// existing numeric/type-error behaviour. The result is a fresh value whose
-/// mutability follows the left operand: a frozenset yields a frozenset, every
-/// other set-like value yields a set, like CPython.
+/// existing numeric/type-error behaviour. The result is a fresh value: CPython
+/// returns a `frozenset` only when *both* operands are frozensets, otherwise a
+/// mutable `set`. A `dict_keys`/`dict_items` view therefore produces a `set`
+/// even against a frozenset (`frozenset(d) & d.keys()` is a `set`).
 pub(crate) fn set_operation(op: SetOp, a: i64, b: i64) -> Option<i64> {
     let left = set_like_elements(a)?;
     let right = set_like_elements(b)?;
-    // The result follows the left operand: a frozenset receiver (or left-hand
-    // operand) yields a frozenset, every other set-like value yields a set,
-    // exactly like CPython.
-    let frozen = value::is_frozen_set(a);
+    // The payload views below are borrowed across the result allocation and the
+    // loop, and inserting elements runs user `__hash__` slots, so keep both
+    // operands rooted for the whole operation.
+    let operand_roots = crate::heap::root_values(&[a, b]);
+    // A set operand carries a hash index; use it instead of scanning the
+    // element vector for every membership test (set algebra over large sets is
+    // otherwise quadratic).
+    let left_data = value::set_data(a);
+    let right_data = value::set_data(b);
+    let in_left = |item: i64| match left_data {
+        Some(data) => data.contains(item),
+        None => set_contains(&left, item),
+    };
+    let in_right = |item: i64| match right_data {
+        Some(data) => data.contains(item),
+        None => set_contains(&right, item),
+    };
+    let frozen = value::is_frozen_set(a) && value::is_frozen_set(b);
     let result = value::set_new(Vec::new());
     match op {
         SetOp::And => {
             for &item in &left {
-                if set_contains(&right, item) {
+                if in_right(item) {
                     insert_set_item(result, item);
                 }
             }
@@ -850,24 +1342,25 @@ pub(crate) fn set_operation(op: SetOp, a: i64, b: i64) -> Option<i64> {
         }
         SetOp::Sub => {
             for &item in &left {
-                if !set_contains(&right, item) {
+                if !in_right(item) {
                     insert_set_item(result, item);
                 }
             }
         }
         SetOp::Xor => {
             for &item in &left {
-                if !set_contains(&right, item) {
+                if !in_right(item) {
                     insert_set_item(result, item);
                 }
             }
             for &item in &right {
-                if !set_contains(&left, item) {
+                if !in_left(item) {
                     insert_set_item(result, item);
                 }
             }
         }
     }
+    crate::heap::release_roots(operand_roots);
     Some(if frozen {
         value::frozenset_from_set(result)
     } else {
@@ -907,6 +1400,38 @@ pub(crate) fn set_inclusion(a: i64, b: i64, ordering: SetOrdering) -> Option<boo
 /// plain vectors used by `defaultdict`).
 pub(crate) fn dict_find<P: PairLookup + ?Sized>(pairs: &P, key: i64) -> Option<usize> {
     pairs.find_pair(key)
+}
+
+/// Number of entries a dict-like iteration target currently holds.
+///
+/// `dict`, `collections.defaultdict` and a live dict view qualify; everything
+/// else returns `None`. Used by dict iterators to detect a size change made
+/// during iteration.
+pub(crate) fn dict_like_len(v: i64) -> Option<usize> {
+    if let Some(pairs) = value::as_dict(v) {
+        Some(pairs.len())
+    } else if let Some((pairs, _)) = value::as_defaultdict(v) {
+        Some(pairs.len())
+    } else if let Some(view) = value::as_dict_view(v) {
+        value::as_dict(view.dict).map(|pairs| pairs.len())
+    } else {
+        None
+    }
+}
+
+/// Key-set change counter of a dict-like iteration target.
+///
+/// A dict answers its own [`DictData::key_epoch`]; a dict view answers the
+/// epoch of the dict it projects. `defaultdict` and non-dicts are not tracked
+/// and return `None`.
+pub(crate) fn dict_like_epoch(v: i64) -> Option<u64> {
+    if let Some(data) = value::as_dict_data(v) {
+        Some(data.key_epoch())
+    } else if let Some(view) = value::as_dict_view(v) {
+        value::as_dict_data(view.dict).map(|data| data.key_epoch())
+    } else {
+        None
+    }
 }
 
 /// Inserts or overwrites `key` while preserving its first insertion position
@@ -999,6 +1524,20 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
     // `re.Match` supports `m[name_or_index]` as `m.group(...)`.
     if value::as_match(obj).is_some() {
         return crate::modules::re::match_method(obj, "group", &[index]);
+    }
+    // A real `slice` object indexes builtin sequences by slicing them; user
+    // classes receive the slice object itself through `__getitem__`.
+    if let Some((start, stop, step)) = crate::builtins::slice_bounds(index) {
+        if value::as_bytearray(obj).is_some()
+            || value::as_memoryview(obj).is_some()
+            || value::as_list(obj).is_some()
+            || value::as_str(obj).is_some()
+            || value::as_bytes(obj).is_some()
+            || value::as_tuple(obj).is_some()
+            || value::range_bounds(obj).is_some()
+        {
+            return slice(obj, start, stop, step);
+        }
     }
     // Checked before `as_bytes`, which also accepts a `bytearray`.
     if let Some(bytes) = value::as_bytearray(obj) {
@@ -1103,40 +1642,8 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
             None => exc::raise_with_message(INDEX_ERROR, "tuple index out of range"),
         };
     }
-    if let Some((start, stop, step)) = value::as_range(obj) {
-        // An integer too large for `i64` is past the end of every range;
-        // reporting it as a non-integer index would contradict CPython.
-        if value::as_bigint(index).is_some() {
-            return exc::raise_with_message(INDEX_ERROR, "range object index out of range");
-        }
-        let Some(raw) = index_or_none(index) else {
-            if exc::pending() {
-                return NONE;
-            }
-            return type_error(format!(
-                "range indices must be integers or slices, not {}",
-                value::type_name(index)
-            ));
-        };
-        let len = value::range_len(start, stop, step);
-        let position = if raw < 0 {
-            (raw as i128).checked_add(len as i128)
-        } else {
-            Some(raw as i128)
-        };
-        let Some(position) = position.filter(|position| *position >= 0 && *position < len as i128)
-        else {
-            return exc::raise_with_message(INDEX_ERROR, "range object index out of range");
-        };
-        // A range element is `start + position * step`; both factors fit in 63
-        // bits, so the product is exact in `i128`. Values outside the tagged
-        // integer range become a heap `BigInt`, like every other integer
-        // result.
-        let element = position * step as i128 + start as i128;
-        return match i64::try_from(element) {
-            Ok(element) => crate::ops::int_result(element),
-            Err(_) => value::bigint_new(num_bigint::BigInt::from(element)),
-        };
+    if let Some(bounds) = value::range_bounds(obj) {
+        return range_subscript(&bounds, index);
     }
     if let Some(dict) = value::as_dict_data(obj) {
         if unhashable_name(index).is_some() {
@@ -1144,8 +1651,9 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
         }
         return match dict.find(index) {
             Some(position) => dict.entries()[position].1,
-            // Python's `KeyError` message is the repr of the missing key.
-            None => exc::raise_with_message(KEY_ERROR, &value::repr(index)),
+            // CPython raises the key itself, so `e.args == (key,)` and the
+            // message is its repr.
+            None => exc::raise_key_error(index),
         };
     }
     if value::as_instance(obj).is_some() {
@@ -1169,28 +1677,128 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
     if let Some(alias) = crate::modules::typing::builtin_generic_subscript(obj, index) {
         return alias;
     }
-    // Generic aliases (`typing.Tuple[int]`, `list[str]`) and ordinary classes
-    // are treated as subscriptable: Hydro has no generic substitution, so the
-    // class value itself is the alias. User code that evaluates a typing alias
-    // at runtime (for example a module-level `CellSpan = Tuple[int, int]`)
-    // gets a usable value instead of `TypeError`/`None[...]`.
+    // A class value follows `type.__getitem__`'s protocol: the metaclass
+    // `__getitem__` slot wins, then the class's own (possibly inherited)
+    // `__class_getitem__`, then the Hydro typing/PEP 695 alias surfaces. A
+    // plain class with none of those is not subscriptable, like CPython.
     if value::as_class(obj).is_some() {
-        // `types.UnionType[A, B]` is the only class subscript with real
-        // semantics: it builds a native union value (PEP 604).
+        // `types.UnionType[A, B]` is a class subscript with real semantics:
+        // it builds a native union value (PEP 604).
         if let Some(union) = crate::modules::types::union_subscript(obj, index) {
             return union;
         }
+        // `type(C).__getitem__` is consulted first (CPython's `mp_subscript`
+        // of the metatype), so a metaclass slot beats `__class_getitem__`.
+        if let Some(result) = metaclass_subscript(obj, index) {
+            return result;
+        }
+        // `C.__class_getitem__` is an implicit classmethod: CPython's
+        // `type.__new__` wraps a plain function from the class body, and a
+        // classmethod (including one patched in later) binds the owner.
+        if let Some(entry) = value::class_lookup(obj, "__class_getitem__") {
+            if let Some(callable) = class_subscript_callable(obj, entry) {
+                let roots = crate::heap::root_values(&[callable, index]);
+                let result = crate::builtins::call(callable, 1, &index as *const i64);
+                crate::heap::release_roots(roots);
+                return result;
+            }
+            // `__class_getitem__ = None` behaves like an absent hook.
+        }
         // A PEP 695 generic class (`class C[T]`) builds a real
-        // `typing._GenericAlias` carrying `__origin__`/`__args__`.
+        // `typing._GenericAlias` carrying `__origin__`/`__args__`; the bare
+        // typing parameterized aliases (`typing.Tuple[int]`) resolve here too.
         if let Some(alias) = crate::modules::typing::generic_class_subscript(obj, index) {
             return alias;
         }
-        return obj;
+        // CPython's `collections.abc` ABCs publish
+        // `__class_getitem__ = classmethod(GenericAlias)`, so the parameterized
+        // form is legal (and commonly used as a class base:
+        // `class X(Mapping[str, str])`). Hydro stores these native ABC classes
+        // without a typing hook; keep the pre-hook tolerance for exactly the
+        // cached ABC class objects instead of breaking every such base.
+        if let Some(name) = value::class_display_name(obj) {
+            let key = format!("collections.abc.{name}");
+            if crate::core::globals::registry_get(&key) == Some(obj) {
+                return obj;
+            }
+        }
+        return type_error(format!(
+            "type '{}' is not subscriptable",
+            value::class_display_name(obj).unwrap_or("?")
+        ));
     }
     type_error(format!(
         "'{}' object is not subscriptable",
-        value::type_name(obj)
+        item_type_name(obj)
     ))
+}
+
+/// Binds a class-namespace entry used as a subscript hook.
+///
+/// `owner` is the class receiving the subscript. A classmethod (or an
+/// attribute holding a `classmethod` descriptor, the shape
+/// `__class_getitem__ = classmethod(...)` produces) binds `owner`; a plain
+/// function is a non-data descriptor and binds `owner` as `self`; a
+/// staticmethod and every other callable stay unbound. `None` means "absent":
+/// either the entry is `None` (CPython treats it as no hook) or a property,
+/// which has no meaningful callable form here.
+fn class_subscript_callable(owner: i64, entry: value::ClassEntry) -> Option<i64> {
+    Some(match entry {
+        value::ClassEntry::Method(kind, function) => match kind {
+            hydro_ir::MethodKind::Staticmethod => function,
+            // Normal functions are implicit classmethods for this protocol;
+            // a declared classmethod binds the owner the same way.
+            _ => value::partial_new(function, vec![owner]),
+        },
+        value::ClassEntry::Attr(item) => {
+            if item == NONE {
+                return None;
+            }
+            if let Some(state) = value::as_descriptor(item) {
+                return Some(match state.kind {
+                    value::DescriptorKind::Classmethod => {
+                        value::partial_new(state.target, vec![owner])
+                    }
+                    value::DescriptorKind::Staticmethod => state.target,
+                    _ => item,
+                });
+            }
+            // Only a Python function binds (CPython's function `__get__`);
+            // native/builtin callables are plain attributes.
+            if value::as_function(item).is_some_and(|function| {
+                matches!(
+                    function.body,
+                    value::FunctionBody::Wrapper { .. }
+                        | value::FunctionBody::Host { .. }
+                        | value::FunctionBody::ContextFunction { .. }
+                        | value::FunctionBody::Exec { .. }
+                )
+            }) {
+                return Some(value::partial_new(item, vec![owner]));
+            }
+            item
+        }
+    })
+}
+
+/// `C[index]` through the metaclass `__getitem__` slot.
+///
+/// CPython invokes `Py_TYPE(C)->tp_as_mapping->mp_subscript`, which exists
+/// only when the metaclass defines `__getitem__`; it runs before
+/// `__class_getitem__`. A class with the default `type` metaclass has no such
+/// slot (and neither does `type`'s native class here). Returns the hook's
+/// result, or `None` when no metaclass `__getitem__` applies.
+fn metaclass_subscript(class: i64, index: i64) -> Option<i64> {
+    let metaclass = value::class_metaclass(class);
+    if metaclass == NONE {
+        return None;
+    }
+    let entry = value::class_lookup(metaclass, "__getitem__")?;
+    let callable = class_subscript_callable(class, entry)?;
+    let roots = crate::heap::root_values(&[callable, index]);
+    let result = crate::builtins::call(callable, 1, &index as *const i64);
+    crate::heap::release_roots(roots);
+    Some(result)
 }
 
 /// `object[index] = value` for lists, dicts, bytearrays and writable views.
@@ -1306,7 +1914,7 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
     }
     type_error(format!(
         "'{}' object does not support item assignment",
-        value::type_name(obj)
+        item_type_name(obj)
     ))
 }
 
@@ -1373,6 +1981,7 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
         }
         let builtins = crate::modules::testinternalcapi::is_builtins_namespace(obj);
         return match dict.remove(index) {
+<<<<<<< HEAD
             Some(_) => {
                 if builtins {
                     crate::modules::testinternalcapi::note_rare_builtin_dict();
@@ -1380,9 +1989,14 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
                 NONE
             }
             // Python's `KeyError` message is the repr of the missing key.
+=======
+            Some(_) => NONE,
+            // The guard must be released before the exception allocates; the
+            // KeyError keeps the key object itself, not its rendered repr.
+>>>>>>> main
             None => {
                 drop(dict);
-                exc::raise_with_message(KEY_ERROR, &value::repr(index))
+                exc::raise_key_error(index)
             }
         };
     }
@@ -1405,7 +2019,7 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
     }
     type_error(format!(
         "'{}' object does not support item deletion",
-        value::type_name(obj)
+        item_type_name(obj)
     ))
 }
 
@@ -1420,6 +2034,27 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
 pub(crate) fn index_or_none(v: i64) -> Option<i64> {
     if let Some(n) = value::as_integer(v) {
         return Some(n);
+    }
+    // An int subclass instance is still a `PyLong` to `PyNumber_Index`: its
+    // underlying value is used without consulting an overridden `__index__`.
+    if let Some(payload) = value::scalar_payload(v) {
+        if payload != v {
+            if let Some(n) = value::as_integer(payload) {
+                return Some(n);
+            }
+            if let Some(n) = value::as_bigint(payload) {
+                return match i64::try_from(n) {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        exc::raise_with_message(
+                            exc::OVERFLOW_ERROR,
+                            "Python int too large to convert to C ssize_t",
+                        );
+                        None
+                    }
+                };
+            }
+        }
     }
     if let Some(n) = value::as_bigint(v) {
         return match i64::try_from(n) {
@@ -1463,6 +2098,162 @@ pub(crate) fn index_or_none(v: i64) -> Option<i64> {
             None
         }
     }
+}
+
+/// `PyNumber_Index` for a range index or slice bound, preserving the exact
+/// value beyond `i64`.
+///
+/// `Ok(None)` means the value is not indexable, so the caller keeps its own
+/// wording; `Err(())` means the `__index__` call raised and its exception is
+/// pending. A range can hold up to `2^64 - 1` members, so an index of
+/// `sys.maxsize + 1` must stay exact; integers beyond `i128` saturate far
+/// outside every range length, which is the only distinction the caller needs.
+fn range_index_value(v: i64) -> Result<Option<i128>, ()> {
+    if let Some(n) = value::as_integer(v) {
+        return Ok(Some(n as i128));
+    }
+    // A heap `BigInt` (including the payload of an `int` subclass) keeps its
+    // exact value where it fits.
+    if let Some(n) = value::as_bigint(v) {
+        return Ok(Some(value::bigint_to_i128_saturating(n)));
+    }
+    if value::as_instance(v).is_none() && value::as_class(v).is_none() {
+        return Ok(None);
+    }
+    let result = crate::core::methods::call(
+        v,
+        b"__index__".as_ptr(),
+        "__index__".len(),
+        0,
+        std::ptr::null(),
+    );
+    if exc::pending() {
+        if exc::pending_tag() == exc::ATTRIBUTE_ERROR as i64 {
+            exc::clear();
+            return Ok(None);
+        }
+        return Err(());
+    }
+    if let Some(n) = value::as_integer(result) {
+        return Ok(Some(n as i128));
+    }
+    if let Some(n) = value::as_bigint(result) {
+        return Ok(Some(value::bigint_to_i128_saturating(n)));
+    }
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "__index__ returned non-int (type {})",
+            value::type_name_of(result)
+        ),
+    );
+    Err(())
+}
+
+/// `PyNumber_Index` with the exact arbitrary-precision result.
+///
+/// `Ok(None)` means the value is not indexable, so the caller keeps its own
+/// wording; `Err(())` means the conversion raised and its exception is
+/// pending. Exact `int`s (including `bool`, `int` subclasses and heap
+/// `BigInt`s) are used directly; anything else must provide `__index__`
+/// returning an exact integer.
+pub(crate) fn index_bigint(v: i64) -> Result<Option<BigInt>, ()> {
+    if let Some(n) = value::to_bigint(v) {
+        return Ok(Some(n));
+    }
+    if value::as_instance(v).is_none() && value::as_class(v).is_none() {
+        return Ok(None);
+    }
+    let result = crate::core::methods::call(
+        v,
+        b"__index__".as_ptr(),
+        "__index__".len(),
+        0,
+        std::ptr::null(),
+    );
+    if exc::pending() {
+        if exc::pending_tag() == exc::ATTRIBUTE_ERROR as i64 {
+            exc::clear();
+            return Ok(None);
+        }
+        return Err(());
+    }
+    match value::to_bigint(result) {
+        Some(n) => Ok(Some(n)),
+        None => {
+            exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "__index__ returned non-int (type {})",
+                    value::type_name_of(result)
+                ),
+            );
+            Err(())
+        }
+    }
+}
+
+/// `range[index]`, CPython's `range_subscript`.
+///
+/// The index may be any Python integer and is compared with the exact length;
+/// the selected member is `start + index * step` computed exactly. The `i64`
+/// bound triple keeps the allocation-free `i128` path, and the big payload
+/// does the full arbitrary-precision arithmetic.
+fn range_subscript(bounds: &value::RangeBounds, index: i64) -> i64 {
+    if let Some((start, stop, step)) = bounds.small() {
+        // An index of `sys.maxsize + 1` still selects a member of a longer
+        // range. An integer too large for `i128` saturates far outside any
+        // range length, which keeps the `IndexError` decision exact.
+        let raw = match range_index_value(index) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                return type_error(format!(
+                    "range indices must be integers or slices, not {}",
+                    value::type_name(index)
+                ))
+            }
+            // The `__index__` call itself failed; its exception is pending.
+            Err(()) => return NONE,
+        };
+        let length = value::range_length_u128(start, stop, step) as i128;
+        let position = if raw < 0 {
+            raw.checked_add(length)
+        } else {
+            Some(raw)
+        };
+        let Some(position) = position.filter(|position| *position >= 0 && *position < length)
+        else {
+            return exc::raise_with_message(INDEX_ERROR, "range object index out of range");
+        };
+        // A range element is `start + position * step`; `position < length`
+        // bounds the product by the range's own span, so the `i128`
+        // computation cannot overflow for `i64` bounds.
+        let element = start as i128 + position * step as i128;
+        return match i64::try_from(element) {
+            Ok(element) => crate::ops::int_result(element),
+            Err(_) => value::bigint_new(BigInt::from(element)),
+        };
+    }
+    let raw = match index_bigint(index) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => {
+            return type_error(format!(
+                "range indices must be integers or slices, not {}",
+                value::type_name(index)
+            ))
+        }
+        Err(()) => return NONE,
+    };
+    let length = bounds.length();
+    let position = if raw.sign() == Sign::Minus {
+        raw + &length
+    } else {
+        raw
+    };
+    if position.sign() == Sign::Minus || position >= length {
+        return exc::raise_with_message(INDEX_ERROR, "range object index out of range");
+    }
+    value::bigint_new(bounds.item(&position))
 }
 
 pub(crate) fn normalize_index(index: i64, len: usize) -> Option<usize> {
@@ -1511,7 +2302,8 @@ fn as_bytes_len(buffer: i64) -> usize {
 
 // Slicing
 
-enum SliceError {
+/// Why a slice's bounds could not be decoded.
+pub(crate) enum SliceError {
     /// A bound was neither an integer nor `None`.
     Type,
     /// `step == 0`.
@@ -1528,14 +2320,11 @@ enum SliceError {
 /// instance goes through its `__getitem__` with a real `slice` object, so the
 /// sequence protocol sees exactly what CPython passes.
 pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
-    if let Some((range_start, range_stop, range_step)) = value::as_range(obj) {
-        let len = value::range_len(range_start, range_stop, range_step);
-        let len = usize::try_from(len).unwrap_or(usize::MAX);
-        let (start, stop, step) = match slice_indices(start, stop, step, len) {
-            Ok(bounds) => bounds,
-            Err(err) => return slice_error(err),
-        };
-        return range_slice(range_start, range_step, start, stop, step);
+    if let Some(bounds) = value::range_bounds(obj) {
+        // A range stores arbitrary-precision bounds and its length can exceed
+        // `usize`, so the range path uses exact `BigInt` arithmetic instead of
+        // the `usize`-bounded generic slicing below.
+        return range_slice(&bounds, start, stop, step);
     }
     if let Some(items) = value::as_list(obj) {
         let len = items.len();
@@ -1642,7 +2431,7 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
     }
     type_error(format!(
         "'{}' object is not subscriptable",
-        value::type_name(obj)
+        item_type_name(obj)
     ))
 }
 
@@ -1693,6 +2482,38 @@ fn instance_slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i64
     crate::heap::release_roots(roots);
     crate::heap::release_roots(bounds);
     Some(result)
+}
+
+/// `del obj[start:stop:step]` for a user instance that defines `__delitem__`.
+///
+/// CPython's slice deletion is `mp_ass_subscript` with a `slice` key, so the
+/// class receives a real `slice` object through the same slot as
+/// `del obj[1]`. Returns `None` when `obj` is not an instance with a
+/// `__delitem__` method, letting [`delete_slice`] report its usual error.
+fn instance_slice_delete(obj: i64, start: i64, stop: i64, step: i64) -> Option<i64> {
+    let entry = value::as_instance(obj)
+        .and_then(|state| value::class_lookup(state.class, "__delitem__"))?;
+    if !matches!(entry, value::ClassEntry::Method(_, _)) {
+        return None;
+    }
+    // The slice object and its bounds must survive the user call, which may
+    // allocate and collect.
+    let bounds = crate::heap::root_values(&[start, stop, step]);
+    let index = crate::core::builtins::slice_new(&[start, stop, step]);
+    let roots = crate::heap::root_values(&[index]);
+    let args = [index];
+    let result =
+        crate::core::methods::call(obj, b"__delitem__".as_ptr(), 11, args.len(), args.as_ptr());
+    crate::heap::release_roots(roots);
+    crate::heap::release_roots(bounds);
+    Some(result)
+}
+
+/// The type name CPython uses in an item-protocol error: a user instance is
+/// named by its class (`'AllTests' object ...`), everything else by its
+/// builtin type (`'type'` for a class object, `'int'` for an integer).
+fn item_type_name(v: i64) -> &'static str {
+    value::instance_class_name(v).unwrap_or_else(|| value::type_name(v))
 }
 
 /// `object[start:stop:step] = value` for lists, `bytearray`, `memoryview` and
@@ -1931,13 +2752,19 @@ pub(crate) fn delete_slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
         }
         return NONE;
     }
+    // `del obj[slice]` is `obj.__delitem__(slice)` for a user class, exactly
+    // like the integer form in [`delete_subscript`] and the read/write slice
+    // protocols in [`instance_slice_get`]/[`instance_slice_set`].
+    if let Some(result) = instance_slice_delete(obj, start, stop, step) {
+        return result;
+    }
     if value::as_list(obj).is_none() {
         if value::as_dict(obj).is_some() || value::as_defaultdict(obj).is_some() {
             let _ = type_error(unhashable_message("slice"));
         } else {
             let _ = type_error(format!(
                 "'{}' object does not support item deletion",
-                value::type_name(obj)
+                item_type_name(obj)
             ));
         }
         return NONE;
@@ -2057,13 +2884,25 @@ fn slice_error(err: SliceError) -> i64 {
 
 /// Decodes one slice argument: `Ok(None)` for omitted (`None`), `Ok(Some(n))`
 /// for an integer (booleans included), `Err(())` for anything else.
-fn slice_bound(v: i64) -> Result<Option<i64>, ()> {
+///
+/// The exact value is not needed: CPython's `PySlice_Unpack` converts through
+/// `PyNumber_AsSsize_t(v, NULL)`, which clips a bound beyond `Py_ssize_t`
+/// instead of raising, and a real sequence length is far below `i128`. A
+/// `BigInt` (including an `int` subclass payload) therefore saturates here;
+/// the range path keeps the exact value instead.
+fn slice_bound(v: i64) -> Result<Option<i128>, ()> {
     if v == NONE {
         return Ok(None);
     }
-    match index_or_none(v) {
-        Some(n) => Ok(Some(n)),
-        None => Err(()),
+    if let Some(n) = value::as_integer(v) {
+        return Ok(Some(i128::from(n)));
+    }
+    if let Some(n) = value::as_bigint(v) {
+        return Ok(Some(value::bigint_to_i128_saturating(n)));
+    }
+    match index_bigint(v) {
+        Ok(Some(n)) => Ok(Some(value::bigint_to_i128_saturating(&n))),
+        Ok(None) | Err(()) => Err(()),
     }
 }
 
@@ -2075,30 +2914,22 @@ fn slice_indices(
     step: i64,
     len: usize,
 ) -> Result<(i64, i64, i64), SliceError> {
-    let len = len as i64;
+    let len = len as i128;
+    // A real sequence is far shorter than `i128`, and CPython clips a bound
+    // beyond `Py_ssize_t` instead of raising, so the saturated `i128` view
+    // preserves the clamped result exactly (`[1, 2, 3][0:2**100]`).
     let step = match slice_bound(step).map_err(|()| SliceError::Type)? {
         None => 1,
         Some(0) => return Err(SliceError::Step),
         Some(step) => step,
     };
-    let (lower, upper) = if step > 0 {
-        (0, len)
-    } else {
-        (-1, len.wrapping_sub(1))
-    };
+    let (lower, upper) = if step > 0 { (0, len) } else { (-1, len - 1) };
 
-    let clamp = |value: i64| {
+    let clamp = |value: i128| {
         if value < 0 {
-            let adjusted = value.saturating_add(len);
-            if adjusted < lower {
-                lower
-            } else {
-                adjusted
-            }
-        } else if value > upper {
-            upper
+            value.saturating_add(len).max(lower)
         } else {
-            value
+            value.min(upper)
         }
     };
 
@@ -2122,7 +2953,10 @@ fn slice_indices(
         }
         Some(value) => clamp(value),
     };
-    Ok((start, stop, step))
+    // The clamped bounds lie in `-1..=len` and the step is saturated like
+    // `PyNumber_AsSsize_t`, so every field fits the `i64` slicing arithmetic.
+    let narrow = |n: i128| i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX });
+    Ok((narrow(start), narrow(stop), narrow(step)))
 }
 
 /// Indices visited by `for i in range(start, stop, step)` with Python's
@@ -2159,29 +2993,117 @@ fn slice_positions(start: i64, stop: i64, step: i64) -> Vec<usize> {
 
 /// `range[start:stop:step]` as a new range.
 ///
-/// `start`/`stop` are the `slice.indices` positions and `step` the slice step.
 /// Every element of the source range is `range_start + i * range_step`, so the
 /// selected positions are re-based onto that arithmetic progression: the new
 /// step is `range_step * step` and the new bounds are the source origin plus
-/// the selected offsets. This is CPython's formula, which makes
+/// the selected offsets. This is CPython's `compute_slice`, which makes
 /// `range(10)[::-1]` equal `range(9, -1, -1)` and keeps an empty selection's
-/// computed bounds (`range(0)[::-1]` → `range(-1, -1, -1)`).
-fn range_slice(range_start: i64, range_step: i64, start: i64, stop: i64, step: i64) -> i64 {
-    // Each factor fits in 63 bits, so the products are exact in `i128`; only a
-    // result outside the tagged integer domain fails to convert.
-    let new_start = range_start as i128 + start as i128 * range_step as i128;
-    let new_stop = range_start as i128 + stop as i128 * range_step as i128;
-    let new_step = range_step as i128 * step as i128;
-    let (Ok(new_start), Ok(new_stop), Ok(new_step)) = (
-        i64::try_from(new_start),
-        i64::try_from(new_stop),
-        i64::try_from(new_step),
-    ) else {
-        // A range stores its bounds as tagged integers, so an unrepresentable
-        // re-based bound cannot be returned as a range.
-        return exc::raise_with_message(exc::OVERFLOW_ERROR, "integer overflow");
+/// computed bounds (`range(0)[::-1]` -> `range(-1, -1, -1)`).
+///
+/// The source length and the slice bounds are arbitrary-precision integers, so
+/// `range(2**100)[2**99:]` and `range(10)[:2**100]` re-base exactly; the result
+/// is a range again, using the `i64` payload whenever the new bounds fit.
+fn range_slice(
+    bounds: &value::RangeBounds,
+    slice_start: i64,
+    slice_stop: i64,
+    slice_step: i64,
+) -> i64 {
+    let step = match range_slice_bound(slice_step) {
+        Ok(None) => BigInt::from(1),
+        Ok(Some(step)) if step.sign() != Sign::NoSign => step,
+        Ok(Some(_)) => return slice_error(SliceError::Step),
+        Err(()) => return slice_error(SliceError::Type),
     };
-    value::range_new(new_start, new_stop, new_step)
+    let start_arg = match range_slice_bound(slice_start) {
+        Ok(bound) => bound,
+        Err(()) => return slice_error(SliceError::Type),
+    };
+    let stop_arg = match range_slice_bound(slice_stop) {
+        Ok(bound) => bound,
+        Err(()) => return slice_error(SliceError::Type),
+    };
+    let length = bounds.length();
+    let (start, stop, _) =
+        slice_long_indices(&length, start_arg.as_ref(), stop_arg.as_ref(), &step);
+    // CPython re-bases through the source origin, so even a full slice gets
+    // the computed stop (`range(0, 10, 3)[:]` is `range(0, 12, 3)`); the
+    // arbitrary-precision arithmetic keeps that exact.
+    let source_step = bounds.step();
+    let new_start = bounds.start() + &start * &source_step;
+    let new_stop = bounds.start() + &stop * &source_step;
+    let new_step = source_step * &step;
+    value::range_new_bounds(value::RangeBounds::new(new_start, new_stop, new_step))
+}
+
+/// One range slice bound: `Ok(None)` for omitted/`None`, otherwise its exact
+/// value. `Err(())` means it is not an index or `__index__` raised (a pending
+/// exception is preserved by [`slice_error`]).
+fn range_slice_bound(v: i64) -> Result<Option<BigInt>, ()> {
+    if v == NONE {
+        return Ok(None);
+    }
+    match index_bigint(v) {
+        Ok(Some(n)) => Ok(Some(n)),
+        Ok(None) | Err(()) => Err(()),
+    }
+}
+
+/// `_PySlice_GetLongIndices`: the clamped `(start, stop, step)` of a slice
+/// applied to a sequence of `length`, with exact arbitrary-precision
+/// arithmetic.
+///
+/// `step` must be non-zero (the caller validates it). A `None` bound means the
+/// omitted side: for a negative step the start defaults to `length - 1` and
+/// the stop to `-1`; for a positive step to `0` and `length`. Any other bound
+/// is clamped into those limits after a negative value is offset by `length`.
+pub(crate) fn slice_long_indices(
+    length: &BigInt,
+    start: Option<&BigInt>,
+    stop: Option<&BigInt>,
+    step: &BigInt,
+) -> (BigInt, BigInt, BigInt) {
+    let negative = step.sign() == Sign::Minus;
+    let lower = if negative {
+        BigInt::from(-1)
+    } else {
+        BigInt::from(0)
+    };
+    let upper = if negative {
+        length - BigInt::from(1)
+    } else {
+        length.clone()
+    };
+    let clamp = |bound: Option<&BigInt>, default: &BigInt| match bound {
+        None => default.clone(),
+        // `value` is a borrow; the borrowed-add keeps the arbitrary-precision
+        // arithmetic without moving out of the shared reference.
+        Some(value) if value.sign() == Sign::Minus => (value + length).max(lower.clone()),
+        Some(value) => value.clone().min(upper.clone()),
+    };
+    let start = clamp(start, if negative { &upper } else { &lower });
+    let stop = clamp(stop, if negative { &lower } else { &upper });
+    (start, stop, step.clone())
+}
+
+/// CPython's `range_equals`: two ranges are equal when their exact lengths
+/// agree, then (for a non-empty range) their starts, and (unless there is
+/// exactly one member) their steps. `range(0, 5, 2) == range(0, 6, 2)` and
+/// `range(5, 6) == range(5, 6, 2)` follow from this without materialising
+/// either range; a big range and an `i64` range compare through the same key.
+fn range_equals(left: &value::RangeBounds, right: &value::RangeBounds) -> bool {
+    let left_len = left.length();
+    let right_len = right.length();
+    if left_len != right_len {
+        return false;
+    }
+    if left_len.sign() == Sign::NoSign {
+        return true;
+    }
+    if left.start() != right.start() {
+        return false;
+    }
+    left_len == BigInt::from(1) || left.step() == right.step()
 }
 
 /// Python `==` for the value subset (numeric cross-type equality, string
@@ -2197,7 +3119,7 @@ pub(crate) fn equals(a: i64, b: i64) -> bool {
 /// so the recursion budget of [`equals_depth`] cannot bound it and the native
 /// call stack would overflow; an unconverged comparison is reported as unequal
 /// instead.
-const MAX_EQ_DEPTH: usize = 64;
+const MAX_EQ_DEPTH: usize = 32;
 
 thread_local! {
     /// Nested user-`__eq__` dispatches in flight. A class that compares its
@@ -2218,6 +3140,15 @@ fn instance_equality(a: i64, b: i64) -> Option<bool> {
         return None;
     }
     if INSTANCE_EQ_DEPTH.with(|depth| depth.get()) >= MAX_EQ_DEPTH {
+        // CPython runs out of C stack here and raises `RecursionError`; an
+        // unconverged comparison must surface the same error instead of
+        // silently reporting "unequal" (test_richcmp.test_recursion).
+        if !exc::pending() {
+            exc::raise_with_message(
+                exc::RECURSION_ERROR,
+                "maximum recursion depth exceeded in comparison",
+            );
+        }
         return Some(false);
     }
     INSTANCE_EQ_DEPTH.with(|depth| depth.set(depth.get() + 1));
@@ -2231,49 +3162,91 @@ fn instance_equality(a: i64, b: i64) -> Option<bool> {
 }
 
 fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
+    // CPython's `PyObject_RichCompareBool` starts every `==` with an identity
+    // test: two references to the same object are equal even when the value is
+    // not reflexive (`nan in [nan]` is True for the very same NaN object).
+    // That shortcut is what container membership, dict lookup and structural
+    // container equality use; the plain `==` operator has its own path in
+    // `ops`.
+    if a == b {
+        return true;
+    }
     // Opaque extension handles own their equality: `tp_richcompare` when the
     // type implements one, identity otherwise.
     if value::is_ext_object(a) || value::is_ext_object(b) {
         return value::ext_object_equals(a, b);
     }
-    match (value::num_of(a), value::num_of(b)) {
-        (Some(x), Some(y)) => return num_eq(x, y),
-        (Some(_), None) | (None, Some(_)) => {
-            // An integer outside `i64` yields no `Num`; fall through so the
-            // exact BigInt comparison below can still run.
-            if value::as_bigint(a).is_none() && value::as_bigint(b).is_none() {
-                // `complex` has no `Num` view, and a user class instance has
-                // no numeric view at all; both define equality through
-                // `__eq__` (complex compares against int/float numerically).
-                // Dispatch exactly like a direct `==`, where the builtin
-                // numeric pairing above would otherwise hide the method.
-                return instance_equality(a, b).unwrap_or(false);
-            }
+    // A builtin-subclass instance whose class overrides `__eq__` decides the
+    // comparison itself. Its numeric payload would otherwise be unwrapped by
+    // the exact-value fast path below, which bypasses the class slot: CPython
+    // asks the subclass first (`C3(11) in list(range(10))` with
+    // `class C3(int): __eq__ = lambda self, other: True` must be True). A
+    // subclass that inherits `object.__eq__` keeps the payload comparison.
+    if instance_overrides_eq(a) || instance_overrides_eq(b) {
+        if let Some(equal) = instance_equality(a, b) {
+            return equal;
         }
-        (None, None) => {}
     }
-    // Integers too large for `num_of`: compare exact values, and compare
-    // exactly against a float as well (no lossy `f64` conversion).
-    if let (Some(x), Some(y)) = (value::as_bigint(a), value::as_bigint(b)) {
-        return x == y;
-    }
-    if let Some(x) = value::as_bigint(a) {
-        return match value::as_float(b) {
-            Some(f) => value::bigint_cmp_f64(x, f) == Some(std::cmp::Ordering::Equal),
-            None => false,
-        };
-    }
-    if let Some(y) = value::as_bigint(b) {
-        return match value::as_float(a) {
-            Some(f) => value::bigint_cmp_f64(y, f) == Some(std::cmp::Ordering::Equal),
-            None => false,
-        };
+    // Exact-integer view. A heap `BigInt` is still an integer: inside the
+    // tagged range `as_integer` unwraps it into `num_of`, beyond `i64` only
+    // `as_bigint` sees it.
+    let a_num = value::num_of(a);
+    let b_num = value::num_of(b);
+    let a_big = value::as_bigint(a);
+    let b_big = value::as_bigint(b);
+    match (
+        a_num.is_some() || a_big.is_some(),
+        b_num.is_some() || b_big.is_some(),
+    ) {
+        (true, true) => {
+            if let (Some(x), Some(y)) = (a_num, b_num) {
+                return num_eq(x, y);
+            }
+            // Integers too large for `num_of` or the tagged range: compare
+            // exact values, and compare exactly against a float as well (no
+            // lossy `f64` conversion).
+            if let (Some(x), Some(y)) = (a_big, b_big) {
+                return x == y;
+            }
+            if let Some(x) = a_big {
+                return match value::as_float(b) {
+                    Some(f) => value::bigint_cmp_f64(x, f) == Some(std::cmp::Ordering::Equal),
+                    None => false,
+                };
+            }
+            if let Some(y) = b_big {
+                return match value::as_float(a) {
+                    Some(f) => value::bigint_cmp_f64(y, f) == Some(std::cmp::Ordering::Equal),
+                    None => false,
+                };
+            }
+            // Both sides are numeric, but no exact pairing above applies
+            // (an out-of-`i64` BigInt against an immediate integer).
+            return false;
+        }
+        (true, false) | (false, true) => {
+            // `complex` has no `Num` view, and a user class instance (which
+            // includes `Decimal`/`Fraction`) has no numeric view at all; both
+            // define equality through `__eq__`. Dispatch exactly like a
+            // direct `==`: the builtin numeric side returns `NotImplemented`
+            // and the reflected method decides. This must also cover a heap
+            // `BigInt` (an integer beyond the tagged range), whose `__eq__`
+            // pairing lives in the other operand.
+            return instance_equality(a, b).unwrap_or(false);
+        }
+        (false, false) => {}
     }
     if let (Some(s), Some(t)) = (value::as_str(a), value::as_str(b)) {
         return s == t;
     }
     if let (Some(s), Some(t)) = (value::as_bytes(a), value::as_bytes(b)) {
         return s == t;
+    }
+    // Ranges compare as sequences without materialising their members
+    // (CPython's `range_equals`): equal exact length, then the start of a
+    // non-empty range, then the step unless the range has one member.
+    if let (Some(left), Some(right)) = (value::range_bounds(a), value::range_bounds(b)) {
+        return range_equals(&left, &right);
     }
     // `pathlib` values compare by their stored text, so paths nested in
     // tuples/lists/dicts follow the same equality rule as `==`.
@@ -2323,12 +3296,6 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
             .map(|elements| set_like_equal(items, &elements))
             .unwrap_or(false);
     }
-    // Identity shortcut: equal tagged values are the same immediate or the
-    // same heap object. This also terminates comparisons of self-referential
-    // containers (`a == a`).
-    if a == b {
-        return true;
-    }
     if depth >= crate::modules::recursion_limit().min(128) {
         // CPython follows nested containers to its recursion limit and raises
         // `RecursionError` there; the native loop is charged the same budget so
@@ -2372,11 +3339,14 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
                 .iter()
                 .all(|x| ys.iter().any(|y| equals_depth(*x, *y, depth + 1)));
     }
-    if let (Some(xs), Some(ys)) = (value::as_dict(a), value::as_dict(b)) {
+    // Plain dicts carry a hash index: compare through it so equality of two
+    // large dicts is O(n), not one linear scan per key. `as_dict_data` is the
+    // same condition as `as_dict` (a borrowed slice from that payload).
+    if let (Some(xs), Some(ys)) = (value::as_dict_data(a), value::as_dict_data(b)) {
         return xs.len() == ys.len()
-            && xs.iter().all(|(key, val)| {
-                dict_find(ys, *key)
-                    .map(|pos| equals_depth(*val, ys[pos].1, depth + 1))
+            && xs.entries().iter().all(|(key, val)| {
+                ys.find(*key)
+                    .map(|pos| equals_depth(*val, ys.entries()[pos].1, depth + 1))
                     .unwrap_or(false)
             });
     }
@@ -2400,7 +3370,26 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
     if let Some(equal) = instance_equality(a, b) {
         return equal;
     }
+    // Bound methods have structural equality (receiver identity plus the
+    // underlying callable), so dict/set membership agrees with `==` and with
+    // the bound-method hash in [`key_hash`].
+    if let Some(equal) = crate::ops::bound_method_parts_equal(a, b) {
+        return equal;
+    }
     false
+}
+
+/// Whether an instance's class supplies its own `__eq__` instead of the
+/// generic `object.__eq__`.
+///
+/// Used by [`equals_depth`] to keep the exact numeric fast path from bypassing
+/// an overridden slot on a builtin subclass instance.
+fn instance_overrides_eq(v: i64) -> bool {
+    let Some(instance) = value::as_instance(v) else {
+        return false;
+    };
+    value::class_lookup_owner(instance.class, "__eq__")
+        .is_some_and(|owner| owner != value::object_class())
 }
 
 fn num_eq(a: Num, b: Num) -> bool {
@@ -2425,7 +3414,8 @@ fn int_float_eq(i: i64, f: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::encode_int;
+    use crate::exc::KEY_ERROR;
+    use crate::value::{encode_int, TRUE};
 
     fn int(n: i64) -> i64 {
         encode_int(n).expect("representable")
@@ -2548,6 +3538,39 @@ mod tests {
             value::to_string(exc::pending_value()),
             "cannot use 'list' as a dict key (unhashable type: 'list')"
         );
+    }
+
+    #[test]
+    fn dict_key_error_args_keep_the_key_object() {
+        exc::init();
+        let d = dict_new(0, std::ptr::null(), std::ptr::null());
+        // The message stays the key's repr, but `args[0]` is the key itself.
+        let key = tuple(&[int(1)]);
+        let start = crate::heap::root_values(&[key]);
+        assert_eq!(subscript(d, key), NONE);
+        assert_eq!(exc::pending_tag(), KEY_ERROR as i64);
+        let exception = exc::pending_value();
+        assert_eq!(value::to_string(exception), "(1,)");
+        let args = value::as_tuple(exc::exception_attr(exception, "args").expect("args"))
+            .expect("args tuple");
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0], key);
+        exc::clear();
+
+        // The same rule holds for `del d[key]`.
+        let keys = [string("a")];
+        let values = [int(1)];
+        let filled = dict_new(1, keys.as_ptr(), values.as_ptr());
+        assert_eq!(delete_subscript(filled, key), NONE);
+        assert_eq!(exc::pending_tag(), KEY_ERROR as i64);
+        let exception = exc::pending_value();
+        assert_eq!(value::to_string(exception), "(1,)");
+        let args = value::as_tuple(exc::exception_attr(exception, "args").expect("args"))
+            .expect("args tuple");
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0], key);
+        crate::heap::release_roots(start);
+        exc::clear();
     }
 
     #[test]
@@ -3070,6 +4093,75 @@ mod tests {
     }
 
     #[test]
+    fn set_from_keeps_first_occurrence_order_and_length() {
+        exc::init();
+        // Repeated elements keep the position of their first occurrence.
+        let repeated = list(&[int(4), int(2), int(4), int(7), int(2), int(4)]);
+        let from_list = set_from(repeated);
+        assert_eq!(
+            value::as_set(from_list),
+            Some(&[int(4), int(2), int(7)][..])
+        );
+
+        // A range yields every distinct element once, in range order.
+        let from_range = set_from(value::range_new(5, 12, 3));
+        assert_eq!(
+            value::as_set(from_range),
+            Some(&[int(5), int(8), int(11)][..])
+        );
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn set_constructor_handles_thousands_of_elements() {
+        exc::init();
+        // 5000 candidate items with repeats collapsing to 2000. The indexed
+        // builder keeps this near-linear (a linear scan per insert would not
+        // finish in a reasonable time).
+        let items: Vec<i64> = (0..5000i64).map(|i| int(i % 2000)).collect();
+        let built = set_new(items.len(), items.as_ptr());
+        let set_items = value::as_set(built).expect("set");
+        assert_eq!(set_items.len(), 2000);
+        assert_eq!(set_items[0], int(0));
+        assert_eq!(set_items[1], int(1));
+        assert_eq!(set_items[1999], int(1999));
+
+        // `set(range(5000))` keeps all 5000 distinct elements.
+        let from_range = set_from(value::range_new(0, 5000, 1));
+        assert_eq!(
+            value::as_set(from_range).map(|items| items.len()),
+            Some(5000)
+        );
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn set_constructor_collapses_equal_values_in_a_hash_bucket() {
+        exc::init();
+        // `1 == True` and `key_hash(1) == key_hash(True)`: the indexed builder
+        // must still consult `equals` inside the bucket.
+        let with_true = [int(1), value::bool_value(true)];
+        let built = set_new(with_true.len(), with_true.as_ptr());
+        assert_eq!(value::as_set(built), Some(&[int(1)][..]));
+
+        // `1 == 1.0` shares the numeric hash bucket as well.
+        let with_float = [int(1), value::float_new(1.0)];
+        let built = set_new(with_float.len(), with_float.as_ptr());
+        assert_eq!(value::as_set(built), Some(&[int(1)][..]));
+
+        // Distinct values that merely collide keep both elements.
+        let distinct = [
+            int(1),
+            int(2),
+            value::float_new(1.0),
+            value::bool_value(true),
+        ];
+        let built = set_new(distinct.len(), distinct.as_ptr());
+        assert_eq!(value::as_set(built), Some(&[int(1), int(2)][..]));
+        assert!(!exc::pending());
+    }
+
+    #[test]
     fn set_equality_is_order_insensitive() {
         exc::init();
         let a = set_from(list(&[int(1), int(2), int(3)]));
@@ -3083,6 +4175,55 @@ mod tests {
         let with_true = set_from(list(&[value::TRUE]));
         let with_one = set_from(list(&[int(1)]));
         assert!(equals(with_true, with_one));
+    }
+
+    #[test]
+    fn set_find_freezes_mutable_set_operands() {
+        exc::init();
+        // A set holding a frozenset member: a mutable set with the same
+        // elements is a valid lookup operand (`set(range(3)) in {frozenset(...)}`).
+        let frozen = value::frozenset_new(vec![int(1), int(2)]);
+        let start = crate::heap::root_values(&[frozen]);
+        let items = [frozen];
+        let probe = value::set_new(vec![int(2), int(1)]);
+        let start_probe = crate::heap::root_values(&[probe]);
+        assert_eq!(set_find(&items, probe), Some(0));
+        assert!(set_contains(&items, probe));
+
+        let missing = value::set_new(vec![int(3)]);
+        crate::heap::root_values(&[missing]);
+        assert_eq!(set_find(&items, missing), None);
+        assert!(!set_contains(&items, missing));
+        assert!(!exc::pending());
+        crate::heap::release_roots(start_probe);
+        crate::heap::release_roots(start);
+    }
+
+    #[test]
+    fn set_lookup_accepts_mutable_sets_but_rejects_other_unhashables() {
+        exc::init();
+        // A mutable set is only rejected by insertion/hashing; a membership
+        // lookup freezes it instead (`set() in {1}` is `False`).
+        let mutable = value::set_new(vec![int(1)]);
+        assert_eq!(set_lookup_error(mutable), None);
+        assert!(!exc::pending());
+
+        let bad = list(&[int(1)]);
+        assert_eq!(set_lookup_error(bad), Some(NONE));
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "cannot use 'list' as a set element (unhashable type: 'list')"
+        );
+        exc::clear();
+
+        let nested = tuple(&[list(&[int(2)])]);
+        assert_eq!(set_lookup_error(nested), Some(NONE));
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "cannot use 'tuple' as a set element (unhashable type: 'list')"
+        );
+        exc::clear();
     }
 
     #[test]
@@ -3417,6 +4558,60 @@ mod tests {
         assert_eq!(value::as_list(zero), Some(&[int(1)][..]));
     }
 
+    /// `del instance[1]` and `del instance[:42]` dispatch `__delitem__` with
+    /// the key CPython passes (an integer or a real `slice`).
+    #[test]
+    fn delete_dispatches_delitem_on_instances() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static DELETED_KEY: AtomicI64 = AtomicI64::new(0);
+        extern "C" fn capture_delitem(argv: *const i64) -> i64 {
+            // SAFETY: the binder passes `(self, key)` for a 2-arity method.
+            let key = unsafe { *argv.add(1) };
+            DELETED_KEY.store(key, Ordering::Relaxed);
+            NONE
+        }
+        let class = value::class_new(
+            "Deleter".to_string(),
+            NONE,
+            vec![(
+                "__delitem__".to_string(),
+                value::function_new(
+                    capture_delitem as *const () as usize,
+                    2,
+                    "__delitem__".to_string(),
+                ),
+            )],
+        );
+        let instance = value::instance_new(class);
+
+        assert_eq!(delete_subscript(instance, int(1)), NONE);
+        assert!(!exc::pending());
+        assert_eq!(
+            value::as_integer(DELETED_KEY.load(Ordering::Relaxed)),
+            Some(1)
+        );
+
+        assert_eq!(delete_slice(instance, NONE, int(42), NONE), NONE);
+        assert!(!exc::pending());
+        let key = DELETED_KEY.load(Ordering::Relaxed);
+        assert_eq!(
+            crate::builtins::slice_bounds(key),
+            Some((NONE, int(42), NONE))
+        );
+
+        // A class without `__delitem__` is named in the TypeError, exactly as
+        // CPython reports it.
+        let plain = value::instance_new(value::class_new("Plain".to_string(), NONE, Vec::new()));
+        assert_eq!(delete_slice(plain, NONE, NONE, NONE), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "'Plain' object does not support item deletion"
+        );
+    }
+
     /// A native scalar subclass instance hashes and compares as the wrapped
     /// builtin value, so it can key a dict next to the plain value.
     #[test]
@@ -3515,5 +4710,344 @@ mod tests {
         assert!(equals(tuple(&[int(2)]), tuple(&[complex_two])));
         assert!(!equals(list(&[int(3)]), list(&[complex_two])));
         assert!(!crate::exc::pending());
+    }
+
+    /// A heap `BigInt` — an `int` beyond the tagged range — is numeric on one
+    /// side of a comparison, but the other operand's `__eq__` still decides
+    /// the pairing. `int.__eq__` declines, so the reflected method runs, like
+    /// `Decimal(2**60) == 2**60` in `test_numeric_tower`. Before the fix the
+    /// BigInt-vs-float arms returned `false` without consulting the instance.
+    #[test]
+    fn user_class_eq_dispatches_against_heap_bigints() {
+        extern "C" fn eq_int_attribute(argv: *const i64) -> i64 {
+            // SAFETY: the method ABI passes the receiver and the other operand.
+            let (left, right) = unsafe { (*argv, *argv.add(1)) };
+            let Some(stored) = value::instance_attr(left, "value") else {
+                return value::NOT_IMPLEMENTED;
+            };
+            // Exact comparison, the way `Decimal.__eq__` handles an `int`;
+            // `to_bigint` covers tagged values and arbitrary-precision ones.
+            value::bool_value(
+                value::to_bigint(stored)
+                    .is_some_and(|number| value::to_bigint(right) == Some(number)),
+            )
+        }
+
+        crate::exc::init();
+        let eq = value::function_new(
+            eq_int_attribute as *const () as usize,
+            2,
+            "__eq__".to_string(),
+        );
+        let class = value::class_new("Big".to_string(), NONE, vec![("__eq__".to_string(), eq)]);
+        let holder_of = |big: i64| {
+            let holder = value::instance_new(class);
+            value::instance_setattr(holder, "value".to_string(), big);
+            holder
+        };
+
+        // 2**60 is one past the tagged-immediate range (`MAX_INT == 2**60 - 1`)
+        // and still fits `i64`; 2**70 is arbitrary precision.
+        for shift in [60usize, 70] {
+            let big = value::bigint_new(num_bigint::BigInt::from(1) << shift);
+            assert!(value::is_bigint(big));
+            let holder = holder_of(big);
+
+            // Both operand orders, direct and nested.
+            assert!(equals(big, holder));
+            assert!(equals(holder, big));
+            assert!(equals(tuple(&[big]), tuple(&[holder])));
+            assert!(equals(tuple(&[holder]), tuple(&[big])));
+            assert!(equals(list(&[big]), list(&[holder])));
+
+            // A different integer must not match through the same path.
+            let larger = value::bigint_new(num_bigint::BigInt::from(1) << (shift + 1));
+            assert!(!equals(larger, holder));
+            assert!(!equals(tuple(&[larger]), tuple(&[holder])));
+        }
+        assert!(!crate::exc::pending());
+    }
+
+    #[test]
+    fn range_equality_and_hash_follow_the_canonical_key() {
+        crate::exc::init();
+        // CPython's `range_equals`/`range_hash`: (length, start, step) with
+        // start ignored for an empty range and step ignored for one member.
+        let equal_pairs = [
+            (value::range_new(0, 0, 1), value::range_new(0, -1, 1)),
+            (value::range_new(1, 1, 3), value::range_new(0, 0, 1)),
+            (value::range_new(5, 6, 1), value::range_new(5, 7, 2)),
+            (value::range_new(0, 5, 2), value::range_new(0, 6, 2)),
+        ];
+        for (left, right) in equal_pairs {
+            assert!(equals(left, right));
+            assert!(equals(right, left));
+            assert_eq!(key_hash(left), key_hash(right));
+        }
+        assert!(!equals(
+            value::range_new(0, 4, 2),
+            value::range_new(0, 5, 2)
+        ));
+        assert!(!equals(
+            value::range_new(0, 2, 1),
+            value::range_new(0, 3, 1)
+        ));
+        // A range never equals another container type, even the same members.
+        assert!(!equals(
+            value::range_new(0, 2, 1),
+            value::tuple_new(vec![int(0), int(1)])
+        ));
+        assert!(!equals(
+            value::tuple_new(vec![int(0), int(1)]),
+            value::range_new(0, 2, 1)
+        ));
+        assert!(!crate::exc::pending());
+    }
+
+    #[test]
+    fn range_subscript_accepts_indices_beyond_i64() {
+        crate::exc::init();
+        // `range(-sys.maxsize, sys.maxsize)` has 2**64 - 2 members: index
+        // `2**63 + 1` is inside it but does not fit `i64`.
+        let range = value::range_new(-i64::MAX, i64::MAX, 1);
+        let index = value::bigint_new(num_bigint::BigInt::from((1u64 << 63) + 1));
+        let item = subscript(range, index);
+        assert_eq!(value::as_integer(item), Some(2));
+        assert!(!crate::exc::pending());
+
+        // Past either end raises `IndexError`, like CPython.
+        let too_far = value::bigint_new(num_bigint::BigInt::from(1u64 << 63) << 1usize);
+        let _ = subscript(range, too_far);
+        assert_eq!(crate::exc::pending_tag(), i64::from(INDEX_ERROR));
+        crate::exc::clear();
+        let too_negative = value::bigint_new(-(num_bigint::BigInt::from(1u64 << 63) << 1usize));
+        let _ = subscript(range, too_negative);
+        assert_eq!(crate::exc::pending_tag(), i64::from(INDEX_ERROR));
+        crate::exc::clear();
+
+        // A non-integer index keeps the range wording.
+        let _ = subscript(range, value::float_new(1.0));
+        assert_eq!(crate::exc::pending_tag(), i64::from(TYPE_ERROR));
+        crate::exc::clear();
+    }
+
+    #[test]
+    fn range_slice_clamps_huge_bounds() {
+        crate::exc::init();
+        let range = value::range_new(0, 10, 1);
+        let huge = value::bigint_new(num_bigint::BigInt::from(1) << 100usize);
+        // `range(10)[2**100:]` is `range(10, 10)`, not an `OverflowError`.
+        assert_eq!(
+            value::as_range(slice(range, huge, NONE, NONE)),
+            Some((10, 10, 1))
+        );
+        let negative = value::bigint_new(-(num_bigint::BigInt::from(1) << 100usize));
+        assert_eq!(
+            value::as_range(slice(range, NONE, negative, NONE)),
+            Some((0, 0, 1))
+        );
+        // A huge index selects like CPython's clamped start.
+        let index = value::bigint_new(num_bigint::BigInt::from((1u64 << 63) + 1));
+        assert_eq!(
+            value::as_range(slice(range, index, NONE, NONE)),
+            Some((10, 10, 1))
+        );
+        assert!(!crate::exc::pending());
+    }
+
+    #[test]
+    fn big_range_subscript_and_slices_are_exact() {
+        exc::init();
+        // A huge-length range starting at 0: the indices below are positions
+        // beyond `i64`, and each selected member equals its position.
+        let base = num_bigint::BigInt::from(1) << 100usize;
+        let stop = &base + num_bigint::BigInt::from(10);
+        let range = crate::builtins::range_new(int(0), value::bigint_new(stop.clone()), int(1));
+        assert!(!exc::pending());
+
+        // A big index selects the exact member.
+        let member = subscript(
+            range,
+            value::bigint_new(&base + num_bigint::BigInt::from(3)),
+        );
+        assert_eq!(
+            value::as_bigint(member),
+            Some(&(&base + num_bigint::BigInt::from(3)))
+        );
+        // Negative indices resolve against the exact length.
+        let last = subscript(range, int(-1));
+        assert_eq!(
+            value::as_bigint(last),
+            Some(&(&base + num_bigint::BigInt::from(9)))
+        );
+        // The end of the range is exclusive, like CPython.
+        exc::init();
+        let _ = subscript(range, value::bigint_new(stop.clone()));
+        assert_eq!(exc::pending_tag(), INDEX_ERROR as i64);
+        exc::clear();
+
+        // A slice re-bases onto the same progression with exact bounds.
+        let two = value::bigint_new(&base + num_bigint::BigInt::from(2));
+        let four = value::bigint_new(&base + num_bigint::BigInt::from(4));
+        let sliced = slice(range, two, four, NONE);
+        let bounds = value::range_bounds(sliced).expect("range payload");
+        assert_eq!(bounds.start(), &base + num_bigint::BigInt::from(2));
+        assert_eq!(bounds.stop(), &base + num_bigint::BigInt::from(4));
+        assert_eq!(bounds.step(), num_bigint::BigInt::from(1));
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn range_len_raises_when_the_length_exceeds_ssize_t() {
+        crate::exc::init();
+        // `range(-sys.maxsize, sys.maxsize)` has 2**64 - 2 members.
+        let overflowing = value::range_new(-i64::MAX, i64::MAX, 1);
+        let _ = crate::builtins::len(overflowing);
+        assert_eq!(
+            crate::exc::pending_tag(),
+            i64::from(crate::exc::OVERFLOW_ERROR)
+        );
+        crate::exc::clear();
+        // A length of exactly `sys.maxsize` still fits.
+        let fits = value::range_new(-i64::MAX, i64::MAX, 2);
+        assert_eq!(
+            value::as_integer(crate::builtins::len(fits)),
+            Some(i64::MAX)
+        );
+        assert!(!crate::exc::pending());
+    }
+
+    /// A `complex` value hashes numerically, not through the cached class's
+    /// implicit `__hash__ = None` (test_richcmp's `d[1+0j]`), and a real
+    /// complex value shares the int/float bucket with its real part.
+    #[test]
+    fn complex_keys_hash_numerically_and_match_real_numeric_keys() {
+        exc::init();
+        let real = crate::builtins::build_complex(3.0, 0.0);
+        assert_eq!(key_hash(real), key_hash(int(3)));
+        assert_eq!(key_hash(real), key_hash(value::float_new(3.0)));
+        let one_real = crate::builtins::build_complex(1.0, 0.0);
+        assert_eq!(key_hash(one_real), key_hash(TRUE));
+
+        // A nonzero imaginary part lives in the complex domain, and two equal
+        // complex values share a bucket.
+        let complex = crate::builtins::build_complex(1.0, 2.0);
+        let same = crate::builtins::build_complex(1.0, 2.0);
+        assert_eq!(key_hash(complex), key_hash(same));
+        assert_ne!(key_hash(complex), key_hash(int(1)));
+
+        // Dict lookup through `equals` must find the numeric key and never
+        // raise `TypeError: unhashable type: 'complex'`.
+        let dict = value::dict_new(vec![(int(1), string("one"))]);
+        let pairs = value::as_dict(dict).expect("dict pairs");
+        assert_eq!(
+            dict_find(pairs, crate::builtins::build_complex(1.0, 0.0)),
+            Some(0)
+        );
+        assert!(!exc::pending());
+        assert!(set_contains(&[real], int(3)));
+        assert!(!exc::pending());
+    }
+
+    /// A dict view's set operation returns a mutable `set`; a `frozenset`
+    /// result needs both operands to be frozensets (test_dictviews'
+    /// `frozenset(d) & d.keys()`).
+    #[test]
+    fn dict_view_set_operations_return_sets() {
+        exc::init();
+        let dict = value::dict_new(vec![(string("d"), int(4))]);
+        let view = value::dict_view_new(dict, value::DictViewKind::Keys);
+        let items = value::frozenset_from_set(value::set_new(vec![string("d"), string("e")]));
+        let result = set_operation(SetOp::And, view, items).expect("set-like");
+        assert!(
+            !value::is_frozen_set(result),
+            "view & frozenset must be a set"
+        );
+        let elements = value::as_set(result).expect("set payload");
+        assert_eq!(elements.len(), 1);
+        assert!(equals(elements[0], string("d")), "{elements:?}");
+
+        // `d.keys() - {'b'}` (test_dictviews): the subtraction yields a
+        // mutable set holding the remaining key, not a frozenset.
+        let result = set_operation(SetOp::Sub, view, items).expect("set-like");
+        assert!(
+            !value::is_frozen_set(result),
+            "view - frozenset must be a set"
+        );
+        let elements = value::as_set(result).expect("set payload");
+        assert!(elements.is_empty(), "{elements:?}");
+
+        let result = set_operation(SetOp::And, items, view).expect("set-like");
+        assert!(
+            !value::is_frozen_set(result),
+            "frozenset & view must be a set"
+        );
+        let elements = value::as_set(result).expect("set payload");
+        assert_eq!(elements.len(), 1);
+        assert!(equals(elements[0], string("d")), "{elements:?}");
+
+        // Two frozensets keep the frozen result type.
+        let frozen = value::frozenset_from_set(value::set_new(vec![string("d")]));
+        let both = set_operation(SetOp::Or, items, frozen).expect("set-like");
+        assert!(value::is_frozen_set(both));
+    }
+
+    /// Equal bound methods hash into one bucket even though every attribute
+    /// access allocates a fresh value (test_class `testHashComparisonOfMethods`).
+    #[test]
+    fn bound_method_keys_hash_by_receiver_and_function() {
+        exc::init();
+        let method = value::function_new(0, 1, "f".to_string());
+        let other = value::function_new(0, 1, "g".to_string());
+        let class = value::class_new(
+            "A".to_string(),
+            NONE,
+            vec![("f".to_string(), method), ("g".to_string(), other)],
+        );
+        let receiver = value::instance_new(class);
+        let first = value::bound_method_new(receiver, "f".to_string());
+        let second = value::bound_method_new(receiver, "f".to_string());
+        assert_ne!(first, second);
+        assert_eq!(key_hash(first), key_hash(second));
+        assert!(equals(first, second));
+
+        // Different method names and different receivers stay in different
+        // buckets, so a lookup never compares unrelated methods.
+        assert_ne!(
+            key_hash(first),
+            key_hash(value::bound_method_new(receiver, "g".to_string()))
+        );
+        assert_ne!(
+            key_hash(first),
+            key_hash(value::bound_method_new(
+                value::instance_new(class),
+                "f".to_string()
+            ))
+        );
+    }
+
+    /// An `int` subclass with its own `__eq__` decides membership: the exact
+    /// numeric fast path must not bypass the overridden slot
+    /// (test_range's `test_types`).
+    #[test]
+    fn int_subclass_eq_override_decides_container_equality() {
+        exc::init();
+        extern "C" fn always_true(_argv: *const i64) -> i64 {
+            TRUE
+        }
+        let eq = value::function_new(always_true as *const () as usize, 2, "__eq__".to_string());
+        let class = value::class_new_multi(
+            "C3".to_string(),
+            vec![value::native_class("int")],
+            NONE,
+            vec![("__eq__".to_string(), eq, hydro_ir::MethodKind::Normal)],
+            Vec::new(),
+        );
+        let instance = value::instance_new(class);
+        value::instance_set_scalar_payload(instance, int(11));
+        assert!(equals(instance, int(3)));
+        assert!(equals(int(3), instance));
+        assert!(equals(list(&[instance]), list(&[int(99)])));
+        assert!(!exc::pending());
     }
 }

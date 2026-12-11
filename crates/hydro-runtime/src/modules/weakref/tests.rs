@@ -319,10 +319,54 @@ fn dead_reference_hash_and_equality() {
     assert_eq!(reference_eq(&[first, first], false), TRUE);
     assert_eq!(reference_eq(&[first, second], false), FALSE);
     assert_eq!(reference_call(&[first]), NONE);
-    // Hashing a dead reference raises TypeError.
+    // A reference that was never hashed while its target was alive cannot be
+    // hashed once the target is gone (CPython raises TypeError).
     assert_eq!(reference_hash(&[first]), NONE);
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     exc::clear();
+}
+
+#[test]
+fn hash_is_cached_when_the_target_dies() {
+    let _guard = weak_guard();
+    exc::init();
+    let target = target_instance("C");
+    let hashed = new_reference(target);
+    // `never_hashed` is deliberately not hashed while the target is alive.
+    let never_hashed = new_reference(target);
+    let alive = reference_hash(&[hashed]);
+    assert!(!exc::pending());
+
+    crate::heap::weakref_test_kill(hashed);
+    crate::heap::weakref_test_kill(never_hashed);
+
+    // The cached hash survives the target's death and is not recomputed.
+    assert_eq!(reference_hash(&[hashed]), alive);
+    assert!(!exc::pending());
+    // A reference never hashed while alive still raises.
+    assert_eq!(reference_hash(&[never_hashed]), NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    exc::clear();
+}
+
+#[test]
+fn dead_reference_key_can_be_deleted_from_a_mapping() {
+    let _guard = weak_guard();
+    exc::init();
+    // `WeakKeyDictionary.__setitem__` stores `ref(key, self._remove)` as a
+    // dict key; its `_remove` callback receives the dead reference and does
+    // `del self.data[ref]`. That deletion needs the reference's cached hash,
+    // exactly like this dict round trip.
+    let target = target_instance("C");
+    let reference = new_reference(target);
+    let mapping = value::dict_new(vec![(reference, TRUE)]);
+    crate::heap::weakref_test_kill(reference);
+
+    let mut pairs = value::dict_pairs_mut(mapping).expect("mapping");
+    let removed = pairs.remove(reference);
+    assert!(removed.is_some());
+    assert!(!exc::pending());
+    assert_eq!(value::as_dict(mapping).map(|pairs| pairs.len()), Some(0));
 }
 
 #[test]

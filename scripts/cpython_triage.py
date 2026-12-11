@@ -110,6 +110,9 @@ DEFAULT_RELEVANT = ROOT / "tests" / "orch" / "relevant.json"
 
 DEFAULT_WORKERS = 2
 MAX_WORKERS = 2
+# Cache schema tag: bumped when the oracle invocation itself changes so stale
+# script-mode results are not reused for the module-mode fallback.
+ORACLE_RUNNER = "module-fallback-v1"
 DEFAULT_TIMEOUT = 60.0
 KILL_AFTER = 2.0
 MEM_POLL_SECONDS = 0.25
@@ -267,6 +270,14 @@ def run_in_group(
         )
         return result
 
+    # A hard address-space cap protects the host from an unbounded Hydro
+    # allocation (a `range` bug once reached 46 GB RSS). It is applied per
+    # child through `prlimit`, not as a preexec_fn, because this harness runs
+    # children from a thread pool and preexec_fn is not thread-safe.
+    cap = os.environ.get("HYDRO_TRIAGE_MEMORY_LIMIT", "8000000000")
+    prlimit = shutil.which("prlimit")
+    if prlimit is not None:
+        cmd = [prlimit, f"--as={cap}", "--", *cmd]
     with stdout_path.open("wb") as out_handle, stderr_path.open("wb") as err_handle:
         try:
             proc = subprocess.Popen(
@@ -405,6 +416,24 @@ def ran_zero_tests(paths: tuple[Path, ...]) -> bool:
     return False
 
 
+def retry_oracle_as_module(run: dict) -> bool:
+    """Whether a script-mode oracle failure is worth retrying as a module.
+
+    CPython's own runner imports the test as ``test.test_<name>`` (so
+    ``__module__`` is the package path), whereas running the file directly makes
+    it ``__main__``.  A few tests assert the module-qualified name (for example
+    ``test_descr``'s ``__slots__`` message) and therefore fail spuriously in
+    script mode.  A passing script run is authoritative; only a failing,
+    otherwise-complete run is retried through ``-m unittest``.
+    """
+    if run.get("timed_out") or run.get("mem_killed") or run.get("skipped"):
+        return False
+    if run.get("error"):
+        return False
+    exit_code = run.get("exit")
+    return isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
+
+
 def describe_failure(
     status: str,
     *,
@@ -476,6 +505,7 @@ def write_log(
     source: Path,
     cpython: Path,
     tea: Path,
+    cpython_cmd: list[str],
     cpython_run: dict,
     hydro_run: dict,
     cpython_stdout: Path,
@@ -506,7 +536,7 @@ def write_log(
             for label, cmd, cwd, run, stdout, stderr in (
                 (
                     "CPython oracle",
-                    [str(cpython), str(test_path)],
+                    cpython_cmd,
                     source / "Lib",
                     cpython_run,
                     cpython_stdout,
@@ -650,14 +680,19 @@ def evaluate_test(
             except OSError as exc:
                 log(f"warning: cannot hash {path} for the oracle cache: {exc}")
             else:
-                key = triage_cache.cache_key(oracle_version, path.name, digest)
+                key = triage_cache.cache_key(
+                    f"{oracle_version}|{ORACLE_RUNNER}", path.name, digest
+                )
                 cached = oracle_cache.get(key)
+        cpython_cmd = [str(cpython), str(path)]
+        oracle_stdout = cpython_stdout
+        oracle_stderr = cpython_stderr
         if cached is not None:
             cpython_run = cached_oracle_run(cached, cpython_stderr)
             log(f"oracle cache: {path.name} hit ({cached.get('duration_ms')} ms)")
         else:
             cpython_run = run_in_group(
-                [str(cpython), str(path)],
+                cpython_cmd,
                 cwd=lib_dir,
                 env=cpython_env,
                 timeout=timeout,
@@ -665,6 +700,32 @@ def evaluate_test(
                 stdout_path=cpython_stdout,
                 stderr_path=cpython_stderr,
             )
+            if retry_oracle_as_module(cpython_run):
+                # CPython imports tests as ``test.test_<name>``; a script-mode
+                # failure can be a ``__module__`` artifact, so retry through the
+                # proper module runner before trusting the failure.
+                module_stdout = workdir / "cpython_module.stdout"
+                module_stderr = workdir / "cpython_module.stderr"
+                module_cmd = [str(cpython), "-m", "unittest", f"test.{path.stem}"]
+                module_run = run_in_group(
+                    module_cmd,
+                    cwd=lib_dir,
+                    env=cpython_env,
+                    timeout=timeout,
+                    min_avail_mb=min_avail_mb,
+                    stdout_path=module_stdout,
+                    stderr_path=module_stderr,
+                )
+                if not (
+                    module_run.get("timed_out")
+                    or module_run.get("mem_killed")
+                    or module_run.get("error")
+                    or module_run.get("skipped")
+                ):
+                    cpython_run = module_run
+                    cpython_cmd = module_cmd
+                    oracle_stdout = module_stdout
+                    oracle_stderr = module_stderr
             if (
                 oracle_cache is not None
                 and key is not None
@@ -672,7 +733,7 @@ def evaluate_test(
             ):
                 # A passing oracle has no first error; only failures cache text.
                 oracle_error = (
-                    first_error_from_files(cpython_stderr, cpython_stdout)
+                    first_error_from_files(oracle_stderr, oracle_stdout)
                     if cpython_run.get("exit") != 0
                     else None
                 )
@@ -709,8 +770,8 @@ def evaluate_test(
             min_avail_mb=min_avail_mb,
             cpython_run=cpython_run,
             hydro_run=hydro_run,
-            cpython_stderr=cpython_stderr,
-            cpython_stdout=cpython_stdout,
+            cpython_stderr=oracle_stderr,
+            cpython_stdout=oracle_stdout,
             hydro_stderr=hydro_stderr,
             hydro_stdout=hydro_stdout,
         )
@@ -720,10 +781,11 @@ def evaluate_test(
             source=source,
             cpython=cpython,
             tea=tea,
+            cpython_cmd=cpython_cmd,
             cpython_run=cpython_run,
             hydro_run=hydro_run,
-            cpython_stdout=cpython_stdout,
-            cpython_stderr=cpython_stderr,
+            cpython_stdout=oracle_stdout,
+            cpython_stderr=oracle_stderr,
             hydro_stdout=hydro_stdout,
             hydro_stderr=hydro_stderr,
             status=status,
@@ -961,6 +1023,7 @@ def env_for_runs(source: Path) -> tuple[dict[str, str], dict[str, str]]:
     # The helper root supplies only the source tree's ``test.test_<x>`` helper
     # modules; ``test.support``/``test.libregrtest`` come from the vendored
     # tree.
+<<<<<<< HEAD
     helper = compat.test_helper_root(source)
     # CPython's ``test.test_tools`` derives the source root by walking up from
     # its ``__file__`` (``test/test_tools/__init__.py`` -> ``test`` -> ``Lib``
@@ -975,6 +1038,14 @@ def env_for_runs(source: Path) -> tuple[dict[str, str], dict[str, str]]:
         if tools.is_dir():
             os.symlink(tools, helper / "Tools")
     hydro_env["PYTHONPATH"] = str(lib_view)
+=======
+    hydro_env["PYTHONPATH"] = str(compat.test_helper_root(source))
+    # Official CPython tests assert that statically-known-invalid operations
+    # (`None in 'abc'`, `range()`, `'a' < 1`) raise their runtime TypeError.
+    # Compile them to the dynamic operation instead of failing the build;
+    # syntax/unsupported-construct diagnostics stay fatal.
+    hydro_env["HYDRO_COMPAT_RUNTIME_ERRORS"] = "1"
+>>>>>>> main
     return cpython_env, hydro_env
 
 

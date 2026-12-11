@@ -590,10 +590,17 @@ pub(crate) fn test_case() -> i64 {
         ("assertRaisesRegex", "TestCase.assertRaisesRegex", 3),
         ("assertHasAttr", "TestCase.assertHasAttr", 3),
         ("assertNotHasAttr", "TestCase.assertNotHasAttr", 3),
+<<<<<<< HEAD
         // Assertions owned by `unittest_assertions`. They are declared in the
         // class method table (not installed as class attributes) so instance
         // calls bind `self` exactly like the assertions above; the dispatch
         // name is the same qualified spelling that module resolves.
+=======
+        // Assertions implemented by `unittest_assertions`. They are class
+        // *methods* (not plain attributes) so instance access binds the
+        // receiver, exactly like the assertions above; `install` attaches
+        // their signatures and full-argv entries.
+>>>>>>> main
         ("assertIsSubclass", "TestCase.assertIsSubclass", 3),
         ("assertNotIsSubclass", "TestCase.assertNotIsSubclass", 3),
         ("assertWarns", "TestCase.assertWarns", 2),
@@ -604,10 +611,14 @@ pub(crate) fn test_case() -> i64 {
         ("assertNotStartsWith", "TestCase.assertNotStartsWith", 3),
         ("assertEndsWith", "TestCase.assertEndsWith", 3),
         ("assertNotEndsWith", "TestCase.assertNotEndsWith", 3),
+<<<<<<< HEAD
         // CPython's private `_assertNotWarns` helper (`assertNotWarns` is not
         // public). Its signature and full-argv entry are attached by
         // `unittest_assertions::install`.
         ("_assertNotWarns", "TestCase.assertWarns", 2),
+=======
+        ("_assertNotWarns", "TestCase._assertNotWarns", 2),
+>>>>>>> main
         ("fail", "TestCase.fail", 1),
     ];
     let class = cached_class(TEST_CASE_KEY, "TestCase", NONE, METHODS);
@@ -1888,6 +1899,9 @@ fn test_case_run(args: &[i64]) -> i64 {
         .and_then(value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| "runTest".to_string());
+    if std::env::var_os("HYDRO_UNITTEST_TRACE").is_some() {
+        eprintln!("RUN {}::{}", class_name(class), name);
+    }
     // CPython resolves the test method with `getattr` after `startTest`, and a
     // missing method propagates (only `stopTest`/`stopTestRun` run).
     let method = method_function(class, &name);
@@ -3136,7 +3150,7 @@ fn assert_is(args: &[i64], expected: bool) -> i64 {
     let (Some(&first), Some(&second)) = (args.get(1), args.get(2)) else {
         return missing_arguments("assertIs");
     };
-    if (first == second) == expected {
+    if crate::core::ops::identical(first, second) == expected {
         return NONE;
     }
     raise_assertion(assertion_message(
@@ -5617,7 +5631,7 @@ pub(crate) fn util_call(function: &str, args: &[i64]) -> i64 {
         "sorted_list_difference" => sorted_list_difference(args),
         "unorderable_list_difference" => unorderable_list_difference(args),
         "_count_diff_all_purpose" => count_diff_all_purpose(args),
-        "_count_diff_hashable" => count_diff_all_purpose(args),
+        "_count_diff_hashable" => count_diff_hashable(args),
         "three_way_cmp" => three_way_cmp(args),
         "_common_shorten_repr" => common_shorten_repr(args),
         _ => {
@@ -5645,8 +5659,41 @@ fn count_diff_all_purpose(args: &[i64]) -> i64 {
     let Some(expected) = collect_items(expected) else {
         return NONE;
     };
-    let mut actual: Vec<Option<i64>> = actual.into_iter().map(Some).collect();
-    let mut expected: Vec<Option<i64>> = expected.into_iter().map(Some).collect();
+    count_diff_lists(&actual, &expected)
+}
+
+/// `unittest.util._count_diff_hashable`: the hashable-counter variant of
+/// [`count_diff_all_purpose`].
+///
+/// CPython counts the elements with a `Counter`; for hashable values that
+/// produces the same `(count_actual, count_expected, element)` triples in the
+/// same first-occurrence order as the all-purpose scan, so the shared counter
+/// is reused. The one difference is that unhashable elements are rejected
+/// with the `TypeError` the dictionary lookup would raise.
+fn count_diff_hashable(args: &[i64]) -> i64 {
+    let (Some(&actual), Some(&expected)) = (args.first(), args.get(1)) else {
+        return missing_arguments("_count_diff_hashable");
+    };
+    let Some(actual) = collect_items(actual) else {
+        return NONE;
+    };
+    let Some(expected) = collect_items(expected) else {
+        return NONE;
+    };
+    for &item in actual.iter().chain(expected.iter()) {
+        if let Some(name) = container::unhashable_name(item) {
+            return exc::raise_with_message(TYPE_ERROR, &container::unhashable_message(name));
+        }
+    }
+    count_diff_lists(&actual, &expected)
+}
+
+/// The shared occurrence counter: CPython's `_count_diff_all_purpose`
+/// algorithm, which works by equality and therefore also serves the hashable
+/// variant (and unorderable elements).
+fn count_diff_lists(actual: &[i64], expected: &[i64]) -> i64 {
+    let mut actual: Vec<Option<i64>> = actual.iter().copied().map(Some).collect();
+    let mut expected: Vec<Option<i64>> = expected.iter().copied().map(Some).collect();
     let mut differences: Vec<i64> = Vec::new();
     let mut index = 0usize;
     while index < actual.len() {
@@ -5677,11 +5724,25 @@ fn count_diff_all_purpose(args: &[i64]) -> i64 {
         }
         index += 1;
     }
-    for slot in expected {
-        let Some(item) = slot else {
+    let mut index = 0usize;
+    while index < expected.len() {
+        let Some(item) = expected[index] else {
+            index += 1;
             continue;
         };
-        differences.push(value::tuple_new(vec![encode_int(0), encode_int(1), item]));
+        let mut expected_count = 0i64;
+        for slot in expected.iter_mut().skip(index) {
+            if slot.is_some_and(|candidate| container::equals(candidate, item)) {
+                expected_count += 1;
+                *slot = None;
+            }
+        }
+        differences.push(value::tuple_new(vec![
+            encode_int(0),
+            encode_int(expected_count),
+            item,
+        ]));
+        index += 1;
     }
     value::list_new(differences)
 }
@@ -6475,8 +6536,20 @@ fn run_main(module: &str) -> i64 {
     NONE
 }
 
-fn print_failures(result: i64) {
-    for list in ["failures", "errors"] {
+/// CPython's `TextTestResult.printErrors` blocks for `errors`, `failures`
+/// and unexpected successes, rendered for the `unittest.main()` bootstrap.
+///
+/// `run_main` collects into a plain `TestResult` (whose own `printErrors` is
+/// a no-op), so the blocks are built here.  The recorded failure text is
+/// written verbatim: it can span many lines, and collapsing it (as the old
+/// last-line summary did) discarded the `AssertionError` message, notably
+/// doctest's `Expected:`/`Got:` diff.
+fn failure_report(result: i64) -> String {
+    let separator1 = failure_separator(result, "separator1", '=');
+    let separator2 = failure_separator(result, "separator2", '-');
+    let mut report = String::new();
+    // CPython prints the `ERROR` list before the `FAIL` list.
+    for (list, flavour) in [("errors", "ERROR"), ("failures", "FAIL")] {
         let Some(items) = value::instance_attr(result, list).and_then(value::as_list) else {
             continue;
         };
@@ -6486,13 +6559,77 @@ fn print_failures(result: i64) {
             };
             let test = pair.first().copied().unwrap_or(NONE);
             let text = pair.get(1).copied().and_then(value::as_str).unwrap_or("");
-            let last = text
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("");
-            eprintln!("FAILED {}: {last}", value::repr(test));
+            push_failure_block(
+                &mut report,
+                &separator1,
+                &separator2,
+                flavour,
+                &test_description(result, test),
+                text,
+            );
         }
+    }
+    let unexpected =
+        value::instance_attr(result, "unexpectedSuccesses").and_then(value::as_list);
+    if let Some(items) = unexpected {
+        for &test in items {
+            report.push_str(&separator1);
+            report.push('\n');
+            report.push_str("UNEXPECTED SUCCESS: ");
+            report.push_str(&test_description(result, test));
+            report.push('\n');
+        }
+    }
+    report
+}
+
+/// One `TextTestResult.printErrorList` block: both separators, the flavour
+/// line and the full stored failure text.
+fn push_failure_block(
+    report: &mut String,
+    separator1: &str,
+    separator2: &str,
+    flavour: &str,
+    description: &str,
+    text: &str,
+) {
+    report.push_str(separator1);
+    report.push('\n');
+    report.push_str(flavour);
+    report.push_str(": ");
+    report.push_str(description);
+    report.push('\n');
+    report.push_str(separator2);
+    report.push('\n');
+    report.push_str(text);
+    report.push('\n');
+}
+
+/// `TextTestResult.separator1`/`separator2` for the result being reported.
+/// `run_main`'s plain `TestResult` has neither, so use TextTestResult's
+/// values (`=`/`-` times 70).
+fn failure_separator(result: i64, name: &str, fill: char) -> String {
+    object_attribute(result, name)
+        .filter(|value| *value != NONE)
+        .map(value::to_string)
+        .unwrap_or_else(|| fill.to_string().repeat(70))
+}
+
+/// `TextTestResult.getDescription`: `str(test)` plus its short description
+/// on the next line when the result collects descriptions and the test has
+/// one.  Tests without `shortDescription` fall back to `str(test)`.
+fn test_description(result: i64, test: i64) -> String {
+    if has_method(test, "shortDescription") {
+        value::to_string(text_test_result_method("getDescription", &[result, test]))
+    } else {
+        value::to_string(test)
+    }
+}
+
+fn print_failures(result: i64) {
+    let report = failure_report(result);
+    if !report.is_empty() {
+        eprint!("{report}");
     }
 }
 
@@ -7200,6 +7337,27 @@ fn getattr_module(module: &str, name: &str) -> Option<i64> {
         "unittest.util" => match name {
             "_ErrorHolder" => error_holder_class(),
             "TestList" => test_list_class(),
+            // CPython's `unittest.case` imports the helper functions by name;
+            // each binds a native function value whose call dispatches back
+            // to `util_call` through the supplemental spec table.
+            "strclass" => value::native_function_new("unittest.util", "strclass", 1),
+            "safe_repr" => value::native_function_new("unittest.util", "safe_repr", 2),
+            "sorted_list_difference" => {
+                value::native_function_new("unittest.util", "sorted_list_difference", 2)
+            }
+            "unorderable_list_difference" => {
+                value::native_function_new("unittest.util", "unorderable_list_difference", 2)
+            }
+            "_count_diff_all_purpose" => {
+                value::native_function_new("unittest.util", "_count_diff_all_purpose", 2)
+            }
+            "_count_diff_hashable" => {
+                value::native_function_new("unittest.util", "_count_diff_hashable", 2)
+            }
+            "three_way_cmp" => value::native_function_new("unittest.util", "three_way_cmp", 2),
+            "_common_shorten_repr" => {
+                value::native_function_new("unittest.util", "_common_shorten_repr", usize::MAX)
+            }
             _ => return None,
         },
         _ => return None,

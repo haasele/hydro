@@ -354,9 +354,15 @@ fn collections_abc_classes_and_inheritance_checks() {
     assert_true(module("builtins", "issubclass", &[my_map, mapping]));
     assert_false(module("builtins", "issubclass", &[my_map, sequence]));
 
+<<<<<<< HEAD
     // `_collections_abc` registers the builtin containers on import, so a
     // dict is already a `Mapping`; the runtime still does not infer structure
     // from `keys`/`__getitem__` (an unrelated list stays out).
+=======
+    // Materialising `Mapping` records CPython's native virtual-subclass
+    // edges (`Mapping.register(dict)`), so a dict is a Mapping while a list
+    // is not; the runtime never infers structure from `keys`/`__getitem__`.
+>>>>>>> main
     let dict = empty_dict();
     assert_true(module("builtins", "isinstance", &[dict, mapping]));
     assert_false(module(
@@ -367,14 +373,24 @@ fn collections_abc_classes_and_inheritance_checks() {
 
     // `Mapping.register(dict)` records a real virtual-subclass edge for the
     // native `dict` spelling, exactly like CPython's `_collections_abc`.
+<<<<<<< HEAD
     // Re-registering an existing edge is idempotent; the baseline token
     // already includes the edges installed on import.
     let base_token = module("abc", "get_cache_token", &[]);
+=======
+    // Materialising `Mapping` already installed that edge, so the explicit
+    // registration is idempotent and the ABC cache token does not move.
+    let token = hydro_to_int(module("abc", "get_cache_token", &[])) >> 3;
+>>>>>>> main
     let dict_builtin = hydro_builtin_function(b"dict".as_ptr(), 4);
     let args = [dict_builtin];
     let result = hydro_method(mapping, b"register".as_ptr(), 8, 1, args.as_ptr());
     assert_same(result, dict_builtin);
+<<<<<<< HEAD
     assert_same(module("abc", "get_cache_token", &[]), base_token);
+=======
+    assert_int(module("abc", "get_cache_token", &[]), token);
+>>>>>>> main
     assert_true(module("builtins", "isinstance", &[dict, mapping]));
     // An unregistered value still does not match.
     assert_false(module(
@@ -384,7 +400,9 @@ fn collections_abc_classes_and_inheritance_checks() {
     ));
 
     // A user class registered the same way answers `issubclass`/`isinstance`,
-    // and a real subclass inherits the edge.
+    // and a real subclass inherits the edge. The new edge moves the ABC
+    // cache token exactly once.
+    let token = hydro_to_int(module("abc", "get_cache_token", &[])) >> 3;
     let virtual_cls = class("Virtual", hydro_none());
     let derived = class("VirtualDerived", virtual_cls);
     let args = [virtual_cls];
@@ -400,6 +418,7 @@ fn collections_abc_classes_and_inheritance_checks() {
         hydro_method(mapping, b"register".as_ptr(), 8, 1, args.as_ptr()),
         virtual_cls,
     );
+    assert_int(module("abc", "get_cache_token", &[]), token + 1);
     assert_true(module("builtins", "issubclass", &[virtual_cls, mapping]));
     assert_true(module("builtins", "issubclass", &[derived, mapping]));
     assert_true(module(
@@ -493,13 +512,12 @@ fn buffer_is_a_real_abc_with_a_structural_hook() {
         args.as_ptr(),
     ));
     let args = [plain];
-    assert_false(hydro_method(
-        buffer,
-        b"__subclasshook__".as_ptr(),
-        16,
-        1,
-        args.as_ptr(),
-    ));
+    let hook_answer = hydro_method(buffer, b"__subclasshook__".as_ptr(), 16, 1, args.as_ptr());
+    assert_no_error();
+    // CPython's `_check_methods` answers NotImplemented when the candidate
+    // lacks every required method; the builtin isinstance/issubclass paths
+    // then fall through to False.
+    assert_str(hydro_to_repr(hook_answer), "NotImplemented");
 
     // `Buffer` is an `ABCMeta` class: `register` records a real edge, and
     // `__abstractmethods__` reports the abstract `__buffer__` hook.

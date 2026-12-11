@@ -1,12 +1,13 @@
 //! Python-compatible value formatting.
 //!
-//! Three entry points share one implementation of Python's format
+//! Four entry points share one implementation of Python's format
 //! mini-language:
 //!
 //! - [`format_value`] renders one interpolation field (used by f-strings
 //!   through `hydro_format_value`),
 //! - [`call_format`] implements `str.format`,
-//! - [`percent_format`] implements `%` formatting for `str % args`.
+//! - [`percent_format`] implements `%` formatting for `str % args`,
+//! - [`bytes_percent_format`] implements `%` formatting for `bytes % args`.
 //!
 //! The mini-language parser is deliberately small but CPython-compatible for
 //! the common cases: `[[fill]align][sign][#][0][width][,][.precision][type]`
@@ -829,7 +830,12 @@ fn percent_mapping(rhs: i64) -> Option<i64> {
 
 /// One `%(key)` lookup: `mapping[key]` with Python's own error reporting.
 fn percent_lookup(mapping: i64, key: &str) -> Result<i64, FormatError> {
-    let key_value = value::str_alloc(key.to_string());
+    percent_lookup_value(mapping, value::str_alloc(key.to_string()))
+}
+
+/// One `%(key)` lookup with an already built key (a `str` for `str`
+/// templates, `bytes` for `bytes` templates).
+fn percent_lookup_value(mapping: i64, key_value: i64) -> Result<i64, FormatError> {
     // `subscript` may run user code; keep the mapping and the temporary key
     // reachable across any collection it triggers.
     let before = crate::exc::pending_value();
@@ -840,6 +846,269 @@ fn percent_lookup(mapping: i64, key: &str) -> Result<i64, FormatError> {
         return Err(error);
     }
     Ok(item)
+}
+
+/// `b"template" % rhs`: CPython's printf-style formatting over bytes.
+///
+/// The template and the result are bytes. `%b` (and its `%s` alias) insert a
+/// bytes-like object, `%a` inserts the ASCII `repr` encoded as UTF-8, `%c`
+/// inserts one byte from an int in `range(256)` or a one-byte bytes-like
+/// object, and the numeric conversions match [`percent_format`]. Width and
+/// precision are byte counts; a `*` consumes an argument like CPython.
+pub(crate) fn bytes_percent_format(template: &[u8], rhs: i64) -> Result<Vec<u8>, FormatError> {
+    // The operand model matches the `str` path: a tuple supplies positional
+    // arguments, every other operand is a single argument, and a mapping
+    // answers `%(key)` lookups.
+    let positional = value::as_tuple(rhs);
+    let args: Vec<i64> = match positional {
+        Some(items) => items.to_vec(),
+        None => vec![rhs],
+    };
+    let tuple_len = positional.map(|items| items.len() as isize);
+    let arglen = tuple_len.unwrap_or(-1);
+    let mut argidx: isize = if tuple_len.is_some() { 0 } else { -2 };
+    // CPython's bytes formatting does not treat bytes-like operands as
+    // mappings, even though they expose an item protocol elsewhere.
+    let mapping = if value::as_bytes(rhs).is_some() {
+        None
+    } else {
+        percent_mapping(rhs)
+    };
+
+    let mut out = Vec::with_capacity(template.len() + 16);
+    let mut i = 0;
+
+    while i < template.len() {
+        if template[i] != b'%' {
+            out.push(template[i]);
+            i += 1;
+            continue;
+        }
+        if template.get(i + 1) == Some(&b'%') {
+            out.push(b'%');
+            i += 2;
+            continue;
+        }
+        i += 1;
+
+        // `%(key)` takes the conversion's value from the mapping; keys are
+        // bytes for a bytes template.
+        let mut named: Option<i64> = None;
+        if template.get(i) == Some(&b'(') {
+            let Some(mapping) = mapping else {
+                return Err(FormatError::type_error("format requires a mapping"));
+            };
+            i += 1;
+            let key_start = i;
+            let mut depth = 1usize;
+            while i < template.len() {
+                match template[i] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if i >= template.len() {
+                return Err(FormatError::value_error("incomplete format key"));
+            }
+            let key = value::bytes_from_slice(&template[key_start..i]);
+            i += 1; // the closing ')'
+            named = Some(percent_lookup_value(mapping, key)?);
+        }
+
+        let mut flags = String::new();
+        while template
+            .get(i)
+            .is_some_and(|c| matches!(*c, b'#' | b'0' | b'-' | b' ' | b'+'))
+        {
+            flags.push(template[i] as char);
+            i += 1;
+        }
+
+        let mut width = 0usize;
+        if template.get(i) == Some(&b'*') {
+            i += 1;
+            let star = percent_star_argument(&mut argidx, arglen, &args)?;
+            if star < 0 {
+                flags.push('-');
+                width = usize::try_from(star.unsigned_abs()).unwrap_or(usize::MAX);
+            } else {
+                width = usize::try_from(star).unwrap_or(usize::MAX);
+            }
+        } else {
+            while i < template.len() && template[i].is_ascii_digit() {
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add((template[i] - b'0') as usize);
+                i += 1;
+            }
+        }
+
+        let mut precision: Option<usize> = None;
+        if template.get(i) == Some(&b'.') {
+            i += 1;
+            if template.get(i) == Some(&b'*') {
+                i += 1;
+                let star = percent_star_argument(&mut argidx, arglen, &args)?;
+                if star >= 0 {
+                    precision = Some(usize::try_from(star).unwrap_or(usize::MAX));
+                }
+            } else {
+                let mut value = 0usize;
+                while i < template.len() && template[i].is_ascii_digit() {
+                    value = value
+                        .saturating_mul(10)
+                        .saturating_add((template[i] - b'0') as usize);
+                    i += 1;
+                }
+                precision = Some(value);
+            }
+        }
+        while template
+            .get(i)
+            .is_some_and(|c| matches!(*c, b'h' | b'l' | b'L'))
+        {
+            i += 1;
+        }
+        let Some(&type_byte) = template.get(i) else {
+            return Err(FormatError::value_error("incomplete format"));
+        };
+        let type_index = i;
+        i += 1;
+        let ty = type_byte as char;
+        if ty == '%' {
+            if named.is_some() {
+                return Err(FormatError::value_error(format!(
+                    "unsupported format character '%' (0x{:x}) at index {type_index}",
+                    '%' as u32
+                )));
+            }
+            out.push(b'%');
+            continue;
+        }
+
+        let arg = if let Some(named) = named {
+            // The mapped value is this conversion's argument; a later
+            // positional conversion has nothing left to consume.
+            argidx = -1;
+            named
+        } else {
+            percent_argument(&mut argidx, arglen, &args)?
+        };
+
+        match ty {
+            's' | 'b' => {
+                let body = value::as_bytes(arg).ok_or_else(|| {
+                    FormatError::type_error(format!(
+                        "%b requires a bytes-like object, or an object that implements \
+                         __bytes__, not '{}'",
+                        value::type_name(arg)
+                    ))
+                })?;
+                let body = match precision {
+                    Some(precision) => &body[..body.len().min(precision)],
+                    None => body,
+                };
+                out.extend_from_slice(&percent_pad_bytes(body, width, &flags));
+            }
+            'a' => {
+                let mut body = ascii_repr(&value::repr(arg)).into_bytes();
+                if let Some(precision) = precision {
+                    body.truncate(body.len().min(precision));
+                }
+                out.extend_from_slice(&percent_pad_bytes(&body, width, &flags));
+            }
+            'c' => {
+                let body: Vec<u8> = if let Some(number) = value::as_integer(arg) {
+                    u8::try_from(number)
+                        .map(|byte| vec![byte])
+                        .map_err(|_| FormatError::value_error("%c arg not in range(256)"))?
+                } else if let Some(bytes) = value::as_bytes(arg) {
+                    if bytes.len() != 1 {
+                        return Err(FormatError::type_error("%c requires int or char"));
+                    }
+                    bytes.to_vec()
+                } else {
+                    return Err(FormatError::type_error("%c requires int or char"));
+                };
+                out.extend_from_slice(&percent_pad_bytes(&body, width, &flags));
+            }
+            'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' => {
+                let piece = percent_piece(arg, ty, precision, type_index, &flags)?;
+                out.extend_from_slice(percent_pad(&piece, width, &flags).as_bytes());
+            }
+            other => {
+                return Err(FormatError::value_error(format!(
+                    "unsupported format character '{other}' (0x{:x}) at index {type_index}",
+                    other as u32
+                )));
+            }
+        }
+    }
+
+    // A mapping operand answers `%(key)` on demand and is never "converted";
+    // every other operand must have been consumed by the template.
+    if argidx < arglen && mapping.is_none() {
+        return Err(FormatError::type_error(
+            "not all arguments converted during bytes formatting",
+        ));
+    }
+    Ok(out)
+}
+
+/// Reads the next positional `%` argument, mirroring CPython's cursor: a
+/// non-tuple operand (`arglen < 0`) reuses its single value once.
+fn percent_argument(argidx: &mut isize, arglen: isize, args: &[i64]) -> Result<i64, FormatError> {
+    if *argidx >= arglen {
+        return Err(FormatError::type_error(
+            "not enough arguments for format string",
+        ));
+    }
+    let index = *argidx;
+    *argidx += 1;
+    let found = if arglen < 0 {
+        args.first().copied()
+    } else {
+        usize::try_from(index)
+            .ok()
+            .and_then(|slot| args.get(slot))
+            .copied()
+    };
+    found.ok_or_else(|| FormatError::type_error("not enough arguments for format string"))
+}
+
+/// Reads the argument consumed by a `*` width or precision.
+fn percent_star_argument(
+    argidx: &mut isize,
+    arglen: isize,
+    args: &[i64],
+) -> Result<i64, FormatError> {
+    let arg = percent_argument(argidx, arglen, args)?;
+    value::as_integer(arg).ok_or_else(|| FormatError::type_error("* wants int"))
+}
+
+/// Applies width and the `-` flag to raw bytes; the `0` flag does not pad
+/// strings, matching CPython.
+fn percent_pad_bytes(body: &[u8], width: usize, flags: &str) -> Vec<u8> {
+    if width <= body.len() {
+        return body.to_vec();
+    }
+    let padding = width - body.len();
+    let mut out = Vec::with_capacity(width);
+    if flags.contains('-') {
+        out.extend_from_slice(body);
+        out.resize(width, b' ');
+    } else {
+        out.resize(padding, b' ');
+        out.extend_from_slice(body);
+    }
+    out
 }
 
 // Native value formatting
@@ -1999,5 +2268,111 @@ mod tests {
             error_tag(percent_format("%q", int(1))),
             crate::exc::VALUE_ERROR
         );
+    }
+
+    fn bytes_value(bytes: &[u8]) -> i64 {
+        value::bytes_from_slice(bytes)
+    }
+
+    fn bytes_text(result: Result<Vec<u8>, FormatError>) -> Vec<u8> {
+        result.expect("bytes formatting must succeed")
+    }
+
+    fn bytes_error(result: Result<Vec<u8>, FormatError>) -> FormatError {
+        result.expect_err("bytes formatting must fail")
+    }
+
+    #[test]
+    fn bytes_percent_format_fields() {
+        // The reported case: a bytes template with a tuple of bytes-like
+        // arguments. `%s` is CPython's alias for `%b` on bytes templates.
+        assert_eq!(
+            bytes_text(bytes_percent_format(
+                b"'%s' %s",
+                tuple(&[bytes_value(b"/x"), bytes_value(b"y")])
+            )),
+            b"'/x' y"
+        );
+        // A single non-tuple operand supplies the one argument.
+        assert_eq!(
+            bytes_text(bytes_percent_format(b"%s", bytes_value(b"solo"))),
+            b"solo"
+        );
+        assert_eq!(
+            bytes_text(bytes_percent_format(
+                b"%d %x %c %% %05d",
+                tuple(&[int(42), int(255), int(65), int(7)])
+            )),
+            b"42 ff A % 00007"
+        );
+        // Width and precision count bytes.
+        assert_eq!(
+            bytes_text(bytes_percent_format(
+                b"%10.3s|%-5b|",
+                tuple(&[bytes_value(b"abcdef"), bytes_value(b"xy")])
+            )),
+            b"       abc|xy   |"
+        );
+        // `%a` is `ascii()`; `%c` also takes a one-byte bytes-like object.
+        assert_eq!(
+            bytes_text(bytes_percent_format(b"%a", string("é"))),
+            b"'\\xe9'"
+        );
+        assert_eq!(
+            bytes_text(bytes_percent_format(b"%c", bytes_value(b"Z"))),
+            b"Z"
+        );
+        // `*` consumes a width argument.
+        assert_eq!(
+            bytes_text(bytes_percent_format(
+                b"%*d|%-*s|",
+                tuple(&[int(5), int(42), int(3), bytes_value(b"x")])
+            )),
+            b"   42|x  |"
+        );
+        // `%(key)` reads a bytes key from a mapping operand.
+        assert_eq!(
+            bytes_text(bytes_percent_format(
+                b"%(x)s",
+                dict(&[(bytes_value(b"x"), bytes_value(b"y"))])
+            )),
+            b"y"
+        );
+    }
+
+    #[test]
+    fn bytes_percent_format_errors() {
+        // A `str` argument is not bytes-like.
+        let error = bytes_error(bytes_percent_format(b"%s", string("x")));
+        assert_eq!(error.tag, crate::exc::TYPE_ERROR);
+        assert_eq!(
+            error.message,
+            "%b requires a bytes-like object, or an object that implements __bytes__, not 'str'"
+        );
+        // Too few positional arguments.
+        let error = bytes_error(bytes_percent_format(b"%s %s", tuple(&[bytes_value(b"a")])));
+        assert_eq!(error.tag, crate::exc::TYPE_ERROR);
+        assert_eq!(error.message, "not enough arguments for format string");
+        // `%c` rejects out-of-range integers and multi-byte objects.
+        assert_eq!(
+            bytes_error(bytes_percent_format(b"%c", int(300))).tag,
+            crate::exc::VALUE_ERROR
+        );
+        assert_eq!(
+            bytes_error(bytes_percent_format(b"%c", bytes_value(b"ab"))).tag,
+            crate::exc::TYPE_ERROR
+        );
+        // A bytes operand is a single argument, never a mapping; an
+        // unconverted one is an error like CPython.
+        let error = bytes_error(bytes_percent_format(b"abc", bytes_value(b"x")));
+        assert_eq!(error.tag, crate::exc::TYPE_ERROR);
+        assert_eq!(
+            error.message,
+            "not all arguments converted during bytes formatting"
+        );
+        // `%(key)` without a mapping operand.
+        let error = bytes_error(bytes_percent_format(b"%(x)s", int(1)));
+        assert_eq!(error.tag, crate::exc::TYPE_ERROR);
+        assert_eq!(error.message, "format requires a mapping");
     }
 }

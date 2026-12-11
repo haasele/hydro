@@ -52,6 +52,9 @@
 //!   filter. Only the `stacklevel`-based attribution remains, and that
 //!   attribution already reports `<unknown>:0`; no filename is fabricated
 //!   from a prefix.
+//! * `warn(..., source=...)` accepts CPython 3.14's fourth
+//!   positional-or-keyword argument (after `stacklevel`) and stores it on the
+//!   recorded `WarningMessage.source`; like CPython it is otherwise unused.
 //! * `message`/`module` filters are matched as case-insensitive literal
 //!   prefixes at the start of the text, which is the behaviour of the
 //!   `re.I`-compiled `re.match` CPython uses for the common patterns; full
@@ -356,11 +359,14 @@ fn bool_arg(value: i64) -> Option<bool> {
     }
 }
 
-/// `warnings.warn(message, category=UserWarning, stacklevel=1)`.
+/// `warnings.warn(message, category=UserWarning, stacklevel=1, source=None)`.
 fn warn(args: &[i64]) -> i64 {
     let message = args.first().copied().unwrap_or(NONE);
     let category_arg = args.get(1).copied().unwrap_or(NONE);
     let stacklevel = args.get(2).copied().unwrap_or(NONE);
+    // CPython 3.14's fourth positional-or-keyword parameter: it is stored on
+    // the recorded `WarningMessage` and never validated.
+    let source = args.get(3).copied().unwrap_or(NONE);
     if stacklevel != NONE && int_arg(stacklevel).is_none() {
         return type_error("stacklevel must be an integer");
     }
@@ -374,6 +380,7 @@ fn warn(args: &[i64]) -> i64 {
         NONE,
         NONE,
         exc::USER_WARNING,
+        source,
     )
 }
 
@@ -408,14 +415,20 @@ fn validate_skip_file_prefixes(value: i64) -> Result<(), i64> {
     Ok(())
 }
 
-/// `warnings.warn(message, category=None, stacklevel=1, *,
+/// `warnings.warn(message, category=None, stacklevel=1, source=None, *,
 /// skip_file_prefixes=())` called with keyword arguments.
 ///
-/// `message`, `category` and `stacklevel` are declared in the spec and are
-/// already moved into their positional slots by the central keyword binder, so
-/// the only name left here is the keyword-only `skip_file_prefixes`. Unknown
-/// names are rejected instead of being dropped.
+/// `message`, `category`, `stacklevel` and `source` are declared in the spec
+/// and are already moved into their positional slots by the central keyword
+/// binder. A declared name can only still appear here when it was supplied
+/// twice (positionally and by keyword, or by two keywords); `source` rejects
+/// that like CPython's duplicate-value check. The only other accepted name is
+/// the keyword-only `skip_file_prefixes`. Unknown names are rejected instead
+/// of being dropped.
 fn warn_kw(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    // Only a leftover `source` needs an owned layout: the binder normally
+    // fills slot 4 itself, so the common keyword calls keep borrowing.
+    let mut placed: Option<Vec<i64>> = None;
     let mut skip_seen = false;
     // Validate the tuple before emitting, like CPython's argument parser.
     for (name, value) in keywords {
@@ -431,6 +444,19 @@ fn warn_kw(args: &[i64], keywords: &[(String, i64)]) -> i64 {
                     return error;
                 }
             }
+            "source" => {
+                let args = placed.get_or_insert_with(|| args.to_vec());
+                if args.len() > 3 {
+                    return type_error("warn() got multiple values for argument 'source'");
+                }
+                // A direct dispatcher caller (no central binder) supplies the
+                // keyword without the earlier slots; pad them like the binder
+                // so `warn` sees `source` in its declared position.
+                while args.len() < 3 {
+                    args.push(NONE);
+                }
+                args.push(*value);
+            }
             _ => {
                 return type_error(&format!(
                     "warn() got an unexpected keyword argument '{name}'"
@@ -438,7 +464,7 @@ fn warn_kw(args: &[i64], keywords: &[(String, i64)]) -> i64 {
             }
         }
     }
-    warn(args)
+    warn(placed.as_deref().unwrap_or(args))
 }
 
 /// Shared body of `warn` and `warn_explicit`.
@@ -452,6 +478,7 @@ fn emit(
     registry: i64,
     module_globals: i64,
     default_tag: u32,
+    source: i64,
 ) -> i64 {
     if module_globals != NONE && value::as_dict(module_globals).is_none() {
         return type_error("module_globals must be a dict or None");
@@ -509,11 +536,17 @@ fn emit(
         text,
         category,
         category_tag_value,
-        filename,
-        lineno,
+        WarningLocation { filename, lineno },
         module,
         registry,
+        source,
     )
+}
+
+/// Call site of one warning: the rendered filename and line number.
+struct WarningLocation {
+    filename: String,
+    lineno: i64,
 }
 
 /// Applies filters and either shows, ignores or raises the warning.
@@ -521,11 +554,12 @@ fn raw_emit(
     text: String,
     category: i64,
     tag: u32,
-    filename: String,
-    lineno: i64,
+    location: WarningLocation,
     module: String,
     registry: i64,
+    source: i64,
 ) -> i64 {
+    let WarningLocation { filename, lineno } = location;
     // Read the action and the filter version under the lock; the registry
     // update and the display happen afterwards, so no dict/graph lock is
     // taken while the warning mutex is held.
@@ -566,7 +600,7 @@ fn raw_emit(
     }
     let target = state().record_stack.last().copied();
     match target {
-        Some(target) => record_warning(&target, &text, category, tag, &filename, lineno),
+        Some(target) => record_warning(&target, &text, category, tag, &filename, lineno, source),
         None => show(&text, category, &filename, lineno, NONE, NONE),
     }
 }
@@ -585,12 +619,13 @@ fn record_warning(
     tag: u32,
     filename: &str,
     lineno: i64,
+    source: i64,
 ) -> i64 {
     // The warning instance and the filename are fresh allocations; root the
     // parts while the class call binds and stores them.
     let message = exc::exception_value(tag, text, vec![text.to_string()]);
     let filename_value = value::str_alloc(filename.to_string());
-    let roots = heap::root_values(&[message, category, filename_value]);
+    let roots = heap::root_values(&[message, category, filename_value, source]);
     let warning = warning_message_new(
         message,
         category,
@@ -598,7 +633,7 @@ fn record_warning(
         ops::int_result(lineno),
         NONE,
         NONE,
-        NONE,
+        source,
     );
     if exc::pending() {
         heap::release_roots(roots);
@@ -1501,6 +1536,7 @@ fn emit_private_warning(message: &str, tag: u32) -> i64 {
         NONE,
         NONE,
         tag,
+        NONE,
     )
 }
 
@@ -1636,6 +1672,9 @@ fn warn_explicit(args: &[i64]) -> i64 {
         registry,
         module_globals,
         exc::USER_WARNING,
+        // `warn_explicit(source=...)` is not exposed by this module; only
+        // `warn` forwards CPython 3.14's `source` argument.
+        NONE,
     )
 }
 

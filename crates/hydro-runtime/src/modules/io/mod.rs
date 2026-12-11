@@ -41,6 +41,9 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
     if let Some(method) = function.strip_prefix("BytesIO.") {
         return bytes_io_method(method, args);
     }
+    if let Some(method) = function.strip_prefix("BufferedRandom.") {
+        return buffered_random_method(method, args);
+    }
     if let Some(method) = function.strip_prefix("TextIOWrapper.") {
         return text_io_wrapper_method(method, args);
     }
@@ -56,6 +59,7 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
         "FileIO" => file_io_new(args),
         "BufferedReader" => buffered_reader_new(args),
         "BufferedWriter" => buffered_writer_new(args),
+        "BufferedRandom" => buffered_random_new(args),
         "text_encoding" => io_text_encoding(args),
         "open_code" => io_open_code(args),
         _ => missing_attribute("io", function),
@@ -94,6 +98,7 @@ fn io_all_list() -> i64 {
         "BufferedIOBase",
         "BufferedWriter",
         "BufferedReader",
+        "BufferedRandom",
         "FileIO",
         "IncrementalNewlineDecoder",
         "IOBase",
@@ -693,6 +698,7 @@ pub(crate) fn io_file_class(class: value::FileClass) -> i64 {
             io_base_class("BufferedIOBase"),
             Vec::new(),
         ),
+        value::FileClass::BufferedRandom => buffered_random_class(),
         value::FileClass::TextIOWrapper => text_io_wrapper_class(),
     }
 }
@@ -702,6 +708,10 @@ fn string_io_class() -> i64 {
         "StringIO",
         io_base_class("TextIOBase"),
         vec![
+            (
+                "__init__".to_string(),
+                value::native_function_new("io", "StringIO.__init__", 2),
+            ),
             (
                 "write".to_string(),
                 value::native_function_new("io", "StringIO.write", 2),
@@ -731,6 +741,10 @@ fn string_io_class() -> i64 {
                 value::native_function_new("io", "StringIO.tell", 1),
             ),
             (
+                "truncate".to_string(),
+                value::native_function_new("io", "StringIO.truncate", 2),
+            ),
+            (
                 "close".to_string(),
                 value::native_function_new("io", "StringIO.close", 1),
             ),
@@ -758,6 +772,14 @@ fn string_io_class() -> i64 {
                 "__exit__".to_string(),
                 value::native_function_new("io", "StringIO.__exit__", 4),
             ),
+            (
+                "__iter__".to_string(),
+                value::native_function_new("io", "StringIO.__iter__", 1),
+            ),
+            (
+                "__next__".to_string(),
+                value::native_function_new("io", "StringIO.__next__", 1),
+            ),
         ],
     )
 }
@@ -767,6 +789,10 @@ fn bytes_io_class() -> i64 {
         "BytesIO",
         io_base_class("BufferedIOBase"),
         vec![
+            (
+                "__init__".to_string(),
+                value::native_function_new("io", "BytesIO.__init__", 2),
+            ),
             (
                 "write".to_string(),
                 value::native_function_new("io", "BytesIO.write", 2),
@@ -860,6 +886,7 @@ pub(crate) fn io_set_pos(instance: i64, pos: usize) {
 }
 
 fn io_size_arg(value: i64) -> Result<i64, i64> {
+<<<<<<< HEAD
     match value::as_integer(value) {
         Some(size) => Ok(size),
         None => Err(exc::raise_with_message(
@@ -869,7 +896,21 @@ fn io_size_arg(value: i64) -> Result<i64, i64> {
                 value::type_name(value)
             ),
         )),
+=======
+    if let Some(size) = container::index_or_none(value) {
+        return Ok(size);
+>>>>>>> main
     }
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Err(exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "argument should be integer or None, not {}",
+            value::type_name(value)
+        ),
+    ))
 }
 
 /// `io` seek offset: a heap `BigInt` is an integer but does not fit the
@@ -1001,6 +1042,10 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
         return exc::raise_with_message(TYPE_ERROR, &format!("StringIO.{method}() missing self"));
     };
     match method {
+        // Constructing the cached class directly (`from io import StringIO`)
+        // runs this slot with `[instance, initial_value]`; the module-level
+        // constructor path uses `string_io_new` instead.
+        "__init__" => string_io_init(instance, args.get(1).copied()),
         "write" => {
             if let Some(error) = io_open_check(instance) {
                 return error;
@@ -1138,14 +1183,56 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
             io_seek(instance, args, length)
         }
         "tell" => io_tell(instance),
+        "truncate" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            let size = match args.get(1).copied() {
+                None | Some(NONE) => io_pos(instance) as i64,
+                Some(value) => match io_size_arg(value) {
+                    Ok(size) => size,
+                    Err(error) => return error,
+                },
+            };
+            if size < 0 {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("Negative size value {size}"),
+                );
+            }
+            let size = size as usize;
+            let mut chars: Vec<char> = value::as_str(io_data(instance))
+                .unwrap_or_default()
+                .chars()
+                .collect();
+            // CPython removes the tail but never pads a stream that is shorter
+            // than the requested size, and leaves the position untouched.
+            if size < chars.len() {
+                chars.truncate(size);
+                io_store(
+                    instance,
+                    IO_DATA,
+                    value::str_alloc(chars.into_iter().collect()),
+                );
+            }
+            ops::int_result(size as i64)
+        }
         "close" => io_close(instance),
-        "flush" => match io_open_check(instance) {
-            Some(error) => error,
-            None => NONE,
-        },
+        "flush" => NONE,
         "readable" | "writable" | "seekable" => io_probe(instance),
         "__enter__" => io_enter(instance),
         "__exit__" => io_exit(instance),
+        "__iter__" => io_enter(instance),
+        "__next__" => {
+            let line = string_io_method("readline", args);
+            if exc::pending() {
+                return line;
+            }
+            match value::as_str(line) {
+                Some("") => exc::raise_with_message(exc::STOP_ITERATION, ""),
+                _ => line,
+            }
+        }
         _ => missing_attribute("io", method),
     }
 }
@@ -1190,6 +1277,10 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
         return exc::raise_with_message(TYPE_ERROR, &format!("BytesIO.{method}() missing self"));
     };
     match method {
+        // Constructing the cached class directly (`from io import BytesIO`)
+        // runs this slot with `[instance, initial_value]`; the module-level
+        // constructor path uses `bytes_io_new` instead.
+        "__init__" => bytes_io_init(instance, args.get(1).copied()),
         "write" => {
             if let Some(error) = io_open_check(instance) {
                 return error;
@@ -1286,6 +1377,7 @@ const TW_BUFFER: &str = "_hydro_tw_buffer";
 const TW_ERRORS: &str = "_hydro_tw_errors";
 const TW_NEWLINE: &str = "_hydro_tw_newline";
 const TW_SEEN: &str = "_hydro_tw_seen";
+const TW_ENCODING: &str = "_hydro_tw_encoding";
 
 /// The cached `io.TextIOWrapper` class. Instances are ordinary native class
 /// instances; the wrapped file object lives in an instance attribute, so the
@@ -1312,6 +1404,7 @@ fn text_io_wrapper_class() -> i64 {
         ("writable".to_string(), native("TextIOWrapper.writable", 1)),
         ("seekable".to_string(), native("TextIOWrapper.seekable", 1)),
         ("isatty".to_string(), native("TextIOWrapper.isatty", 1)),
+        ("fileno".to_string(), native("TextIOWrapper.fileno", 1)),
         ("detach".to_string(), native("TextIOWrapper.detach", 1)),
         (
             "__enter__".to_string(),
@@ -1396,6 +1489,14 @@ fn tw_errors(instance: i64) -> i64 {
     value::instance_attr(instance, TW_ERRORS).unwrap_or(NONE)
 }
 
+/// The codec this wrapper resolved at construction time.
+fn tw_encoding(instance: i64) -> value::FileEncoding {
+    value::instance_attr(instance, TW_ENCODING)
+        .and_then(value::as_integer)
+        .and_then(value::FileEncoding::from_code)
+        .unwrap_or(value::FileEncoding::Utf8)
+}
+
 /// Raises `ValueError` when the wrapper or its buffer is closed.
 fn tw_check_open(instance: i64) -> Option<i64> {
     let closed = value::instance_attr(instance, "closed") == Some(TRUE);
@@ -1417,6 +1518,44 @@ fn tw_check_open(instance: i64) -> Option<i64> {
         ));
     }
     None
+}
+
+/// Raises `class(message)` and returns the `None` dummy value.
+fn tw_raise_class(class: i64, message: &str) -> i64 {
+    let message = value::str_alloc(message.to_string());
+    let roots = heap::root_values(&[message, class]);
+    let instance = crate::builtins::call(class, 1, &message as *const i64);
+    if exc::pending() {
+        heap::release_roots(roots);
+        return NONE;
+    }
+    let instance_roots = heap::root_values(&[instance]);
+    let result = exc::raise_value(instance);
+    heap::release_roots(instance_roots);
+    heap::release_roots(roots);
+    result
+}
+
+/// `TextIOWrapper.fileno()`: the wrapped buffer's descriptor. A snapshot
+/// buffer has no live descriptor, so its `OSError` propagates; a `BytesIO`
+/// sink raises `UnsupportedOperation`, like CPython.
+fn tw_fileno(instance: i64) -> i64 {
+    if let Some(error) = tw_check_open(instance) {
+        return error;
+    }
+    let Some(buffer) = tw_buffer(instance) else {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    };
+    if bytes_io_instance(buffer).is_some() {
+        return tw_raise_class(io_unsupported_operation_class(), "fileno");
+    }
+    match value::as_file(buffer) {
+        Some(file) => match file.fileno() {
+            Ok(fd) => encode_int(i64::from(fd)),
+            Err(error) => value::raise_file_error(error),
+        },
+        None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
+    }
 }
 
 /// `io.TextIOWrapper(buffer, encoding=None, errors=None, newline=None,
@@ -1448,7 +1587,7 @@ fn text_io_wrapper_init(existing: i64, args: &[i64]) -> i64 {
         );
     }
     let encoding = match args.get(1).copied() {
-        None | Some(NONE) => "utf-8".to_string(),
+        None | Some(NONE) => value::FileEncoding::Utf8,
         Some(value) => {
             let Some(name) = value::as_str(value) else {
                 return exc::raise_with_message(
@@ -1459,14 +1598,15 @@ fn text_io_wrapper_init(existing: i64, args: &[i64]) -> i64 {
                     ),
                 );
             };
-            let normalized = name.to_ascii_lowercase();
-            if normalized != "utf-8" && normalized != "utf8" {
-                return exc::raise_with_message(
-                    VALUE_ERROR,
-                    &format!("unsupported encoding: '{name}'"),
-                );
+            match value::FileEncoding::from_name(name) {
+                Some(encoding) => encoding,
+                None => {
+                    return exc::raise_with_message(
+                        LOOKUP_ERROR,
+                        &format!("unknown encoding: '{name}'"),
+                    )
+                }
             }
-            "utf-8".to_string()
         }
     };
     let errors = match args.get(2).copied() {
@@ -1533,10 +1673,11 @@ fn text_io_wrapper_init(existing: i64, args: &[i64]) -> i64 {
         "mode",
         value::str_alloc(format!("{mode}{}", if binary { "b" } else { "" })),
     );
+    io_store(instance, TW_ENCODING, encode_int(encoding.code()));
     io_store(
         instance,
         "encoding",
-        value::str_from_bytes(encoding.as_bytes()),
+        value::str_from_bytes(encoding.name().as_bytes()),
     );
     io_store(instance, "errors", errors);
     io_store(instance, "newlines", NONE);
@@ -1553,14 +1694,18 @@ fn text_io_wrapper_init(existing: i64, args: &[i64]) -> i64 {
 /// `io.FileIO(file, mode="r", closefd=True, opener=None)`.
 ///
 /// FileIO is CPython's raw binary stream, so the returned object stays binary
-/// even when the mode omits `b`. Read mode snapshots the content like
-/// `io.open`; write modes keep the OS handle. `closefd=False` only makes sense
-/// for a file descriptor and `opener` needs a callable open hook, so both are
-/// rejected instead of being silently ignored.
+/// even when the mode omits `b`. A path is opened by the runtime and its read
+/// mode snapshots the content like `io.open`; write modes keep the OS handle.
+/// An integer `file` wraps that descriptor instead; `closefd=False` is allowed
+/// there (the stream owns a duplicate) but rejected for a path. `opener` needs
+/// a callable open hook, so it is rejected instead of being silently ignored.
 fn file_io_new(args: &[i64]) -> i64 {
     let Some(&file_arg) = args.first() else {
         return exc::raise_with_message(TYPE_ERROR, "FileIO() missing required argument 'file'");
     };
+    if value::as_integer(file_arg).is_some() {
+        return file_io_new_fd(args);
+    }
     let Some(path) = value::as_str(file_arg) else {
         return exc::raise_with_message(
             TYPE_ERROR,
@@ -1638,6 +1783,76 @@ fn file_io_new(args: &[i64]) -> i64 {
         file.set_class(value::FileClass::FileIO);
     }
     opened
+}
+
+/// `io.FileIO(fd, ...)`: wraps an existing descriptor as a raw binary stream.
+#[cfg(unix)]
+fn file_io_new_fd(args: &[i64]) -> i64 {
+    let fd = match fd_argument(args[0]) {
+        Ok(fd) => fd,
+        Err(raised) => return raised,
+    };
+    let mode_text = match args.get(1).copied() {
+        None | Some(NONE) => "r".to_string(),
+        Some(mode) => match value::as_str(mode) {
+            Some(text) => text.to_string(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "FileIO() argument 'mode' must be str, not {}",
+                        value::type_name_of(mode)
+                    ),
+                )
+            }
+        },
+    };
+    // FileIO has no text mode; `t` is only valid for `io.open`.
+    if mode_text.contains('t') {
+        return exc::raise_with_message(VALUE_ERROR, &format!("invalid mode: '{mode_text}'"));
+    }
+    let parsed = match parse_mode(&mode_text) {
+        Ok(mode) => mode,
+        Err(message) => return exc::raise_with_message(VALUE_ERROR, &message),
+    };
+    let closefd = match args.get(2).copied() {
+        None | Some(NONE) => true,
+        Some(argument) => value::truthy(argument),
+    };
+    if let Some(&opener) = args.get(3) {
+        if opener != NONE {
+            return exc::raise_with_message(TYPE_ERROR, "FileIO() opener is not supported");
+        }
+    }
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        return fd_os_error(std::io::Error::last_os_error());
+    }
+    let owned = if closefd {
+        fd
+    } else {
+        // SAFETY: `dup` only inspects the validated descriptor.
+        let duplicated = unsafe { libc::dup(fd) };
+        if duplicated < 0 {
+            return fd_os_error(std::io::Error::last_os_error());
+        }
+        duplicated
+    };
+    // FileIO is a raw binary stream regardless of the mode spelling.
+    let mode = OpenMode {
+        base: parsed.base,
+        binary: true,
+        plus: parsed.plus,
+    };
+    // FileIO is raw, so ask `open_fd_file` for the unbuffered binary form.
+    open_fd_file(fd, owned, &mode, value::FileEncoding::Utf8, 0)
+}
+
+#[cfg(not(unix))]
+fn file_io_new_fd(_args: &[i64]) -> i64 {
+    exc::raise_with_message(
+        NOT_IMPLEMENTED_ERROR,
+        "opening a file descriptor is not supported on this platform",
+    )
 }
 
 /// Validates an optional `buffer_size` argument. Both buffered constructors
@@ -1765,27 +1980,193 @@ fn buffered_writer_new(args: &[i64]) -> i64 {
     }
 }
 
-/// Decodes raw buffer bytes through the existing native UTF-8 codec so the
-/// `strict`/`ignore`/`replace` (and registered) error handlers are the ones
-/// `codecs` already implements.
-fn tw_decode(data: &[u8], errors: i64) -> Result<String, i64> {
+/// The cached `io.BufferedRandom` class.
+///
+/// A `BytesIO` raw stream has no native file body to share, so the constructor
+/// wraps it in an instance of this class and forwards the binary buffer
+/// methods to the raw stream. A native file object is instead exposed as a
+/// second [`value::FileClass::BufferedRandom`] view, like the other buffered
+/// wrappers.
+fn buffered_random_class() -> i64 {
+    let native = |name: &'static str, arity: usize| value::native_function_new("io", name, arity);
+    in_memory_class(
+        "BufferedRandom",
+        io_base_class("BufferedIOBase"),
+        vec![
+            ("read".to_string(), native("BufferedRandom.read", 2)),
+            ("readline".to_string(), native("BufferedRandom.readline", 2)),
+            ("write".to_string(), native("BufferedRandom.write", 2)),
+            ("seek".to_string(), native("BufferedRandom.seek", 3)),
+            ("tell".to_string(), native("BufferedRandom.tell", 1)),
+            ("truncate".to_string(), native("BufferedRandom.truncate", 2)),
+            ("flush".to_string(), native("BufferedRandom.flush", 1)),
+            ("close".to_string(), native("BufferedRandom.close", 1)),
+            ("readable".to_string(), native("BufferedRandom.readable", 1)),
+            ("writable".to_string(), native("BufferedRandom.writable", 1)),
+            ("seekable".to_string(), native("BufferedRandom.seekable", 1)),
+            (
+                "__enter__".to_string(),
+                native("BufferedRandom.__enter__", 1),
+            ),
+            (
+                "__exit__".to_string(),
+                native("BufferedRandom.__exit__", 4),
+            ),
+        ],
+    )
+}
+
+/// Closes a `BufferedRandom` instance and the raw stream it wraps.
+fn buffered_random_close(instance: i64) -> i64 {
+    if let Some(raw) = value::instance_attr(instance, "raw") {
+        bytes_io_method("close", &[raw]);
+    }
+    io_store(instance, IO_CLOSED, TRUE);
+    NONE
+}
+
+/// Dispatches `io.BufferedRandom.<method>`; the receiver is `args[0]`.
+fn buffered_random_method(method: &str, args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("BufferedRandom.{method}() missing self"),
+        );
+    };
+    match method {
+        "__enter__" => return io_enter(instance),
+        "__exit__" => {
+            buffered_random_close(instance);
+            return FALSE;
+        }
+        "close" => return buffered_random_close(instance),
+        _ => {}
+    }
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    let Some(raw) = value::instance_attr(instance, "raw") else {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    };
+    if method == "truncate" {
+        let requested = match args.get(1).copied() {
+            None | Some(NONE) => i64::try_from(io_pos(raw)).unwrap_or(i64::MAX),
+            Some(argument) => match io_size_arg(argument) {
+                Ok(size) => size,
+                Err(error) => return error,
+            },
+        };
+        if requested < 0 {
+            return exc::raise_with_message(
+                VALUE_ERROR,
+                &format!("negative size value {requested}"),
+            );
+        }
+        let mut data: Vec<u8> = value::as_bytes(io_data(raw)).unwrap_or(&[]).to_vec();
+        let size = usize::try_from(requested).unwrap_or(usize::MAX);
+        if data.len() > size {
+            data.truncate(size);
+        }
+        io_store(raw, IO_DATA, value::bytes_new(data));
+        return ops::int_result(requested);
+    }
+    let mut forwarded = Vec::with_capacity(args.len());
+    forwarded.push(raw);
+    forwarded.extend_from_slice(&args[1..]);
+    bytes_io_method(method, &forwarded)
+}
+
+/// `io.BufferedRandom(raw, buffer_size=DEFAULT_BUFFER_SIZE)`.
+///
+/// The raw stream must be a binary file object opened for both reading and
+/// writing; a `BytesIO` is wrapped in the native class, a native file object
+/// becomes a second view with the `BufferedRandom` class.
+fn buffered_random_new(args: &[i64]) -> i64 {
+    let Some(&raw) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BufferedRandom() missing required argument 'raw'",
+        );
+    };
+    if let Some(stream) = bytes_io_instance(raw) {
+        if let Err(raised) = buffered_size_arg(args, "BufferedRandom") {
+            return raised;
+        }
+        let instance = value::instance_new(buffered_random_class());
+        let roots = heap::root_values(&[instance]);
+        io_store(instance, "raw", stream);
+        io_store(instance, IO_CLOSED, FALSE);
+        heap::release_roots(roots);
+        return instance;
+    }
+    let Some(file) = value::as_file(raw) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "BufferedRandom() raw must be a binary file object, not {}",
+                value::type_name_of(raw)
+            ),
+        );
+    };
+    if !file.binary() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BufferedRandom() raw must be a binary file object",
+        );
+    }
+    if file.closed() {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    }
+    if !file.is_read_write() {
+        let message = if file.mode() == 'r' {
+            "underlying stream is not writable"
+        } else {
+            "underlying stream is not readable"
+        };
+        return exc::raise_with_message(VALUE_ERROR, message);
+    }
+    if let Err(raised) = buffered_size_arg(args, "BufferedRandom") {
+        return raised;
+    }
+    match value::file_wrap(raw, value::FileClass::BufferedRandom) {
+        Some(wrapped) => wrapped,
+        None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
+    }
+}
+
+/// Decodes raw buffer bytes through the `codecs` dispatcher so the wrapper's
+/// declared encoding and its `errors` handler (`strict`/`ignore`/`replace`
+/// and the registered handlers) are the ones `codecs` already implements.
+fn tw_decode(instance: i64, data: &[u8]) -> Result<String, i64> {
     let bytes = value::bytes_new(data.to_vec());
-    let args = [bytes, errors, TRUE];
-    let decoded = codecs::call("utf_8_decode", &args);
+    let encoding = value::str_from_bytes(tw_encoding(instance).name().as_bytes());
+    let decoded = codecs::call("decode", &[bytes, encoding, tw_errors(instance)]);
     if exc::pending() {
         return Err(NONE);
     }
-    let Some(items) = value::as_tuple(decoded) else {
-        return Err(exc::raise_with_message(
-            TYPE_ERROR,
-            "UTF-8 decoder returned a non-tuple",
-        ));
-    };
-    match items.first().copied().and_then(value::as_str) {
+    match value::as_str(decoded) {
         Some(text) => Ok(text.to_string()),
         None => Err(exc::raise_with_message(
             TYPE_ERROR,
-            "UTF-8 decoder returned a non-string",
+            "codec decoder returned a non-string",
+        )),
+    }
+}
+
+/// Encodes text through the `codecs` dispatcher with the wrapper's encoding
+/// and error handler, for binary buffers and byte-length accounting.
+fn tw_encode(instance: i64, text: &str) -> Result<Vec<u8>, i64> {
+    let text = value::str_from_bytes(text.as_bytes());
+    let encoding = value::str_from_bytes(tw_encoding(instance).name().as_bytes());
+    let encoded = codecs::call("encode", &[text, encoding, tw_errors(instance)]);
+    if exc::pending() {
+        return Err(NONE);
+    }
+    match value::as_bytes(encoded) {
+        Some(bytes) => Ok(bytes.to_vec()),
+        None => Err(exc::raise_with_message(
+            TYPE_ERROR,
+            "codec encoder returned non-bytes",
         )),
     }
 }
@@ -1813,7 +2194,7 @@ fn tw_read_remaining(instance: i64) -> Result<TwRead, i64> {
             Err(error) => return Err(value::raise_file_error(error)),
         };
         let bytes = data.len();
-        let text = tw_decode(&data, tw_errors(instance))?;
+        let text = tw_decode(instance, &data)?;
         Ok(TwRead {
             text,
             start,
@@ -1844,17 +2225,27 @@ fn tw_reposition(instance: i64, start: usize, consumed: usize) -> Option<i64> {
     }
 }
 
-fn tw_consumed(read: &TwRead, prefix: &str, chars: usize) -> usize {
+fn tw_consumed(
+    instance: i64,
+    read: &TwRead,
+    prefix: &str,
+    chars: usize,
+) -> Result<usize, i64> {
     if !read.binary {
-        return chars;
+        return Ok(chars);
     }
     if chars == read.text.chars().count() {
-        read.bytes
-    } else {
-        // The buffer encoding is UTF-8, so re-encoding the consumed prefix
-        // yields its byte length for valid input.
-        prefix.len()
+        // A full read consumes exactly the bytes the buffer held, including
+        // any byte-order mark decoded away by a BOM codec.
+        return Ok(read.bytes);
     }
+    if chars == 0 {
+        return Ok(0);
+    }
+    // Encoding the consumed prefix with the stream's own codec yields the
+    // byte length of the source chunk (a BOM codec re-emits its BOM, which
+    // is part of the first chunk).
+    tw_encode(instance, prefix).map(|bytes| bytes.len())
 }
 
 /// Translates universal-newline input for the text layer: `newline=None`
@@ -2008,8 +2399,77 @@ fn tw_limit(args: &[i64], index: usize) -> Result<i64, i64> {
     }
 }
 
+/// `TextIOWrapper.read(size)` over a live pipe.
+///
+/// A pipe cannot be read to end and repositioned, so `read(n)` consumes at
+/// most the requested bytes while `read()` waits for end of file. For the
+/// ASCII/UTF-8 streams `subprocess` uses, the byte count and the character
+/// count coincide.
+fn tw_stream_read(instance: i64, limit: i64) -> i64 {
+    if let Some(error) = tw_check_open(instance) {
+        return error;
+    }
+    let Some(file) = tw_file(instance) else {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    };
+    let data = match file.read_bytes(if limit < 0 { None } else { Some(limit) }) {
+        Ok(data) => data,
+        Err(error) => return value::raise_file_error(error),
+    };
+    let text = match tw_decode(instance, &data) {
+        Ok(text) => text,
+        Err(error) => return error,
+    };
+    let text: String = if limit < 0 {
+        text
+    } else {
+        text.chars()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect()
+    };
+    let newline = tw_newline(instance);
+    tw_record_newlines(instance, &text);
+    value::str_alloc(tw_translate_read(&text, newline.as_deref()))
+}
+
+/// `TextIOWrapper.readline(size)` over a live pipe.
+///
+/// `readline` must stop at the newline (or the byte limit) instead of reading
+/// the stream to end: the writer stays open while the reader consumes one
+/// line at a time.
+fn tw_stream_readline(instance: i64, limit: i64) -> i64 {
+    if let Some(error) = tw_check_open(instance) {
+        return error;
+    }
+    let Some(file) = tw_file(instance) else {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
+    };
+    let data = match file.readline_bytes(if limit < 0 { None } else { Some(limit) }) {
+        Ok(Some(data)) => data,
+        Ok(None) => return value::str_from_bytes(b""),
+        Err(error) => return value::raise_file_error(error),
+    };
+    let text = match tw_decode(instance, &data) {
+        Ok(text) => text,
+        Err(error) => return error,
+    };
+    let text: String = if limit < 0 {
+        text
+    } else {
+        text.chars()
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect()
+    };
+    let newline = tw_newline(instance);
+    tw_record_newlines(instance, &text);
+    value::str_alloc(tw_translate_read(&text, newline.as_deref()))
+}
+
 /// `TextIOWrapper.read(size=-1)`.
 fn tw_read(instance: i64, limit: i64) -> i64 {
+    if tw_file(instance).is_some_and(|file| file.is_pipe()) {
+        return tw_stream_read(instance, limit);
+    }
     let read = match tw_read_remaining(instance) {
         Ok(read) => read,
         Err(error) => return error,
@@ -2021,9 +2481,17 @@ fn tw_read(instance: i64, limit: i64) -> i64 {
         usize::try_from(limit).unwrap_or(usize::MAX).min(total)
     };
     let prefix: String = read.text.chars().take(take).collect();
-    let consumed = tw_consumed(&read, &prefix, take);
-    if let Some(error) = tw_reposition(instance, read.start, consumed) {
-        return error;
+    let consumed = match tw_consumed(instance, &read, &prefix, take) {
+        Ok(consumed) => consumed,
+        Err(error) => return error,
+    };
+    // A full read leaves the buffer at end-of-file, so no seek is needed.
+    // This matters for a live pipe, whose underlying read already consumed
+    // the data and which cannot be repositioned.
+    if take < total {
+        if let Some(error) = tw_reposition(instance, read.start, consumed) {
+            return error;
+        }
     }
     tw_record_newlines(instance, &prefix);
     let newline = tw_newline(instance);
@@ -2032,6 +2500,9 @@ fn tw_read(instance: i64, limit: i64) -> i64 {
 
 /// `TextIOWrapper.readline(size=-1)`.
 fn tw_readline(instance: i64, limit: i64) -> i64 {
+    if tw_file(instance).is_some_and(|file| file.is_pipe()) {
+        return tw_stream_readline(instance, limit);
+    }
     let read = match tw_read_remaining(instance) {
         Ok(read) => read,
         Err(error) => return error,
@@ -2046,9 +2517,16 @@ fn tw_readline(instance: i64, limit: i64) -> i64 {
     let newline = tw_newline(instance);
     let end = tw_line_end(&chars, newline.as_deref());
     let prefix: String = chars[..end].iter().collect();
-    let consumed = tw_consumed(&read, &prefix, end);
-    if let Some(error) = tw_reposition(instance, read.start, consumed) {
-        return error;
+    let consumed = match tw_consumed(instance, &read, &prefix, end) {
+        Ok(consumed) => consumed,
+        Err(error) => return error,
+    };
+    // A full read already left the buffer at end-of-file; a live pipe cannot
+    // be repositioned at all.
+    if end < total {
+        if let Some(error) = tw_reposition(instance, read.start, consumed) {
+            return error;
+        }
     }
     tw_record_newlines(instance, &prefix);
     value::str_alloc(tw_translate_read(&prefix, newline.as_deref()))
@@ -2100,8 +2578,11 @@ fn tw_write(instance: i64, argument: i64) -> i64 {
     let newline = tw_newline(instance);
     let translated = tw_translate_write(&text, newline.as_deref());
     if let Some(stream) = tw_buffer(instance).and_then(bytes_io_instance) {
-        let bytes = value::bytes_new(translated.into_bytes());
-        let result = bytes_io_method("write", &[stream, bytes]);
+        let bytes = match tw_encode(instance, &translated) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let result = bytes_io_method("write", &[stream, value::bytes_new(bytes)]);
         if exc::pending() {
             return result;
         }
@@ -2111,7 +2592,10 @@ fn tw_write(instance: i64, argument: i64) -> i64 {
         return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
     };
     let written = if file.binary() {
-        file.write_bytes(translated.as_bytes())
+        match tw_encode(instance, &translated) {
+            Ok(bytes) => file.write_bytes(&bytes),
+            Err(error) => return error,
+        }
     } else {
         file.write(&translated)
     };
@@ -2123,26 +2607,32 @@ fn tw_write(instance: i64, argument: i64) -> i64 {
 
 /// `TextIOWrapper.writelines(lines)`.
 fn tw_writelines(instance: i64, argument: i64) -> i64 {
-    let items = value::as_list(argument)
-        .or_else(|| value::as_tuple(argument))
-        .or_else(|| value::as_set(argument));
-    let Some(items) = items else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "writelines() argument must be an iterable of strings, not {}",
-                value::type_name(argument)
-            ),
-        );
-    };
-    let items = items.to_vec();
-    for item in items {
-        let result = tw_write(instance, item);
-        if exc::pending() {
-            return result;
-        }
+    if let Some(error) = tw_check_open(instance) {
+        return error;
     }
-    NONE
+    let iterator = iter::iter_of(argument);
+    if exc::pending() {
+        return iterator;
+    }
+    let roots = heap::root_values(&[iterator]);
+    let result = loop {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            break item;
+        }
+        if status == 0 {
+            break NONE;
+        }
+        let item_roots = heap::root_values(&[item]);
+        let written = tw_write(instance, item);
+        heap::release_roots(item_roots);
+        if exc::pending() {
+            break written;
+        }
+    };
+    heap::release_roots(roots);
+    result
 }
 
 fn tw_close(instance: i64) -> i64 {
@@ -2289,6 +2779,7 @@ fn text_io_wrapper_method(method: &str, args: &[i64]) -> i64 {
             }
             FALSE
         }
+        "fileno" => tw_fileno(instance),
         "detach" => {
             let Some(buffer) = tw_buffer(instance) else {
                 return exc::raise_with_message(VALUE_ERROR, "underlying buffer has been detached");
@@ -2328,7 +2819,252 @@ fn text_io_wrapper_method(method: &str, args: &[i64]) -> i64 {
     }
 }
 
+/// Parses `open`'s `mode` and text options.
+///
+/// Both the path and the descriptor forms share CPython's mode grammar:
+/// binary mode rejects every text-only argument, and text mode validates
+/// `encoding`, `errors` and `newline`. `buffering` accepts `None` or an
+/// integer in both modes; an unbuffered text stream is rejected like CPython.
+/// The resolved encoding is returned so the opening step starts no stream for
+/// an unknown codec, along with the original mode text used to build
+/// `invalid mode` errors and the resolved buffering size (`-1` when unset).
+fn parse_open_mode_and_encoding(
+    args: &[i64],
+) -> Result<(OpenMode, value::FileEncoding, String, i64), i64> {
+    let mode_text = match args.get(1).copied() {
+        None | Some(NONE) => "r".to_string(),
+        Some(mode) => match value::as_str(mode) {
+            Some(text) => text.to_string(),
+            None => {
+                return Err(exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "open() argument 'mode' must be str, not {}",
+                        value::type_name(mode)
+                    ),
+                ))
+            }
+        },
+    };
+    let mode = match parse_mode(&mode_text) {
+        Ok(mode) => mode,
+        Err(message) => return Err(exc::raise_with_message(VALUE_ERROR, &message)),
+    };
+
+    // Slot 2 is `buffering`; an integer (or `None`, the runtime's default
+    // buffering) is accepted in both modes.
+    let buffering = match args.get(2).copied() {
+        None | Some(NONE) => -1,
+        Some(arg) => match value::as_integer(arg) {
+            Some(buffering) => buffering,
+            None => {
+                return Err(exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "open() argument 'buffering' must be an integer, not {}",
+                        value::type_name(arg)
+                    ),
+                ))
+            }
+        },
+    };
+    if !mode.binary && buffering == 0 {
+        return Err(exc::raise_with_message(
+            VALUE_ERROR,
+            "can't have unbuffered text I/O",
+        ));
+    }
+
+    // Text mode defaults to UTF-8; an explicit name is resolved before the
+    // stream is opened so an unknown codec leaves no descriptor behind.
+    let mut file_encoding = value::FileEncoding::Utf8;
+
+    if mode.binary {
+        // CPython rejects every text-only argument in binary mode instead of
+        // ignoring it, so a caller cannot assume an encoding was applied.
+        // Slot 2 is `buffering`; encoding/errors/newline follow in CPython's
+        // declared order.
+        for (slot, name, article) in [
+            (3usize, "encoding", "an"),
+            (4usize, "errors", "an"),
+            (5usize, "newline", "a"),
+        ] {
+            if let Some(&arg) = args.get(slot) {
+                if arg != NONE {
+                    return Err(exc::raise_with_message(
+                        VALUE_ERROR,
+                        &format!("binary mode doesn't take {article} {name} argument"),
+                    ));
+                }
+            }
+        }
+    } else {
+        // Slot 3 is `encoding`; the name is resolved before the stream is
+        // opened, so an unknown codec raises `LookupError` without creating
+        // or truncating anything.
+        if let Some(arg) = args.get(3).copied() {
+            if arg != NONE {
+                let Some(name) = value::as_str(arg) else {
+                    return Err(exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "open() argument 'encoding' must be str or None, not {}",
+                            value::type_name(arg)
+                        ),
+                    ));
+                };
+                match value::FileEncoding::from_name(name) {
+                    Some(encoding) => file_encoding = encoding,
+                    None => {
+                        return Err(exc::raise_with_message(
+                            LOOKUP_ERROR,
+                            &format!("unknown encoding: {name}"),
+                        ))
+                    }
+                }
+            }
+        }
+        // `errors` and `newline` are accepted for API compatibility; text mode
+        // reads and writes the file unchanged, so they only need type checking.
+        for (slot, name) in [(4usize, "errors"), (5usize, "newline")] {
+            if let Some(&arg) = args.get(slot) {
+                if arg != NONE && value::as_str(arg).is_none() {
+                    return Err(exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "open() argument '{name}' must be str or None, not {}",
+                            value::type_name(arg)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok((mode, file_encoding, mode_text, buffering))
+}
+
+/// Converts an integer file-descriptor argument the way CPython does.
+#[cfg(unix)]
+fn fd_argument(argument: i64) -> Result<libc::c_int, i64> {
+    let Some(fd) = value::as_integer(argument) else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "expected str, bytes or os.PathLike object, not {}",
+                value::type_name(argument)
+            ),
+        ));
+    };
+    i32::try_from(fd).map_err(|_| {
+        exc::raise_with_message(OVERFLOW_ERROR, "Python int too large to convert to C int")
+    })
+}
+
+/// Raises the `OSError` CPython reports for a bad descriptor.
+#[cfg(unix)]
+fn fd_os_error(error: std::io::Error) -> i64 {
+    let text = error.to_string();
+    let detail = text.split(" (os error").next().unwrap_or(text.as_str());
+    match error.raw_os_error() {
+        Some(code) => exc::raise_with_message(OS_ERROR, &format!("[Errno {code}] {detail}")),
+        None => exc::raise_with_message(OS_ERROR, detail),
+    }
+}
+
+/// `io.open(fd, ...)`: wraps an existing descriptor.
+///
+/// `closefd` defaults to `True`; when it is `False` the caller keeps its
+/// descriptor and the stream owns a duplicate instead, so closing the stream
+/// never closes the caller's fd.
+#[cfg(unix)]
+fn io_open_fd(args: &[i64]) -> i64 {
+    let fd = match fd_argument(args[0]) {
+        Ok(fd) => fd,
+        Err(raised) => return raised,
+    };
+    let (mode, file_encoding, _, buffering) = match parse_open_mode_and_encoding(args) {
+        Ok(parsed) => parsed,
+        Err(raised) => return raised,
+    };
+    let closefd = match args.get(6).copied() {
+        None | Some(NONE) => true,
+        Some(argument) => value::truthy(argument),
+    };
+    // Validate before duplicating: a closed descriptor must report EBADF even
+    // when the stream would not own it.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        return fd_os_error(std::io::Error::last_os_error());
+    }
+    let owned = if closefd {
+        fd
+    } else {
+        // SAFETY: `dup` only inspects the validated descriptor.
+        let duplicated = unsafe { libc::dup(fd) };
+        if duplicated < 0 {
+            return fd_os_error(std::io::Error::last_os_error());
+        }
+        duplicated
+    };
+    open_fd_file(fd, owned, &mode, file_encoding, buffering)
+}
+
+#[cfg(not(unix))]
+fn io_open_fd(_args: &[i64]) -> i64 {
+    exc::raise_with_message(
+        NOT_IMPLEMENTED_ERROR,
+        "opening a file descriptor is not supported on this platform",
+    )
+}
+
+/// Calls the fd-backed file constructor matching `mode`.
+///
+/// `name` is the caller's original descriptor, used only for the object's
+/// `name` attribute; `owned` is the descriptor the stream may close. A binary
+/// stream with `buffering == 0` is raw (`io.FileIO`): a read stream gets a
+/// `FileBody::Raw` that reads the descriptor directly so no bytes are read
+/// ahead, and a write stream keeps its direct-syscall body with the raw class.
+/// Every other mode keeps the constructor's buffered (or text) class and
+/// `BufReader` form.
+#[cfg(unix)]
+fn open_fd_file(
+    name: i32,
+    owned: libc::c_int,
+    mode: &OpenMode,
+    encoding: value::FileEncoding,
+    buffering: i64,
+) -> i64 {
+    let path = name.to_string();
+    let buffered = !(mode.binary && buffering == 0);
+    let opened = match (mode.base, mode.plus) {
+        ('r', false) => {
+            return value::file_new_fd_read(
+                path,
+                owned,
+                mode.base,
+                mode.binary,
+                encoding,
+                buffered,
+            )
+        }
+        (_, true) => {
+            value::file_new_fd_read_write(path, owned, mode.base, mode.binary, encoding)
+        }
+        _ => value::file_new_fd_write(path, owned, mode.base, mode.binary, encoding),
+    };
+    if !buffered {
+        if let Some(file) = value::as_file(opened) {
+            file.set_class(value::FileClass::FileIO);
+        }
+    }
+    opened
+}
+
 pub(crate) fn io_open(args: &[i64]) -> i64 {
+    // An integer first argument names an open file descriptor, not a path;
+    // it must not run through the filesystem path protocol.
+    if value::as_integer(args[0]).is_some() {
+        return io_open_fd(args);
+    }
     // `io.open` runs every path argument through the filesystem path
     // protocol: `str`, `bytes` and any `os.PathLike` (a native path value or
     // an object with `__fspath__`). Bytes paths keep their raw encoding.
@@ -2346,106 +3082,20 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
     };
     let path = path_os.to_string_lossy().into_owned();
 
-    let mode_text = match args.get(1).copied() {
-        None | Some(NONE) => "r".to_string(),
-        Some(mode) => match value::as_str(mode) {
-            Some(text) => text.to_string(),
-            None => {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!(
-                        "open() argument 'mode' must be str, not {}",
-                        value::type_name(mode)
-                    ),
-                )
-            }
-        },
-    };
-    let mode = match parse_mode(&mode_text) {
-        Ok(mode) => mode,
-        Err(message) => return exc::raise_with_message(VALUE_ERROR, &message),
-    };
-
-    // Text mode defaults to UTF-8; an explicit name is resolved before the
-    // file is opened so an unknown codec leaves no file behind.
-    let mut file_encoding = value::FileEncoding::Utf8;
-
-    if mode.binary {
-        // CPython rejects every text-only argument in binary mode instead of
-        // ignoring it, so a caller cannot assume an encoding was applied.
-        // Slot 2 is `buffering`; encoding/errors/newline follow in CPython's
-        // declared order.
-        for (slot, name, article) in [
-            (3usize, "encoding", "an"),
-            (4usize, "errors", "an"),
-            (5usize, "newline", "a"),
-        ] {
-            if let Some(&arg) = args.get(slot) {
-                if arg != NONE {
-                    return exc::raise_with_message(
-                        VALUE_ERROR,
-                        &format!("binary mode doesn't take {article} {name} argument"),
-                    );
-                }
-            }
-        }
-    } else {
-        // Slot 2 is `buffering`; an integer (or `None`) is accepted and the
-        // runtime's own buffering is used.
-        if let Some(arg) = args.get(2).copied() {
-            if arg != NONE && value::as_integer(arg).is_none() {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!(
-                        "open() argument 'buffering' must be an integer, not {}",
-                        value::type_name(arg)
-                    ),
-                );
-            }
-        }
-        // Slot 3 is `encoding`; the name is resolved before the file is
-        // opened, so an unknown codec raises `LookupError` without creating
-        // or truncating the path.
-        if let Some(arg) = args.get(3).copied() {
-            if arg != NONE {
-                let Some(name) = value::as_str(arg) else {
-                    return exc::raise_with_message(
-                        TYPE_ERROR,
-                        &format!(
-                            "open() argument 'encoding' must be str or None, not {}",
-                            value::type_name(arg)
-                        ),
-                    );
-                };
-                match value::FileEncoding::from_name(name) {
-                    Some(encoding) => file_encoding = encoding,
-                    None => {
-                        return exc::raise_with_message(
-                            LOOKUP_ERROR,
-                            &format!("unknown encoding: {name}"),
-                        )
-                    }
-                }
-            }
-        }
-        // `errors` and `newline` are accepted for API compatibility; text mode
-        // reads and writes the file unchanged, so they only need type checking.
-        for (slot, name) in [(4usize, "errors"), (5usize, "newline")] {
-            if let Some(&arg) = args.get(slot) {
-                if arg != NONE && value::as_str(arg).is_none() {
-                    return exc::raise_with_message(
-                        TYPE_ERROR,
-                        &format!(
-                            "open() argument '{name}' must be str or None, not {}",
-                            value::type_name(arg)
-                        ),
-                    );
-                }
-            }
+    let (mode, file_encoding, mode_text, buffering) =
+        match parse_open_mode_and_encoding(args) {
+            Ok(parsed) => parsed,
+            Err(raised) => return raised,
+        };
+    // For a path, `closefd=False` is meaningless: the runtime owns the handle
+    // it opened. CPython rejects it rather than silently ignoring it.
+    if let Some(&closefd) = args.get(6) {
+        if closefd != NONE && !value::truthy(closefd) {
+            return exc::raise_with_message(VALUE_ERROR, "Cannot use closefd=False with file name");
         }
     }
 
-    match (mode.base, mode.binary, mode.plus) {
+    let opened = match (mode.base, mode.binary, mode.plus) {
         ('r', binary, false) => match std::fs::read(&path) {
             Ok(content) if binary => value::file_new_read_bytes(path, content),
             Ok(content) => value::file_new_read_encoded(path, content, file_encoding),
@@ -2500,7 +3150,15 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
                 Err(error) => os_failure(&path, &error),
             }
         }
+    };
+    // An unbuffered binary stream is the raw `io.FileIO`, exactly like
+    // `io.open(fd, 'wb', 0)` for a descriptor.
+    if mode.binary && buffering == 0 {
+        if let Some(file) = value::as_file(opened) {
+            file.set_class(value::FileClass::FileIO);
+        }
     }
+    opened
 }
 
 /// Raises the errno-mapped `OSError` subclass for a failed `open`, naming the
@@ -2508,6 +3166,7 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
 /// filename)` goes through the same constructor CPython uses; the runtime's
 /// PEP 3151 mapping then selects `FileNotFoundError`, `PermissionError`, …
 fn os_failure(path: &str, error: &std::io::Error) -> i64 {
+<<<<<<< HEAD
     let Some(errno) = error.raw_os_error() else {
         return exc::raise_with_message(OS_ERROR, &format!("{error}: '{path}'"));
     };
@@ -2532,6 +3191,17 @@ fn os_failure(path: &str, error: &std::io::Error) -> i64 {
     let raised = exc::raise_value(exception);
     crate::heap::release_roots(exception_roots);
     raised
+=======
+    let text = error.to_string();
+    let detail = text.split(" (os error").next().unwrap_or(text.as_str());
+    match error.raw_os_error() {
+        Some(code) => exc::raise_with_message(
+            OS_ERROR,
+            &format!("[Errno {code}] {detail}: '{path}'"),
+        ),
+        None => exc::raise_with_message(OS_ERROR, &format!("{detail}: '{path}'")),
+    }
+>>>>>>> main
 }
 
 /// Parsed `io.open` mode string.
@@ -2623,6 +3293,7 @@ fn io_getattr(module: &str, name: &str) -> Option<i64> {
             "_FileIO" => return Some(io_file_class(value::FileClass::FileIO)),
             "_BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
             "_BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
+            "_BufferedRandom" => return Some(io_file_class(value::FileClass::BufferedRandom)),
             _ => {}
         }
     }
@@ -2639,6 +3310,7 @@ fn io_getattr(module: &str, name: &str) -> Option<i64> {
             "FileIO" => return Some(io_file_class(value::FileClass::FileIO)),
             "BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
             "BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
+            "BufferedRandom" => return Some(io_file_class(value::FileClass::BufferedRandom)),
             // `Lib/io.py`'s simple blocking-I/O ABCs; pure Python, so `_io`
             // does not expose them.
             "Reader" if module == "io" => return Some(io_protocol_class("Reader")),
@@ -2672,6 +3344,44 @@ fn io_constant(module: &str, name: &str) -> Option<i64> {
     }
 }
 
+/// Method specs this file owns beyond the shared `specs::SPECS` table.
+///
+/// `StringIO.truncate`, `StringIO.__iter__` and `StringIO.__next__` are
+/// declared here so the directory module can add them without a second table;
+/// every other name falls through to [`specs::function_spec`].
+fn io_function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {
+    static TRUNCATE: stdlib::FunctionSpec = stdlib::FunctionSpec {
+        name: "StringIO.truncate",
+        min_args: 1,
+        max_args: 2,
+        ret: hydro_ir::Type::Int,
+        params: &[],
+        dynamic_keywords: false,
+    };
+    static ITER: stdlib::FunctionSpec = stdlib::FunctionSpec {
+        name: "StringIO.__iter__",
+        min_args: 1,
+        max_args: 1,
+        ret: hydro_ir::Type::Any,
+        params: &[],
+        dynamic_keywords: false,
+    };
+    static NEXT: stdlib::FunctionSpec = stdlib::FunctionSpec {
+        name: "StringIO.__next__",
+        min_args: 1,
+        max_args: 1,
+        ret: hydro_ir::Type::Str,
+        params: &[],
+        dynamic_keywords: false,
+    };
+    match name {
+        "StringIO.truncate" => Some(&TRUNCATE),
+        "StringIO.__iter__" => Some(&ITER),
+        "StringIO.__next__" => Some(&NEXT),
+        _ => specs::function_spec(name),
+    }
+}
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
@@ -2679,9 +3389,88 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw_module: Some(io_call_kw_module),
     getattr_module: Some(io_getattr),
     constant_module: Some(io_constant),
-    function_spec: Some(specs::function_spec),
+    function_spec: Some(io_function_spec),
     ..ModuleDef::EMPTY
 };
+
+#[cfg(test)]
+mod string_io_tests {
+    use super::*;
+    use crate::modules::helpers::test_support::*;
+
+    #[test]
+    fn string_io_truncate_matches_cpython() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let stream = call("io", "StringIO", &[string("1234567890")]);
+        method(stream, "seek", &[int(6)]);
+        // An explicit size truncates the tail and keeps the position.
+        assert_eq!(method(stream, "truncate", &[int(8)]), int(8));
+        assert_eq!(
+            value::as_str(method(stream, "getvalue", &[])),
+            Some("12345678")
+        );
+        // The default size is the current position.
+        assert_eq!(method(stream, "truncate", &[]), int(6));
+        assert_eq!(
+            value::as_str(method(stream, "getvalue", &[])),
+            Some("123456")
+        );
+        // Truncating below the position keeps the position unchanged.
+        assert_eq!(method(stream, "truncate", &[int(4)]), int(4));
+        assert_eq!(value::as_str(method(stream, "getvalue", &[])), Some("1234"));
+        assert_eq!(method(stream, "tell", &[]), int(6));
+        // A size past the end reports that size without padding the value.
+        assert_eq!(method(stream, "truncate", &[int(12)]), int(12));
+        assert_eq!(value::as_str(method(stream, "getvalue", &[])), Some("1234"));
+        assert_eq!(method(stream, "tell", &[]), int(6));
+        // `None` is the same as the default; negative sizes are rejected.
+        assert_eq!(method(stream, "seek", &[int(0)]), int(0));
+        assert_eq!(method(stream, "truncate", &[NONE]), int(0));
+        let result = method(stream, "truncate", &[int(-1)]);
+        assert_eq!(result, NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert!(message().contains("Negative size value"));
+        exc::init();
+        method(stream, "close", &[]);
+        assert_eq!(method(stream, "truncate", &[]), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    }
+
+    #[test]
+    fn string_io_iterates_lines_and_writelines_accepts_any_iterable() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let stream = call("io", "StringIO", &[string("a\nb\nc")]);
+        let iterator = crate::iter::iter_of(stream);
+        let mut lines = Vec::new();
+        loop {
+            let mut item = NONE;
+            let status = crate::iter::iter_next(iterator, &mut item);
+            assert!(!exc::pending());
+            if status == 0 {
+                break;
+            }
+            lines.push(value::as_str(item).expect("line").to_string());
+        }
+        assert_eq!(lines, ["a\n", "b\n", "c"]);
+
+        // `writelines` consumes a dict's keys and a generator in order.
+        let buffer = call("io", "BytesIO", &[]);
+        let wrapper = call("io", "TextIOWrapper", &[buffer]);
+        let mapping = value::dict_new(vec![(string("5\n"), NONE)]);
+        method(wrapper, "writelines", &[mapping]);
+        assert!(!exc::pending());
+        assert_eq!(
+            value::as_bytes(method(buffer, "getvalue", &[])),
+            Some(&b"5\n"[..])
+        );
+        method(wrapper, "writelines", &[value::dict_new(Vec::new())]);
+        let result = method(wrapper, "writelines", &[NONE]);
+        assert_eq!(result, NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    }
+}
 
 #[cfg(test)]
 mod tests;

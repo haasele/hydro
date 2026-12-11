@@ -150,7 +150,8 @@ use crate::Type;
         let open = function("os", "open").expect("os.open");
         assert_eq!((open.min_args, open.max_args, open.ret), (2, 3, Type::Int));
         let dup2 = function("os", "dup2").expect("os.dup2");
-        assert_eq!((dup2.min_args, dup2.max_args, dup2.ret), (2, 2, Type::Int));
+        assert_eq!((dup2.min_args, dup2.max_args, dup2.ret), (2, 3, Type::Int));
+        assert_eq!(dup2.params, &["fd", "fd2", "inheritable"][..]);
         let size = function("os", "get_terminal_size").expect("os.get_terminal_size");
         assert_eq!((size.min_args, size.max_args), (0, 1));
         assert_eq!(size.params, &["fd"][..]);
@@ -282,8 +283,9 @@ use crate::Type;
         }
 
         // `mmap.mmap` is both the constructor spec and the class hook; every
-        // `_mmap_*` body is an internal method entry.
-        assert_eq!(function("mmap", "mmap").unwrap().max_args, 7);
+        // `_mmap_*` body is an internal method entry. `trackfd` (3.13+) and
+        // the Windows `tagname` are the trailing keywords.
+        assert_eq!(function("mmap", "mmap").unwrap().max_args, 8);
         assert_eq!(function("mmap", "_mmap_init").unwrap().min_args, 3);
         for name in [
             "_mmap_close",
@@ -457,7 +459,7 @@ use crate::Type;
         }
         let fraction = function("fractions", "Fraction").unwrap();
         assert_eq!((fraction.min_args, fraction.max_args), (1, 2));
-        assert_eq!(fraction.ret, Type::Float);
+        assert_eq!(fraction.ret, Type::Any);
         let import_module = function("importlib", "import_module").unwrap();
         assert_eq!(import_module.params, &["name", "package"][..]);
     }
@@ -690,10 +692,10 @@ use crate::Type;
             assert_eq!((spec.min_args, spec.max_args, spec.ret), (min, max, ret));
         }
         let thread = function("threading", "Thread").expect("threading.Thread");
-        assert_eq!((thread.min_args, thread.max_args), (0, 5));
+        assert_eq!((thread.min_args, thread.max_args), (0, 6));
         assert_eq!(
             thread.params,
-            &["target", "args", "name", "daemon", "kwargs"][..]
+            &["target", "args", "name", "daemon", "kwargs", "context"][..]
         );
         assert_eq!(
             crate::stdlib::module("builtins")
@@ -827,8 +829,11 @@ use crate::Type;
             assert_eq!(constant(module, "filters").unwrap().ty, Type::List);
         }
         let warn = function("warnings", "warn").unwrap();
-        assert_eq!((warn.min_args, warn.max_args), (1, 3));
-        assert_eq!(warn.params, &["message", "category", "stacklevel"][..]);
+        assert_eq!((warn.min_args, warn.max_args), (1, 4));
+        assert_eq!(
+            warn.params,
+            &["message", "category", "stacklevel", "source"][..]
+        );
         // `skip_file_prefixes` is keyword-only: it is not a positional slot but
         // the runtime keyword binder accepts it (and rejects unknown names).
         assert!(warn.dynamic_keywords, "skip_file_prefixes is a keyword");
@@ -921,10 +926,16 @@ use crate::Type;
         for module in ["collections.abc", "_collections_abc"] {
             let spec = crate::stdlib::module(module).unwrap();
             if module == "_collections_abc" {
-                // Native method bodies: the generic `register` plus Buffer's
-                // `__buffer__` and `__subclasshook__`.
-                assert_eq!(spec.functions.len(), 3);
-                for name in ["_abc_register", "_abc_buffer", "_abc_buffer_subclasshook"] {
+                // Native method bodies: the generic `register`, Buffer's
+                // `__buffer__`/`__subclasshook__` and the shared structural
+                // `__subclasshook__` every collections ABC installs.
+                assert_eq!(spec.functions.len(), 4);
+                for name in [
+                    "_abc_register",
+                    "_abc_buffer",
+                    "_abc_buffer_subclasshook",
+                    "_abc_collections_subclasshook",
+                ] {
                     assert!(function(module, name).is_some(), "{name}");
                 }
             } else {
@@ -1727,31 +1738,6 @@ use crate::Type;
             }
         }
 
-        // `subprocess.Popen` declares the keyword-only options after the
-        // leading six slots.
-        let popen = function("subprocess", "Popen").expect("subprocess.Popen");
-        assert_eq!((popen.min_args, popen.max_args), (1, 16));
-        assert_eq!(
-            popen.params,
-            &[
-                "args",
-                "cwd",
-                "stdout",
-                "stderr",
-                "text",
-                "env",
-                "close_fds",
-                "start_new_session",
-                "stdin",
-                "encoding",
-                "errors",
-                "preexec_fn",
-                "bufsize",
-                "shell",
-                "executable",
-                "universal_newlines",
-            ][..]
-        );
         assert_eq!(
             constant("argparse", "REMAINDER")
                 .expect("argparse.REMAINDER")
@@ -1802,6 +1788,17 @@ use crate::Type;
                 );
             }
         }
+        // Ancillary-data message types the stdlib's `multiprocessing`
+        // reduction layer references (and probes with `hasattr`).
+        for name in ["SCM_RIGHTS", "SCM_CREDENTIALS"] {
+            for module in ["socket", "_socket"] {
+                assert_eq!(
+                    constant(module, name).expect(name).ty,
+                    Type::Int,
+                    "{module}.{name}"
+                );
+            }
+        }
     }
 
 #[test]
@@ -1839,11 +1836,20 @@ use crate::Type;
                 std::ptr::eq(alias_spec.functions, target_spec.functions),
                 "{alias}.functions must be the {target} table"
             );
-            assert!(
-                std::ptr::eq(alias_spec.constants, target_spec.constants),
-                "{alias}.constants must be the {target} table"
-            );
+            // `_multiprocessing` extends the shared constant table with the
+            // native `SemLock` type the accelerator alone exports; every other
+            // alias reuses the target table verbatim.
+            if alias != "_multiprocessing" {
+                assert!(
+                    std::ptr::eq(alias_spec.constants, target_spec.constants),
+                    "{alias}.constants must be the {target} table"
+                );
+            }
         }
+        // The accelerator adds `SemLock` without exposing it on the package.
+        assert!(constant("_multiprocessing", "SemLock").is_some());
+        assert!(constant("_multiprocessing", "ProcessError").is_some());
+        assert!(constant("multiprocessing", "SemLock").is_none());
         // `_ssl` imports and member access resolve the `ssl` surface the
         // standard library uses (`http.client`, `urllib.request`, `smtplib`).
         let context = function("_ssl", "SSLContext").expect("_ssl.SSLContext");
@@ -2972,12 +2978,13 @@ use crate::Type;
         assert!(function("threading", "excepthook").is_some());
         assert!(function("threading", "__excepthook__").is_some());
         assert_eq!(constant("threading", "_dangling").unwrap().ty, Type::List);
-        // `Thread` now binds the full reduced slot layout, including kwargs.
+        // `Thread` binds the full reduced slot layout, including the
+        // CPython-compatible `context` keyword.
         let thread = function("threading", "Thread").expect("threading.Thread");
-        assert_eq!((thread.min_args, thread.max_args), (0, 5));
+        assert_eq!((thread.min_args, thread.max_args), (0, 6));
         assert_eq!(
             thread.params,
-            &["target", "args", "name", "daemon", "kwargs"][..]
+            &["target", "args", "name", "daemon", "kwargs", "context"][..]
         );
 
         // The error-handler registry removal hook.

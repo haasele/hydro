@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_PATH_FUNCTIONS: [FunctionSpec; 28] = [
+pub(crate) static OS_PATH_FUNCTIONS: [FunctionSpec; 29] = [
         f("join", 0, usize::MAX, Type::Str),
         f("basename", 1, 1, Type::Str),
         f("dirname", 1, 1, Type::Str),
@@ -18,6 +18,9 @@ pub(crate) static OS_PATH_FUNCTIONS: [FunctionSpec; 28] = [
         f("getctime", 1, 1, Type::Float),
         // `islink(path)`: whether the final path component is a symlink.
         f("islink", 1, 1, Type::Bool),
+        // `isjunction(path)`: always false on POSIX (junction points are a
+        // Windows reparse-point concept).
+        f("isjunction", 1, 1, Type::Bool),
         // `samefile(path1, path2)`: same device and inode.
         f("samefile", 2, 2, Type::Bool),
         // `expanduser(path)`: `~`/`~user` expanded against the home directory.

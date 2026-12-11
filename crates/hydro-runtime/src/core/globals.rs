@@ -20,7 +20,7 @@
 //! a program run.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::exc::{self, NAME_ERROR};
@@ -53,6 +53,18 @@ static ORDER: LazyLock<RwLock<HashMap<String, Vec<String>>>> =
 /// flag keeps the common (no overrides) case to one atomic load instead of a
 /// store lookup.
 static HAS_ATTRIBUTE_OVERRIDES: AtomicBool = AtomicBool::new(false);
+
+/// Bumped whenever a user (non reserved) module global is stored.
+///
+/// The module registry discovers user modules by scanning this store, which is
+/// far too expensive to repeat on every name resolution. Consumers cache the
+/// version they last synced and skip the scan while it is unchanged.
+static USER_MODULE_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the current user-module generation (see [`USER_MODULE_VERSION`]).
+pub(crate) fn user_module_version() -> u64 {
+    USER_MODULE_VERSION.load(Ordering::Acquire)
+}
 
 /// Reads the store. Poisoning is ignored: the map stays a valid set of tagged
 /// values even if a test panics while holding the lock.
@@ -114,6 +126,7 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     // never observe the map entry before the value is marked reachable.
     heap::add_global_root(value);
     let store_key = key(module, name);
+<<<<<<< HEAD
     // Replacing a binding keeps its module-dict position; a first insertion
     // appends to the module's order.
     let is_new = {
@@ -127,6 +140,13 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
             .entry(module.to_string())
             .or_default()
             .push(name.to_string());
+=======
+    write_globals().insert(store_key, value);
+    // Reserved pseudo-modules carry runtime caches, not user modules, so they
+    // must not invalidate the module-registry scan.
+    if !module.is_empty() && !module.starts_with('\0') {
+        USER_MODULE_VERSION.fetch_add(1, Ordering::Release);
+>>>>>>> main
     }
 }
 
@@ -139,14 +159,37 @@ pub(crate) fn try_get(module: &str, name: &str) -> Option<i64> {
     read_globals().get(&store_key).copied()
 }
 
-/// Reads `module.name`, consulting the store and then the cached `globals()`
-/// view (see [`lookup`]). A missing entry raises CPython's `NameError`
-/// (`name '<name>' is not defined`) and returns `None`.
+/// Reads `module.name`, consulting the store, the cached `globals()` view
+/// (see [`lookup`]) and finally the `builtins` namespace.
+///
+/// That is CPython's `LOAD_GLOBAL` order: a program that installs `len`
+/// through `globals()[...]` or rebinds `builtins.len` must be observed by a
+/// later global read. The builtins fallback only runs on a miss, and only for
+/// a name the `builtins` module actually exposes; every other name raises
+/// CPython's `NameError` (`name '<name>' is not defined`) and returns `None`.
 pub(crate) fn get(module: &str, name: &str) -> i64 {
-    match lookup(module, name) {
-        Some(value) => value,
-        None => exc::raise_with_message(NAME_ERROR, &format!("name '{name}' is not defined")),
+    if let Some(value) = lookup(module, name) {
+        return value;
     }
+    if let Some(value) = builtin_fallback(name) {
+        return value;
+    }
+    exc::raise_with_message(NAME_ERROR, &format!("name '{name}' is not defined"))
+}
+
+/// The `builtins` namespace value of `name`, without raising for a miss.
+///
+/// A program assignment (`builtins.len = value`) is stored as an attribute
+/// override and resolved here first, so dynamic builtin calls see it.
+fn builtin_fallback(name: &str) -> Option<i64> {
+    let value = crate::modules::module_get_by_name("builtins", name);
+    if exc::pending() {
+        // The builtins module reports a miss as `AttributeError`; the caller
+        // needs its own `NameError`.
+        exc::clear();
+        return None;
+    }
+    (value != NONE).then_some(value)
 }
 
 /// Forgets every stored global (a fresh program run).
@@ -164,6 +207,10 @@ pub(crate) fn reset() {
     write_globals().clear();
     write_order().clear();
     HAS_ATTRIBUTE_OVERRIDES.store(false, Ordering::Release);
+    USER_MODULE_VERSION.fetch_add(1, Ordering::Release);
+    // Function attribute dictionaries are keyed by generated wrapper; the
+    // wrappers belong to the program being dropped.
+    crate::value::clear_shared_function_attributes();
     // Only after the map is empty: no collection can find a value whose root
     // was already dropped.
     heap::clear_global_roots();
@@ -509,6 +556,34 @@ mod tests {
         assert_eq!(get("app", "missing"), NONE);
         assert_eq!(exc::pending_tag(), NAME_ERROR as i64);
         assert_eq!(pending_message(), "name 'missing' is not defined");
+    }
+
+    #[test]
+    fn get_falls_back_to_the_builtins_namespace() {
+        let _guard = test_guard();
+        reset();
+        exc::init();
+        // CPython's LOAD_GLOBAL continues into builtins after the module
+        // namespace, so a builtin name resolves without a module binding.
+        assert_ne!(get("mod", "len"), NONE);
+        assert!(!exc::pending());
+
+        // `builtins.len = value` is stored as an attribute override and must
+        // win over the native function for a dynamic builtin lookup.
+        set_attribute_override("builtins", "len", int(7));
+        assert_eq!(get("mod", "len"), int(7));
+        assert!(!exc::pending());
+
+        // Dropping the override restores the native value.
+        assert!(remove_attribute_override("builtins", "len"));
+        assert_ne!(get("mod", "len"), int(7));
+        assert!(!exc::pending());
+
+        // A name the builtins module does not expose still raises NameError
+        // rather than leaking the builtins lookup's AttributeError.
+        assert_eq!(get("mod", "not_a_builtin"), NONE);
+        assert_eq!(exc::pending_tag(), NAME_ERROR as i64);
+        assert_eq!(pending_message(), "name 'not_a_builtin' is not defined");
     }
 
     #[test]

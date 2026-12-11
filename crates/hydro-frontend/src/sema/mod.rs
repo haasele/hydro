@@ -305,6 +305,9 @@ enum ArgKind {
     /// `str` or `None` (the latter meaning Unicode whitespace).
     StrOrNone,
     Bytes,
+    /// `bytes.split`/`rsplit` take an optional separator: either a
+    /// bytes-like object or `None` (ASCII whitespace).
+    BytesOrNone,
     Int,
     /// `dict.update` operand: a mapping or any iterable of key/value pairs.
     /// The static checks cannot tell a dict from a list of pairs, so every
@@ -329,6 +332,7 @@ impl ArgKind {
             ArgKind::Str => got == Type::Str,
             ArgKind::StrOrNone => matches!(got, Type::Str | Type::None),
             ArgKind::Bytes => got == Type::Bytes,
+            ArgKind::BytesOrNone => matches!(got, Type::Bytes | Type::None),
             ArgKind::Int => got == Type::Int || got == Type::BigInt || got == Type::Bool,
             // Detailed hashability is checked on the expression itself so
             // tuples with unhashable elements are rejected recursively.
@@ -352,6 +356,7 @@ impl ArgKind {
             ArgKind::Str => "str",
             ArgKind::StrOrNone => "str or None",
             ArgKind::Bytes => "bytes",
+            ArgKind::BytesOrNone => "bytes or None",
             ArgKind::Int => "int",
             ArgKind::MappingOrPairs => "mapping or iterable of pairs",
             ArgKind::Hashable => "hashable",
@@ -366,7 +371,7 @@ impl ArgKind {
             ArgKind::Str => Some(Type::Str),
             // `None` is also valid, so an unresolved argument cannot be
             // narrowed to `str`.
-            ArgKind::StrOrNone => None,
+            ArgKind::StrOrNone | ArgKind::BytesOrNone => None,
             ArgKind::Bytes => Some(Type::Bytes),
             ArgKind::Int => Some(Type::Int),
             // A mapping and a pair iterable are both accepted, so an
@@ -424,6 +429,13 @@ const INT_METHODS: &[(&str, MethodSig)] = &[
     // The `__index__` protocol on integers answers the exact int value (and
     // the plain int `1`/`0` for `True`/`False`).
     ("__index__", MethodSig::new(0, 0, &[], Type::Int)),
+    // `int.is_integer()` always answers `True`; `round` accepts every value
+    // and still returns an int (`(1).__round__(None)`).
+    ("is_integer", MethodSig::new(0, 0, &[], Type::Bool)),
+    (
+        "__round__",
+        MethodSig::new(0, 1, &[ArgKind::Any], Type::Int),
+    ),
 ];
 
 /// Static signatures of the float instance methods used by the stdlib and
@@ -444,12 +456,28 @@ const FLOAT_METHODS: &[(&str, MethodSig)] = &[
     ("__abs__", MethodSig::new(0, 0, &[], Type::Float)),
 ];
 
+/// Static signatures of the complex instance methods the runtime implements
+/// (`core/builtins.rs`'s `complex_class`). `__getnewargs__` answers the real
+/// and imaginary parts as a `(real, imag)` tuple.
+const COMPLEX_METHODS: &[(&str, MethodSig)] = &[
+    ("__getnewargs__", MethodSig::new(0, 0, &[], Type::Tuple)),
+    ("conjugate", MethodSig::new(0, 0, &[], Type::Complex)),
+    ("__abs__", MethodSig::new(0, 0, &[], Type::Float)),
+];
+
 const STR_METHODS: &[(&str, MethodSig)] = &[
     ("upper", MethodSig::new(0, 0, &[], Type::Str)),
     ("lower", MethodSig::new(0, 0, &[], Type::Str)),
     // `casefold()` is the caseless-comparison fold; it takes no arguments and
     // always returns a string.
     ("casefold", MethodSig::new(0, 0, &[], Type::Str)),
+    ("capitalize", MethodSig::new(0, 0, &[], Type::Str)),
+    ("swapcase", MethodSig::new(0, 0, &[], Type::Str)),
+    ("title", MethodSig::new(0, 0, &[], Type::Str)),
+    (
+        "expandtabs",
+        MethodSig::new(0, 1, &[ArgKind::Int], Type::Str),
+    ),
     (
         "strip",
         MethodSig::new(0, 1, &[ArgKind::StrOrNone], Type::Str),
@@ -463,6 +491,23 @@ const STR_METHODS: &[(&str, MethodSig)] = &[
         MethodSig::new(0, 1, &[ArgKind::StrOrNone], Type::Str),
     ),
     ("isdigit", MethodSig::new(0, 0, &[], Type::Bool)),
+    ("isdecimal", MethodSig::new(0, 0, &[], Type::Bool)),
+    ("isidentifier", MethodSig::new(0, 0, &[], Type::Bool)),
+    ("isnumeric", MethodSig::new(0, 0, &[], Type::Bool)),
+    ("isprintable", MethodSig::new(0, 0, &[], Type::Bool)),
+    ("istitle", MethodSig::new(0, 0, &[], Type::Bool)),
+    (
+        "index",
+        MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
+    ),
+    (
+        "rindex",
+        MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
+    ),
+    (
+        "rfind",
+        MethodSig::new(1, 3, &[ArgKind::Str, ArgKind::Int, ArgKind::Int], Type::Int),
+    ),
     ("isalpha", MethodSig::new(0, 0, &[], Type::Bool)),
     ("isalnum", MethodSig::new(0, 0, &[], Type::Bool)),
     ("isspace", MethodSig::new(0, 0, &[], Type::Bool)),
@@ -471,11 +516,11 @@ const STR_METHODS: &[(&str, MethodSig)] = &[
     ("islower", MethodSig::new(0, 0, &[], Type::Bool)),
     (
         "split",
-        MethodSig::new(0, 2, &[ArgKind::Str, ArgKind::Int], Type::List),
+        MethodSig::new(0, 2, &[ArgKind::StrOrNone, ArgKind::Int], Type::List),
     ),
     (
         "rsplit",
-        MethodSig::new(0, 2, &[ArgKind::Str, ArgKind::Int], Type::List),
+        MethodSig::new(0, 2, &[ArgKind::StrOrNone, ArgKind::Int], Type::List),
     ),
     (
         "partition",
@@ -596,7 +641,19 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
         "decode",
         MethodSig::new(0, 2, &[ArgKind::Str, ArgKind::Str], Type::Str),
     ),
-    ("hex", MethodSig::new(0, 0, &[], Type::Str)),
+    // `bytes.hex(sep, bytes_per_sep)` groups the hex digits; the result is
+    // always a string.
+    (
+        "hex",
+        MethodSig::new(0, 2, &[ArgKind::Any, ArgKind::Int], Type::Str),
+    ),
+    ("capitalize", MethodSig::new(0, 0, &[], Type::Bytes)),
+    ("swapcase", MethodSig::new(0, 0, &[], Type::Bytes)),
+    ("title", MethodSig::new(0, 0, &[], Type::Bytes)),
+    (
+        "expandtabs",
+        MethodSig::new(0, 1, &[ArgKind::Int], Type::Bytes),
+    ),
     // `bytes.maketrans` is a static method: two buffer operands, receiver
     // ignored, and always a 256-byte table.
     (
@@ -622,6 +679,7 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
         ),
     ),
     (
+<<<<<<< HEAD
         "rfind",
         MethodSig::new(
             1,
@@ -631,6 +689,8 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
         ),
     ),
     (
+=======
+>>>>>>> main
         "index",
         MethodSig::new(
             1,
@@ -640,6 +700,18 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
         ),
     ),
     (
+<<<<<<< HEAD
+=======
+        "rfind",
+        MethodSig::new(
+            1,
+            3,
+            &[ArgKind::Bytes, ArgKind::Int, ArgKind::Int],
+            Type::Int,
+        ),
+    ),
+    (
+>>>>>>> main
         "rindex",
         MethodSig::new(
             1,
@@ -675,7 +747,14 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
             Type::Bytes,
         ),
     ),
-    ("split", MethodSig::new(1, 1, &[ArgKind::Bytes], Type::List)),
+    (
+        "split",
+        MethodSig::new(0, 2, &[ArgKind::BytesOrNone, ArgKind::Int], Type::List),
+    ),
+    (
+        "rsplit",
+        MethodSig::new(0, 2, &[ArgKind::BytesOrNone, ArgKind::Int], Type::List),
+    ),
     (
         "splitlines",
         MethodSig::new(0, 1, &[ArgKind::Any], Type::List),
@@ -747,10 +826,12 @@ const DICT_METHODS: &[(&str, MethodSig)] = &[
     // `popitem()` takes no arguments and returns the removed `(key, value)`
     // pair, so a literal `d.popitem()` keeps a tuple-typed result.
     ("popitem", MethodSig::new(0, 0, &[], Type::Tuple)),
+    // `update()` takes an optional mapping/pair iterable.
     (
         "update",
-        MethodSig::new(1, 1, &[ArgKind::MappingOrPairs], Type::None),
+        MethodSig::new(0, 1, &[ArgKind::MappingOrPairs], Type::None),
     ),
+    ("copy", MethodSig::new(0, 0, &[], Type::Dict)),
     (
         "setdefault",
         MethodSig::new(1, 2, &[ArgKind::Any, ArgKind::Any], Type::Any),
@@ -1362,6 +1443,15 @@ struct Checker<'a> {
     /// function like `narrow`, and it is conservative across branches: a
     /// widened read is only ever wider, so no branch can make it wrong.
     widened: HashSet<LocalId>,
+    /// Return values whose static type is only known after the operator and
+    /// builtin queues are solved: `(return slot, value slot)` pairs recorded
+    /// while walking a body whose inferred return type was already fixed by an
+    /// earlier branch. Pinning the still-open value slot to that earlier type
+    /// would make a later operand resolution look like a type conflict (a
+    /// function returning a tuple on one path and `'%s' % tuple` on another
+    /// reported "str result used where tuple is expected"), so the join is
+    /// checked once inference finished.
+    deferred_returns: Vec<(Ty, Ty)>,
 }
 
 impl<'a> Checker<'a> {
@@ -1787,6 +1877,13 @@ impl<'a> Checker<'a> {
                 // `None`; the slot stays dynamic instead.
                 self.force_any(local_ty);
             }
+            // The slot already holds a concrete type and the new value is
+            // still being inferred (an operator expression over locals, or a
+            // call result). Pinning the value to the slot's earlier type
+            // would make the operator's own inference report a bogus
+            // mismatch (`suboffsets = ()` later assigned a list in
+            // test_buffer); both sides are inferred independently instead.
+            (Ty::Concrete(_), Ty::Var(_)) => {}
             _ => {
                 if self.inf.unify(local_ty, value_ty).is_err() {
                     // The slot is dynamic; the assigned expression keeps its
@@ -2158,7 +2255,29 @@ impl<'a> Checker<'a> {
                                 }
                             },
                             Ty::Var(_) => {
-                                let _ = self.inf.unify(f.ret_ty, value.ty);
+                                // The return type is inferred (an annotation is
+                                // always concrete), so a body that returns
+                                // values of different static types is
+                                // dynamically typed: joining them is never an
+                                // error. A value whose type is fixed now is
+                                // joined directly; one that is still open (an
+                                // operator or call result the solver has not
+                                // reached yet) is checked after inference.
+                                match self.inf.resolve(f.ret_ty) {
+                                    Ty::Var(_) => {
+                                        let _ = self.inf.unify(f.ret_ty, value.ty);
+                                    }
+                                    Ty::Concrete(expected) => match self.inf.resolve(value.ty) {
+                                        Ty::Concrete(got) => {
+                                            if !annotation_accepts(expected, got) {
+                                                self.force_any(f.ret_ty);
+                                            }
+                                        }
+                                        Ty::Var(_) => {
+                                            self.deferred_returns.push((f.ret_ty, value.ty))
+                                        }
+                                    },
+                                }
                             }
                         }
                     }
@@ -2284,6 +2403,12 @@ impl<'a> Checker<'a> {
                 }
             }
             Ty::Concrete(Type::Dict) | Ty::Concrete(Type::Any) => {}
+            // A byte string held in a local or derived from a call may be a
+            // subclass that supports item assignment; the written-out literal
+            // keeps the static diagnostic.
+            Ty::Concrete(Type::Bytes) if is_gradual_receiver(&object.kind) => {
+                self.force_any(object.ty);
+            }
             Ty::Var(_) => {
                 let _ = self.inf.unify(object.ty, Ty::Concrete(Type::Any));
             }
@@ -2371,7 +2496,10 @@ impl<'a> Checker<'a> {
         }
         if let Ty::Concrete(t) = self.inf.resolve(key.ty) {
             if t == Type::List || t == Type::Dict || t == Type::Set {
-                if self.inf.is_gradual(key.ty) {
+                // A value held in a local, parameter or produced by a call
+                // may be a hashable subclass at runtime; only a written-out
+                // container is statically unhashable.
+                if self.inf.is_gradual(key.ty) || is_gradual_receiver(&key.kind) {
                     self.force_any(key.ty);
                 } else {
                     self.error(
@@ -2636,6 +2764,25 @@ impl<'a> Checker<'a> {
                 {
                     self.check_hashable(lhs);
                 }
+                // A container held in a local or produced by an expression
+                // may be a hashable subclass at runtime; only a written-out
+                // container keeps the static "unhashable type" diagnostic.
+                if matches!(op, BinOp::In | BinOp::NotIn)
+                    && matches!(
+                        self.inf.resolve(rhs.ty),
+                        Ty::Concrete(Type::Dict) | Ty::Concrete(Type::Set)
+                    )
+                    && is_gradual_receiver(&lhs.kind)
+                    && matches!(
+                        self.inf.resolve(lhs.ty),
+                        Ty::Var(_)
+                            | Ty::Concrete(Type::List)
+                            | Ty::Concrete(Type::Dict)
+                            | Ty::Concrete(Type::Set)
+                    )
+                {
+                    self.force_any(lhs.ty);
+                }
                 // The queue is solved after the whole body is walked, so
                 // snapshot the operand types recorded at this point. A class
                 // value operand (`1 + int`) stays dynamic; the runtime raises
@@ -2699,11 +2846,32 @@ impl<'a> Checker<'a> {
                 // Python's conditional expression may mix branch types (the
                 // static result is then dynamic); only a shared branch type
                 // narrows the result.
-                match self.inf.unify(then.ty, orelse.ty) {
-                    Ok(ty) => {
-                        let _ = self.inf.unify(expr.ty, ty);
+                //
+                // A branch whose own type is still an open variable cannot be
+                // unified with the other branch's concrete type: that would
+                // pin the branch before its operations are solved below, and a
+                // `None if x is None else f() + x` would hand the whole
+                // expression `None`. Leave such branches alone and keep the
+                // result dynamic instead.
+                match (self.inf.resolve(then.ty), self.inf.resolve(orelse.ty)) {
+                    (Ty::Concrete(a), Ty::Concrete(b)) => match join(a, b) {
+                        Some(ty) => {
+                            let _ = self.inf.unify(expr.ty, Ty::Concrete(ty));
+                        }
+                        None => self.force_any(expr.ty),
+                    },
+                    (Ty::Var(_), Ty::Var(_)) => {
+                        // Both branches are still open: coupling them is safe
+                        // (no concrete type is pinned) and lets a later
+                        // operation resolve both through the shared variable.
+                        match self.inf.unify(then.ty, orelse.ty) {
+                            Ok(ty) => {
+                                let _ = self.inf.unify(expr.ty, ty);
+                            }
+                            Err(_) => self.force_any(expr.ty),
+                        }
                     }
-                    Err(_) => self.force_any(expr.ty),
+                    _ => self.force_any(expr.ty),
                 }
             }
             HExprKind::List(elems) => {
@@ -2801,7 +2969,13 @@ impl<'a> Checker<'a> {
                         };
                     }
                     Ty::Concrete(Type::Bytes) => {
-                        let _ = if slice_index {
+                        // A receiver held in a local or derived from a call
+                        // may be a subclass with its own `__getitem__`, so a
+                        // tuple key stays dynamic; a written-out byte string
+                        // keeps the static index diagnostic.
+                        let defer_key = is_gradual_receiver(&object.kind)
+                            && matches!(&index.kind, HExprKind::Tuple(_));
+                        let _ = if slice_index || defer_key {
                             self.inf.unify(expr.ty, Ty::Concrete(Type::Any))
                         } else {
                             self.check_int_index("bytes", index.ty, index.line, index.col);
@@ -3005,6 +3179,14 @@ impl<'a> Checker<'a> {
                 self.force_any(expr.ty);
             }
             HExprKind::IndirectCall { callee, args, star } => {
+                // A dynamically-lowered `obj.method(...)` keeps the method
+                // table's declared result type and argument checks when the
+                // receiver's type becomes known (e.g. `xs = [1]; xs.extend(...)`):
+                // the lowering form is dynamic, the semantics are not.
+                if let HExprKind::GetAttr { object, name } = &callee.kind {
+                    self.check_method(expr, object, name, args, star.as_deref(), &[], None, f);
+                    return;
+                }
                 self.check_expr(callee, f);
                 for arg in args {
                     self.check_expr(arg, f);
@@ -3401,6 +3583,7 @@ impl<'a> Checker<'a> {
                 let table = match receiver {
                     Type::Int | Type::Bool => INT_METHODS,
                     Type::Float => FLOAT_METHODS,
+                    Type::Complex => COMPLEX_METHODS,
                     Type::Str => STR_METHODS,
                     Type::Bytes => BYTES_METHODS,
                     Type::List => LIST_METHODS,
@@ -3673,6 +3856,18 @@ impl<'a> Checker<'a> {
         {
             return;
         }
+        // Arithmetic on a possibly-`None` numeric operand is likewise
+        // runtime-checked: the operand often comes from a ternary that is
+        // guarded by an `is None` test (`deadline = None if t is None else ...;
+        // step = None if deadline is None else deadline - now`). CPython
+        // compiles it and raises only on the unreachable path; a static
+        // rejection would refuse valid Python. String/bytes/container
+        // operands keep the literal diagnostics.
+        if (a == Type::None && (b.is_numeric() || b == Type::Any || b == Type::Complex))
+            || (b == Type::None && (a.is_numeric() || a == Type::Any || a == Type::Complex))
+        {
+            return;
+        }
         self.error(
             line,
             col,
@@ -3904,7 +4099,7 @@ impl<'a> Checker<'a> {
                         line,
                         col,
                         codes::CALL,
-                        format!("super() takes at most 2 arguments ({count} given)"),
+                        format!("super() expected at most 2 arguments, got {count}"),
                     );
                     return;
                 }
@@ -3945,6 +4140,10 @@ impl<'a> Checker<'a> {
                         let _ = self.inf.unify(out, Ty::Concrete(Type::BigInt));
                     }
                     Ty::Concrete(Type::Float) => {
+                        let _ = self.inf.unify(out, Ty::Concrete(Type::Float));
+                    }
+                    Ty::Concrete(Type::Complex) => {
+                        // `abs(complex)` is its magnitude, a float.
                         let _ = self.inf.unify(out, Ty::Concrete(Type::Float));
                     }
                     Ty::Concrete(t) => self.error(
@@ -4524,8 +4723,13 @@ impl<'a> Checker<'a> {
                     Ty::Var(_) => {
                         let _ = self.inf.unify(ty, Ty::Concrete(Type::Str));
                     }
+<<<<<<< HEAD
                     // CPython's `ord` also accepts a `bytes`/`bytearray`
                     // payload of length one (`ord(b'A') == 65`).
+=======
+                    // CPython also accepts bytes-like arguments of length one
+                    // (`ord(b'1') == 49`).
+>>>>>>> main
                     Ty::Concrete(Type::Str)
                     | Ty::Concrete(Type::Bytes)
                     | Ty::Concrete(Type::Any)
@@ -4911,6 +5115,28 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Applies the return-value joins whose value type was only known after
+    /// the operator and builtin queues were solved (see
+    /// [`Checker::deferred_returns`]).
+    ///
+    /// An inferred return type is never an error: a body whose branches return
+    /// different static types is dynamically typed, so a join that does not
+    /// hold widens the return slot to `Any` exactly like a mixed bare/value
+    /// return does. A value that is still open after solving is not pinned to
+    /// the earlier branch's type either.
+    fn apply_deferred_returns(&mut self) {
+        for (ret, value) in std::mem::take(&mut self.deferred_returns) {
+            match (self.inf.resolve(ret), self.inf.resolve(value)) {
+                (Ty::Concrete(expected), Ty::Concrete(got)) => {
+                    if !annotation_accepts(expected, got) {
+                        self.force_any(ret);
+                    }
+                }
+                (Ty::Concrete(_), Ty::Var(_)) | (Ty::Var(_), _) => {}
+            }
+        }
+    }
+
     fn apply_raise_checks(&mut self) {
         let checks = std::mem::take(&mut self.checks);
         for check in checks {
@@ -5092,6 +5318,15 @@ impl<'a> Checker<'a> {
                                 // narrowed an unannotated parameter; keep the
                                 // operation dynamic.
                                 self.force_any(op.out);
+                            } else if matches!(binary, BinOp::FloorDiv | BinOp::Mod)
+                                && is_complex_mix(x, y)
+                            {
+                                // Python has no floor division or modulo for
+                                // complex numbers. CPython accepts the source
+                                // and raises TypeError when it runs, so the
+                                // expression stays dynamic instead of becoming
+                                // a compile error.
+                                self.force_any(op.out);
                             } else {
                                 self.unsupported(binary, x, y, op.line, op.col);
                                 self.force_any(op.out);
@@ -5257,6 +5492,7 @@ pub fn check(prog: &LHir, inf: &mut Infer, filename: &str) -> Result<(), Vec<Dia
         spans: HashMap::new(),
         narrow: HashMap::new(),
         widened: HashSet::new(),
+        deferred_returns: Vec::new(),
     };
 
     let functions = prog.functions.clone();
@@ -5266,6 +5502,7 @@ pub fn check(prog: &LHir, inf: &mut Infer, filename: &str) -> Result<(), Vec<Dia
 
     checker.apply_builtin_checks();
     checker.solve_ops();
+    checker.apply_deferred_returns();
     checker.apply_raise_checks();
 
     // Most semantic errors carry only a start column; widen them to the

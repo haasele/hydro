@@ -23,18 +23,20 @@
 //! * `freeze()` pins every currently live object as a persistent root (the
 //!   collector then never reclaims it) and `unfreeze()` releases those roots;
 //!   `get_freeze_count()` reports how many objects are pinned;
-//! * `get_debug()`/`set_debug()` store CPython's debug flags; this collector
-//!   has no cyclic-garbage finalisation pass, so `DEBUG_SAVEALL` does not move
-//!   objects into `gc.garbage`;
+//! * `get_debug()`/`set_debug()` store CPython's debug flags; the collector
+//!   finalizes unreachable `__del__` receivers in place instead of moving them
+//!   to `gc.garbage`, so `DEBUG_SAVEALL` does not populate `gc.garbage`;
 //! * `callbacks` is the persistent callback list (registered callbacks are not
 //!   invoked: the runtime's collector has no collection-start/stop hooks);
 //! * `is_tracked(obj)` reports CPython's classification: immediates and
 //!   immutable scalar payloads are untracked, containers and other mutable
 //!   heap objects are tracked;
-//! * `is_finalized(obj)` is always `False`: the collector runs no finalizers,
-//!   so no object is ever finalized;
-//! * `garbage` is the persistent list of uncollectable objects. This
-//!   collector has no uncollectable objects, so it stays empty and mutable.
+//! * `is_finalized(obj)` reports whether the object's `__del__` has been
+//!   called (or is being called right now), matching CPython's flag; it is
+//!   `False` for a receiver that is only queued for finalization;
+//! * `garbage` is the persistent list of uncollectable objects. The collector
+//!   finalizes every unreachable `__del__` receiver, so there are no
+//!   uncollectable objects and the list stays empty and mutable.
 
 use super::ModuleDef;
 
@@ -147,12 +149,16 @@ fn collect(args: &[i64]) -> i64 {
         Ok(generation) => generation,
         Err(error) => return error,
     };
-    let freed = heap::collect();
+    let freed = heap::collect_explicit();
     let mut state = collector_state();
     state.collections[generation] += 1;
     state.collected[generation] += u64::try_from(freed).unwrap_or(0);
     state.last_object_count = heap::objects();
-    freed
+    // `heap::collect` returns the raw freed count (the ABI contract for
+    // `hydro_gc_collect`); the Python-visible `gc.collect()` returns a tagged
+    // int, so small counts must not leak the raw tag space (count 1 would be
+    // read as `None`, 2 as `False`, ...).
+    int(freed)
 }
 
 fn int(number: i64) -> i64 {

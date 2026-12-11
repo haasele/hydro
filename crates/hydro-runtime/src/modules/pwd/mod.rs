@@ -236,6 +236,14 @@ fn getpwuid(args: &[i64]) -> i64 {
         return type_error("getpwuid() missing required argument 'uid' (pos 1)");
     };
     let Some(uid) = value::as_integer(uid_value) else {
+        // A promoted BigInt is still an `int`; CPython reports it as an
+        // account that cannot exist (`KeyError`), not a type error.
+        if value::is_bigint(uid_value) {
+            return raise_missing(format!(
+                "getpwuid(): uid not found: {}",
+                value::to_string(uid_value)
+            ));
+        }
         return type_error(&format!(
             "getpwuid() argument must be int, not {}",
             value::type_name(uid_value)

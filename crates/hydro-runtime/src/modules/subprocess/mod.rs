@@ -2116,12 +2116,155 @@ fn constant_module(_module: &str, name: &str) -> Option<i64> {
     }
 }
 
+// -------------------------------------------------------------------------
+// Native fallback arity table
+// -------------------------------------------------------------------------
+
+/// The Python-visible provider of `subprocess` is the vendored CPython
+/// source (`stdlib/py/subprocess.py`), so the module has no central
+/// `ModuleSpec` in `hydro_ir::stdlib`. The internal native dispatcher
+/// (`call_native`/`call_native_kw`, used by the runtime's own tests and by
+/// compiled callers that opt into the accelerator) still needs the declared
+/// arity and keyword names to bind slots, so the directory carries its own
+/// table through `ModuleDef::function_spec`.
+const fn kw_spec(
+    name: &'static str,
+    min: usize,
+    max: usize,
+    ret: hydro_ir::Type,
+    params: &'static [&'static str],
+) -> hydro_ir::stdlib::FunctionSpec {
+    hydro_ir::stdlib::FunctionSpec {
+        name,
+        min_args: min,
+        max_args: max,
+        ret,
+        params,
+        dynamic_keywords: false,
+    }
+}
+
+const fn fn_spec(
+    name: &'static str,
+    min: usize,
+    max: usize,
+    ret: hydro_ir::Type,
+) -> hydro_ir::stdlib::FunctionSpec {
+    kw_spec(name, min, max, ret, &[])
+}
+
+static FUNCTION_SPECS: &[hydro_ir::stdlib::FunctionSpec] = &[
+    kw_spec(
+        "run",
+        1,
+        12,
+        hydro_ir::Type::Any,
+        &[
+            "args",
+            "stdin",
+            "input",
+            "stdout",
+            "stderr",
+            "capture_output",
+            "text",
+            "cwd",
+            "timeout",
+            "check",
+            "env",
+            "universal_newlines",
+        ],
+    ),
+    kw_spec(
+        "check_output",
+        1,
+        10,
+        hydro_ir::Type::Any,
+        &[
+            "args", "stdin", "input", "stderr", "cwd", "timeout", "text", "env", "encoding",
+            "errors",
+        ],
+    ),
+    fn_spec(
+        "_args_from_interpreter_flags",
+        0,
+        0,
+        hydro_ir::Type::List,
+    ),
+    fn_spec(
+        "_optim_args_from_interpreter_flags",
+        0,
+        0,
+        hydro_ir::Type::List,
+    ),
+    kw_spec(
+        "check_call",
+        1,
+        9,
+        hydro_ir::Type::Int,
+        &[
+            "args", "stdin", "stdout", "stderr", "shell", "timeout", "cwd", "env", "text",
+        ],
+    ),
+    fn_spec("_cleanup", 0, 0, hydro_ir::Type::None),
+    kw_spec(
+        "call",
+        1,
+        9,
+        hydro_ir::Type::Int,
+        &[
+            "args", "stdin", "stdout", "stderr", "shell", "timeout", "cwd", "env", "text",
+        ],
+    ),
+    kw_spec(
+        "Popen",
+        1,
+        16,
+        hydro_ir::Type::Any,
+        &[
+            "args",
+            "cwd",
+            "stdout",
+            "stderr",
+            "text",
+            "env",
+            "close_fds",
+            "start_new_session",
+            "stdin",
+            "encoding",
+            "errors",
+            "preexec_fn",
+            "bufsize",
+            "shell",
+            "executable",
+            "universal_newlines",
+        ],
+    ),
+    kw_spec(
+        "_popen_wait",
+        1,
+        2,
+        hydro_ir::Type::Int,
+        &["self", "timeout"],
+    ),
+    fn_spec("_popen_poll", 1, 1, hydro_ir::Type::Int),
+    fn_spec("_popen_terminate", 1, 1, hydro_ir::Type::None),
+    fn_spec("_popen_kill", 1, 1, hydro_ir::Type::None),
+    fn_spec("_popen_enter", 1, 1, hydro_ir::Type::Any),
+    fn_spec("_popen_exit", 1, 4, hydro_ir::Type::Bool),
+];
+
+/// Resolves an internal native-fallback function by name.
+pub(crate) fn function_spec(name: &str) -> Option<&'static hydro_ir::stdlib::FunctionSpec> {
+    FUNCTION_SPECS.iter().find(|spec| spec.name == name)
+}
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     call_kw: Some(call_kw_adapter),
     constant_module: Some(constant_module),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

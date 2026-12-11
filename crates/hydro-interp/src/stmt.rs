@@ -107,7 +107,7 @@ impl Interp {
                 else_body,
             } => {
                 let condition = self.eval(cond)?;
-                if self.truthy(condition) {
+                if self.truthy(condition)? {
                     self.exec_stmts(then_body)
                 } else {
                     self.exec_stmts(else_body)
@@ -253,7 +253,7 @@ impl Interp {
             }
             StmtKind::Assert { test, msg } => {
                 let condition = self.eval(test)?;
-                if self.truthy(condition) {
+                if self.truthy(condition)? {
                     return Ok(());
                 }
                 let message = match msg {
@@ -294,7 +294,7 @@ impl Interp {
         loop {
             abi::hydro_safepoint();
             let condition = self.eval(cond)?;
-            if !self.truthy(condition) {
+            if !self.truthy(condition)? {
                 break;
             }
             match self.exec_stmts(body) {
@@ -358,16 +358,16 @@ impl Interp {
             let current = self.scratch_value(current_index);
             let positive = abi::hydro_binop(hydro_ir::BinOp::Gt.code(), step_value, zero);
             self.check(positive)?;
-            if self.truthy(positive) {
+            if self.truthy(positive)? {
                 let comparison = abi::hydro_binop(hydro_ir::BinOp::Lt.code(), current, stop_value);
                 self.check(comparison)?;
-                if !self.truthy(comparison) {
+                if !self.truthy(comparison)? {
                     break;
                 }
             } else {
                 let comparison = abi::hydro_binop(hydro_ir::BinOp::Gt.code(), current, stop_value);
                 self.check(comparison)?;
-                if !self.truthy(comparison) {
+                if !self.truthy(comparison)? {
                     break;
                 }
             }
@@ -598,12 +598,17 @@ impl Interp {
                     return Err(Signal::Raise);
                 }
                 if let Some(value) = self.current_frame().handled.last().copied() {
+                    // RERAISE: preserve the handled object's own context.
+                    abi::hydro_exc_handler_push(value);
                     abi::hydro_raise_value(value);
+                    abi::hydro_exc_handler_pop();
                     return Err(Signal::Raise);
                 }
                 if let Some(value) = self.current_frame().finally_slots.last().copied() {
                     if value != host::none() {
+                        abi::hydro_exc_handler_push(value);
                         abi::hydro_raise_value(value);
+                        abi::hydro_exc_handler_pop();
                         return Err(Signal::Raise);
                     }
                 }
@@ -780,11 +785,16 @@ impl Interp {
         self.current_frame_mut().finally_slots.pop();
         match finally_result {
             Ok(()) => {
-                abi::hydro_exc_handler_pop();
                 if in_flight {
+                    // RERAISE: the parked exception keeps its context exactly,
+                    // including an explicit `__context__ = None`. It is still
+                    // the active handler marker here, so `raise_value` finds
+                    // no *other* exception to chain; pop it afterwards.
                     abi::hydro_raise_value(parked);
+                    abi::hydro_exc_handler_pop();
                     Err(Signal::Raise)
                 } else {
+                    abi::hydro_exc_handler_pop();
                     result
                 }
             }
@@ -893,7 +903,11 @@ impl Interp {
             if abi::hydro_exc_pending() != 0 {
                 result = Err(Signal::Raise);
             } else if remainder != host::none() {
+                // RERAISE: republish the remainder group without adding a
+                // fresh implicit context from the enclosing handler.
+                abi::hydro_exc_handler_push(remainder);
                 abi::hydro_raise_value(remainder);
+                abi::hydro_exc_handler_pop();
                 result = Err(Signal::Raise);
             } else {
                 result = Ok(());
@@ -924,11 +938,14 @@ impl Interp {
         self.current_frame_mut().finally_slots.pop();
         match finally_result {
             Ok(()) => {
-                abi::hydro_exc_handler_pop();
                 if in_flight {
+                    // RERAISE: keep the parked exception's context (the
+                    // marker is still active, so nothing new is chained).
                     abi::hydro_raise_value(parked);
+                    abi::hydro_exc_handler_pop();
                     Err(Signal::Raise)
                 } else {
+                    abi::hydro_exc_handler_pop();
                     result
                 }
             }
@@ -972,8 +989,12 @@ impl Interp {
             return Err(Signal::Raise);
         }
         // Restore the pending exception for the remaining arms and the
-        // handler entry; it is still rooted by the scratch region.
+        // handler entry; it is still rooted by the scratch region. This is a
+        // RERAISE, so the object must keep its own context instead of gaining
+        // the enclosing handler's exception.
+        abi::hydro_exc_handler_push(exception);
         abi::hydro_raise_value(exception);
+        abi::hydro_exc_handler_pop();
         self.scratch_release(mark);
         Ok(caught != 0)
     }

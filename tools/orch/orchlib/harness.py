@@ -7,15 +7,19 @@ import json
 import os
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import gate, guards
+from . import control, coord, gate, guards, scope
 from .task import Task
 
 PROMPT_FILE_LIMIT = 100 * 1024
 PROBE_CACHE = Path(".hydro/orch/probe.json")
+RPC_SHUTDOWN_GRACE = 30.0
+RPC_POLL_SECONDS = 0.2
+CANCEL_UI_METHODS = frozenset({"select", "confirm", "input", "editor", "ask"})
 
 ACCOUNTING_KEYS = {
     "cost_usd": ("total_cost_usd", "cost_usd", "total_cost"),
@@ -34,6 +38,16 @@ OMP_USAGE_KEYS = {
     "total_tokens": "totalTokens",
 }
 ASSISTANT_MESSAGE_EVENTS = ("message_end", "turn_end")
+COORDINATION_SECTION = (
+    "Coordination:\n"
+    "- Cargo commands are queued machine-wide by a build-slot shim; a wait is\n"
+    "  normal. Do not kill or retry queued commands, and do not start parallel\n"
+    "  cargo runs yourself.\n"
+    "- `uv run --python 3.14.9 tools/orch/orch.py board` shows recent notes and\n"
+    "  current slot holders; `orch.py slots` shows holders and waiters.\n"
+    "- Post notes others should know with `orch.py say \"text\"` (for example\n"
+    "  \"changed shared crate X API\"); use `--kind warn` for warnings.\n"
+)
 
 
 @dataclass
@@ -53,6 +67,7 @@ class HarnessRun:
     cache_read_tokens: int | None = None
     cache_write_tokens: int | None = None
     error: str | None = None
+    oom_killed: bool | None = None
 
     def to_dict(self) -> dict:
         """Return a JSON-serializable representation."""
@@ -92,8 +107,30 @@ def build_prompt(task: Task, repo_root: Path | None = None) -> str:
     body_part = body + "\n\n" if body else ""
     if task.harness == "omp":
         note = "Subagents edit only; you run the gate once at the end of each phase.\n\n"
-        return "orchestrate\n\n" + body_part + note + footer
-    return body_part + footer
+        prompt = "orchestrate\n\n" + body_part + note + footer
+    else:
+        prompt = body_part + footer
+    return prompt + "\n" + COORDINATION_SECTION
+
+
+def harness_env(
+    task: Task, repo_root: Path, base: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Return the harness child environment with coordination enabled.
+
+    An explicit ``base`` is used verbatim (tests and callers keep control);
+    without one the harness gets the cargo shim first on PATH plus the lane
+    and task ids, so every cargo command it starts is queued machine-wide.
+    """
+    if base is not None:
+        return dict(base)
+    return coord.apply_child_env(
+        None, task=task.id, lane=coord.lane_name(repo_root)
+    )
+
+
+FIX_LOG_CHAR_LIMIT = 20000
+CMD_ARG_LIMIT = 60000
 
 
 def build_fix_prompt(
@@ -105,6 +142,8 @@ def build_fix_prompt(
 ) -> str:
     """Build a prompt asking the harness to fix a failed gate stage."""
     tail = log_tail.strip() or "(the stage log is empty)"
+    if len(tail) > FIX_LOG_CHAR_LIMIT:
+        tail = "[...truncated...]\n" + tail[-FIX_LOG_CHAR_LIMIT:]
     head = (
         f"The gate stage '{stage}' failed during fix round {round_no} of task {task.id}.\n"
         "Continue from your previous changes and fix the failure. Do not hide it by\n"
@@ -116,13 +155,19 @@ def build_fix_prompt(
 
 
 def build_command(task: Task, prompt_arg: str, effort: str = "max") -> list[str]:
-    """Build the harness argument vector for one invocation."""
+    """Build the harness argument vector for one invocation.
+
+    omp runs in RPC mode: the prompt travels over stdin as a ``prompt``
+    command, so no prompt argument is placed on the command line.  The
+    ``--max-time``/``--max-cost`` flags still apply in RPC mode (omp arms the
+    agent deadline and the session cost gate); the dispatcher's own wall-clock
+    timeout remains the backstop.
+    """
     if task.harness == "omp":
         return [
             "omp",
-            "-p",
             "--mode",
-            "json",
+            "rpc",
             "--no-session",
             "--auto-approve",
             "--thinking",
@@ -131,7 +176,6 @@ def build_command(task: Task, prompt_arg: str, effort: str = "max") -> list[str]
             f"{task.max_minutes:g}m",
             "--max-cost",
             f"{task.max_cost_usd:g}",
-            prompt_arg,
         ]
     return [
         "cmd",
@@ -158,6 +202,12 @@ def prepare_prompt_arg(task: Task, prompt: str, task_dir: Path, round_no: int) -
     path.write_text(prompt, encoding="utf-8")
     if task.harness == "omp" and len(prompt.encode("utf-8")) > PROMPT_FILE_LIMIT:
         return "@" + str(path.resolve())
+    if task.harness == "cmd" and len(prompt.encode("utf-8")) > CMD_ARG_LIMIT:
+        # argv entries are limited (~128 KiB on Linux): hand over by file.
+        return (
+            f"Read the file {path.resolve()} completely and carry out the "
+            "instructions in it exactly; it is your full task prompt."
+        )
     return prompt
 
 
@@ -432,6 +482,277 @@ def read_log_tail(path: Path, count: int = 120) -> str:
     return "\n".join(text.splitlines()[-count:])
 
 
+def rpc_prompt_message(prompt_arg: str) -> str:
+    """Return the prompt text to send as the RPC ``prompt`` command.
+
+    Large prompts are passed to the process through an ``@file`` argument in
+    print mode; in RPC mode the file is read back and sent in the command.
+    """
+    if prompt_arg.startswith("@"):
+        try:
+            return Path(prompt_arg[1:]).read_text(encoding="utf-8")
+        except OSError:
+            return prompt_arg
+    return prompt_arg
+
+
+class _RpcEventReader(threading.Thread):
+    """Copy an omp RPC stdout stream to the output file and watch its events."""
+
+    def __init__(
+        self,
+        stream,
+        out_handle,
+        prompt_id: str,
+        send_json,
+        err_handle,
+    ) -> None:
+        super().__init__(name="orch-omp-rpc", daemon=True)
+        self.stream = stream
+        self.out_handle = out_handle
+        self.prompt_id = prompt_id
+        self.send_json = send_json
+        self.err_handle = err_handle
+        self.finished = threading.Event()
+        self.eof = threading.Event()
+        self.prompt_status: str | None = None
+        self.prompt_seen = False
+        self.error: str | None = None
+
+    def run(self) -> None:
+        """Read lines until EOF, persisting every one before handling it."""
+        try:
+            for line in self.stream:
+                self.out_handle.write(line)
+                self.out_handle.flush()
+                self._handle_line(line)
+        except (OSError, ValueError) as exc:
+            try:
+                self.err_handle.write(f"rpc stream error: {exc}\n")
+            except (OSError, ValueError):
+                pass
+        finally:
+            self.eof.set()
+
+    def _handle_line(self, line: str) -> None:
+        """Track prompt completion and answer extension dialogs."""
+        stripped = line.strip()
+        if not stripped or not stripped.startswith("{"):
+            return
+        try:
+            event = json.loads(stripped)
+        except ValueError:
+            return
+        if not isinstance(event, dict):
+            return
+        etype = event.get("type")
+        if etype == "prompt_result" and event.get("id") == self.prompt_id:
+            self.prompt_seen = True
+            self.prompt_status = str(event.get("status") or "")
+            if event.get("sessionSettled") is False:
+                return
+            self.finished.set()
+        elif etype == "session_settled" and self.prompt_seen:
+            self.finished.set()
+        elif (
+            etype == "response"
+            and event.get("command") == "prompt"
+            and event.get("id") == self.prompt_id
+            and event.get("success") is False
+        ):
+            self.prompt_seen = True
+            self.prompt_status = "error"
+            self.error = str(event.get("error") or "prompt command rejected")
+            self.finished.set()
+        elif etype == "extension_ui_request":
+            self._cancel_dialog(event)
+
+    def _cancel_dialog(self, event: dict) -> None:
+        """Cancel extension dialogs a headless dispatcher cannot answer."""
+        if event.get("method") not in CANCEL_UI_METHODS:
+            return
+        request_id = event.get("id")
+        if not isinstance(request_id, str) or not request_id:
+            return
+        self.send_json(
+            {"type": "extension_ui_response", "id": request_id, "cancelled": True}
+        )
+
+
+def control_handler(send_json, task_dir: Path, round_no: int):
+    """Build the control-line handler for one RPC run."""
+
+    def handle(line: str) -> str:
+        kind, text = control.parse_request(line)
+        if kind in ("steer", "followup"):
+            if not text:
+                return "err: empty message"
+            command_type = "steer" if kind == "steer" else "follow_up"
+            ok = send_json({"type": command_type, "message": text})
+            reply = "ok" if ok else "err: run is finishing"
+        elif kind == "abort":
+            ok = send_json({"type": "abort"})
+            reply = "ok" if ok else "err: run is finishing"
+        else:
+            return f"err: unknown command '{kind or '?'}' (use steer, followup or abort)"
+        control.append_log(task_dir, kind, text, reply, round_no=round_no)
+        return reply
+
+    return handle
+
+
+def _wait_after_kill(process: subprocess.Popen, timeout: float = 10.0) -> int | None:
+    """Wait for a killed harness, escalating only when it still lingers."""
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            return process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            return None
+
+
+def _run_plain(
+    command: list[str],
+    cwd: Path,
+    out_handle,
+    err_handle,
+    env: dict[str, str],
+    timeout_seconds: float,
+    label: str,
+) -> tuple[int | None, bool, str | None]:
+    """Run a non-RPC harness with a hard wall-clock timeout."""
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=out_handle,
+            stderr=err_handle,
+            text=True,
+            start_new_session=True,
+            env=env,
+        )
+    except OSError as exc:
+        err_handle.write(f"cannot start harness: {exc}\n")
+        return None, False, f"cannot start harness '{label}': {exc}"
+    try:
+        return process.wait(timeout=timeout_seconds), False, None
+    except subprocess.TimeoutExpired:
+        kill_process_group(process)
+        return process.wait(), True, None
+
+
+def _run_rpc(
+    task: Task,
+    command: list[str],
+    prompt_arg: str,
+    cwd: Path,
+    task_dir: Path,
+    round_no: int,
+    out_handle,
+    err_handle,
+    env: dict[str, str],
+    timeout_seconds: float,
+) -> tuple[int | None, bool, str | None]:
+    """Run omp in RPC mode: prompt over stdin, end on ``prompt_result``."""
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=err_handle,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+            env=env,
+        )
+    except OSError as exc:
+        err_handle.write(f"cannot start harness: {exc}\n")
+        return None, False, f"cannot start harness '{task.harness}': {exc}"
+    stdin_state = {"open": True}
+    stdin_lock = threading.Lock()
+
+    def send_json(payload: dict) -> bool:
+        data = json.dumps(payload) + "\n"
+        with stdin_lock:
+            if not stdin_state["open"] or process.stdin is None:
+                return False
+            try:
+                process.stdin.write(data)
+                process.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                stdin_state["open"] = False
+                return False
+
+    def close_stdin() -> None:
+        with stdin_lock:
+            stdin_state["open"] = False
+            if process.stdin is not None:
+                try:
+                    process.stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+    prompt_id = f"orch-prompt-{round_no}"
+    reader = _RpcEventReader(process.stdout, out_handle, prompt_id, send_json, err_handle)
+    reader.start()
+    server: control.ControlServer | None = None
+    exit_code: int | None = None
+    timed_out = False
+    try:
+        server = control.ControlServer(
+            control.control_path(task_dir), control_handler(send_json, task_dir, round_no)
+        )
+        try:
+            server.start()
+        except control.ControlError as exc:
+            server = None
+            err_handle.write(f"warning: steering unavailable: {exc}\n")
+        send_json(
+            {"id": prompt_id, "type": "prompt", "message": rpc_prompt_message(prompt_arg)}
+        )
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            if reader.finished.wait(timeout=RPC_POLL_SECONDS):
+                break
+            if reader.eof.is_set() or process.poll() is not None:
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+        if timed_out:
+            kill_process_group(process)
+            exit_code = _wait_after_kill(process)
+        else:
+            close_stdin()
+            try:
+                exit_code = process.wait(timeout=RPC_SHUTDOWN_GRACE)
+            except subprocess.TimeoutExpired:
+                kill_process_group(process)
+                exit_code = _wait_after_kill(process)
+    except BaseException:
+        kill_process_group(process)
+        raise
+    finally:
+        if server is not None:
+            server.close()
+        close_stdin()
+    reader.join(timeout=5)
+    if process.stdout is not None:
+        try:
+            process.stdout.close()
+        except (OSError, ValueError):
+            pass
+    return exit_code, timed_out, reader.error
+
+
 def run_harness(
     task: Task,
     prompt_arg: str,
@@ -440,40 +761,70 @@ def run_harness(
     round_no: int,
     effort: str = "max",
     env: dict[str, str] | None = None,
+    mem_max: str | None = None,
 ) -> HarnessRun:
-    """Run the harness once with a hard timeout and file-captured output."""
+    """Run the harness once with a hard timeout and file-captured output.
+
+    omp runs in RPC mode with an open stdin and a steering socket; cmd is
+    unchanged.  Both run inside a memory-limited systemd user scope when one
+    is available (``HYDRO_AGENT_MEM_MAX``).
+    """
     command = build_command(task, prompt_arg, effort)
+    child_env = harness_env(task, repo_root, env)
     suffix = "" if round_no == 0 else f".fix{round_no}"
     out_path = Path(task_dir) / f"{task.harness}{suffix}.out.jsonl"
     err_path = Path(task_dir) / f"{task.harness}{suffix}.err.log"
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    unit = scope.unit_name(coord.lane_name(repo_root), task.id, round_no)
     started = time.monotonic()
     exit_code: int | None = None
     timed_out = False
     error: str | None = None
+    oom_killed: bool | None = None
+    wrapped = False
     with out_path.open("w", encoding="utf-8") as out_handle:
         with err_path.open("w", encoding="utf-8") as err_handle:
-            try:
-                process = subprocess.Popen(
-                    command,
-                    cwd=repo_root,
-                    stdin=subprocess.DEVNULL,
-                    stdout=out_handle,
-                    stderr=err_handle,
-                    text=True,
-                    start_new_session=True,
-                    env=env,
+            launch = scope.wrap(command, unit, mem_max)
+            if launch is None:
+                err_handle.write(
+                    "warning: systemd user scopes unavailable; running without a "
+                    f"memory limit ({scope.MEM_ENV}={scope.mem_max(mem_max)} not enforced)\n"
                 )
-            except OSError as exc:
-                err_handle.write(f"cannot start harness: {exc}\n")
-                error = f"cannot start harness '{command[0]}': {exc}"
+                err_handle.flush()
+                launch = command
             else:
-                try:
-                    exit_code = process.wait(timeout=task.max_minutes * 60)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    kill_process_group(process)
-                    exit_code = process.wait()
+                wrapped = True
+                scope.reset_unit(unit)
+            if task.harness == "omp":
+                exit_code, timed_out, error = _run_rpc(
+                    task,
+                    launch,
+                    prompt_arg,
+                    repo_root,
+                    task_dir,
+                    round_no,
+                    out_handle,
+                    err_handle,
+                    child_env,
+                    task.max_minutes * 60,
+                )
+            else:
+                exit_code, timed_out, error = _run_plain(
+                    launch,
+                    repo_root,
+                    out_handle,
+                    err_handle,
+                    child_env,
+                    task.max_minutes * 60,
+                    task.harness,
+                )
+            if wrapped:
+                if timed_out:
+                    scope.stop_unit(unit)
+                    oom_killed = scope.oom_killed(unit)
+                else:
+                    oom_killed = scope.oom_killed(unit)
+                    scope.stop_unit(unit)
     duration = round(time.monotonic() - started, 3)
     numbers = parse_harness_output(out_path)
     if all(value is None for value in numbers.values()):
@@ -492,4 +843,5 @@ def run_harness(
         cache_read_tokens=numbers["cache_read_tokens"],
         cache_write_tokens=numbers["cache_write_tokens"],
         error=error,
+        oom_killed=oom_killed,
     )

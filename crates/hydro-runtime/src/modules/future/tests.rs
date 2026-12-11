@@ -112,9 +112,12 @@ fn future_and_types_are_reachable() {
 
     let mapping = value::dict_new(vec![(string("a"), int(1))]);
     let namespace = call("types", "SimpleNamespace", &[mapping]);
+    // `SimpleNamespace` is a real instance with a live `__dict__`, so the
+    // constructor mapping lands in the instance attribute table.
+    assert_eq!(value::instance_attr(namespace, "a"), Some(int(1)));
     assert_eq!(
-        value::as_namespace(namespace).map(|pairs| pairs.len()),
-        Some(1)
+        value::instance_class_name(namespace),
+        Some("SimpleNamespace")
     );
     assert!(!exc::pending());
 }

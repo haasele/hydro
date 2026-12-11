@@ -2198,15 +2198,18 @@ fn is_abstract_class(obj: i64) -> bool {
             .iter()
             .any(|&ancestor| value::class_display_name(ancestor) == Some("ABCMeta"));
     if is_abc {
+        // `ABCMeta.__abstractmethods__` reports the effective set for the
+        // class itself (walking the namespace and honoring overrides), so an
+        // empty set means the class implements every inherited abstract
+        // method. Recursing into bases would wrongly keep a class abstract
+        // after it overrides the last abstract method (test_abc's class E).
         let methods = crate::modules::abc::call("ABCMeta.__abstractmethods__", &[obj]);
         if exc::pending() {
             return false;
         }
-        if value::as_set(methods).is_some_and(|names| !names.is_empty()) {
-            return true;
-        }
+        return value::as_set(methods).is_some_and(|names| !names.is_empty());
     }
-    class_bases(obj).into_iter().any(is_abstract_class)
+    false
 }
 
 // -------------------------------------------------------------------------

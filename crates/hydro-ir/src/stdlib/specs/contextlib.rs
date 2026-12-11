@@ -25,6 +25,16 @@ pub static CONTEXTLIB: ModuleSpec = ModuleSpec {
         f("suppress", 0, usize::MAX, Type::Any),
         kw("nullcontext", 0, 1, Type::Any, &["enter_result"]),
         f("contextmanager", 1, 1, Type::Any),
+        // `asynccontextmanager(func)`: the async spelling of `contextmanager`.
+        // The decorated coroutine/generator function is invoked with the
+        // call's positional and keyword arguments, like the sync helper.
+        f("asynccontextmanager", 1, 1, Type::Any),
+        // `aclosing(thing)`: the async equivalent of `closing`, awaiting
+        // `thing.aclose()` from `__aexit__`.
+        f("aclosing", 1, 1, Type::Any),
+        // `chdir(path)`: temporarily change `os.getcwd()`, restoring the
+        // previous directory on exit (re-entrant through its own stack).
+        f("chdir", 1, 1, Type::Any),
         // `redirect_stdout(new_target)` / `redirect_stderr(new_target)`: the
         // `_RedirectStream` managers that rebind `sys.stdout`/`sys.stderr` for
         // the duration of the block and restore the previous target on exit.
@@ -92,6 +102,12 @@ pub static CONTEXTLIB: ModuleSpec = ModuleSpec {
         c("AbstractAsyncContextManager", Type::Any),
         // The concrete manager `contextmanager` wraps generators in.
         c("_GeneratorContextManager", Type::Any),
+        // The async exit stack: a class value (subclassed by tests and by
+        // `SyncAsyncExitStack`), constructed with no arguments.
+        c("AsyncExitStack", Type::Any),
+        // The concrete manager `asynccontextmanager` wraps async generators
+        // in.
+        c("_AsyncGeneratorContextManager", Type::Any),
     ],
 };
 

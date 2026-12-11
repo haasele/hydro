@@ -35,6 +35,7 @@
 //! * The runtime has no Python compiler/parser dependency, so `parse`
 //!   implements the expression grammar used by annotation strings (names,
 //!   attributes, subscripts, calls, literals, containers, slices, unary and
+<<<<<<< HEAD
 //!   binary/boolean/comparison operators) plus the statement forms the AST
 //!   surface exposes: `def`/`async def` (decorators, annotated and defaulted
 //!   parameters, `*args`/`**kwargs`, keyword-only parameters, return
@@ -57,6 +58,26 @@
 //!   expression and statement nodes (including docstrings, f/t-strings,
 //!   imports, assignments, control flow and PEP 695 type parameters).
 //!   Invalid nodes raise `ValueError`, like CPython's unparser.
+=======
+//!   binary/boolean/comparison operators), the simple statement forms
+//!   (`Assign`, `AugAssign`, expression statements), the compound statements
+//!   used by tooling (`def`/`async def`, `for`/`async for`, `with`/`async
+//!   with`, `while`, `try`), and `pass`/`return`/`break`/`continue`.
+//!   `mode="func_type"` returns a `FunctionType`. Statements outside that
+//!   subset raise a tagged `NotImplementedError` instead of returning a
+//!   fabricated empty tree.
+//! * `type_comments=True` records the type comment of `def`/`async def`,
+//!   `for`, `with` and `Assign` nodes, the per-parameter `type_comment` of
+//!   `ast.arg`, and `# type: ignore` comments in `Module.type_ignores`.
+//!   Comments in other positions raise `SyntaxError`, matching CPython.
+//! * `feature_version` gates the grammar features the subset implements:
+//!   `async`/`await` (3.5), `@` (3.5), async comprehensions and numeric
+//!   underscores (3.6), and positional-only parameters (3.8).
+//! * `unparse` reconstructs the canonical expression text; a parsed
+//!   `Module`/`Expression` remembers its source and returns it verbatim.
+//!   Unsupported node kinds raise a tagged `NotImplementedError`, never a fake
+//!   empty string.
+>>>>>>> main
 
 use super::ModuleDef;
 
@@ -102,12 +123,15 @@ const NODE_SPECS: &[NodeSpec] = &[
         init: init_Expression,
     },
     NodeSpec {
+<<<<<<< HEAD
         name: "Interactive",
         base: "mod",
         fields: &["body"],
         init: init_Interactive,
     },
     NodeSpec {
+=======
+>>>>>>> main
         name: "FunctionType",
         base: "mod",
         fields: &["argtypes", "returns"],
@@ -774,7 +798,10 @@ macro_rules! node_init {
 
 node_init!(init_Module, ["body", "type_ignores"]);
 node_init!(init_Expression, ["body"]);
+<<<<<<< HEAD
 node_init!(init_Interactive, ["body"]);
+=======
+>>>>>>> main
 node_init!(init_FunctionType, ["argtypes", "returns"]);
 node_init!(init_Expr, ["value"]);
 node_init!(init_Name, ["id", "ctx"]);
@@ -1433,25 +1460,61 @@ fn parse_source(args: &[i64], keywords: &[(String, i64)]) -> i64 {
             None => return type_error("parse() argument 'mode' must be a string"),
         },
     };
+<<<<<<< HEAD
     if type_comments != NONE && type_comments != value::FALSE && type_comments != value::TRUE {
         return type_error("parse() argument 'type_comments' must be a bool");
     }
     let type_comments = type_comments == value::TRUE;
+=======
+    let collect_type_comments = type_comments != NONE && value::truthy(type_comments);
+>>>>>>> main
     if feature_version != NONE && !valid_feature_version(feature_version) {
         return type_error("parse() argument 'feature_version' must be an int or a version tuple");
     }
+    let version = feature_minor(feature_version);
     let source = source.to_string();
     // Parsed nodes are accumulated in Rust-side vectors the collector cannot
     // scan; root each one until the parse returns so a collection mid-parse
     // cannot free a node that is not yet attached to its parent.
     let _protection = ParseProtection::enter();
     match mode.as_str() {
+<<<<<<< HEAD
         "eval" => parse_expression_source(&source, &filename),
         "exec" => parse_module_source(&source, &filename, type_comments),
         "single" => parse_interactive_source(&source, &filename, type_comments),
         "func_type" => parse_function_type_source(&source, &filename),
+=======
+        "eval" => parse_expression_source(&source, &filename, version),
+        "exec" | "single" => {
+            parse_module_source(&source, &filename, collect_type_comments, version)
+        }
+        "func_type" => parse_func_type_source(&source, &filename),
+>>>>>>> main
         other => exc::raise_with_message(VALUE_ERROR, &format!("unknown parse mode {other:?}")),
     }
+}
+
+/// Current CPython minor version assumed when `feature_version` is omitted.
+const DEFAULT_FEATURE_MINOR: u16 = 14;
+
+/// The Python minor version a `feature_version` argument selects.
+fn feature_minor(version_value: i64) -> u16 {
+    let clamp = |number: i64| number.clamp(0, i64::from(u16::MAX)) as u16;
+    if version_value == NONE {
+        return DEFAULT_FEATURE_MINOR;
+    }
+    if let Some(number) = value::as_integer(version_value) {
+        return clamp(number);
+    }
+    let items = value::as_tuple(version_value)
+        .map(|items| items.to_vec())
+        .or_else(|| value::as_list(version_value).map(|items| items.to_vec()));
+    if let Some(items) = items {
+        if let Some(number) = items.get(1).and_then(|item| value::as_integer(*item)) {
+            return clamp(number);
+        }
+    }
+    DEFAULT_FEATURE_MINOR
 }
 
 fn valid_feature_version(value: i64) -> bool {
@@ -1473,9 +1536,654 @@ fn syntax_error(filename: &str, message: &str) -> i64 {
     exc::raise_with_message(SYNTAX_ERROR, &format!("{filename}: {message}"))
 }
 
+<<<<<<< HEAD
 fn parse_expression_source(source: &str, filename: &str) -> i64 {
     set_line_context(source, &text_positions(source, 1, 0));
     let expression = match parse_testlist(source) {
+=======
+/// One `#` comment, stored without the leading `#`.
+struct SourceComment {
+    text: String,
+}
+
+/// The code and trailing comment of one physical line inside a logical line.
+/// `start`/`end` are character offsets into [`LogicalLine::code`].
+struct PhysicalPart {
+    number: usize,
+    start: usize,
+    end: usize,
+    comment: Option<SourceComment>,
+}
+
+/// One logical source line: the physical lines joined at bracket/backslash
+/// continuations, with comments removed and indentation recorded separately.
+struct LogicalLine {
+    indent: usize,
+    code: String,
+    parts: Vec<PhysicalPart>,
+}
+
+impl LogicalLine {
+    fn trimmed(&self) -> &str {
+        self.code.trim()
+    }
+
+    fn last_comment(&self) -> Option<&str> {
+        self.parts
+            .last()
+            .and_then(|part| part.comment.as_ref())
+            .map(|comment| comment.text.as_str())
+    }
+
+    /// Index of the physical part that contains `offset`. An offset on a part
+    /// boundary belongs to the earlier part (the token ended there).
+    fn part_index_for_offset(&self, offset: usize) -> Option<usize> {
+        for (index, part) in self.parts.iter().enumerate() {
+            if offset < part.end {
+                return Some(index);
+            }
+        }
+        if self.parts.is_empty() {
+            None
+        } else {
+            Some(self.parts.len() - 1)
+        }
+    }
+}
+
+/// Accumulates physical lines into logical lines while scanning the source.
+struct LineAccumulator {
+    lines: Vec<LogicalLine>,
+    code: Vec<char>,
+    parts: Vec<PhysicalPart>,
+    part_start: usize,
+    part_number: usize,
+    indent: usize,
+    indent_known: bool,
+    comment: Option<SourceComment>,
+    depth: i32,
+    quote: Option<char>,
+    triple: bool,
+    escaped: bool,
+    at_line_start: bool,
+    leading: usize,
+}
+
+impl LineAccumulator {
+    fn new() -> LineAccumulator {
+        LineAccumulator {
+            lines: Vec::new(),
+            code: Vec::new(),
+            parts: Vec::new(),
+            part_start: 0,
+            part_number: 1,
+            indent: 0,
+            indent_known: false,
+            comment: None,
+            depth: 0,
+            quote: None,
+            triple: false,
+            escaped: false,
+            at_line_start: true,
+            leading: 0,
+        }
+    }
+
+    fn end_part(&mut self) {
+        self.parts.push(PhysicalPart {
+            number: self.part_number,
+            start: self.part_start,
+            end: self.code.len(),
+            comment: self.comment.take(),
+        });
+        self.part_start = self.code.len();
+    }
+
+    fn finish_line(&mut self, next_physical_line: bool) {
+        self.end_part();
+        let has_comment = self.parts.iter().any(|part| part.comment.is_some());
+        if !self.code.is_empty() || has_comment {
+            let line = LogicalLine {
+                indent: self.indent,
+                code: self.code.iter().collect(),
+                parts: std::mem::take(&mut self.parts),
+            };
+            self.lines.push(line);
+        } else {
+            self.parts.clear();
+        }
+        self.code.clear();
+        self.part_start = 0;
+        self.indent = 0;
+        self.indent_known = false;
+        self.leading = 0;
+        if next_physical_line {
+            self.part_number += 1;
+            self.at_line_start = true;
+        } else {
+            // A top-level `;` ends the statement but not the physical line.
+            self.at_line_start = false;
+            self.indent_known = true;
+        }
+    }
+
+    /// Continues the logical line on a new physical line at `separator`.
+    fn continue_line(&mut self, separator: char) {
+        self.end_part();
+        self.code.push(separator);
+        self.part_start = self.code.len();
+        self.part_number += 1;
+        self.at_line_start = true;
+        self.leading = 0;
+    }
+}
+
+/// Splits `source` into logical lines, keeping comments per physical line.
+fn build_logical_lines(source: &str) -> Vec<LogicalLine> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut acc = LineAccumulator::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+
+        // Skip the indentation of each physical line, but never string content.
+        if acc.at_line_start && acc.quote.is_none() {
+            if ch == ' ' || ch == '\t' || ch == '\r' {
+                acc.leading += 1;
+                index += 1;
+                continue;
+            }
+            acc.at_line_start = false;
+            if ch != '\n' && !acc.indent_known {
+                acc.indent = acc.leading;
+                acc.indent_known = true;
+            }
+        }
+
+        if let Some(quote) = acc.quote {
+            acc.code.push(ch);
+            index += 1;
+            if acc.escaped {
+                acc.escaped = false;
+            } else if ch == '\\' {
+                acc.escaped = true;
+            } else if ch == '\n' {
+                acc.end_part();
+                acc.part_number += 1;
+                acc.at_line_start = true;
+                acc.leading = 0;
+            } else if ch == quote {
+                if acc.triple {
+                    if index + 1 < chars.len()
+                        && chars[index] == quote
+                        && chars[index + 1] == quote
+                    {
+                        acc.code.push(quote);
+                        acc.code.push(quote);
+                        index += 2;
+                        acc.quote = None;
+                        acc.triple = false;
+                    }
+                } else {
+                    acc.quote = None;
+                    acc.triple = false;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '#' => {
+                index += 1;
+                let mut text = String::new();
+                while index < chars.len() && chars[index] != '\n' {
+                    if chars[index] != '\r' {
+                        text.push(chars[index]);
+                    }
+                    index += 1;
+                }
+                acc.comment = Some(SourceComment { text });
+            }
+            '\n' => {
+                if acc.depth > 0 {
+                    acc.continue_line(' ');
+                } else {
+                    acc.finish_line(true);
+                }
+                index += 1;
+            }
+            ';' if acc.depth == 0 => {
+                acc.finish_line(false);
+                index += 1;
+            }
+            '\\' if index + 1 < chars.len() && chars[index + 1] == '\n' => {
+                acc.continue_line(' ');
+                index += 2;
+            }
+            quote @ ('\'' | '"') => {
+                acc.code.push(quote);
+                let triple = index + 2 < chars.len()
+                    && chars[index + 1] == quote
+                    && chars[index + 2] == quote;
+                if triple {
+                    acc.code.push(quote);
+                    acc.code.push(quote);
+                    index += 3;
+                    acc.triple = true;
+                } else {
+                    index += 1;
+                    acc.triple = false;
+                }
+                acc.quote = Some(quote);
+                acc.escaped = false;
+            }
+            '(' | '[' | '{' => {
+                acc.depth += 1;
+                acc.code.push(ch);
+                index += 1;
+            }
+            ')' | ']' | '}' => {
+                acc.depth = (acc.depth - 1).max(0);
+                acc.code.push(ch);
+                index += 1;
+            }
+            _ => {
+                acc.code.push(ch);
+                index += 1;
+            }
+        }
+    }
+    acc.finish_line(true);
+    acc.lines
+}
+
+/// Splits a `# type:` comment into `(is_ignore, text)`.
+///
+/// `text` is the type comment itself or, for `# type: ignore[...]`, the tag
+/// after `ignore` (kept verbatim, including its leading space).
+fn split_type_comment(comment: &str) -> Option<(bool, &str)> {
+    let rest = comment.trim_start().strip_prefix("type:")?;
+    let rest = rest.trim_start();
+    if rest == "ignore"
+        || rest.starts_with("ignore ")
+        || rest.starts_with("ignore[")
+        || rest.starts_with("ignore=")
+    {
+        Some((true, &rest["ignore".len()..]))
+    } else {
+        Some((false, rest))
+    }
+}
+
+fn is_identifier_char(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
+fn char_slice(chars: &[char], start: usize, end: usize) -> String {
+    chars[start..end].iter().collect()
+}
+
+fn skip_char_spaces(chars: &[char], mut index: usize) -> usize {
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    index
+}
+
+fn trim_char_range(chars: &[char], mut start: usize, mut end: usize) -> (usize, usize) {
+    while start < end && chars[start].is_whitespace() {
+        start += 1;
+    }
+    while end > start && chars[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// Index of the bracket matching the one at `open`.
+fn matching_close(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut index = open;
+    while index < chars.len() {
+        let ch = chars[index];
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Splits `chars` at each top-level `separator`, returning character ranges.
+fn split_top_level_ranges(chars: &[char], separator: char) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ if ch == separator && depth == 0 => {
+                ranges.push((start, index));
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    ranges.push((start, chars.len()));
+    ranges
+}
+
+/// Finds `needle` at bracket depth zero, outside strings, as a whole word.
+fn find_top_level_chars(haystack: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut index = 0usize;
+    while index < haystack.len() {
+        let ch = haystack[index];
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                index += 1;
+                continue;
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                index += 1;
+                continue;
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 && haystack[index..].starts_with(needle) {
+            let after = index + needle.len();
+            let before_ok = index == 0 || !is_identifier_char(haystack[index - 1]);
+            let after_ok = after >= haystack.len() || !is_identifier_char(haystack[after]);
+            if before_ok && after_ok {
+                return Some(index);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The first word of a statement.
+fn first_word(code: &str) -> &str {
+    let end = code
+        .char_indices()
+        .find(|(_, ch)| !is_identifier_char(*ch))
+        .map_or(code.len(), |(index, _)| index);
+    &code[..end]
+}
+
+/// A top-level augmented-assignment operator: `(position, node name, length)`.
+fn find_augassign(chars: &[char]) -> Option<(usize, &'static str, usize)> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                index += 1;
+                continue;
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                index += 1;
+                continue;
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 {
+            let next = chars.get(index + 1).copied().unwrap_or(' ');
+            let third = chars.get(index + 2).copied().unwrap_or(' ');
+            let operator = match (ch, next) {
+                ('/', '/') if third == '=' => Some(("FloorDiv", 3)),
+                ('*', '*') if third == '=' => Some(("Pow", 3)),
+                ('<', '<') if third == '=' => Some(("LShift", 3)),
+                ('>', '>') if third == '=' => Some(("RShift", 3)),
+                ('+', '=') => Some(("Add", 2)),
+                ('-', '=') => Some(("Sub", 2)),
+                ('*', '=') => Some(("Mult", 2)),
+                ('@', '=') => Some(("MatMult", 2)),
+                ('/', '=') => Some(("Div", 2)),
+                ('%', '=') => Some(("Mod", 2)),
+                ('&', '=') => Some(("BitAnd", 2)),
+                ('|', '=') => Some(("BitOr", 2)),
+                ('^', '=') => Some(("BitXor", 2)),
+                _ => None,
+            };
+            if let Some(found) = operator {
+                return Some((index, found.0, found.1));
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Character positions of the top-level assignment `=` signs.
+fn find_assignment_equals(chars: &[char]) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                index += 1;
+                continue;
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                index += 1;
+                continue;
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if ch == '=' && depth == 0 {
+            let previous = index.checked_sub(1).map_or(' ', |before| chars[before]);
+            let next = chars.get(index + 1).copied().unwrap_or(' ');
+            let part_of_operator = matches!(
+                previous,
+                '=' | '<' | '>' | '!' | '+' | '-' | '*' | '/' | '%' | '@' | '&' | '|' | '^' | ':'
+                    | '~'
+            );
+            if next != '=' && !part_of_operator {
+                positions.push(index);
+            }
+        }
+        index += 1;
+    }
+    positions
+}
+
+/// Statement source without the trailing `:` that opens its suite.
+fn header_without_colon(line: &LogicalLine) -> Result<Vec<char>, ParseFailure> {
+    let mut chars: Vec<char> = line.trimmed().chars().collect();
+    while chars.last().is_some_and(|ch| ch.is_whitespace()) {
+        chars.pop();
+    }
+    if chars.pop() != Some(':') {
+        return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+    }
+    while chars.last().is_some_and(|ch| ch.is_whitespace()) {
+        chars.pop();
+    }
+    Ok(chars)
+}
+
+/// The part of `header` after `keyword`, trimmed.
+fn strip_keyword_prefix(header: &[char], keyword: &str) -> Vec<char> {
+    let length = keyword.chars().count();
+    let rest = if header.len() >= length {
+        &header[length..]
+    } else {
+        &[]
+    };
+    let (start, end) = trim_char_range(rest, 0, rest.len());
+    rest[start..end].to_vec()
+}
+
+fn is_reserved_identifier(name: &str) -> bool {
+    matches!(
+        name,
+        "False"
+            | "None"
+            | "True"
+            | "and"
+            | "as"
+            | "assert"
+            | "async"
+            | "await"
+            | "break"
+            | "class"
+            | "continue"
+            | "def"
+            | "del"
+            | "elif"
+            | "else"
+            | "except"
+            | "finally"
+            | "for"
+            | "from"
+            | "global"
+            | "if"
+            | "import"
+            | "in"
+            | "is"
+            | "lambda"
+            | "nonlocal"
+            | "not"
+            | "or"
+            | "pass"
+            | "raise"
+            | "return"
+            | "try"
+            | "while"
+            | "with"
+            | "yield"
+    )
+}
+
+/// Keywords handled by the runtime AST surface but not by its statement
+/// subset; they surface as a tagged `NotImplementedError`.
+fn unsupported_keyword(word: &str) -> Option<&'static str> {
+    const KEYWORDS: &[&str] = &[
+        "class", "import", "from", "if", "elif", "else", "raise", "assert", "del", "global",
+        "nonlocal", "yield", "match", "case", "lambda", "except", "finally",
+    ];
+    KEYWORDS.iter().copied().find(|keyword| *keyword == word)
+}
+
+enum ParseFailure {
+    /// Reported with the source filename prefix.
+    Syntax(String),
+    /// Reported verbatim (CPython's message is the whole `SyntaxError` text).
+    Message(String),
+    Unsupported(&'static str),
+}
+
+fn parse_expression_source(source: &str, filename: &str, version: u16) -> i64 {
+    let mut parser = ExprParser::new_with_version(source, version);
+    let expression = match parser.parse_eval() {
+>>>>>>> main
         Ok(value) => value,
         Err(StatementError::Unsupported(_)) | Err(StatementError::Syntax(_)) => {
             return syntax_error(filename, "invalid syntax");
@@ -1490,11 +2198,30 @@ fn parse_expression_source(source: &str, filename: &str) -> i64 {
     node
 }
 
+<<<<<<< HEAD
 fn parse_module_source(source: &str, filename: &str, type_comments: bool) -> i64 {
     let mut parser = ModuleParser::new(source, type_comments);
     let body = match parser.parse_module() {
         Ok(body) => body,
         Err(StatementError::Unsupported(keyword)) => {
+=======
+fn parse_module_source(source: &str, filename: &str, type_comments: bool, version: u16) -> i64 {
+    let lines = build_logical_lines(source);
+    let mut parser = StatementParser {
+        lines: &lines,
+        index: 0,
+        version,
+        type_comments,
+        type_ignores: Vec::new(),
+    };
+    let (body, type_ignores) = match parser.parse_module() {
+        Ok(result) => result,
+        Err(ParseFailure::Syntax(message)) => return syntax_error(filename, &message),
+        Err(ParseFailure::Message(message)) => {
+            return exc::raise_with_message(SYNTAX_ERROR, &message)
+        }
+        Err(ParseFailure::Unsupported(keyword)) => {
+>>>>>>> main
             return exc::raise_with_message(
                 NOT_IMPLEMENTED_ERROR,
                 &format!(
@@ -1502,11 +2229,18 @@ fn parse_module_source(source: &str, filename: &str, type_comments: bool) -> i64
                 ),
             )
         }
+<<<<<<< HEAD
         Err(StatementError::Syntax(message)) => return syntax_error(filename, &message),
     };
     let type_ignores = value::list_new(parser.type_ignores);
     let node = build_node("Module", &[value::list_new(body), type_ignores], &[]);
     fill_missing_positions(node, 1, 0, 1, 0, 0);
+=======
+    };
+    let body = value::list_new(body);
+    let type_ignores = value::list_new(type_ignores);
+    let node = build_node("Module", &[body, type_ignores], &[]);
+>>>>>>> main
     let source_value = value::str_alloc(source.to_string());
     let roots = heap::root_values(&[node, source_value]);
     value::instance_setattr(node, "_source".to_string(), source_value);
@@ -1514,6 +2248,7 @@ fn parse_module_source(source: &str, filename: &str, type_comments: bool) -> i64
     node
 }
 
+<<<<<<< HEAD
 fn parse_interactive_source(source: &str, filename: &str, type_comments: bool) -> i64 {
     let mut parser = ModuleParser::new(source, type_comments);
     let body = match parser.parse_module() {
@@ -3821,20 +4556,709 @@ fn parse_type_params_at(
     let params = parse_type_params(&text[*cursor + 1..close])?;
     *cursor = close + 1;
     Ok(params)
+=======
+fn parse_func_type_source(source: &str, filename: &str) -> i64 {
+    match parse_func_type(source) {
+        Ok(node) => node,
+        Err(message) => syntax_error(filename, &message),
+    }
+>>>>>>> main
 }
 
-/// The leading keyword of a source statement, when it is not an expression.
-fn statement_keyword(source: &str) -> Option<&'static str> {
-    let words = [
-        "def", "class", "import", "from", "if", "elif", "else", "for", "while", "with", "try",
-        "except", "finally", "return", "yield", "raise", "pass", "break", "continue", "del",
-        "global", "nonlocal", "assert", "async", "await", "match", "case", "lambda",
-    ];
-    let first: String = source
-        .chars()
-        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-        .collect();
-    words.iter().copied().find(|word| first.as_str() == *word)
+/// `mode="func_type"`: `(argtypes) -> returns`.
+fn parse_func_type(source: &str) -> Result<i64, String> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut index = skip_char_spaces(&chars, 0);
+    if chars.get(index) != Some(&'(') {
+        return Err("expected '('".to_string());
+    }
+    let close =
+        matching_close(&chars, index).ok_or_else(|| "unbalanced parentheses".to_string())?;
+    let params = &chars[index + 1..close];
+    index = skip_char_spaces(&chars, close + 1);
+    if !(chars.get(index) == Some(&'-') && chars.get(index + 1) == Some(&'>')) {
+        return Err("expected '->'".to_string());
+    }
+    let returns_text = char_slice(&chars, index + 2, chars.len());
+    if returns_text.trim().is_empty() {
+        return Err("expected a return annotation".to_string());
+    }
+    let mut argtypes = Vec::new();
+    let mut seen_star = false;
+    let mut seen_double_star = false;
+    for (range_start, range_end) in split_top_level_ranges(params, ',') {
+        let (start, end) = trim_char_range(params, range_start, range_end);
+        if start == end {
+            continue;
+        }
+        let mut position = start;
+        while position < end && params[position] == '*' {
+            position += 1;
+        }
+        match position - start {
+            0 => {
+                if seen_star || seen_double_star {
+                    return Err("invalid syntax".to_string());
+                }
+            }
+            1 => {
+                if seen_star || seen_double_star {
+                    return Err("invalid syntax".to_string());
+                }
+                seen_star = true;
+            }
+            2 => {
+                if seen_double_star {
+                    return Err("invalid syntax".to_string());
+                }
+                seen_double_star = true;
+            }
+            _ => return Err("invalid syntax".to_string()),
+        }
+        let text = char_slice(params, position, end);
+        if text.trim().is_empty() {
+            return Err("invalid syntax".to_string());
+        }
+        let mut parser = ExprParser::new_with_version(text.trim(), DEFAULT_FEATURE_MINOR);
+        argtypes.push(parser.parse_eval()?);
+    }
+    let mut parser = ExprParser::new_with_version(returns_text.trim(), DEFAULT_FEATURE_MINOR);
+    let returns = parser.parse_eval()?;
+    Ok(build_node(
+        "FunctionType",
+        &[value::list_new(argtypes), returns],
+        &[],
+    ))
+}
+
+/// Parses the statement subset into native AST nodes.
+struct StatementParser<'a> {
+    lines: &'a [LogicalLine],
+    index: usize,
+    version: u16,
+    type_comments: bool,
+    type_ignores: Vec<i64>,
+}
+
+impl<'a> StatementParser<'a> {
+    fn parse_module(&mut self) -> Result<(Vec<i64>, Vec<i64>), ParseFailure> {
+        let body = self.parse_block(0)?;
+        if self.type_comments {
+            self.collect_type_ignores();
+        }
+        Ok((body, std::mem::take(&mut self.type_ignores)))
+    }
+
+    fn collect_type_ignores(&mut self) {
+        let mut ignores = Vec::new();
+        for line in self.lines {
+            for part in &line.parts {
+                let Some(comment) = &part.comment else {
+                    continue;
+                };
+                let Some((true, tag)) = split_type_comment(&comment.text) else {
+                    continue;
+                };
+                let lineno = ops::int_result(part.number as i64);
+                let tag = value::str_alloc(tag.to_string());
+                ignores.push(build_node("TypeIgnore", &[lineno, tag], &[]));
+            }
+        }
+        self.type_ignores = ignores;
+    }
+
+    fn parse_block(&mut self, indent: usize) -> Result<Vec<i64>, ParseFailure> {
+        let mut body = Vec::new();
+        loop {
+            while self.index < self.lines.len() && self.lines[self.index].trimmed().is_empty() {
+                self.index += 1;
+            }
+            let Some(line) = self.lines.get(self.index) else {
+                break;
+            };
+            if line.indent < indent {
+                break;
+            }
+            if line.indent > indent {
+                return Err(ParseFailure::Syntax("unexpected indent".to_string()));
+            }
+            body.push(self.parse_statement(indent)?);
+        }
+        Ok(body)
+    }
+
+    fn parse_suite(&mut self, indent: usize) -> Result<Vec<i64>, ParseFailure> {
+        while self.index < self.lines.len() && self.lines[self.index].trimmed().is_empty() {
+            self.index += 1;
+        }
+        let body_indent = match self.lines.get(self.index) {
+            Some(line) if line.indent > indent => line.indent,
+            _ => {
+                return Err(ParseFailure::Syntax(
+                    "expected an indented block".to_string(),
+                ))
+            }
+        };
+        self.parse_block(body_indent)
+    }
+
+    fn parse_expression(&self, source: &str) -> Result<i64, ParseFailure> {
+        let mut parser = ExprParser::new_with_version(source, self.version);
+        parser.parse_eval().map_err(ParseFailure::Syntax)
+    }
+
+    fn current_last_comment(&self) -> Option<String> {
+        self.lines
+            .get(self.index)
+            .and_then(LogicalLine::last_comment)
+            .map(str::to_string)
+    }
+
+    fn take_type_comment(&self, comment: Option<&str>) -> i64 {
+        if !self.type_comments {
+            return NONE;
+        }
+        match comment.and_then(split_type_comment) {
+            Some((false, text)) => value::str_alloc(text.to_string()),
+            _ => NONE,
+        }
+    }
+
+    fn reject_type_comment(&self, comment: Option<&str>) -> Result<(), ParseFailure> {
+        if !self.type_comments {
+            return Ok(());
+        }
+        if matches!(comment.and_then(split_type_comment), Some((false, _))) {
+            return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+        }
+        Ok(())
+    }
+
+    fn parse_statement(&mut self, indent: usize) -> Result<i64, ParseFailure> {
+        let code = self.lines[self.index].trimmed().to_string();
+        let word = first_word(&code);
+        match word {
+            "pass" | "break" | "continue" => {
+                let comment = self.current_last_comment();
+                self.reject_type_comment(comment.as_deref())?;
+                self.index += 1;
+                let node_name = match word {
+                    "pass" => "Pass",
+                    "break" => "Break",
+                    _ => "Continue",
+                };
+                Ok(build_node(node_name, &[], &[]))
+            }
+            "return" => self.parse_return(),
+            "def" => self.parse_function(indent, false),
+            "async" => match first_word(code["async".len()..].trim()) {
+                "def" => self.parse_function(indent, true),
+                "for" => self.parse_for(indent, true),
+                "with" => self.parse_with(indent, true),
+                _ => Err(ParseFailure::Syntax("invalid syntax".to_string())),
+            },
+            "for" => self.parse_for(indent, false),
+            "with" => self.parse_with(indent, false),
+            "while" => self.parse_while(indent),
+            "try" => self.parse_try(indent),
+            other => match unsupported_keyword(other) {
+                Some(keyword) => Err(ParseFailure::Unsupported(keyword)),
+                None => self.parse_simple_statement(),
+            },
+        }
+    }
+
+    fn parse_return(&mut self) -> Result<i64, ParseFailure> {
+        let code = self.lines[self.index].trimmed().to_string();
+        let comment = self.current_last_comment();
+        self.reject_type_comment(comment.as_deref())?;
+        let rest = code["return".len()..].trim();
+        let expression = if rest.is_empty() {
+            NONE
+        } else {
+            self.parse_expression(rest)?
+        };
+        self.index += 1;
+        Ok(build_node("Return", &[expression], &[]))
+    }
+
+    fn parse_simple_statement(&mut self) -> Result<i64, ParseFailure> {
+        let code = self.lines[self.index].trimmed().to_string();
+        let chars: Vec<char> = code.chars().collect();
+        let comment = self.current_last_comment();
+        if let Some((position, operator, operator_length)) = find_augassign(&chars) {
+            self.reject_type_comment(comment.as_deref())?;
+            let target_text = char_slice(&chars, 0, position);
+            let value_text = char_slice(&chars, position + operator_length, chars.len());
+            let target = self.parse_expression(target_text.trim())?;
+            let expression = self.parse_expression(value_text.trim())?;
+            let op = operator_instance(operator)
+                .ok_or_else(|| ParseFailure::Syntax(format!("missing ast.{operator} class")))?;
+            self.index += 1;
+            return Ok(build_node("AugAssign", &[target, op, expression], &[]));
+        }
+        let equals = find_assignment_equals(&chars);
+        if !equals.is_empty() {
+            let type_comment = self.take_type_comment(comment.as_deref());
+            let mut segments = Vec::new();
+            let mut start = 0usize;
+            for position in &equals {
+                segments.push(char_slice(&chars, start, *position));
+                start = *position + 1;
+            }
+            segments.push(char_slice(&chars, start, chars.len()));
+            let value_text = segments.pop().unwrap_or_default();
+            let mut targets = Vec::new();
+            for segment in segments {
+                targets.push(self.parse_expression(segment.trim())?);
+            }
+            let expression = self.parse_expression(value_text.trim())?;
+            self.index += 1;
+            return Ok(build_node(
+                "Assign",
+                &[value::list_new(targets), expression, type_comment],
+                &[],
+            ));
+        }
+        self.reject_type_comment(comment.as_deref())?;
+        let expression = self.parse_expression(&code)?;
+        self.index += 1;
+        Ok(build_node("Expr", &[expression], &[]))
+    }
+
+    fn parse_function(&mut self, indent: usize, is_async: bool) -> Result<i64, ParseFailure> {
+        if is_async && self.version < 5 {
+            return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+        }
+        let line = &self.lines[self.index];
+        let code: Vec<char> = line.trimmed().chars().collect();
+        let prefix_length = if is_async {
+            "async def".chars().count()
+        } else {
+            "def".chars().count()
+        };
+        let mut position = skip_char_spaces(&code, prefix_length);
+        let name_start = position;
+        while position < code.len() && is_identifier_char(code[position]) {
+            position += 1;
+        }
+        if position == name_start {
+            return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+        }
+        let name = char_slice(&code, name_start, position);
+        position = skip_char_spaces(&code, position);
+        if code.get(position) != Some(&'(') {
+            return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+        }
+        let open = position;
+        let close = matching_close(&code, open)
+            .ok_or_else(|| ParseFailure::Syntax("invalid syntax".to_string()))?;
+        let header_end = code
+            .iter()
+            .rposition(|ch| !ch.is_whitespace())
+            .ok_or_else(|| ParseFailure::Syntax("invalid syntax".to_string()))?;
+        if code[header_end] != ':' {
+            return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+        }
+        let after_params = skip_char_spaces(&code, close + 1);
+        let returns = if after_params + 1 < header_end
+            && code[after_params] == '-'
+            && code[after_params + 1] == '>'
+        {
+            let annotation = char_slice(&code, after_params + 2, header_end);
+            Some(self.parse_expression(annotation.trim())?)
+        } else if after_params != header_end {
+            return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+        } else {
+            None
+        };
+        let arguments = self.parse_parameters(&code, open + 1, close, line)?;
+        let mut type_comment = self.take_type_comment(line.last_comment());
+        self.index += 1;
+        if self.type_comments {
+            let body_type_comment = self
+                .lines
+                .get(self.index)
+                .filter(|next| next.indent > indent && next.trimmed().is_empty())
+                .and_then(LogicalLine::last_comment)
+                .and_then(|comment| match split_type_comment(comment) {
+                    Some((false, text)) => Some(text.to_string()),
+                    _ => None,
+                });
+            if let Some(text) = body_type_comment {
+                if type_comment != NONE {
+                    return Err(ParseFailure::Message(
+                        "Cannot have two type comments on def".to_string(),
+                    ));
+                }
+                type_comment = value::str_alloc(text);
+                self.index += 1;
+            }
+        }
+        let body = self.parse_suite(indent)?;
+        let node_name = if is_async {
+            "AsyncFunctionDef"
+        } else {
+            "FunctionDef"
+        };
+        Ok(build_node(
+            node_name,
+            &[
+                value::str_alloc(name),
+                arguments,
+                value::list_new(body),
+                value::list_new(Vec::new()),
+                returns.unwrap_or(NONE),
+                type_comment,
+                value::list_new(Vec::new()),
+            ],
+            &[],
+        ))
+    }
+
+    fn parse_parameters(
+        &self,
+        code: &[char],
+        start: usize,
+        end: usize,
+        line: &LogicalLine,
+    ) -> Result<i64, ParseFailure> {
+        let params = &code[start..end];
+        let mut posonlyargs = Vec::new();
+        let mut args = Vec::new();
+        let mut vararg = NONE;
+        let mut kwonlyargs = Vec::new();
+        let mut kw_defaults = Vec::new();
+        let mut kwarg = NONE;
+        let mut defaults = Vec::new();
+        let mut keyword_only = false;
+        let mut seen_vararg = false;
+        let mut seen_kwarg = false;
+        let mut seen_star = false;
+        for (range_start, range_end) in split_top_level_ranges(params, ',') {
+            let (item_start, item_end) = trim_char_range(params, range_start, range_end);
+            if item_start == item_end {
+                continue;
+            }
+            let item: Vec<char> = params[item_start..item_end].to_vec();
+            let trimmed = char_slice(&item, 0, item.len());
+            if trimmed == "/" {
+                if self.version < 8 || seen_star || seen_kwarg {
+                    return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+                }
+                posonlyargs.append(&mut args);
+                continue;
+            }
+            if trimmed == "*" {
+                if seen_star || seen_kwarg {
+                    return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+                }
+                keyword_only = true;
+                seen_star = true;
+                continue;
+            }
+            let type_comment_offset = start + item_start + (item_end - item_start) - 1;
+            let type_comment = self.arg_type_comment(line, type_comment_offset);
+            if let Some(rest) = trimmed.strip_prefix("**") {
+                if seen_kwarg {
+                    return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+                }
+                let (name, annotation, default) = self.parse_parameter_text(rest)?;
+                if annotation != NONE || default != NONE {
+                    return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+                }
+                kwarg = build_node("arg", &[value::str_alloc(name), NONE, type_comment], &[]);
+                seen_kwarg = true;
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix('*') {
+                if seen_vararg || seen_kwarg {
+                    return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+                }
+                let (name, annotation, default) = self.parse_parameter_text(rest)?;
+                if default != NONE {
+                    return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+                }
+                vararg = build_node(
+                    "arg",
+                    &[value::str_alloc(name), annotation, type_comment],
+                    &[],
+                );
+                seen_vararg = true;
+                keyword_only = true;
+                continue;
+            }
+            let (name, annotation, default) = self.parse_parameter_text(&trimmed)?;
+            let arg = build_node(
+                "arg",
+                &[value::str_alloc(name), annotation, type_comment],
+                &[],
+            );
+            if keyword_only {
+                kwonlyargs.push(arg);
+                kw_defaults.push(default);
+            } else {
+                args.push(arg);
+                if default != NONE {
+                    defaults.push(default);
+                }
+            }
+        }
+        Ok(build_node(
+            "arguments",
+            &[
+                value::list_new(posonlyargs),
+                value::list_new(args),
+                vararg,
+                value::list_new(kwonlyargs),
+                value::list_new(kw_defaults),
+                kwarg,
+                value::list_new(defaults),
+            ],
+            &[],
+        ))
+    }
+
+    /// Parses `name[: annotation][= default]` from a parameter.
+    fn parse_parameter_text(&self, text: &str) -> Result<(String, i64, i64), ParseFailure> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut index = skip_char_spaces(&chars, 0);
+        let name_start = index;
+        while index < chars.len() && is_identifier_char(chars[index]) {
+            index += 1;
+        }
+        if index == name_start {
+            return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+        }
+        let name = char_slice(&chars, name_start, index);
+        if is_reserved_identifier(&name) {
+            return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+        }
+        let mut position = skip_char_spaces(&chars, index);
+        let mut annotation = NONE;
+        if chars.get(position) == Some(&':') {
+            let annotation_start = position + 1;
+            let equals = find_assignment_equals(&chars[annotation_start..])
+                .first()
+                .map(|offset| annotation_start + *offset);
+            let annotation_end = equals.unwrap_or(chars.len());
+            let annotation_text = char_slice(&chars, annotation_start, annotation_end);
+            annotation = self.parse_expression(annotation_text.trim())?;
+            position = annotation_end;
+        }
+        let mut default = NONE;
+        let equals = find_assignment_equals(&chars[position..])
+            .first()
+            .map(|offset| position + *offset);
+        if let Some(equals_position) = equals {
+            let default_text = char_slice(&chars, equals_position + 1, chars.len());
+            default = self.parse_expression(default_text.trim())?;
+        } else {
+            let rest = char_slice(&chars, position, chars.len());
+            if !rest.trim().is_empty() {
+                return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+            }
+        }
+        Ok((name, annotation, default))
+    }
+
+    fn arg_type_comment(&self, line: &LogicalLine, offset: usize) -> i64 {
+        if !self.type_comments {
+            return NONE;
+        }
+        let Some(index) = line.part_index_for_offset(offset) else {
+            return NONE;
+        };
+        // The closing `):` part carries the function's own type comment.
+        if index + 1 >= line.parts.len() {
+            return NONE;
+        }
+        let Some(comment) = &line.parts[index].comment else {
+            return NONE;
+        };
+        match split_type_comment(&comment.text) {
+            Some((false, text)) => value::str_alloc(text.to_string()),
+            _ => NONE,
+        }
+    }
+
+    fn parse_for(&mut self, indent: usize, is_async: bool) -> Result<i64, ParseFailure> {
+        if is_async && self.version < 5 {
+            return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+        }
+        let line = &self.lines[self.index];
+        let header = header_without_colon(line)?;
+        let keyword = if is_async { "async for" } else { "for" };
+        let rest = strip_keyword_prefix(&header, keyword);
+        let Some(in_position) = find_top_level_chars(&rest, &['i', 'n']) else {
+            return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+        };
+        let target_text = char_slice(&rest, 0, in_position);
+        let iter_text = char_slice(&rest, in_position + 2, rest.len());
+        let target = self.parse_expression(target_text.trim())?;
+        let iter = self.parse_expression(iter_text.trim())?;
+        let type_comment = self.take_type_comment(line.last_comment());
+        self.index += 1;
+        let body = self.parse_suite(indent)?;
+        let node_name = if is_async { "AsyncFor" } else { "For" };
+        Ok(build_node(
+            node_name,
+            &[
+                target,
+                iter,
+                value::list_new(body),
+                value::list_new(Vec::new()),
+                type_comment,
+            ],
+            &[],
+        ))
+    }
+
+    fn parse_with(&mut self, indent: usize, is_async: bool) -> Result<i64, ParseFailure> {
+        if is_async && self.version < 5 {
+            return Err(ParseFailure::Syntax("invalid syntax".to_string()));
+        }
+        let line = &self.lines[self.index];
+        let header = header_without_colon(line)?;
+        let keyword = if is_async { "async with" } else { "with" };
+        let mut rest = strip_keyword_prefix(&header, keyword);
+        if rest.first() == Some(&'(') {
+            if let Some(close) = matching_close(&rest, 0) {
+                if close + 1 == rest.len() {
+                    rest = rest[1..close].to_vec();
+                }
+            }
+        }
+        let mut items = Vec::new();
+        for (range_start, range_end) in split_top_level_ranges(&rest, ',') {
+            let (item_start, item_end) = trim_char_range(&rest, range_start, range_end);
+            if item_start == item_end {
+                continue;
+            }
+            let item: Vec<char> = rest[item_start..item_end].to_vec();
+            let (context_text, optional_text) =
+                match find_top_level_chars(&item, &['a', 's']) {
+                    Some(position) => (
+                        char_slice(&item, 0, position),
+                        Some(char_slice(&item, position + 2, item.len())),
+                    ),
+                    None => (char_slice(&item, 0, item.len()), None),
+                };
+            let context = self.parse_expression(context_text.trim())?;
+            let optional = match optional_text {
+                Some(text) if !text.trim().is_empty() => Some(self.parse_expression(text.trim())?),
+                _ => None,
+            };
+            items.push(build_node(
+                "withitem",
+                &[context, optional.unwrap_or(NONE)],
+                &[],
+            ));
+        }
+        let type_comment = self.take_type_comment(line.last_comment());
+        self.index += 1;
+        let body = self.parse_suite(indent)?;
+        let node_name = if is_async { "AsyncWith" } else { "With" };
+        Ok(build_node(
+            node_name,
+            &[value::list_new(items), value::list_new(body), type_comment],
+            &[],
+        ))
+    }
+
+    fn parse_while(&mut self, indent: usize) -> Result<i64, ParseFailure> {
+        let line = &self.lines[self.index];
+        let header = header_without_colon(line)?;
+        let rest = strip_keyword_prefix(&header, "while");
+        self.reject_type_comment(line.last_comment())?;
+        let test = self.parse_expression(char_slice(&rest, 0, rest.len()).trim())?;
+        self.index += 1;
+        let body = self.parse_suite(indent)?;
+        Ok(build_node(
+            "While",
+            &[test, value::list_new(body), value::list_new(Vec::new())],
+            &[],
+        ))
+    }
+
+    fn parse_try(&mut self, indent: usize) -> Result<i64, ParseFailure> {
+        {
+            let line = &self.lines[self.index];
+            self.reject_type_comment(line.last_comment())?;
+        }
+        self.index += 1;
+        let body = self.parse_suite(indent)?;
+        let mut handlers = Vec::new();
+        let mut orelse = Vec::new();
+        let mut finalbody = Vec::new();
+        loop {
+            while self.index < self.lines.len() && self.lines[self.index].trimmed().is_empty() {
+                self.index += 1;
+            }
+            let Some(line) = self.lines.get(self.index) else {
+                break;
+            };
+            if line.indent != indent {
+                break;
+            }
+            let word = first_word(line.trimmed()).to_string();
+            let comment = line.last_comment().map(str::to_string);
+            match word.as_str() {
+                "except" => {
+                    self.reject_type_comment(comment.as_deref())?;
+                    let header = header_without_colon(&self.lines[self.index])?;
+                    let rest = strip_keyword_prefix(&header, "except");
+                    let (handler_type, handler_name) = if rest.is_empty() {
+                        (NONE, NONE)
+                    } else {
+                        match find_top_level_chars(&rest, &['a', 's']) {
+                            Some(position) => {
+                                let ty = char_slice(&rest, 0, position);
+                                let name = char_slice(&rest, position + 2, rest.len());
+                                (
+                                    self.parse_expression(ty.trim())?,
+                                    value::str_alloc(name.trim().to_string()),
+                                )
+                            }
+                            None => (
+                                self.parse_expression(char_slice(&rest, 0, rest.len()).trim())?,
+                                NONE,
+                            ),
+                        }
+                    };
+                    self.index += 1;
+                    let handler_body = self.parse_suite(indent)?;
+                    handlers.push(build_node(
+                        "ExceptHandler",
+                        &[handler_type, handler_name, value::list_new(handler_body)],
+                        &[],
+                    ));
+                }
+                "else" => {
+                    self.reject_type_comment(comment.as_deref())?;
+                    self.index += 1;
+                    orelse = self.parse_suite(indent)?;
+                }
+                "finally" => {
+                    self.reject_type_comment(comment.as_deref())?;
+                    self.index += 1;
+                    finalbody = self.parse_suite(indent)?;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        Ok(build_node(
+            "Try",
+            &[
+                value::list_new(body),
+                value::list_new(handlers),
+                value::list_new(orelse),
+                value::list_new(finalbody),
+            ],
+            &[],
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3848,17 +5272,25 @@ struct ExprParser {
     chars: Vec<char>,
     position: usize,
     depth: usize,
+<<<<<<< HEAD
     /// Source position of every character index (plus the end sentinel).
     positions: Vec<(usize, usize)>,
+=======
+    version: u16,
+>>>>>>> main
 }
 
 impl ExprParser {
-    fn new(source: &str) -> ExprParser {
+    fn new_with_version(source: &str, version: u16) -> ExprParser {
         ExprParser {
             chars: source.chars().collect(),
             position: 0,
             depth: 0,
+<<<<<<< HEAD
             positions: text_positions(source, 1, 0),
+=======
+            version,
+>>>>>>> main
         }
     }
 
@@ -4303,6 +5735,9 @@ impl ExprParser {
             } else if self.eat_str("*") {
                 "Mult"
             } else if self.eat_str("@") {
+                if self.version < 5 {
+                    return Err("invalid syntax".to_string());
+                }
                 "MatMult"
             } else if self.eat_str("/") {
                 "Div"
@@ -4380,7 +5815,18 @@ impl ExprParser {
     }
 
     fn parse_primary(&mut self) -> Result<i64, String> {
+<<<<<<< HEAD
         let start = self.span_start();
+=======
+        self.skip_ws();
+        if self.eat_word("await") {
+            if self.version < 5 {
+                return Err("invalid syntax".to_string());
+            }
+            let value = self.parse_primary()?;
+            return Ok(build_node("Await", &[value], &[]));
+        }
+>>>>>>> main
         let mut value = self.parse_atom()?;
         loop {
             self.skip_ws();
@@ -4479,6 +5925,7 @@ impl ExprParser {
                 self.position += 1;
                 self.skip_ws();
                 if self.eat(']') {
+<<<<<<< HEAD
                     let context = self.load_context()?;
                     return Ok(build_node(
                         "List",
@@ -4514,6 +5961,69 @@ impl ExprParser {
                 Ok(build_node(
                     "List",
                     &[value::list_new(items), context],
+=======
+                    return Ok(build_node("List", &[value::list_new(Vec::new())], &[]));
+                }
+                let first = self.parse_test()?;
+                self.skip_ws();
+                let mut generators = Vec::new();
+                loop {
+                    let is_async = if self.eat_word("for") {
+                        false
+                    } else if self.eat_word("async") {
+                        if !self.eat_word("for") {
+                            return Err("expected 'for' after 'async'".to_string());
+                        }
+                        if self.version < 6 {
+                            return Err("invalid syntax".to_string());
+                        }
+                        true
+                    } else {
+                        break;
+                    };
+                    let target = self.parse_bit_or()?;
+                    if !self.eat_word("in") {
+                        return Err("expected 'in' in comprehension".to_string());
+                    }
+                    let iter = self.parse_bit_or()?;
+                    let mut ifs = Vec::new();
+                    loop {
+                        self.skip_ws();
+                        if self.eat_word("if") {
+                            ifs.push(self.parse_bit_or()?);
+                        } else {
+                            break;
+                        }
+                    }
+                    let is_async_value = ops::int_result(if is_async { 1 } else { 0 });
+                    generators.push(build_node(
+                        "comprehension",
+                        &[target, iter, value::list_new(ifs), is_async_value],
+                        &[],
+                    ));
+                }
+                if generators.is_empty() {
+                    let mut items = vec![first];
+                    loop {
+                        self.skip_ws();
+                        if self.eat(']') {
+                            break;
+                        }
+                        self.expect(',')?;
+                        self.skip_ws();
+                        if self.eat(']') {
+                            break;
+                        }
+                        items.push(self.parse_test()?);
+                    }
+                    return Ok(build_node("List", &[value::list_new(items)], &[]));
+                }
+                self.skip_ws();
+                self.expect(']')?;
+                Ok(build_node(
+                    "ListComp",
+                    &[first, value::list_new(generators)],
+>>>>>>> main
                     &[],
                 ))
             }
@@ -4614,10 +6124,16 @@ impl ExprParser {
                 let Some(name) = self.parse_identifier() else {
                     return Err("invalid identifier".to_string());
                 };
+                if let Some(quote) = self.peek() {
+                    if (quote == '\'' || quote == '"') && is_fstring_prefix(&name) {
+                        return self.parse_fstring(quote);
+                    }
+                }
                 match name.as_str() {
                     "True" => Ok(build_node("Constant", &[value::TRUE], &[])),
                     "False" => Ok(build_node("Constant", &[value::FALSE], &[])),
                     "None" => Ok(build_node("Constant", &[NONE], &[])),
+<<<<<<< HEAD
                     "and" | "or" | "not" | "in" | "is" | "if" | "else" | "for" | "lambda" => {
                         Err(format!("unexpected keyword {name:?}"))
                     }
@@ -4629,12 +6145,18 @@ impl ExprParser {
                             &[],
                         ))
                     }
+=======
+                    "and" | "or" | "not" | "in" | "is" | "if" | "else" | "for" | "lambda"
+                    | "async" | "await" => Err(format!("unexpected keyword {name:?}")),
+                    _ => Ok(build_node("Name", &[value::str_alloc(name)], &[])),
+>>>>>>> main
                 }
             }
             Some(other) => Err(format!("unexpected character {other:?}")),
         }
     }
 
+<<<<<<< HEAD
     /// Whether the cursor is followed by a comprehension clause (`for` or
     /// `async for`), leaving the position untouched.
     fn comprehension_follows(&mut self) -> bool {
@@ -4739,6 +6261,8 @@ impl ExprParser {
         found
     }
 
+=======
+>>>>>>> main
     fn parse_call(&mut self, function: i64) -> Result<i64, String> {
         let mut args = Vec::new();
         let mut keywords = Vec::new();
@@ -4966,10 +6490,11 @@ impl ExprParser {
                 break;
             }
         }
-        let text: String = self.chars[start..self.position]
-            .iter()
-            .filter(|ch| **ch != '_')
-            .collect();
+        let raw: String = self.chars[start..self.position].iter().collect();
+        if raw.contains('_') && self.version < 6 {
+            return Err("invalid decimal literal".to_string());
+        }
+        let text: String = raw.chars().filter(|ch| *ch != '_').collect();
         if text.is_empty() || text == "." {
             return Err("invalid number literal".to_string());
         }
@@ -5022,6 +6547,7 @@ impl ExprParser {
         Ok(text)
     }
 
+<<<<<<< HEAD
     /// Decodes one escape sequence (the backslash is already consumed) into
     /// `out`. Raw literals keep the backslash verbatim; unknown escapes are
     /// preserved (like CPython) and raise the `SyntaxWarning` once per literal.
@@ -5153,15 +6679,31 @@ impl ExprParser {
         let Some(quote) = self.advance() else {
             return Err("unterminated bytes literal".to_string());
         };
+=======
+    /// Parses an f-string literal starting at its opening quote.
+    ///
+    /// Only literal text and `{expression}` replacement fields are accepted;
+    /// conversions and format specs are outside the runtime AST subset.
+    fn parse_fstring(&mut self, quote: char) -> Result<i64, String> {
+        self.position += 1;
+>>>>>>> main
         let triple = self.peek() == Some(quote) && self.peek_at(1) == Some(quote);
         if triple {
             self.position += 2;
         }
+<<<<<<< HEAD
         let mut bytes = Vec::new();
         let mut warned = false;
         loop {
             let Some(ch) = self.advance() else {
                 return Err("unterminated bytes literal".to_string());
+=======
+        let mut values = Vec::new();
+        let mut literal = String::new();
+        loop {
+            let Some(ch) = self.advance() else {
+                return Err("unterminated f-string literal".to_string());
+>>>>>>> main
             };
             if ch == quote {
                 if !triple {
@@ -5171,6 +6713,7 @@ impl ExprParser {
                     self.position += 2;
                     break;
                 }
+<<<<<<< HEAD
                 bytes.push(quote as u8);
                 continue;
             }
@@ -5261,6 +6804,83 @@ impl ExprParser {
             }
         }
         Ok(())
+=======
+                literal.push(ch);
+                continue;
+            }
+            if ch == '\\' {
+                literal.push(ch);
+                if let Some(escaped) = self.advance() {
+                    literal.push(escaped);
+                }
+                continue;
+            }
+            if ch == '{' {
+                if self.peek() == Some('{') {
+                    self.position += 1;
+                    literal.push('{');
+                    continue;
+                }
+                if !literal.is_empty() {
+                    let text = std::mem::take(&mut literal);
+                    values.push(build_node("Constant", &[value::str_alloc(text)], &[]));
+                }
+                let mut expression_text = String::new();
+                let mut depth = 1i32;
+                let mut inner_quote: Option<char> = None;
+                loop {
+                    let Some(inner) = self.advance() else {
+                        return Err("unterminated f-string expression".to_string());
+                    };
+                    if let Some(active) = inner_quote {
+                        expression_text.push(inner);
+                        if inner == active {
+                            inner_quote = None;
+                        }
+                        continue;
+                    }
+                    match inner {
+                        '\'' | '"' => {
+                            inner_quote = Some(inner);
+                            expression_text.push(inner);
+                        }
+                        '(' | '[' | '{' => {
+                            depth += 1;
+                            expression_text.push(inner);
+                        }
+                        ')' | ']' | '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            expression_text.push(inner);
+                        }
+                        _ => expression_text.push(inner),
+                    }
+                }
+                let mut parser = ExprParser::new_with_version(&expression_text, self.version);
+                let expression = parser.parse_eval()?;
+                values.push(build_node(
+                    "FormattedValue",
+                    &[expression, ops::int_result(-1), NONE],
+                    &[],
+                ));
+                continue;
+            }
+            if ch == '}' {
+                if self.peek() == Some('}') {
+                    self.position += 1;
+                }
+                literal.push('}');
+                continue;
+            }
+            literal.push(ch);
+        }
+        if !literal.is_empty() {
+            values.push(build_node("Constant", &[value::str_alloc(literal)], &[]));
+        }
+        Ok(build_node("JoinedStr", &[value::list_new(values)], &[]))
+>>>>>>> main
     }
 
     fn parse_hex_escape(&mut self, digits: usize) -> Result<char, String> {
@@ -5692,6 +7312,16 @@ fn warn_invalid_octal_escape(value: u32) {
          Did you mean \"{doubled}\"? A raw string is also an option."
     );
     let _ = crate::modules::warnings::warn_category(&message, crate::exc::SYNTAX_WARNING);
+}
+
+/// Whether `name` before a quote spells an f-string prefix (`f`, `rf`, ...).
+fn is_fstring_prefix(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !lower.is_empty()
+        && lower.contains('f')
+        && lower
+            .chars()
+            .all(|ch| matches!(ch, 'r' | 'b' | 'u' | 'f'))
 }
 
 // ---------------------------------------------------------------------------

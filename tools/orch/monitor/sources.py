@@ -7,12 +7,23 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
 
 import streams
+
+ORCH_PARENT = Path(__file__).resolve().parents[1]
+if str(ORCH_PARENT) not in sys.path:
+    sys.path.insert(0, str(ORCH_PARENT))
+try:
+    from orchlib import control as orch_control
+    from orchlib import coord
+except ImportError:  # pragma: no cover - monitor stays usable without orchlib
+    orch_control = None
+    coord = None
 
 ORCH_REL = Path(".hydro/orch")
 OFFICIAL_REL = Path(".hydro/official/results.jsonl")
@@ -58,6 +69,7 @@ GIT_TTL_SECONDS = 2.0
 CMD_TIMEOUT = 5.0
 TRANSCRIPT_MAX_AGE = 24 * 3600
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
+COORD_BOARD_LINES = 10
 
 _GIT_CACHE: dict[str, tuple[float, dict]] = {}
 _GIT_LOCK = threading.Lock()
@@ -132,6 +144,68 @@ def _cost_text(value: object) -> str:
     """Format a cost value as dollars or n/a."""
     number = _number(value)
     return f"${number:.4f}" if number is not None else "n/a"
+
+
+def _coord_holder(holder: object) -> dict | None:
+    """Summarize one slot holder or waiter for the monitor state."""
+    if coord is None or not isinstance(holder, dict):
+        return None
+    summary = coord.summarize_holder(holder)
+    summary["cwd"] = str(summary.get("cwd") or "")
+    return summary
+
+
+def collect_coordination() -> dict:
+    """Read build slots, waiters and the recent board; never raises.
+
+    The monitor is read-only: it never creates the runtime directory, slot
+    files or waiter records, and a missing runtime directory is simply
+    reported as unavailable.
+    """
+    data = {
+        "available": False,
+        "dir": None,
+        "slots": [],
+        "waiters": [],
+        "board": [],
+    }
+    if coord is None:
+        return data
+    try:
+        runtime = coord.runtime_dir()
+        exists = runtime.is_dir()
+        states = coord.slot_states(create=False) if exists else []
+        waiters = coord.read_waiters() if exists else []
+        board = coord.read_board(COORD_BOARD_LINES) if exists else []
+    except Exception:
+        return data
+    data["dir"] = str(runtime)
+    data["slots"] = [
+        {
+            "index": state.get("index"),
+            "held": bool(state.get("held")),
+            "holder": _coord_holder(state.get("holder")),
+        }
+        for state in states
+    ]
+    data["waiters"] = [
+        summary
+        for summary in (_coord_holder(waiter) for waiter in waiters)
+        if summary is not None
+    ]
+    data["board"] = [
+        {
+            "ts": str(entry.get("ts") or ""),
+            "lane": str(entry.get("lane") or "main"),
+            "task": entry.get("task"),
+            "kind": str(entry.get("kind") or "note"),
+            "text": " ".join(str(entry.get("text") or "").split())[:300],
+        }
+        for entry in board
+        if isinstance(entry, dict)
+    ]
+    data["available"] = exists and bool(states or waiters or board)
+    return data
 
 
 def read_json(path: Path) -> dict | None:
@@ -463,8 +537,25 @@ def _print_prompt(argv: list[str]) -> str | None:
     return text[:100] or None
 
 
+def _arg_value(argv: list[str], name: str) -> str | None:
+    """Return the value of one long option in a command line."""
+    for index, arg in enumerate(argv):
+        if arg == name and index + 1 < len(argv):
+            return argv[index + 1]
+        if arg.startswith(name + "="):
+            return arg[len(name) + 1 :]
+    return None
+
+
+def _is_rpc(argv: list[str]) -> bool:
+    """Return True for an omp RPC host; its prompt travels over stdin."""
+    return _arg_value(argv, "--mode") in ("rpc", "rpc-ui")
+
+
 def _extract_prompt(argv: list[str]) -> str | None:
     """Extract a short prompt from a harness command line, best effort."""
+    if _is_rpc(argv):
+        return None
     candidate = _print_prompt(argv)
     if candidate is None and len(argv) > 1 and not argv[-1].startswith("-"):
         candidate = argv[-1]
@@ -476,6 +567,8 @@ def _extract_prompt(argv: list[str]) -> str | None:
 
 def _is_interactive(argv: list[str]) -> bool:
     """Return True for a harness process without any -p/--print argument."""
+    if _is_rpc(argv):
+        return False
     return _harness_name(argv) is not None and not any(
         arg in ("-p", "--print") or arg.startswith("--print=") for arg in argv[1:]
     )
@@ -880,6 +973,38 @@ def _output_files(directory: Path) -> list[Path]:
     return sorted(files, key=_mtime)
 
 
+def stream_harness(name: str) -> str:
+    """Return the harness encoded in an output file name (omp, cmd, ...)."""
+    head = str(name).split(".out.jsonl")[0].split(".")[0]
+    if head in HARNESS_TITLES:
+        return HARNESS_TITLES[head]
+    return head or "n/a"
+
+
+def collect_steering(directory: Path, limit: int = 10) -> list[dict]:
+    """Read the read-only steering log of one task (newest last)."""
+    if orch_control is None:
+        return []
+    entries = []
+    for record in orch_control.read_log(directory, limit):
+        entries.append(
+            {
+                "ts": str(record.get("ts") or ""),
+                "kind": str(record.get("kind") or "?"),
+                "text": " ".join(str(record.get("text") or "").split())[:300],
+                "reply": str(record.get("reply") or ""),
+            }
+        )
+    return entries
+
+
+def control_available(directory: Path) -> bool:
+    """Return True when the task currently has a live steering socket."""
+    if orch_control is None:
+        return False
+    return orch_control.has_control(directory)
+
+
 def collect_tasks(repo: Path) -> dict:
     """Collect dispatcher results, running tasks and recent ledger lines."""
     base = Path(repo) / ORCH_REL
@@ -891,23 +1016,36 @@ def collect_tasks(repo: Path) -> dict:
     except OSError:
         directories = []
     for directory in directories:
+        steering = collect_steering(directory)
+        has_control = control_available(directory)
         result = read_json(directory / "result.json")
         if result is not None:
             if str(result.get("status") or "") == "running":
                 outputs = _output_files(directory)
                 entry = summarize_result(directory.name, result)
                 entry["stream"] = str(outputs[-1]) if outputs else None
+                entry["harness"] = str(result.get("harness") or "?")
+                entry["steering"] = steering
+                entry["has_control"] = has_control
                 data["running"].append(entry)
             else:
-                data["results"].append(summarize_result(directory.name, result))
+                entry = summarize_result(directory.name, result)
+                entry["harness"] = str(result.get("harness") or "?")
+                entry["steering"] = steering
+                entry["has_control"] = has_control
+                data["results"].append(entry)
             continue
         outputs = _output_files(directory)
         if outputs:
+            stream = outputs[-1]
             data["running"].append(
                 {
                     "id": directory.name,
                     "status": "running",
-                    "stream": str(outputs[-1]),
+                    "stream": str(stream),
+                    "harness": stream_harness(stream.name),
+                    "steering": steering,
+                    "has_control": has_control,
                 }
             )
     ledger = [summarize_ledger(entry) for entry in read_jsonl(base / "ledger.jsonl")]
@@ -1467,8 +1605,19 @@ def collect(repo: Path | None, extra_streams: list[Path] | None = None) -> dict:
             "disk_free_gb": None,
             "disk_text": "n/a",
         },
+        "coord": {
+            "available": False,
+            "dir": None,
+            "slots": [],
+            "waiters": [],
+            "board": [],
+        },
         "alerts": [],
     }
+    try:
+        state["coord"] = collect_coordination()
+    except Exception:
+        pass
     if repo is None:
         state["alerts"] = [{"level": "warn", "text": "repository root not found (n/a)"}]
         return state

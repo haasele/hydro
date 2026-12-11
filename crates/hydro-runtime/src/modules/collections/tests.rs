@@ -37,21 +37,22 @@ mod ordereddict_tests {
         call(&function, &argv)
     }
 
+    fn view_elements(view: i64) -> Vec<i64> {
+        let state = value::as_dict_view(view).expect("dict view");
+        crate::core::container::dict_view_elements(state).expect("set-like dict view")
+    }
+
     fn keys(instance: i64) -> Vec<String> {
-        let result = method(instance, "keys", &[]);
-        value::as_list(result)
-            .expect("keys list")
-            .iter()
-            .map(|&key| string(key))
+        view_elements(method(instance, "keys", &[]))
+            .into_iter()
+            .map(string)
             .collect()
     }
 
     fn pairs(instance: i64) -> Vec<(String, i64)> {
-        let result = method(instance, "items", &[]);
-        value::as_list(result)
-            .expect("items list")
-            .iter()
-            .map(|&pair| {
+        view_elements(method(instance, "items", &[]))
+            .into_iter()
+            .map(|pair| {
                 let tuple = value::as_tuple(pair).expect("pair tuple");
                 (string(tuple[0]), number(tuple[1]))
             })
@@ -790,6 +791,78 @@ mod user_sequence_tests {
         assert!(!exc::pending());
     }
 
+    /// `UserList` compares like its backing list, and a wrapper whose data
+    /// contain the other wrapper raises `RecursionError` for every operator
+    /// instead of descending forever (CPython's `test_richcmp.test_recursion`).
+    #[test]
+    fn userlist_rich_comparisons_delegate_to_the_backing_list() {
+        exc::init();
+        let left = make_list(&[int(1), int(2)]);
+        let right = make_list(&[int(1), int(3)]);
+        assert_eq!(ops::binop(ops::OP_LT, left, right), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_LE, left, right), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_EQ, left, right), value::FALSE);
+        assert_eq!(ops::binop(ops::OP_NE, left, right), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_GT, left, right), value::FALSE);
+        assert_eq!(ops::binop(ops::OP_GE, left, right), value::FALSE);
+        assert_eq!(ops::binop(ops::OP_GT, right, left), value::TRUE);
+        assert_eq!(lmethod(left, "__lt__", &[right]), value::TRUE);
+        assert_eq!(lmethod(right, "__lt__", &[left]), value::FALSE);
+        assert_eq!(
+            ops::binop(ops::OP_EQ, left, make_list(&[int(1), int(2)])),
+            value::TRUE
+        );
+
+        // A plain list is the `__cast` operand on either side, exactly like
+        // CPython's `self.data < other`.
+        let plain = value::list_new(vec![int(1), int(2)]);
+        assert_eq!(ops::binop(ops::OP_EQ, left, plain), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_EQ, plain, left), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_LE, plain, left), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_LT, plain, right), value::TRUE);
+
+        // Ordering against a non-sequence reports the backing list's type
+        // error, not a `UserList` one.
+        ops::binop(ops::OP_LT, left, int(1));
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "'<' not supported between instances of 'list' and 'int'"
+        );
+        exc::clear();
+    }
+
+    #[test]
+    fn userlist_ordering_of_recursive_wrappers_raises_recursion_error() {
+        exc::init();
+        let first = make_list(&[]);
+        let second = make_list(&[]);
+        lmethod(first, "append", &[second]);
+        lmethod(second, "append", &[first]);
+        for op in [
+            ops::OP_EQ,
+            ops::OP_NE,
+            ops::OP_LT,
+            ops::OP_LE,
+            ops::OP_GT,
+            ops::OP_GE,
+        ] {
+            ops::binop(op, first, second);
+            assert_eq!(
+                exc::pending_tag(),
+                crate::exc::RECURSION_ERROR as i64,
+                "operator {op} did not report recursion"
+            );
+            exc::clear();
+        }
+        // The recursion guards unwind, so ordinary comparisons keep working
+        // after the aborted ones.
+        let small = make_list(&[int(1)]);
+        let large = make_list(&[int(2)]);
+        assert_eq!(ops::binop(ops::OP_LT, small, large), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_EQ, small, small), value::TRUE);
+    }
+
     #[test]
     fn userstring_wraps_text_and_delegates_string_methods() {
         exc::init();
@@ -841,6 +914,32 @@ mod user_sequence_tests {
         assert_eq!(string(parts[0]), "a");
         assert_eq!(string(parts[1]), "c");
         assert!(!exc::pending());
+    }
+
+    /// CPython's `UserString.__hash__` hashes the backing `str`; the class
+    /// must define it explicitly so `__eq__` does not leave it unhashable.
+    #[test]
+    fn userstring_hashing_follows_the_backing_text() {
+        exc::init();
+        let left = make_string(text("abc"));
+        let right = make_string(text("abc"));
+        let other = make_string(text("abd"));
+        assert!(!exc::pending());
+        let hash = crate::core::builtins::hash(left);
+        assert!(!exc::pending(), "hash(UserString) raised");
+        assert_eq!(hash, smethod(left, "__hash__", &[]));
+        assert_eq!(hash, crate::core::builtins::hash(right));
+        assert_ne!(hash, crate::core::builtins::hash(other));
+        // The class owns a real method, not the implicit `__hash__ = None`.
+        let entry = value::class_lookup(userstring_class(), "__hash__");
+        let Some(value::ClassEntry::Method(_, function)) = entry else {
+            panic!("UserString.__hash__ is not a method");
+        };
+        // An unbound call takes the module dispatcher, which needs the
+        // supplemental spec.
+        let unbound = crate::core::builtins::call(function, 1, [left].as_ptr());
+        assert!(!exc::pending());
+        assert_eq!(unbound, hash);
     }
 
     #[test]
@@ -933,14 +1032,21 @@ mod pprint_dispatch_tests {
         let handler = value::native_function_new("pprint", "_pprint_wrapper", 0);
         for name in ["UserDict", "UserList", "UserString"] {
             let class = crate::modules::module_get_by_name("_collections", name);
-            // `repr()` of an instance and `type(obj).__repr__` both need a
-            // normal method entry; an attribute entry would not bind.
+            // `pprint` keys its dispatch table by `type(obj).__repr__`; the
+            // class stores a callable entry (a method, or a function
+            // attribute when the wrapper needs a Rust trampoline) that
+            // supports stable identity for the dispatch key.
+            let entry = value::class_lookup(class, "__repr__");
+            let callable = match entry {
+                Some(value::ClassEntry::Method(MethodKind::Normal, function)) => {
+                    value::as_function(function).is_some()
+                }
+                Some(value::ClassEntry::Attr(item)) => value::as_function(item).is_some(),
+                _ => false,
+            };
             assert!(
-                matches!(
-                    value::class_lookup(class, "__repr__"),
-                    Some(value::ClassEntry::Method(MethodKind::Normal, _))
-                ),
-                "_collections.{name}.__repr__ must be a normal class method"
+                callable,
+                "_collections.{name}.__repr__ must be a callable class entry"
             );
             let key = attr(class, "__repr__");
             assert!(!exc::pending(), "_collections.{name}.__repr__ raised");
@@ -1330,5 +1436,141 @@ mod pprint_dispatch_moved_tests {
         assert_eq!(as_int(stored), 1);
         let length = method(instance, "__len__", &[]);
         assert_eq!(as_int(length), 1);
+    }
+}
+
+#[cfg(test)]
+mod deque_tests {
+    use super::*;
+
+    fn int(n: i64) -> i64 {
+        value::encode_int(n).expect("representable")
+    }
+
+    fn deque(values: &[i64]) -> i64 {
+        deque_new(deque_class(), values.to_vec(), NONE)
+    }
+
+    /// Next item of `iterator`, failing the test if the iterator raised.
+    fn next_item(iterator: i64) -> Option<i64> {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        assert!(!exc::pending(), "unexpected exception");
+        (status != 0).then_some(item)
+    }
+
+    fn drain(iterator: i64) -> Vec<i64> {
+        let mut items = Vec::new();
+        while let Some(item) = next_item(iterator) {
+            items.push(value::as_integer(item).expect("integer"));
+        }
+        items
+    }
+
+    /// `in` is the core membership operator: it calls the native
+    /// `__contains__` function value through the module dispatcher, not the
+    /// method binder, so the supplemental spec must resolve it by name.
+    #[test]
+    fn membership_operator_scans_items() {
+        exc::init();
+        let d = deque(&[int(1), int(2)]);
+        assert_eq!(ops::binop(ops::OP_IN, int(1), d), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_IN, int(2), d), value::TRUE);
+        assert_eq!(ops::binop(ops::OP_IN, int(9), d), value::FALSE);
+        assert_eq!(ops::binop(ops::OP_IN, int(1), deque(&[])), value::FALSE);
+        assert!(!exc::pending());
+        assert_eq!(deque_call(DequeOp::Contains, &[d, int(2)]), value::TRUE);
+        // The same module dispatch covers the other slots core code calls
+        // directly rather than through a bound method.
+        assert_eq!(value::as_integer(crate::core::builtins::len(d)), Some(2));
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn forward_iterator_yields_all_and_shrinks_length_hint() {
+        exc::init();
+        let d = deque(&[int(1), int(2), int(3)]);
+        let it = deque_call(DequeOp::Iter, &[d]);
+        assert_eq!(iter::length_hint(it), Some(3));
+        assert_eq!(
+            value::as_integer(next_item(it).expect("first item")),
+            Some(1)
+        );
+        assert_eq!(iter::length_hint(it), Some(2));
+        assert_eq!(drain(it), vec![2, 3]);
+        assert_eq!(iter::length_hint(it), Some(0));
+    }
+
+    #[test]
+    fn reversed_iterator_yields_all_and_shrinks_length_hint() {
+        exc::init();
+        let d = deque(&[int(1), int(2), int(3)]);
+        let it = deque_call(DequeOp::Reversed, &[d]);
+        assert_eq!(iter::length_hint(it), Some(3));
+        assert_eq!(
+            value::as_integer(next_item(it).expect("first item")),
+            Some(3)
+        );
+        assert_eq!(iter::length_hint(it), Some(2));
+        assert_eq!(drain(it), vec![2, 1]);
+        assert_eq!(iter::length_hint(it), Some(0));
+    }
+
+    /// CPython invalidates both deque iterators on a mutation after creation:
+    /// `next` raises `RuntimeError` and the remaining hint drops to zero.
+    #[test]
+    fn mutation_after_iteration_begins_raises_runtime_error() {
+        exc::init();
+        for (op, label) in [(DequeOp::Iter, "forward"), (DequeOp::Reversed, "reversed")] {
+            let d = deque(&[int(1), int(2), int(3)]);
+            let it = deque_call(op, &[d]);
+            assert!(next_item(it).is_some(), "{label}");
+            if matches!(op, DequeOp::Iter) {
+                deque_call(DequeOp::Append, &[d, int(4)]);
+            } else {
+                deque_call(DequeOp::Pop, &[d, NONE]);
+            }
+            assert!(!exc::pending(), "{label} mutation raised");
+            let mut item = NONE;
+            assert_eq!(iter::iter_next(it, &mut item), 0, "{label}");
+            assert_eq!(
+                exc::pending_tag(),
+                crate::exc::RUNTIME_ERROR as i64,
+                "{label}"
+            );
+            exc::clear();
+            assert_eq!(iter::length_hint(it), Some(0), "{label}");
+        }
+    }
+
+    /// A mutation that restores the original length still invalidates the
+    /// iterator: the version counter, not the length, is compared.
+    #[test]
+    fn same_length_mutation_still_invalidates() {
+        exc::init();
+        let d = deque(&[int(1), int(2), int(3)]);
+        let it = deque_call(DequeOp::Iter, &[d]);
+        assert!(next_item(it).is_some());
+        deque_call(DequeOp::Pop, &[d, NONE]);
+        deque_call(DequeOp::Append, &[d, int(9)]);
+        assert!(!exc::pending(), "setup raised");
+        assert_eq!(deque_len(d), 3);
+        let mut item = NONE;
+        assert_eq!(iter::iter_next(it, &mut item), 0);
+        assert_eq!(exc::pending_tag(), crate::exc::RUNTIME_ERROR as i64);
+        exc::clear();
+        assert_eq!(iter::length_hint(it), Some(0));
+    }
+
+    /// A deque mutated before the iterator exists starts from the new state.
+    #[test]
+    fn mutation_before_iteration_is_ignored() {
+        exc::init();
+        let d = deque(&[int(1), int(2)]);
+        deque_call(DequeOp::Append, &[d, int(3)]);
+        deque_call(DequeOp::Pop, &[d, NONE]);
+        assert!(!exc::pending(), "setup raised");
+        assert_eq!(drain(deque_call(DequeOp::Iter, &[d])), vec![1, 2]);
+        assert_eq!(drain(deque_call(DequeOp::Reversed, &[d])), vec![2, 1]);
     }
 }

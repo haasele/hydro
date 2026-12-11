@@ -1,6 +1,17 @@
 use super::*;
 use crate::value::{as_class, as_integer, as_str};
 
+/// Serializes tests that install a `catch_warnings(record=True)` target: the
+/// recording stack is process-global, so two concurrent recording tests would
+/// observe each other's warnings.
+static RECORD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn record_lock() -> std::sync::MutexGuard<'static, ()> {
+    RECORD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn deprecated_message_and_encoding_warning_are_defined() {
     exc::init();
@@ -153,6 +164,7 @@ fn filter_accessors_report_and_mutate_the_stack() {
     assert!(!exc::pending());
 }
 
+<<<<<<< HEAD
 #[test]
 fn warning_category_accepts_user_warning_subclasses() {
     exc::init();
@@ -186,11 +198,44 @@ fn warning_category_accepts_user_warning_subclasses() {
     assert_eq!(
         warning_category(exc::exception_class(exc::VALUE_ERROR), WARNING),
         None
+=======
+/// Calls `warnings.warn` through the central native keyword binder, exactly
+/// like a Python call with keyword arguments.
+fn warn_native(args: &[i64], keywords: &[(&str, i64)]) -> i64 {
+    let mut pairs = Vec::with_capacity(keywords.len() * 2);
+    for (name, value) in keywords {
+        pairs.push(value::str_alloc((*name).to_string()));
+        pairs.push(*value);
+    }
+    crate::modules::call_native_kw(
+        "warnings",
+        "warn",
+        args.len(),
+        args.as_ptr(),
+        keywords.len(),
+        pairs.as_ptr(),
+    )
+}
+
+fn enter_recording() -> (i64, i64) {
+    let manager = catch_warnings(&[], &[("record".to_string(), value::TRUE)]);
+    assert!(!exc::pending());
+    let log = call("_catch_warnings_enter", &[manager]);
+    assert!(!exc::pending());
+    (manager, log)
+}
+
+fn exit_recording(manager: i64) {
+    assert_eq!(
+        call("_catch_warnings_exit", &[manager, NONE, NONE, NONE]),
+        value::FALSE
+>>>>>>> main
     );
     assert!(!exc::pending());
 }
 
 #[test]
+<<<<<<< HEAD
 fn user_warning_category_can_install_a_filter() {
     exc::init();
     let saved = filters();
@@ -204,10 +249,50 @@ fn user_warning_category_can_install_a_filter() {
             String::new(),
             0,
             false
+=======
+fn warn_accepts_source_keyword_and_records_it() {
+    let _record = record_lock();
+    exc::init();
+    let (manager, log) = enter_recording();
+    let category = exc::exception_class(exc::RESOURCE_WARNING);
+
+    // The `subprocess.Popen.__del__` shape: `source` is passed by keyword.
+    let source = value::list_new(Vec::new());
+    let message = value::str_alloc("subprocess 1 is still running".to_string());
+    assert_eq!(
+        warn_native(&[message, category], &[("source", source)]),
+        NONE
+    );
+    assert!(!exc::pending());
+
+    let entries = value::as_list(log).expect("recording list");
+    assert_eq!(entries.len(), 1, "exactly one warning is recorded");
+    let entry = entries[0];
+    assert_eq!(value::instance_attr(entry, "source"), Some(source));
+    assert_eq!(value::instance_attr(entry, "category"), Some(category));
+    assert_eq!(
+        value::instance_attr(entry, "lineno").and_then(as_integer),
+        Some(0)
+    );
+    let warning = value::instance_attr(entry, "message").expect("message attribute");
+    assert_eq!(
+        value::exception_data(warning).map(|data| data.tag),
+        Some(exc::RESOURCE_WARNING)
+    );
+
+    // CPython 3.14 declares `source` as the fourth positional-or-keyword slot.
+    let positional_source = value::str_alloc("source text".to_string());
+    let positional_message = value::str_alloc("positional".to_string());
+    assert_eq!(
+        warn_native(
+            &[positional_message, category, NONE, positional_source],
+            &[]
+>>>>>>> main
         ),
         NONE
     );
     assert!(!exc::pending());
+<<<<<<< HEAD
     assert!(state().filters.iter().any(|filter| filter.category_tag == WARNING));
     restore_filters(saved);
     assert!(!exc::pending());
@@ -233,4 +318,75 @@ fn simplefilter_accepts_a_category_tuple() {
     resetwarnings();
     let _ = before;
     assert!(call("_get_filters", &[]) != NONE);
+=======
+    let entries = value::as_list(log).expect("recording list");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        value::instance_attr(entries[1], "source"),
+        Some(positional_source)
+    );
+
+    exit_recording(manager);
+}
+
+#[test]
+fn warn_rejects_duplicate_source_and_unknown_keywords() {
+    let _record = record_lock();
+    exc::init();
+    let message = value::str_alloc("duplicate".to_string());
+    let category = exc::exception_class(exc::RESOURCE_WARNING);
+    let first = value::list_new(Vec::new());
+    let second = value::list_new(Vec::new());
+
+    // Two `source` keywords.
+    warn_native(&[message], &[("source", first), ("source", second)]);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert!(value::to_string(exc::pending_value()).contains("multiple values"));
+    exc::clear();
+
+    // A positional `source` plus a `source` keyword.
+    warn_native(
+        &[message, category, NONE, first],
+        &[("source", second)],
+    );
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert!(value::to_string(exc::pending_value()).contains("multiple values"));
+    exc::clear();
+
+    // Unknown keyword names are still rejected.
+    warn_native(&[message], &[("source_widget", first)]);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert!(value::to_string(exc::pending_value()).contains("unexpected keyword"));
+    exc::clear();
+}
+
+#[test]
+fn warn_defaults_are_unchanged() {
+    let _record = record_lock();
+    exc::init();
+    let (manager, log) = enter_recording();
+
+    let user_message = value::str_alloc("plain message".to_string());
+    assert_eq!(warn_native(&[user_message], &[]), NONE);
+    assert!(!exc::pending());
+    let category = exc::exception_class(exc::RESOURCE_WARNING);
+    let categorized_message = value::str_alloc("categorized".to_string());
+    assert_eq!(warn_native(&[categorized_message, category], &[]), NONE);
+    assert!(!exc::pending());
+
+    let entries = value::as_list(log).expect("recording list");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        value::instance_attr(entries[0], "category"),
+        Some(exc::exception_class(exc::USER_WARNING))
+    );
+    assert_eq!(
+        value::instance_attr(entries[0], "source"),
+        Some(NONE),
+        "an omitted source stays None"
+    );
+    assert_eq!(value::instance_attr(entries[1], "category"), Some(category));
+
+    exit_recording(manager);
+>>>>>>> main
 }

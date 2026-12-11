@@ -55,7 +55,10 @@ pub(crate) static FUNCTOOLS_FUNCTIONS: [FunctionSpec; 18] = [
     // `partialmethod(func, /, *args, **keywords)`: a real descriptor at
     // runtime (`module_get` returns the cached class so `isinstance` works);
     // the module entry builds the same instance for module-call lowering.
-    kw_dynamic("partialmethod", 1, usize::MAX, Type::Any, &["func"]),
+    // `func` is positional-only in CPython, so the parameter list stays empty:
+    // every keyword name (including `func=` when `func` was passed positionally)
+    // is forwarded to the wrapped callable and stored on the descriptor.
+    kw_dynamic("partialmethod", 1, usize::MAX, Type::Any, &[]),
     // Single-dispatch generic functions: `singledispatch(func)` returns the
     // dispatcher object (a native class instance with `register`/`dispatch`),
     // `singledispatchmethod(func)` the descriptor, and `total_ordering(cls)`
@@ -164,8 +167,10 @@ pub(crate) static OPERATOR_FUNCTIONS: [FunctionSpec; 106] = [
     // `matmul(a, b)`: the `@` operator.
     f("matmul", 2, 2, Type::Any),
     // The double-underscore aliases CPython assigns for every operator
-    // (`operator.__lt__ is operator.lt`, ...). They are distinct module
-    // attributes even though they name the same callables.
+    // (`operator.__lt__ is operator.lt`, ...). Attribute resolution maps each
+    // alias to the canonical entry below, so the two spellings are one
+    // function value; the canonical arity is repeated here for arity
+    // validation of a direct `operator.__lt__(...)` call.
     f("__abs__", 1, 1, Type::Any),
     f("__add__", 2, 2, Type::Any),
     f("__and__", 2, 2, Type::Any),
@@ -214,7 +219,7 @@ pub(crate) static OPERATOR_FUNCTIONS: [FunctionSpec; 106] = [
     f("__xor__", 2, 2, Type::Any),
 ];
 
-pub(crate) static IO_FUNCTIONS: [FunctionSpec; 17] = [
+pub(crate) static IO_FUNCTIONS: [FunctionSpec; 18] = [
     // `open(file, mode='r', buffering=-1, encoding=None, errors=None,
     // newline=None, closefd=True, opener=None)`: every CPython parameter is
     // declared in signature order so keyword calls bind to the right slot.
@@ -251,6 +256,9 @@ pub(crate) static IO_FUNCTIONS: [FunctionSpec; 17] = [
     ),
     kw("BufferedReader", 1, 2, Type::Any, &["raw", "buffer_size"]),
     kw("BufferedWriter", 1, 2, Type::Any, &["raw", "buffer_size"]),
+    // Read/write buffered stream over a seekable binary raw stream; the
+    // runtime maps it to the same read/write file view.
+    kw("BufferedRandom", 1, 2, Type::Any, &["raw", "buffer_size"]),
     // `TextIOWrapper(buffer, encoding=None, errors=None, newline=None,
     // line_buffering=False, write_through=False)`: declared as a function so
     // calls lower as module calls; the runtime value is the cached class.
@@ -309,7 +317,7 @@ pub(crate) static IO_FUNCTIONS: [FunctionSpec; 17] = [
     f("open_code", 1, 1, Type::Any),
 ];
 
-pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 19] = [
+pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 22] = [
     // The runtime binds these keyword names itself, so the spec keeps the
     // parameter list empty (the frontend still validates the arity).
     kw_dynamic("socket", 0, 3, Type::Any, &[]),
@@ -327,6 +335,21 @@ pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 19] = [
     // runtime binds the keyword-only options itself, like
     // `create_connection`.
     kw_dynamic("create_server", 1, 1, Type::Any, &[]),
+    // `fromfd(fd, family, type, proto=0)`: socket.py's descriptor wrapper.
+    // The runtime duplicates the descriptor (close-on-exec) and adopts the
+    // duplicate, so the socket and `_socket` spellings stay interchangeable.
+    kw(
+        "fromfd",
+        3,
+        4,
+        Type::Any,
+        &["fd", "family", "type", "proto"],
+    ),
+    // `CMSG_SPACE(length)`/`CMSG_LEN(length)`: ancillary-data buffer sizes
+    // computed by the platform's cmsg macros. `multiprocessing.reduction`
+    // passes `CMSG_SPACE(bytes_size)` to `recvmsg`.
+    f("CMSG_SPACE", 1, 1, Type::Int),
+    f("CMSG_LEN", 1, 1, Type::Int),
     f("gethostname", 0, 0, Type::Str),
     // `sethostname(name)`: sets the host name (str or bytes) and returns
     // `None`. CPython exposes it from the `_socket` C module.
@@ -359,7 +382,7 @@ pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 19] = [
     f("gethostbyaddr", 1, 1, Type::Tuple),
 ];
 
-pub(crate) static SOCKET_CONSTANTS: [ConstantSpec; 51] = [
+pub(crate) static SOCKET_CONSTANTS: [ConstantSpec; 53] = [
     c("AF_UNSPEC", Type::Int),
     c("AF_UNIX", Type::Int),
     c("AF_INET", Type::Int),
@@ -372,6 +395,11 @@ pub(crate) static SOCKET_CONSTANTS: [ConstantSpec; 51] = [
     c("SO_REUSEADDR", Type::Int),
     c("SO_REUSEPORT", Type::Int),
     c("SO_ERROR", Type::Int),
+    // Ancillary-data message types for `sendmsg`/`recvmsg`. The stdlib's
+    // `multiprocessing.reduction` passes file descriptors with `SCM_RIGHTS`
+    // and probes it with `hasattr` at import time.
+    c("SCM_RIGHTS", Type::Int),
+    c("SCM_CREDENTIALS", Type::Int),
     c("IPPROTO_IP", Type::Int),
     c("IPPROTO_TCP", Type::Int),
     c("IPPROTO_UDP", Type::Int),
@@ -585,16 +613,17 @@ pub(crate) static STAT_CONSTANTS: [ConstantSpec; 75] = [
 ];
 
 pub(crate) static WARNING_FUNCTIONS: [FunctionSpec; 13] = [
-    // `warn(message, category=None, stacklevel=1, *, skip_file_prefixes=())`:
-    // the three positional-or-keyword parameters keep their slots, while the
-    // keyword-only `skip_file_prefixes` is bound by the runtime (`dynamic`
-    // keywords), which validates the tuple and rejects unknown names.
+    // `warn(message, category=None, stacklevel=1, source=None, *,
+    // skip_file_prefixes=())`: the four positional-or-keyword parameters keep
+    // their slots, while the keyword-only `skip_file_prefixes` is bound by the
+    // runtime (`dynamic` keywords), which validates the tuple and rejects
+    // unknown names.
     kw_dynamic(
         "warn",
         1,
-        3,
+        4,
         Type::None,
-        &["message", "category", "stacklevel"],
+        &["message", "category", "stacklevel", "source"],
     ),
     kw(
         "warn_explicit",
@@ -658,7 +687,9 @@ pub(crate) static WARNING_FUNCTIONS: [FunctionSpec; 13] = [
 ];
 
 pub(crate) static CONTEXTVARS_FUNCTIONS: [FunctionSpec; 22] = [
-    kw("ContextVar", 1, 2, Type::Any, &["name", "default"]),
+    // `ContextVar()` / extra arguments raise CPython's `TypeError` at
+    // runtime, so the minimum is 0 here rather than 1.
+    kw("ContextVar", 0, 2, Type::Any, &["name", "default"]),
     f("copy_context", 0, 0, Type::Any),
     f("_contextvars_var_get", 1, 1, Type::Any),
     f("_contextvars_var_set", 2, 2, Type::Any),

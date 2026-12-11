@@ -6,6 +6,7 @@
 //! `KeyError`, matching CPython.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use crate::container;
 use crate::core::globals;
@@ -15,7 +16,7 @@ use crate::core::ops;
 use crate::exc::{self, ATTRIBUTE_ERROR, INDEX_ERROR, KEY_ERROR, TYPE_ERROR, VALUE_ERROR};
 use crate::heap;
 use crate::value::{self, FunctionBody, ParamMeta, FALSE, NONE};
-use hydro_ir::{MethodKind, ParamKind};
+use hydro_ir::{stdlib, MethodKind, ParamKind};
 
 use super::ModuleDef;
 use super::*;
@@ -28,6 +29,40 @@ pub(crate) struct DefaultDictState {
 
 fn type_error(message: &str) -> i64 {
     exc::raise_with_message(TYPE_ERROR, message)
+}
+
+/// Moves a class's `__repr__` out of the method table and into the class
+/// attributes.
+///
+/// `pprint` keys its dispatch table by `type(obj).__repr__` and by
+/// `_collections.<Class>.__repr__`; both must be the *same object*. A method
+/// entry returns a fresh bound-method value on every read, while a plain class
+/// attribute returns the stored function itself, so the two lookups agree
+/// (and the function still binds its receiver because it carries a `self`
+/// signature and a full-argv entry).
+fn take_repr(
+    methods: &mut Vec<(String, i64, MethodKind)>,
+) -> Vec<(String, i64)> {
+    match methods.iter().position(|(name, _, _)| name == "__repr__") {
+        Some(index) => {
+            let (_, function, _) = methods.remove(index);
+            vec![("__repr__".to_string(), function)]
+        }
+        None => Vec::new(),
+    }
+}
+
+/// Installs the receiver-binding signature on a stored `__repr__` attribute.
+fn repr_attr_signature(function: i64, entry: usize) {
+    value::function_set_signature(
+        function,
+        vec![ParamMeta {
+            name: "self".to_string(),
+            kind: ParamKind::Positional,
+            default: None,
+        }],
+    );
+    value::function_set_full_entry(function, entry);
 }
 
 fn attribute_error(name: &str) -> i64 {
@@ -158,6 +193,9 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     }
     if let Some(method) = function.strip_prefix("UserString.") {
         return userstring_method(method, args);
+    }
+    if let Some(op) = function.strip_prefix("deque.").and_then(deque_op) {
+        return deque_call(op, args);
     }
     if let Some(method) = function.strip_prefix("Counter.") {
         return counter_method(method, args);
@@ -383,6 +421,14 @@ fn userdict_pairs(obj: i64) -> Vec<(i64, i64)> {
         .unwrap_or_default()
 }
 
+/// The pairs of a `|`/`|=` operand: another `UserDict` or a real `dict`.
+fn userdict_mapping_operand(other: i64) -> Option<Vec<(i64, i64)>> {
+    if userdict_instance(other) {
+        return Some(userdict_pairs(other));
+    }
+    value::as_dict(other).map(|pairs| pairs.to_vec())
+}
+
 /// Replaces the backing store with `pairs`.
 fn userdict_store(obj: i64, pairs: Vec<(i64, i64)>) {
     let data = value::dict_new(pairs);
@@ -468,11 +514,132 @@ fn userdict_set(obj: i64, key: i64, item: i64) {
     userdict_store(obj, vec![(key, item)]);
 }
 
+/// Calls a subclass's `__missing__` hook for a missing key, binding `self`
+/// through the shared method binder. The hook lives on the class (not the
+/// instance dictionary), matching `UserDict.__getitem__`'s
+/// `self.__class__.__missing__(self, key)`.
+fn userdict_missing(obj: i64, key: i64) -> Option<i64> {
+    let class = value::instance_class_value(obj)?;
+    let (kind, function) = match value::class_lookup(class, "__missing__")? {
+        value::ClassEntry::Method(kind, function) => (kind, function),
+        value::ClassEntry::Attr(function) if value::as_function(function).is_some() => {
+            (MethodKind::Normal, function)
+        }
+        value::ClassEntry::Attr(_) => return None,
+    };
+    Some(crate::core::methods::call_user_method(
+        obj,
+        class,
+        kind,
+        function,
+        "__missing__",
+        &[key],
+        &[],
+    ))
+}
+
+/// `UserDict.__repr__`: the backing dict's rendering.
+extern "C" fn userdict_repr_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes one slot (`self`).
+    userdict_method("__repr__", unsafe { std::slice::from_raw_parts(argv, 1) })
+}
+
+/// `UserDict.update(self, other=(), /, **kwargs)`.
+extern "C" fn userdict_update_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `(self, other, kwargs)`.
+    userdict_update(unsafe { std::slice::from_raw_parts(argv, 3) })
+}
+
+/// `UserDict.fromkeys(cls, iterable, value=None)`.
+extern "C" fn userdict_fromkeys_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `(cls, iterable, value)`.
+    userdict_fromkeys(unsafe { std::slice::from_raw_parts(argv, 3) })
+}
+
+fn userdict_fromkeys(args: &[i64]) -> i64 {
+    let Some(&class) = args.first() else {
+        return type_error("UserDict.fromkeys() missing required argument 'cls'");
+    };
+    let Some(&iterable) = args.get(1) else {
+        return type_error("UserDict.fromkeys() missing required argument 'iterable'");
+    };
+    let default = args.get(2).copied().unwrap_or(NONE);
+    let iterator = iter::iter_of(iterable);
+    if exc::pending() {
+        return NONE;
+    }
+    let mark = heap::root_values(&[]);
+    let mut pairs: Vec<(i64, i64)> = Vec::new();
+    loop {
+        let mut key = NONE;
+        let status = iter::iter_next(iterator, &mut key);
+        if exc::pending() {
+            heap::release_roots(mark);
+            return NONE;
+        }
+        if status == 0 {
+            break;
+        }
+        heap::root_values(&[key, default]);
+        if container::dict_find(&pairs, key).is_none() {
+            pairs.push((key, default));
+        }
+    }
+    let instance = value::instance_new(class);
+    userdict_store(instance, pairs);
+    heap::release_roots(mark);
+    instance
+}
+
+/// Merges `source` and the binder's `**kwargs` dict into `UserDict`.
+fn userdict_update(args: &[i64]) -> i64 {
+    let Some(&obj) = args.first() else {
+        return type_error("UserDict.update() missing required argument 'self'");
+    };
+    if !userdict_instance(obj) {
+        return type_error("UserDict.update() called on a non-UserDict instance");
+    }
+    let source = args.get(1).copied().unwrap_or(NONE);
+    let keywords = args.get(2).copied().unwrap_or(NONE);
+    let mark = heap::root_values(&[]);
+    let mut pairs = userdict_pairs(obj);
+    if source != NONE {
+        match userdict_collect(source) {
+            Ok(incoming) => {
+                for (key, item) in incoming {
+                    heap::root_values(&[key, item]);
+                    match container::dict_find(&pairs, key) {
+                        Some(position) => pairs[position].1 = item,
+                        None => pairs.push((key, item)),
+                    }
+                }
+            }
+            Err(error) => {
+                heap::release_roots(mark);
+                return error;
+            }
+        }
+    }
+    for (key, item) in keywords_of(keywords) {
+        heap::root_values(&[key, item]);
+        match container::dict_find(&pairs, key) {
+            Some(position) => pairs[position].1 = item,
+            None => pairs.push((key, item)),
+        }
+    }
+    userdict_store(obj, pairs);
+    heap::release_roots(mark);
+    NONE
+}
+
 /// Implements the native `UserDict` method bodies. CPython's `UserDict`
 /// implements `MutableMapping` on top of `self.data`; the methods here operate
 /// on the same real `dict` so `data`, `repr`, insertion order and equality all
 /// agree with the stdlib class.
 fn userdict_method(name: &str, args: &[i64]) -> i64 {
+    if name == "fromkeys" {
+        return userdict_fromkeys(args);
+    }
     let obj = match userdict_receiver(name, args) {
         Ok(obj) => obj,
         Err(error) => return error,
@@ -487,10 +654,16 @@ fn userdict_method(name: &str, args: &[i64]) -> i64 {
                 return type_error(&container::unhashable_message(unhashable));
             }
             let pairs = userdict_pairs(obj);
-            match container::dict_find(&pairs, key) {
-                Some(position) => pairs[position].1,
-                None => exc::raise_with_message(KEY_ERROR, &value::repr(key)),
+            if let Some(position) = container::dict_find(&pairs, key) {
+                return pairs[position].1;
             }
+            // CPython's `UserDict.__getitem__` consults the *class* hook, so a
+            // subclass `__missing__` runs and an instance attribute of the same
+            // name has no effect.
+            if let Some(result) = userdict_missing(obj, key) {
+                return result;
+            }
+            exc::raise_key_error(key)
         }
         "__setitem__" => {
             let (Some(&key), Some(&item)) = (args.get(1), args.get(2)) else {
@@ -516,7 +689,7 @@ fn userdict_method(name: &str, args: &[i64]) -> i64 {
                     userdict_store(obj, pairs);
                     NONE
                 }
-                None => exc::raise_with_message(KEY_ERROR, &value::repr(key)),
+                None => exc::raise_key_error(key),
             }
         }
         "__iter__" => {
@@ -558,6 +731,65 @@ fn userdict_method(name: &str, args: &[i64]) -> i64 {
                 });
             value::bool_value(equal)
         }
+        // PEP 584 for `UserDict`: `|` returns the receiver's class, `|=`
+        // updates in place and keeps the factory/data identity, and a
+        // non-mapping operand declines so Python raises instead of building
+        // an empty result.
+        "__or__" | "__ror__" => {
+            let Some(&other) = args.get(1) else {
+                return value::NOT_IMPLEMENTED;
+            };
+            let Some(other_pairs) = userdict_mapping_operand(other) else {
+                return value::NOT_IMPLEMENTED;
+            };
+            let mut pairs = if name == "__or__" {
+                userdict_pairs(obj)
+            } else {
+                other_pairs.clone()
+            };
+            let incoming = if name == "__or__" {
+                other_pairs
+            } else {
+                userdict_pairs(obj)
+            };
+            for (key, item) in incoming {
+                match container::dict_find(&pairs, key) {
+                    Some(position) => pairs[position].1 = item,
+                    None => {
+                        heap::root_values(&[key, item]);
+                        pairs.push((key, item));
+                    }
+                }
+            }
+            let class = value::instance_class_value(obj).unwrap_or_else(userdict_class);
+            let instance = value::instance_new(class);
+            userdict_store(instance, pairs);
+            instance
+        }
+        "__ior__" => {
+            let Some(&other) = args.get(1) else {
+                return type_error("UserDict.__ior__() missing required argument 'other'");
+            };
+            let Some(incoming) = userdict_mapping_operand(other) else {
+                return type_error(&format!(
+                    "unsupported operand type(s) for |=: '{}' and '{}'",
+                    value::type_name(obj),
+                    value::type_name(other)
+                ));
+            };
+            let mark = heap::root_values(&[]);
+            let mut pairs = userdict_pairs(obj);
+            for (key, item) in incoming {
+                heap::root_values(&[key, item]);
+                match container::dict_find(&pairs, key) {
+                    Some(position) => pairs[position].1 = item,
+                    None => pairs.push((key, item)),
+                }
+            }
+            userdict_store(obj, pairs);
+            heap::release_roots(mark);
+            obj
+        }
         "__repr__" => match value::instance_attr(obj, USERDICT_DATA_ATTR) {
             Some(data) => value::str_alloc(value::repr(data)),
             None => value::str_alloc("{}".to_string()),
@@ -577,32 +809,7 @@ fn userdict_method(name: &str, args: &[i64]) -> i64 {
             }
         }
         "keys" | "values" | "items" => view_list(name, userdict_pairs(obj)),
-        "update" => {
-            let mark = heap::root_values(&[]);
-            let mut pairs = userdict_pairs(obj);
-            if let Some(&source) = args.get(1) {
-                if source != NONE {
-                    match userdict_collect(source) {
-                        Ok(incoming) => {
-                            for (key, item) in incoming {
-                                heap::root_values(&[key, item]);
-                                match container::dict_find(&pairs, key) {
-                                    Some(position) => pairs[position].1 = item,
-                                    None => pairs.push((key, item)),
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            heap::release_roots(mark);
-                            return error;
-                        }
-                    }
-                }
-            }
-            userdict_store(obj, pairs);
-            heap::release_roots(mark);
-            NONE
-        }
+        "update" => userdict_update(args),
         "pop" => {
             let Some(&key) = args.get(1) else {
                 return type_error("UserDict.pop() missing required argument 'key'");
@@ -619,7 +826,7 @@ fn userdict_method(name: &str, args: &[i64]) -> i64 {
                 }
                 None => match args.get(2) {
                     Some(&default) => default,
-                    None => exc::raise_with_message(KEY_ERROR, &value::repr(key)),
+                    None => exc::raise_key_error(key),
                 },
             }
         }
@@ -715,11 +922,14 @@ pub(crate) fn userdict_class() -> i64 {
         ("__contains__", 2),
         ("__eq__", 2),
         ("__repr__", 1),
+        ("__or__", 2),
+        ("__ror__", 2),
+        ("__ior__", 2),
         ("get", 3),
         ("keys", 1),
         ("values", 1),
         ("items", 1),
-        ("update", 2),
+        ("update", 3),
         ("pop", 3),
         ("popitem", 2),
         ("setdefault", 3),
@@ -735,6 +945,9 @@ pub(crate) fn userdict_class() -> i64 {
             "__contains__" => "UserDict.__contains__",
             "__eq__" => "UserDict.__eq__",
             "__repr__" => "UserDict.__repr__",
+            "__or__" => "UserDict.__or__",
+            "__ror__" => "UserDict.__ror__",
+            "__ior__" => "UserDict.__ior__",
             "get" => "UserDict.get",
             "keys" => "UserDict.keys",
             "values" => "UserDict.values",
@@ -747,18 +960,81 @@ pub(crate) fn userdict_class() -> i64 {
             "clear" => "UserDict.clear",
             _ => unreachable!(),
         };
-        methods.push((
-            name.to_string(),
-            value::native_function_new("collections", qualified, arity),
-            MethodKind::Normal,
-        ));
+        let function = value::native_function_new("collections", qualified, arity);
+        match name {
+            "__repr__" => repr_attr_signature(
+                function,
+                userdict_repr_entry as *const () as usize,
+            ),
+            // `update(other=(), /, **kwargs)` binds its trailing keyword data
+            // entries through the signature; the entry receives the `**kwargs`
+            // dict the binder materialises.
+            "update" => {
+                value::function_set_signature(
+                    function,
+                    vec![
+                        ParamMeta {
+                            name: "self".to_string(),
+                            kind: ParamKind::Positional,
+                            default: None,
+                        },
+                        ParamMeta {
+                            name: "other".to_string(),
+                            kind: ParamKind::PosOnly,
+                            default: Some(NONE),
+                        },
+                        ParamMeta {
+                            name: "kwargs".to_string(),
+                            kind: ParamKind::KwArg,
+                            default: Some(NONE),
+                        },
+                    ],
+                );
+                value::function_set_full_entry(
+                    function,
+                    userdict_update_entry as *const () as usize,
+                );
+            }
+            _ => {}
+        }
+        methods.push((name.to_string(), function, MethodKind::Normal));
     }
+    let fromkeys = value::native_function_new("collections", "UserDict.fromkeys", 3);
+    value::function_set_signature(
+        fromkeys,
+        vec![
+            ParamMeta {
+                name: "cls".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            ParamMeta {
+                name: "iterable".to_string(),
+                kind: ParamKind::PosOnly,
+                default: None,
+            },
+            ParamMeta {
+                name: "value".to_string(),
+                kind: ParamKind::Positional,
+                default: Some(NONE),
+            },
+        ],
+    );
+    value::function_set_full_entry(fromkeys, userdict_fromkeys_entry as *const () as usize);
+    methods.push(("fromkeys".to_string(), fromkeys, MethodKind::Classmethod));
+    let repr_attrs = take_repr(&mut methods);
     let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
     let method_roots = heap::root_values(&method_values);
-    let class = value::class_new_full("UserDict".to_string(), NONE, methods, Vec::new());
+    let repr_values: Vec<i64> = repr_attrs.iter().map(|(_, function)| *function).collect();
+    let repr_roots = heap::root_values(&repr_values);
+    let base = crate::modules::collections_abc::constant("MutableMapping");
+    let base_roots = heap::root_values(&[base]);
+    let class = value::class_new_full("UserDict".to_string(), base, methods, repr_attrs);
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     globals::registry_set(KEY, class);
     heap::release_roots(class_roots);
+    heap::release_roots(base_roots);
+    heap::release_roots(repr_roots);
     heap::release_roots(method_roots);
     class
 }
@@ -873,6 +1149,53 @@ fn userlist_receiver(method: &str, args: &[i64]) -> Result<i64, i64> {
     Ok(obj)
 }
 
+/// CPython's `UserList.__cast`: a `UserList` operand is replaced by its
+/// backing list, any other operand compares as itself, so a plain list on
+/// either side takes part in the comparison too. `None` means the operand is
+/// a `UserList` whose `__init__` never ran.
+fn userlist_compare_operand(other: i64) -> Option<i64> {
+    if userlist_instance(other) {
+        userlist_data(other)
+    } else {
+        Some(other)
+    }
+}
+
+/// `UserList.__lt__`/`__le__`/`__gt__`/`__ge__`.
+///
+/// CPython's `UserList` compares lexicographically through its backing list
+/// (`self.data < self.__cast(other)`), which is also what makes two wrappers
+/// whose data contain each other raise `RecursionError` (the runtime's
+/// sequence-ordering guard) instead of descending forever.
+fn userlist_order(args: &[i64], op: u32) -> i64 {
+    let name = match op {
+        ops::OP_LT => "__lt__",
+        ops::OP_LE => "__le__",
+        ops::OP_GT => "__gt__",
+        _ => "__ge__",
+    };
+    let obj = match userlist_receiver(name, args) {
+        Ok(obj) => obj,
+        Err(error) => return error,
+    };
+    let Some(data) = userlist_data(obj) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let Some(&other) = args.get(1) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    match userlist_compare_operand(other) {
+        Some(other) => ops::binop(op, data, other),
+        None => value::NOT_IMPLEMENTED,
+    }
+}
+
+/// `UserList.__repr__`: the backing list's rendering.
+extern "C" fn userlist_repr_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes one slot (`self`).
+    userlist_method("__repr__", unsafe { std::slice::from_raw_parts(argv, 1) })
+}
+
 /// `UserList.__init__(self, initlist=None)`.
 extern "C" fn userlist_init_entry(argv: *const i64) -> i64 {
     // SAFETY: the method binder passes the signature's two slots.
@@ -982,7 +1305,28 @@ fn userlist_method(name: &str, args: &[i64]) -> i64 {
             let Some(&other) = args.get(1) else {
                 return value::NOT_IMPLEMENTED;
             };
-            let other_data = if userlist_instance(other) {
+            // CPython's `UserList.__eq__` is `self.data == self.__cast(other)`,
+            // so the comparison (and any reflected `__eq__` of a non-list
+            // operand) runs against the backing list.
+            match userlist_compare_operand(other) {
+                Some(other) => ops::binop(ops::OP_EQ, data, other),
+                None => value::NOT_IMPLEMENTED,
+            }
+        }
+        "__lt__" | "__le__" | "__gt__" | "__ge__" => {
+            let op = match name {
+                "__lt__" => ops::OP_LT,
+                "__le__" => ops::OP_LE,
+                "__gt__" => ops::OP_GT,
+                _ => ops::OP_GE,
+            };
+            userlist_order(args, op)
+        }
+        "__ne__" => {
+            let Some(&other) = args.get(1) else {
+                return value::NOT_IMPLEMENTED;
+            };
+            let right = if userlist_instance(other) {
                 match userlist_data(other) {
                     Some(other_data) => other_data,
                     None => return value::NOT_IMPLEMENTED,
@@ -992,7 +1336,7 @@ fn userlist_method(name: &str, args: &[i64]) -> i64 {
             } else {
                 return value::NOT_IMPLEMENTED;
             };
-            value::bool_value(container::equals(data, other_data))
+            value::bool_value(!container::equals(data, right))
         }
         "__add__" | "__radd__" => {
             let Some(&other) = args.get(1) else {
@@ -1240,12 +1584,20 @@ pub(crate) fn userlist_class() -> i64 {
     for (name, arity) in [
         ("__repr__", 1),
         ("__len__", 1),
-        ("__iter__", 1),
+        // `UserList` has no `__iter__` of its own: CPython's `Sequence` mixin
+        // walks `__getitem__`, which is why an overridden `__getitem__` is
+        // honoured by `iter()` and an exhausted iterator stays exhausted while
+        // a partly-consumed one observes appended items.
         ("__contains__", 2),
         ("__getitem__", 2),
         ("__setitem__", 3),
         ("__delitem__", 2),
         ("__eq__", 2),
+        ("__ne__", 2),
+        ("__lt__", 2),
+        ("__le__", 2),
+        ("__gt__", 2),
+        ("__ge__", 2),
         ("__add__", 2),
         ("__radd__", 2),
         ("__iadd__", 2),
@@ -1265,18 +1617,25 @@ pub(crate) fn userlist_class() -> i64 {
         ("sort", 3),
         ("extend", 2),
     ] {
-        methods.push((
-            name.to_string(),
-            value::native_function_new("collections", userlist_native_name(name), arity),
-            MethodKind::Normal,
-        ));
+        let function = value::native_function_new("collections", userlist_native_name(name), arity);
+        if name == "__repr__" {
+            repr_attr_signature(function, userlist_repr_entry as *const () as usize);
+        }
+        methods.push((name.to_string(), function, MethodKind::Normal));
     }
+    let repr_attrs = take_repr(&mut methods);
     let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
     let method_roots = heap::root_values(&method_values);
-    let class = value::class_new_full("UserList".to_string(), NONE, methods, Vec::new());
+    let repr_values: Vec<i64> = repr_attrs.iter().map(|(_, function)| *function).collect();
+    let repr_roots = heap::root_values(&repr_values);
+    let base = crate::modules::collections_abc::constant("MutableSequence");
+    let base_roots = heap::root_values(&[base]);
+    let class = value::class_new_full("UserList".to_string(), base, methods, repr_attrs);
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     globals::registry_set(KEY, class);
     heap::release_roots(class_roots);
+    heap::release_roots(base_roots);
+    heap::release_roots(repr_roots);
     heap::release_roots(method_roots);
     class
 }
@@ -1292,6 +1651,11 @@ fn userlist_native_name(name: &str) -> &'static str {
         "__setitem__" => "UserList.__setitem__",
         "__delitem__" => "UserList.__delitem__",
         "__eq__" => "UserList.__eq__",
+        "__ne__" => "UserList.__ne__",
+        "__lt__" => "UserList.__lt__",
+        "__le__" => "UserList.__le__",
+        "__gt__" => "UserList.__gt__",
+        "__ge__" => "UserList.__ge__",
         "__add__" => "UserList.__add__",
         "__radd__" => "UserList.__radd__",
         "__iadd__" => "UserList.__iadd__",
@@ -1374,6 +1738,29 @@ fn userstring_init(args: &[i64]) -> i64 {
     NONE
 }
 
+/// `UserString.__hash__(self)`: CPython hashes the backing `str`.
+extern "C" fn userstring_hash_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes the signature's single slot.
+    let args = unsafe { std::slice::from_raw_parts(argv, 1) };
+    userstring_hash(args)
+}
+
+fn userstring_hash(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return type_error("UserString.__hash__() missing required argument 'self'");
+    };
+    if !userstring_instance(instance) {
+        return type_error(&format!(
+            "descriptor '__hash__' for 'UserString' objects doesn't apply to a '{}' object",
+            value::type_name(instance)
+        ));
+    }
+    match value::instance_attr(instance, USERSTRING_DATA_ATTR) {
+        Some(data) => crate::core::builtins::hash(data),
+        None => type_error("UserString instance has no data"),
+    }
+}
+
 /// String methods `UserString` re-exports on its backing `str`. Methods that
 /// answer a `str` are wrapped in the same class, exactly like CPython.
 const USERSTRING_DELEGATED: &[&str] = &[
@@ -1443,6 +1830,7 @@ fn userstring_method(name: &str, args: &[i64]) -> i64 {
     let text = userstring_text(obj).unwrap_or_default();
     match name {
         "__str__" => value::str_alloc(text),
+        "__hash__" => userstring_hash(args),
         "__repr__" => {
             let data = value::instance_attr(obj, USERSTRING_DATA_ATTR).unwrap_or(NONE);
             value::str_alloc(value::repr(data))
@@ -1578,6 +1966,21 @@ pub(crate) fn userstring_class() -> i64 {
     );
     value::function_set_full_entry(init, userstring_init_entry as *const () as usize);
     methods.push(("__init__".to_string(), init, MethodKind::Normal));
+    // `__hash__` is defined explicitly: without it, defining `__eq__` would
+    // install the implicit `__hash__ = None` and make every `UserString`
+    // unhashable. The signature/trampoline pair sends `hash(x)` through the
+    // method binder instead of the module dispatcher.
+    let hash = value::native_function_new("collections", "UserString.__hash__", 1);
+    value::function_set_signature(
+        hash,
+        vec![ParamMeta {
+            name: "self".to_string(),
+            kind: ParamKind::Positional,
+            default: None,
+        }],
+    );
+    value::function_set_full_entry(hash, userstring_hash_entry as *const () as usize);
+    methods.push(("__hash__".to_string(), hash, MethodKind::Normal));
     for (name, arity) in [
         ("__str__", 1),
         ("__repr__", 1),
@@ -1719,6 +2122,8 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             }
             factory_value(factory)
         }
+        "__copy__" => defaultdict_copy_value(obj),
+        "__reduce__" => defaultdict_reduce_value(obj),
         "get" => {
             if let Some(err) = check_arity(name, args.len(), 1, 2) {
                 return err;
@@ -1812,10 +2217,18 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
 
 /// `default_factory` data attribute.
 pub(crate) fn getattr(obj: i64, attr: &str) -> Option<i64> {
-    if attr != "default_factory" {
-        return None;
+    match attr {
+        "default_factory" => value::as_defaultdict(obj).map(|(_, factory)| factory),
+        // `d.__missing__(key)` is a real method value, so a read (rather than a
+        // direct call) observes the same bound callable CPython exposes.
+        "__missing__" => value::as_defaultdict(obj)
+            .map(|_| value::bound_method_new(obj, "__missing__".to_string())),
+        // Copying/pickling reads these through `getattr`; return method
+        // values so the receiver reaches the native bodies.
+        "__copy__" | "__reduce__" => value::as_defaultdict(obj)
+            .map(|_| value::bound_method_new(obj, attr.to_string())),
+        _ => None,
     }
-    value::as_defaultdict(obj).map(|(_, factory)| factory)
 }
 
 // -------------------------------------------------------------------------
@@ -1827,6 +2240,146 @@ pub(crate) fn getattr(obj: i64, attr: &str) -> Option<i64> {
 /// The key is not a valid Python identifier, so it cannot collide with a
 /// method or a keyword passed to the constructor.
 const ORDERED_DATA_ATTR: &str = "\u{0}ordered_data";
+/// Mutation counter observed by live iterators (CPython's `odict_iterator`
+/// reports `RuntimeError` when the dict changed between steps).
+const ORDERED_VERSION_ATTR: &str = "\u{0}ordered_version";
+/// Hidden state of an `OrderedDict` iterator instance.
+const ORDERED_ITER_TARGET_ATTR: &str = "\u{0}ordered_iter_target";
+const ORDERED_ITER_INDEX_ATTR: &str = "\u{0}ordered_iter_index";
+const ORDERED_ITER_VERSION_ATTR: &str = "\u{0}ordered_iter_version";
+
+/// Current mutation counter of an `OrderedDict`.
+fn ordereddict_version(obj: i64) -> i64 {
+    value::instance_attr(obj, ORDERED_VERSION_ATTR)
+        .and_then(value::as_integer)
+        .unwrap_or(0)
+}
+
+/// Bumps the mutation counter after every content change.
+fn ordereddict_bump(obj: i64) {
+    let next = ordereddict_version(obj).wrapping_add(1);
+    value::instance_setattr(
+        obj,
+        ORDERED_VERSION_ATTR.to_string(),
+        ops::int_result(next),
+    );
+}
+
+/// Entry points for the methods that bind keywords through their signature.
+extern "C" fn ordereddict_init_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `(self, other, kwargs)`.
+    ordereddict_init(unsafe { std::slice::from_raw_parts(argv, 3) })
+}
+
+extern "C" fn ordereddict_update_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `(self, other, kwargs)`.
+    ordereddict_update(unsafe { std::slice::from_raw_parts(argv, 3) })
+}
+
+extern "C" fn ordereddict_repr_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes one slot (`self`).
+    ordereddict_method("__repr__", unsafe { std::slice::from_raw_parts(argv, 1) })
+}
+
+extern "C" fn ordereddict_popitem_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `(self, last)`.
+    ordereddict_method("popitem", unsafe { std::slice::from_raw_parts(argv, 2) })
+}
+
+extern "C" fn ordereddict_move_to_end_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `(self, key, last)`.
+    ordereddict_method("move_to_end", unsafe { std::slice::from_raw_parts(argv, 3) })
+}
+
+extern "C" fn ordereddict_setdefault_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `(self, key, default)`.
+    ordereddict_method("setdefault", unsafe { std::slice::from_raw_parts(argv, 3) })
+}
+
+extern "C" fn ordereddict_fromkeys_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `(cls, iterable, value)`.
+    ordereddict_method("fromkeys", unsafe { std::slice::from_raw_parts(argv, 3) })
+}
+
+/// `OrderedDict.__init__(self, other=(), /, **kwargs)`: like `dict.__init__`, a
+/// direct call merges into the existing contents instead of clearing them.
+fn ordereddict_init(args: &[i64]) -> i64 {
+    let Some(&obj) = args.first() else {
+        return type_error("OrderedDict.__init__() missing self");
+    };
+    if ordereddict_data(obj).is_some() {
+        return ordereddict_update(args);
+    }
+    let source = args.get(1).copied().unwrap_or(NONE);
+    let keywords = args.get(2).copied().unwrap_or(NONE);
+    let Some(pairs) = ordereddict_merge_pairs(source, keywords) else {
+        return crate::exc::pending_value();
+    };
+    ordereddict_assign(obj, pairs);
+    NONE
+}
+
+/// `OrderedDict.update(self, other=(), /, **kwargs)`.
+fn ordereddict_update(args: &[i64]) -> i64 {
+    let Some(&obj) = args.first() else {
+        return type_error("OrderedDict.update() missing required argument 'self'");
+    };
+    if ordereddict_data(obj).is_none() {
+        return type_error("OrderedDict.update() called on a non-OrderedDict instance");
+    }
+    let source = args.get(1).copied().unwrap_or(NONE);
+    let keywords = args.get(2).copied().unwrap_or(NONE);
+    let Some(incoming) = ordereddict_merge_pairs(source, keywords) else {
+        return crate::exc::pending_value();
+    };
+    let mut pairs = ordereddict_pairs(obj);
+    let mark = heap::root_values(&[]);
+    for (key, item) in incoming {
+        heap::root_values(&[key, item]);
+        match container::dict_find(&pairs, key) {
+            Some(position) => pairs[position].1 = item,
+            None => pairs.push((key, item)),
+        }
+    }
+    ordereddict_assign(obj, pairs);
+    heap::release_roots(mark);
+    NONE
+}
+
+/// Pairs from an optional mapping/iterable source plus the binder's `**kwargs`
+/// dict, with later entries winning.
+fn ordereddict_merge_pairs(source: i64, keywords: i64) -> Option<Vec<(i64, i64)>> {
+    let mark = heap::root_values(&[]);
+    let mut pairs = if source == NONE {
+        Vec::new()
+    } else {
+        match ordereddict_collect(source) {
+            Ok(pairs) => pairs,
+            Err(_) => {
+                heap::release_roots(mark);
+                return None;
+            }
+        }
+    };
+    for (key, item) in keywords_of(keywords) {
+        heap::root_values(&[key, item]);
+        match container::dict_find(&pairs, key) {
+            Some(position) => pairs[position].1 = item,
+            None => pairs.push((key, item)),
+        }
+    }
+    heap::release_roots(mark);
+    Some(pairs)
+}
+
+/// Installs `pairs` as the object's backing data and bumps the version.
+fn ordereddict_assign(obj: i64, pairs: Vec<(i64, i64)>) {
+    let data = value::dict_new(pairs);
+    let roots = heap::root_values(&[data]);
+    value::instance_setattr(obj, ORDERED_DATA_ATTR.to_string(), data);
+    heap::release_roots(roots);
+    ordereddict_bump(obj);
+}
 
 /// Identity-stable `collections.OrderedDict` class.
 ///
@@ -1837,13 +2390,14 @@ pub(crate) fn ordereddict_class() -> i64 {
     if let Some(cached) = globals::registry_get("collections.OrderedDict.class") {
         return cached;
     }
-    let mut methods: Vec<(String, i64, MethodKind)> = Vec::with_capacity(20);
+    let mut methods: Vec<(String, i64, MethodKind)> = Vec::with_capacity(22);
     for (name, arity) in [
-        ("__init__", usize::MAX),
+        ("__init__", 3),
         ("__getitem__", 2),
         ("__setitem__", 3),
         ("__delitem__", 2),
         ("__iter__", 1),
+        ("__reversed__", 1),
         ("__len__", 1),
         ("__contains__", 2),
         ("__eq__", 2),
@@ -1855,7 +2409,7 @@ pub(crate) fn ordereddict_class() -> i64 {
         ("move_to_end", 3),
         ("popitem", 2),
         ("pop", 3),
-        ("update", 2),
+        ("update", 3),
         ("setdefault", 3),
         ("copy", 1),
         ("clear", 1),
@@ -1866,6 +2420,7 @@ pub(crate) fn ordereddict_class() -> i64 {
             "__setitem__" => "OrderedDict.__setitem__",
             "__delitem__" => "OrderedDict.__delitem__",
             "__iter__" => "OrderedDict.__iter__",
+            "__reversed__" => "OrderedDict.__reversed__",
             "__len__" => "OrderedDict.__len__",
             "__contains__" => "OrderedDict.__contains__",
             "__eq__" => "OrderedDict.__eq__",
@@ -1883,31 +2438,149 @@ pub(crate) fn ordereddict_class() -> i64 {
             "clear" => "OrderedDict.clear",
             _ => unreachable!(),
         };
-        methods.push((
-            name.to_string(),
-            value::native_function_new("collections", qualified, arity),
-            MethodKind::Normal,
-        ));
+        let function = value::native_function_new("collections", qualified, arity);
+        let self_param = || ParamMeta {
+            name: "self".to_string(),
+            kind: ParamKind::Positional,
+            default: None,
+        };
+        match name {
+            "__init__" | "update" => {
+                // `OrderedDict(other=(), /, **kwds)`: the source is
+                // positional-only, every keyword is a data entry, and a second
+                // positional argument is the arity error `test_init` checks.
+                value::function_set_signature(
+                    function,
+                    vec![
+                        self_param(),
+                        ParamMeta {
+                            name: "other".to_string(),
+                            kind: ParamKind::PosOnly,
+                            default: Some(NONE),
+                        },
+                        ParamMeta {
+                            name: "kwargs".to_string(),
+                            kind: ParamKind::KwArg,
+                            default: Some(NONE),
+                        },
+                    ],
+                );
+                value::function_set_full_entry(
+                    function,
+                    if name == "__init__" {
+                        ordereddict_init_entry as *const () as usize
+                    } else {
+                        ordereddict_update_entry as *const () as usize
+                    },
+                );
+            }
+            "__repr__" => {
+                repr_attr_signature(function, ordereddict_repr_entry as *const () as usize)
+            }
+            "popitem" => {
+                value::function_set_signature(
+                    function,
+                    vec![
+                        self_param(),
+                        ParamMeta {
+                            name: "last".to_string(),
+                            kind: ParamKind::Positional,
+                            default: Some(value::TRUE),
+                        },
+                    ],
+                );
+                value::function_set_full_entry(
+                    function,
+                    ordereddict_popitem_entry as *const () as usize,
+                );
+            }
+            "move_to_end" => {
+                value::function_set_signature(
+                    function,
+                    vec![
+                        self_param(),
+                        ParamMeta {
+                            name: "key".to_string(),
+                            kind: ParamKind::PosOnly,
+                            default: None,
+                        },
+                        ParamMeta {
+                            name: "last".to_string(),
+                            kind: ParamKind::Positional,
+                            default: Some(value::TRUE),
+                        },
+                    ],
+                );
+                value::function_set_full_entry(
+                    function,
+                    ordereddict_move_to_end_entry as *const () as usize,
+                );
+            }
+            "setdefault" => {
+                value::function_set_signature(
+                    function,
+                    vec![
+                        self_param(),
+                        ParamMeta {
+                            name: "key".to_string(),
+                            kind: ParamKind::PosOnly,
+                            default: None,
+                        },
+                        ParamMeta {
+                            name: "default".to_string(),
+                            kind: ParamKind::Positional,
+                            default: Some(NONE),
+                        },
+                    ],
+                );
+                value::function_set_full_entry(
+                    function,
+                    ordereddict_setdefault_entry as *const () as usize,
+                );
+            }
+            _ => {}
+        }
+        methods.push((name.to_string(), function, MethodKind::Normal));
     }
     // `fromkeys` is a classmethod: the binder prepends the owner class.
-    methods.push((
-        "fromkeys".to_string(),
-        value::native_function_new("collections", "OrderedDict.fromkeys", 3),
-        MethodKind::Classmethod,
-    ));
+    let fromkeys = value::native_function_new("collections", "OrderedDict.fromkeys", 3);
+    value::function_set_signature(
+        fromkeys,
+        vec![
+            ParamMeta {
+                name: "cls".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            ParamMeta {
+                name: "iterable".to_string(),
+                kind: ParamKind::PosOnly,
+                default: None,
+            },
+            ParamMeta {
+                name: "value".to_string(),
+                kind: ParamKind::Positional,
+                default: Some(NONE),
+            },
+        ],
+    );
+    value::function_set_full_entry(fromkeys, ordereddict_fromkeys_entry as *const () as usize);
+    methods.push(("fromkeys".to_string(), fromkeys, MethodKind::Classmethod));
+    let repr_attrs = take_repr(&mut methods);
     let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
     let method_roots = heap::root_values(&method_values);
+    let repr_values: Vec<i64> = repr_attrs.iter().map(|(_, function)| *function).collect();
+    let repr_roots = heap::root_values(&repr_values);
+    let base = value::dict_class();
+    let base_roots = heap::root_values(&[base]);
     // CPython's `OrderedDict` is a real `dict` subclass; `isinstance(x, dict)`
     // and libraries such as `plistlib` rely on that relationship.
-    let class = value::class_new_full(
-        "OrderedDict".to_string(),
-        value::dict_class(),
-        methods,
-        Vec::new(),
-    );
+    let class = value::class_new_full("OrderedDict".to_string(), base, methods, repr_attrs);
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     globals::registry_set("collections.OrderedDict.class", class);
     heap::release_roots(class_roots);
+    heap::release_roots(base_roots);
+    heap::release_roots(repr_roots);
     heap::release_roots(method_roots);
     class
 }
@@ -1941,19 +2614,179 @@ fn ordereddict_pairs(obj: i64) -> Vec<(i64, i64)> {
 }
 
 /// Replaces the backing dict of `obj`, preserving the pair order in `pairs`.
+///
+/// The backing dict itself is replaced (the pair snapshot came from a Rust
+/// copy), so live iterators detect the change through the version counter
+/// instead of a dict-identity change.
 fn ordereddict_store(obj: i64, pairs: Vec<(i64, i64)>) {
-    let data = value::dict_new(pairs);
-    value::instance_setattr(obj, ORDERED_DATA_ATTR.to_string(), data);
+    ordereddict_assign(obj, pairs);
 }
 
-/// Allocates an `OrderedDict` holding `pairs` in order.
-fn ordereddict_from_pairs(pairs: Vec<(i64, i64)>) -> i64 {
+/// Allocates an `OrderedDict` of `class` holding `pairs` in order.
+fn ordereddict_from_pairs_of(class: i64, pairs: Vec<(i64, i64)>) -> i64 {
     let data = value::dict_new(pairs);
     let roots = heap::root_values(std::slice::from_ref(&data));
-    let instance = value::instance_new(ordereddict_class());
+    let instance = value::instance_new(class);
     value::instance_setattr(instance, ORDERED_DATA_ATTR.to_string(), data);
+    value::instance_setattr(instance, ORDERED_VERSION_ATTR.to_string(), ops::int_result(0));
     heap::release_roots(roots);
     instance
+}
+
+/// Allocates a base `OrderedDict` holding `pairs` in order.
+fn ordereddict_from_pairs(pairs: Vec<(i64, i64)>) -> i64 {
+    ordereddict_from_pairs_of(ordereddict_class(), pairs)
+}
+
+thread_local! {
+    /// Objects whose `__repr__` is currently being rendered on this thread.
+    static ORDERED_REPR_ACTIVE: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct OrderedReprGuard {
+    address: usize,
+}
+
+impl Drop for OrderedReprGuard {
+    fn drop(&mut self) {
+        ORDERED_REPR_ACTIVE.with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(index) = active.iter().rposition(|&value| value == self.address) {
+                active.remove(index);
+            }
+        });
+    }
+}
+
+/// `OrderedDict.__repr__`: `OrderedDict({'a': 1, ...})` with a `...` marker for
+/// a recursive value, exactly like CPython's `odict_repr`.
+fn ordereddict_repr(obj: i64, data: i64) -> i64 {
+    let address = obj as usize;
+    let fresh = ORDERED_REPR_ACTIVE.with(|active| {
+        let mut active = active.borrow_mut();
+        if active.contains(&address) {
+            false
+        } else {
+            active.push(address);
+            true
+        }
+    });
+    if !fresh {
+        return value::str_alloc("...".to_string());
+    }
+    let _guard = OrderedReprGuard { address };
+    let name = value::instance_class_name(obj).unwrap_or("OrderedDict");
+    let pairs = value::as_dict(data)
+        .map(|pairs| pairs.to_vec())
+        .unwrap_or_default();
+    if pairs.is_empty() {
+        return value::str_alloc(format!("{name}()"));
+    }
+    let roots = heap::root_values(
+        &pairs
+            .iter()
+            .flat_map(|(key, item)| [*key, *item])
+            .collect::<Vec<_>>(),
+    );
+    let mut rendered = Vec::with_capacity(pairs.len());
+    for (key, item) in &pairs {
+        rendered.push(format!("{}: {}", value::repr(*key), value::repr(*item)));
+    }
+    heap::release_roots(roots);
+    value::str_alloc(format!("{name}({{{}}})", rendered.join(", ")))
+}
+
+/// Identity-stable `OrderedDict` iterator class.
+///
+/// A real class instance (rather than a snapshot iterator) so iterators can
+/// observe the receiver's mutation counter: CPython's `odict_iterator` raises
+/// `RuntimeError` when the dict changed between `next()` calls.
+fn ordereddict_iterator_class() -> i64 {
+    const KEY: &str = "collections.OrderedDict.iterator_class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let self_param = || ParamMeta {
+        name: "self".to_string(),
+        kind: ParamKind::Positional,
+        default: None,
+    };
+    let next = value::native_function_new("collections", "odict_iterator.__next__", 1);
+    value::function_set_signature(next, vec![self_param()]);
+    value::function_set_full_entry(next, ordereddict_iter_next_entry as *const () as usize);
+    let iter = value::native_function_new("collections", "odict_iterator.__iter__", 1);
+    value::function_set_signature(iter, vec![self_param()]);
+    value::function_set_full_entry(iter, ordereddict_iter_self_entry as *const () as usize);
+    let roots = heap::root_values(&[next, iter]);
+    let methods = vec![
+        ("__next__".to_string(), next, MethodKind::Normal),
+        ("__iter__".to_string(), iter, MethodKind::Normal),
+    ];
+    let class = value::class_new_full("odict_iterator".to_string(), NONE, methods, Vec::new());
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(roots);
+    class
+}
+
+extern "C" fn ordereddict_iter_self_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes the receiver slot.
+    unsafe { *argv }
+}
+
+extern "C" fn ordereddict_iter_next_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes the receiver slot.
+    let iterator = unsafe { *argv };
+    let Some(target) = value::instance_attr(iterator, ORDERED_ITER_TARGET_ATTR) else {
+        return exc::raise_with_message(crate::exc::STOP_ITERATION, "");
+    };
+    let version = value::instance_attr(iterator, ORDERED_ITER_VERSION_ATTR)
+        .and_then(value::as_integer)
+        .unwrap_or(0);
+    if version != ordereddict_version(target) {
+        return exc::raise_with_message(crate::exc::RUNTIME_ERROR, "OrderedDict mutated during iteration");
+    }
+    let index = value::instance_attr(iterator, ORDERED_ITER_INDEX_ATTR)
+        .and_then(value::as_integer)
+        .unwrap_or(0);
+    let keys: Vec<i64> = ordereddict_data(target)
+        .and_then(value::as_dict)
+        .map(|pairs| pairs.iter().map(|(key, _)| *key).collect())
+        .unwrap_or_default();
+    let Ok(position) = usize::try_from(index) else {
+        return exc::raise_with_message(crate::exc::STOP_ITERATION, "");
+    };
+    let Some(&key) = keys.get(position) else {
+        return exc::raise_with_message(crate::exc::STOP_ITERATION, "");
+    };
+    let next = ops::int_result(index.saturating_add(1));
+    value::instance_setattr(iterator, ORDERED_ITER_INDEX_ATTR.to_string(), next);
+    key
+}
+
+/// Allocates an iterator over `target` at its current mutation counter.
+fn ordereddict_iterator_new(target: i64, _data: i64) -> i64 {
+    let iterator = value::instance_new(ordereddict_iterator_class());
+    let roots = heap::root_values(&[iterator, target]);
+    value::instance_setattr(
+        iterator,
+        ORDERED_ITER_TARGET_ATTR.to_string(),
+        target,
+    );
+    value::instance_setattr(
+        iterator,
+        ORDERED_ITER_INDEX_ATTR.to_string(),
+        ops::int_result(0),
+    );
+    value::instance_setattr(
+        iterator,
+        ORDERED_ITER_VERSION_ATTR.to_string(),
+        ops::int_result(ordereddict_version(target)),
+    );
+    heap::release_roots(roots);
+    iterator
 }
 
 /// `(key, value)` from a 2-item tuple/list, for the iterable constructor form.
@@ -2062,45 +2895,30 @@ fn ordereddict_items(args: &[i64], name: &str) -> i64 {
     let Ok((_, data)) = ordereddict_receiver(name, args) else {
         return crate::exc::pending_value();
     };
-    let pairs = value::as_dict(data)
-        .map(|pairs| pairs.to_vec())
-        .unwrap_or_default();
-    view_list(name, pairs)
+    // CPython's `OrderedDict.keys()`/`.items()` are the dict view types (the
+    // pure-Python class only overrides their `__reversed__`), so identity and
+    // set comparisons against `dict(od).keys()` agree.
+    let kind = match name {
+        "keys" => value::DictViewKind::Keys,
+        "values" => value::DictViewKind::Values,
+        _ => value::DictViewKind::Items,
+    };
+    value::dict_view_new(data, kind)
 }
 
 /// Implements the native `OrderedDict` method bodies.
 fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
     match name {
-        "__init__" => {
-            let Some(&obj) = args.first() else {
-                return type_error("OrderedDict.__init__() missing self");
-            };
-            if ordereddict_data(obj).is_some() {
-                // Re-initialisation replaces the contents, like dict.__init__.
-                if let Some(source) = args.get(1).copied() {
-                    return ordereddict_method("update", &[obj, source]);
-                }
-                return NONE;
-            }
-            let mark = heap::root_values(&[]);
-            let pairs = match args.get(1).copied() {
-                Some(source) => match ordereddict_collect(source) {
-                    Ok(pairs) => pairs,
-                    Err(err) => {
-                        heap::release_roots(mark);
-                        return err;
-                    }
-                },
-                None => Vec::new(),
-            };
-            let data = value::dict_new(pairs);
-            value::instance_setattr(obj, ORDERED_DATA_ATTR.to_string(), data);
-            heap::release_roots(mark);
-            NONE
-        }
+        "__init__" => ordereddict_init(args),
         "fromkeys" => {
             // `OrderedDict.fromkeys(iterable, value=None)`: the classmethod
             // binder passes the owner class first.
+            let Some(&class) = args.first() else {
+                return type_error("OrderedDict.fromkeys() missing required argument 'cls'");
+            };
+            if !value::is_subclass_of(class, ordereddict_class()) {
+                return type_error("OrderedDict.fromkeys() requires an OrderedDict class");
+            }
             let Some(&iterable) = args.get(1) else {
                 return type_error("OrderedDict.fromkeys() missing required argument 'iterable'");
             };
@@ -2130,7 +2948,7 @@ fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
                     pairs.push((key, default));
                 }
             }
-            let result = ordereddict_from_pairs(pairs);
+            let result = ordereddict_from_pairs_of(class, pairs);
             heap::release_roots(mark);
             result
         }
@@ -2153,7 +2971,7 @@ fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
                         return default;
                     }
                 }
-                return exc::raise_with_message(KEY_ERROR, &value::repr(key));
+                return exc::raise_key_error(key);
             };
             let (_, existing) = pairs[position];
             if name == "__getitem__" {
@@ -2169,7 +2987,7 @@ fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
             }
         }
         "__setitem__" => {
-            let Ok((_, data)) = ordereddict_receiver(name, args) else {
+            let Ok((obj, data)) = ordereddict_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
             let (Some(&key), Some(&new_value)) = (args.get(1), args.get(2)) else {
@@ -2181,15 +2999,23 @@ fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
             if let Some(mut pairs) = value::dict_pairs_mut(data) {
                 container::dict_insert_barrier(data, &mut *pairs, key, new_value);
             }
+            ordereddict_bump(obj);
             NONE
         }
         "__iter__" => {
+            let Ok((obj, data)) = ordereddict_receiver(name, args) else {
+                return crate::exc::pending_value();
+            };
+            ordereddict_iterator_new(obj, data)
+        }
+        "__reversed__" => {
             let Ok((_, data)) = ordereddict_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
-            let keys: Vec<i64> = value::as_dict(data)
+            let mut keys: Vec<i64> = value::as_dict(data)
                 .map(|pairs| pairs.iter().map(|(key, _)| *key).collect())
                 .unwrap_or_default();
+            keys.reverse();
             iter::iter_new(value::list_new(keys))
         }
         "__len__" => {
@@ -2240,27 +3066,10 @@ fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
             value::NOT_IMPLEMENTED
         }
         "__repr__" => {
-            let Ok((_, data)) = ordereddict_receiver(name, args) else {
+            let Ok((obj, data)) = ordereddict_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
-            let pairs = value::as_dict(data)
-                .map(|pairs| pairs.to_vec())
-                .unwrap_or_default();
-            if pairs.is_empty() {
-                return value::str_alloc("OrderedDict()".to_string());
-            }
-            let roots = heap::root_values(
-                &pairs
-                    .iter()
-                    .flat_map(|(key, item)| [*key, *item])
-                    .collect::<Vec<_>>(),
-            );
-            let mut rendered = Vec::with_capacity(pairs.len());
-            for (key, item) in &pairs {
-                rendered.push(format!("({}, {})", value::repr(*key), value::repr(*item)));
-            }
-            heap::release_roots(roots);
-            value::str_alloc(format!("OrderedDict([{}])", rendered.join(", ")))
+            ordereddict_repr(obj, data)
         }
         "get" => {
             let Ok((_, data)) = ordereddict_receiver(name, args) else {
@@ -2292,7 +3101,7 @@ fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
             let last = args.get(2).copied().is_none_or(value::truthy);
             let mut pairs = ordereddict_pairs(obj);
             let Some(position) = container::dict_find(&pairs, key) else {
-                return exc::raise_with_message(KEY_ERROR, &value::repr(key));
+                return exc::raise_key_error(key);
             };
             let pair = pairs.remove(position);
             if last {
@@ -2320,31 +3129,9 @@ fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
             ordereddict_store(obj, pairs);
             value::tuple_new(vec![key, item])
         }
-        "update" => {
-            let Ok((_, data)) = ordereddict_receiver(name, args) else {
-                return crate::exc::pending_value();
-            };
-            let Some(&source) = args.get(1) else {
-                return NONE;
-            };
-            let mark = heap::root_values(&[]);
-            let incoming = match ordereddict_collect(source) {
-                Ok(pairs) => pairs,
-                Err(err) => {
-                    heap::release_roots(mark);
-                    return err;
-                }
-            };
-            if let Some(mut pairs) = value::dict_pairs_mut(data) {
-                for (key, item) in incoming {
-                    container::dict_insert_barrier(data, &mut *pairs, key, item);
-                }
-            }
-            heap::release_roots(mark);
-            NONE
-        }
+        "update" => ordereddict_update(args),
         "setdefault" => {
-            let Ok((_, data)) = ordereddict_receiver(name, args) else {
+            let Ok((obj, data)) = ordereddict_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
             let Some(&key) = args.get(1) else {
@@ -2362,6 +3149,7 @@ fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
             if let Some(mut pairs) = value::dict_pairs_mut(data) {
                 container::dict_insert_barrier(data, &mut *pairs, key, default);
             }
+            ordereddict_bump(obj);
             default
         }
         "copy" => {
@@ -3459,14 +4247,14 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
         .get(2)
         .copied()
         .is_some_and(|arg| arg != NONE && value::truthy(arg));
-    let mut seen: Vec<String> = Vec::with_capacity(names.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(names.len());
     for (index, name) in names.iter_mut().enumerate() {
         let valid = is_identifier(name) && !is_keyword(name) && !name.starts_with('_');
         if rename {
-            if !valid || seen.iter().any(|existing| existing == name) {
+            if !valid || !seen.insert(name.clone()) {
                 *name = format!("_{index}");
             }
-            seen.push(name.clone());
+            seen.insert(name.clone());
             continue;
         }
         if !is_identifier(name) || is_keyword(name) {
@@ -3481,13 +4269,12 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
                 &format!("Field names cannot start with an underscore: '{name}'"),
             );
         }
-        if seen.iter().any(|existing| existing == name) {
+        if !seen.insert(name.clone()) {
             return exc::raise_with_message(
                 VALUE_ERROR,
                 &format!("Encountered duplicate field name: '{name}'"),
             );
         }
-        seen.push(name.clone());
     }
 
     let mut default_values: Vec<i64> = Vec::new();
@@ -3548,6 +4335,7 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
             default: (index >= default_start).then(|| default_values[index - default_start]),
         });
     }
+<<<<<<< HEAD
     // `__new__` carries the same field signature with the class slot named
     // `cls`. CPython defines it as a static method, so an explicit
     // `super().__new__(cls, ...)` passes the class itself and no receiver is
@@ -3572,6 +4360,30 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
     );
     value::function_set_signature(new, new_signature);
     value::function_set_full_entry(new, namedtuple_new_entry as *const () as usize);
+=======
+    // CPython's generated `__new__(_cls, fields...)` allocates the tuple
+    // payload from the field values (and their defaults) and stores the field
+    // attributes. Namedtuples define no `__init__`: a subclass that overrides
+    // `__new__` (like `doctest.TestResults`) reaches this through
+    // `super().__new__(cls, ...)` and keeps its own keyword-only parameters.
+    let new = keep(
+        live,
+        value::function_new_with_flags(
+            0,
+            usize::MAX,
+            "namedtuple.__new__".to_string(),
+            0,
+        ),
+    );
+    let mut new_signature = signature;
+    if let Some(class_parameter) = new_signature.first_mut() {
+        // CPython names the generated `__new__` receiver `_cls` so a field
+        // named `cls` cannot collide with it.
+        class_parameter.name = "_cls".to_string();
+    }
+    value::function_set_signature(new, new_signature);
+    value::function_set_full_entry(new, namedtuple_new as *const () as usize);
+>>>>>>> main
 
     let mut methods: Vec<(String, i64, MethodKind)> = vec![
         ("__new__".to_string(), new, MethodKind::Staticmethod),
@@ -3670,6 +4482,7 @@ fn string_list(items: &[i64]) -> Result<Vec<String>, i64> {
     Ok(names)
 }
 
+<<<<<<< HEAD
 /// `namedtuple.__init__`: stores each bound positional slot as a field
 /// attribute. The binder has already filled defaults, so every slot exists.
 /// `namedtuple.__new__`: allocates an instance of the class the caller passes
@@ -3692,6 +4505,29 @@ extern "C" fn namedtuple_new_entry(argv: *const i64) -> i64 {
     for (index, name) in names.into_iter().enumerate() {
         value::instance_setattr(instance, name, args[index + 1]);
     }
+=======
+/// `namedtuple.__new__(cls, fields...)`: allocates an instance of `cls` whose
+/// tuple payload holds the bound field values (defaults already filled by the
+/// binder). This is CPython's generated `_tuple_new` wrapper; subclass calls
+/// such as `super().__new__(cls, a, b)` reach it through the class MRO.
+extern "C" fn namedtuple_new(argv: *const i64) -> i64 {
+    // SAFETY: the signature declares `cls` plus one slot per field, so the
+    // class-call binder supplies exactly that many values.
+    let class = unsafe { *argv };
+    if value::as_class(class).is_none() {
+        return type_error("namedtuple.__new__() requires a type as its first argument");
+    }
+    let names = field_names(class);
+    let values = unsafe { std::slice::from_raw_parts(argv.add(1), names.len()) };
+    let payload = value::tuple_new(values.to_vec());
+    let roots = heap::root_values(std::slice::from_ref(&payload));
+    let instance = value::instance_new(class);
+    value::instance_set_container_payload(instance, payload);
+    let instance_roots = heap::root_values(std::slice::from_ref(&instance));
+    for (name, &field) in names.into_iter().zip(values.iter()) {
+        value::instance_setattr(instance, name, field);
+    }
+>>>>>>> main
     heap::release_roots(instance_roots);
     heap::release_roots(roots);
     instance
@@ -3857,6 +4693,10 @@ extern "C" fn namedtuple_replace(argv: *const i64) -> i64 {
 const DEQUE_DATA_ATTR: &str = "\u{0}deque_items";
 /// Public, read-only `maxlen` slot (CPython keeps it in the C struct).
 const DEQUE_MAXLEN_ATTR: &str = "maxlen";
+/// Hidden monotonic mutation counter, the analogue of CPython's
+/// `deque->state`. Every mutation that version counts bumps it, so live
+/// iterators detect mutations even when the length returns to its old value.
+const DEQUE_VERSION_ATTR: &str = "\u{0}deque_version";
 
 fn deque_instance(obj: i64) -> bool {
     value::instance_class_value(obj)
@@ -3878,6 +4718,32 @@ fn deque_len(obj: i64) -> usize {
     deque_data(obj)
         .and_then(value::as_list)
         .map_or(0, |items| items.len())
+}
+
+/// Mutation version of a deque, read by the tracked deque iterators in
+/// `core::iter`. A missing counter reads as zero, matching a fresh deque.
+pub(crate) fn deque_iter_version(obj: i64) -> usize {
+    value::instance_attr(obj, DEQUE_VERSION_ATTR)
+        .and_then(value::as_integer)
+        .and_then(|version| usize::try_from(version).ok())
+        .unwrap_or(0)
+}
+
+/// Backing list of a deque, read by the tracked deque iterators.
+pub(crate) fn deque_iter_data(obj: i64) -> Option<i64> {
+    deque_data(obj)
+}
+
+/// Bumps the deque's mutation version. Called at exactly the points CPython's
+/// `deque->state` increments, so a live iterator raises `RuntimeError` on any
+/// mutation it would have detected.
+fn deque_bump(obj: i64) {
+    let version = deque_iter_version(obj).wrapping_add(1);
+    value::instance_setattr(
+        obj,
+        DEQUE_VERSION_ATTR.to_string(),
+        ops::int_result(version as i64),
+    );
 }
 
 fn deque_maxlen(obj: i64) -> i64 {
@@ -3969,6 +4835,8 @@ fn deque_push_right(obj: i64, item: i64) -> i64 {
     };
     let limit = deque_limit(obj);
     if limit == Some(0) {
+        // CPython still advances its state through the trimming pop.
+        deque_bump(obj);
         return NONE;
     }
     if let Some(mut items) = value::list_items_mut(data) {
@@ -3981,6 +4849,7 @@ fn deque_push_right(obj: i64, item: i64) -> i64 {
             }
         }
     }
+    deque_bump(obj);
     NONE
 }
 
@@ -3990,6 +4859,7 @@ fn deque_push_left(obj: i64, item: i64) -> i64 {
     };
     let limit = deque_limit(obj);
     if limit == Some(0) {
+        deque_bump(obj);
         return NONE;
     }
     if let Some(mut items) = value::list_items_mut(data) {
@@ -4001,6 +4871,7 @@ fn deque_push_left(obj: i64, item: i64) -> i64 {
             }
         }
     }
+    deque_bump(obj);
     NONE
 }
 
@@ -4158,6 +5029,10 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if deque_ensure_data(obj).is_none() {
                 return type_error("deque.__init__() called on a non-deque instance");
             }
+            // CPython clears a non-empty deque and extends once per item.
+            if deque_len(obj) > 0 || !items.is_empty() {
+                deque_bump(obj);
+            }
             deque_store(obj, items);
             let maxlen = match limit {
                 Some(limit) => ops::int_result(limit as i64),
@@ -4190,14 +5065,15 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
         }
         DequeOp::Len => ops::int_result(deque_len(obj) as i64),
         DequeOp::Iter => match deque_ensure_data(obj) {
-            Some(data) => iter::iter_new(data),
+            // The tracked iterator holds the deque itself so it can compare
+            // the mutation version before every step.
+            Some(_) => iter::iter_new_deque(obj, false),
             None => type_error("deque instance has no storage"),
         },
-        DequeOp::Reversed => {
-            let mut items = deque_items(obj);
-            items.reverse();
-            iter::iter_new(value::list_new(items))
-        }
+        DequeOp::Reversed => match deque_ensure_data(obj) {
+            Some(_) => iter::iter_new_deque(obj, true),
+            None => type_error("deque instance has no storage"),
+        },
         DequeOp::Contains => {
             let Some(&needle) = args.get(1) else {
                 return FALSE;
@@ -4289,6 +5165,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if let Some(mut items) = value::list_items_mut(data) {
                 items.remove(position);
             }
+            deque_bump(obj);
             NONE
         }
         DequeOp::Eq | DequeOp::Ne => {
@@ -4338,8 +5215,12 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                 Ok(mut incoming) => {
                     let limit = deque_limit(obj);
                     let mut items = deque_items(obj);
+                    let added = !incoming.is_empty();
                     items.append(&mut incoming);
                     deque_trim(&mut items, limit);
+                    if added {
+                        deque_bump(obj);
+                    }
                     deque_store(obj, items);
                     obj
                 }
@@ -4365,6 +5246,11 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let limit = deque_limit(obj);
             deque_trim(&mut repeated, limit);
             if matches!(op, DequeOp::IMul) {
+                // CPython returns early for an empty deque or a factor of one;
+                // every other in-place repeat (including zero) bumps state.
+                if !items.is_empty() && count != 1 {
+                    deque_bump(obj);
+                }
                 deque_store(obj, repeated);
                 return obj;
             }
@@ -4397,6 +5283,9 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                     let Some(data) = deque_ensure_data(obj) else {
                         return type_error("deque instance has no storage");
                     };
+                    if !incoming.is_empty() {
+                        deque_bump(obj);
+                    }
                     if let Some(mut items) = value::list_items_mut(data) {
                         for item in incoming {
                             items.push(item);
@@ -4423,6 +5312,9 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                     let Some(data) = deque_ensure_data(obj) else {
                         return type_error("deque instance has no storage");
                     };
+                    if !incoming.is_empty() {
+                        deque_bump(obj);
+                    }
                     if let Some(mut items) = value::list_items_mut(data) {
                         for item in incoming {
                             items.insert(0, item);
@@ -4450,6 +5342,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if let Some(mut items) = value::list_items_mut(data) {
                 popped = items.remove(0);
             }
+            deque_bump(obj);
             popped
         }
         DequeOp::Pop => {
@@ -4479,12 +5372,17 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if let Some(mut items) = value::list_items_mut(data) {
                 popped = items.remove(position);
             }
+            deque_bump(obj);
             popped
         }
         DequeOp::Clear => {
             if let Some(data) = deque_ensure_data(obj) {
-                if let Some(mut items) = value::list_items_mut(data) {
-                    items.clear();
+                // CPython's clear returns early on an already empty deque.
+                if deque_len(obj) > 0 {
+                    deque_bump(obj);
+                    if let Some(mut items) = value::list_items_mut(data) {
+                        items.clear();
+                    }
                 }
             }
             NONE
@@ -4570,6 +5468,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             } else {
                 usize::try_from(raw).unwrap_or(length).min(length)
             };
+            deque_bump(obj);
             if let Some(mut items) = value::list_items_mut(data) {
                 items.insert(position, item);
                 heap::write_barrier_edge(data, item);
@@ -4600,6 +5499,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             }
             match found {
                 Some(position) => {
+                    deque_bump(obj);
                     if let Some(mut items) = value::list_items_mut(data) {
                         items.remove(position);
                     }
@@ -4626,6 +5526,11 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let length = deque_items(obj).len();
             if length == 0 {
                 return NONE;
+            }
+            // CPython's `_deque_rotate` advances state for any deque with
+            // more than one element, even when the normalized shift is zero.
+            if length > 1 {
+                deque_bump(obj);
             }
             let length_i = match i64::try_from(length) {
                 Ok(length) => length,
@@ -4715,6 +5620,66 @@ deque_entry!(deque_remove_entry, DequeOp::Remove, 2);
 deque_entry!(deque_rotate_entry, DequeOp::Rotate, 2);
 deque_entry!(deque_reverse_entry, DequeOp::Reverse, 1);
 deque_entry!(deque_setattr_entry, DequeOp::SetAttr, 3);
+
+/// Declares the `deque` module-level surface: the native bodies live in this
+/// file, so the central spec table has no entries for them. Core slots (`in`,
+/// `len`, comparison operators) call the native function value through the
+/// module dispatcher instead of the method binder, so every body needs a
+/// supplemental spec plus a name-to-operation mapping. The list also feeds
+/// [`function_spec`].
+macro_rules! deque_surface {
+    ($(($name:literal, $op:ident, $min:literal, $max:literal)),* $(,)?) => {
+        static DEQUE_SPECS: &[stdlib::FunctionSpec] = &[
+            $(native_member(concat!("deque.", $name), $min, $max)),*
+        ];
+
+        fn deque_op(method: &str) -> Option<DequeOp> {
+            Some(match method {
+                $($name => DequeOp::$op,)*
+                _ => return None,
+            })
+        }
+    };
+}
+
+deque_surface![
+    ("__init__", Init, 1, 3),
+    ("__repr__", Repr, 1, 1),
+    ("__len__", Len, 1, 1),
+    ("__iter__", Iter, 1, 1),
+    ("__reversed__", Reversed, 1, 1),
+    ("__contains__", Contains, 2, 2),
+    ("__getitem__", GetItem, 2, 2),
+    ("__setitem__", SetItem, 3, 3),
+    ("__delitem__", DelItem, 2, 2),
+    ("__eq__", Eq, 2, 2),
+    ("__ne__", Ne, 2, 2),
+    ("__lt__", Lt, 2, 2),
+    ("__le__", Le, 2, 2),
+    ("__gt__", Gt, 2, 2),
+    ("__ge__", Ge, 2, 2),
+    ("__add__", Add, 2, 2),
+    ("__iadd__", IAdd, 2, 2),
+    ("__mul__", Mul, 2, 2),
+    ("__rmul__", RMul, 2, 2),
+    ("__imul__", IMul, 2, 2),
+    ("__copy__", Copy, 1, 1),
+    ("__setattr__", SetAttr, 3, 3),
+    ("append", Append, 2, 2),
+    ("appendleft", AppendLeft, 2, 2),
+    ("extend", Extend, 2, 2),
+    ("extendleft", ExtendLeft, 2, 2),
+    ("popleft", PopLeft, 1, 1),
+    ("pop", Pop, 1, 2),
+    ("clear", Clear, 1, 1),
+    ("count", Count, 2, 2),
+    ("index", Index, 2, 4),
+    ("insert", Insert, 3, 3),
+    ("remove", Remove, 2, 2),
+    ("rotate", Rotate, 1, 2),
+    ("reverse", Reverse, 1, 1),
+    ("copy", Copy, 1, 1),
+];
 
 fn deque_native_name(name: &str) -> &'static str {
     match name {
@@ -5057,12 +6022,21 @@ pub(crate) fn deque_class() -> i64 {
     for (name, params, entry) in specs {
         methods.push(deque_method(name, params, entry));
     }
+    let repr_attrs = take_repr(&mut methods);
     let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
     let method_roots = heap::root_values(&method_values);
-    let class = value::class_new_full("deque".to_string(), NONE, methods, Vec::new());
+    let repr_values: Vec<i64> = repr_attrs.iter().map(|(_, function)| *function).collect();
+    let repr_roots = heap::root_values(&repr_values);
+    // CPython registers `deque` with `MutableSequence` in
+    // `collections/__init__.py`; the native class records the same edge.
+    let base = crate::modules::collections_abc::constant("MutableSequence");
+    let base_roots = heap::root_values(&[base]);
+    let class = value::class_new_full("deque".to_string(), base, methods, repr_attrs);
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     globals::registry_set(KEY, class);
     heap::release_roots(class_roots);
+    heap::release_roots(base_roots);
+    heap::release_roots(repr_roots);
     heap::release_roots(method_roots);
     class
 }
@@ -5251,10 +6225,11 @@ fn chainmap_call(op: ChainOp, args: &[i64]) -> i64 {
             NONE
         }
         ChainOp::Repr => {
-            let rendered: Vec<String> = chainmap_maps(obj)
-                .iter()
-                .map(|map| value::repr(*map))
-                .collect();
+            let maps = chainmap_maps(obj);
+            if maps.is_empty() {
+                return value::str_alloc("ChainMap({})".to_string());
+            }
+            let rendered: Vec<String> = maps.iter().map(|map| value::repr(*map)).collect();
             value::str_alloc(format!("ChainMap({})", rendered.join(", ")))
         }
         ChainOp::Eq => {
@@ -5674,12 +6649,19 @@ pub(crate) fn chainmap_class() -> i64 {
     for (name, kind, params, entry) in specs {
         methods.push(chainmap_method(name, kind, params, entry));
     }
+    let repr_attrs = take_repr(&mut methods);
     let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
     let method_roots = heap::root_values(&method_values);
-    let class = value::class_new_full("ChainMap".to_string(), NONE, methods, Vec::new());
+    let repr_values: Vec<i64> = repr_attrs.iter().map(|(_, function)| *function).collect();
+    let repr_roots = heap::root_values(&repr_values);
+    let base = crate::modules::collections_abc::constant("MutableMapping");
+    let base_roots = heap::root_values(&[base]);
+    let class = value::class_new_full("ChainMap".to_string(), base, methods, repr_attrs);
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     globals::registry_set(KEY, class);
     heap::release_roots(class_roots);
+    heap::release_roots(base_roots);
+    heap::release_roots(repr_roots);
     heap::release_roots(method_roots);
     class
 }
@@ -5711,14 +6693,86 @@ fn collections_defaultdict_class() -> i64 {
     let class = value::type_class(probe);
     heap::release_roots(probe_roots);
     let repr = value::native_function_new("collections", "defaultdict.__repr__", 1);
-    let roots = heap::root_values(&[repr, class]);
+    repr_attr_signature(repr, defaultdict_repr_entry as *const () as usize);
+    let copy = value::native_function_new("collections", "defaultdict.__copy__", 1);
+    repr_attr_signature(copy, defaultdict_copy_entry as *const () as usize);
+    let reduce = value::native_function_new("collections", "defaultdict.__reduce__", 1);
+    repr_attr_signature(reduce, defaultdict_reduce_entry as *const () as usize);
+    let roots = heap::root_values(&[repr, copy, reduce, class]);
     let _ = value::class_set_attr(class, "__repr__".to_string(), repr);
+    let _ = value::class_set_attr(class, "__copy__".to_string(), copy);
+    let _ = value::class_set_attr(class, "__reduce__".to_string(), reduce);
     globals::registry_set(KEY, class);
     heap::release_roots(roots);
     class
 }
 
+<<<<<<< HEAD
 /// Instance `__repr__` bodies for the cached `collections` classes.
+=======
+/// `defaultdict.__repr__` stored as a class attribute (a stable identity for
+/// `pprint`'s dispatch table). The base storage value renders itself; a
+/// subclass instance is an ordinary attribute-bag object and is rendered here
+/// without re-entering `value::repr`.
+extern "C" fn defaultdict_repr_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes the receiver.
+    let obj = unsafe { *argv };
+    if value::as_defaultdict(obj).is_some() {
+        return value::str_alloc(value::repr(obj));
+    }
+    let name = value::instance_class_name(obj).unwrap_or("defaultdict");
+    let factory = value::instance_attr(obj, "default_factory").unwrap_or(NONE);
+    let factory_text = if factory == NONE {
+        "None".to_string()
+    } else {
+        value::repr(factory)
+    };
+    value::str_alloc(format!("{name}({factory_text}, {{}})"))
+}
+
+/// `defaultdict.__copy__`: a shallow copy keeping the factory.
+extern "C" fn defaultdict_copy_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes the receiver.
+    defaultdict_copy_value(unsafe { *argv })
+}
+
+fn defaultdict_copy_value(obj: i64) -> i64 {
+    let Some((pairs, factory)) = value::as_defaultdict(obj) else {
+        return type_error("descriptor '__copy__' for 'defaultdict' objects doesn't apply");
+    };
+    let pairs = pairs.to_vec();
+    let roots = heap::root_values(&[factory]);
+    let result = value::defaultdict_new(factory, pairs);
+    heap::release_roots(roots);
+    result
+}
+
+/// `defaultdict.__reduce__`: `(type(self), (factory, dict(self)))`.
+extern "C" fn defaultdict_reduce_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes the receiver.
+    defaultdict_reduce_value(unsafe { *argv })
+}
+
+fn defaultdict_reduce_value(obj: i64) -> i64 {
+    let Some((pairs, factory)) = value::as_defaultdict(obj) else {
+        return exc::raise_with_message(TYPE_ERROR, "cannot pickle 'instance' object");
+    };
+    let class = value::type_class(obj);
+    let pairs = pairs.to_vec();
+    let roots = heap::root_values(&[class, factory]);
+    let dict = value::dict_new(pairs);
+    let dict_roots = heap::root_values(&[dict]);
+    let args = value::tuple_new(vec![factory, dict]);
+    let args_roots = heap::root_values(&[args]);
+    let result = value::tuple_new(vec![class, args]);
+    heap::release_roots(args_roots);
+    heap::release_roots(dict_roots);
+    heap::release_roots(roots);
+    result
+}
+
+/// Instance `__repr__` bodies for the placeholder `collections` classes.
+>>>>>>> main
 ///
 /// The class attributes are stored as plain data, so a read through the class
 /// returns the same function value (the shape `pprint` keys its dispatch table
@@ -5726,7 +6780,14 @@ fn collections_defaultdict_class() -> i64 {
 /// real `deque`/`ChainMap` renderers are wired back here as well.
 fn collections_repr_call(function: &str, args: &[i64]) -> Option<i64> {
     match function {
+<<<<<<< HEAD
         "defaultdict.__repr__" => {
+=======
+        // Direct module-level calls of the stored `__repr__` functions bypass
+        // the receiver binder; render the actual receiver instead of a fixed
+        // placeholder.
+        "defaultdict.__repr__" | "deque.__repr__" | "ChainMap.__repr__" => {
+>>>>>>> main
             let Some(&obj) = args.first() else {
                 return Some(exc::raise_with_message(
                     TYPE_ERROR,
@@ -5735,13 +6796,67 @@ fn collections_repr_call(function: &str, args: &[i64]) -> Option<i64> {
             };
             Some(value::str_alloc(value::repr(obj)))
         }
+<<<<<<< HEAD
         "deque.__repr__" => Some(deque_call(DequeOp::Repr, args)),
         "ChainMap.__repr__" => Some(chainmap_call(ChainOp::Repr, args)),
+=======
+        // `copy.copy` reads `cls.__copy__` and calls it with the receiver;
+        // pickle reads `x.__reduce__()`. Both spellings reach the same body.
+        "defaultdict.__copy__" => {
+            let Some(&obj) = args.first() else {
+                return Some(exc::raise_with_message(
+                    TYPE_ERROR,
+                    "descriptor '__copy__' needs an argument",
+                ));
+            };
+            Some(defaultdict_copy_value(obj))
+        }
+        "defaultdict.__reduce__" => {
+            let Some(&obj) = args.first() else {
+                return Some(exc::raise_with_message(
+                    TYPE_ERROR,
+                    "descriptor '__reduce__' needs an argument",
+                ));
+            };
+            Some(defaultdict_reduce_value(obj))
+        }
+>>>>>>> main
         _ => None,
     }
 }
 
 mod specs;
+
+/// `UserString.__hash__` shares the supplemental table even though it is the
+/// only member outside `deque`; the central spec table has no entry for it.
+static USERSTRING_HASH_SPEC: stdlib::FunctionSpec = native_member("UserString.__hash__", 1, 1);
+
+/// `UserList`'s ordering methods.
+///
+/// Like the comparison operators on `deque`, the operator machinery calls the
+/// class's native function value through the module dispatcher instead of the
+/// class binder, so each body needs an arity entry the central spec table does
+/// not carry.
+static USERLIST_ORDER_SPECS: &[stdlib::FunctionSpec] = &[
+    native_member("UserList.__lt__", 2, 2),
+    native_member("UserList.__le__", 2, 2),
+    native_member("UserList.__gt__", 2, 2),
+    native_member("UserList.__ge__", 2, 2),
+];
+
+/// `ModuleDef.function_spec` for `collections`: native bodies implemented in
+/// this file (`deque`'s whole surface, `UserString.__hash__` and `UserList`'s
+/// ordering methods) first, then the supplemental table in `specs`.
+fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {
+    if name == USERSTRING_HASH_SPEC.name {
+        return Some(&USERSTRING_HASH_SPEC);
+    }
+    USERLIST_ORDER_SPECS
+        .iter()
+        .chain(DEQUE_SPECS)
+        .find(|spec| spec.name == name)
+        .or_else(|| specs::function_spec(name))
+}
 
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
@@ -5750,7 +6865,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw: Some(call_kw),
     constant_module: Some(constant_module),
     getattr_module: Some(getattr_module),
-    function_spec: Some(specs::function_spec),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 
@@ -5794,6 +6909,11 @@ fn getattr_module(_module: &str, name: &str) -> Option<i64> {
         "UserDict" => userdict_class(),
         "UserList" => userlist_class(),
         "UserString" => userstring_class(),
+<<<<<<< HEAD
+=======
+        // CPython's deque is a real class with native methods; the placeholder
+        // only existed while element storage was missing.
+>>>>>>> main
         "deque" => deque_class(),
         "ChainMap" => chainmap_class(),
         "_count_elements" => count_elements_function(),

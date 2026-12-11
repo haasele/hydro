@@ -83,7 +83,7 @@ fn eq(a: i64, b: i64) -> bool {
     hydro_binop(7, a, b) == hydro_true()
 }
 
-const OS_ERROR: i64 = 10;
+const CONNECTION_REFUSED_ERROR: i64 = 59;
 
 fn assert_no_error() {
     assert_eq!(hydro_exc_pending(), 0, "unexpected pending exception");
@@ -292,7 +292,7 @@ fn refused_and_connect_ex_errors() {
     let client = new_socket();
     settimeout(client, 1.0);
     assert_eq!(method(client, "connect", &[address(port)]), hydro_none());
-    assert_eq!(hydro_exc_tag(), OS_ERROR);
+    assert_eq!(hydro_exc_tag(), CONNECTION_REFUSED_ERROR);
     clear_error();
 
     let retry = new_socket();
