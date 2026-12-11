@@ -13352,22 +13352,29 @@ mod tests {
         let test_roots = crate::heap::root_values(&[source, callback]);
         let baseline = crate::heap::scoped_root_count();
 
-        // `map(function, iterable)`: the callback and iterator must be rooted
-        // when the collection runs, and the loop must keep stepping afterwards.
+        // `map(function, iterable)` is lazy: building it runs no callback, and
+        // advancing it roots the callback's arguments and the iterator state
+        // across collections triggered inside the callback.
         let mapped = builtin_call(Builtin::Map, &[callback, source]);
         assert!(!exc::pending(), "{}", pending_message());
         assert_eq!(crate::heap::scoped_root_count(), baseline);
         assert!(
-            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) >= baseline + 3,
-            "map ran its callback without rooting the iterator and result"
+            value::as_iter(mapped).is_some(),
+            "map returns a lazy iterator"
         );
+        GC_CALLBACK_ROOTS.store(0, std::sync::atomic::Ordering::SeqCst);
         let mapped_roots = crate::heap::root_values(&[mapped]);
-        assert_eq!(integers(mapped), vec![1, 2, 3, 4]);
+        assert_eq!(drain_integers(mapped), vec![1, 2, 3, 4]);
+        assert!(
+            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) >= baseline + 3,
+            "map ran its callback without rooting the iterator and arguments"
+        );
 
         // `filter(function, iterable)` is lazy: building it runs no predicate,
         // and advancing it roots the same loop locals across callback
         // collections.
         exc::init();
+        GC_CALLBACK_ROOTS.store(0, std::sync::atomic::Ordering::SeqCst);
         let filtered = builtin_call(Builtin::Filter, &[callback, source]);
         assert!(!exc::pending(), "{}", pending_message());
         assert!(

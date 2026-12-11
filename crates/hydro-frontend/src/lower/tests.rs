@@ -2061,30 +2061,23 @@ fn literal_false_import_stays_deferred_for_class_annotations() {
     let source = "if False:\n    from typing import ClassVar\n\nclass C:\n    x: ClassVar[int]\n";
     let (hir, _, diags) = lower_source_dynamic_mirrored(source);
     assert!(diags.is_empty(), "{diags:?}");
-    let annotations = hir.functions[0]
-        .body
-        .iter()
-        .find_map(|stmt| match &stmt.kind {
-            HStmtKind::ClassDef {
-                name, attributes, ..
-            } if name == "C" => attributes
-                .iter()
-                .find_map(|(key, value)| (key == "__annotations__").then_some(value)),
-            _ => None,
-        })
-        .expect("class C must publish its __annotations__ mapping");
-    let HExprKind::Dict(entries) = &annotations.kind else {
-        panic!(
-            "expected a class annotations mapping, got {:?}",
-            annotations.kind
-        );
+    let class_def = find_stmt(
+        &hir.functions[0].body,
+        &|stmt| matches!(&stmt.kind, HStmtKind::ClassDef { name, .. } if name == "C"),
+    )
+    .expect("class C definition");
+    let HStmtKind::ClassDef { attributes, .. } = &class_def.kind else {
+        unreachable!()
     };
-    let annotation = entries
-        .iter()
-        .find_map(|(key, value)| match &key.kind {
-            HExprKind::Const(Const::Str(name)) if name == "x" => Some(value),
-            _ => None,
-        })
+    assert!(
+        attributes.iter().any(|(key, _)| key == "__annotations__"),
+        "class C must publish its __annotations__ mapping: {attributes:?}"
+    );
+    // PEP 649 fills the mapping through guarded `SetSubscript` statements; the
+    // annotation expression itself is the guarded value for `x`.
+    let annotation = annotation_entries(&hir.functions[0].body)
+        .into_iter()
+        .find_map(|(name, value)| (name == "x").then_some(value))
         .expect("annotation for x");
     let HExprKind::Subscript { object, .. } = &annotation.kind else {
         panic!("expected ClassVar[int], got {:?}", annotation.kind);
@@ -2377,14 +2370,14 @@ fn undefined_name_in_a_function_body_is_a_runtime_lookup() {
 
 #[test]
 fn unsupported_construct_sets_the_span_and_help() {
-    // A class keyword splat cannot be forwarded through the metaclass keyword
-    // channel, so it is rejected with the generic unsupported diagnostic at
-    // its own span.
-    let source = "kw = {}\nclass C(**kw):\n    pass\n";
+    // A pytest marker cannot decorate a class, so it is rejected with the
+    // generic unsupported diagnostic at the decorator's own span. (A class
+    // keyword splat is now forwarded, so it is no longer an example.)
+    let source = "@pytest.mark.slow\nclass C:\n    pass\n";
     let (_, _, diags) = lower_source(source, &parse(source));
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(diags[0].code, codes::UNSUPPORTED);
-    assert_eq!(diags[0].line, 2);
+    assert_eq!(diags[0].line, 1);
     assert!(diags[0].end_col > diags[0].col, "span clamps to the line");
 
     // The generic help accompanies the lowerer's `error_at` diagnostics; a
@@ -3076,12 +3069,10 @@ fn with_open_lowers_to_try_with_exit_guard() {
     assert_eq!(exit_local_name(locals, finally_body), "$with0");
 
     // Prelude: evaluate `open(...)` once into `$with0`, seed the exception
-    // slot with `None`, guard the `__exit__`/`__enter__` protocol lookups,
-    // then bind `f` to the result of `$with0.__enter__()`. All of this runs
-    // before the `try`, so a failing `__enter__` never reaches `__exit__`.
-    assert_eq!(prelude.len(), 5);
-    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
-    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
+    // slot with `None`, then bind `f` to the result of
+    // `$with0.__enter__()`. All of this runs before the `try`, so a failing
+    // `__enter__` never reaches `__exit__`.
+    assert_eq!(prelude.len(), 3);
     let HStmtKind::Assign { target, value } = &prelude[0].kind else {
         panic!("expected the hidden local assignment");
     };
@@ -3172,9 +3163,7 @@ fn multiple_with_items_exit_in_reverse_order() {
     assert_eq!(hir.functions[0].body.len(), 1);
 
     let (outer_prelude, outer) = with_parts(&hir.functions[0].body[0]);
-    assert_eq!(outer_prelude.len(), 5);
-    assert!(matches!(&outer_prelude[2].kind, HStmtKind::If { .. }));
-    assert!(matches!(&outer_prelude[3].kind, HStmtKind::If { .. }));
+    assert_eq!(outer_prelude.len(), 3);
     // The first written manager is evaluated and entered first, so its try is
     // the outer one and its exit runs last. Items are lowered last-to-first,
     // so the outer manager owns the later `$withN` slots.
@@ -3188,7 +3177,7 @@ fn multiple_with_items_exit_in_reverse_order() {
     };
     assert_eq!(exit_local_name(locals, finally_body), outer_manager);
 
-    assert_eq!(body.len(), 6, "second prelude plus its try");
+    assert_eq!(body.len(), 4, "second prelude plus its try");
     let inner_manager = assigned_local(locals, &body[0]);
     assert_eq!(open_argument(&body[0]), "b");
     assert_ne!(inner_manager, outer_manager);
@@ -3196,7 +3185,7 @@ fn multiple_with_items_exit_in_reverse_order() {
         body: inner_body,
         finally_body,
         ..
-    } = &body[5].kind
+    } = &body[3].kind
     else {
         panic!("expected the inner try");
     };
@@ -3297,8 +3286,6 @@ fn with_subscript_target_stores_the_entered_value() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let (prelude, _) = with_parts(&f.body[0]);
-    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
-    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
     let HStmtKind::SetSubscript {
         object,
         index,
@@ -7427,50 +7414,6 @@ fn annotation_entries(stmts: &[HStmt]) -> Vec<(&str, &HExpr)> {
     entries
 }
 
-/// Every `__annotations__` attachment in `stmts` and their nested statement
-/// blocks, in source order.
-fn annotation_attachments<'a>(stmts: &'a [HStmt], out: &mut Vec<&'a HExpr>) {
-    for stmt in stmts {
-        match &stmt.kind {
-            HStmtKind::SetAttr { name, value, .. } if name == "__annotations__" => out.push(value),
-            HStmtKind::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                annotation_attachments(then_body, out);
-                annotation_attachments(else_body, out);
-            }
-            HStmtKind::While {
-                body, else_body, ..
-            }
-            | HStmtKind::ForRange {
-                body, else_body, ..
-            }
-            | HStmtKind::ForEach {
-                body, else_body, ..
-            } => {
-                annotation_attachments(body, out);
-                annotation_attachments(else_body, out);
-            }
-            HStmtKind::Try {
-                body,
-                handlers,
-                else_body,
-                finally_body,
-            } => {
-                annotation_attachments(body, out);
-                for handler in handlers {
-                    annotation_attachments(&handler.body, out);
-                }
-                annotation_attachments(else_body, out);
-                annotation_attachments(finally_body, out);
-            }
-            _ => {}
-        }
-    }
-}
-
 #[test]
 fn class_bodies_capture_annotations() {
     let source = "\
@@ -7706,46 +7649,53 @@ def outer():
     let (hir, _, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
     let outer = function(&hir, "outer");
-    let mut attachments = Vec::new();
-    annotation_attachments(&outer.body, &mut attachments);
-    assert_eq!(attachments.len(), 3, "{attachments:?}");
-    for (annotation, (name, inner_shape)) in attachments.iter().zip([
+    // PEP 649 fills each nested definition's `__annotations__` through guarded
+    // `SetSubscript` statements; every entry is the single `args` parameter.
+    let annotations: Vec<&HExpr> = annotation_entries(&outer.body)
+        .into_iter()
+        .filter_map(|(name, value)| (name == "args").then_some(value))
+        .collect();
+    assert_eq!(annotations.len(), 3, "{annotations:?}");
+    for (annotation, (name, inner_shape)) in annotations.iter().zip([
         ("variadic_parameter", "local"),
         ("variadic_tuple", "subscript"),
         ("variadic_custom", "subscript"),
     ]) {
-        let HExprKind::Dict(pairs) = &annotation.kind else {
+        // A starred annotation is CPython's single-element unpack `(*X,)[0]`,
+        // lowered as `next(iter(X))`.
+        let HExprKind::Call {
+            callee: Callee::Builtin(Builtin::Next),
+            args,
+        } = &annotation.kind
+        else {
             panic!(
-                "expected an annotations dict for {name}, got {:?}",
+                "expected the single-element unpack for {name}, got {:?}",
                 annotation.kind
             );
         };
-        assert_eq!(pairs.len(), 1);
-        let HExprKind::Subscript { object, index } = &pairs[0].1.kind else {
+        assert_eq!(args.len(), 1);
+        let HExprKind::Call {
+            callee: Callee::Builtin(Builtin::Iter),
+            args: inner,
+        } = &args[0].kind
+        else {
             panic!(
-                "expected typing.Unpack[...] for {name}, got {:?}",
-                pairs[0].1.kind
+                "expected `next(iter(...))` for {name}, got {:?}",
+                args[0].kind
             );
         };
-        assert!(
-            matches!(
-                &object.kind,
-                HExprKind::ModuleAttr { module, name } if module == "typing" && name == "Unpack"
-            ),
-            "{name}: expected typing.Unpack, got {:?}",
-            object.kind
-        );
+        assert_eq!(inner.len(), 1);
         if inner_shape == "local" {
             assert!(
-                matches!(&index.kind, HExprKind::Local(_)),
-                "{name}: expected the type parameter as the Unpack index, got {:?}",
-                index.kind
+                matches!(&inner[0].kind, HExprKind::Local(_)),
+                "{name}: expected the type parameter as the unpacked value, got {:?}",
+                inner[0].kind
             );
         } else {
             assert!(
-                matches!(&index.kind, HExprKind::Subscript { .. }),
-                "{name}: expected the subscripted annotation as the Unpack index, got {:?}",
-                index.kind
+                matches!(&inner[0].kind, HExprKind::Subscript { .. }),
+                "{name}: expected the subscripted annotation as the unpacked value, got {:?}",
+                inner[0].kind
             );
         }
     }
@@ -14805,15 +14755,18 @@ def sorted_positional_key():
     assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
 
     // Module-level calls keep the existing static diagnostics.
-    for source in [
-        "x = max()\n",
-        "x = round(number=1.0)\n",
-        "x = sum([1], start=2)\n",
-        "x = sorted(iterable=[])\n",
-    ] {
+    for source in ["x = max()\n", "x = sorted(iterable=[])\n"] {
         let (_, _, diags) = lower_source(source, &parse(source));
         assert_eq!(diags.len(), 1, "{source}: {diags:?}");
         assert_eq!(diags[0].code, codes::CALL, "{source}");
+    }
+
+    // `round(number=...)` and `sum(..., start=...)` are valid CPython calls,
+    // so the module body also lowers them through the runtime keyword binder
+    // (the same path the function bodies above use).
+    for source in ["x = round(number=1.0)\n", "x = sum([1], start=2)\n"] {
+        let (_, _, diags) = lower_source(source, &parse(source));
+        assert!(diags.is_empty(), "{source}: {diags:?}");
     }
 }
 

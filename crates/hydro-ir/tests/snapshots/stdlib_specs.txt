@@ -724,7 +724,6 @@ module sys
   const exec_prefix ty=Str
   const base_exec_prefix ty=Str
   const platlibdir ty=Str
-  const float_repr_style ty=Str
   const int_info ty=Any
   const dont_write_bytecode ty=Bool
   const pycache_prefix ty=Any

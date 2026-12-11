@@ -973,7 +973,9 @@ fn install_class_method(
             entry.1 = function;
             entry.2 = kind;
         } else {
+            let position = state.methods.len();
             state.methods.push((name.to_string(), function, kind));
+            state.method_positions.insert(name.to_string(), position);
         }
     }
     heap::write_barrier_edge(class, function);

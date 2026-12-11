@@ -2424,11 +2424,25 @@ fn require_async_generator(agen: i64, method: &str) -> Option<*mut FiberState> {
 }
 
 /// `async_generator.__anext__()`: the awaitable that advances the generator.
-pub(crate) fn async_generator_next(agen: i64) -> i64 {
+pub(crate) fn async_generator_anext_awaitable(agen: i64) -> i64 {
     if require_async_generator(agen, "__anext__").is_none() {
         return NONE;
     }
     crate::core::methods::asyncgen_method_awaitable(agen, "anext", NONE, NONE, false)
+}
+
+/// Synchronously advances `agen` once and returns its yielded item.
+///
+/// This is the internal driver behind the native `contextlib` async managers
+/// and `__aenter__`/`__aexit__`: it awaits the `__anext__()` awaitable and
+/// returns the item, raising `StopAsyncIteration` when the body finishes and
+/// propagating the body's own exception otherwise.
+pub(crate) fn async_generator_next(agen: i64) -> i64 {
+    let awaitable = async_generator_anext_awaitable(agen);
+    if exc::pending() {
+        return NONE;
+    }
+    await_value(awaitable)
 }
 
 /// `async_generator.asend(value)`: the awaitable that resumes the generator

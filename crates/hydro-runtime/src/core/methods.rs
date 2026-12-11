@@ -15216,7 +15216,7 @@ fn async_generator_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("async_generator", method, args.len(), 0, 0) {
                 return err;
             }
-            crate::fiber::async_generator_next(obj)
+            crate::fiber::async_generator_anext_awaitable(obj)
         }
         "asend" => {
             if let Some(err) = check_arity("async_generator", method, args.len(), 1, 1) {
@@ -15862,7 +15862,7 @@ extern "C" fn fiber_type_aiter_entry(argv: *const i64) -> i64 {
 
 extern "C" fn fiber_type_anext_entry(argv: *const i64) -> i64 {
     // SAFETY: the wrapper arity is 1 and the caller supplies the receiver.
-    crate::fiber::async_generator_next(unsafe { *argv })
+    crate::fiber::async_generator_anext_awaitable(unsafe { *argv })
 }
 
 extern "C" fn fiber_type_asend_entry(argv: *const i64) -> i64 {
@@ -22908,15 +22908,20 @@ mod tests {
     }
 
     #[test]
-    fn compiled_function_references_share_one_value_and_attributes() {
+    fn compiled_function_references_share_attributes_across_allocations() {
         reset();
-        // Codegen materialises a `FunctionRef` on every read; a module-level
-        // definition has no local slot, so the runtime must hand back the same
-        // value or attributes stored through one read vanish.
+        // The bare allocator hands back a fresh object per call; codegen makes
+        // repeated reads of one `def` resolve to a single value through the
+        // process cache (`hydro_function_cache_get`/`_put`). Attribute storage
+        // is shared by wrapper entry either way, so a write through one
+        // reference stays visible through the next.
         let entry = first_argument as *const () as usize;
         let first = value::function_new_with_flags(entry, 1, "basic".to_string(), 0);
         let second = value::function_new_with_flags(entry, 1, "basic".to_string(), 0);
-        assert_eq!(first, second, "a function reference must materialise once");
+        assert_ne!(
+            first, second,
+            "each allocation creates a distinct function object"
+        );
 
         let events = list(&[int(1)]);
         let roots = crate::heap::root_values(&[events]);

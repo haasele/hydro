@@ -5585,10 +5585,9 @@ impl<'a> Lowerer<'a> {
     /// not-yet-bound name stores the source text instead of aborting the
     /// definition (see [`Self::annotation_dict_statements`]).
     ///
-    /// A starred annotation (`def f(*args: *Ts)`) is PEP 646's spelling of
-    /// `typing.Unpack[Ts]`: CPython evaluates the star as that subscript
-    /// rather than as an unpacking expression, so the same lowering applies
-    /// here. Any other starred expression still reports the Phase 1
+    /// A starred annotation (`def f(*args: *Ts)`) is PEP 646's single-element
+    /// unpack `(*Ts,)[0]`, which Hydro lowers as `next(iter(Ts))`; see the
+    /// inline note. Any other starred expression still reports the Phase 1
     /// unsupported diagnostic in [`Self::expr`].
     fn annotation_value(&mut self, annotation: &ast::Expr, fs: &mut FuncState) -> HExpr {
         if self.future_annotations {
@@ -5600,27 +5599,28 @@ impl<'a> Lowerer<'a> {
                 col,
             };
         }
-        // PEP 646: a starred annotation (`*args: *Ts`) is `typing.Unpack[Ts]`.
-        // CPython evaluates the star as that subscript rather than as an
-        // unpacking expression, so `__annotations__` stores the parametrised
-        // `Unpack` alias. Any other starred expression still reports the
-        // unsupported diagnostic in [`Self::expr`].
+        // PEP 646: `*args: *iterable` evaluates the annotation as the
+        // single-element unpack `(*iterable,)[0]`. Hydro has no expression
+        // form for unpacking, so the value is `next(iter(iterable))`: it
+        // consumes the first element of the annotating iterable exactly like
+        // the single-element unpack (`next(iter(Ts))` is `(*Ts,)[0]` for a
+        // TypeVarTuple). A length other than one is not detected statically.
         if let ast::Expr::Starred(starred) = annotation {
             let (line, col) = self.span(annotation.range());
-            let unpack = HExpr {
-                kind: HExprKind::ModuleAttr {
-                    module: "typing".to_string(),
-                    name: "Unpack".to_string(),
+            let iterable = self.expr(&starred.value, fs);
+            let iterator = HExpr {
+                kind: HExprKind::Call {
+                    callee: Callee::Builtin(Builtin::Iter),
+                    args: vec![iterable],
                 },
                 ty: Ty::Concrete(Type::Any),
                 line,
                 col,
             };
-            let index = self.expr(&starred.value, fs);
             return HExpr {
-                kind: HExprKind::Subscript {
-                    object: Box::new(unpack),
-                    index: Box::new(index),
+                kind: HExprKind::Call {
+                    callee: Callee::Builtin(Builtin::Next),
+                    args: vec![iterator],
                 },
                 ty: Ty::Concrete(Type::Any),
                 line,

@@ -2417,7 +2417,7 @@ fn async_manager_close(generator: i64) {
     if crate::fiber::is_done(generator) {
         return;
     }
-    let _ = crate::fiber::aclose_value(generator);
+    let _ = crate::fiber::await_value(crate::fiber::aclose_value(generator));
     if exc::pending() {
         let _ = exc::clear();
     }
@@ -2474,7 +2474,7 @@ fn async_manager_exit(manager: i64, exc_type: i64, exception: i64, traceback: i6
         heap::release_roots(roots);
         return exc::raise_with_message(RUNTIME_ERROR, "generator didn't stop");
     }
-    let _ = crate::fiber::athrow_value(generator, exception);
+    let _ = crate::fiber::await_value(crate::fiber::athrow_value(generator, exception));
     if !exc::pending() {
         async_manager_close(generator);
         heap::release_roots(roots);

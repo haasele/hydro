@@ -4017,7 +4017,10 @@ mod tests {
             hydro_int(1),
         );
 
-        assert_eq!(value::to_string(hydro_map(double, r5)), "[0, 2, 4, 6, 8]");
+        assert_eq!(
+            value::to_string(hydro_list_from(hydro_map(double, r5))),
+            "[0, 2, 4, 6, 8]"
+        );
         // `filter` is lazy: its result is an iterator, not a materialised list.
         assert_eq!(collect_iter(hydro_filter(even, r8)), ["0", "2", "4", "6"]);
         assert_eq!(hydro_exc_pending(), 0);

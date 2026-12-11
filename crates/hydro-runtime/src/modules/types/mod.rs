@@ -82,13 +82,11 @@ const CLASSES: &[&str] = &[
     "ClassType",
     "CoroutineType",
     "EllipsisType",
-    "GeneratorType",
     "GetSetDescriptorType",
     "LambdaType",
     "MappingProxyType",
     "MemberDescriptorType",
     "NoneType",
-    "TracebackType",
 ];
 
 /// The `types` names whose module value is a callable *predicate* rather than a

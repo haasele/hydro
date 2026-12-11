@@ -895,7 +895,7 @@ fn io_size_arg(value: i64) -> Result<i64, i64> {
     Err(exc::raise_with_message(
         TYPE_ERROR,
         &format!(
-            "argument should be integer or None, not {}",
+            "argument should be integer or None, not '{}'",
             value::type_name(value)
         ),
     ))
