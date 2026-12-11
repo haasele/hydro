@@ -1011,6 +1011,12 @@ fn dir(args: &[i64]) -> i64 {
                 )
             }
         }
+    } else if let Some(pairs) = value::as_namespace(object) {
+        // A compiled module's namespace (or an `argparse.Namespace`) is a
+        // native attribute bag; `dir()` lists its bound names.
+        names.push("__class__".to_string());
+        names.push("__dict__".to_string());
+        names.extend(pairs.iter().map(|(name, _)| name.clone()));
     } else if matches!(
         value::type_name(object),
         "NoneType" | "NotImplementedType"

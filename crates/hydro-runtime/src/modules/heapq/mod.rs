@@ -648,9 +648,27 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) 
 
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
+///
+/// `heapq` is the pure-Python wrapper that re-exports `_heapq`, so its
+/// functions must report `__module__ == '_heapq'`; materialise the `heapq`
+/// spelling as the accelerator's function values.
+fn getattr_module(module: &str, name: &str) -> Option<i64> {
+    if module != "heapq" {
+        return None;
+    }
+    let spec = hydro_ir::stdlib::module("_heapq")?;
+    let function = spec.functions.iter().find(|item| item.name == name)?;
+    Some(value::native_function_cached(
+        "_heapq",
+        function.name,
+        function.max_args,
+    ))
+}
+
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     call_kw: Some(call_kw),
+    getattr_module: Some(getattr_module),
     ..ModuleDef::EMPTY
 };
 

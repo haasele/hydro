@@ -5537,8 +5537,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             return attribute_error(obj, attr);
         }
     }
-    if !has_instance_container_payload(obj) && value::as_dict(obj).is_some() {
-        if matches!(
+    if !has_instance_container_payload(obj)
+        && value::as_dict(obj).is_some()
+        && matches!(
             attr,
             "get"
                 | "keys"
@@ -5550,16 +5551,14 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 | "setdefault"
                 | "clear"
                 | "copy"
+                | "fromkeys"
                 | "__getitem__"
                 | "__setitem__"
                 | "__contains__"
                 | "__len__"
-        ) {
-            return value::bound_method_new(obj, attr.to_string());
-        }
-        if value::instance_class_value(obj).is_none() {
-            return attribute_error(obj, attr);
-        }
+        )
+    {
+        return value::bound_method_new(obj, attr.to_string());
     }
     if !has_instance_container_payload(obj) && value::as_set(obj).is_some() {
         // Native bound method values let set methods be passed as callbacks
@@ -5686,6 +5685,15 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         return attribute_error(obj, attr);
     }
     if value::as_defaultdict(obj).is_some() {
+        // The mapping surface of `dict` is reachable through attribute reads
+        // as bound method values; the method-call path routes each name to the
+        // `collections` dispatcher, so `d.keys()` works from compiled code.
+        if matches!(
+            attr,
+            "get" | "keys" | "values" | "items" | "pop" | "update" | "clear" | "copy"
+        ) {
+            return value::bound_method_new(obj, attr.to_string());
+        }
         if let Some(result) = crate::modules::collections::getattr(obj, attr) {
             return result;
         }
@@ -12956,6 +12964,9 @@ fn set_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 
 fn dict_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     match method {
+        // `d.fromkeys(...)` reaches an instance through the dict classmethod;
+        // the instance receiver only decides the result's class.
+        "fromkeys" => dict_fromkeys(obj, args),
         "__getitem__" => {
             if let Some(err) = check_arity("dict", method, args.len(), 1, 1) {
                 return err;
@@ -13418,6 +13429,10 @@ fn dict_fromkeys(receiver: i64, rest: &[i64]) -> i64 {
         } else {
             receiver
         }
+    } else if value::as_dict(receiver).is_some() {
+        // A plain dict instance reached through its classmethod builds a
+        // plain dict, like `dict.fromkeys`.
+        NONE
     } else if let Some(class) = value::instance_class_value(receiver) {
         class
     } else {

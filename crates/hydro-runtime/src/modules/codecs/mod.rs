@@ -76,7 +76,9 @@ enum ErrorMode {
     NameReplace,
     /// `&#NNN;` for encoding.
     XmlCharrefReplace,
-    Custom(i64),
+    /// A name registered through `codecs.register_error`; the name travels
+    /// with the handler so accelerator engines can resolve it by name too.
+    Custom(i64, String),
 }
 
 /// The codecs the runtime implements natively.
@@ -574,7 +576,7 @@ fn optional_errors_argument(
 /// first so a registered handler can override a built-in name.
 fn error_mode(name: &str) -> Result<ErrorMode, i64> {
     if let Some(handler) = registered_error(name) {
-        return Ok(ErrorMode::Custom(handler));
+        return Ok(ErrorMode::Custom(handler, name.to_string()));
     }
     match name {
         "strict" => Ok(ErrorMode::Strict),
@@ -970,7 +972,7 @@ fn charmap_encode_entry(args: &[i64]) -> i64 {
             Ok(None) => {
                 let start = index;
                 let mut end = index + 1;
-                if !matches!(mode, ErrorMode::Custom(_)) {
+                if !matches!(mode, ErrorMode::Custom(_, _)) {
                     while end < codes.len()
                         && matches!(charmap_encode_lookup(mapping, codes[end]), Ok(None))
                     {
@@ -1041,7 +1043,7 @@ fn charmap_encode_entry(args: &[i64]) -> i64 {
                             }
                         }
                     }
-                    ErrorMode::Custom(handler) => {
+                    ErrorMode::Custom(handler, _) => {
                         let exception = encode_exception_value(
                             Codec::Charmap,
                             text,
@@ -1172,7 +1174,7 @@ fn charmap_decode_entry(args: &[i64]) -> i64 {
                             "don't know how to handle UnicodeDecodeError in error callback",
                         )
                     }
-                    ErrorMode::Custom(handler) => {
+                    ErrorMode::Custom(handler, _) => {
                         let exception = decode_exception_value(
                             Codec::Charmap,
                             data,
@@ -1353,7 +1355,7 @@ fn encode_utf8(text: &str, mode: &ErrorMode) -> Result<Vec<u8>, i64> {
                     out.extend_from_slice(format!("&#{code};").as_bytes());
                 }
             }
-            ErrorMode::Custom(handler) => {
+            ErrorMode::Custom(handler, _) => {
                 let exception =
                     encode_exception_value(Codec::Utf8, text, start, end, "surrogates not allowed");
                 let result = core_builtins::call(*handler, 1, [exception].as_ptr());
@@ -1557,7 +1559,7 @@ fn decode_error(
         ErrorMode::NameReplace | ErrorMode::XmlCharrefReplace => Err(type_error(
             "don't know how to handle UnicodeDecodeError in error callback",
         )),
-        ErrorMode::Custom(handler) => {
+        ErrorMode::Custom(handler, _) => {
             let exception = decode_exception_value(codec, data, start, end, reason);
             let result = core_builtins::call(*handler, 1, [exception].as_ptr());
             if exc::pending() {
@@ -1765,7 +1767,7 @@ fn encode_utf16(
                 push_utf16_text(&mut out, &format!("&#{code};"), big_endian, codec)?;
                 index += 1;
             }
-            ErrorMode::Custom(handler) => {
+            ErrorMode::Custom(handler, _) => {
                 let exception =
                     encode_exception_value(codec, text, start, start + 1, "surrogates not allowed");
                 let result = core_builtins::call(*handler, 1, [exception].as_ptr());
@@ -1900,7 +1902,7 @@ fn encode_utf32(
                 push_utf32_text(&mut out, &format!("&#{code};"), big_endian, codec)?;
                 index += 1;
             }
-            ErrorMode::Custom(handler) => {
+            ErrorMode::Custom(handler, _) => {
                 let exception =
                     encode_exception_value(codec, text, start, start + 1, "surrogates not allowed");
                 let result = core_builtins::call(*handler, 1, [exception].as_ptr());
@@ -2395,7 +2397,7 @@ fn rot13_codes(data: &[u8]) -> Vec<u32> {
 }
 
 /// The error-handler spelling `codecs_native`'s codec objects expect.
-fn mode_name(mode: &ErrorMode) -> &'static str {
+fn mode_name(mode: &ErrorMode) -> &str {
     match mode {
         ErrorMode::Strict => "strict",
         ErrorMode::Ignore => "ignore",
@@ -2405,9 +2407,9 @@ fn mode_name(mode: &ErrorMode) -> &'static str {
         ErrorMode::BackslashReplace => "backslashreplace",
         ErrorMode::NameReplace => "namereplace",
         ErrorMode::XmlCharrefReplace => "xmlcharrefreplace",
-        // A registered handler has no name the accelerator modules know; the
-        // built-in strict behavior is the honest fallback.
-        ErrorMode::Custom(_) => "strict",
+        // The accelerator engines resolve the handler through
+        // `_codecs.lookup_error`, so the registered name must survive.
+        ErrorMode::Custom(_, name) => name.as_str(),
     }
 }
 
@@ -2685,7 +2687,7 @@ fn iconv_encode(charset: &str, codec: Codec, text: &str, mode: &ErrorMode) -> Re
             ErrorMode::XmlCharrefReplace => {
                 out.extend_from_slice(format!("&#{code};").as_bytes());
             }
-            ErrorMode::Custom(handler) => {
+            ErrorMode::Custom(handler, _) => {
                 let exception = encode_exception_value(codec, text, start, end, REASON);
                 let result = core_builtins::call(*handler, 1, [exception].as_ptr());
                 if exc::pending() {
@@ -2825,7 +2827,7 @@ fn encode_single_byte(text: &str, codec: Codec, mode: &ErrorMode) -> Result<Vec<
         let mut end = index + 1;
         // `surrogateescape` treats every unrepresentable code point on its
         // own, so it must not lump the adjacent run into one span.
-        if !matches!(mode, ErrorMode::SurrogateEscape | ErrorMode::Custom(_)) {
+        if !matches!(mode, ErrorMode::SurrogateEscape | ErrorMode::Custom(_, _)) {
             while end < codes.len() && codes[end] > limit {
                 end += 1;
             }
@@ -2854,7 +2856,7 @@ fn encode_single_byte(text: &str, codec: Codec, mode: &ErrorMode) -> Result<Vec<
                     out.extend_from_slice(format!("&#{code};").as_bytes());
                 }
             }
-            ErrorMode::Custom(handler) => {
+            ErrorMode::Custom(handler, _) => {
                 let exception = encode_exception_value(codec, text, start, end, &reason);
                 let result = core_builtins::call(*handler, 1, [exception].as_ptr());
                 if exc::pending() {

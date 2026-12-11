@@ -1144,6 +1144,18 @@ fn os_stat(args: &[i64]) -> i64 {
         None | Some(NONE) => true,
         Some(flag) => value::truthy(flag),
     };
+    let followed = follow_symlinks;
+    // `os.stat(fd)` is `fstat(fd)`; CPython also accepts a bool as a
+    // descriptor but warns about the suspicious spelling.
+    if value::type_name(path_value) == "bool" {
+        crate::modules::warnings::warn_category(
+            "bool is used as a file descriptor",
+            exc::RUNTIME_WARNING,
+        );
+    }
+    if value::as_integer(path_value).is_some() && value::as_str(path_value).is_none() {
+        return os_fstat(&[path_value]);
+    }
     let Some((path_os, path)) = os_filesystem_operand(path_value) else {
         return exc::raise_with_message(
             TYPE_ERROR,
@@ -1153,7 +1165,7 @@ fn os_stat(args: &[i64]) -> i64 {
             ),
         );
     };
-    let result = if follow_symlinks {
+    let result = if followed {
         std::fs::metadata(&path_os)
     } else {
         std::fs::symlink_metadata(&path_os)
