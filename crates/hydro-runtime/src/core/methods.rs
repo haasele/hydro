@@ -2679,6 +2679,7 @@ fn str_method_kw(
 fn path_method_kw(obj: i64, method: &str, args: &mut Vec<i64>, keywords: &KeywordArgs) -> i64 {
     let (params, min_args): (&[&str], usize) = match method {
         "mkdir" => (&["parents", "exist_ok"], 0),
+        "touch" => (&["mode", "exist_ok"], 0),
         "open" => (&["mode", "buffering", "encoding", "errors", "newline"], 0),
         "write_text" => (&["text", "encoding"], 1),
         "read_text" => (&["encoding"], 0),
@@ -3453,14 +3454,29 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         return attribute;
     }
     if let Some(fiber) = value::as_fiber(obj) {
-        if fiber.kind == crate::fiber::FiberKind::Generator {
-            match attr {
+        match fiber.kind {
+            crate::fiber::FiberKind::Generator => match attr {
                 "gi_running" => return value::bool_value(crate::fiber::is_running(obj)),
                 "gi_yieldfrom" => return crate::fiber::yieldfrom_value(obj),
                 "gi_code" => return crate::fiber::code_value(obj),
                 "gi_frame" => return crate::fiber::frame_value(obj),
+                "__iter__" | "__next__" | "send" | "throw" | "close" => {
+                    return value::bound_method_new(obj, attr.to_string());
+                }
                 _ => {}
-            }
+            },
+            crate::fiber::FiberKind::AsyncGenerator => match attr {
+                "__aiter__" | "__anext__" | "asend" | "athrow" | "aclose" => {
+                    return value::bound_method_new(obj, attr.to_string());
+                }
+                _ => {}
+            },
+            crate::fiber::FiberKind::Coroutine => match attr {
+                "cancel" | "done" | "cancelled" | "result" | "exception" => {
+                    return value::bound_method_new(obj, attr.to_string());
+                }
+                _ => {}
+            },
         }
     }
     if value::as_frame(obj).is_some() {
@@ -4238,6 +4254,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 | "pop"
                 | "remove"
                 | "reverse"
+                | "resize"
                 | "clear"
                 | "copy"
                 | "decode"
@@ -4970,7 +4987,8 @@ fn file_attr(obj: i64, attr: &str) -> i64 {
             | "isatty"
             | "__enter__"
             | "__exit__"
-    ) {
+    ) || (attr == "readall" && binary)
+    {
         return value::bound_method_new(obj, attr.to_string());
     }
     match attr {
@@ -8170,19 +8188,44 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             };
             ops::int_result(n as i64)
         }
-        "find" => {
-            if let Some(err) = check_arity("bytes", method, args.len(), 1, 1) {
+        "find" | "index" | "rfind" | "rindex" => {
+            if let Some(err) = check_arity("bytes", method, args.len(), 1, 3) {
                 return err;
             }
             let needle = match bytes_arg(method, 1, args[0]) {
                 Ok(bytes) => bytes,
                 Err(err) => return err,
             };
-            let position = match find_sub(&data, &needle) {
-                Some(index) => index as i64,
-                None => -1,
+            let length = data.len();
+            let start = match args.get(1) {
+                Some(arg) => match slice_bound(*arg, length, 0) {
+                    Ok(index) => index,
+                    Err(err) => return err,
+                },
+                None => 0,
             };
-            ops::int_result(position)
+            let end = match args.get(2) {
+                Some(arg) => match slice_bound(*arg, length, length) {
+                    Ok(index) => index,
+                    Err(err) => return err,
+                },
+                None => length,
+            };
+            let from_right = matches!(method, "rfind" | "rindex");
+            let position = if start > end {
+                None
+            } else if from_right {
+                rfind_sub(&data[start..end], &needle).map(|index| start + index)
+            } else {
+                find_sub(&data[start..end], &needle).map(|index| start + index)
+            };
+            match position {
+                Some(index) => ops::int_result(index as i64),
+                None if matches!(method, "index" | "rindex") => {
+                    exc::raise_with_message(VALUE_ERROR, "subsection not found")
+                }
+                None => ops::int_result(-1),
+            }
         }
         "startswith" | "endswith" | "replace" | "split" | "rsplit" | "strip" | "lstrip"
         | "rstrip" => {
@@ -8458,6 +8501,38 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             match value::bytearray_bytes_mut(obj) {
                 Some(bytes) => {
                     bytes.push(byte);
+                    NONE
+                }
+                None => attribute_error(obj, method),
+            }
+        }
+        // `bytearray.resize(n)`: grow with NUL bytes or truncate in place.
+        "resize" => {
+            if let Some(err) = check_arity("bytearray", method, args.len(), 1, 1) {
+                return err;
+            }
+            let Ok(size) = int_arg(args[0]) else {
+                return type_error(format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    value::type_name(args[0])
+                ));
+            };
+            if size < 0 {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("Can only resize to positive sizes, got {size}"),
+                );
+            }
+            let size = usize::try_from(size).unwrap_or(usize::MAX);
+            match value::bytearray_bytes_mut(obj) {
+                Some(bytes) => {
+                    if size > bytes.len() && bytes.try_reserve(size - bytes.len()).is_err() {
+                        return exc::raise_with_message(
+                            exc::MEMORY_ERROR,
+                            "bytearray resize: out of memory",
+                        );
+                    }
+                    bytes.resize(size, 0);
                     NONE
                 }
                 None => attribute_error(obj, method),
@@ -11164,6 +11239,22 @@ fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 }
             } else {
                 match file.read(limit) {
+                    Ok(text) => value::str_alloc(text),
+                    Err(error) => value::raise_file_error(error),
+                }
+            }
+        }
+        "readall" => {
+            if let Some(err) = check_arity("file", method, args.len(), 0, 0) {
+                return err;
+            }
+            if file.binary() {
+                match file.read_bytes(None) {
+                    Ok(data) => value::bytes_new(data),
+                    Err(error) => value::raise_file_error(error),
+                }
+            } else {
+                match file.read(None) {
                     Ok(text) => value::str_alloc(text),
                     Err(error) => value::raise_file_error(error),
                 }

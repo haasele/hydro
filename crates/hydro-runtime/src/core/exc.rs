@@ -2198,10 +2198,10 @@ pub(crate) fn raise_os_error_with_members(
     let keyword_values: Vec<i64> = keywords.iter().map(|(_, value)| *value).collect();
     crate::heap::root_values(&keyword_values);
     let (file, line, frame) = current_location();
-    let mut args = vec![strerror.to_string()];
-    if let Some(filename) = filename {
-        args.push(filename.to_string());
-    }
+    // CPython's syscall failures carry `args == (errno, strerror)`; the
+    // filename is a member, not a positional argument.
+    let args = vec![errno.to_string(), strerror.to_string()];
+    let arg_values = vec![errno_value, strerror_value];
     let exception = value::exception_new(ExcData {
         tag,
         name: tag_name(tag),
@@ -2214,7 +2214,7 @@ pub(crate) fn raise_os_error_with_members(
         suppress_context: false,
         exit_code: None,
         args,
-        arg_values: Vec::new(),
+        arg_values,
         arg_reprs: Vec::new(),
         keywords,
         object: None,

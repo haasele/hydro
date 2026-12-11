@@ -20,7 +20,7 @@ use super::ModuleDef;
 use crate::container;
 use crate::exc::{self, ATTRIBUTE_ERROR, TYPE_ERROR, VALUE_ERROR};
 use crate::ops;
-use crate::value::{self, NONE};
+use crate::value::{self, FALSE, NONE, TRUE};
 
 const LC_CTYPE: i64 = 0;
 const LC_NUMERIC: i64 = 1;
@@ -530,6 +530,33 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             &format!("module 'locale' has no attribute '{function}'"),
         ),
     }
+}
+
+/// Keyword-capable dispatch. The shared binder has already moved declared
+/// parameter names into their positional slots, padding skipped slots with
+/// `None`; this restores `currency`'s boolean defaults and rejects any name
+/// the spec does not declare.
+fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if let Some((name, _)) = keywords.first() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("{function}() got an unexpected keyword argument '{name}'"),
+        );
+    }
+    let mut bound = args.to_vec();
+    if function == "currency" {
+        bound.resize(4, NONE);
+        if bound[1] == NONE {
+            bound[1] = TRUE;
+        }
+        if bound[2] == NONE {
+            bound[2] = FALSE;
+        }
+        if bound[3] == NONE {
+            bound[3] = FALSE;
+        }
+    }
+    call(function, &bound)
 }
 
 /// `localeconv()`: the C `struct lconv` fields as a dict, with the
@@ -2382,6 +2409,7 @@ pub(crate) fn constant(name: &str) -> i64 {
 
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
+    call_kw: Some(call_kw),
     constant: Some(|name| match name {
         "ALT_DIGITS" => Some(value::list_new(Vec::new())),
         _ => Some(constant(name)),

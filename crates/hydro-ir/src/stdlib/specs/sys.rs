@@ -37,6 +37,8 @@ pub static SYS: ModuleSpec = ModuleSpec {
         // `sys._getframe()` rejects keywords in CPython (it is C-level), so
         // this stays positional-only.
         f("_getframe", 0, 1, Type::Any),
+        // `sys._clear_internal_caches()`: a cache flush no-op here.
+        f("_clear_internal_caches", 0, 0, Type::None),
         f("intern", 1, 1, Type::Str),
         f("getdefaultencoding", 0, 0, Type::Str),
         // `sys.audit(event, *args)`: raises if a hook vetoes the event; the
@@ -121,6 +123,9 @@ pub static SYS: ModuleSpec = ModuleSpec {
         c("platform", Type::Str),
         c("version", Type::Str),
         c("version_info", Type::Tuple),
+        // `sys._git`: the `(implementation, branch, revision)` build tuple
+        // read by `platform`.
+        c("_git", Type::Tuple),
         // `sys.hexversion`: the packed `0xMMmmppF0` version number.
         c("hexversion", Type::Int),
         // `sys.implementation`: a namespace with `name`, `cache_tag`,
