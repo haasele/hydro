@@ -1480,6 +1480,15 @@ impl ModuleLoader {
         if !is_preloadable_module_path(&final_module.path) {
             return false;
         }
+        // The vendored standard library and `PYTHONPATH` trees are trusted
+        // import roots whose modules must be compiled for a nested import to
+        // resolve at all (there is no runtime compiler). Their bodies may bind
+        // data with calls (`testcodec` builds its maps with
+        // `codecs.make_identity_dict`), so the declaration-only gate that
+        // protects third-party trees does not apply.
+        if is_bundled_stdlib_path(&final_module.path) || is_pythonpath_path(&final_module.path) {
+            return true;
+        }
         let Ok(source) = fs::read_to_string(&final_module.path) else {
             return false;
         };
@@ -2574,7 +2583,28 @@ fn resolves_to_bundled_stdlib(name: &str, root: &Path) -> bool {
 /// compiled into the program. Project modules are deliberately excluded: they
 /// keep the lazy semantics of conditional module-level imports.
 fn is_preloadable_module_path(path: &Path) -> bool {
-    is_site_package_path(path) || is_bundled_stdlib_path(path)
+    is_site_package_path(path) || is_bundled_stdlib_path(path) || is_pythonpath_path(path)
+}
+
+/// Whether `path` lives under a `PYTHONPATH` search root.
+///
+/// `PYTHONPATH` is an explicit, user-supplied import root: its modules are
+/// linked eagerly for a module-level import, so a nested import of the same
+/// tree must be linkable too (the official test harness puts its `test.*`
+/// helpers on `PYTHONPATH`). A symlinked helper tree is matched both before
+/// and after canonicalization.
+fn is_pythonpath_path(path: &Path) -> bool {
+    let Some(list) = std::env::var_os("PYTHONPATH") else {
+        return false;
+    };
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    std::env::split_paths(&list).any(|root| {
+        if path.starts_with(&root) {
+            return true;
+        }
+        let root = fs::canonicalize(&root).unwrap_or(root);
+        canonical.starts_with(root)
+    })
 }
 
 /// Builds the module search path from raw environment values.

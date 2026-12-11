@@ -772,6 +772,11 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             Ok(ch) => value::str_alloc(decomposition_string(ch)),
             Err(error) => error,
         },
+        "mirrored" => match char_argument("mirrored", first, 1) {
+            Ok(ch) => value::encode_int(i64::from(mirrored_in(&V16, ch)))
+                .unwrap_or_else(|| value_error("mirrored flag is out of range")),
+            Err(error) => error,
+        },
         "normalize" => {
             let Some(form_arg) = args.first().copied() else {
                 return type_error("normalize() missing form");

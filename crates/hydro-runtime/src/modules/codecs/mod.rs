@@ -39,6 +39,8 @@
 //! subset used by the `codecs` module.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use super::ModuleDef;
 use crate::builtins as core_builtins;
@@ -388,6 +390,10 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "latin_1_decode" => latin_1_decode(args),
         "escape_encode" => escape_encode(args),
         "escape_decode" => escape_decode(args),
+        // `charmap_encode`/`charmap_decode` take an optional mapping object
+        // that overrides the identity byte<->code-point table.
+        "charmap_encode" => charmap_encode_entry(args),
+        "charmap_decode" => charmap_decode_entry(args),
         "lookup" => lookup(args),
         "getdecoder" => codec_member(args, "decode"),
         "getencoder" => codec_member(args, "encode"),
@@ -446,6 +452,46 @@ fn unknown_entry(function: &str) -> i64 {
         exc::ATTRIBUTE_ERROR,
         &format!("module '_codecs' has no attribute '{function}'"),
     )
+}
+
+/// Arity specs for the codec entry points `codec_info` materialises as native
+/// function values (`gb2312_encode`, `cp1252_decode`, ...). CPython's
+/// `_codecs` exposes one `{codec}_encode`/`{codec}_decode` pair per registered
+/// codec, so the table cannot be enumerated statically; the spec is built on
+/// first use and kept for the process lifetime (the central spec table holds a
+/// `&'static FunctionSpec`).
+fn generic_codec_spec(function: &str) -> Option<&'static hydro_ir::stdlib::FunctionSpec> {
+    let (prog, _) = function
+        .strip_suffix("_encode")
+        .map(|prog| (prog, true))
+        .or_else(|| function.strip_suffix("_decode").map(|prog| (prog, false)))?;
+    codec_for_name(prog)?;
+    static SPECS: OnceLock<
+        Mutex<HashMap<String, &'static hydro_ir::stdlib::FunctionSpec>>,
+    > = OnceLock::new();
+    let specs = SPECS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut specs = specs.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(spec) = specs.get(function) {
+        return Some(*spec);
+    }
+    let name: &'static str = Box::leak(function.to_string().into_boxed_str());
+    // The generic entry points accept the optional mapping argument
+    // (`charmap_encode`) and the trailing `final` flag (`*_decode`); the
+    // hand-written `_codecs`/`codecs` specs stay authoritative for the names
+    // they list, but a dynamic spec must not be narrower than any of the
+    // stateless forms.
+    let (min_args, max_args) = (1, 3);
+    let spec: &'static hydro_ir::stdlib::FunctionSpec =
+        Box::leak(Box::new(hydro_ir::stdlib::FunctionSpec {
+            name,
+            min_args,
+            max_args,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        }));
+    specs.insert(function.to_string(), spec);
+    Some(spec)
 }
 
 // Argument helpers
@@ -826,6 +872,337 @@ fn decode_entry(args: &[i64], codec: Codec, function: &str) -> i64 {
         }
         Err(error) => error,
     }
+}
+
+/// Looks up one code point in a `charmap` encoding mapping.
+///
+/// `mapping` is the optional third argument of `charmap_encode`: `None` is the
+/// identity table limited to code points below 0x100; a dict maps a code point
+/// to `bytes` (appended verbatim), an integer byte value, or `None`
+/// (undefined).
+fn charmap_encode_lookup(mapping: i64, code: u32) -> Result<Option<Vec<u8>>, i64> {
+    if mapping == NONE {
+        return Ok((code <= 0xff).then(|| vec![code as u8]));
+    }
+    let Some(pairs) = value::as_dict(mapping) else {
+        return Err(type_error("character mapping must be a dict"));
+    };
+    let Some((_, item)) = pairs
+        .iter()
+        .find(|(key, _)| value::as_integer(*key) == Some(i64::from(code)))
+    else {
+        return Ok(None);
+    };
+    if *item == NONE {
+        return Ok(None);
+    }
+    if let Some(byte) = value::as_integer(*item) {
+        if !(0..256).contains(&byte) {
+            return Err(type_error("character mapping must be in range(256)"));
+        }
+        return Ok(Some(vec![byte as u8]));
+    }
+    if let Some(bytes) = value::as_bytes(*item) {
+        return Ok(Some(bytes.to_vec()));
+    }
+    Err(type_error(&format!(
+        "character mapping must return integer, bytes or None, not {}",
+        value::type_name(*item)
+    )))
+}
+
+/// Encodes replacement text through the charmap table, reporting an undefined
+/// character against the original span.
+fn charmap_encode_text(
+    mapping: i64,
+    replacement: &str,
+    original: &str,
+    start: usize,
+    end: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), i64> {
+    for code in value::str_codes(replacement) {
+        match charmap_encode_lookup(mapping, code)? {
+            Some(bytes) => out.extend_from_slice(&bytes),
+            None => {
+                return Err(unicode_encode_error(
+                    Codec::Charmap,
+                    original,
+                    start,
+                    end,
+                    "character maps to <undefined>",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `charmap_encode(text, errors='strict', mapping=None)` -> `(bytes, length)`.
+fn charmap_encode_entry(args: &[i64]) -> i64 {
+    let Some(text) = value::as_str(args[0]) else {
+        return type_error(&format!(
+            "charmap_encode() argument 1 must be str, not {}",
+            value::type_name(args[0])
+        ));
+    };
+    let errors = match optional_errors_argument(args, 1, "charmap_encode") {
+        Ok(errors) => errors,
+        Err(error) => return error,
+    };
+    let mode = match error_mode(errors) {
+        Ok(mode) => mode,
+        Err(error) => return error,
+    };
+    let mapping = args.get(2).copied().unwrap_or(NONE);
+    let codes: Vec<u32> = value::str_codes(text).collect();
+    let mut out = Vec::with_capacity(codes.len());
+    let mut index = 0usize;
+    while index < codes.len() {
+        match charmap_encode_lookup(mapping, codes[index]) {
+            Ok(Some(bytes)) => {
+                out.extend_from_slice(&bytes);
+                index += 1;
+            }
+            Ok(None) => {
+                let start = index;
+                let mut end = index + 1;
+                if !matches!(mode, ErrorMode::Custom(_)) {
+                    while end < codes.len()
+                        && matches!(charmap_encode_lookup(mapping, codes[end]), Ok(None))
+                    {
+                        end += 1;
+                    }
+                }
+                match &mode {
+                    ErrorMode::Strict
+                    | ErrorMode::SurrogateEscape
+                    | ErrorMode::SurrogatePass => {
+                        return unicode_encode_error(
+                            Codec::Charmap,
+                            text,
+                            start,
+                            end,
+                            "character maps to <undefined>",
+                        )
+                    }
+                    ErrorMode::Ignore => {}
+                    ErrorMode::Replace => {
+                        for _ in start..end {
+                            if let Err(error) = charmap_encode_text(
+                                mapping, "?", text, start, end, &mut out,
+                            ) {
+                                return error;
+                            }
+                        }
+                    }
+                    ErrorMode::BackslashReplace => {
+                        for &code in &codes[start..end] {
+                            if let Err(error) = charmap_encode_text(
+                                mapping,
+                                &escaped_code(code),
+                                text,
+                                start,
+                                end,
+                                &mut out,
+                            ) {
+                                return error;
+                            }
+                        }
+                    }
+                    ErrorMode::NameReplace => {
+                        for &code in &codes[start..end] {
+                            if let Err(error) = charmap_encode_text(
+                                mapping,
+                                &namereplace_escape(code),
+                                text,
+                                start,
+                                end,
+                                &mut out,
+                            ) {
+                                return error;
+                            }
+                        }
+                    }
+                    ErrorMode::XmlCharrefReplace => {
+                        for &code in &codes[start..end] {
+                            if let Err(error) = charmap_encode_text(
+                                mapping,
+                                &format!("&#{code};"),
+                                text,
+                                start,
+                                end,
+                                &mut out,
+                            ) {
+                                return error;
+                            }
+                        }
+                    }
+                    ErrorMode::Custom(handler) => {
+                        let exception = encode_exception_value(
+                            Codec::Charmap,
+                            text,
+                            start,
+                            end,
+                            "character maps to <undefined>",
+                        );
+                        let result = core_builtins::call(*handler, 1, [exception].as_ptr());
+                        if exc::pending() {
+                            return result;
+                        }
+                        let (replacement, position) = match encode_handler_result(result) {
+                            Ok(valid) => valid,
+                            Err(error) => return error,
+                        };
+                        match replacement {
+                            EncodeReplacement::Bytes(bytes) => out.extend_from_slice(bytes),
+                            EncodeReplacement::Text(replacement_text) => {
+                                if let Err(error) = charmap_encode_text(
+                                    mapping,
+                                    replacement_text,
+                                    text,
+                                    start,
+                                    end,
+                                    &mut out,
+                                ) {
+                                    return error;
+                                }
+                            }
+                        }
+                        if position <= start as i64 || position > codes.len() as i64 {
+                            return exc::raise_with_message(
+                                VALUE_ERROR,
+                                &format!("error handler returned invalid position {position}"),
+                            );
+                        }
+                        index = position as usize;
+                        continue;
+                    }
+                }
+                index = end;
+            }
+            Err(error) => return error,
+        }
+    }
+    let length = ops::int_result(codes.len() as i64);
+    value::tuple_new(vec![value::bytes_new(out), length])
+}
+
+/// Looks up one byte in a `charmap` decoding mapping, returning the code
+/// points it expands to (`None` means undefined).
+fn charmap_decode_lookup(mapping: i64, byte: u8) -> Result<Option<Vec<u32>>, i64> {
+    if mapping == NONE {
+        return Ok(Some(vec![u32::from(byte)]));
+    }
+    if let Some(text) = value::as_str(mapping) {
+        return Ok(value::str_codes(text).nth(usize::from(byte)).map(|code| vec![code]));
+    }
+    let Some(pairs) = value::as_dict(mapping) else {
+        return Err(type_error("character mapping must be a dict or a string"));
+    };
+    let Some((_, item)) = pairs
+        .iter()
+        .find(|(key, _)| value::as_integer(*key) == Some(i64::from(byte)))
+    else {
+        return Ok(None);
+    };
+    if *item == NONE {
+        return Ok(None);
+    }
+    if let Some(code) = value::as_integer(*item) {
+        if !(0..0x110000).contains(&code) {
+            return Err(type_error("character mapping must be in range(0x110000)"));
+        }
+        return Ok(Some(vec![code as u32]));
+    }
+    if let Some(text) = value::as_str(*item) {
+        return Ok(Some(value::str_codes(text).collect()));
+    }
+    Err(type_error(&format!(
+        "character mapping must return integer, None or str, not {}",
+        value::type_name(*item)
+    )))
+}
+
+/// `charmap_decode(data, errors='strict', mapping=None)` -> `(str, consumed)`.
+fn charmap_decode_entry(args: &[i64]) -> i64 {
+    let data = match bytes_argument("charmap_decode", args[0]) {
+        Ok(data) => data,
+        Err(error) => return error,
+    };
+    let errors = match optional_errors_argument(args, 1, "charmap_decode") {
+        Ok(errors) => errors,
+        Err(error) => return error,
+    };
+    let mode = match error_mode(errors) {
+        Ok(mode) => mode,
+        Err(error) => return error,
+    };
+    let mapping = args.get(2).copied().unwrap_or(NONE);
+    let mut out: Vec<u32> = Vec::with_capacity(data.len());
+    let mut index = 0usize;
+    while index < data.len() {
+        match charmap_decode_lookup(mapping, data[index]) {
+            Ok(Some(codes)) => {
+                out.extend_from_slice(&codes);
+                index += 1;
+            }
+            Ok(None) => {
+                let start = index;
+                match &mode {
+                    ErrorMode::Strict
+                    | ErrorMode::SurrogateEscape
+                    | ErrorMode::SurrogatePass => {
+                        return unicode_decode_error(
+                            Codec::Charmap,
+                            data,
+                            start,
+                            start + 1,
+                            "character maps to <undefined>",
+                        )
+                    }
+                    ErrorMode::Ignore => {}
+                    ErrorMode::Replace => out.push(0xFFFD),
+                    ErrorMode::BackslashReplace => push_escaped_byte(&mut out, data[start]),
+                    ErrorMode::NameReplace | ErrorMode::XmlCharrefReplace => {
+                        return type_error(
+                            "don't know how to handle UnicodeDecodeError in error callback",
+                        )
+                    }
+                    ErrorMode::Custom(handler) => {
+                        let exception = decode_exception_value(
+                            Codec::Charmap,
+                            data,
+                            start,
+                            start + 1,
+                            "character maps to <undefined>",
+                        );
+                        let result = core_builtins::call(*handler, 1, [exception].as_ptr());
+                        if exc::pending() {
+                            return result;
+                        }
+                        let (replacement, position) = match error_handler_result(result) {
+                            Ok(valid) => valid,
+                            Err(error) => return error,
+                        };
+                        if position <= start as i64 || position > data.len() as i64 {
+                            return exc::raise_with_message(
+                                VALUE_ERROR,
+                                &format!("error handler returned invalid position {position}"),
+                            );
+                        }
+                        out.extend(value::str_codes(replacement));
+                        index = position as usize;
+                        continue;
+                    }
+                }
+                index += 1;
+            }
+            Err(error) => return error,
+        }
+    }
+    let consumed = ops::int_result(data.len() as i64);
+    value::tuple_new(vec![value::str_alloc(value::str_from_codes(out)), consumed])
 }
 
 /// Encodes `text` as UTF-8, including the lone surrogates a runtime string
@@ -3595,7 +3972,7 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
                     value::bytes_new(vec![0xFE, 0xFF])
                 })
             }
-            "StreamReader" | "StreamWriter" | "StreamReaderWriter" | "StreamRecoder"
+            "Codec" | "StreamReader" | "StreamWriter" | "StreamReaderWriter" | "StreamRecoder"
             | "IncrementalEncoder" | "IncrementalDecoder" => return Some(stream_class(name)),
             _ => {}
         }
@@ -3608,11 +3985,19 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
 
 /// `runtime_extra_constant`'s `codecs`/`_codecs` member: the cached
 /// `CodecInfo` class value.
-fn getattr_module(_module: &str, name: &str) -> Option<i64> {
-    match name {
-        "CodecInfo" => Some(codecs_codecinfo_class()),
-        _ => None,
+fn getattr_module(module: &str, name: &str) -> Option<i64> {
+    if name == "CodecInfo" {
+        return Some(codecs_codecinfo_class());
     }
+    // `_codecs`/`codecs` expose a `{codec}_encode`/`{codec}_decode` value for
+    // every registered codec (`latin_1_decode`, `gb2312_encode`, ...).
+    let spec = generic_codec_spec(name)?;
+    let spelling: &'static str = if module == "_codecs" { "_codecs" } else { "codecs" };
+    Some(value::native_function_cached(
+        spelling,
+        spec.name,
+        spec.max_args,
+    ))
 }
 
 /// Entry points consumed by the shared dispatcher through the generated
@@ -3621,6 +4006,9 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     constant_module: Some(constant_module),
     getattr_module: Some(getattr_module),
+    // The generic `{codec}_encode`/`{codec}_decode` entry points are not
+    // enumerated in the central specs; resolve them dynamically.
+    function_spec: Some(generic_codec_spec),
     ..ModuleDef::EMPTY
 };
 
