@@ -1220,14 +1220,12 @@ mod namedtuple_tests {
         assert!(!exc::pending(), "super().__new__ equivalent raised");
         let instance_roots = heap::root_values(std::slice::from_ref(&instance));
         assert_eq!(value::type_class(instance), subclass);
-        assert_eq!(
-            value::instance_attr(instance, "a").and_then(value::as_integer),
-            Some(1)
-        );
-        assert_eq!(
-            value::instance_attr(instance, "b").and_then(value::as_integer),
-            Some(2)
-        );
+        // Field values live in the tuple payload and are read through the
+        // `_tuplegetter` descriptors, so read them with a normal attribute load.
+        let field_a = crate::core::methods::getattr(instance, b"a".as_ptr(), 1);
+        assert_eq!(value::as_integer(field_a), Some(1));
+        let field_b = crate::core::methods::getattr(instance, b"b".as_ptr(), 1);
+        assert_eq!(value::as_integer(field_b), Some(2));
         heap::release_roots(instance_roots);
 
         // A short buffer is rejected by the module guard before it is read.
@@ -1243,14 +1241,10 @@ mod namedtuple_tests {
         assert!(!exc::pending(), "NT(3, 4) raised");
         let plain_roots = heap::root_values(std::slice::from_ref(&plain));
         assert_eq!(value::type_class(plain), base);
-        assert_eq!(
-            value::instance_attr(plain, "a").and_then(value::as_integer),
-            Some(3)
-        );
-        assert_eq!(
-            value::instance_attr(plain, "b").and_then(value::as_integer),
-            Some(4)
-        );
+        let plain_a = crate::core::methods::getattr(plain, b"a".as_ptr(), 1);
+        assert_eq!(value::as_integer(plain_a), Some(3));
+        let plain_b = crate::core::methods::getattr(plain, b"b".as_ptr(), 1);
+        assert_eq!(value::as_integer(plain_b), Some(4));
         heap::release_roots(plain_roots);
         heap::release_roots(roots);
         heap::release_roots(base_roots);
