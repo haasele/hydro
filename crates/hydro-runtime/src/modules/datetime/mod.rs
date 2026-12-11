@@ -110,6 +110,7 @@ const TIMEZONE_EQ_METHOD: &str = "_datetime_timezone_eq";
 const REPR_METHOD: &str = "_datetime_repr";
 const STR_METHOD: &str = "_datetime_str";
 const EQ_METHOD: &str = "_datetime_eq";
+const HASH_METHOD: &str = "_datetime_hash";
 const LT_METHOD: &str = "_datetime_lt";
 const LE_METHOD: &str = "_datetime_le";
 const GT_METHOD: &str = "_datetime_gt";
@@ -494,6 +495,7 @@ fn date_class() -> i64 {
         entry("__repr__", REPR_METHOD, 1, MethodKind::Normal),
         entry("__str__", STR_METHOD, 1, MethodKind::Normal),
         entry("__eq__", EQ_METHOD, 2, MethodKind::Normal),
+        entry("__hash__", HASH_METHOD, 1, MethodKind::Normal),
         entry("__lt__", LT_METHOD, 2, MethodKind::Normal),
         entry("__le__", LE_METHOD, 2, MethodKind::Normal),
         entry("__gt__", GT_METHOD, 2, MethodKind::Normal),
@@ -541,6 +543,7 @@ fn time_class() -> i64 {
         entry("__repr__", REPR_METHOD, 1, MethodKind::Normal),
         entry("__str__", STR_METHOD, 1, MethodKind::Normal),
         entry("__eq__", EQ_METHOD, 2, MethodKind::Normal),
+        entry("__hash__", HASH_METHOD, 1, MethodKind::Normal),
         entry("__lt__", LT_METHOD, 2, MethodKind::Normal),
         entry("__le__", LE_METHOD, 2, MethodKind::Normal),
         entry("__gt__", GT_METHOD, 2, MethodKind::Normal),
@@ -632,6 +635,7 @@ fn datetime_class() -> i64 {
         entry("__repr__", REPR_METHOD, 1, MethodKind::Normal),
         entry("__str__", STR_METHOD, 1, MethodKind::Normal),
         entry("__eq__", EQ_METHOD, 2, MethodKind::Normal),
+        entry("__hash__", HASH_METHOD, 1, MethodKind::Normal),
         entry("__lt__", LT_METHOD, 2, MethodKind::Normal),
         entry("__le__", LE_METHOD, 2, MethodKind::Normal),
         entry("__gt__", GT_METHOD, 2, MethodKind::Normal),
@@ -694,6 +698,7 @@ fn timedelta_class() -> i64 {
         entry("__repr__", REPR_METHOD, 1, MethodKind::Normal),
         entry("__str__", STR_METHOD, 1, MethodKind::Normal),
         entry("__eq__", EQ_METHOD, 2, MethodKind::Normal),
+        entry("__hash__", HASH_METHOD, 1, MethodKind::Normal),
         entry("__lt__", LT_METHOD, 2, MethodKind::Normal),
         entry("__le__", LE_METHOD, 2, MethodKind::Normal),
         entry("__gt__", GT_METHOD, 2, MethodKind::Normal),
@@ -2328,6 +2333,95 @@ fn compare_method(args: &[i64], op: u8) -> i64 {
     }
 }
 
+/// Distinguishes the classes in [`hash_method`]'s component mixes so a `date`
+/// and a `time` with equal numbers never collide unnecessarily.
+const HASH_TAG_DATE: u64 = 0x6461_7465;
+const HASH_TAG_TIME: u64 = 0x7469_6d65;
+const HASH_TAG_DATETIME: u64 = 0x6474_6d65;
+const HASH_TAG_TIMEDELTA: u64 = 0x7464_6c74;
+
+fn hash_mix(state: u64, value: i64) -> u64 {
+    (state ^ value as u64).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+/// Hashes the components into a tagged integer within the immediate range.
+///
+/// CPython's hash values are implementation-defined; the only observable
+/// requirement is that equal values hash equally, so a deterministic mix of
+/// the fields suffices. The result is masked to the runtime's tagged-integer
+/// width and kept non-negative, avoiding the reserved `-1`.
+fn hash_components(tag: u64, parts: &[i64]) -> i64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ tag;
+    for &part in parts {
+        hash = hash_mix(hash, part);
+    }
+    encode((hash & (i64::MAX as u64 >> 3)) as i64)
+}
+
+/// `date.__hash__`/`time.__hash__`/`datetime.__hash__`/`timedelta.__hash__`.
+///
+/// Aware `datetime`/`time` values hash their UTC-normalized fields, matching
+/// CPython's `datetime_normalize`, so two equal aware values with different
+/// zones land in the same bucket. Equality ignores `fold`, so the hash does
+/// too.
+fn hash_method(args: &[i64]) -> i64 {
+    let Some(instance) = args.first().copied() else {
+        return arity_error("__hash__", "exactly 1", args.len());
+    };
+    match kind_of(instance) {
+        Some(Kind::Date) => {
+            let Some(date) = date_from_instance(instance) else {
+                return invalid_instance("invalid date object");
+            };
+            hash_components(
+                HASH_TAG_DATE,
+                &[date.year, i64::from(date.month), i64::from(date.day)],
+            )
+        }
+        Some(Kind::Time) => {
+            let Some(time) = time_from_instance(instance) else {
+                return invalid_instance("invalid time object");
+            };
+            let wall = i64::from(time.hour) * 3_600 * MICROS_PER_SECOND
+                + i64::from(time.minute) * 60 * MICROS_PER_SECOND
+                + i64::from(time.second) * MICROS_PER_SECOND
+                + i64::from(time.microsecond);
+            let micros = match zone_offset(instance) {
+                Ok(Some(offset)) => {
+                    (i128::from(wall) - offset).rem_euclid(MICROS_PER_DAY) as i64
+                }
+                Ok(None) => wall,
+                Err(error) => return error,
+            };
+            hash_components(HASH_TAG_TIME, &[micros])
+        }
+        Some(Kind::DateTime) => {
+            let Some(wall) = instant_micros(instance) else {
+                return invalid_instance("invalid datetime object");
+            };
+            let key = match zone_offset(instance) {
+                Ok(Some(offset)) => wall - offset,
+                Ok(None) => wall,
+                Err(error) => return error,
+            };
+            hash_components(
+                HASH_TAG_DATETIME,
+                &[key as i64, (key >> 64) as i64],
+            )
+        }
+        Some(Kind::Timedelta) => {
+            let Some(delta) = delta_from_instance(instance) else {
+                return invalid_instance("invalid timedelta object");
+            };
+            hash_components(
+                HASH_TAG_TIMEDELTA,
+                &[delta.0 as i64, (delta.0 >> 64) as i64],
+            )
+        }
+        _ => value::NOT_IMPLEMENTED,
+    }
+}
+
 /// Shifts a `date` by whole days.
 fn date_shift(instance: i64, days: i64) -> i64 {
     let Some(date) = date_from_instance(instance) else {
@@ -3750,6 +3844,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         REPR_METHOD => repr_method(args),
         STR_METHOD => str_method(args),
         EQ_METHOD => compare_method(args, OP_EQ),
+        HASH_METHOD => hash_method(args),
         LT_METHOD => compare_method(args, OP_LT),
         LE_METHOD => compare_method(args, OP_LE),
         GT_METHOD => compare_method(args, OP_GT),

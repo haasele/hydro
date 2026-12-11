@@ -11,6 +11,7 @@ use crate::core::globals;
 use crate::exc::{self, ATTRIBUTE_ERROR, TYPE_ERROR};
 use crate::heap;
 use crate::value::{self, NONE};
+use hydro_ir::MethodKind;
 
 /// How an option consumes a value.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,27 @@ fn type_error(message: &str) -> i64 {
     exc::raise_with_message(TYPE_ERROR, message)
 }
 
+/// `GetoptError.__init__(self, msg='', opt='')`: CPython stores both fields and
+/// keeps `args == (msg,)`, so `str(error)` is the message. The generic
+/// `Exception.__init__` would instead keep `(msg, opt)` in `args`.
+fn getopt_error_init(args: &[i64]) -> i64 {
+    let self_value = args.first().copied().unwrap_or(NONE);
+    let empty_msg = value::str_alloc(String::new());
+    let empty_opt = value::str_alloc(String::new());
+    let roots = heap::root_values(&[self_value, empty_msg, empty_opt]);
+    let msg = args.get(1).copied().unwrap_or(empty_msg);
+    let opt = args.get(2).copied().unwrap_or(empty_opt);
+    let value_roots = heap::root_values(&[msg, opt]);
+    // `Exception.__init__(self, msg)` makes `args == (msg,)` and the rendered
+    // message the constructor argument; the exception payload owns both.
+    exc::exception_method_call(self_value, "__init__", &[msg]);
+    value::instance_setattr(self_value, "msg".to_string(), msg);
+    value::instance_setattr(self_value, "opt".to_string(), opt);
+    heap::release_roots(value_roots);
+    heap::release_roots(roots);
+    NONE
+}
+
 /// `getopt.GetoptError`: a cached `Exception` subclass whose instances carry
 /// CPython's `.msg` and `.opt` attributes.
 fn getopt_error_class() -> i64 {
@@ -47,10 +69,11 @@ fn getopt_error_class() -> i64 {
     let empty_msg = value::str_alloc(String::new());
     let empty_opt = value::str_alloc(String::new());
     let roots = heap::root_values(&[empty_msg, empty_opt]);
+    let init = value::native_function_new("getopt", "GetoptError.__init__", 3);
     let class = value::class_new_full(
         "GetoptError".to_string(),
         exc::exception_class(exc::EXCEPTION),
-        Vec::new(),
+        vec![("__init__".to_string(), init, MethodKind::Normal)],
         vec![
             ("msg".to_string(), empty_msg),
             ("opt".to_string(), empty_opt),
@@ -678,6 +701,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "long_has_args" => long_has_args_value(args),
         "do_shorts" => do_shorts_value(args),
         "do_longs" => do_longs_value(args),
+        "GetoptError.__init__" => getopt_error_init(args),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module 'getopt' has no attribute '{function}'"),

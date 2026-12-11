@@ -2853,6 +2853,7 @@ module getopt
   fn long_has_args min=2 max=2 ret=Tuple params=[] dynamic_keywords=false
   fn do_longs min=4 max=4 ret=Tuple params=[] dynamic_keywords=false
   fn do_shorts min=4 max=4 ret=Tuple params=[] dynamic_keywords=false
+  fn GetoptError.__init__ min=1 max=3 ret=Any params=["self", "msg", "opt"] dynamic_keywords=false
   const GetoptError ty=Any
   const error ty=Any
 module mimetypes
@@ -2985,6 +2986,7 @@ module datetime
   fn _datetime_repr min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _datetime_str min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _datetime_eq min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_hash min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn _datetime_lt min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_le min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_gt min=2 max=2 ret=Any params=[] dynamic_keywords=false
@@ -4710,10 +4712,30 @@ module gzip
   fn open min=1 max=6 ret=Any params=["filename", "mode", "compresslevel", "encoding", "errors", "newline"] dynamic_keywords=false
   fn compress min=1 max=3 ret=Bytes params=["data", "compresslevel", "mtime"] dynamic_keywords=false
   fn decompress min=1 max=1 ret=Bytes params=[] dynamic_keywords=false
+  fn GzipFile min=0 max=5 ret=Any params=["filename", "mode", "compresslevel", "fileobj", "mtime"] dynamic_keywords=false
   fn _read_gzip_header min=1 max=1 ret=Tuple params=[] dynamic_keywords=false
   fn _read_exact min=2 max=2 ret=Bytes params=[] dynamic_keywords=false
+  fn GzipFile.read min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
+  fn GzipFile.read1 min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
+  fn GzipFile.readline min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
+  fn GzipFile.readlines min=1 max=2 ret=List params=[] dynamic_keywords=false
+  fn GzipFile.peek min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
+  fn GzipFile.readinto min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn GzipFile.readinto1 min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn GzipFile.write min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn GzipFile.writelines min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn GzipFile.flush min=1 max=2 ret=Any params=[] dynamic_keywords=false
+  fn GzipFile.seek min=2 max=3 ret=Int params=[] dynamic_keywords=false
+  fn GzipFile.tell min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn GzipFile.close min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn GzipFile.fileno min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn GzipFile.readable min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn GzipFile.writable min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn GzipFile.seekable min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn GzipFile.__enter__ min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn GzipFile.__exit__ min=1 max=4 ret=Any params=[] dynamic_keywords=false
+  fn GzipFile.__repr__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   const BadGzipFile ty=Any
-  const GzipFile ty=Any
   const FTEXT ty=Int
   const FHCRC ty=Int
   const FEXTRA ty=Int
@@ -4913,6 +4935,7 @@ module _datetime
   fn _datetime_repr min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _datetime_str min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _datetime_eq min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_hash min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn _datetime_lt min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_le min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_gt min=2 max=2 ret=Any params=[] dynamic_keywords=false

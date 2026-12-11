@@ -13,8 +13,10 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("sqlite3.Connection.cursor", 2, 2),
     ),
     (
+        // `execute(sql, parameters=(), /)`: the parameters operand is
+        // optional, so two to three arguments are accepted.
         "sqlite3.Connection.execute",
-        native_member("sqlite3.Connection.execute", 3, 3),
+        native_member("sqlite3.Connection.execute", 2, 3),
     ),
     (
         "sqlite3.Connection.executemany",
@@ -54,8 +56,9 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("sqlite3.Cursor.__init__", 2, 2),
     ),
     (
+        // `execute(sql, parameters=(), /)`: see `Connection.execute`.
         "sqlite3.Cursor.execute",
-        native_member("sqlite3.Cursor.execute", 3, 3),
+        native_member("sqlite3.Cursor.execute", 2, 3),
     ),
     (
         "sqlite3.Cursor.executemany",

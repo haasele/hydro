@@ -1921,6 +1921,18 @@ impl ModuleLoader {
                 scan.deferred_deps.push(index);
             }
         }
+        // `optional_import` reuses a module that an earlier unit already
+        // linked, so no new unit is appended and the loop above records
+        // nothing. The edge is still a nested-import edge: another nested
+        // import may have run first, and the reused target can read *this*
+        // unit at its module level, so it must stay relaxable. Without the
+        // marker the edge is treated as hard and the ordering pass can place
+        // the target before the module it needs.
+        if let Some(&index) = self.by_name.get(name) {
+            if !scan.deferred_deps.contains(&index) {
+                scan.deferred_deps.push(index);
+            }
+        }
         true
     }
 

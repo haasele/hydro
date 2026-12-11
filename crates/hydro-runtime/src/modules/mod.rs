@@ -652,6 +652,27 @@ fn constant_value(module: &str, name: &str) -> i64 {
     missing_attribute(module, name)
 }
 
+/// The vendored source path of a pure module with a native implementation.
+///
+/// `stdlib/py` (or `HYDRO_STDLIB_DIR`) is the source of truth for the module's
+/// `__file__` even when the runtime dispatches to Rust: packages use their
+/// `__init__.py`, everything else the matching `.py`. Extension-only modules
+/// have no source and return `None`, leaving the attribute absent.
+fn native_module_file(module: &str) -> Option<i64> {
+    let root = bundled_stdlib_root()?;
+    let relative = module.replace('.', "/");
+    let source = root.join(format!("{relative}.py"));
+    let package = root.join(&relative).join("__init__.py");
+    let path = if source.is_file() {
+        source
+    } else if package.is_file() {
+        package
+    } else {
+        return None;
+    };
+    Some(value::str_alloc(path.to_string_lossy().into_owned()))
+}
+
 /// Resolves `module.name` from the native spec / user globals, ignoring any
 /// program assignment. [`module_get_named`] adds the override layer on top.
 fn module_get_default_named(module: &str, name: &str) -> i64 {
@@ -674,6 +695,15 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
             "__package__" => return value::str_alloc(native_package(module)),
             "__spec__" => return native_module_spec(module),
             "__loader__" => return importlib_machinery::builtin_importer_class(),
+            // A pure module with a native implementation still has its
+            // vendored 3.14.9 source: `__file__`, introspection and the
+            // translation tests read that path, exactly like the native
+            // `argparse` module already does.
+            "__file__" => {
+                if let Some(file) = native_module_file(module) {
+                    return file;
+                }
+            }
             _ => {}
         }
     }
