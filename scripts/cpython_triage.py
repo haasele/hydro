@@ -10,6 +10,16 @@ built for long, interruptible triage sessions:
 * at most two tests run concurrently, and a watchdog reads ``/proc/meminfo``
   and kills the running process group when ``MemAvailable`` drops below
   ``--min-avail-mb`` (default ``$HYDRO_MIN_AVAIL_MB`` or 1500);
+* each Hydro run is liveness-monitored separately from the fixed timeout: a
+  poller (about once a second) sums ``utime+stime`` over the process group in
+  ``/proc/<pid>/stat`` and watches the sizes of the streamed output files.  A
+  run with no CPU progress and no new output for ``--idle-seconds`` (default
+  15) is killed as *idle*; a run that prints unittest verbose progress but
+  stops advancing the last test line and produces no output for
+  ``--stuck-seconds`` (default 45) while still burning CPU is killed as
+  *stuck*.  Both keep the ``timeout`` status and record ``timeout_reason`` and
+  ``last_test`` in the checkpoint/report.  ``--timeout`` remains the absolute
+  hard cap, so a healthy long runner keeps its full budget;
 * the *complete* stdout/stderr of both interpreters is preserved per test in
   ``.hydro/official/<test>.log`` (streamed to disk, never truncated);
 * each finished test is appended to ``.hydro/official/results.jsonl`` with
@@ -90,6 +100,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -114,6 +125,9 @@ MAX_WORKERS = 2
 # script-mode results are not reused for the module-mode fallback.
 ORACLE_RUNNER = "module-fallback-v1"
 DEFAULT_TIMEOUT = 60.0
+DEFAULT_IDLE_SECONDS = 15.0
+DEFAULT_STUCK_SECONDS = 45.0
+LIVENESS_POLL_SECONDS = 1.0
 KILL_AFTER = 2.0
 MEM_POLL_SECONDS = 0.25
 MEM_WAIT_SECONDS = 10.0
@@ -204,6 +218,268 @@ def wait_for_memory(min_avail_mb: int) -> int | None:
     return avail
 
 
+# -------------------------------------------------------------- liveness monitor
+def format_seconds(value: float) -> str:
+    """Format a duration for the human-readable ``timeout_reason`` text."""
+    return f"{value:g} s"
+
+
+def parse_proc_stat(raw: str) -> tuple[int, int, int] | None:
+    """Parse ``/proc/<pid>/stat`` into ``(ppid, pgrp, utime+stime ticks)``.
+
+    The ``comm`` field can contain spaces and parentheses, so the fields after
+    it are located from the last ``)``.  ``utime``/``stime`` are fields 14/15;
+    after ``state`` (field 3) they are indexes 11/12 of the tail split.
+    """
+    close = raw.rfind(")")
+    if close < 0:
+        return None
+    fields = raw[close + 2 :].split()
+    if len(fields) < 13:
+        return None
+    try:
+        return int(fields[1]), int(fields[2]), int(fields[11]) + int(fields[12])
+    except (IndexError, ValueError):
+        return None
+
+
+def process_tree_cpu_ticks(root_pid: int) -> int | None:
+    """Sum user+system CPU ticks over one process group and its descendants.
+
+    One ``/proc`` scan per poll.  ``None`` means the sample is unusable (no
+    ``/proc`` or the group leader vanished); the caller must not read that as a
+    liveness stall, because the run is about to be reaped.
+    """
+    stats: dict[int, tuple[int, int, int]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            with open(
+                f"/proc/{pid}/stat", "r", encoding="ascii", errors="replace"
+            ) as handle:
+                raw = handle.read()
+        except OSError:
+            continue
+        parsed = parse_proc_stat(raw)
+        if parsed is not None:
+            stats[pid] = parsed
+    if root_pid not in stats:
+        return None
+    children: dict[int, list[int]] = defaultdict(list)
+    for pid, (ppid, _, _) in stats.items():
+        children[ppid].append(pid)
+    total = 0
+    seen: set[int] = set()
+    stack = [root_pid]
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        if pid in stats:
+            total += stats[pid][2]
+        stack.extend(children.get(pid, ()))
+    # A descendant whose parent died is reparented away from the ppid tree but
+    # keeps the process-group id; count those members too.
+    for pid, (_, pgrp, ticks) in stats.items():
+        if pgrp == root_pid and pid not in seen:
+            total += ticks
+    return total
+
+
+PROGRESS_LINE_RE = re.compile(r"^(\w+) \((?:[^()]*)\)(?: \.\.\.|\s*$)")
+RESULT_LINE_RE = re.compile(
+    r"^(?:FAIL|ERROR|SKIPPED|EXPECTED FAILURE|UNEXPECTED SUCCESS): (\S+)"
+)
+
+
+def progress_test_name(line: str) -> str | None:
+    """Return the test id of a unittest verbose progress line, if any.
+
+    CPython's ``TextTestResult(verbosity=2)`` writes ``test_foo
+    (pkg.Class.test_foo) ... ok`` (the status may follow a docstring line), and
+    the failure summary lines start with ``FAIL:``/``ERROR:``.  Plain verbosity
+    1 dots carry no test id and are ignored.
+    """
+    clean = compat.ANSI_RE.sub("", line).strip()
+    match = PROGRESS_LINE_RE.match(clean)
+    if match:
+        return match.group(1)
+    match = RESULT_LINE_RE.match(clean)
+    if match:
+        return match.group(1)
+    return None
+
+
+class OutputTracker:
+    """Incremental reader for one streamed child-output file."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.offset = 0
+        self._partial = ""
+        try:
+            self._mtime_ns = path.stat().st_mtime_ns
+        except OSError:
+            self._mtime_ns = None
+
+    def read_new_lines(self) -> tuple[list[str], bool]:
+        """Return newly written complete lines and whether the file grew."""
+        try:
+            info = self.path.stat()
+        except OSError:
+            return [], False
+        mtime_changed = (
+            self._mtime_ns is not None and info.st_mtime_ns != self._mtime_ns
+        )
+        self._mtime_ns = info.st_mtime_ns
+        grew = info.st_size != self.offset or mtime_changed
+        if info.st_size < self.offset:
+            # The run directory was replaced; re-read from the start.
+            self.offset = 0
+            self._partial = ""
+        if info.st_size == self.offset:
+            return [], grew
+        try:
+            with self.path.open("rb") as handle:
+                handle.seek(self.offset)
+                chunk = handle.read(info.st_size - self.offset)
+        except OSError:
+            return [], grew
+        self.offset += len(chunk)
+        text = self._partial + chunk.decode("utf-8", "replace")
+        lines = text.splitlines()
+        if text.endswith(("\n", "\r")):
+            self._partial = ""
+        else:
+            self._partial = lines.pop() if lines else text
+            if len(self._partial) > 8192:
+                self._partial = self._partial[-8192:]
+        return lines, True
+
+
+@dataclass(frozen=True)
+class LivenessConfig:
+    """Liveness thresholds for one Hydro run; ``hard_seconds`` is ``--timeout``."""
+
+    idle_seconds: float
+    stuck_seconds: float
+    hard_seconds: float
+
+
+class LivenessMonitor:
+    """Track CPU and output progress of one Hydro process group.
+
+    The run loop calls :meth:`poll` every iteration (about four times a second)
+    so the hard cap stays exact; CPU/output sampling happens at most once per
+    ``poll_seconds``.  Injected ``clock``/``cpu_sampler`` keep the rules unit
+    testable without real processes or ``/proc``.
+    """
+
+    def __init__(
+        self,
+        *,
+        root_pid: int,
+        stdout_path: Path,
+        stderr_path: Path,
+        config: LivenessConfig,
+        clock=time.monotonic,
+        cpu_sampler=process_tree_cpu_ticks,
+        poll_seconds: float = LIVENESS_POLL_SECONDS,
+    ):
+        self.root_pid = root_pid
+        self.config = config
+        self.last_test: str | None = None
+        self._clock = clock
+        self._cpu_sampler = cpu_sampler
+        self._poll_seconds = poll_seconds
+        self._started = clock()
+        self._next_sample = self._started + poll_seconds
+        self._last_activity = self._started
+        self._last_output = self._started
+        self._last_progress: float | None = None
+        self._ticks = cpu_sampler(root_pid)
+        self._outputs = (OutputTracker(stdout_path), OutputTracker(stderr_path))
+
+    def _sample_output(self, now: float) -> bool:
+        grew = False
+        for tracker in self._outputs:
+            lines, changed = tracker.read_new_lines()
+            if changed:
+                grew = True
+            for line in lines:
+                name = progress_test_name(line)
+                if name is not None:
+                    self.last_test = name
+                    self._last_progress = now
+        if grew:
+            self._last_output = now
+        return grew
+
+    def _sample_cpu(self) -> bool:
+        ticks = self._cpu_sampler(self.root_pid)
+        if ticks is not None and self._ticks is not None:
+            grew = ticks > self._ticks
+        else:
+            grew = False
+        if ticks is not None:
+            self._ticks = ticks
+        return grew
+
+    def poll(self) -> str | None:
+        """Return a kill reason, or ``None`` while the run is healthy."""
+        now = self._clock()
+        if (
+            self.config.hard_seconds > 0
+            and now - self._started >= self.config.hard_seconds
+        ):
+            return (
+                "hard cap: still running after "
+                f"{format_seconds(self.config.hard_seconds)}"
+            )
+        if now < self._next_sample:
+            return None
+        self._next_sample = now + self._poll_seconds
+        output_grew = self._sample_output(now)
+        cpu_grew = self._sample_cpu()
+        if cpu_grew or output_grew:
+            self._last_activity = now
+        if (
+            self.config.idle_seconds > 0
+            and self._ticks is not None
+            and now - self._last_activity >= self.config.idle_seconds
+        ):
+            return (
+                "idle: no CPU and no output for "
+                f"{format_seconds(self.config.idle_seconds)}"
+            )
+        # New output or a new test line both count as health, so STUCK needs
+        # the progress line and the output stream to be quiet while CPU burns.
+        if (
+            self.config.stuck_seconds > 0
+            and self.last_test is not None
+            and self._last_progress is not None
+            and now - self._last_progress >= self.config.stuck_seconds
+            and now - self._last_output >= self.config.stuck_seconds
+            and cpu_grew
+        ):
+            return (
+                f"stuck in {self.last_test} for "
+                f"{format_seconds(self.config.stuck_seconds)}"
+            )
+        return None
+
+    def finish(self) -> None:
+        """One last output scan so the final progress line is recorded."""
+        self._sample_output(self._clock())
+
+
 # ----------------------------------------------------------- process-group runs
 def _signal_group(proc: subprocess.Popen, sig: int) -> None:
     if proc.poll() is not None:
@@ -250,16 +526,23 @@ def run_in_group(
     min_avail_mb: int,
     stdout_path: Path,
     stderr_path: Path,
+    liveness: LivenessConfig | None = None,
 ) -> dict:
     """Run *cmd* in its own session, streaming stdout/stderr to files.
 
     The whole process group is killed on timeout or when ``MemAvailable``
     falls below *min_avail_mb*.  Full output is never held in memory.
+
+    With *liveness* set (Hydro runs only), an in-loop poller additionally kills
+    a run that stops making CPU/output progress or stops advancing unittest
+    progress lines; ``--timeout`` remains the absolute hard cap.
     """
     started = time.perf_counter()
     result = {
         "exit": None,
         "timed_out": False,
+        "timeout_reason": None,
+        "last_test": None,
         "mem_killed": False,
         "mem_avail_mb": None,
         "skipped": False,
@@ -310,7 +593,15 @@ def run_in_group(
 
         with _ACTIVE_LOCK:
             _ACTIVE.add(proc)
-        deadline = started + timeout
+        monitor = None
+        if liveness is not None:
+            monitor = LivenessMonitor(
+                root_pid=proc.pid,
+                stdout_path=stdout_path,
+                stderr_path=stderr_path,
+                config=liveness,
+            )
+        deadline = time.monotonic() + timeout
         try:
             while True:
                 if proc.poll() is not None:
@@ -326,7 +617,19 @@ def run_in_group(
                     kill_group(proc, grace=min(1.0, KILL_AFTER))
                     break
                 now = time.monotonic()
-                if now >= deadline:
+                if monitor is not None:
+                    reason = monitor.poll()
+                    if reason is not None:
+                        # The process can exit between the check above and the
+                        # sample; only a still-running group is a timeout.
+                        if proc.poll() is not None:
+                            break
+                        result["timed_out"] = True
+                        result["timeout_reason"] = reason
+                        result["last_test"] = monitor.last_test
+                        kill_group(proc)
+                        break
+                elif now >= deadline:
                     result["timed_out"] = True
                     kill_group(proc)
                     break
@@ -337,6 +640,9 @@ def run_in_group(
             except subprocess.TimeoutExpired:
                 log(f"warning: pid {proc.pid} still running after wait")
             result["exit"] = proc.poll()
+            if monitor is not None:
+                monitor.finish()
+                result["last_test"] = monitor.last_test
         finally:
             with _ACTIVE_LOCK:
                 _ACTIVE.discard(proc)
@@ -478,6 +784,11 @@ def describe_failure(
         detail = hydro_run.get("error") or cpython_run.get("error") or "unknown run error"
         return f"harness: {detail}"[: compat.MAX_ERROR_CHARS]
     if status == "timeout":
+        reason = hydro_run.get("timeout_reason")
+        if reason:
+            return f"Hydro timed out after {timeout:g}s — {reason}"[
+                : compat.MAX_ERROR_CHARS
+            ]
         return f"Hydro timed out after {timeout:g}s"
     if status == ZERO_STATUS:
         return "Hydro exited 0 but executed 0 tests"
@@ -569,6 +880,10 @@ def write_log(
                     "exit: {exit} timed_out={timed_out} mem_killed={mem_killed} "
                     "duration_ms={duration_ms}\n".format(**run)
                 )
+                if run.get("timeout_reason"):
+                    handle.write(f"timeout reason: {run['timeout_reason']}\n")
+                if run.get("last_test"):
+                    handle.write(f"last test: {run['last_test']}\n")
                 if run.get("error"):
                     handle.write(f"run error: {run['error']}\n")
                 handle.write("\n### stdout\n")
@@ -654,6 +969,8 @@ def cached_oracle_run(entry: dict, cpython_stderr: Path) -> dict:
     return {
         "exit": entry["exit"],
         "timed_out": False,
+        "timeout_reason": None,
+        "last_test": None,
         "mem_killed": False,
         "mem_avail_mb": None,
         "skipped": False,
@@ -670,6 +987,8 @@ def evaluate_test(
     tea: Path,
     timeout: float,
     min_avail_mb: int,
+    idle_seconds: float,
+    stuck_seconds: float,
     cpython_env: dict[str, str],
     hydro_env: dict[str, str],
     log_path: Path,
@@ -756,6 +1075,8 @@ def evaluate_test(
             hydro_run = {
                 "exit": None,
                 "timed_out": False,
+                "timeout_reason": None,
+                "last_test": None,
                 "mem_killed": False,
                 "mem_avail_mb": None,
                 "skipped": True,
@@ -771,6 +1092,11 @@ def evaluate_test(
                 min_avail_mb=min_avail_mb,
                 stdout_path=hydro_stdout,
                 stderr_path=hydro_stderr,
+                liveness=LivenessConfig(
+                    idle_seconds=idle_seconds,
+                    stuck_seconds=stuck_seconds,
+                    hard_seconds=timeout,
+                ),
             )
         status = classify(cpython_run, hydro_run)
         if status == compat.PASS_STATUS and ran_zero_tests((hydro_stdout, hydro_stderr)):
@@ -807,6 +1133,8 @@ def evaluate_test(
             "status": status,
             "error": error,
             "module": module_from_error(error),
+            "timeout_reason": hydro_run.get("timeout_reason"),
+            "last_test": hydro_run.get("last_test"),
             "cpython": {
                 "exit": cpython_run["exit"],
                 "timed_out": cpython_run["timed_out"],
@@ -823,6 +1151,8 @@ def evaluate_test(
             "python_target": compat.TARGET_PYTHON,
             "source": str(source),
             "timeout": timeout,
+            "idle_seconds": idle_seconds,
+            "stuck_seconds": stuck_seconds,
             "min_avail_mb": min_avail_mb,
             "generated": utc_now(),
         }
@@ -836,6 +1166,8 @@ def failed_record(
     source: Path,
     timeout: float,
     min_avail_mb: int,
+    idle_seconds: float,
+    stuck_seconds: float,
     log_path: Path,
     error: str,
 ) -> dict:
@@ -854,6 +1186,8 @@ def failed_record(
         "status": ERROR_STATUS,
         "error": f"harness: {error}"[: compat.MAX_ERROR_CHARS],
         "module": "(harness)",
+        "timeout_reason": None,
+        "last_test": None,
         "cpython": {
             "exit": None,
             "timed_out": False,
@@ -870,6 +1204,8 @@ def failed_record(
         "python_target": compat.TARGET_PYTHON,
         "source": str(source),
         "timeout": timeout,
+        "idle_seconds": idle_seconds,
+        "stuck_seconds": stuck_seconds,
         "min_avail_mb": min_avail_mb,
         "generated": utc_now(),
     }
@@ -944,6 +1280,7 @@ def render_markdown(
     meta: dict,
     summary: dict,
     groups: dict[str, list[dict]],
+    records: list[dict],
 ) -> str:
     cpython = meta["cpython"]
     hydro = meta["hydro"]
@@ -995,6 +1332,22 @@ def render_markdown(
     out.append("")
     out.extend(md_group_table(groups["by_module"], "Module"))
     out.append("")
+    timeouts = sorted(
+        (record for record in records if record.get("status") == "timeout"),
+        key=lambda record: record["name"],
+    )
+    if timeouts:
+        out.append("## Timeout details")
+        out.append("")
+        out.append("| Test | Reason | Last test |")
+        out.append("| --- | --- | --- |")
+        for record in timeouts:
+            out.append(
+                f"| `{record['name']}` | "
+                f"{compat.md_cell(record.get('timeout_reason') or 'hard cap / unknown', 160)} | "
+                f"{compat.md_cell(record.get('last_test') or '-', 160)} |"
+            )
+        out.append("")
     out.append("## Per-test logs")
     out.append("")
     out.append(
@@ -1081,7 +1434,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--timeout",
         type=float,
         default=DEFAULT_TIMEOUT,
-        help=f"per-interpreter timeout in seconds, then SIGTERM/SIGKILL (default {DEFAULT_TIMEOUT:g})",
+        help=f"hard per-interpreter cap in seconds, then SIGTERM/SIGKILL (default {DEFAULT_TIMEOUT:g})",
+    )
+    ap.add_argument(
+        "--idle-seconds",
+        type=float,
+        default=DEFAULT_IDLE_SECONDS,
+        help="kill a Hydro run with no CPU progress and no new output for this "
+        f"many seconds (default {DEFAULT_IDLE_SECONDS:g}; 0 disables)",
+    )
+    ap.add_argument(
+        "--stuck-seconds",
+        type=float,
+        default=DEFAULT_STUCK_SECONDS,
+        help="kill a Hydro run whose unittest progress line has not advanced for "
+        f"this many seconds while CPU burns (default {DEFAULT_STUCK_SECONDS:g}; 0 disables)",
     )
     ap.add_argument(
         "--min-avail-mb",
@@ -1117,6 +1484,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.timeout <= 0:
         log("error: --timeout must be positive")
+        return 1
+    if args.idle_seconds < 0:
+        log("error: --idle-seconds must be non-negative (0 disables)")
+        return 1
+    if args.stuck_seconds < 0:
+        log("error: --stuck-seconds must be non-negative (0 disables)")
         return 1
     if args.limit is not None and args.limit < 0:
         log("error: --limit must be non-negative")
@@ -1241,6 +1614,8 @@ def main(argv: list[str] | None = None) -> int:
                         tea=tea,
                         timeout=args.timeout,
                         min_avail_mb=args.min_avail_mb,
+                        idle_seconds=args.idle_seconds,
+                        stuck_seconds=args.stuck_seconds,
                         cpython_env=cpython_env,
                         hydro_env=hydro_env,
                         log_path=log_dir / f"{path.stem}.log",
@@ -1259,6 +1634,8 @@ def main(argv: list[str] | None = None) -> int:
                         source=source,
                         timeout=args.timeout,
                         min_avail_mb=args.min_avail_mb,
+                        idle_seconds=args.idle_seconds,
+                        stuck_seconds=args.stuck_seconds,
                         log_path=log_dir / f"{path.stem}.log",
                         error=str(exc),
                     )
@@ -1308,6 +1685,8 @@ def main(argv: list[str] | None = None) -> int:
         "md_path": str(md_path),
         "options": {
             "timeout": args.timeout,
+            "idle_seconds": args.idle_seconds,
+            "stuck_seconds": args.stuck_seconds,
             "min_avail_mb": args.min_avail_mb,
             "workers": args.workers,
             "limit": args.limit,
@@ -1327,7 +1706,10 @@ def main(argv: list[str] | None = None) -> int:
         json_path,
         json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
     )
-    compat.write_text(md_path, render_markdown(meta=meta, summary=summary, groups=groups))
+    compat.write_text(
+        md_path,
+        render_markdown(meta=meta, summary=summary, groups=groups, records=records),
+    )
 
     log(
         f"triage: {summary['completed']}/{summary['selected']} recorded "
