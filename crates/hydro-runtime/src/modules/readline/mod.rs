@@ -77,6 +77,16 @@ mod unix {
     /// `char **flex_complete(const char *, int, int)`.
     type AttemptedCompletionFn =
         unsafe extern "C" fn(*const c_char, c_int, c_int) -> *mut *mut c_char;
+    /// `HIST_ENTRY *replace_history_entry(int, const char *, histdata_t)`.
+    type ReplaceHistoryFn =
+        unsafe extern "C" fn(c_int, *const c_char, *mut c_void) -> *mut HistEntry;
+    /// `HIST_ENTRY *remove_history(int)`.
+    type RemoveHistoryFn = unsafe extern "C" fn(c_int) -> *mut HistEntry;
+    /// `int append_history(int, const char *)`.
+    type AppendHistoryFn = unsafe extern "C" fn(c_int, *const c_char) -> c_int;
+    /// `void (*rl_completion_display_matches_hook)(char **, int, char *, int)`.
+    type DisplayMatchesFn =
+        unsafe extern "C" fn(*mut *mut c_char, c_int, *mut c_char, c_int);
 
     /// GNU readline's `HISTORY_STATE` layout (readline 6 and later).
     #[repr(C)]
@@ -125,6 +135,15 @@ mod unix {
         attempted_completion_over: *mut c_int,
         /// Address of `rl_startup_hook` (`int (*)(void)`).
         startup_hook: *mut c_void,
+        /// Address of `rl_completion_display_matches_hook`
+        /// (`void (*)(char **, int, char *, int)`).
+        display_matches_hook: *mut c_void,
+        /// `HIST_ENTRY *replace_history_entry(int, const char *, histdata_t)`.
+        replace_history_entry: ReplaceHistoryFn,
+        /// `HIST_ENTRY *remove_history(int)`.
+        remove_history: RemoveHistoryFn,
+        /// `int append_history(int, const char *)`.
+        append_history: AppendHistoryFn,
         /// Address of `const char *rl_completer_word_break_characters`.
         word_break: *mut *mut c_char,
         /// The `rl_readline_name` value; kept alive for the program lifetime.
@@ -171,12 +190,23 @@ mod unix {
         root: usize,
     }
 
+    /// The Python hook installed by `set_completion_display_matches_hook`, with
+    /// its persistent root slot. It runs inside libreadline's
+    /// `void (*)(char **, int, char *, int)` callback.
+    struct DisplayHook {
+        value: i64,
+        root: usize,
+    }
+
     thread_local! {
         /// The thread's completer hook. Readline is driven by one thread, so a
         /// thread-local keeps a handle from one thread's heap out of another's.
         static COMPLETER: RefCell<Option<CompleterHook>> = const { RefCell::new(None) };
         /// The thread's startup hook (see [`set_startup_hook_call`]).
         static STARTUP_HOOK: RefCell<Option<StartupHook>> = const { RefCell::new(None) };
+        /// The thread's match-display hook (see
+        /// [`set_completion_display_matches_hook_call`]).
+        static DISPLAY_HOOK: RefCell<Option<DisplayHook>> = const { RefCell::new(None) };
         /// `(begidx, endidx)` captured by the last completion attempt.
         static INDICES: Cell<(i64, i64)> = const { Cell::new((0, 0)) };
     }
@@ -235,6 +265,11 @@ mod unix {
         let attempted_completion = data_symbol(handle, b"rl_attempted_completion_function\0");
         let attempted_completion_over = data_symbol(handle, b"rl_attempted_completion_over\0");
         let startup_hook = data_symbol(handle, b"rl_startup_hook\0");
+        let display_matches_hook = data_symbol(handle, b"rl_completion_display_matches_hook\0");
+        let replace_history_entry =
+            function::<ReplaceHistoryFn>(handle, b"replace_history_entry\0");
+        let remove_history = function::<RemoveHistoryFn>(handle, b"remove_history\0");
+        let append_history = function::<AppendHistoryFn>(handle, b"append_history\0");
         let word_break = data_symbol(handle, b"rl_completer_word_break_characters\0");
         let readline_name_slot = data_symbol(handle, b"rl_readline_name\0");
 
@@ -265,6 +300,10 @@ mod unix {
         let attempted_completion = required!(attempted_completion);
         let attempted_completion_over = required!(attempted_completion_over);
         let startup_hook = required!(startup_hook);
+        let display_matches_hook = required!(display_matches_hook);
+        let replace_history_entry = required!(replace_history_entry);
+        let remove_history = required!(remove_history);
+        let append_history = required!(append_history);
         let word_break = required!(word_break);
         let readline_name_slot = required!(readline_name_slot);
 
@@ -307,6 +346,10 @@ mod unix {
             attempted_completion,
             attempted_completion_over: attempted_completion_over as *mut c_int,
             startup_hook,
+            display_matches_hook,
+            replace_history_entry,
+            remove_history,
+            append_history,
             word_break: word_break as *mut *mut c_char,
             _name: name,
         })
@@ -477,6 +520,41 @@ mod unix {
         }
         let _ = result;
         0
+    }
+
+    /// The match-display callback: calls the Python hook with
+    /// `(substitution, matches, longest_match_length)`.
+    ///
+    /// libreadline calls this instead of printing the match list itself when
+    /// `rl_completion_display_matches_hook` is set. The callback cannot carry a
+    /// Python exception back, so a failing hook is reported like an uncaught
+    /// exception and the session continues (CPython's callback does the same).
+    unsafe extern "C" fn on_display_matches(
+        matches: *mut *mut c_char,
+        count: c_int,
+        substitution: *mut c_char,
+        longest_match_length: c_int,
+    ) {
+        let hook = DISPLAY_HOOK.with(|slot| slot.borrow().as_ref().map(|hook| hook.value));
+        let Some(hook) = hook else {
+            return;
+        };
+        let substitution = value::str_alloc(borrow_c_string(substitution));
+        let list = value::list_new(Vec::new());
+        let roots = heap::root_values(&[substitution, list]);
+        for index in 0..count.max(0) as usize {
+            let item = value::str_alloc(borrow_c_string(*matches.add(index)));
+            let item_roots = heap::root_values(std::slice::from_ref(&item));
+            crate::container::list_append(list, item);
+            heap::release_roots(item_roots);
+        }
+        let longest = encode_int(i64::from(longest_match_length));
+        let mut argv = [substitution, list, longest];
+        let _ = builtins::call(hook, 3, argv.as_mut_ptr());
+        if exc::pending() {
+            let _ = exc::uncaught();
+        }
+        heap::release_roots(roots);
     }
 
     /// The attempted-completion callback: records the completion scope and
@@ -982,6 +1060,201 @@ mod unix {
         NONE
     }
 
+    /// `set_completion_display_matches_hook(function=None)`: installs the hook
+    /// libreadline calls instead of printing a match list itself.
+    ///
+    /// CPython stores the callable and installs its own trampoline in the
+    /// `rl_completion_display_matches_hook` global; `None` clears the pointer
+    /// and drops the stored callable. The hook is called with
+    /// `(substitution, matches, longest_match_length)`.
+    fn set_completion_display_matches_hook_call(args: &[i64]) -> i64 {
+        if args.len() > 1 {
+            return bad_arity(
+                "set_completion_display_matches_hook",
+                "at most 1 argument",
+                args.len(),
+            );
+        }
+        let Some(library) = load() else {
+            return unavailable();
+        };
+        let hook = args.first().copied().unwrap_or(NONE);
+        if hook == NONE {
+            DISPLAY_HOOK.with(|slot| {
+                if let Some(previous) = slot.borrow_mut().take() {
+                    heap::release_persistent_root(previous.root, previous.value);
+                }
+            });
+            unsafe {
+                *(library.display_matches_hook as *mut Option<DisplayMatchesFn>) = None;
+            }
+            return NONE;
+        }
+        if builtins::callable(hook) != value::TRUE {
+            return exc::raise_with_message(TYPE_ERROR, "argument must be callable");
+        }
+        let root = heap::add_persistent_root(hook);
+        DISPLAY_HOOK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(previous) = slot.replace(DisplayHook { value: hook, root }) {
+                heap::release_persistent_root(previous.root, previous.value);
+            }
+        });
+        unsafe {
+            *(library.display_matches_hook as *mut Option<DisplayMatchesFn>) =
+                Some(on_display_matches);
+        }
+        NONE
+    }
+
+    /// `replace_history_item(pos, line)`: replaces the zero-based history item.
+    fn replace_history_item_call(args: &[i64]) -> i64 {
+        if args.len() != 2 {
+            return bad_arity("replace_history_item", "exactly 2 arguments", args.len());
+        }
+        let Some(library) = load() else {
+            return unavailable();
+        };
+        let Some(position) = value::as_integer(args[0]) else {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "replace_history_item() argument 1 must be int, not '{}'",
+                    value::type_name(args[0])
+                ),
+            );
+        };
+        if position < 0 {
+            return exc::raise_with_message(VALUE_ERROR, "History index cannot be negative");
+        }
+        let Ok(position) = i32::try_from(position) else {
+            return exc::raise_with_message(
+                OVERFLOW_ERROR,
+                "replace_history_item() argument is out of range for a C int",
+            );
+        };
+        let line = match text_argument(args[1], "replace_history_item") {
+            Ok(line) => line,
+            Err(error) => return error,
+        };
+        // SAFETY: the position is a valid C int and `line` is a NUL-terminated
+        // string that outlives the call; the returned entry is owned by the
+        // history list and is only read for its old line pointer.
+        let replaced = unsafe {
+            (library.replace_history_entry)(position, line.as_ptr(), std::ptr::null_mut())
+        };
+        if replaced.is_null() {
+            return exc::raise_with_message(
+                VALUE_ERROR,
+                &format!("No history item at position {position}"),
+            );
+        }
+        // SAFETY: `replaced` is the entry the library just handed back; it was
+        // detached from the history list, so this call owns the entry, its line
+        // and its timestamp. CPython frees the same three objects.
+        unsafe {
+            libc::free((*replaced).line as *mut c_void);
+            libc::free((*replaced)._timestamp as *mut c_void);
+            libc::free(replaced as *mut c_void);
+        }
+        NONE
+    }
+
+    /// `remove_history_item(pos)`: removes the zero-based history item.
+    fn remove_history_item_call(args: &[i64]) -> i64 {
+        if args.len() != 1 {
+            return bad_arity("remove_history_item", "exactly 1 argument", args.len());
+        }
+        let Some(library) = load() else {
+            return unavailable();
+        };
+        let Some(position) = value::as_integer(args[0]) else {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "remove_history_item() argument 1 must be int, not '{}'",
+                    value::type_name(args[0])
+                ),
+            );
+        };
+        if position < 0 {
+            return exc::raise_with_message(VALUE_ERROR, "History index cannot be negative");
+        }
+        let Ok(position) = i32::try_from(position) else {
+            return exc::raise_with_message(
+                OVERFLOW_ERROR,
+                "remove_history_item() argument is out of range for a C int",
+            );
+        };
+        // SAFETY: `position` is a valid C int; the returned entry is detached
+        // from the history list and owned by this call.
+        let removed = unsafe { (library.remove_history)(position) };
+        if removed.is_null() {
+            return exc::raise_with_message(
+                VALUE_ERROR,
+                &format!("No history item at position {position}"),
+            );
+        }
+        // SAFETY: `removed` was detached from the list by the library, so this
+        // call owns the entry, its line and its timestamp.
+        unsafe {
+            libc::free((*removed).line as *mut c_void);
+            libc::free((*removed)._timestamp as *mut c_void);
+            libc::free(removed as *mut c_void);
+        }
+        NONE
+    }
+
+    /// `append_history_file(nelements, filename=None)`: appends the last
+    /// `nelements` history entries to `filename` (default `~/.history`).
+    fn append_history_file_call(args: &[i64]) -> i64 {
+        if args.is_empty() || args.len() > 2 {
+            return bad_arity(
+                "append_history_file",
+                "1 or 2 arguments",
+                args.len(),
+            );
+        }
+        let Some(library) = load() else {
+            return unavailable();
+        };
+        let Some(count) = value::as_integer(args[0]) else {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "append_history_file() argument 1 must be int, not '{}'",
+                    value::type_name(args[0])
+                ),
+            );
+        };
+        if count < 0 {
+            return exc::raise_with_message(VALUE_ERROR, "nelements must be non-negative");
+        }
+        let Ok(count) = i32::try_from(count) else {
+            return exc::raise_with_message(
+                OVERFLOW_ERROR,
+                "append_history_file() argument is out of range for a C int",
+            );
+        };
+        let filename = match filename_argument(args.get(1).copied().unwrap_or(NONE), "append_history_file") {
+            Ok(filename) => filename,
+            Err(error) => return error,
+        };
+        let pointer = filename
+            .as_ref()
+            .map_or(std::ptr::null(), |name| name.as_ptr());
+        // SAFETY: `filename` is NULL or a NUL-terminated path that outlives the
+        // call, which is readline's documented contract for `append_history`.
+        let error = unsafe { (library.append_history)(count, pointer) };
+        if error != 0 {
+            return os_error(
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                filename.as_ref(),
+            );
+        }
+        NONE
+    }
+
     /// Dispatches a native `readline` function.
     pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         if function == "redisplay" {
@@ -995,6 +1268,10 @@ mod unix {
             "add_history" => add_history_call(args),
             "get_history_item" => get_history_item_call(args),
             "set_startup_hook" => set_startup_hook_call(args),
+            "set_completion_display_matches_hook" => set_completion_display_matches_hook_call(args),
+            "replace_history_item" => replace_history_item_call(args),
+            "remove_history_item" => remove_history_item_call(args),
+            "append_history_file" => append_history_file_call(args),
             "clear_history" => clear_history_call(args),
             "get_line_buffer" => get_line_buffer_call(args),
             "insert_text" => insert_text_call(args),
@@ -1207,6 +1484,114 @@ mod unix {
             call("set_history_length", &[int(i64::from(i32::MAX) + 1)]);
             assert_eq!(exc::pending_tag(), OVERFLOW_ERROR as i64);
             exc::clear();
+        }
+
+        #[test]
+        fn history_edits_replace_remove_and_append() {
+            exc::init();
+            if !available() {
+                return;
+            }
+            let _guard = lock();
+            call("clear_history", &[]);
+            with_roots(&[text("first line")], "add_history");
+            with_roots(&[text("second line")], "add_history");
+
+            // `replace_history_item` is zero-based; `get_history_item` is not.
+            with_roots(&[int(0), text("replaced line")], "replace_history_item");
+            assert!(!exc::pending(), "replace_history_item failed");
+            assert_eq!(
+                value::as_str(call("get_history_item", &[int(1)])),
+                Some("replaced line")
+            );
+            assert_eq!(
+                value::as_str(call("get_history_item", &[int(2)])),
+                Some("second line")
+            );
+            with_roots(&[int(99), text("x")], "replace_history_item");
+            assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+            exc::clear();
+            call("remove_history_item", &[int(-1)]);
+            assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+            exc::clear();
+
+            call("remove_history_item", &[int(0)]);
+            assert!(!exc::pending(), "remove_history_item failed");
+            assert_eq!(number(call("get_current_history_length", &[])), 1);
+            assert_eq!(
+                value::as_str(call("get_history_item", &[int(1)])),
+                Some("second line")
+            );
+            call("remove_history_item", &[int(99)]);
+            assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+            exc::clear();
+
+            // `append_history_file` appends the last `nelements` entries.
+            let path = temp_path("append");
+            let path_text = path.to_string_lossy().into_owned();
+            call("clear_history", &[]);
+            with_roots(&[text("one")], "add_history");
+            with_roots(&[text("two")], "add_history");
+            with_roots(&[text(&path_text)], "write_history_file");
+            assert!(!exc::pending(), "write_history_file failed");
+            with_roots(&[text("three")], "add_history");
+            with_roots(&[int(1), text(&path_text)], "append_history_file");
+            assert!(!exc::pending(), "append_history_file failed");
+            let written = std::fs::read_to_string(&path).expect("history file");
+            assert!(written.contains("three"), "{written}");
+            call("append_history_file", &[int(-1), text(&path_text)]);
+            assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+            exc::clear();
+            let _ = std::fs::remove_file(&path);
+        }
+
+        #[test]
+        fn display_matches_hook_stores_the_trampoline() {
+            exc::init();
+            if !available() {
+                return;
+            }
+            let _guard = lock();
+            // `print` has the three-argument shape readline calls the hook with.
+            let hook = value::builtin_function_new(hydro_ir::Builtin::Print);
+            let roots = heap::root_values(&[hook]);
+            call("set_completion_display_matches_hook", &[hook]);
+            assert!(!exc::pending());
+            // SAFETY: the library is loaded (checked above) and the slot is the
+            // hook pointer readline owns.
+            unsafe {
+                assert!(
+                    (*(load().expect("library").display_matches_hook
+                        as *mut Option<DisplayMatchesFn>))
+                        .is_some(),
+                    "the trampoline must be installed"
+                );
+            }
+            // The trampoline builds `(substitution, matches, longest)` and calls
+            // the stored hook; `print` accepts that argument list.
+            let mut matches = [
+                c"alpha".as_ptr() as *mut c_char,
+                c"beta".as_ptr() as *mut c_char,
+            ];
+            unsafe {
+                on_display_matches(matches.as_mut_ptr(), 2, c"a".as_ptr() as *mut c_char, 4)
+            };
+            assert!(!exc::pending(), "the display hook must not fail");
+
+            call("set_completion_display_matches_hook", &[NONE]);
+            assert!(!exc::pending());
+            unsafe {
+                assert!(
+                    (*(load().expect("library").display_matches_hook
+                        as *mut Option<DisplayMatchesFn>))
+                        .is_none(),
+                    "clearing the hook must clear the pointer"
+                );
+            }
+            call("set_completion_display_matches_hook", &[int(5)]);
+            assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+            exc::clear();
+            heap::release_roots(roots);
         }
 
         #[test]

@@ -24,6 +24,16 @@ use unic_ucd_ident::{is_xid_continue, is_xid_start};
 // unicode_name2 does not expose `MAX_NAME_LENGTH`, so we replicate that constant here, fix #3798
 const MAX_UNICODE_NAME: usize = 88;
 
+// Maximum depth of replacement fields nested through format specs, mirroring
+// CPython's `MAX_EXPR_NESTING` (`Parser/lexer/state.h`).
+//
+// CPython increments a counter for every `{` that opens a replacement-field
+// expression and reports "expressions nested too deeply" once it reaches three.
+// Fields can only nest inside a format spec, so the outermost field is depth 0
+// and depth 2 is the last legal one: `f'{a:{b:{c}}}'` parses, while
+// `f'{a:{b:{c:{d}}}}'` is rejected.
+const MAX_NESTED_FIELDS: u8 = 3;
+
 /// Whitespace the f-string tokenizer skips between the tokens of a
 /// replacement field. Mirrors the characters CPython's source tokenizer
 /// treats as whitespace.
@@ -489,7 +499,7 @@ impl<'a> StringParser<'a> {
         // CPython allows the outer replacement field plus two nested fields in
         // a format spec (`f"{value:{width:{0}}}"`); the fourth level is
         // rejected (Parser/lexer/state.h: MAX_EXPR_NESTING == 3).
-        if nested >= 3 {
+        if nested >= MAX_NESTED_FIELDS {
             return Err(FStringError::new(ExpressionNestedTooDeeply, self.get_pos()).into());
         }
 
@@ -1010,7 +1020,7 @@ impl<'a> StringParser<'a> {
     fn parse_fstring(&mut self, nested: u8) -> Result<Vec<Expr>, LexicalError> {
         use FStringErrorType::*;
 
-        if nested >= 3 {
+        if nested >= MAX_NESTED_FIELDS {
             return Err(FStringError::new(ExpressionNestedTooDeeply, self.get_pos()).into());
         }
 
@@ -1670,6 +1680,13 @@ mod tests {
         assert_eq!(parse_fstring_error("{5!3}"), InvalidConversionFlag);
         assert_eq!(parse_fstring_error("{5!s x}"), ExpectedColonOrRbrace);
 
+        // CPython permits replacement fields nested two deep through format
+        // specs (`MAX_EXPR_NESTING`); only a third nesting level is an error.
+        assert!(parse_fstring("{a:{a:{b}}}").is_ok());
+        assert_eq!(
+            parse_fstring_error("{a:{a:{b:{c}}}}"),
+            ExpressionNestedTooDeeply
+        );
         assert_eq!(
             parse_fstring_error("{a:{a:{a:{b}}}}"),
             ExpressionNestedTooDeeply

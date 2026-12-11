@@ -64,12 +64,15 @@ pub static PLATFORM: ModuleSpec = ModuleSpec {
             Type::Tuple,
             &["release", "vendor", "vminfo", "osinfo"],
         ),
+        // `libc_ver(executable=None, lib='', version='', chunksize=16384)`:
+        // CPython 3.14 reads the executable in `chunksize` windows, so the
+        // window size is part of the documented keyword surface.
         kw(
             "libc_ver",
             0,
-            3,
+            4,
             Type::Tuple,
-            &["executable", "lib", "version"],
+            &["executable", "lib", "version", "chunksize"],
         ),
         f("freedesktop_os_release", 0, 0, Type::Any),
         f("system_alias", 3, 3, Type::Tuple),

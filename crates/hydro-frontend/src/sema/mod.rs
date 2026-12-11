@@ -2524,6 +2524,11 @@ impl<'a> Checker<'a> {
                         self.check_unpack_target(target, f);
                     }
                 }
+                // Only comprehensions the lowerer unrolls into statements (a
+                // generator expression or an asynchronous comprehension)
+                // produce a general target; their clauses never reach the IR,
+                // and the store is one of the synthesized frame's statements.
+                HCompTarget::Store { .. } => {}
             }
             for condition in &clause.conditions {
                 self.check_expr(condition, f);
@@ -6123,6 +6128,10 @@ fn emit_comp_clauses(clauses: &[HCompClause], inf: &mut Infer) -> Vec<CompClause
                             .map(|target| emit_unpack_target(target, inf))
                             .collect(),
                     ),
+                    // Like an asynchronous clause, a general target only comes
+                    // from a comprehension the lowerer already unrolled into
+                    // statements; the IR comprehension node never carries one.
+                    HCompTarget::Store { item, .. } => CompTarget::Name(*item),
                 },
                 iterable: emit_expr(&clause.iterable, inf),
                 conditions: clause

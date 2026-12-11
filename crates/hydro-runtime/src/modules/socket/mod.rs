@@ -6629,6 +6629,55 @@ extern "C" fn ssl_object_init_entry(_argv: *const i64) -> i64 {
     type_error("cannot create 'SSLObject' instances")
 }
 
+/// A `_ssl` type only the TLS library creates (`Certificate`, `SSLSession`).
+///
+/// The class value exists so reflection and `isinstance` checks can name it;
+/// constructing it — through the class or through `__new__` — raises the
+/// `TypeError` CPython raises for a type with
+/// `Py_TPFLAGS_DISALLOW_INSTANTIATION`. Hydro's TLS layer does not hand out
+/// these objects, so there is no other method surface to mirror.
+fn ssl_sealed_class(name: &str, init_entry: usize, new_entry: usize) -> i64 {
+    let key = format!("ssl.{name}.class");
+    if let Some(class) = globals::registry_get(&key) {
+        return class;
+    }
+    let init = value::native_function_new("ssl", "sealed__init__", 1);
+    value::function_set_signature(init, vec![sio_required("self")]);
+    value::function_set_full_entry(init, init_entry as *const () as usize);
+    let new = value::native_function_new("ssl", "sealed__new__", 1);
+    value::function_set_signature(new, vec![sio_required("cls")]);
+    value::function_set_full_entry(new, new_entry as *const () as usize);
+    let methods = vec![
+        ("__init__".to_string(), init, MethodKind::Normal),
+        ("__new__".to_string(), new, MethodKind::Staticmethod),
+    ];
+    let root = heap::root_values(&[init, new]);
+    let class = value::class_new_full(name.to_string(), NONE, methods, Vec::new());
+    heap::release_roots(root);
+    let root = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(&key, class);
+    heap::release_roots(root);
+    class
+}
+
+/// `_ssl.Certificate()` / `Certificate.__new__()`: CPython forbids both.
+extern "C" fn ssl_certificate_init_entry(_argv: *const i64) -> i64 {
+    type_error("cannot create 'ssl.Certificate' instances")
+}
+
+extern "C" fn ssl_certificate_new_entry(_argv: *const i64) -> i64 {
+    type_error("cannot create 'ssl.Certificate' instances")
+}
+
+/// `_ssl.SSLSession()` / `SSLSession.__new__()`: CPython forbids both.
+extern "C" fn ssl_session_init_entry(_argv: *const i64) -> i64 {
+    type_error("cannot create 'ssl.SSLSession' instances")
+}
+
+extern "C" fn ssl_session_new_entry(_argv: *const i64) -> i64 {
+    type_error("cannot create 'ssl.SSLSession' instances")
+}
+
 /// `SSLContext.wrap_bio(...)`: report the runtime's documented limitation.
 extern "C" fn wrap_bio_entry(_argv: *const i64) -> i64 {
     ssl_error("wrap_bio() is not supported: this runtime implements TLS on connected sockets")
@@ -6737,6 +6786,27 @@ pub(crate) fn ssl_constant(name: &str) -> i64 {
         "_TLSMessageType" => ssl_message_type_class(),
         "_TLSAlertType" => ssl_alert_type_class(),
         "_PROTOCOL_NAMES" => ssl_protocol_names(),
+        // The `TLSVersion` numbers `ssl.py` builds its IntEnum from.
+        "PROTO_MINIMUM_SUPPORTED" => encode_int(-2),
+        "PROTO_SSLv3" => encode_int(0x300),
+        "PROTO_TLSv1" => encode_int(0x301),
+        "PROTO_TLSv1_1" => encode_int(0x302),
+        "PROTO_TLSv1_2" => encode_int(0x303),
+        "PROTO_TLSv1_3" => encode_int(0x304),
+        "PROTO_MAXIMUM_SUPPORTED" => encode_int(-1),
+        // `Certificate.public_bytes` encodings.
+        "ENCODING_PEM" => encode_int(1),
+        "ENCODING_DER" => encode_int(2),
+        "Certificate" => ssl_sealed_class(
+            "Certificate",
+            ssl_certificate_init_entry as *const () as usize,
+            ssl_certificate_new_entry as *const () as usize,
+        ),
+        "SSLSession" => ssl_sealed_class(
+            "SSLSession",
+            ssl_session_init_entry as *const () as usize,
+            ssl_session_new_entry as *const () as usize,
+        ),
         "PROTOCOL_SSLv23" => encode_int(PROTOCOL_TLS),
         "PROTOCOL_TLSv1" => encode_int(3),
         "PROTOCOL_TLSv1_1" => encode_int(4),

@@ -778,7 +778,17 @@ fn cached_class(name: &str) -> i64 {
         "_GenericAlias" => generic_alias_class(),
         "ParamSpecArgs" => paramspec_arg_class("args"),
         "ParamSpecKwargs" => paramspec_arg_class("kwargs"),
-        _ => value::class_new(name.to_string(), NONE, Vec::new()),
+        _ => {
+            // Like every class defined by `typing`, report the owning module.
+            // `doctest` and `inspect` read `__module__` from each class in a
+            // module's namespace.
+            let class = value::class_new(name.to_string(), NONE, Vec::new());
+            let module = value::str_alloc("typing".to_string());
+            let roots = heap::root_values(&[class, module]);
+            value::class_set_attr(class, "__module__".to_string(), module);
+            heap::release_roots(roots);
+            class
+        }
     };
     crate::core::globals::registry_set(&key, class);
     class

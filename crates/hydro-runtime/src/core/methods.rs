@@ -5867,6 +5867,17 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 if value::is_cached_type_class(obj) {
                     return value::str_alloc("builtins".to_string());
                 }
+                // `complex`, `slice` and `frozendict` are cached builtin
+                // classes built by the `builtins` dispatcher rather than the
+                // native-class cache, so they are not `is_cached_type_class`.
+                // They still belong to `builtins`, like every type defined by
+                // the interpreter.
+                if matches!(
+                    value::class_display_name(obj),
+                    Some("complex" | "slice" | "frozendict")
+                ) {
+                    return value::str_alloc("builtins".to_string());
+                }
                 // Native classes the `builtins` module registers under
                 // `builtins.<name>` (`complex`, `slice`) are CPython builtin
                 // types and report their module the same way.

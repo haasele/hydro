@@ -11,5 +11,10 @@ pub static _SHA2: ModuleSpec = ModuleSpec {
         kw("sha384", 0, 1, Type::Any, &["data"]),
         kw("sha512", 0, 1, Type::Any, &["data"]),
     ],
-    constants: &[],
+    constants: &[
+        // `_GIL_MINSIZE`: CPython's `HASHLIB_GIL_MINSIZE`, the input length at
+        // which the accelerator stops holding the interpreter lock while it
+        // hashes. `test_hmac` sizes its "large update" case from it.
+        c("_GIL_MINSIZE", Type::Int),
+    ],
 };

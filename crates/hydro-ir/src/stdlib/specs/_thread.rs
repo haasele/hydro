@@ -14,6 +14,9 @@ pub static THREAD: ModuleSpec = ModuleSpec {
         // `_count()`: the number of live threads (`test.support.threading_helper`
         // polls it while waiting for workers to exit).
         f("_count", 0, 0, Type::Int),
+        // `stack_size([size])`: the stack size of threads created afterwards.
+        // Positional-only, and shared with `threading.stack_size`.
+        f("stack_size", 0, 1, Type::Int),
     ],
     constants: &[
         // `_thread._local`: the per-thread attribute storage type behind
@@ -22,5 +25,8 @@ pub static THREAD: ModuleSpec = ModuleSpec {
         // `_thread.TIMEOUT_MAX`: the largest accepted lock timeout, in
         // seconds.
         c("TIMEOUT_MAX", Type::Float),
+        // `_thread.error`: the alias of `RuntimeError` CPython publishes for
+        // callers written against the old module.
+        c("error", Type::Any),
     ],
 };

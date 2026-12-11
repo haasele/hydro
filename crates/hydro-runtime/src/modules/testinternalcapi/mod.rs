@@ -2078,6 +2078,17 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "DecodeLocaleEx" => decode_locale_ex(args),
         "get_co_framesize" => code_framesize(args),
         "get_co_localskinds" => code_localskinds(args),
+        // `test_getpath` reads the getpath source from the pinned tree in this
+        // checkout, so this entry point is only reached when no tree exists.
+        // The runtime compiler does not compile arbitrary modules at runtime,
+        // so report that limitation instead of fabricating a code object.
+        "get_getpath_codeobject" => exc::raise_with_message(
+            NOT_IMPLEMENTED_ERROR,
+            "the getpath source is not compiled into this runtime",
+        ),
+        // Tracemalloc keeps no allocation tracebacks in this runtime, so no
+        // recorded frame list exists for a `(domain, pointer)` pair.
+        "_PyTraceMalloc_GetTraceback" => NONE,
         "new_instruction_sequence" => new_instruction_sequence(),
         "InstructionSequence.addop" => instruction_sequence_addop(args),
         "InstructionSequence.new_label" => instruction_sequence_new_label(args),
@@ -2088,13 +2099,13 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "code_returns_only_none" => code_returns_only_none(args),
         "get_code_var_counts" => get_code_var_counts(args),
         "verify_stateless_code" => verify_stateless_code(args),
-        "compiler_codegen" | "optimize_cfg" | "assemble_code_object" | "get_getpath_codeobject" => {
+        "compiler_codegen" | "optimize_cfg" | "assemble_code_object" => {
             exc::raise_with_message(
                 NOT_IMPLEMENTED_ERROR,
                 "this runtime does not execute CPython bytecode; instruction sequences \
                  cannot be compiled, optimized or assembled into code objects",
             )
-        }
+        },
         "get_hash_seed" => num(0),
         "get_recursion_depth" => num(recursion_depth()),
         "get_recursion_remaining" => {

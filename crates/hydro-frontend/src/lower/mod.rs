@@ -400,6 +400,18 @@ enum HandlerMatcher {
 pub enum HCompTarget {
     Name(LocalId),
     Unpack(Vec<HUnpackTarget>),
+    /// Any other assignment target (`tgt[0]`, `obj.attr`, `tgt[0:1]`, ...) of
+    /// a desugared comprehension: the clause binds the item to `item` and then
+    /// runs `store` — the ordinary `=` statement lowering of the target —
+    /// before its filters, so receivers are re-evaluated per item.
+    ///
+    /// Only comprehensions the lowerer unrolls into statements produce this
+    /// variant: an eager list/set/dict comprehension becomes an IR node whose
+    /// target is restricted to a name or an unpacking.
+    Store {
+        item: LocalId,
+        store: Box<HStmtKind>,
+    },
 }
 
 /// One `for target in iterable if cond ...` clause of a comprehension.
@@ -429,6 +441,12 @@ struct LoopTarget {
     class: Option<String>,
     /// Sequence target, unpacked from the item the loop binds.
     unpack: Option<Vec<HUnpackTarget>>,
+    /// Any other assignment target (`tgt[0]`, `obj.attr`, `tgt[0:1]`, ...):
+    /// the loop binds the item to a hidden local and runs the ordinary `=`
+    /// statement lowering of the target on every iteration, so the target's
+    /// receivers are re-evaluated per item exactly as in CPython. The store is
+    /// built by the loop after it knows the hidden item local.
+    general: bool,
 }
 
 /// Result collection of an asynchronous comprehension.
@@ -2357,7 +2375,8 @@ enum StarBinding {
 /// the statement itself is what materialises the binding.
 #[derive(Clone, Debug)]
 struct OptionalImport {
-    /// Name bound in the enclosing module namespace.
+    /// Name bound in the enclosing module namespace. Empty for a wildcard
+    /// import, which binds no statically known name.
     binding: String,
     /// Dotted module named by the import.
     module: String,
@@ -2366,6 +2385,9 @@ struct OptionalImport {
     member: Option<String>,
     /// Shared object of a compiled extension named by the import, if any.
     path: Option<String>,
+    /// `from <module> import *`: the statement only runs the import at runtime,
+    /// because the module's namespace cannot be enumerated at compile time.
+    star: bool,
 }
 
 /// Lexical scope an import statement is collected from.
@@ -6369,7 +6391,42 @@ impl<'a> Lowerer<'a> {
                 module: module.to_string(),
                 member: member.map(str::to_string),
                 path: path.map(str::to_string),
+                star: false,
             });
+    }
+
+    /// Records `from <module> import *` of a statement inside a `try` body
+    /// whose handlers catch `ImportError`.
+    ///
+    /// The module's namespace cannot be enumerated (nothing was loaded at
+    /// compile time), so no name is bound: the statement itself performs the
+    /// import at runtime and an unavailable module raises `ImportError`, which
+    /// is exactly what CPython's optional-import idiom relies on
+    /// (`try: from _elementtree import *` / `except ImportError: pass`).
+    ///
+    /// Returns `false` when the statement is not such a site, so the caller
+    /// keeps its compile-time diagnostic: a wildcard import outside an
+    /// `ImportError`-guarded `try` must still fail to compile.
+    fn record_optional_star_import(
+        &mut self,
+        statement: usize,
+        module: &str,
+        scope: ImportScope,
+    ) -> bool {
+        if !self.optional_import_site(scope) {
+            return false;
+        }
+        self.optional_imports
+            .entry(statement)
+            .or_default()
+            .push(OptionalImport {
+                binding: String::new(),
+                module: module.to_string(),
+                member: None,
+                path: None,
+                star: true,
+            });
+        true
     }
 
     /// Whether an import collected right now binds at runtime because it sits
@@ -6770,7 +6827,7 @@ impl<'a> Lowerer<'a> {
                         self.pending_self_stars.push(statement);
                     } else if let Some(module) = &base {
                         self.import_user_star(imported, module, nested, statement);
-                    } else {
+                    } else if !self.record_optional_star_import(statement, imported, scope) {
                         self.error_at_code(
                             alias.range,
                             codes::UNSUPPORTED,
@@ -7104,13 +7161,15 @@ impl<'a> Lowerer<'a> {
                 for alias in &s.names {
                     let member = alias.name.as_str();
                     if member == "*" {
-                        self.error_at_code(
-                            alias.range,
-                            codes::UNSUPPORTED,
-                            format!(
-                                "'from {imported} import *' is not supported for a module that is not loaded"
-                            ),
-                        );
+                        if !self.record_optional_star_import(statement, imported, scope) {
+                            self.error_at_code(
+                                alias.range,
+                                codes::UNSUPPORTED,
+                                format!(
+                                    "'from {imported} import *' is not supported for a module that is not loaded"
+                                ),
+                            );
+                        }
                         continue;
                     }
                     let binding = match &alias.asname {
@@ -7136,7 +7195,14 @@ impl<'a> Lowerer<'a> {
                 }
             }
             ExtensionLookup::Incompatible { path, reason } => {
-                self.error_incompatible_extension(s.range, &path, &reason);
+                // An optional wildcard binds no name, so the statement only
+                // runs the import at runtime, where an unloadable extension
+                // raises `ImportError` for the handler to catch.
+                let deferred_star = s.names.iter().all(|alias| alias.name.as_str() == "*")
+                    && self.record_optional_star_import(statement, imported, scope);
+                if !deferred_star {
+                    self.error_incompatible_extension(s.range, &path, &reason);
+                }
             }
             ExtensionLookup::Ambiguous { paths } => {
                 self.error_ambiguous_extension(s.range, &paths);
@@ -7153,13 +7219,15 @@ impl<'a> Lowerer<'a> {
                 for alias in &s.names {
                     let member = alias.name.as_str();
                     if member == "*" {
-                        self.error_at_code(
-                            alias.range,
-                            codes::UNSUPPORTED,
-                            format!(
-                                "'from {imported} import *' is not supported for a module that is not loaded"
-                            ),
-                        );
+                        if !self.record_optional_star_import(statement, imported, scope) {
+                            self.error_at_code(
+                                alias.range,
+                                codes::UNSUPPORTED,
+                                format!(
+                                    "'from {imported} import *' is not supported for a module that is not loaded"
+                                ),
+                            );
+                        }
                         continue;
                     }
                     let binding = match &alias.asname {
@@ -8051,6 +8119,10 @@ impl<'a> Lowerer<'a> {
     /// reproduce that. The name is a real module attribute, so the value is
     /// always published in the runtime global table as well as in the module
     /// local slot when one exists (a handler assignment creates it).
+    ///
+    /// A `from <module> import *` binding has no name to store: the statement
+    /// only runs the runtime import, so an unavailable module raises
+    /// `ImportError` and the handler runs.
     fn lower_optional_import(
         &mut self,
         start: usize,
@@ -8068,6 +8140,17 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             );
+            if binding.star {
+                // Nothing to bind: evaluating the runtime import is the whole
+                // statement, so an absent module raises `ImportError` here and
+                // the handler runs.
+                stores.push(HStmt {
+                    kind: HStmtKind::Expr(value),
+                    line,
+                    col,
+                });
+                continue;
+            }
             let Some(local) = fs.lookup(&binding.binding) else {
                 stores.push(self.session_global_store(&binding.binding, value, line, col));
                 continue;
@@ -13879,23 +13962,52 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             };
+            let (handler_line, handler_col) = self.span(handler.range);
+            let mut global_binding: Option<String> = None;
             let binding = match &handler.name {
-                Some(name) => match fs.lookup(name.as_str()) {
-                    Some(id) => Some(id),
-                    None => {
-                        self.error_name(
-                            handler.range,
-                            name.as_str(),
-                            fs,
-                            format!("unknown handler binding '{}'", name),
-                        );
-                        None
+                Some(name) => {
+                    if fs.is_global(name.as_str()) {
+                        // `global name` + `except* ... as name:`: the runtime
+                        // binds the matched sub-group to a hidden slot and the
+                        // handler publishes it to the global table before its
+                        // body, exactly like `except ... as name`.
+                        self.used_globals.insert(name.to_string());
+                        global_binding = Some(name.to_string());
+                        Some(self.hidden_temp(fs, "$excas", Type::Any).0)
+                    } else {
+                        match fs.lookup(name.as_str()) {
+                            Some(id) => Some(id),
+                            None => {
+                                self.error_name(
+                                    handler.range,
+                                    name.as_str(),
+                                    fs,
+                                    format!("unknown handler binding '{}'", name),
+                                );
+                                None
+                            }
+                        }
                     }
-                },
+                }
                 None => None,
             };
             let binding_cell = binding.is_some_and(|local| fs.is_cell(local));
-            let handler_body = self.lower_block(&handler.body, fs);
+            let mut handler_body = self.lower_block(&handler.body, fs);
+            if let (Some(name), Some(local)) = (&global_binding, binding) {
+                let value = self.local_read_expr(local, Type::Any, handler_line, handler_col);
+                handler_body.insert(
+                    0,
+                    HStmt {
+                        kind: HStmtKind::GlobalSet {
+                            module: self.dunder_name.clone(),
+                            name: name.clone(),
+                            value,
+                        },
+                        line: handler_line,
+                        col: handler_col,
+                    },
+                );
+            }
             handlers.push(HHandler {
                 exc: None,
                 exc_expr: Some(matcher),
@@ -17836,7 +17948,9 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Create the hidden `$forN` local that receives the value bound by a
-    /// `for` statement whose target is a closure cell.
+    /// `for` statement whose target is a closure cell or a general assignment
+    /// target (`tgt[0]`, `obj.attr`, ...), which is then stored through the
+    /// target on every iteration.
     fn for_temp(&mut self, fs: &mut FuncState, range: TextRange) -> (LocalId, HExpr) {
         let name = format!("$for{}", self.for_counter);
         self.for_counter += 1;
@@ -18305,11 +18419,17 @@ impl<'a> Lowerer<'a> {
     /// first filter, after the item binds and before the source filters and
     /// inner clauses, which is exactly CPython's `STORE_ATTR`/`STORE_SUBSCR`
     /// position.
+    ///
+    /// `desugared` marks a comprehension the lowerer unrolls into statements (a
+    /// generator expression or an asynchronous comprehension). Only those may
+    /// carry a general assignment target: an eager list/set/dict comprehension
+    /// is emitted as an IR node whose target is a name or an unpacking.
     fn lower_comp_target(
         &mut self,
         target: &ast::Expr,
         fs: &mut FuncState,
         saved: &mut Vec<(String, Option<LocalId>)>,
+        desugared: bool,
     ) -> (HCompTarget, Option<HExpr>) {
         match target {
             ast::Expr::Name(n) => (
@@ -18327,10 +18447,14 @@ impl<'a> Lowerer<'a> {
             }
             // `for obj.attr in ...` / `for obj[key] in ...`: CPython evaluates
             // the receiver (and index) on every iteration and stores the item
-            // through it. The item binds a synthetic local and a filter
-            // expression replays the store before the source filters run. The
-            // receiver expressions are lowered here, so the frame's capture
-            // plan sees their free names.
+            // through it. A desugared comprehension writes the store through
+            // the clause's own local; an eager comprehension keeps a name
+            // target and replays the store as its first filter expression.
+            // The receiver expressions are lowered here, so the frame's
+            // capture plan sees their free names.
+            ast::Expr::Attribute(_) | ast::Expr::Subscript(_) if desugared => {
+                (self.comp_store_target(target, fs), None)
+            }
             ast::Expr::Attribute(_) | ast::Expr::Subscript(_) => {
                 let item = self.comp_local(fs);
                 match self.comp_target_store(target, item, fs) {
@@ -18338,12 +18462,41 @@ impl<'a> Lowerer<'a> {
                     None => (HCompTarget::Name(item), None),
                 }
             }
+            other if desugared => (self.comp_store_target(other, fs), None),
             other => {
                 self.error_at(other.range(), "unsupported comprehension target");
                 // Keep lowering with a hidden local so later diagnostics still
                 // refer to a well-formed clause.
                 (HCompTarget::Name(self.comp_local(fs)), None)
             }
+        }
+    }
+
+    /// Bind a general assignment target (`tgt[0]`, `obj.attr`, `tgt[0:1]`, ...)
+    /// inside a desugared comprehension clause.
+    ///
+    /// The item the clause binds goes to a hidden `$compN` local and the
+    /// returned store — [`Self::lower_store`], the same lowering an `=`
+    /// statement uses — writes it through the target before the clause filters
+    /// and the inner clauses run, so receivers are evaluated once per item as
+    /// in CPython.
+    fn comp_store_target(&mut self, target: &ast::Expr, fs: &mut FuncState) -> HCompTarget {
+        let (line, col) = self.span(target.range());
+        let item = self.comp_local(fs);
+        let value = HExpr {
+            kind: HExprKind::Local(item),
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        };
+        match self.lower_store(target, value, fs) {
+            Some(store) => HCompTarget::Store {
+                item,
+                store: Box::new(store),
+            },
+            // The target form was rejected; keep lowering with the hidden
+            // local so later diagnostics still refer to a well-formed clause.
+            None => HCompTarget::Name(item),
         }
     }
 
@@ -18542,11 +18695,12 @@ impl<'a> Lowerer<'a> {
         &mut self,
         generators: &[ast::Comprehension],
         fs: &mut FuncState,
+        desugared: bool,
     ) -> (Vec<HCompClause>, Vec<(String, Option<LocalId>)>) {
         let mut clauses = Vec::with_capacity(generators.len());
         let mut saved = Vec::new();
         for generator in generators {
-            let clause = self.lower_comp_clause(generator, fs, &mut saved);
+            let clause = self.lower_comp_clause(generator, fs, &mut saved, desugared);
             clauses.push(clause);
         }
         (clauses, saved)
@@ -18559,9 +18713,10 @@ impl<'a> Lowerer<'a> {
         generator: &ast::Comprehension,
         fs: &mut FuncState,
         saved: &mut Vec<(String, Option<LocalId>)>,
+        desugared: bool,
     ) -> HCompClause {
         let iterable = self.expr(&generator.iter, fs);
-        self.lower_comp_clause_from(generator, fs, saved, iterable)
+        self.lower_comp_clause_from(generator, fs, saved, iterable, desugared)
     }
 
     /// Lower a clause whose iterable was already evaluated (`iterable`).
@@ -18571,8 +18726,10 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
         saved: &mut Vec<(String, Option<LocalId>)>,
         iterable: HExpr,
+        desugared: bool,
     ) -> HCompClause {
-        let (target, target_store) = self.lower_comp_target(&generator.target, fs, saved);
+        let (target, target_store) =
+            self.lower_comp_target(&generator.target, fs, saved, desugared);
         let mut conditions = Vec::with_capacity(generator.ifs.len() + 1);
         // An attribute/subscript target's store runs before the source
         // filters, matching CPython's `STORE_ATTR`/`STORE_SUBSCR`.
@@ -18755,9 +18912,15 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         };
-        clauses.push(self.lower_comp_clause_from(first, &mut gfs, &mut saved, first_iterable));
+        clauses.push(self.lower_comp_clause_from(
+            first,
+            &mut gfs,
+            &mut saved,
+            first_iterable,
+            true,
+        ));
         for generator in &c.generators[1..] {
-            let clause = self.lower_comp_clause(generator, &mut gfs, &mut saved);
+            let clause = self.lower_comp_clause(generator, &mut gfs, &mut saved, true);
             clauses.push(clause);
         }
         let element = self.expr(&c.elt, &mut gfs);
@@ -18973,9 +19136,15 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         };
-        clauses.push(self.lower_comp_clause_from(first, &mut cfs, &mut saved, first_iterable));
+        clauses.push(self.lower_comp_clause_from(
+            first,
+            &mut cfs,
+            &mut saved,
+            first_iterable,
+            true,
+        ));
         for generator in &generators[1..] {
-            let clause = self.lower_comp_clause(generator, &mut cfs, &mut saved);
+            let clause = self.lower_comp_clause(generator, &mut cfs, &mut saved, true);
             clauses.push(clause);
         }
         let innermost = match &kind {
@@ -19127,6 +19296,27 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     }),
+                    HCompTarget::Store {
+                        item: target,
+                        store,
+                    } => {
+                        // A general target: the awaited value reaches the
+                        // clause's own local first, then the store writes it
+                        // through the target before the filters run.
+                        bound.push(HStmt {
+                            kind: HStmtKind::Assign {
+                                target,
+                                value: item_ref,
+                            },
+                            line,
+                            col,
+                        });
+                        bound.push(HStmt {
+                            kind: *store,
+                            line,
+                            col,
+                        });
+                    }
                 }
                 bound.extend(body);
                 body =
@@ -19155,6 +19345,19 @@ impl<'a> Lowerer<'a> {
                     });
                     bound.extend(body);
                     (temp, bound)
+                }
+                HCompTarget::Store { item, store } => {
+                    // A general target: the loop binds the item to the clause's
+                    // own local and the store writes it through the target
+                    // before the filters and the inner clauses run.
+                    let mut bound = Vec::with_capacity(body.len() + 1);
+                    bound.push(HStmt {
+                        kind: *store,
+                        line,
+                        col,
+                    });
+                    bound.extend(body);
+                    (item, bound)
                 }
             };
             body = vec![HStmt {
@@ -19506,8 +19709,10 @@ impl<'a> Lowerer<'a> {
     /// Resolve the target of a `for`/`async for` statement: a plain name
     /// already bound in this scope, a plain name declared `global`, an
     /// attribute/subscript target (bound through a hidden item local and the
-    /// ordinary store machinery on every iteration) or a sequence of unpacking
-    /// targets. Any other target form is diagnosed here.
+    /// ordinary store machinery on every iteration), a sequence of unpacking
+    /// targets, or any other assignment target (`tgt[0]`, `obj.attr`,
+    /// `tgt[0:1]`, ...), which binds a hidden local and stores the item
+    /// through the target on every iteration.
     fn resolve_loop_target(
         &mut self,
         target: &ast::Expr,
@@ -19584,24 +19789,34 @@ impl<'a> Lowerer<'a> {
             }
             _ => None,
         };
-        if !unpack && name.is_none() && global.is_none() && class.is_none() {
-            self.error_at(
-                target.range(),
-                "for loop target must be a single name in Phase 2.0",
-            );
-            return None;
-        }
         let unpack = if unpack {
             Some(self.unpack_targets(target, fs)?)
         } else {
             None
         };
+        // A target neither form above can express (`tgt[0]`, `obj.attr`,
+        // `tgt[0:1]`, ...): the loop binds the item to a hidden local and
+        // stores it through the target on every iteration, reusing the
+        // ordinary `=` target lowering so receivers are re-evaluated per item.
+        let general = name.is_none() && global.is_none() && class.is_none() && unpack.is_none();
         Some(LoopTarget {
             name,
             global,
             class,
             unpack,
+            general,
         })
+    }
+
+    /// The per-iteration store for a general loop target: the ordinary `=`
+    /// target lowering, reading the loop's hidden item local.
+    fn general_loop_target_store(
+        &mut self,
+        target: &ast::Expr,
+        value: HExpr,
+        fs: &mut FuncState,
+    ) -> Option<HStmtKind> {
+        self.lower_store(target, value, fs)
     }
 
     /// Bindings a module-level loop target publishes into the runtime global
@@ -19760,6 +19975,7 @@ impl<'a> Lowerer<'a> {
             global: global_var,
             class: class_var,
             unpack: unpack_targets,
+            general,
         } = self.resolve_loop_target(target, fs)?;
         // Computed before the target locals move into the IR node below.
         let module_bindings = Self::module_loop_bindings(
@@ -19825,6 +20041,15 @@ impl<'a> Lowerer<'a> {
                         fs.loop_depth -= 1;
                         (var, None, None, None, body)
                     }
+                    (None, None, None, None) if general => {
+                        // `for tgt[0] in xs`: a hidden local receives the item
+                        // and the ordinary `=` target lowering stores it.
+                        let (var, _) = self.for_temp(fs, target_expr.range());
+                        fs.loop_depth += 1;
+                        let body = self.lower_block(loop_body, fs);
+                        fs.loop_depth -= 1;
+                        (var, None, None, None, body)
+                    }
                     _ => return None,
                 };
             let mut body = self.loop_cell_inits(fs, loop_body, Some(target_expr), line, col);
@@ -19851,6 +20076,25 @@ impl<'a> Lowerer<'a> {
             }
             if let Some(name) = class_target {
                 body.push(self.class_loop_store(fs, &name, var, line, col));
+            }
+            if general {
+                // A general target (`tgt[0]`, `obj.attr`, ...): the hidden loop
+                // local holds the item and this store writes it through the
+                // target, before the body runs.
+                let (target_line, target_col) = self.span(target_expr.range());
+                let value = HExpr {
+                    kind: HExprKind::Local(var),
+                    ty: self.infer.fresh(),
+                    line: target_line,
+                    col: target_col,
+                };
+                if let Some(kind) = self.general_loop_target_store(target_expr, value, fs) {
+                    body.push(HStmt {
+                        kind,
+                        line: target_line,
+                        col: target_col,
+                    });
+                }
             }
             // A module-level target is a module global: publish the value the
             // loop assigned before the body observes it.
@@ -19892,6 +20136,12 @@ impl<'a> Lowerer<'a> {
                 // body stores each value into the runtime global table.
                 let (temp, temp_expr) = self.for_temp(fs, target_expr.range());
                 (temp, None, Some((name, temp_expr)), None)
+            }
+            (None, None, None) if general => {
+                // A general target over `range()`: the hidden counter local
+                // holds the item and the ordinary `=` lowering stores it.
+                let (temp, _) = self.for_temp(fs, target_expr.range());
+                (temp, None, None, None)
             }
             (None, None, None) => return None,
             _ => return None,
@@ -19976,6 +20226,24 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(name) = class_target {
             body.push(self.class_loop_store(fs, &name, var, line, col));
+        }
+        if general {
+            // A general target over `range()`: the hidden counter local holds
+            // the item and this store writes it through the target.
+            let (target_line, target_col) = self.span(target_expr.range());
+            let value = HExpr {
+                kind: HExprKind::Local(var),
+                ty: self.infer.fresh(),
+                line: target_line,
+                col: target_col,
+            };
+            if let Some(kind) = self.general_loop_target_store(target_expr, value, fs) {
+                body.push(HStmt {
+                    kind,
+                    line: target_line,
+                    col: target_col,
+                });
+            }
         }
         // A module-level target is a module global: publish the value the
         // range assigned before the body observes it.
@@ -21082,6 +21350,7 @@ impl<'a> Lowerer<'a> {
             global: global_name,
             class: class_name,
             unpack: unpack_targets,
+            general,
         } = self.resolve_loop_target(&s.target, fs)?;
         let iterable = self.expr(&s.iter, fs);
 
@@ -21115,7 +21384,7 @@ impl<'a> Lowerer<'a> {
                 Some(targets) => after_item.push(HStmt {
                     kind: HStmtKind::Unpack {
                         targets,
-                        value: item_ref,
+                        value: item_ref.clone(),
                     },
                     line,
                     col,
@@ -21125,7 +21394,7 @@ impl<'a> Lowerer<'a> {
                         after_item.push(HStmt {
                             kind: HStmtKind::CellAssign {
                                 target: local,
-                                value: item_ref,
+                                value: item_ref.clone(),
                             },
                             line,
                             col,
@@ -21140,19 +21409,35 @@ impl<'a> Lowerer<'a> {
                     }
                     None => {
                         // `global name`: every iteration stores the awaited item
-                        // into the runtime global table.
-                        let name = global_name.expect("loop target validated above");
-                        after_item.push(HStmt {
-                            kind: HStmtKind::GlobalSet {
-                                module: self.dunder_name.clone(),
-                                name,
-                                value: item_ref,
-                            },
-                            line,
-                            col,
-                        });
+                        // into the runtime global table. A general target
+                        // (`tgt[0]`, `obj.attr`, ...) has no name binding; its
+                        // store is emitted below.
+                        if let Some(name) = global_name {
+                            after_item.push(HStmt {
+                                kind: HStmtKind::GlobalSet {
+                                    module: self.dunder_name.clone(),
+                                    name,
+                                    value: item_ref.clone(),
+                                },
+                                line,
+                                col,
+                            });
+                        }
                     }
                 },
+            }
+        }
+        if general {
+            // A general target (`tgt[0]`, `obj.attr`, ...): the hidden item
+            // slot holds the awaited value and this store writes it through
+            // the target, before the body runs.
+            let (target_line, target_col) = self.span(s.target.range());
+            if let Some(kind) = self.general_loop_target_store(s.target.as_ref(), item_ref, fs) {
+                after_item.push(HStmt {
+                    kind,
+                    line: target_line,
+                    col: target_col,
+                });
             }
         }
         after_item.extend(loop_body);
@@ -22396,7 +22681,7 @@ impl<'a> Lowerer<'a> {
                     let member = a.attr.as_str();
                     // A nested native module (`os.path`, `collections.abc`)
                     // is itself a first-class module value. It must win over
-                    // the parent's `python_source_module` fallback, which would
+                    // the parent's runtime attribute fallback, which would
                     // otherwise read it as a plain attribute of the parent.
                     if let Some(spec) = nested_module(module.name, member) {
                         return self.module_ref_expr(spec.name, line, col);
@@ -22613,7 +22898,7 @@ impl<'a> Lowerer<'a> {
                         fs,
                     );
                 }
-                let (clauses, saved) = self.lower_comp_clauses(&c.generators, fs);
+                let (clauses, saved) = self.lower_comp_clauses(&c.generators, fs, false);
                 let element = self.expr(&c.elt, fs);
                 self.restore_comp_bindings(fs, saved);
                 HExpr {
@@ -22642,7 +22927,7 @@ impl<'a> Lowerer<'a> {
                         fs,
                     );
                 }
-                let (clauses, saved) = self.lower_comp_clauses(&c.generators, fs);
+                let (clauses, saved) = self.lower_comp_clauses(&c.generators, fs, false);
                 let element = self.expr(&c.elt, fs);
                 self.restore_comp_bindings(fs, saved);
                 HExpr {
@@ -22671,7 +22956,7 @@ impl<'a> Lowerer<'a> {
                         fs,
                     );
                 }
-                let (clauses, saved) = self.lower_comp_clauses(&c.generators, fs);
+                let (clauses, saved) = self.lower_comp_clauses(&c.generators, fs, false);
                 let key = self.expr(&c.key, fs);
                 let value = self.expr(&c.value, fs);
                 self.restore_comp_bindings(fs, saved);

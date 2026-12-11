@@ -2,7 +2,9 @@
 //!
 //! Only the file-oriented subset is implemented: `which`,
 //! `get_terminal_size`, `copyfile`, `copyfileobj`, `copy`, `copy2`, `rmtree`
-//! and `move`, plus `copymode`/`copystat` for metadata-only copies.
+//! and `move`, plus `copymode`/`copystat` for metadata-only copies and
+//! `make_archive` for zip/tar archives (see [`archive`], which writes the
+//! containers because the runtime has no `tarfile`/`zipfile`).
 //! Path arguments are strings or `pathlib.Path` objects; every other type is
 //! rejected with `TypeError`, and filesystem failures surface as `OSError`
 //! with Python's `[Errno N] message: 'path'` rendering. `copyfileobj` instead
@@ -24,6 +26,8 @@ use std::path::{Path, PathBuf};
 use super::ModuleDef;
 use crate::exc::{self, ATTRIBUTE_ERROR, OS_ERROR, TYPE_ERROR};
 use crate::value::{self, NONE};
+
+mod archive;
 
 /// Raises `OSError` with a literal message and returns the dummy value.
 fn os_error_message(message: &str) -> i64 {
@@ -885,6 +889,268 @@ fn move_entry(args: &[i64]) -> i64 {
     }
 }
 
+// make_archive
+
+/// The archive formats `make_archive` recognises, mirroring CPython's
+/// `_ARCHIVE_FORMATS` table (`zstdtar` is absent: the runtime links no zstd).
+#[derive(Clone, Copy)]
+enum ArchiveFormat {
+    Zip,
+    Tar,
+    Gztar,
+    Bztar,
+    Xztar,
+}
+
+impl ArchiveFormat {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "zip" => Self::Zip,
+            "tar" => Self::Tar,
+            "gztar" => Self::Gztar,
+            "bztar" => Self::Bztar,
+            "xztar" => Self::Xztar,
+            _ => return None,
+        })
+    }
+
+    /// The suffix CPython's formats append to `base_name`.
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Zip => ".zip",
+            Self::Tar => ".tar",
+            Self::Gztar => ".tar.gz",
+            Self::Bztar => ".tar.bz2",
+            Self::Xztar => ".tar.xz",
+        }
+    }
+
+    /// The compression the tar writer applies (`zip` carries its own).
+    fn compression(self) -> archive::Compression {
+        match self {
+            Self::Zip | Self::Tar => archive::Compression::None,
+            Self::Gztar => archive::Compression::Gzip,
+            Self::Bztar => archive::Compression::Bzip2,
+            Self::Xztar => archive::Compression::Xz,
+        }
+    }
+}
+
+/// `shutil.make_archive(base_name, format, root_dir=None, base_dir=None,
+/// verbose=0, dry_run=0, owner=None, group=None, logger=None)`: writes the
+/// requested archive and returns its filename.
+///
+/// CPython implements this wrapper in Python over `tarfile`/`zipfile`; the
+/// runtime writes the container itself (see [`archive`]) and keeps everything
+/// the wrapper does around the writer: an unknown `format` raises
+/// `ValueError`, `root_dir` must be a directory, `base_dir` defaults to the
+/// current directory, the archive's parent directory is created, `dry_run`
+/// skips the write, and the returned name is absolute exactly when `root_dir`
+/// was given — the spelling `_make_tarball`/`_make_zipfile` report when they
+/// handle `root_dir` themselves and therefore never `chdir`. `verbose` is
+/// unused, exactly as CPython's deprecated parameter is.
+fn make_archive(args: &[i64]) -> i64 {
+    let base_name = match required_path(args, 0, "make_archive", "base_name") {
+        Ok(name) => name,
+        Err(raised) => return raised,
+    };
+    let format_name = match optional_text(args, 1, "make_archive", "format") {
+        Ok(Some(name)) => name,
+        Ok(None) => {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                "make_archive() missing required argument: 'format'",
+            )
+        }
+        Err(raised) => return raised,
+    };
+    let Some(format) = ArchiveFormat::parse(&format_name) else {
+        return exc::raise_with_message(
+            exc::VALUE_ERROR,
+            &format!("unknown archive format '{format_name}'"),
+        );
+    };
+    let root_dir = match optional_path(args, 2, "make_archive", "root_dir") {
+        Ok(root) => root,
+        Err(raised) => return raised,
+    };
+    let base_dir = match optional_path(args, 3, "make_archive", "base_dir") {
+        Ok(Some(dir)) => dir,
+        Ok(None) => ".".to_string(),
+        Err(raised) => return raised,
+    };
+    let dry_run = optional_flag(args, 5);
+    let ownership = archive_ownership(args.get(6).copied(), args.get(7).copied());
+    // CPython stats `root_dir` first: a non-directory raises
+    // `NotADirectoryError(ENOTDIR)` before the archive name is looked at.
+    if let Some(root) = root_dir.as_deref() {
+        match fs::metadata(root) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                let message = format!("[Errno 20] Not a directory: '{root}'");
+                return exc::raise_os_error_with_members(
+                    &message,
+                    i64::from(libc::ENOTDIR),
+                    "Not a directory",
+                    Some(root),
+                );
+            }
+            Err(error) => return io_error(error, Path::new(root)),
+        }
+    }
+    let archive_name = format!("{base_name}{}", format.extension());
+    if dry_run {
+        return value::str_alloc(archive_filename(&archive_name, root_dir.is_some()));
+    }
+    let read_root = match root_dir.as_deref() {
+        Some(root) => Path::new(root).join(&base_dir),
+        None => PathBuf::from(&base_dir),
+    };
+    // The zip format skips the `base_dir` entry when that is the current
+    // directory; the tar formats always store `base_dir` as the first member.
+    let include_root =
+        !matches!(format, ArchiveFormat::Zip) || archive::zip_name(&base_dir) != ".";
+    let mut entries = Vec::new();
+    if let Err(raised) = collect_entries(&read_root, &base_dir, include_root, &mut entries) {
+        return raised;
+    }
+    let result = match format {
+        ArchiveFormat::Zip => archive::write_zip(Path::new(&archive_name), &entries),
+        _ => archive::write_tar(
+            Path::new(&archive_name),
+            &entries,
+            format.compression(),
+            &ownership,
+        ),
+    };
+    match result {
+        Ok(()) => value::str_alloc(archive_filename(&archive_name, root_dir.is_some())),
+        Err(raised) => raised,
+    }
+}
+
+/// Collects the archive members of `path`, whose archive name is `name`.
+///
+/// `include_self` stores `path` itself (`tar` always does, `zip` skips a
+/// `base_dir` of `.`). Directories are walked in sorted order so two runs over
+/// the same tree produce identical archives, and entries without reproducible
+/// content (sockets, fifos, device nodes) are skipped the way a byte copy
+/// skips them.
+fn collect_entries(
+    path: &Path,
+    name: &str,
+    include_self: bool,
+    entries: &mut Vec<archive::Entry>,
+) -> Result<(), i64> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| io_error(error, path))?;
+    let file_type = metadata.file_type();
+    if !file_type.is_dir() && !file_type.is_file() && !file_type.is_symlink() {
+        return Ok(());
+    }
+    if include_self {
+        entries.push(archive::Entry {
+            path: path.to_path_buf(),
+            name: name.to_string(),
+        });
+    }
+    if !file_type.is_dir() {
+        return Ok(());
+    }
+    let mut children: Vec<PathBuf> = match fs::read_dir(path) {
+        Ok(children) => children
+            .filter_map(|child| child.ok())
+            .map(|child| child.path())
+            .collect(),
+        Err(error) => return Err(io_error(error, path)),
+    };
+    children.sort();
+    for child in children {
+        let Some(child_name) = child
+            .file_name()
+            .map(|child_name| child_name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let child_arcname = if name.is_empty() {
+            child_name
+        } else {
+            format!("{name}/{child_name}")
+        };
+        collect_entries(&child, &child_arcname, true, entries)?;
+    }
+    Ok(())
+}
+
+/// Resolves `make_archive`'s `owner`/`group` into the identity a tar header
+/// stores.
+///
+/// An `int` is used as the id. A name is looked up through the native
+/// `pwd`/`grp` modules; an unknown name leaves the owner of the file on disk
+/// in place, which is what CPython's `_get_uid`/`_get_gid` fall back to after
+/// their warning.
+fn archive_ownership(owner: Option<i64>, group: Option<i64>) -> archive::Ownership {
+    let (uid, uname) = account_identity(owner, "getpwnam", "pw_uid");
+    let (gid, gname) = account_identity(group, "getgrnam", "gr_gid");
+    archive::Ownership {
+        uid,
+        gid,
+        uname,
+        gname,
+    }
+}
+
+/// Resolves one `owner`/`group` argument: `(id, name)` when it named an
+/// account, `(id, None)` for an explicit integer id.
+fn account_identity(
+    argument: Option<i64>,
+    lookup: &str,
+    field: &str,
+) -> (Option<u32>, Option<String>) {
+    let Some(argument) = argument.filter(|argument| *argument != NONE) else {
+        return (None, None);
+    };
+    if let Some(id) = value::as_integer(argument) {
+        return match u32::try_from(id) {
+            Ok(id) => (Some(id), None),
+            Err(_) => (None, None),
+        };
+    }
+    let Some(name) = value::as_str(argument) else {
+        return (None, None);
+    };
+    let record = match lookup {
+        "getpwnam" => crate::modules::pwd::call(lookup, &[argument]),
+        _ => crate::modules::grp::call(lookup, &[argument]),
+    };
+    if exc::pending() {
+        exc::clear();
+        return (None, None);
+    }
+    match value::instance_attr(record, field).and_then(value::as_integer) {
+        Some(id) => match u32::try_from(id) {
+            Ok(id) => (Some(id), Some(name.to_string())),
+            Err(_) => (None, None),
+        },
+        None => (None, None),
+    }
+}
+
+/// The name `make_archive` returns: the caller's spelling, made absolute when
+/// `root_dir` was passed (CPython's formats answer `os.path.abspath` then).
+fn archive_filename(name: &str, absolute: bool) -> String {
+    if !absolute {
+        return name.to_string();
+    }
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return name.to_string();
+    }
+    match env::current_dir() {
+        Ok(directory) => directory.join(path).to_string_lossy().into_owned(),
+        Err(_) => name.to_string(),
+    }
+}
+
 /// Dispatches a native `shutil` function.
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
@@ -899,6 +1165,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "copy2" => copy_entry(args, "copy2", true),
         "rmtree" => rmtree(args),
         "move" => move_entry(args),
+        "make_archive" => make_archive(args),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module 'shutil' has no attribute '{function}'"),

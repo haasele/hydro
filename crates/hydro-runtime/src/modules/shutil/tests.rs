@@ -549,3 +549,109 @@ fn unknown_function_reports_attribute_error() {
     let result = call("copytree", &[]);
     assert_eq!(error_tag(result), ATTRIBUTE_ERROR as i64);
 }
+
+/// The archive name a `make_archive` call returned.
+fn archived(result: i64) -> PathBuf {
+    assert!(!exc::pending(), "make_archive raised");
+    PathBuf::from(value::as_str(result).expect("archive name"))
+}
+
+/// Whether `haystack` contains `needle`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+#[test]
+fn make_archive_writes_tar_and_zip_archives() {
+    let root = temp_root("make-archive");
+    let dist = root.join("dist");
+    fs::create_dir_all(dist.join("sub")).expect("create tree");
+    fs::write(dist.join("file1"), b"xxx").expect("write file1");
+    fs::write(dist.join("sub").join("file2"), b"yyy").expect("write file2");
+    let base = root.join("archive");
+
+    let tarball = archived(call(
+        "make_archive",
+        &[
+            text(&base.to_string_lossy()),
+            text("tar"),
+            text(&root.to_string_lossy()),
+            text("dist"),
+        ],
+    ));
+    // With `root_dir` the name is absolute, like CPython's `_make_tarball`.
+    assert_eq!(tarball, root.join("archive.tar"));
+    let bytes = fs::read(&tarball).expect("read tarball");
+    assert!(contains(&bytes, b"ustar"), "no ustar header in {tarball:?}");
+    assert!(contains(&bytes, b"dist/file1"), "file1 missing from tar");
+    assert!(contains(&bytes, b"dist/sub/file2"), "file2 missing from tar");
+
+    let zipfile = archived(call(
+        "make_archive",
+        &[
+            text(&base.to_string_lossy()),
+            text("zip"),
+            text(&root.to_string_lossy()),
+            text("dist"),
+        ],
+    ));
+    assert_eq!(zipfile, root.join("archive.zip"));
+    let bytes = fs::read(&zipfile).expect("read zipfile");
+    assert_eq!(&bytes[..4], b"PK\x03\x04", "no ZIP local header");
+    assert!(contains(&bytes, b"PK\x01\x02"), "no central directory");
+    assert!(contains(&bytes, b"PK\x05\x06"), "no end-of-directory");
+    assert!(contains(&bytes, b"dist/file1"), "file1 missing from zip");
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn make_archive_rejects_an_unknown_format() {
+    let root = temp_root("make-archive-format");
+    let base = text(&root.join("archive").to_string_lossy());
+    assert_eq!(
+        error_tag(call("make_archive", &[base, text("xxx")])),
+        crate::exc::VALUE_ERROR as i64
+    );
+    assert!(
+        !root.join("archive.xxx").exists(),
+        "an unknown format wrote a file"
+    );
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn make_archive_requires_a_directory_root() {
+    let root = temp_root("make-archive-root");
+    let file = root.join("plain.txt");
+    fs::write(&file, b"x").expect("write file");
+    let base = text(&root.join("archive").to_string_lossy());
+    assert_eq!(
+        error_tag(call(
+            "make_archive",
+            &[base, text("tar"), text(&file.to_string_lossy())]
+        )),
+        crate::exc::NOT_A_DIRECTORY_ERROR as i64
+    );
+    fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn make_archive_dry_run_returns_the_name_without_writing() {
+    let root = temp_root("make-archive-dry-run");
+    fs::create_dir_all(root.join("dist")).expect("create tree");
+    let base = root.join("archive");
+    let name = archived(call(
+        "make_archive",
+        &[
+            text(&base.to_string_lossy()),
+            text("gztar"),
+            text(&root.to_string_lossy()),
+            text("dist"),
+            NONE,
+            value::TRUE,
+        ],
+    ));
+    assert_eq!(name, root.join("archive.tar.gz"));
+    assert!(!name.exists(), "dry_run wrote the archive");
+    fs::remove_dir_all(&root).expect("cleanup");
+}

@@ -2380,6 +2380,16 @@ fn unsupported_construct_sets_the_span_and_help() {
     assert_eq!(diags[0].line, 1);
     assert!(diags[0].end_col > diags[0].col, "span clamps to the line");
 
+    // A `for` target outside the supported subset (here a literal, which is
+    // not assignable) is rejected with the generic unsupported diagnostic at
+    // the target's own span.
+    let source = "obj = None\nitems = []\nfor 1 in items:\n    pass\n";
+    let (_, _, diags) = lower_source(source, &parse(source));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(diags[0].code, codes::UNSUPPORTED);
+    assert_eq!((diags[0].line, diags[0].col), (3, 5));
+    assert!(diags[0].end_col > 5, "span clamps to the first line");
+
     // The generic help accompanies the lowerer's `error_at` diagnostics; a
     // keyword-bearing `range()` call is one construct that remains rejected.
     let source = "for i in range(1, step=2):\n    pass\n";
@@ -6196,6 +6206,159 @@ fn comprehension_attribute_target_lowers() {
             other => panic!("expected an attribute target, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn for_loop_subscript_target_stores_each_item() {
+    // `for values[i] in gs[i]()` binds the item to a hidden loop local and
+    // stores it through the target on every iteration, so `values[i]` is
+    // re-evaluated per item like CPython's `STORE_SUBSCR`.
+    let source = "\
+def f(values, gs, i):
+    for values[i] in gs[i]():
+        pass
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let f = function(&hir, "f");
+    let HStmtKind::ForEach { var, body, .. } = &f.body[0].kind else {
+        panic!("expected a ForEach, got {:?}", f.body[0].kind);
+    };
+    assert!(
+        f.locals[*var as usize].name.starts_with("$for"),
+        "the loop binds a hidden local, not a user slot: {:?}",
+        f.locals[*var as usize].name
+    );
+    assert!(
+        matches!(&body[0].kind, HStmtKind::SetSubscript { .. }),
+        "the item is stored through the target first: {:?}",
+        body[0].kind
+    );
+}
+
+#[test]
+fn for_loop_attribute_target_stores_each_item() {
+    let source = "\
+def f(obj, items):
+    for obj.value in items:
+        pass
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let f = function(&hir, "f");
+    let HStmtKind::ForEach { body, .. } = &f.body[0].kind else {
+        panic!("expected a ForEach, got {:?}", f.body[0].kind);
+    };
+    let HStmtKind::SetAttr { name, .. } = &body[0].kind else {
+        panic!(
+            "the item is stored through the attribute target first: {:?}",
+            body[0].kind
+        );
+    };
+    assert_eq!(name, "value");
+}
+
+#[test]
+fn generator_expression_subscript_target_lowers() {
+    // A generator expression is unrolled into statements, so its clause may
+    // carry any assignment target: the item lands in a hidden `$compN` local
+    // and the store writes it through the target before the filters run.
+    let source = "def f(rows, tgt):\n    return (1 for tgt[0] in rows)\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let genexpr = function(&hir, "<genexpr>");
+    let HStmtKind::ForEach { body, .. } = &genexpr.body[0].kind else {
+        panic!(
+            "expected the generator loop, got {:?}",
+            genexpr.body[0].kind
+        );
+    };
+    assert!(
+        matches!(&body[0].kind, HStmtKind::SetSubscript { .. }),
+        "the item is stored through the target first: {:?}",
+        body[0].kind
+    );
+    assert!(
+        matches!(&body[1].kind, HStmtKind::Yield { .. }),
+        "the element is yielded after the target bound: {:?}",
+        body[1].kind
+    );
+}
+
+#[test]
+fn except_star_global_binding_publishes_the_group() {
+    // `global name` + `except* ... as name` (CPython's `test_global` idiom):
+    // the runtime binds the matched sub-group to a hidden slot and the handler
+    // publishes it to the runtime global table before its body.
+    let source = "\
+def f():
+    global caught
+    try:
+        pass
+    except* ValueError as caught:
+        pass
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let f = function(&hir, "f");
+    let HStmtKind::TryStar { handlers, .. } = &f.body[0].kind else {
+        panic!("expected a TryStar, got {:?}", f.body[0].kind);
+    };
+    assert_eq!(handlers.len(), 1);
+    let binding = handlers[0].binding.expect("the `as caught` binding");
+    assert_ne!(
+        f.locals[binding as usize].name, "caught",
+        "a `global` target has no local slot"
+    );
+    let HStmtKind::GlobalSet { name, .. } = &handlers[0].body[0].kind else {
+        panic!(
+            "the handler publishes the group before its body: {:?}",
+            handlers[0].body[0].kind
+        );
+    };
+    assert_eq!(name, "caught");
+}
+
+#[test]
+fn optional_star_import_of_a_missing_module_is_deferred() {
+    // `xml.etree.ElementTree` probes the C accelerator with
+    // `try: from _elementtree import *` / `except ImportError: pass`: the
+    // wildcard must compile to a runtime import so the handler can run.
+    let source = "\
+try:
+    from hydro_missing_accelerator import *
+except ImportError:
+    pass
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let HStmtKind::Try { body, .. } = &hir.functions[0].body[0].kind else {
+        panic!("expected a try, got {:?}", hir.functions[0].body[0].kind);
+    };
+    assert!(
+        matches!(
+            &body[0].kind,
+            HStmtKind::Expr(HExpr {
+                kind: HExprKind::DeferredImport { .. },
+                ..
+            })
+        ),
+        "the wildcard stays a runtime import: {:?}",
+        body[0].kind
+    );
+}
+
+#[test]
+fn top_level_star_import_of_a_missing_module_is_still_rejected() {
+    // Only the optional form is deferred: an unguarded wildcard of a module
+    // the compiler never loaded stays a compile error.
+    let source = "from hydro_missing_accelerator import *\n";
+    let (_, _, diags) = lower_source(source, &parse(source));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert_eq!(
+        diags[0].message,
+        "'from hydro_missing_accelerator import *' is not supported for a module that is not loaded"
+    );
 }
 
 #[test]

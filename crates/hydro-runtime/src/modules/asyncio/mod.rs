@@ -1912,6 +1912,40 @@ pub(crate) fn coroutines_constant(name: &str) -> Option<i64> {
     Some(sentinel)
 }
 
+/// The names `_asyncio` forwards to the pure-Python implementation, as
+/// `(defining submodule, name)`.
+///
+/// `_asyncio` is CPython's C accelerator; in Hydro the `asyncio` package's
+/// Python implementations are the only ones, so the alias resolves each
+/// accelerator name to the object the package already defines. That keeps
+/// `futures.py`'s `Future = _CFuture = _asyncio.Future` (and the `tasks.py` /
+/// `events.py` accelerator imports) assigning exactly the class or function
+/// the package itself uses, instead of a second implementation.
+fn accelerator_member(name: &str) -> Option<(&'static str, &str)> {
+    Some(match name {
+        "Future" | "future_add_to_awaited_by" | "future_discard_from_awaited_by" => {
+            ("asyncio.futures", name)
+        }
+        "Task" | "all_tasks" => ("asyncio.tasks", name),
+        "_register_task" | "_register_eager_task" | "_unregister_task"
+        | "_unregister_eager_task" | "_enter_task" | "_leave_task" | "_swap_current_task" => {
+            ("asyncio.tasks", name)
+        }
+        "get_running_loop" | "get_event_loop" | "_get_running_loop" | "_set_running_loop" => {
+            ("asyncio.events", name)
+        }
+        "isfuture" | "iscoroutine" => ("asyncio.coroutines", name),
+        _ => return None,
+    })
+}
+
+/// Resolves one of `_asyncio`'s accelerator names to the value the `asyncio`
+/// package defines for it, if that module has already run.
+fn accelerator_value(name: &str) -> Option<i64> {
+    let (module, member) = accelerator_member(name)?;
+    globals::lookup(module, member)
+}
+
 /// Materialises `asyncio` constants for the constant lookup path:
 /// `CancelledError` resolves to its cached exception class (matching the
 /// legacy `constant_value` arm), and `asyncio.coroutines._is_coroutine` to a
@@ -1924,6 +1958,13 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
     if module == "asyncio" && name == "CancelledError" {
         return Some(exc::exception_class(CANCELLED_ERROR));
     }
+    // `_asyncio`'s accelerator surface (the alias routes it through
+    // `asyncio`): `from _asyncio import Task` and friends.
+    if module == "asyncio" {
+        if let Some(value) = accelerator_value(name) {
+            return Some(value);
+        }
+    }
     if module != "asyncio.coroutines" || name != "_is_coroutine" {
         return None;
     }
@@ -1932,12 +1973,17 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
     }))
 }
 
-/// Attribute lookup path for `asyncio.CancelledError` and
-/// `asyncio.coroutines._is_coroutine`; every other name falls through to the
-/// central spec.
+/// Attribute lookup path for `asyncio.CancelledError`,
+/// `asyncio.coroutines._is_coroutine` and the `_asyncio` accelerator names;
+/// every other name falls through to the central spec.
 fn getattr_module(module: &str, name: &str) -> Option<i64> {
     if module == "asyncio" && name == "CancelledError" {
         return Some(exc::exception_class(CANCELLED_ERROR));
+    }
+    if module == "asyncio" {
+        if let Some(value) = accelerator_value(name) {
+            return Some(value);
+        }
     }
     if module != "asyncio.coroutines" || name != "_is_coroutine" {
         return None;

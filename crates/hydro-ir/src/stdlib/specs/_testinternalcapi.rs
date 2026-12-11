@@ -69,6 +69,14 @@ pub static _TESTINTERNALCAPI: ModuleSpec = ModuleSpec {
         f("DecodeLocaleEx", 1, 3, Type::Str),
         f("get_co_framesize", 1, 1, Type::Int),
         f("get_co_localskinds", 1, 1, Type::Dict),
+        // `test_getpath` reads the interpreter's `Modules/getpath.py` through
+        // this entry point (it returns the compiled code object). It is only
+        // called when the test is run outside a source tree; the source-tree
+        // branch reads the file directly.
+        f("get_getpath_codeobject", 0, 0, Type::Any),
+        // `test_tracemalloc` reads the recorded allocation traceback for a
+        // `(domain, pointer)` pair; `None` when no trace was recorded.
+        f("_PyTraceMalloc_GetTraceback", 2, 2, Type::Any),
         f("new_instruction_sequence", 0, 0, Type::Any),
         // The CPython compiler stages exist as names so callers that only
         // exercise the instruction-sequence surface compile; invoking them
@@ -76,7 +84,6 @@ pub static _TESTINTERNALCAPI: ModuleSpec = ModuleSpec {
         f("compiler_codegen", 3, 4, Type::Any),
         f("optimize_cfg", 3, 3, Type::Any),
         f("assemble_code_object", 3, 3, Type::Any),
-        f("get_getpath_codeobject", 0, 0, Type::Any),
         f("code_returns_only_none", 1, 1, Type::Bool),
         kw(
             "get_code_var_counts",

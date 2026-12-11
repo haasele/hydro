@@ -931,7 +931,7 @@ module platform
   fn ios_ver min=0 max=4 ret=Any params=["system", "release", "model", "is_simulator"] dynamic_keywords=false
   fn mac_ver min=0 max=3 ret=Tuple params=["release", "versioninfo", "machine"] dynamic_keywords=false
   fn java_ver min=0 max=4 ret=Tuple params=["release", "vendor", "vminfo", "osinfo"] dynamic_keywords=false
-  fn libc_ver min=0 max=3 ret=Tuple params=["executable", "lib", "version"] dynamic_keywords=false
+  fn libc_ver min=0 max=4 ret=Tuple params=["executable", "lib", "version", "chunksize"] dynamic_keywords=false
   fn freedesktop_os_release min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn system_alias min=3 max=3 ret=Tuple params=[] dynamic_keywords=false
   fn python_branch min=0 max=0 ret=Str params=[] dynamic_keywords=false
@@ -966,9 +966,9 @@ module json
   const JSONDecodeError ty=Any
 module csv
   fn reader min=1 max=2 ret=Any params=["file", "dialect"] dynamic_keywords=true
-  fn writer min=1 max=1 ret=Any params=["file"] dynamic_keywords=false
+  fn writer min=1 max=2 ret=Any params=["file", "dialect"] dynamic_keywords=true
   fn DictReader min=1 max=1 ret=Any params=["file"] dynamic_keywords=true
-  fn DictWriter min=2 max=2 ret=Any params=["file", "fieldnames"] dynamic_keywords=false
+  fn DictWriter min=2 max=5 ret=Any params=["file", "fieldnames", "restval", "extrasaction", "dialect"] dynamic_keywords=true
   fn register_dialect min=1 max=2 ret=None params=["name", "dialect"] dynamic_keywords=true
   fn unregister_dialect min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn get_dialect min=1 max=1 ret=Any params=[] dynamic_keywords=false
@@ -1008,6 +1008,7 @@ module os
   fn remove min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn unlink min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn rename min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn replace min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn symlink min=2 max=3 ret=None params=["src", "dst", "target_is_directory"] dynamic_keywords=false
   fn link min=2 max=2 ret=None params=["src", "dst"] dynamic_keywords=false
   fn access min=2 max=2 ret=Bool params=[] dynamic_keywords=false
@@ -1173,6 +1174,7 @@ module os.path
   fn islink min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn isjunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn samefile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
+  fn sameopenfile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn samestat min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn expanduser min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn abspath min=1 max=1 ret=Str params=[] dynamic_keywords=false
@@ -1669,8 +1671,10 @@ module _thread
   fn allocate_lock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn RLock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn _count min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn stack_size min=0 max=1 ret=Int params=[] dynamic_keywords=false
   const _local ty=Any
   const TIMEOUT_MAX ty=Float
+  const error ty=Any
 module threading
   fn Thread min=0 max=6 ret=Any params=["target", "args", "name", "daemon", "kwargs", "context"] dynamic_keywords=false
   fn Timer min=2 max=4 ret=Any params=["interval", "function", "args", "kwargs"] dynamic_keywords=false
@@ -2400,6 +2404,7 @@ module ssl
   const VerifyMode ty=Any
   const VerifyFlags ty=Any
   const Options ty=Any
+  const TLSVersion ty=Any
   const CERT_NONE ty=Int
   const CERT_OPTIONAL ty=Int
   const CERT_REQUIRED ty=Int
@@ -2431,6 +2436,22 @@ module ssl
   const PROTOCOL_TLSv1 ty=Int
   const PROTOCOL_TLSv1_1 ty=Int
   const SSLCertVerificationError ty=Any
+  const _TLSContentType ty=Any
+  const _TLSMessageType ty=Any
+  const _TLSAlertType ty=Any
+  const _SSLContext ty=Any
+  const _SSLSocket ty=Any
+  const Certificate ty=Any
+  const SSLSession ty=Any
+  const ENCODING_PEM ty=Int
+  const ENCODING_DER ty=Int
+  const PROTO_MINIMUM_SUPPORTED ty=Int
+  const PROTO_SSLv3 ty=Int
+  const PROTO_TLSv1 ty=Int
+  const PROTO_TLSv1_1 ty=Int
+  const PROTO_TLSv1_2 ty=Int
+  const PROTO_TLSv1_3 ty=Int
+  const PROTO_MAXIMUM_SUPPORTED ty=Int
 module _ssl
   fn SSLContext min=0 max=1 ret=Any params=[] dynamic_keywords=true
   fn create_default_context min=0 max=4 ret=Any params=[] dynamic_keywords=true
@@ -2454,6 +2475,7 @@ module _ssl
   const VerifyMode ty=Any
   const VerifyFlags ty=Any
   const Options ty=Any
+  const TLSVersion ty=Any
   const CERT_NONE ty=Int
   const CERT_OPTIONAL ty=Int
   const CERT_REQUIRED ty=Int
@@ -2485,6 +2507,22 @@ module _ssl
   const PROTOCOL_TLSv1 ty=Int
   const PROTOCOL_TLSv1_1 ty=Int
   const SSLCertVerificationError ty=Any
+  const _TLSContentType ty=Any
+  const _TLSMessageType ty=Any
+  const _TLSAlertType ty=Any
+  const _SSLContext ty=Any
+  const _SSLSocket ty=Any
+  const Certificate ty=Any
+  const SSLSession ty=Any
+  const ENCODING_PEM ty=Int
+  const ENCODING_DER ty=Int
+  const PROTO_MINIMUM_SUPPORTED ty=Int
+  const PROTO_SSLv3 ty=Int
+  const PROTO_TLSv1 ty=Int
+  const PROTO_TLSv1_1 ty=Int
+  const PROTO_TLSv1_2 ty=Int
+  const PROTO_TLSv1_3 ty=Int
+  const PROTO_MAXIMUM_SUPPORTED ty=Int
 module asyncio
   fn run min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn sleep min=1 max=1 ret=None params=[] dynamic_keywords=false
@@ -2879,6 +2917,7 @@ module shutil
   fn move min=2 max=2 ret=Str params=["src", "dst"] dynamic_keywords=false
   fn copymode min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn copystat min=2 max=3 ret=None params=["src", "dst", "follow_symlinks"] dynamic_keywords=false
+  fn make_archive min=2 max=9 ret=Str params=["base_name", "format", "root_dir", "base_dir", "verbose", "dry_run", "owner", "group", "logger"] dynamic_keywords=false
 module textwrap
   fn dedent min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _textwrap_split min=2 max=2 ret=List params=[] dynamic_keywords=false
@@ -4023,6 +4062,7 @@ module atexit
 module site
   fn main min=0 max=1 ret=None params=["known_paths"] dynamic_keywords=false
   fn addsitedir min=1 max=2 ret=None params=["path", "known_paths"] dynamic_keywords=false
+  fn makepath min=1 max=18446744073709551615 ret=Tuple params=[] dynamic_keywords=false
   const ENABLE_USER_SITE ty=Bool
   const USER_SITE ty=Any
   const USER_BASE ty=Any
@@ -4127,6 +4167,9 @@ module ctypes
   fn _loader_init min=1 max=2 ret=None params=[] dynamic_keywords=false
   fn _loader_load min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _loader_getitem min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _com_error_hresult min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _com_error_text min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _com_error_details min=1 max=1 ret=Any params=[] dynamic_keywords=false
   const _CData ty=Any
   const _SimpleCData ty=Any
   const _Pointer ty=Any
@@ -4183,6 +4226,7 @@ module ctypes
   const FUNCFLAG_USE_LASTERROR ty=Int
   const SIZEOF_TIME_T ty=Int
   const __version__ ty=Str
+  const COMError ty=Any
 module _ctypes
   fn sizeof min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn alignment min=1 max=1 ret=Int params=[] dynamic_keywords=false
@@ -4233,6 +4277,9 @@ module _ctypes
   fn _loader_init min=1 max=2 ret=None params=[] dynamic_keywords=false
   fn _loader_load min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _loader_getitem min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _com_error_hresult min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _com_error_text min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _com_error_details min=1 max=1 ret=Any params=[] dynamic_keywords=false
   const _CData ty=Any
   const _SimpleCData ty=Any
   const _Pointer ty=Any
@@ -4289,6 +4336,7 @@ module _ctypes
   const FUNCFLAG_USE_LASTERROR ty=Int
   const SIZEOF_TIME_T ty=Int
   const __version__ ty=Str
+  const COMError ty=Any
 module locale
   fn setlocale min=1 max=2 ret=Str params=[] dynamic_keywords=false
   fn getlocale min=0 max=1 ret=Tuple params=[] dynamic_keywords=false
@@ -5243,6 +5291,7 @@ module posix
   fn remove min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn unlink min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn rename min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn replace min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn symlink min=2 max=3 ret=None params=["src", "dst", "target_is_directory"] dynamic_keywords=false
   fn link min=2 max=2 ret=None params=["src", "dst"] dynamic_keywords=false
   fn access min=2 max=2 ret=Bool params=[] dynamic_keywords=false
@@ -5408,6 +5457,7 @@ module posixpath
   fn islink min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn isjunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn samefile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
+  fn sameopenfile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn samestat min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn expanduser min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn abspath min=1 max=1 ret=Str params=[] dynamic_keywords=false
@@ -5447,6 +5497,7 @@ module ntpath
   fn islink min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn isjunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn samefile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
+  fn sameopenfile min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn samestat min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn expanduser min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn abspath min=1 max=1 ret=Str params=[] dynamic_keywords=false
@@ -5733,9 +5784,21 @@ module _sysconfig
   const abiflags ty=Str
   const platform ty=Str
 module faulthandler
-  fn enable min=0 max=2 ret=None params=["file", "all_threads"] dynamic_keywords=false
-  fn disable min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn enable min=0 max=3 ret=None params=["file", "all_threads", "c_stack"] dynamic_keywords=false
+  fn disable min=0 max=0 ret=Bool params=[] dynamic_keywords=false
   fn is_enabled min=0 max=0 ret=Bool params=[] dynamic_keywords=false
+  fn dump_traceback min=0 max=2 ret=None params=["file", "all_threads"] dynamic_keywords=false
+  fn dump_traceback_later min=1 max=4 ret=None params=["timeout", "repeat", "file", "exit"] dynamic_keywords=false
+  fn cancel_dump_traceback_later min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn dump_c_stack min=0 max=1 ret=None params=["file"] dynamic_keywords=false
+  fn register min=1 max=4 ret=None params=["signum", "file", "all_threads", "chain"] dynamic_keywords=false
+  fn unregister min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn _sigsegv min=0 max=1 ret=None params=[] dynamic_keywords=false
+  fn _sigabrt min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn _sigfpe min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn _read_null min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn _stack_overflow min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn _fatal_error_c_thread min=0 max=0 ret=None params=[] dynamic_keywords=false
 module _suggestions
   fn _generate_suggestions min=2 max=2 ret=Any params=[] dynamic_keywords=false
 module runpy
@@ -5751,9 +5814,9 @@ module _json
   const JSONDecodeError ty=Any
 module _csv
   fn reader min=1 max=2 ret=Any params=["file", "dialect"] dynamic_keywords=true
-  fn writer min=1 max=1 ret=Any params=["file"] dynamic_keywords=false
+  fn writer min=1 max=2 ret=Any params=["file", "dialect"] dynamic_keywords=true
   fn DictReader min=1 max=1 ret=Any params=["file"] dynamic_keywords=true
-  fn DictWriter min=2 max=2 ret=Any params=["file", "fieldnames"] dynamic_keywords=false
+  fn DictWriter min=2 max=5 ret=Any params=["file", "fieldnames", "restval", "extrasaction", "dialect"] dynamic_keywords=true
   fn register_dialect min=1 max=2 ret=None params=["name", "dialect"] dynamic_keywords=true
   fn unregister_dialect min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn get_dialect min=1 max=1 ret=Any params=[] dynamic_keywords=false
@@ -5911,6 +5974,24 @@ module _asyncio
   const coroutines ty=Any
   const events ty=Any
   const staggered ty=Any
+  const Future ty=Any
+  const future_add_to_awaited_by ty=Any
+  const future_discard_from_awaited_by ty=Any
+  const Task ty=Any
+  const all_tasks ty=Any
+  const _register_task ty=Any
+  const _register_eager_task ty=Any
+  const _unregister_task ty=Any
+  const _unregister_eager_task ty=Any
+  const _enter_task ty=Any
+  const _leave_task ty=Any
+  const _swap_current_task ty=Any
+  const get_running_loop ty=Any
+  const get_event_loop ty=Any
+  const _get_running_loop ty=Any
+  const _set_running_loop ty=Any
+  const isfuture ty=Any
+  const iscoroutine ty=Any
 module _multiprocessing
   fn Process min=1 max=3 ret=Any params=["target", "args", "name"] dynamic_keywords=false
   fn Queue min=0 max=1 ret=Any params=["maxsize"] dynamic_keywords=false
@@ -6180,11 +6261,12 @@ module _testinternalcapi
   fn DecodeLocaleEx min=1 max=3 ret=Str params=[] dynamic_keywords=false
   fn get_co_framesize min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn get_co_localskinds min=1 max=1 ret=Dict params=[] dynamic_keywords=false
+  fn get_getpath_codeobject min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn _PyTraceMalloc_GetTraceback min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn new_instruction_sequence min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn compiler_codegen min=3 max=4 ret=Any params=[] dynamic_keywords=false
   fn optimize_cfg min=3 max=3 ret=Any params=[] dynamic_keywords=false
   fn assemble_code_object min=3 max=3 ret=Any params=[] dynamic_keywords=false
-  fn get_getpath_codeobject min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn code_returns_only_none min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn get_code_var_counts min=1 max=5 ret=Dict params=["code", "globalnames", "attrnames", "globalsns", "builtinsns"] dynamic_keywords=false
   fn verify_stateless_code min=1 max=4 ret=None params=["code", "globalnames", "globalsns", "builtinsns"] dynamic_keywords=false
@@ -6304,6 +6386,7 @@ module _hashlib
   const HMAC ty=Any
   const UnsupportedDigestmodError ty=Any
   const openssl_md_meth_names ty=Set
+  const _GIL_MINSIZE ty=Int
 module _sha1
   fn sha1 min=0 max=1 ret=Any params=["data"] dynamic_keywords=false
 module _sha2
@@ -6311,6 +6394,7 @@ module _sha2
   fn sha256 min=0 max=1 ret=Any params=["data"] dynamic_keywords=false
   fn sha384 min=0 max=1 ret=Any params=["data"] dynamic_keywords=false
   fn sha512 min=0 max=1 ret=Any params=["data"] dynamic_keywords=false
+  const _GIL_MINSIZE ty=Int
 module _sha3
   fn sha3_224 min=0 max=1 ret=Any params=["data"] dynamic_keywords=false
   fn sha3_256 min=0 max=1 ret=Any params=["data"] dynamic_keywords=false
@@ -6522,6 +6606,10 @@ module readline
   fn add_history min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn get_history_item min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn set_startup_hook min=0 max=1 ret=None params=[] dynamic_keywords=false
+  fn set_completion_display_matches_hook min=0 max=1 ret=None params=[] dynamic_keywords=false
+  fn replace_history_item min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn remove_history_item min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn append_history_file min=1 max=2 ret=None params=[] dynamic_keywords=false
   fn clear_history min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn get_history_length min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn set_history_length min=1 max=1 ret=None params=[] dynamic_keywords=false
@@ -6893,6 +6981,9 @@ module _hydro_sidecar
   fn alive min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   const PROTOCOL_VERSION ty=Int
   const MAX_FRAME ty=Int
+module _posixshmem
+  fn shm_open min=2 max=4 ret=Int params=["path", "flags", "mode", "dir_fd"] dynamic_keywords=false
+  fn shm_unlink min=1 max=2 ret=None params=["path", "dir_fd"] dynamic_keywords=false
 module _testcapi
   fn config_get min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn pyobject_vectorcall min=3 max=3 ret=Any params=[] dynamic_keywords=false

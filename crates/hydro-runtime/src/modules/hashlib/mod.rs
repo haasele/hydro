@@ -57,6 +57,9 @@ const MAX_DIGEST_BYTES: usize = 64;
 /// The longest block any algorithm buffers: SHAKE-128's 168-byte sponge rate
 /// (BLAKE2b/2s buffer at most 128 bytes, the SHA-2 family less).
 const MAX_BLOCK_BYTES: usize = 168;
+/// CPython's `HASHLIB_GIL_MINSIZE` (`Modules/hashlib.h`): the input length
+/// above which the accelerator modules release the interpreter lock.
+const HASHLIB_GIL_MINSIZE: i64 = 2048;
 
 fn type_error(message: &str) -> i64 {
     exc::raise_with_message(TYPE_ERROR, message)
@@ -2988,6 +2991,19 @@ pub(crate) fn constant_named(module: &str, name: &str) -> Option<i64> {
             exc::exception_class(VALUE_ERROR)
         }
         "UnknownHashError" if module == "_hmac" => exc::exception_class(VALUE_ERROR),
+        // CPython's `HASHLIB_GIL_MINSIZE` (`Modules/hashlib.h`): the input
+        // length at which the accelerators stop holding the interpreter lock
+        // while they hash. Hydro's digests never take a process-wide lock, so
+        // the constant only publishes the threshold the accelerator modules
+        // report (`test_hmac` uses it to size its "large update" case).
+        "_GIL_MINSIZE"
+            if matches!(
+                module,
+                "_hashlib" | "_sha1" | "_sha2" | "_md5" | "_blake2" | "_hmac"
+            ) =>
+        {
+            int_result(HASHLIB_GIL_MINSIZE)
+        }
         "NAMESPACE_DNS" => value::str_alloc(uuid_display(&NAMESPACE_DNS)),
         "NAMESPACE_URL" => value::str_alloc(uuid_display(&NAMESPACE_URL)),
         "NAMESPACE_OID" => value::str_alloc(uuid_display(&NAMESPACE_OID)),

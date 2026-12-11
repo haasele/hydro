@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_FUNCTIONS: [FunctionSpec; 114] = [
+pub(crate) static OS_FUNCTIONS: [FunctionSpec; 115] = [
         f("getpid", 0, 0, Type::Int),
         f("getppid", 0, 0, Type::Int),
         f("cpu_count", 0, 0, Type::Int),
@@ -44,7 +44,11 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 114] = [
         // accepts `dir_fd` through its supplemental member spec, but only the
         // portable single-argument form is declared here.
         f("unlink", 1, 1, Type::None),
+        // `rename(src, dst)` and `replace(src, dst)`: both are `rename(2)`, so
+        // an existing destination is replaced atomically. Every parameter is
+        // positional-only in CPython's C implementation.
         f("rename", 2, 2, Type::None),
+        f("replace", 2, 2, Type::None),
         // `symlink(src, dst, target_is_directory=False, *, dir_fd=None)` and
         // `link(src, dst, *, src_dir_fd=None, dst_dir_fd=None,
         // follow_symlinks=True)`: POSIX link creation. The Windows-only
@@ -456,6 +460,17 @@ mod tests {
             closerange.params.is_empty(),
             "os.closerange is a C-level function with positional-only parameters"
         );
+    }
+
+    #[test]
+    fn os_replace_shares_the_rename_signature() {
+        let rename = function("os", "rename").expect("os.rename");
+        let replace = function("os", "replace").expect("os.replace");
+        assert_eq!(
+            (replace.min_args, replace.max_args, replace.ret),
+            (rename.min_args, rename.max_args, rename.ret)
+        );
+        assert!(replace.params.is_empty(), "os.replace is positional-only");
     }
 
     #[test]

@@ -37,6 +37,22 @@ use crate::Type;
         assert!(reader.dynamic_keywords);
         assert!(function("csv", "DictReader").unwrap().dynamic_keywords);
 
+        // `writer(csvfile, dialect='excel', **fmtparams)` takes the dialect and
+        // every format parameter (`lineterminator` included), and
+        // `DictWriter(f, fieldnames, restval, extrasaction, dialect, **kwds)`
+        // forwards the same names to the writer it wraps.
+        let writer = function("csv", "writer").expect("csv.writer");
+        assert_eq!((writer.min_args, writer.max_args), (1, 2));
+        assert_eq!(writer.params, &["file", "dialect"][..]);
+        assert!(writer.dynamic_keywords);
+        let dict_writer = function("csv", "DictWriter").expect("csv.DictWriter");
+        assert_eq!((dict_writer.min_args, dict_writer.max_args), (2, 5));
+        assert_eq!(
+            dict_writer.params,
+            &["file", "fieldnames", "restval", "extrasaction", "dialect"][..]
+        );
+        assert!(dict_writer.dynamic_keywords);
+
         // The classes are module constants resolved by the runtime.
         for name in ["Dialect", "Sniffer", "Error"] {
             assert_eq!(
@@ -1837,9 +1853,11 @@ use crate::Type;
                 "{alias}.functions must be the {target} table"
             );
             // `_multiprocessing` extends the shared constant table with the
-            // native `SemLock` type the accelerator alone exports; every other
-            // alias reuses the target table verbatim.
-            if alias != "_multiprocessing" {
+            // native `SemLock` type the accelerator alone exports, and
+            // `_asyncio` with the `Future`/`Task` classes and loop helpers the
+            // C accelerator provides; every other alias reuses the target
+            // table verbatim.
+            if alias != "_multiprocessing" && alias != "_asyncio" {
                 assert!(
                     std::ptr::eq(alias_spec.constants, target_spec.constants),
                     "{alias}.constants must be the {target} table"

@@ -49,5 +49,8 @@ pub static _HASHLIB: ModuleSpec = ModuleSpec {
         c("HMAC", Type::Any),
         c("UnsupportedDigestmodError", Type::Any),
         c("openssl_md_meth_names", Type::Set),
+        // `_GIL_MINSIZE`: CPython's `HASHLIB_GIL_MINSIZE`, the input length at
+        // which the accelerator releases the interpreter lock while it hashes.
+        c("_GIL_MINSIZE", Type::Int),
     ],
 };

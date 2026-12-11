@@ -14,6 +14,10 @@
 //! `addsitedir()` raises `NotImplementedError`: the import system consults no
 //! runtime-mutable directory list, so silently accepting a path would claim
 //! that packages from it become importable.
+//!
+//! `makepath()` is pure path arithmetic over `os.path`, so it answers exactly
+//! what CPython's `site.makepath` answers even though nothing consumes its
+//! result here.
 
 use super::ModuleDef;
 
@@ -53,6 +57,38 @@ pub(crate) fn constant(name: &str) -> i64 {
     }
 }
 
+/// `site.makepath(*paths)`: the candidate's absolute and normalized spellings.
+///
+/// CPython joins the parts (`os.path.join`), makes the result absolute and
+/// returns `(abs_path, os.path.normcase(abs_path))`. An `OSError` from
+/// `abspath` is swallowed, so the joined path is reported unchanged; any
+/// other failure (a non-string part) propagates.
+fn makepath(args: &[i64]) -> i64 {
+    let joined = crate::modules::os::os_path_join(args);
+    if exc::pending() {
+        return NONE;
+    }
+    let roots = heap::root_values(&[joined]);
+    let absolute = crate::modules::os::os_path_abspath(joined);
+    let absolute = if exc::pending() {
+        if !exc::is_os_error_tag(exc::pending_tag() as u32) {
+            heap::release_roots(roots);
+            return NONE;
+        }
+        exc::clear();
+        joined
+    } else {
+        absolute
+    };
+    // Both spellings stay rooted while `normcase` and the tuple allocate.
+    let outer = heap::root_values(&[joined, absolute]);
+    let normalized = crate::modules::os::os_path_normcase(absolute);
+    let result = value::tuple_new(vec![absolute, normalized]);
+    heap::release_roots(outer);
+    heap::release_roots(roots);
+    result
+}
+
 /// Dispatches a native `site` function.
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
@@ -60,6 +96,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         // do (and no error to report) for both the no-argument and
         // `known_paths` forms.
         "main" => NONE,
+        "makepath" => makepath(args),
         "addsitedir" => {
             let path = args.first().copied().unwrap_or(NONE);
             if value::as_str(path).is_none() {
@@ -88,3 +125,28 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     constant: Some(|name| Some(constant(name))),
     ..ModuleDef::EMPTY
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn makepath_returns_the_absolute_and_normalized_spellings() {
+        exc::init();
+        let joined = call(
+            "makepath",
+            &[
+                value::str_alloc("Beginning".to_string()),
+                value::str_alloc("End".to_string()),
+            ],
+        );
+        assert!(!exc::pending(), "site.makepath raised");
+        let pair = value::as_tuple(joined).expect("makepath returns a 2-tuple");
+        assert_eq!(pair.len(), 2);
+        let absolute = value::as_str(pair[0]).expect("absolute spelling");
+        assert!(absolute.starts_with('/'), "{absolute}");
+        assert!(absolute.ends_with("Beginning/End"), "{absolute}");
+        // POSIX `normcase` is the identity, so the second element repeats it.
+        assert_eq!(value::as_str(pair[1]), Some(absolute));
+    }
+}
