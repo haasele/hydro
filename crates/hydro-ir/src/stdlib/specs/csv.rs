@@ -7,15 +7,24 @@ pub(crate) static CSV_FUNCTIONS: [FunctionSpec; 9] = [
         // accepts `dialect` positionally and every dialect format parameter by
         // keyword, exactly like CPython's `_csv.reader`.
         kw_dynamic("reader", 1, 2, Type::Any, &["file", "dialect"]),
-        // `writer(file, dialect='excel', **fmtparams)` is declared without the
-        // dialect plumbed through the writer object; the keyword surface stays
-        // closed so a dialect call fails loudly instead of being ignored.
-        kw("writer", 1, 1, Type::Any, &["file"]),
+        // `writer(file, dialect='excel', **fmtparams)`: CPython's writer takes
+        // the dialect positionally or by name and forwards every remaining
+        // format parameter (including `lineterminator`) to the writer dialect.
+        kw_dynamic("writer", 1, 2, Type::Any, &["file", "dialect"]),
         // `DictReader(f, fieldnames=None, restkey=None, restval=None,
         // dialect='excel', *args, **kwds)`: `dialect` and the format
         // parameters are keyword-only here.
         kw_dynamic("DictReader", 1, 1, Type::Any, &["file"]),
-        kw("DictWriter", 2, 2, Type::Any, &["file", "fieldnames"]),
+        // `DictWriter(f, fieldnames, restval='', extrasaction='raise',
+        // dialect='excel', *args, **kwds)` forwards the format parameters to
+        // the writer it wraps, so `lineterminator` works here too.
+        kw_dynamic(
+            "DictWriter",
+            2,
+            5,
+            Type::Any,
+            &["file", "fieldnames", "restval", "extrasaction", "dialect"],
+        ),
         // The process-global dialect registry. `register_dialect` takes the
         // base dialect as its second positional/keyword argument and any
         // remaining `**fmtparams`.

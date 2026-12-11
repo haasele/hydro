@@ -27,6 +27,29 @@ pub static SHUTIL: ModuleSpec = ModuleSpec {
             Type::None,
             &["src", "dst", "follow_symlinks"],
         ),
+        // `make_archive(base_name, format, root_dir=None, base_dir=None,
+        // verbose=0, dry_run=0, owner=None, group=None, logger=None)`: writes
+        // a zip/tar archive and returns its filename. CPython implements it in
+        // Python on top of `tarfile`/`zipfile`; the runtime writes the archive
+        // itself, so every parameter has a positional slot the frontend can
+        // bind a keyword call into.
+        kw(
+            "make_archive",
+            2,
+            9,
+            Type::Str,
+            &[
+                "base_name",
+                "format",
+                "root_dir",
+                "base_dir",
+                "verbose",
+                "dry_run",
+                "owner",
+                "group",
+                "logger",
+            ],
+        ),
     ],
     constants: &[],
 };

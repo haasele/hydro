@@ -2466,15 +2466,60 @@ fn await_scheduled_task(value: i64, ptr: *mut FiberState) -> i64 {
     }
 }
 
+/// Drives a duck-typed awaitable (`value.__await__()`).
+///
+/// Returns `value` unchanged when the object does not implement `__await__`:
+/// the runtime has no other awaitables, so callers that already awaited a
+/// plain value keep their previous behaviour. When `__await__` exists its
+/// iterator is driven to completion and its result returned; a `StopIteration`
+/// carries the awaited value and any other exception propagates.
+fn drive_duck_awaitable(value: i64) -> i64 {
+    let method = crate::core::methods::getattr(value, b"__await__".as_ptr(), 9);
+    if exc::pending() {
+        if exc::pending_tag() == ATTRIBUTE_ERROR as i64 {
+            let _ = exc::clear();
+            return value;
+        }
+        return NONE;
+    }
+    if method == NONE {
+        return value;
+    }
+    let method_roots = crate::heap::root_values(&[method]);
+    let iterator = crate::core::builtins::call(method, 0, std::ptr::null());
+    crate::heap::release_roots(method_roots);
+    if exc::pending() {
+        return NONE;
+    }
+    let is_generator = value::fiber_raw(iterator).is_some();
+    let roots = crate::heap::root_values(&[iterator]);
+    let mut sent = NONE;
+    loop {
+        match advance_delegate(iterator, is_generator, sent) {
+            DelegateStep::Item(_) => sent = NONE,
+            DelegateStep::Done(result) => {
+                crate::heap::release_roots(roots);
+                return result;
+            }
+            DelegateStep::Failed => {
+                crate::heap::release_roots(roots);
+                return NONE;
+            }
+        }
+    }
+}
+
 /// `hydro_await`: drives an awaitable value.
 ///
-/// Non-fiber values are returned unchanged (Hydro has no other awaitables). A
-/// coroutine/generator fiber is resumed until it finishes. A suspension with
-/// a wait request either suspends the calling fiber with the same request
-/// (nested `await`) or is serviced synchronously at the top level.
+/// A coroutine/generator fiber is resumed until it finishes. Any other value
+/// that implements `__await__` (a "duck coroutine" such as a class instance
+/// with an `__await__` generator) has that iterator driven to completion; a
+/// value with neither form is returned unchanged. A suspension with a wait
+/// request either suspends the calling fiber with the same request (nested
+/// `await`) or is serviced synchronously at the top level.
 pub(crate) fn await_value(value: i64) -> i64 {
     let Some(ptr) = value::fiber_raw(value) else {
-        return value;
+        return drive_duck_awaitable(value);
     };
     if current_ptr() == Some(ptr) {
         return exc::raise_with_message(RUNTIME_ERROR, "cannot await the running coroutine");

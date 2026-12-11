@@ -209,3 +209,154 @@ fn csv_reader_honours_dialect_keywords() {
     heap::release_roots(derived_roots);
     heap::release_roots(attr_roots);
 }
+
+#[test]
+fn csv_writer_honours_the_lineterminator_keyword() {
+    let dir = temp_root("csv-writer-lineterminator");
+    let path = dir.join("out.csv");
+    let target = string(path.to_str().expect("UTF-8 temp path"));
+    let file = call("io", "open", &[target, string("w")]);
+    assert!(!exc::pending(), "open failed: {}", message());
+    let writer = call_kw(
+        "csv",
+        "writer",
+        &[file],
+        &[("lineterminator", string("\n"))],
+    );
+    assert!(!exc::pending(), "writer failed: {}", message());
+    // The writer exposes the dialect it resolved.
+    let dialect = attribute(writer, "dialect");
+    assert_eq!(
+        value::as_str(attribute(dialect, "lineterminator")),
+        Some("\n")
+    );
+    assert_eq!(value::as_str(attribute(dialect, "delimiter")), Some(","));
+
+    let row = value::list_new(vec![string("a"), int(1)]);
+    assert_eq!(method(writer, "writerow", &[row]), NONE);
+    assert!(!exc::pending(), "writerow failed: {}", message());
+    // A one-field empty record stays quoted, so it is not read back as a
+    // blank line.
+    assert_eq!(
+        method(writer, "writerow", &[value::list_new(vec![NONE])]),
+        NONE
+    );
+    assert!(!exc::pending(), "writerow failed: {}", message());
+    method(file, "close", &[]);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read csv fixture"),
+        "a,1\n\"\"\n"
+    );
+}
+
+#[test]
+fn csv_writer_applies_dialects_and_quoting_modes() {
+    let dir = temp_root("csv-writer-dialect");
+    let path = dir.join("dialect.csv");
+    let target = string(path.to_str().expect("UTF-8 temp path"));
+    let file = call("io", "open", &[target, string("w")]);
+    // `quoting=QUOTE_ALL` quotes every field; `dialect='unix'` also switches
+    // the record terminator to "\n".
+    let writer = call_kw(
+        "csv",
+        "writer",
+        &[file],
+        &[("dialect", string("unix")), ("quoting", int(1))],
+    );
+    assert!(!exc::pending(), "writer failed: {}", message());
+    let row = value::list_new(vec![string("a"), int(1)]);
+    assert_eq!(method(writer, "writerow", &[row]), NONE);
+    assert!(!exc::pending(), "writerow failed: {}", message());
+    method(file, "close", &[]);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read csv fixture"),
+        "\"a\",\"1\"\n"
+    );
+
+    // `QUOTE_NONE` cannot represent a single empty field.
+    let path = dir.join("quote-none.csv");
+    let target = string(path.to_str().expect("UTF-8 temp path"));
+    let file = call("io", "open", &[target, string("w")]);
+    let writer = call_kw(
+        "csv",
+        "writer",
+        &[file],
+        &[("quoting", int(3)), ("escapechar", string("\\"))],
+    );
+    assert!(!exc::pending(), "writer failed: {}", message());
+    assert_eq!(
+        method(writer, "writerow", &[value::list_new(vec![string("p,q")])]),
+        NONE
+    );
+    assert!(!exc::pending(), "writerow failed: {}", message());
+    assert_eq!(
+        method(writer, "writerow", &[value::list_new(vec![string("")])]),
+        NONE
+    );
+    assert!(exc::pending(), "an empty QUOTE_NONE record must raise csv.Error");
+    exc::clear();
+    method(file, "close", &[]);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read csv fixture"),
+        "p\\,q\r\n"
+    );
+}
+
+#[test]
+fn csv_dict_writer_forwards_the_lineterminator_keyword() {
+    let dir = temp_root("csv-dictwriter-lineterminator");
+    let path = dir.join("dict.csv");
+    let target = string(path.to_str().expect("UTF-8 temp path"));
+    let file = call("io", "open", &[target, string("w")]);
+    let fieldnames = value::list_new(vec![string("f1"), string("f2")]);
+    let writer = call_kw(
+        "csv",
+        "DictWriter",
+        &[file, fieldnames],
+        &[("lineterminator", string("|"))],
+    );
+    assert!(!exc::pending(), "DictWriter failed: {}", message());
+    assert_eq!(method(writer, "writeheader", &[]), NONE);
+    assert!(!exc::pending(), "writeheader failed: {}", message());
+    let row = value::dict_new(vec![(string("f1"), int(10))]);
+    assert_eq!(method(writer, "writerow", &[row]), NONE);
+    assert!(!exc::pending(), "writerow failed: {}", message());
+    method(file, "close", &[]);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read csv fixture"),
+        "f1,f2|10,|"
+    );
+
+    // `extrasaction='ignore'` drops keys outside `fieldnames`.
+    let path = dir.join("ignore.csv");
+    let target = string(path.to_str().expect("UTF-8 temp path"));
+    let file = call("io", "open", &[target, string("w")]);
+    let fieldnames = value::list_new(vec![string("f1")]);
+    let writer = call_kw(
+        "csv",
+        "DictWriter",
+        &[file, fieldnames],
+        &[("extrasaction", string("IGNORE"))],
+    );
+    assert!(!exc::pending(), "DictWriter failed: {}", message());
+    let row = value::dict_new(vec![(string("f1"), int(1)), (string("f9"), int(9))]);
+    assert_eq!(method(writer, "writerow", &[row]), NONE);
+    assert!(!exc::pending(), "writerow failed: {}", message());
+    method(file, "close", &[]);
+    assert_eq!(std::fs::read_to_string(&path).expect("read csv"), "1\r\n");
+
+    // An extrasaction the writer does not know is a ValueError.
+    let path = dir.join("bad-extrasaction.csv");
+    let target = string(path.to_str().expect("UTF-8 temp path"));
+    let file = call("io", "open", &[target, string("w")]);
+    let fieldnames = value::list_new(vec![string("f1")]);
+    call_kw(
+        "csv",
+        "DictWriter",
+        &[file, fieldnames],
+        &[("extrasaction", string("raised"))],
+    );
+    assert!(exc::pending(), "an unknown extrasaction must raise");
+    exc::clear();
+    method(file, "close", &[]);
+}

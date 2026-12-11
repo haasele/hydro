@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::modules::helpers::test_support::attribute;
+
 fn int(n: i64) -> i64 {
     value::encode_int(n).expect("representable")
 }
@@ -239,4 +241,29 @@ fn wintypes_exposes_the_portable_aliases() {
     // Repeated access returns the same module value.
     assert_eq!(constant("wintypes"), module);
     assert!(!exc::pending());
+}
+
+#[test]
+fn com_error_is_an_oserror_subclass_with_the_documented_attributes() {
+    exc::init();
+    let class = constant("COMError");
+    assert!(!exc::pending(), "COMError is missing");
+    // `_ctypes` and `ctypes` share one class value.
+    assert_eq!(constant("COMError"), class);
+
+    let details = value::tuple_new(vec![string("description")]);
+    let instance = crate::builtins::call(class, 3, [int(-1), string("text"), details].as_ptr());
+    assert!(!exc::pending(), "COMError() raised");
+    assert_eq!(value::as_integer(attribute(instance, "hresult")), Some(-1));
+    assert_eq!(value::as_str(attribute(instance, "text")), Some("text"));
+    let stored = attribute(instance, "details");
+    assert!(!exc::pending(), "COMError attribute getters must not raise");
+    assert_eq!(value::as_tuple(stored).map(|items| items.len()), Some(1));
+
+    // `OSError` is the base class, so `except OSError` catches it.
+    let oserror = crate::exc::exception_class(OS_ERROR);
+    let isinstance = crate::modules::module_get_by_name("builtins", "isinstance");
+    let matched = crate::builtins::call(isinstance, 2, [instance, oserror].as_ptr());
+    assert!(!exc::pending(), "isinstance raised");
+    assert_eq!(matched, value::TRUE);
 }

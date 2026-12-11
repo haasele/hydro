@@ -1,9 +1,16 @@
 //! `csv` / `_csv`: dialect-aware CSV reading and writing.
 //!
-//! The reader and writer surfaces live in [`crate::csv`]; this module owns the
+//! The reader's row storage lives in [`crate::csv`]; this module owns the
 //! dialect registry (`excel`, `excel-tab`, `unix`, plus registered dialects),
-//! the `csv.Dialect`/`Sniffer`/`Error` classes, the format-parameter rules and
-//! the generalised parser used when a dialect is passed explicitly.
+//! the `csv.Dialect`/`Sniffer`/`Error` classes, the format-parameter rules, the
+//! generalised parser used when a dialect is passed explicitly, and the
+//! `csv.writer`/`csv.DictWriter` objects themselves.
+//!
+//! A writer is an instance of the cached `writer` class (or of its
+//! `DictWriter` subclass). Its attribute table holds the target, the resolved
+//! dialect and, for the dict variant, the field names, so every format
+//! parameter — `lineterminator` included — is honoured when a record is
+//! serialised and the collector keeps the target alive.
 //!
 //! `csv` is the public CPython module and `_csv` its C accelerator; both
 //! spellings serve the same implementation, so every `*_module` hook accepts
@@ -14,6 +21,10 @@ use super::*;
 
 const CSV_QUOTE_MINIMAL: i64 = 0;
 const CSV_QUOTE_ALL: i64 = 1;
+const CSV_QUOTE_NONNUMERIC: i64 = 2;
+const CSV_QUOTE_NONE: i64 = 3;
+const CSV_QUOTE_STRINGS: i64 = 4;
+const CSV_QUOTE_NOTNULL: i64 = 5;
 
 /// One resolved CSV dialect: the eight attributes `_csv.Dialect` stores.
 ///
@@ -244,6 +255,12 @@ fn csv_type_error(message: String) -> i64 {
     exc::raise_with_message(TYPE_ERROR, &message)
 }
 
+/// Raises `ValueError(message)`, the class CPython's `DictWriter` uses for a
+/// row with keys outside `fieldnames`.
+fn csv_value_error(message: &str) -> i64 {
+    exc::raise_with_message(VALUE_ERROR, message)
+}
+
 /// Reads one attribute from a dialect class or instance without running user
 /// attribute hooks: instance values first, then the class linearization.
 fn csv_dialect_attr(target: i64, name: &str) -> Option<i64> {
@@ -392,12 +409,59 @@ pub(crate) fn csv_call(function: &str, args: &[i64]) -> i64 {
             Some(&dialect) => csv_reader_with(args[0], Some(dialect), &[], false, "csv.reader"),
             None => crate::csv::reader_new(args[0]),
         },
-        "writer" => crate::csv::writer_new(args[0]),
+        // `writer(file, dialect='excel', **fmtparams)`: the positional shape
+        // also accepts the dialect, like CPython's `_csv.writer`.
+        "writer" => {
+            let Some(&file) = args.first() else {
+                return csv_type_error("csv.writer() missing required argument 'file'".to_string());
+            };
+            csv_writer_with(file, args.get(1).copied(), &[], "csv.writer")
+        }
         "DictReader" => match args.get(1) {
-            Some(&dialect) => csv_reader_with(args[0], Some(dialect), &[], true, "csv.DictReader"),
+            Some(&dialect) => {
+                csv_reader_with(args[0], Some(dialect), &[], true, "csv.DictReader")
+            }
             None => crate::csv::dict_reader_new(args[0]),
         },
-        "DictWriter" => crate::csv::dict_writer_new(args[0], args[1]),
+        // `DictWriter(f, fieldnames, restval='', extrasaction='raise',
+        // dialect='excel', **kwds)`.
+        "DictWriter" => {
+            let Some(&file) = args.first() else {
+                return csv_type_error(
+                    "csv.DictWriter() missing required argument 'f'".to_string(),
+                );
+            };
+            let Some(&fieldnames) = args.get(1) else {
+                return csv_type_error(
+                    "csv.DictWriter() missing required argument 'fieldnames'".to_string(),
+                );
+            };
+            csv_dict_writer_with(
+                file,
+                fieldnames,
+                args.get(2).copied().unwrap_or(NONE),
+                args.get(3).copied().unwrap_or(NONE),
+                args.get(4).copied(),
+                &[],
+            )
+        }
+        // Writer methods, reached through a native function value bound to the
+        // writer instance (the receiver is the first argument).
+        "writer.writerow" => {
+            let Some(&writer) = args.first() else {
+                return csv_type_error("writer.writerow() missing self".to_string());
+            };
+            csv_writerow(writer, args.get(1).copied().unwrap_or(NONE))
+        }
+        "writer.writerows" => {
+            let Some(&writer) = args.first() else {
+                return csv_type_error("writer.writerows() missing self".to_string());
+            };
+            csv_writerows(writer, args.get(1).copied().unwrap_or(NONE))
+        }
+        "writer.writeheader" => csv_writeheader(args.first().copied().unwrap_or(NONE)),
+        // `str(csv.writer(...))` keeps the accelerator's rendering.
+        "writer.__str__" => value::str_from_bytes(b"<csv.writer>"),
         "register_dialect" => {
             let Some(&name) = args.first() else {
                 return csv_type_error(
@@ -446,6 +510,51 @@ pub(crate) fn csv_call_kw(function: &str, args: &[i64], keywords: &[(String, i64
                 }
             }
             csv_reader_with(file, dialect, &fmtparams, dict_mode, function_name)
+        }
+        // `csv.writer(file, dialect='excel', **fmtparams)`: the dialect may be
+        // named or positional and every other name is a format parameter
+        // (`lineterminator`, `delimiter`, `quoting`, ...).
+        "writer" => {
+            let Some(&file) = args.first() else {
+                return csv_type_error("csv.writer() missing required argument 'file'".to_string());
+            };
+            let (dialect, fmtparams) =
+                match csv_writer_dialect_args(args.get(1).copied(), keywords, "csv.writer") {
+                    Ok(options) => options,
+                    Err(error) => return error,
+                };
+            csv_writer_with(file, dialect, &fmtparams, "csv.writer")
+        }
+        // `csv.DictWriter(f, fieldnames, restval='', extrasaction='raise',
+        // dialect='excel', **kwds)`: like CPython's Python class, the format
+        // parameters pass through to the writer it wraps.
+        "DictWriter" => {
+            let Some(&file) = args.first() else {
+                return csv_type_error(
+                    "csv.DictWriter() missing required argument 'f'".to_string(),
+                );
+            };
+            let Some(&fieldnames) = args.get(1) else {
+                return csv_type_error(
+                    "csv.DictWriter() missing required argument 'fieldnames'".to_string(),
+                );
+            };
+            let (dialect, fmtparams) = match csv_writer_dialect_args(
+                args.get(4).copied(),
+                keywords,
+                "csv.DictWriter",
+            ) {
+                Ok(options) => options,
+                Err(error) => return error,
+            };
+            csv_dict_writer_with(
+                file,
+                fieldnames,
+                args.get(2).copied().unwrap_or(NONE),
+                args.get(3).copied().unwrap_or(NONE),
+                dialect,
+                &fmtparams,
+            )
         }
         "register_dialect" => {
             let Some(&name) = args.first() else {
@@ -830,6 +939,653 @@ fn csv_sniff(args: &[i64]) -> i64 {
         ..CsvDialect::excel()
     };
     csv_dialect_instance(&dialect)
+}
+
+// -------------------------------------------------------------------------
+// Writer objects
+// -------------------------------------------------------------------------
+
+/// Instance attribute holding the writer's target file object.
+const WRITER_TARGET: &str = "_file";
+/// Instance attribute holding a `DictWriter`'s field names.
+const WRITER_FIELDNAMES: &str = "fieldnames";
+/// Instance attribute holding a `DictWriter`'s `restval`.
+const WRITER_RESTVAL: &str = "_restval";
+/// Instance attribute holding a `DictWriter`'s normalised `extrasaction`.
+const WRITER_EXTRASACTION: &str = "_extrasaction";
+
+/// What a `DictWriter` does with keys outside `fieldnames`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtrasAction {
+    Raise,
+    Ignore,
+}
+
+/// Cached `csv.writer` class: `csv.writer(...)` returns an instance of it.
+///
+/// The object keeps its target file, its resolved dialect and (for the
+/// `DictWriter` subclass) the field names in its attribute table, which the
+/// collector traces — the file therefore stays open as long as the writer is
+/// reachable, matching CPython's C writer holding a reference to it.
+fn csv_writer_class() -> i64 {
+    let key = "csv.writer.class";
+    if let Some(class) = globals::registry_get(key) {
+        return class;
+    }
+    let writerow = value::native_function_new("csv", "writer.writerow", 2);
+    let writerows = value::native_function_new("csv", "writer.writerows", 2);
+    let text = value::native_function_new("csv", "writer.__str__", 1);
+    let method_roots = heap::root_values(&[writerow, writerows, text]);
+    let class = value::class_new_full(
+        "writer".to_string(),
+        value::object_class(),
+        vec![
+            (
+                "writerow".to_string(),
+                writerow,
+                hydro_ir::MethodKind::Normal,
+            ),
+            (
+                "writerows".to_string(),
+                writerows,
+                hydro_ir::MethodKind::Normal,
+            ),
+            ("__str__".to_string(), text, hydro_ir::MethodKind::Normal),
+        ],
+        Vec::new(),
+    );
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(key, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(method_roots);
+    class
+}
+
+/// Cached `csv.DictWriter` class: a `writer` subclass that adds
+/// `writeheader()` and turns dict rows into field-ordered records.
+fn csv_dict_writer_class() -> i64 {
+    let key = "csv.DictWriter.class";
+    if let Some(class) = globals::registry_get(key) {
+        return class;
+    }
+    let writeheader = value::native_function_new("csv", "writer.writeheader", 1);
+    let method_roots = heap::root_values(std::slice::from_ref(&writeheader));
+    let base = csv_writer_class();
+    let class = value::class_new_full(
+        "DictWriter".to_string(),
+        base,
+        vec![(
+            "writeheader".to_string(),
+            writeheader,
+            hydro_ir::MethodKind::Normal,
+        )],
+        Vec::new(),
+    );
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(key, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(method_roots);
+    class
+}
+
+/// The construction options of a writer object.
+struct CsvWriterOptions {
+    /// Tagged target file.
+    file: i64,
+    /// The fully resolved dialect (base dialect plus `**fmtparams`).
+    dialect: CsvDialect,
+    /// `Some` for a `DictWriter`: the field names, in record order.
+    fieldnames: Option<i64>,
+    /// `DictWriter`'s value for a missing key (`None` means the empty field).
+    restval: i64,
+    extrasaction: ExtrasAction,
+}
+
+/// Builds one writer object from its resolved options.
+fn csv_writer_instance(options: CsvWriterOptions) -> i64 {
+    let class = match options.fieldnames {
+        Some(_) => csv_dict_writer_class(),
+        None => csv_writer_class(),
+    };
+    let instance = value::instance_new(class);
+    let roots = heap::root_values(std::slice::from_ref(&instance));
+    let set = |name: &str, item: i64| {
+        let item_roots = heap::root_values(&[item]);
+        value::instance_setattr(instance, name.to_string(), item);
+        heap::release_roots(item_roots);
+    };
+    set("dialect", csv_dialect_instance(&options.dialect));
+    set(WRITER_TARGET, options.file);
+    if let Some(fieldnames) = options.fieldnames {
+        set(WRITER_FIELDNAMES, fieldnames);
+        set(WRITER_RESTVAL, options.restval);
+        set(
+            WRITER_EXTRASACTION,
+            value::str_alloc(
+                match options.extrasaction {
+                    ExtrasAction::Raise => "raise",
+                    ExtrasAction::Ignore => "ignore",
+                }
+                .to_string(),
+            ),
+        );
+    }
+    heap::release_roots(roots);
+    instance
+}
+
+/// The state a writer instance carries in its attribute table.
+struct WriterState {
+    file: i64,
+    dialect: CsvDialect,
+    /// `Some` for a `DictWriter`.
+    fieldnames: Option<i64>,
+    restval: i64,
+    extrasaction: ExtrasAction,
+}
+
+/// Reads a writer instance back into [`WriterState`]. A missing target means
+/// the receiver never came from `csv.writer`, so it is a type error rather
+/// than an attribute error.
+fn csv_writer_state(writer: i64) -> Result<WriterState, i64> {
+    let Some(file) = value::instance_attr(writer, WRITER_TARGET) else {
+        return Err(csv_type_error(format!(
+            "descriptor 'writerow' for 'writer' objects does not apply to '{}' object",
+            value::type_name(writer)
+        )));
+    };
+    let Some(dialect) = value::instance_attr(writer, "dialect") else {
+        return Err(csv_type_error(format!(
+            "descriptor 'writerow' for 'writer' objects does not apply to '{}' object",
+            value::type_name(writer)
+        )));
+    };
+    let dialect = csv_dialect_from(dialect)?;
+    let extrasaction = match value::instance_attr(writer, WRITER_EXTRASACTION)
+        .and_then(|item| value::as_str(item).map(str::to_string))
+        .as_deref()
+    {
+        Some("ignore") => ExtrasAction::Ignore,
+        _ => ExtrasAction::Raise,
+    };
+    Ok(WriterState {
+        file,
+        dialect,
+        fieldnames: value::instance_attr(writer, WRITER_FIELDNAMES),
+        restval: value::instance_attr(writer, WRITER_RESTVAL).unwrap_or(NONE),
+        extrasaction,
+    })
+}
+
+/// The `(dialect, **fmtparams)` pair returned by [`csv_writer_dialect_args`].
+type CsvWriterDialectArgs = (Option<i64>, Vec<(String, i64)>);
+
+/// Splits the `dialect` slot and the `**fmtparams` of a writer call.
+///
+/// The compiler pads omitted keyword slots with `None`, so a `None` dialect
+/// slot means "not supplied" and leaves the default in place.
+fn csv_writer_dialect_args(
+    positional: Option<i64>,
+    keywords: &[(String, i64)],
+    function: &str,
+) -> Result<CsvWriterDialectArgs, i64> {
+    let mut dialect = positional.filter(|item| *item != NONE);
+    let mut fmtparams = Vec::new();
+    for (name, item) in keywords {
+        if name == "dialect" {
+            if dialect.is_some() {
+                return Err(csv_type_error(format!(
+                    "{function}() got multiple values for argument 'dialect'"
+                )));
+            }
+            dialect = Some(*item);
+        } else {
+            fmtparams.push((name.clone(), *item));
+        }
+    }
+    Ok((dialect, fmtparams))
+}
+
+/// Resolves the base dialect plus the format parameters of a writer call.
+fn csv_resolve_writer_dialect(
+    dialect: Option<i64>,
+    fmtparams: &[(String, i64)],
+) -> Result<CsvDialect, i64> {
+    let mut resolved = match dialect {
+        Some(target) => csv_dialect_from(target)?,
+        None => CsvDialect::excel(),
+    };
+    for (name, item) in fmtparams {
+        csv_apply_fmtparam(&mut resolved, name, *item)?;
+    }
+    Ok(resolved)
+}
+
+/// `csv.writer(file, dialect='excel', **fmtparams)`.
+fn csv_writer_with(
+    file: i64,
+    dialect: Option<i64>,
+    fmtparams: &[(String, i64)],
+    function: &str,
+) -> i64 {
+    if !csv_writer_target(file) {
+        return csv_type_error(format!(
+            "{function}() argument 1 must be a file object, not {}",
+            value::type_name(file)
+        ));
+    }
+    let dialect = match csv_resolve_writer_dialect(dialect, fmtparams) {
+        Ok(dialect) => dialect,
+        Err(error) => return error,
+    };
+    csv_writer_instance(CsvWriterOptions {
+        file,
+        dialect,
+        fieldnames: None,
+        restval: NONE,
+        extrasaction: ExtrasAction::Raise,
+    })
+}
+
+/// `csv.DictWriter(f, fieldnames, restval='', extrasaction='raise',
+/// dialect='excel', **kwds)`.
+fn csv_dict_writer_with(
+    file: i64,
+    fieldnames: i64,
+    restval: i64,
+    extrasaction: i64,
+    dialect: Option<i64>,
+    fmtparams: &[(String, i64)],
+) -> i64 {
+    if !csv_writer_target(file) {
+        return csv_type_error(format!(
+            "csv.DictWriter() argument 1 must be a file object, not {}",
+            value::type_name(file)
+        ));
+    }
+    // The names stay the object the caller passed (CPython's
+    // `self.fieldnames = fieldnames`), but every entry must be a string.
+    let Some(names) = value::as_list(fieldnames).or_else(|| value::as_tuple(fieldnames)) else {
+        return csv_type_error(format!(
+            "fieldnames must be a list or tuple, not {}",
+            value::type_name(fieldnames)
+        ));
+    };
+    for &name in names {
+        if value::as_str(name).is_none() {
+            return csv_type_error(format!(
+                "fieldnames must be strings, not {}",
+                value::type_name(name)
+            ));
+        }
+    }
+    let extrasaction = match csv_extrasaction(extrasaction) {
+        Ok(extrasaction) => extrasaction,
+        Err(error) => return error,
+    };
+    let dialect = match csv_resolve_writer_dialect(dialect, fmtparams) {
+        Ok(dialect) => dialect,
+        Err(error) => return error,
+    };
+    csv_writer_instance(CsvWriterOptions {
+        file,
+        dialect,
+        fieldnames: Some(fieldnames),
+        restval,
+        extrasaction,
+    })
+}
+
+/// `extrasaction` is one of `raise`/`ignore`, compared case-insensitively.
+fn csv_extrasaction(item: i64) -> Result<ExtrasAction, i64> {
+    if item == NONE {
+        return Ok(ExtrasAction::Raise);
+    }
+    let Some(text) = value::as_str(item) else {
+        return Err(csv_type_error(format!(
+            "extrasaction must be a string, not {}",
+            value::type_name(item)
+        )));
+    };
+    match text.to_ascii_lowercase().as_str() {
+        "raise" => Ok(ExtrasAction::Raise),
+        "ignore" => Ok(ExtrasAction::Ignore),
+        lowered => Err(exc::raise_with_message(
+            VALUE_ERROR,
+            &format!("extrasaction ({lowered}) must be 'raise' or 'ignore'"),
+        )),
+    }
+}
+
+/// One field of a writer record: the text CPython would write plus the type
+/// facts the quoting mode reads.
+struct CsvField {
+    text: String,
+    /// The value was `None` (written as an empty field).
+    none: bool,
+    /// The value is a number, which `QUOTE_NONNUMERIC` leaves unquoted.
+    number: bool,
+    /// The value is a `str`, which `QUOTE_STRINGS` quotes.
+    string: bool,
+}
+
+/// Converts one field value, matching CPython's `str()` conversion and its
+/// `None` -> empty-field rule.
+fn csv_field(item: i64) -> CsvField {
+    if item == NONE {
+        return CsvField {
+            text: String::new(),
+            none: true,
+            number: false,
+            string: false,
+        };
+    }
+    CsvField {
+        text: value::to_string(item),
+        none: false,
+        number: value::as_integer(item).is_some() || value::as_float(item).is_some(),
+        string: value::as_str(item).is_some(),
+    }
+}
+
+/// `writer.writerow(row)`: one record of field values.
+fn csv_writerow(writer: i64, row: i64) -> i64 {
+    let state = match csv_writer_state(writer) {
+        Ok(state) => state,
+        Err(error) => return error,
+    };
+    let fields = match state.fieldnames {
+        Some(names) => csv_dict_fields(&state, names, row),
+        None => csv_row_fields(row),
+    };
+    let fields = match fields {
+        Ok(fields) => fields,
+        Err(error) => return error,
+    };
+    csv_write_record(state.file, &state.dialect, &fields)
+}
+
+/// `writer.writerows(rows)`: every record of the iterable.
+fn csv_writerows(writer: i64, rows: i64) -> i64 {
+    let Some(items) = value::as_list(rows).or_else(|| value::as_tuple(rows)) else {
+        return csv_type_error(format!(
+            "writerows() argument must be a list or tuple, not {}",
+            value::type_name(rows)
+        ));
+    };
+    // The rows stay reachable from the collector while the copied list is on
+    // the Rust side only.
+    let rows: Vec<i64> = items.to_vec();
+    let roots = heap::root_values(&rows);
+    for row in rows {
+        csv_writerow(writer, row);
+        if exc::pending() {
+            heap::release_roots(roots);
+            return NONE;
+        }
+    }
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `DictWriter.writeheader()`: the field names as one record.
+fn csv_writeheader(writer: i64) -> i64 {
+    let state = match csv_writer_state(writer) {
+        Ok(state) => state,
+        Err(error) => return error,
+    };
+    let Some(names) = state.fieldnames else {
+        return csv_type_error(
+            "writeheader() is only available on a csv.DictWriter".to_string(),
+        );
+    };
+    let Some(names) = value::as_list(names).or_else(|| value::as_tuple(names)) else {
+        return csv_type_error(format!(
+            "fieldnames must be a list or tuple, not {}",
+            value::type_name(names)
+        ));
+    };
+    let mut fields = Vec::with_capacity(names.len());
+    for &name in names {
+        if value::as_str(name).is_none() {
+            return csv_type_error(format!(
+                "fieldnames must be strings, not {}",
+                value::type_name(name)
+            ));
+        }
+        fields.push(csv_field(name));
+    }
+    csv_write_record(state.file, &state.dialect, &fields)
+}
+
+/// Materialises one plain writer row.
+///
+/// Lists and tuples are the common case; a string iterates as one-character
+/// fields, like CPython's generic iterable handling.
+fn csv_row_fields(row: i64) -> Result<Vec<CsvField>, i64> {
+    if let Some(items) = value::as_list(row).or_else(|| value::as_tuple(row)) {
+        let fields: Vec<CsvField> = items.iter().map(|&item| csv_field(item)).collect();
+        if exc::pending() {
+            // `str(field)` raised (a broken `__str__` propagates unchanged).
+            return Err(NONE);
+        }
+        return Ok(fields);
+    }
+    if let Some(text) = value::as_str(row) {
+        return Ok(text
+            .chars()
+            .map(|ch| CsvField {
+                text: ch.to_string(),
+                none: false,
+                number: false,
+                string: true,
+            })
+            .collect());
+    }
+    Err(csv_error(&format!(
+        "iterable expected, not {}",
+        value::type_name(row)
+    )))
+}
+
+/// Materialises one `DictWriter` row in field-name order. Missing keys use
+/// `restval`; keys outside the field names raise unless the writer ignores
+/// extras.
+fn csv_dict_fields(state: &WriterState, names: i64, row: i64) -> Result<Vec<CsvField>, i64> {
+    let Some(pairs) = value::as_dict(row) else {
+        return Err(csv_type_error(format!(
+            "writerow() argument must be a dict, not {}",
+            value::type_name(row)
+        )));
+    };
+    let Some(names) = value::as_list(names).or_else(|| value::as_tuple(names)) else {
+        return Err(csv_type_error(format!(
+            "fieldnames must be a list or tuple, not {}",
+            value::type_name(names)
+        )));
+    };
+    let mut ordered: Vec<&str> = Vec::with_capacity(names.len());
+    for &name in names {
+        let Some(text) = value::as_str(name) else {
+            return Err(csv_type_error(format!(
+                "fieldnames must be strings, not {}",
+                value::type_name(name)
+            )));
+        };
+        ordered.push(text);
+    }
+    if state.extrasaction == ExtrasAction::Raise {
+        let has_extras = pairs.iter().any(|&(key, _)| {
+            !value::as_str(key)
+                .map(|key| ordered.contains(&key))
+                .unwrap_or(false)
+        });
+        if has_extras {
+            return Err(csv_value_error("dict contains fields not in fieldnames"));
+        }
+    }
+    let mut fields = Vec::with_capacity(ordered.len());
+    for name in ordered {
+        let selected = pairs
+            .iter()
+            .find(|&&(key, _)| value::as_str(key) == Some(name))
+            .map(|&(_, item)| item)
+            .unwrap_or(state.restval);
+        fields.push(csv_field(selected));
+    }
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Ok(fields)
+}
+
+/// Appends one serialised record to the writer's target and returns `None`.
+fn csv_write_record(file: i64, dialect: &CsvDialect, fields: &[CsvField]) -> i64 {
+    let mut text = String::new();
+    // A record whose only field is empty must be quoted, otherwise the reader
+    // cannot tell it from a blank line (CPython's single-empty-field rule).
+    let single_empty = fields.len() == 1;
+    for (position, field) in fields.iter().enumerate() {
+        if position > 0 {
+            text.push(dialect.delimiter);
+        }
+        // `skipinitialspace` drops a leading space after a delimiter, so an
+        // empty field between two delimiters has to be quoted as well.
+        let must_quote = (single_empty && field.text.is_empty())
+            || (dialect.skipinitialspace && field.text.is_empty());
+        match csv_format_field(dialect, field, must_quote) {
+            Ok(rendered) => text.push_str(&rendered),
+            Err(message) => return csv_error(message),
+        }
+    }
+    text.push_str(&dialect.lineterminator);
+    csv_write_text(file, &text)
+}
+
+/// Writes one serialised record to the writer's target.
+///
+/// A native file object is written directly; anything else is written through
+/// its `write` method, which is the only thing CPython's writer uses (so
+/// `io.StringIO` and user sinks work).
+fn csv_write_text(file: i64, text: &str) -> i64 {
+    if let Some(state) = value::as_file(file) {
+        return match state.write(text) {
+            Ok(_) => NONE,
+            Err(error) => value::raise_file_error(error),
+        };
+    }
+    let method = crate::methods::getattr(file, b"write".as_ptr(), 5);
+    if exc::pending() {
+        return NONE;
+    }
+    let text = value::str_alloc(text.to_string());
+    let roots = heap::root_values(&[method, text]);
+    crate::builtins::call(method, 1, &text as *const i64);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// Whether `target` can receive CSV output: a native file object or an object
+/// exposing a `write` method, like CPython's `csv.writer`.
+fn csv_writer_target(target: i64) -> bool {
+    if value::as_file(target).is_some() {
+        return true;
+    }
+    // The probe is only a shape check: a `write` that raises still reports its
+    // own error when the record is written.
+    crate::methods::getattr(target, b"write".as_ptr(), 5);
+    if exc::pending() {
+        exc::clear();
+        return false;
+    }
+    true
+}
+
+/// Renders one field with the dialect's quoting rules.
+///
+/// `must_quote` marks a field the reader could not tell apart from its
+/// surroundings; when the quoting mode cannot quote that kind of field the
+/// record is impossible to read back, which is CPython's `csv.Error`.
+fn csv_format_field(
+    dialect: &CsvDialect,
+    field: &CsvField,
+    must_quote: bool,
+) -> Result<String, &'static str> {
+    // Quoting is the reader's only signal for a delimiter, the quote
+    // character (when it doubles), a record break — and, under
+    // `QUOTE_MINIMAL`, nothing else. The escape character is escaped instead.
+    let quoted_by_mode = match dialect.quoting {
+        CSV_QUOTE_ALL => true,
+        CSV_QUOTE_NONE => false,
+        CSV_QUOTE_NONNUMERIC => !field.number,
+        CSV_QUOTE_STRINGS => field.string,
+        CSV_QUOTE_NOTNULL => !field.none,
+        // `QUOTE_MINIMAL` (and any unknown value): quote only what a reader
+        // would otherwise misread.
+        _ => field.text.chars().any(|ch| {
+            ch == dialect.delimiter
+                || ch == '\r'
+                || ch == '\n'
+                || (dialect.doublequote && Some(ch) == dialect.quotechar)
+        }),
+    };
+    // Whether the mode can quote this kind of field at all: `QUOTE_NONE`
+    // never quotes, and the type-based modes quote only their own kinds.
+    let quotable = match dialect.quoting {
+        CSV_QUOTE_NONE => false,
+        CSV_QUOTE_STRINGS => field.string,
+        CSV_QUOTE_NOTNULL => !field.none,
+        _ => true,
+    };
+    if must_quote && !quotable {
+        return Err("single empty field record must be quoted");
+    }
+    if quoted_by_mode || must_quote {
+        let Some(quotechar) = dialect.quotechar else {
+            return Err("need to escape, but no escapechar set");
+        };
+        let mut rendered = String::with_capacity(field.text.len() + 2);
+        rendered.push(quotechar);
+        for ch in field.text.chars() {
+            if Some(ch) == dialect.escapechar {
+                // The escape character escapes itself inside a quoted field.
+                rendered.push(ch);
+                rendered.push(ch);
+            } else if ch == quotechar {
+                if dialect.doublequote {
+                    rendered.push(ch);
+                    rendered.push(ch);
+                } else if let Some(escape) = dialect.escapechar {
+                    rendered.push(escape);
+                    rendered.push(ch);
+                } else {
+                    return Err("need to escape, but no escapechar set");
+                }
+            } else {
+                rendered.push(ch);
+            }
+        }
+        rendered.push(quotechar);
+        return Ok(rendered);
+    }
+    // Unquoted: a character the reader would misread is escape-prefixed (the
+    // escape character itself doubles).
+    let mut rendered = String::with_capacity(field.text.len());
+    for ch in field.text.chars() {
+        let special = ch == dialect.delimiter
+            || Some(ch) == dialect.quotechar
+            || ch == '\r'
+            || ch == '\n'
+            || Some(ch) == dialect.escapechar;
+        if special {
+            let Some(escape) = dialect.escapechar else {
+                return Err("need to escape, but no escapechar set");
+            };
+            rendered.push(escape);
+        }
+        rendered.push(ch);
+    }
+    Ok(rendered)
 }
 
 // -------------------------------------------------------------------------

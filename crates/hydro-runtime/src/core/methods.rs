@@ -5380,6 +5380,16 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 if value::is_cached_type_class(obj) {
                     return value::str_alloc("builtins".to_string());
                 }
+                // `complex` and `slice` are cached builtin classes built by the
+                // `builtins` dispatcher rather than the native-class cache, so
+                // they are not `is_cached_type_class`. They still belong to
+                // `builtins`, like every type defined by the interpreter.
+                if matches!(
+                    value::class_display_name(obj),
+                    Some("complex" | "slice" | "frozendict")
+                ) {
+                    return value::str_alloc("builtins".to_string());
+                }
                 // A native class has no class-statement namespace entry, but
                 // its methods name the module that owns them (`array.array`,
                 // `pickle.Pickler`, ...). Report that module instead of

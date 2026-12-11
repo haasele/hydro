@@ -2155,3 +2155,105 @@ use crate::modules::helpers::test_support::*;
         exc::clear();
     }
 
+#[test]
+fn os_replace_moves_a_file_over_an_existing_target() {
+    exc::init();
+    let root = std::env::temp_dir().join(format!("hydro-os-replace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create root");
+    let source = root.join("source.txt");
+    let target = root.join("target.txt");
+    std::fs::write(&source, b"source").expect("write source");
+    std::fs::write(&target, b"target").expect("write target");
+
+    let source_arg = string(&source.to_string_lossy());
+    let target_arg = string(&target.to_string_lossy());
+    assert_eq!(call("os", "replace", &[source_arg, target_arg]), NONE);
+    assert!(!exc::pending(), "os.replace raised");
+    assert!(!source.exists(), "source survived the rename");
+    assert_eq!(
+        std::fs::read(&target).expect("read target"),
+        b"source".to_vec()
+    );
+
+    // A missing source reports the errno CPython raises (ENOENT), the same
+    // way `os.rename` does.
+    let missing_arg = string(&root.join("missing.txt").to_string_lossy());
+    let target_arg = string(&target.to_string_lossy());
+    assert_eq!(call("os", "replace", &[missing_arg, target_arg]), NONE);
+    assert_eq!(exc::pending_tag(), crate::exc::FILE_NOT_FOUND_ERROR as i64);
+    exc::clear();
+
+    // Non-path operands name the failing parameter, like CPython.
+    assert_eq!(call("os", "replace", &[int(1), target_arg]), NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert!(message().contains("src should be string"));
+    exc::clear();
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn os_path_samefile_and_sameopenfile_compare_identity() {
+    use std::os::unix::io::AsRawFd;
+
+    exc::init();
+    let root = std::env::temp_dir().join(format!("hydro-os-samefile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create root");
+    let first = root.join("first.txt");
+    let second = root.join("second.txt");
+    std::fs::write(&first, b"x").expect("write first");
+    std::fs::write(&second, b"y").expect("write second");
+
+    let first_arg = string(&first.to_string_lossy());
+    let second_arg = string(&second.to_string_lossy());
+    assert_eq!(
+        call("os.path", "samefile", &[first_arg, first_arg]),
+        value::TRUE
+    );
+    assert_eq!(
+        call("os.path", "samefile", &[first_arg, second_arg]),
+        value::FALSE
+    );
+
+    // A path that cannot be stat'ed propagates `os.stat`'s error instead of
+    // answering `False` (`genericpath.samefile`).
+    let missing_arg = string(&root.join("missing.txt").to_string_lossy());
+    assert_eq!(
+        call("os.path", "samefile", &[missing_arg, second_arg]),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), crate::exc::FILE_NOT_FOUND_ERROR as i64);
+    exc::clear();
+
+    // Descriptors compare through `fstat`, and `ntpath` reaches the same
+    // implementation through the shared path table.
+    let handle = std::fs::File::open(&first).expect("open first");
+    let descriptor = int(i64::from(handle.as_raw_fd()));
+    let other = std::fs::File::open(&second).expect("open second");
+    let other_descriptor = int(i64::from(other.as_raw_fd()));
+    assert_eq!(
+        call("os.path", "sameopenfile", &[descriptor, descriptor]),
+        value::TRUE
+    );
+    assert_eq!(
+        call("os.path", "sameopenfile", &[descriptor, other_descriptor]),
+        value::FALSE
+    );
+    assert_eq!(
+        call("ntpath", "sameopenfile", &[descriptor, descriptor]),
+        value::TRUE
+    );
+    assert!(!exc::pending(), "sameopenfile raised");
+
+    // A descriptor that is not open is an `OSError(EBADF)`, not an answer.
+    assert_eq!(
+        call("os.path", "sameopenfile", &[int(-1), int(-1)]),
+        NONE
+    );
+    assert!(exc::pending(), "sameopenfile(-1, -1) answered");
+    assert!(message().contains("[Errno 9]"), "{}", message());
+    exc::clear();
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}

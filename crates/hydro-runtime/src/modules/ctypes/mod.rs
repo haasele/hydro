@@ -3913,6 +3913,9 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         CFIELD_GET => cfield_get(args),
         CFIELD_SET => cfield_set(args),
         CFIELD_REPR => cfield_repr(args),
+        COM_ERROR_HRESULT => com_error_attr(args, 0),
+        COM_ERROR_TEXT => com_error_attr(args, 1),
+        COM_ERROR_DETAILS => com_error_attr(args, 2),
         INIT => cdata_init(args),
         GET_VALUE => cdata_get_value(args),
         SET_VALUE => cdata_set_value(args),
@@ -3952,6 +3955,7 @@ pub(crate) fn constant(name: &str) -> i64 {
         "CDLL" | "PyDLL" => cdll_class(),
         "LibraryLoader" => library_loader_class(),
         "ArgumentError" => argument_error_class(),
+        "COMError" => com_error_class(),
         "CField" => cfield_class(),
         "wintypes" => wintypes_module(),
 
@@ -4001,6 +4005,69 @@ fn argument_error_class() -> i64 {
     let class = value::class_new("ArgumentError".to_string(), base, Vec::new());
     globals::registry_set("ctypes.class.ArgumentError", class);
     class
+}
+
+// -------------------------------------------------------------------------
+// COMError
+// -------------------------------------------------------------------------
+
+/// `_ctypes.COMError`: the exception a failed COM call raises.
+///
+/// CPython declares it as an `OSError` subclass with the documented
+/// `COMError(hresult, text, details)` constructor, storing the three parts as
+/// attributes. `ctypes` re-exports the class only on Windows (where the COM
+/// helpers live), but `_ctypes` defines it on every build, so guarded
+/// `from _ctypes import COMError` resolves here too.
+///
+/// A class derived from a native exception class records its constructor
+/// arguments in the exception payload, so the three documented attributes are
+/// read back from there instead of being copied into the instance table.
+fn com_error_class() -> i64 {
+    if let Some(class) = cached("ctypes.class.COMError") {
+        return class;
+    }
+    let hresult = native(COM_ERROR_HRESULT, 1);
+    let text = native(COM_ERROR_TEXT, 1);
+    let details = native(COM_ERROR_DETAILS, 1);
+    let method_roots = heap::root_values(&[hresult, text, details]);
+    let base = exc::exception_class(OS_ERROR);
+    let class = value::class_new_full(
+        "COMError".to_string(),
+        base,
+        Vec::new(),
+        vec![
+            (
+                "hresult".to_string(),
+                value::property_new(hresult, NONE, NONE),
+            ),
+            ("text".to_string(), value::property_new(text, NONE, NONE)),
+            (
+                "details".to_string(),
+                value::property_new(details, NONE, NONE),
+            ),
+        ],
+    );
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set("ctypes.class.COMError", class);
+    heap::release_roots(class_roots);
+    heap::release_roots(method_roots);
+    class
+}
+
+/// Native getters of the three `COMError` attributes.
+const COM_ERROR_HRESULT: &str = "_com_error_hresult";
+const COM_ERROR_TEXT: &str = "_com_error_text";
+const COM_ERROR_DETAILS: &str = "_com_error_details";
+
+/// One documented `COMError` attribute: the positional argument the
+/// constructor stored in the exception payload (`hresult`, `text`, `details`).
+fn com_error_attr(args: &[i64], index: usize) -> i64 {
+    let Some(&instance) = args.first() else {
+        return type_error("descriptor requires a 'COMError' object");
+    };
+    value::as_exc_instance(instance)
+        .and_then(|state| state.data.arg_values.get(index).copied())
+        .unwrap_or(NONE)
 }
 
 // -------------------------------------------------------------------------

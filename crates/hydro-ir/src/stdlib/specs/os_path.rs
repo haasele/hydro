@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_PATH_FUNCTIONS: [FunctionSpec; 30] = [
+pub(crate) static OS_PATH_FUNCTIONS: [FunctionSpec; 31] = [
         f("join", 0, usize::MAX, Type::Str),
         f("basename", 1, 1, Type::Str),
         f("dirname", 1, 1, Type::Str),
@@ -21,8 +21,11 @@ pub(crate) static OS_PATH_FUNCTIONS: [FunctionSpec; 30] = [
         // `isjunction(path)`: always false on POSIX (junction points are a
         // Windows reparse-point concept).
         f("isjunction", 1, 1, Type::Bool),
-        // `samefile(path1, path2)`: same device and inode.
+        // `samefile(path1, path2)` / `sameopenfile(fd1, fd2)`: device and
+        // inode comparison through `stat`/`fstat`, matching `genericpath`'s
+        // `samefile`/`sameopenfile` wrappers (`ntpath` shares this table).
         f("samefile", 2, 2, Type::Bool),
+        f("sameopenfile", 2, 2, Type::Bool),
         // `samestat(stat1, stat2)`: whether two `stat_result` values describe
         // the same file (shutil's fast-copy decisions use it).
         f("samestat", 2, 2, Type::Bool),

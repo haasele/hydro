@@ -345,7 +345,8 @@ fn os_path_bytes_result(bytes_mode: bool, bytes: Vec<u8>) -> i64 {
 
 /// `os.path.join`: joins components under `posixpath` rules, preserving the
 /// first operand's `str`/`bytes` type (mixing the two raises `TypeError`).
-fn os_path_join(args: &[i64]) -> i64 {
+/// `site.makepath` reaches it directly to build a site-path candidate.
+pub(crate) fn os_path_join(args: &[i64]) -> i64 {
     if args.is_empty() {
         return value::str_alloc(String::new());
     }
@@ -492,7 +493,10 @@ fn os_path_isabs(value: i64) -> i64 {
     }
 }
 
-fn os_path_abspath(value: i64) -> i64 {
+/// `os.path.abspath(path)`: the absolute spelling, resolved against the
+/// current directory. Also reached by `site.makepath`, which normalizes site
+/// paths through the `os.path` helpers.
+pub(crate) fn os_path_abspath(value: i64) -> i64 {
     let Some(path) = os_path_arg("abspath", value) else {
         return NONE;
     };
@@ -544,8 +548,9 @@ fn os_path_splitext_pair(value: i64) -> i64 {
 }
 
 /// `os.path.normcase(path)`: on POSIX this is the identity (CPython's
-/// `posixpath.normcase` returns the path unchanged).
-fn os_path_normcase(value: i64) -> i64 {
+/// `posixpath.normcase` returns the path unchanged). `site.makepath` reports
+/// the normalized spelling as the second element of its 2-tuple.
+pub(crate) fn os_path_normcase(value: i64) -> i64 {
     let Some(operand) = os_path_operand_compat("normcase", value) else {
         return NONE;
     };
@@ -1077,6 +1082,8 @@ fn os_path_call(function: &str, args: &[i64]) -> i64 {
         "relpath" => os_path_relpath(args),
         "expandvars" => os_path_expandvars(args[0]),
         "samestat" => os_path_samestat(args),
+        "samefile" => os_path_samefile(args),
+        "sameopenfile" => os_path_sameopenfile(args),
         _ => missing_attribute("os.path", function),
     }
 }
@@ -5195,6 +5202,45 @@ fn popen_close(instance: i64) -> i64 {
     }
 }
 
+/// One operand of [`os_rename_path`]: the path plus its display spelling.
+///
+/// CPython's C implementation names the failing operand (`src`/`dst`) in the
+/// `TypeError` it raises for a non-path argument.
+fn os_rename_operand(function: &str, role: &str, argument: i64) -> Result<&'static str, i64> {
+    match value::as_path_like(argument) {
+        Some(path) => Ok(path),
+        None => Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "{function}: {role} should be string, bytes or os.PathLike, not {}",
+                value::type_name(argument)
+            ),
+        )),
+    }
+}
+
+/// `os.rename(src, dst)` and `os.replace(src, dst)`.
+///
+/// Both call `rename(2)`, which moves `src` onto `dst` and replaces an
+/// existing destination atomically (CPython's documentation describes
+/// `os.replace` as the cross-platform spellings of exactly this call). The
+/// `errno` is preserved on the raised `OSError` subclass, with `src` as the
+/// exception's `filename`, and the message keeps the name the caller used.
+fn os_rename_path(function: &str, args: &[i64]) -> i64 {
+    let from = match os_rename_operand(function, "src", args[0]) {
+        Ok(path) => path,
+        Err(raised) => return raised,
+    };
+    let to = match os_rename_operand(function, "dst", args[1]) {
+        Ok(path) => path,
+        Err(raised) => return raised,
+    };
+    match std::fs::rename(from, to) {
+        Ok(()) => NONE,
+        Err(error) => os_error_from_io(function, error, Some(from)),
+    }
+}
+
 /// `os.remove(path, *, dir_fd=None)` / `os.unlink(path, *, dir_fd=None)`:
 /// removes one file. `dir_fd` is accepted only as `None`; descriptor-relative
 /// lookup has no runtime representation, matching `os.stat`/`os.lstat`.
@@ -5427,22 +5473,10 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "remove" => os_remove_path("remove", args),
         "unlink" => os_remove_path("unlink", args),
         "rmdir" => os_rmdir(args),
-        "rename" => {
-            let (Some(from), Some(to)) =
-                (value::as_path_like(args[0]), value::as_path_like(args[1]))
-            else {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    "rename() arguments must be path strings",
-                );
-            };
-            match std::fs::rename(from, to) {
-                Ok(()) => NONE,
-                Err(error) => {
-                    exc::raise_with_message(crate::exc::OS_ERROR, &format!("rename: {error}"))
-                }
-            }
-        }
+        // `os.rename` and `os.replace` are the same atomic `rename(2)`; the
+        // reported error keeps the spelling the caller used.
+        "rename" => os_rename_path("rename", args),
+        "replace" => os_rename_path("replace", args),
         "symlink" => {
             let (Some(src), Some(dst)) =
                 (value::as_path_like(args[0]), value::as_path_like(args[1]))
@@ -6914,6 +6948,155 @@ fn os_path_samestat(args: &[i64]) -> i64 {
         return FALSE;
     };
     value::bool_value(left_dev == right_dev && left_ino == right_ino)
+}
+
+/// `os.path.samefile(path1, path2)`: two paths name the same file when their
+/// device and inode match.
+///
+/// This is `genericpath.samefile`, i.e. `os.stat(path1)` and `os.stat(path2)`
+/// followed by `samestat`, so a path that cannot be stat'ed propagates its
+/// `OSError` (`FileNotFoundError` for a missing file) instead of answering
+/// `False`.
+fn os_path_samefile(args: &[i64]) -> i64 {
+    let left = match os_path_stat_identity("samefile", args[0]) {
+        Ok(identity) => identity,
+        Err(raised) => return raised,
+    };
+    let right = match os_path_stat_identity("samefile", args[1]) {
+        Ok(identity) => identity,
+        Err(raised) => return raised,
+    };
+    value::bool_value(left == right)
+}
+
+/// `os.path.sameopenfile(fd1, fd2)`: two descriptors reference the same file
+/// when `fstat` reports the same device and inode.
+///
+/// This is `genericpath.sameopenfile`. The operands are the integer
+/// descriptors `os.fstat` takes; an object with `fileno()` (an open file) is
+/// resolved through that method, which is the spelling the function documents
+/// and the one `ntpath.sameopenfile` is tested with.
+fn os_path_sameopenfile(args: &[i64]) -> i64 {
+    let left = match os_path_fstat_identity("sameopenfile", args[0]) {
+        Ok(identity) => identity,
+        Err(raised) => return raised,
+    };
+    let right = match os_path_fstat_identity("sameopenfile", args[1]) {
+        Ok(identity) => identity,
+        Err(raised) => return raised,
+    };
+    value::bool_value(left == right)
+}
+
+/// `(device, inode)` of `path`, the pair `os.path.samefile` compares.
+#[cfg(unix)]
+fn os_path_stat_identity(function: &str, argument: i64) -> Result<(u64, u64), i64> {
+    let Some(path) = os_path_os_string(argument) else {
+        if exc::pending() {
+            return Err(NONE);
+        }
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "{function}: path should be string, bytes or os.PathLike, not {}",
+                value::type_name(argument)
+            ),
+        ));
+    };
+    let display = path.to_string_lossy().into_owned();
+    let Ok(c_path) = std::ffi::CString::new(os_str_bytes(&path)) else {
+        return Err(exc::raise_with_message(VALUE_ERROR, "embedded null byte"));
+    };
+    // SAFETY: `stat` fills a plain C struct for a NUL-terminated path; both
+    // live for the duration of the call.
+    let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::stat(c_path.as_ptr(), &mut metadata) } != 0 {
+        return Err(os_error_from_io(
+            function,
+            std::io::Error::last_os_error(),
+            Some(display.as_str()),
+        ));
+    }
+    Ok((metadata.st_dev as u64, metadata.st_ino as u64))
+}
+
+/// `(device, inode)` of `path` without a portable `stat` layout: the
+/// descriptor-relative identity calls are Unix-only, like the rest of the
+/// descriptor surface.
+#[cfg(not(unix))]
+fn os_path_stat_identity(function: &str, _argument: i64) -> Result<(u64, u64), i64> {
+    Err(exc::raise_with_message(
+        exc::NOT_IMPLEMENTED_ERROR,
+        &format!("{function} is not supported on this platform"),
+    ))
+}
+
+/// `(device, inode)` of an open descriptor, the pair `os.path.sameopenfile`
+/// compares.
+#[cfg(unix)]
+fn os_path_fstat_identity(function: &str, argument: i64) -> Result<(u64, u64), i64> {
+    let fd = os_path_descriptor(function, argument)?;
+    // SAFETY: `fstat` fills a plain C struct and the kernel validates `fd`.
+    let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut metadata) } != 0 {
+        return Err(os_error_from_io(
+            function,
+            std::io::Error::last_os_error(),
+            None,
+        ));
+    }
+    Ok((metadata.st_dev as u64, metadata.st_ino as u64))
+}
+
+#[cfg(not(unix))]
+fn os_path_fstat_identity(function: &str, _argument: i64) -> Result<(u64, u64), i64> {
+    Err(exc::raise_with_message(
+        exc::NOT_IMPLEMENTED_ERROR,
+        &format!("{function} is not supported on this platform"),
+    ))
+}
+
+/// The descriptor of one `os.path.sameopenfile` operand.
+///
+/// An integer is used as is (CPython's `os.fstat` takes a descriptor); any
+/// other object is asked for `fileno()`, so an open file works too. A value
+/// that is neither raises the `TypeError` CPython reports for a non-integer
+/// descriptor.
+#[cfg(unix)]
+fn os_path_descriptor(function: &str, argument: i64) -> Result<libc::c_int, i64> {
+    let descriptor = match value::as_integer(argument) {
+        Some(descriptor) => descriptor,
+        None if value::as_instance(argument).is_some() => {
+            let fileno = crate::methods::call(argument, b"fileno".as_ptr(), 6, 0, std::ptr::null());
+            if exc::pending() {
+                return Err(NONE);
+            }
+            match value::as_integer(fileno) {
+                Some(descriptor) => descriptor,
+                None => {
+                    return Err(exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "{function}: fileno() returned {}, not an integer",
+                            value::type_name(fileno)
+                        ),
+                    ))
+                }
+            }
+        }
+        None => {
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "'{}' object cannot be interpreted as an integer",
+                    value::type_name(argument)
+                ),
+            ))
+        }
+    };
+    i32::try_from(descriptor).map_err(|_| {
+        exc::raise_with_message(OVERFLOW_ERROR, "Python int too large to convert to C int")
+    })
 }
 
 /// `os.device_encoding(fd)`: the locale encoding when the descriptor is a

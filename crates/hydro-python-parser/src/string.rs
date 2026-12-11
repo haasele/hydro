@@ -23,6 +23,16 @@ use rustpython_parser_core::{
 // unicode_name2 does not expose `MAX_NAME_LENGTH`, so we replicate that constant here, fix #3798
 const MAX_UNICODE_NAME: usize = 88;
 
+// Maximum depth of replacement fields nested through format specs, mirroring
+// CPython's `MAX_EXPR_NESTING` (`Parser/lexer/state.h`).
+//
+// CPython increments a counter for every `{` that opens a replacement-field
+// expression and reports "expressions nested too deeply" once it reaches three.
+// Fields can only nest inside a format spec, so the outermost field is depth 0
+// and depth 2 is the last legal one: `f'{a:{b:{c}}}'` parses, while
+// `f'{a:{b:{c:{d}}}}'` is rejected.
+const MAX_NESTED_FIELDS: u8 = 3;
+
 struct Field {
     expression: String,
     location: TextSize,
@@ -205,7 +215,7 @@ impl<'a> StringParser<'a> {
     fn parse_field(&mut self, nested: u8) -> Result<Field, LexicalError> {
         use FStringErrorType::*;
 
-        if nested >= 2 {
+        if nested >= MAX_NESTED_FIELDS {
             return Err(FStringError::new(ExpressionNestedTooDeeply, self.get_pos()).into());
         }
 
@@ -657,7 +667,7 @@ impl<'a> StringParser<'a> {
     fn parse_fstring(&mut self, nested: u8) -> Result<Vec<Expr>, LexicalError> {
         use FStringErrorType::*;
 
-        if nested >= 2 {
+        if nested >= MAX_NESTED_FIELDS {
             return Err(FStringError::new(ExpressionNestedTooDeeply, self.get_pos()).into());
         }
 
@@ -1261,8 +1271,11 @@ mod tests {
         assert_eq!(parse_fstring_error("{5!}"), InvalidConversionFlag);
         assert_eq!(parse_fstring_error("{5!x}"), InvalidConversionFlag);
 
+        // CPython permits replacement fields nested two deep through format
+        // specs (`MAX_EXPR_NESTING`); only a third nesting level is an error.
+        assert!(parse_fstring("{a:{a:{b}}}").is_ok());
         assert_eq!(
-            parse_fstring_error("{a:{a:{b}}}"),
+            parse_fstring_error("{a:{a:{b:{c}}}}"),
             ExpressionNestedTooDeeply
         );
 

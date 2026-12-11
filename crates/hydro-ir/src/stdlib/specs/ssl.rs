@@ -23,7 +23,7 @@ pub(crate) static SSL_FUNCTIONS: [FunctionSpec; 9] = [
         kw_dynamic("_create_default_https_context", 0, 4, Type::Any, &[]),
 ];
 
-pub(crate) static SSL_CONSTANTS: [ConstantSpec; 44] = [
+pub(crate) static SSL_CONSTANTS: [ConstantSpec; 61] = [
         // `ssl.Purpose` (the `SERVER_AUTH`/`CLIENT_AUTH` namespace) and the
         // `SSLSocket` class value.
         c("Purpose", Type::Any),
@@ -39,10 +39,14 @@ pub(crate) static SSL_CONSTANTS: [ConstantSpec; 44] = [
         c("SSLObject", Type::Any),
         c("MemoryBIO", Type::Any),
         // The IntEnum classes (`ssl.VerifyMode`, `ssl.VerifyFlags`,
-        // `ssl.Options`) and the `Purpose` flags namespace.
+        // `ssl.Options`, `ssl.TLSVersion`) and the `Purpose` flags namespace.
         c("VerifyMode", Type::Any),
         c("VerifyFlags", Type::Any),
         c("Options", Type::Any),
+        // `ssl.TLSVersion`: the protocol-version IntEnum (`MINIMUM_SUPPORTED`,
+        // `SSLv3`, `TLSv1`, `TLSv1_1`, `TLSv1_2`, `TLSv1_3`,
+        // `MAXIMUM_SUPPORTED`).
+        c("TLSVersion", Type::Any),
         c("CERT_NONE", Type::Int),
         c("CERT_OPTIONAL", Type::Int),
         c("CERT_REQUIRED", Type::Int),
@@ -81,6 +85,34 @@ pub(crate) static SSL_CONSTANTS: [ConstantSpec; 44] = [
         // `SSLCertVerificationError` is a real exception-class value (also
         // exported as `ssl.CertificateError`).
         c("SSLCertVerificationError", Type::Any),
+        // The names the C module `_ssl` defines for `ssl.py` to import. The
+        // alias shares this table so class/value identity holds for both
+        // spellings; CPython's `ssl` re-exports `_SSLContext`, `SSLSession`
+        // and the `PROTO_*` numbers through `ssl.py`'s own imports.
+        //
+        // `_TLSContentType`/`_TLSMessageType`/`_TLSAlertType`: the record-layer
+        // and handshake IntEnums `SSLContext._msg_callback` reports.
+        c("_TLSContentType", Type::Any),
+        c("_TLSMessageType", Type::Any),
+        c("_TLSAlertType", Type::Any),
+        // `_SSLContext`/`_SSLSocket`: the C-level classes `ssl` subclasses.
+        c("_SSLContext", Type::Any),
+        c("_SSLSocket", Type::Any),
+        // `Certificate`/`SSLSession`: the library-created types; a program
+        // cannot construct them.
+        c("Certificate", Type::Any),
+        c("SSLSession", Type::Any),
+        // `Certificate.public_bytes` encodings.
+        c("ENCODING_PEM", Type::Int),
+        c("ENCODING_DER", Type::Int),
+        // The `TLSVersion` numbers, which `ssl.TLSVersion` is built from.
+        c("PROTO_MINIMUM_SUPPORTED", Type::Int),
+        c("PROTO_SSLv3", Type::Int),
+        c("PROTO_TLSv1", Type::Int),
+        c("PROTO_TLSv1_1", Type::Int),
+        c("PROTO_TLSv1_2", Type::Int),
+        c("PROTO_TLSv1_3", Type::Int),
+        c("PROTO_MAXIMUM_SUPPORTED", Type::Int),
 ];
 
 pub static SSL: ModuleSpec = ModuleSpec {

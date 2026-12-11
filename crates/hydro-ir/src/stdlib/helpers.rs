@@ -766,7 +766,7 @@ pub(crate) static CONTEXTVARS_FUNCTIONS: [FunctionSpec; 22] = [
 pub(crate) static CONTEXTVARS_CONSTANTS: [ConstantSpec; 2] =
     [c("Context", Type::Any), c("Token", Type::Any)];
 
-pub(crate) static CTYPES_FUNCTIONS: [FunctionSpec; 49] = [
+pub(crate) static CTYPES_FUNCTIONS: [FunctionSpec; 52] = [
     f("sizeof", 1, 1, Type::Int),
     f("alignment", 1, 1, Type::Int),
     f("offsetof", 2, 2, Type::Int),
@@ -816,9 +816,14 @@ pub(crate) static CTYPES_FUNCTIONS: [FunctionSpec; 49] = [
     f("_loader_init", 1, 2, Type::None),
     f("_loader_load", 2, 2, Type::Any),
     f("_loader_getitem", 2, 2, Type::Any),
+    // `_ctypes.COMError(hresult, text, details)`: the three read-only members
+    // expose the constructor arguments stored in the exception payload.
+    f("_com_error_hresult", 1, 1, Type::Any),
+    f("_com_error_text", 1, 1, Type::Any),
+    f("_com_error_details", 1, 1, Type::Any),
 ];
 
-pub(crate) static CTYPES_CONSTANTS: [ConstantSpec; 56] = [
+pub(crate) static CTYPES_CONSTANTS: [ConstantSpec; 57] = [
     c("_CData", Type::Any),
     c("_SimpleCData", Type::Any),
     c("_Pointer", Type::Any),
@@ -877,6 +882,10 @@ pub(crate) static CTYPES_CONSTANTS: [ConstantSpec; 56] = [
     c("FUNCFLAG_USE_LASTERROR", Type::Int),
     c("SIZEOF_TIME_T", Type::Int),
     c("__version__", Type::Str),
+    // `_ctypes.COMError`: the `OSError` subclass a failed COM call raises.
+    // `ctypes` re-exports it only on Windows, but the accelerator defines it on
+    // every build so guarded `from _ctypes import COMError` resolves.
+    c("COMError", Type::Any),
 ];
 
 pub(crate) static DECIMAL_FUNCTIONS: [FunctionSpec; 40] = [

@@ -69,6 +69,14 @@ pub static _TESTINTERNALCAPI: ModuleSpec = ModuleSpec {
         f("DecodeLocaleEx", 1, 3, Type::Str),
         f("get_co_framesize", 1, 1, Type::Int),
         f("get_co_localskinds", 1, 1, Type::Dict),
+        // `test_getpath` reads the interpreter's `Modules/getpath.py` through
+        // this entry point (it returns the compiled code object). It is only
+        // called when the test is run outside a source tree; the source-tree
+        // branch reads the file directly.
+        f("get_getpath_codeobject", 0, 0, Type::Any),
+        // `test_tracemalloc` reads the recorded allocation traceback for a
+        // `(domain, pointer)` pair; `None` when no trace was recorded.
+        f("_PyTraceMalloc_GetTraceback", 2, 2, Type::Any),
     ],
     constants: &[
         c("SIZEOF_PYGC_HEAD", Type::Int),

@@ -1457,6 +1457,17 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "DecodeLocaleEx" => decode_locale_ex(args),
         "get_co_framesize" => code_framesize(args),
         "get_co_localskinds" => code_localskinds(args),
+        // `test_getpath` reads the getpath source from the pinned tree in this
+        // checkout, so this entry point is only reached when no tree exists.
+        // The runtime compiler does not compile arbitrary modules at runtime,
+        // so report that limitation instead of fabricating a code object.
+        "get_getpath_codeobject" => exc::raise_with_message(
+            NOT_IMPLEMENTED_ERROR,
+            "the getpath source is not compiled into this runtime",
+        ),
+        // Tracemalloc keeps no allocation tracebacks in this runtime, so no
+        // recorded frame list exists for a `(domain, pointer)` pair.
+        "_PyTraceMalloc_GetTraceback" => NONE,
         "get_hash_seed" => num(0),
         "get_recursion_depth" => num(recursion_depth()),
         "get_recursion_remaining" => {

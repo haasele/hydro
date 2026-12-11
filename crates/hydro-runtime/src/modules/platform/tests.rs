@@ -128,3 +128,65 @@ fn platform_constants_and_sequence_helpers() {
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     exc::clear();
 }
+
+#[test]
+fn platform_libc_ver_scans_the_executable_in_chunks() {
+    exc::init();
+    let dir = temp_root("platform-libc-ver");
+    let marker = dir.join("marked");
+    // The marker starts inside the first window and ends in the second, the
+    // chunk-boundary case CPython's own test exercises.
+    let mut data = vec![b'x'; 190];
+    data.extend_from_slice(b"libc.so.1.2.5");
+    std::fs::write(&marker, &data).expect("write libc fixture");
+    let executable = string(marker.to_str().expect("UTF-8 temp path"));
+    let found = call_kw(
+        "platform",
+        "libc_ver",
+        &[executable],
+        &[("chunksize", int(200))],
+    );
+    assert!(!exc::pending(), "libc_ver failed: {}", message());
+    let fields = value::as_tuple(found).expect("libc_ver returns a tuple");
+    assert_eq!(value::as_str(fields[0]), Some("libc"));
+    assert_eq!(value::as_str(fields[1]), Some("1.2.5"));
+
+    // A binary without a marker keeps the caller's defaults.
+    let plain = dir.join("plain");
+    std::fs::write(&plain, b"no libc marker here").expect("write plain fixture");
+    let executable = string(plain.to_str().expect("UTF-8 temp path"));
+    let found = call_kw(
+        "platform",
+        "libc_ver",
+        &[executable],
+        &[("lib", string("fallback")), ("version", string("9.9"))],
+    );
+    assert!(!exc::pending(), "libc_ver failed: {}", message());
+    let fields = value::as_tuple(found).expect("libc_ver returns a tuple");
+    assert_eq!(value::as_str(fields[0]), Some("fallback"));
+    assert_eq!(value::as_str(fields[1]), Some("9.9"));
+
+    // The newest marker wins (numerically, not lexicographically).
+    let newest = dir.join("newest");
+    std::fs::write(&newest, b"GLIBC_1.9\0GLIBC_1.23.4\0GLIBC_1.21").expect("write fixture");
+    let executable = string(newest.to_str().expect("UTF-8 temp path"));
+    let found = call("platform", "libc_ver", &[executable]);
+    assert!(!exc::pending(), "libc_ver failed: {}", message());
+    let fields = value::as_tuple(found).expect("libc_ver returns a tuple");
+    assert_eq!(value::as_str(fields[0]), Some("glibc"));
+    assert_eq!(value::as_str(fields[1]), Some("1.23.4"));
+}
+
+#[test]
+fn platform_comparable_version_splits_into_stages() {
+    exc::init();
+    let components = call("platform", "_comparable_version", &[string("1.23rc2")]);
+    assert!(!exc::pending(), "_comparable_version failed: {}", message());
+    let items = value::as_list(components).expect("component list");
+    let rendered: Vec<String> = items.iter().map(|item| value::to_string(*item)).collect();
+    // `1`, `.`, `23`, `rc`, `2` with the numeric stage 100 in between.
+    assert_eq!(
+        rendered,
+        vec!["100", "1", "100", "23", "60", "rc", "100", "2"]
+    );
+}

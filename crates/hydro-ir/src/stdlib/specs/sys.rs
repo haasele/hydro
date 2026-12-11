@@ -94,6 +94,11 @@ pub static SYS: ModuleSpec = ModuleSpec {
         // `sys._is_gil_enabled()`: whether the GIL is enabled (Hydro's
         // runtime is single-threaded with no free-threading build, so `True`).
         f("_is_gil_enabled", 0, 0, Type::Bool),
+        // Coroutine origin tracking depth. The value is real interpreter
+        // state (a non-negative integer); coroutine objects read it when they
+        // capture `cr_origin`.
+        f("get_coroutine_origin_tracking_depth", 0, 0, Type::Int),
+        f("set_coroutine_origin_tracking_depth", 1, 1, Type::None),
     ],
     constants: &[
         c("argv", Type::List),

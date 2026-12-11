@@ -56,7 +56,66 @@ fn thread_call(function: &str, args: &[i64]) -> i64 {
         "RLock" => value::lock_new_reentrant(),
         // `_count()`: the number of live threads.
         "_count" => encode_int(crate::heap::active_threads() as i64),
+        // `stack_size([size])`: `threading.stack_size` forwards here.
+        "stack_size" => thread_stack_size(args),
         _ => missing_attribute("_thread", function),
+    }
+}
+
+/// Smallest stack size `_thread.stack_size` accepts: CPython's
+/// `_PyOS_MIN_STACK_SIZE + SYSTEM_PAGE_SIZE` (32 KiB on the platforms Hydro
+/// supports). `threading.stack_size` enforces the same minimum on the shared
+/// setting.
+const MIN_STACK_SIZE: i64 = 32768;
+
+/// `_thread.stack_size([size])`: the stack size used for threads created
+/// afterwards.
+///
+/// With no argument it returns the current setting (`0` = platform default).
+/// With one it validates the value (`0` or at least 32 KiB), stores it and
+/// returns the previous setting — the same state `threading.stack_size` reads
+/// and writes, so the two spellings agree.
+fn thread_stack_size(args: &[i64]) -> i64 {
+    let current = THREAD_STACK_SIZE.load(Ordering::Acquire);
+    let Some(&argument) = args.first() else {
+        return encode_int(current);
+    };
+    let Some(number) = value::to_bigint(argument) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "'{}' object cannot be interpreted as an integer",
+                value::type_name(argument)
+            ),
+        );
+    };
+    let Some(size) = number.to_i64() else {
+        return exc::raise_with_message(OVERFLOW_ERROR, "Python int too large to convert to C int");
+    };
+    if size < 0 {
+        return exc::raise_with_message(VALUE_ERROR, "size must be positive");
+    }
+    if size != 0 && size < MIN_STACK_SIZE {
+        return exc::raise_with_message(
+            VALUE_ERROR,
+            &format!("size must be at least {MIN_STACK_SIZE} bytes"),
+        );
+    }
+    THREAD_STACK_SIZE.store(size, Ordering::Release);
+    encode_int(current)
+}
+
+/// `_thread.error`: the alias of `RuntimeError` CPython exposes.
+fn thread_error() -> i64 {
+    exc::exception_class(RUNTIME_ERROR)
+}
+
+/// Materialises a `_thread` constant that is a class value rather than a
+/// literal.
+fn thread_constant(name: &str) -> Option<i64> {
+    match name {
+        "error" => Some(thread_error()),
+        _ => None,
     }
 }
 
@@ -439,5 +498,9 @@ pub(crate) fn threadbase_is_alive(args: &[i64]) -> i64 {
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(thread_call),
+    constant: Some(thread_constant),
     ..ModuleDef::EMPTY
 };
+
+#[cfg(test)]
+mod tests;

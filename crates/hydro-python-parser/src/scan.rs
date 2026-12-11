@@ -131,6 +131,19 @@ fn is_interpolating(out: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the scanner is currently copying the *expression* part of a
+/// replacement field, i.e. a field that has not switched into its format spec
+/// yet.
+///
+/// PEP 701 tokenizes a replacement-field expression like any other bracketed
+/// expression, so a single-quoted f-string may span lines while inside one
+/// (`f"{call(\n    arg)}"`). The literal text and the format spec of the
+/// innermost field still end at a newline — CPython rejects that with "newlines
+/// are not allowed in format specifiers for single quoted f-strings".
+fn inside_field_expression(frames: &[Frame]) -> bool {
+    frames.last().map(|frame| !frame.in_spec).unwrap_or(false)
+}
+
 /// Scan the body of an f-string / template-string literal.
 ///
 /// * `quote`/`triple` describe the enclosing literal.
@@ -196,7 +209,9 @@ fn scan_body<C: CharCursor>(
             }
         };
 
-        if ch == '\n' && !triple {
+        // Only literal text and format specs are bound to the physical line for
+        // a single-quoted literal; see `inside_field_expression`.
+        if ch == '\n' && !triple && !inside_field_expression(&frames) {
             return Err(newline_error(kind, cursor.position()));
         }
 
@@ -282,15 +297,14 @@ fn scan_body<C: CharCursor>(
             }
             '#' => {
                 // Comments are allowed inside replacement fields (PEP 701).
-                // A single-quoted literal cannot contain the required newline.
+                // A comment always runs to a newline, and this branch is only
+                // reachable from the expression part of a field, where that
+                // newline is legal even in a single-quoted literal.
                 loop {
                     match cursor.advance() {
                         Some(next) => {
                             out.push(next);
                             if next == '\n' {
-                                if !triple {
-                                    return Err(newline_error(kind, cursor.position()));
-                                }
                                 break;
                             }
                         }
