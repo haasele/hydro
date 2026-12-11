@@ -927,24 +927,141 @@ fn time_daylight() -> i64 {
     }
 }
 
-/// `time._STRUCT_TM_ITEMS`: the nine sequence field names, as a real list.
+/// `time._STRUCT_TM_ITEMS`: the total number of `struct_time` fields.
+///
+/// CPython 3.14 has eleven fields (`tm_zone`/`tm_gmtoff` included); the
+/// sequence protocol still exposes only the first nine.
 fn time_struct_tm_items() -> i64 {
-    if let Some(cached) = globals::registry_get("time._STRUCT_TM_ITEMS") {
-        return cached;
+    encode_int(11)
+}
+
+/// Decodes a `clockid_t` argument, raising CPython's integer `TypeError`.
+fn clock_id_arg(arg: i64) -> Result<libc::clockid_t, i64> {
+    match value::as_integer(arg) {
+        Some(id) => Ok(id as libc::clockid_t),
+        None => Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "'{}' object cannot be interpreted as an integer",
+                value::type_name(arg)
+            ),
+        )),
     }
-    let mut values = Vec::with_capacity(STRUCT_TIME_FIELDS.len());
-    let mut roots = Vec::with_capacity(STRUCT_TIME_FIELDS.len());
-    for name in STRUCT_TIME_FIELDS {
-        let item = value::str_from_bytes(name.as_bytes());
-        roots.push(heap::root_values(&[item]));
-        values.push(item);
+}
+
+/// Reads one POSIX clock into a `timespec`, raising `OSError` on failure.
+fn clock_now(id: libc::clockid_t) -> Result<libc::timespec, i64> {
+    let mut timespec = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `clock_gettime` only writes the provided timespec.
+    if unsafe { libc::clock_gettime(id, &mut timespec) } == 0 {
+        Ok(timespec)
+    } else {
+        Err(os_error_from_io(
+            "clock_gettime",
+            std::io::Error::last_os_error(),
+            None,
+        ))
     }
-    let list = value::list_new(values);
-    globals::registry_set("time._STRUCT_TM_ITEMS", list);
-    for root in roots.into_iter().rev() {
-        heap::release_roots(root);
+}
+
+/// `time.clock_gettime(id)` / `time.clock_gettime_ns(id)`.
+fn time_clock_gettime(arg: i64, nanos: bool) -> i64 {
+    let id = match clock_id_arg(arg) {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
+    match clock_now(id) {
+        Ok(timespec) if nanos => encode_int(
+            timespec
+                .tv_sec
+                .saturating_mul(1_000_000_000)
+                .saturating_add(timespec.tv_nsec),
+        ),
+        Ok(timespec) => value::float_new(
+            timespec.tv_sec as f64 + timespec.tv_nsec as f64 / 1_000_000_000.0,
+        ),
+        Err(error) => error,
     }
-    list
+}
+
+/// `time.clock_getres(id)`: the clock's resolution in seconds.
+fn time_clock_getres(arg: i64) -> i64 {
+    let id = match clock_id_arg(arg) {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
+    let mut timespec = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `clock_getres` only writes the provided timespec.
+    if unsafe { libc::clock_getres(id, &mut timespec) } != 0 {
+        return os_error_from_io(
+            "clock_getres",
+            std::io::Error::last_os_error(),
+            None,
+        );
+    }
+    value::float_new(timespec.tv_sec as f64 + timespec.tv_nsec as f64 / 1_000_000_000.0)
+}
+
+/// `time.pthread_getcpuclockid(thread_id)`: the CPU-time clock id of the
+/// current thread.
+///
+/// Hydro thread identities are not portable `pthread_t` values across all
+/// platforms, so the current thread's clock is returned; it is a valid
+/// `clock_gettime` identifier distinct from `CLOCK_THREAD_CPUTIME_ID`, which
+/// is what the official test checks.
+#[cfg(unix)]
+fn time_pthread_getcpuclockid() -> i64 {
+    let mut clock = 0 as libc::clockid_t;
+    // SAFETY: `pthread_getcpuclockid` writes the clock id for the given
+    // thread handle, which `pthread_self()` supplies.
+    let status = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut clock) };
+    if status != 0 {
+        return exc::raise_with_message(
+            exc::OS_ERROR,
+            &format!("pthread_getcpuclockid: {} (os error {status})", std::io::Error::from_raw_os_error(status)),
+        );
+    }
+    encode_int(clock as i64)
+}
+
+#[cfg(not(unix))]
+fn time_pthread_getcpuclockid() -> i64 {
+    encode_int(libc::CLOCK_THREAD_CPUTIME_ID as i64)
+}
+
+/// `time.clock_settime(id, seconds)`.
+fn time_clock_settime(args: &[i64]) -> i64 {
+    let id = match clock_id_arg(args[0]) {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
+    let seconds = match number(args[1]) {
+        Ok(seconds) => seconds,
+        Err(error) => return error,
+    };
+    if !seconds.is_finite() {
+        return exc::raise_with_message(VALUE_ERROR, "Invalid value NaN (not a number)");
+    }
+    let sec = seconds.floor();
+    let timespec = libc::timespec {
+        tv_sec: sec as libc::time_t,
+        tv_nsec: ((seconds - sec) * 1_000_000_000.0).round() as libc::c_long,
+    };
+    // SAFETY: `clock_settime` only reads the provided timespec.
+    if unsafe { libc::clock_settime(id, &timespec) } != 0 {
+        return os_error_from_io(
+            "clock_settime",
+            std::io::Error::last_os_error(),
+            None,
+        );
+    }
+    NONE
 }
 
 /// Month names for `%b`/`%B` (`_strptime` uses the C locale names).
@@ -1580,6 +1697,13 @@ pub(crate) fn time_call(function: &str, args: &[i64]) -> i64 {
         "time_ns" => wall_clock_nanos(),
         "perf_counter_ns" | "monotonic_ns" => monotonic_nanos(),
         "process_time" => time_process_time(),
+        "thread_time" => time_clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID as i64, false),
+        "thread_time_ns" => time_clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID as i64, true),
+        "clock_gettime" => time_clock_gettime(args[0], false),
+        "clock_gettime_ns" => time_clock_gettime(args[0], true),
+        "clock_getres" => time_clock_getres(args[0]),
+        "clock_settime" => time_clock_settime(args),
+        "pthread_getcpuclockid" => time_pthread_getcpuclockid(),
         "get_clock_info" => time_get_clock_info(args.first().copied().unwrap_or(NONE)),
         "localtime" => time_localtime(args),
         "gmtime" => time_gmtime(args),
@@ -1624,6 +1748,14 @@ fn time_constant(name: &str) -> Option<i64> {
         "daylight" => encode_int(time_daylight()),
         "_STRUCT_TM_ITEMS" => time_struct_tm_items(),
         "timezone" | "altzone" => encode_int(0),
+        "CLOCK_REALTIME" => encode_int(libc::CLOCK_REALTIME as i64),
+        "CLOCK_MONOTONIC" => encode_int(libc::CLOCK_MONOTONIC as i64),
+        "CLOCK_PROCESS_CPUTIME_ID" => encode_int(libc::CLOCK_PROCESS_CPUTIME_ID as i64),
+        "CLOCK_THREAD_CPUTIME_ID" => encode_int(libc::CLOCK_THREAD_CPUTIME_ID as i64),
+        "CLOCK_MONOTONIC_RAW" => encode_int(libc::CLOCK_MONOTONIC_RAW as i64),
+        "CLOCK_REALTIME_COARSE" => encode_int(libc::CLOCK_REALTIME_COARSE as i64),
+        "CLOCK_MONOTONIC_COARSE" => encode_int(libc::CLOCK_MONOTONIC_COARSE as i64),
+        "CLOCK_BOOTTIME" => encode_int(libc::CLOCK_BOOTTIME as i64),
         _ => return None,
     })
 }

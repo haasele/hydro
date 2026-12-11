@@ -317,7 +317,8 @@ fn zlib_decompressobj_tracks_tail_and_eof() {
         tail_len > 0,
         "unconsumed_tail should hold the remaining input"
     );
-    assert_bytes(method(object, "decompress", &[bytes(b"")]), b"ef");
+    // CPython: the caller passes `unconsumed_tail` back as the next input.
+    assert_bytes(method(object, "decompress", &[tail]), b"ef");
     assert_true(getattr(object, "eof"));
     assert_bytes(getattr(object, "unconsumed_tail"), b"");
 

@@ -180,6 +180,9 @@ pub static SYS: ModuleSpec = ModuleSpec {
         // `platlibdir`: the platform library directory name.
         c("base_exec_prefix", Type::Str),
         c("platlibdir", Type::Str),
+        // `float_repr_style`: "short" when floats use the shortest round-trip
+        // repr (CPython's `reprlib.short_repr` requires it).
+        c("float_repr_style", Type::Str),
         // `sys.int_info`: the `int` implementation parameters structseq.
         c("int_info", Type::Any),
         c("dont_write_bytecode", Type::Bool),

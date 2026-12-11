@@ -285,6 +285,8 @@ fn constant(name: &str) -> Option<i64> {
         "prefix" => Some(value::str_alloc(crate::modules::installation_prefix())),
         "base_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
         "exec_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
+        "base_exec_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
+        "platlibdir" => Some(value::str_alloc("lib".to_string())),
         "executable" | "_base_executable" => Some(value::str_alloc(
             std::env::current_exe()
                 .map(|path| path.to_string_lossy().into_owned())
