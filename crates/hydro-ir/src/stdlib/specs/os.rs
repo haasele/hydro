@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_FUNCTIONS: [FunctionSpec; 112] = [
+pub(crate) static OS_FUNCTIONS: [FunctionSpec; 114] = [
         f("getpid", 0, 0, Type::Int),
         f("getppid", 0, 0, Type::Int),
         f("cpu_count", 0, 0, Type::Int),
@@ -74,6 +74,9 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 112] = [
         // runtime rejects anything except `None` (there is no descriptor-
         // relative lookup).
         kw("lstat", 1, 2, Type::Any, &["path", "dir_fd"]),
+        // `os.statvfs(path)`: filesystem statistics as an
+        // `os.statvfs_result`-shaped namespace.
+        f("statvfs", 1, 1, Type::Any),
         f("sysconf", 1, 1, Type::Int),
         f("getloadavg", 0, 0, Type::Tuple),
         // `os.uname()`: the POSIX identity as a `uname_result`-shaped value
@@ -184,6 +187,10 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 112] = [
         // `os.close(fd)` and `os.fstat(fd)`: the latter returns an
         // `os.stat_result`-shaped namespace.
         f("close", 1, 1, Type::None),
+        // `closerange(fd_low, fd_high, /)`: close every descriptor in
+        // `[fd_low, fd_high)`, ignoring `EBADF`. C-level in CPython, so both
+        // parameters are positional-only.
+        f("closerange", 2, 2, Type::None),
         f("fstat", 1, 1, Type::Any),
         // `isatty(fd)`/`read(fd, n)`/`write(fd, data)`: descriptor-level
         // queries and I/O. Every parameter of these C-level functions is
@@ -326,7 +333,7 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 112] = [
         ),
 ];
 
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 59] = [
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 61] = [
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
@@ -336,6 +343,10 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 59] = [
         // `environb`: the same mapping with raw `bytes` keys and values.
         c("environb", Type::Dict),
         c("PathLike", Type::Any),
+        // `os.scandir` result types: `DirEntry` (imported by test_genericalias)
+        // and the iterator class returned by `scandir()`.
+        c("DirEntry", Type::Any),
+        c("ScandirIterator", Type::Any),
         c("devnull", Type::Str),
         c("linesep", Type::Str),
         c("O_BINARY", Type::Int),
@@ -432,6 +443,19 @@ mod tests {
         assert!(
             listdir.dynamic_keywords,
             "listdir(path=...) is accepted by CPython's Python wrapper"
+        );
+    }
+
+    #[test]
+    fn os_closerange_spec_is_positional_only() {
+        let closerange = function("os", "closerange").expect("os.closerange");
+        assert_eq!(
+            (closerange.min_args, closerange.max_args, closerange.ret),
+            (2, 2, Type::None)
+        );
+        assert!(
+            closerange.params.is_empty(),
+            "os.closerange is a C-level function with positional-only parameters"
         );
     }
 

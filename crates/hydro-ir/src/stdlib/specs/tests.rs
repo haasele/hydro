@@ -283,8 +283,9 @@ use crate::Type;
         }
 
         // `mmap.mmap` is both the constructor spec and the class hook; every
-        // `_mmap_*` body is an internal method entry.
-        assert_eq!(function("mmap", "mmap").unwrap().max_args, 7);
+        // `_mmap_*` body is an internal method entry. `trackfd` (3.13+) and
+        // the Windows `tagname` are the trailing keywords.
+        assert_eq!(function("mmap", "mmap").unwrap().max_args, 8);
         assert_eq!(function("mmap", "_mmap_init").unwrap().min_args, 3);
         for name in [
             "_mmap_close",
@@ -458,7 +459,7 @@ use crate::Type;
         }
         let fraction = function("fractions", "Fraction").unwrap();
         assert_eq!((fraction.min_args, fraction.max_args), (1, 2));
-        assert_eq!(fraction.ret, Type::Float);
+        assert_eq!(fraction.ret, Type::Any);
         let import_module = function("importlib", "import_module").unwrap();
         assert_eq!(import_module.params, &["name", "package"][..]);
     }
@@ -925,10 +926,16 @@ use crate::Type;
         for module in ["collections.abc", "_collections_abc"] {
             let spec = crate::stdlib::module(module).unwrap();
             if module == "_collections_abc" {
-                // Native method bodies: the generic `register` plus Buffer's
-                // `__buffer__` and `__subclasshook__`.
-                assert_eq!(spec.functions.len(), 3);
-                for name in ["_abc_register", "_abc_buffer", "_abc_buffer_subclasshook"] {
+                // Native method bodies: the generic `register`, Buffer's
+                // `__buffer__`/`__subclasshook__` and the shared structural
+                // `__subclasshook__` every collections ABC installs.
+                assert_eq!(spec.functions.len(), 4);
+                for name in [
+                    "_abc_register",
+                    "_abc_buffer",
+                    "_abc_buffer_subclasshook",
+                    "_abc_collections_subclasshook",
+                ] {
                     assert!(function(module, name).is_some(), "{name}");
                 }
             } else {
@@ -1781,6 +1788,17 @@ use crate::Type;
                 );
             }
         }
+        // Ancillary-data message types the stdlib's `multiprocessing`
+        // reduction layer references (and probes with `hasattr`).
+        for name in ["SCM_RIGHTS", "SCM_CREDENTIALS"] {
+            for module in ["socket", "_socket"] {
+                assert_eq!(
+                    constant(module, name).expect(name).ty,
+                    Type::Int,
+                    "{module}.{name}"
+                );
+            }
+        }
     }
 
 #[test]
@@ -1818,11 +1836,20 @@ use crate::Type;
                 std::ptr::eq(alias_spec.functions, target_spec.functions),
                 "{alias}.functions must be the {target} table"
             );
-            assert!(
-                std::ptr::eq(alias_spec.constants, target_spec.constants),
-                "{alias}.constants must be the {target} table"
-            );
+            // `_multiprocessing` extends the shared constant table with the
+            // native `SemLock` type the accelerator alone exports; every other
+            // alias reuses the target table verbatim.
+            if alias != "_multiprocessing" {
+                assert!(
+                    std::ptr::eq(alias_spec.constants, target_spec.constants),
+                    "{alias}.constants must be the {target} table"
+                );
+            }
         }
+        // The accelerator adds `SemLock` without exposing it on the package.
+        assert!(constant("_multiprocessing", "SemLock").is_some());
+        assert!(constant("_multiprocessing", "ProcessError").is_some());
+        assert!(constant("multiprocessing", "SemLock").is_none());
         // `_ssl` imports and member access resolve the `ssl` surface the
         // standard library uses (`http.client`, `urllib.request`, `smtplib`).
         let context = function("_ssl", "SSLContext").expect("_ssl.SSLContext");

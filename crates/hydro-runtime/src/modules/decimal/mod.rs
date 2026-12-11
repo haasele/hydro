@@ -29,10 +29,12 @@ use std::cmp::Ordering;
 
 use num_bigint::{BigInt, Sign};
 
+use crate::container;
 use crate::exc::{
     self, ARITHMETIC_ERROR, ATTRIBUTE_ERROR, OVERFLOW_ERROR, TYPE_ERROR, VALUE_ERROR,
     ZERO_DIVISION_ERROR,
 };
+use crate::ops;
 use crate::value::{self, NONE};
 
 use super::ModuleDef;
@@ -73,6 +75,7 @@ const IS_ZERO: &str = "_decimal_is_zero";
 const IS_SIGNED: &str = "_decimal_is_signed";
 const TO_INTEGRAL: &str = "_decimal_to_integral_value";
 const FROM_FLOAT: &str = "_decimal_from_float";
+const HASH: &str = "_decimal_hash";
 
 // Context entry points.
 const CONTEXT_INIT: &str = "_context_init";
@@ -488,6 +491,48 @@ fn from_float(args: &[i64]) -> i64 {
     instance
 }
 
+/// `Decimal.__hash__`: CPython's numeric hash for `coefficient * 10**exp`,
+/// so equal `int`/`float`/`Decimal`/`Fraction` values share a hash.
+fn hash_args(args: &[i64]) -> i64 {
+    let dec = match read_dec(args[0]) {
+        Ok(dec) => dec,
+        Err(error) => return error,
+    };
+    match dec.special {
+        SNAN => {
+            return type_error("Cannot hash a signaling NaN value.");
+        }
+        NAN => {
+            return ops::int_result(container::identity_hash(args[0]) as i64);
+        }
+        INF => {
+            return ops::int_result(if dec.sign {
+                -container::PYHASH_INF
+            } else {
+                container::PYHASH_INF
+            });
+        }
+        _ => {}
+    }
+    let modulus = BigInt::from(container::PYHASH_MODULUS);
+    let coefficient =
+        BigInt::parse_bytes(dec.digits.as_bytes(), 10).unwrap_or_else(|| BigInt::from(0));
+    let exponent = BigInt::from(i64::from(dec.exp));
+    let exp_hash = if dec.exp >= 0 {
+        BigInt::from(10).modpow(&exponent, &modulus)
+    } else {
+        // 10**-exp has the inverse of its residue as its modular inverse.
+        BigInt::from(10)
+            .modpow(&(-exponent), &modulus)
+            .modpow(&(&modulus - BigInt::from(2)), &modulus)
+    };
+    let coefficient_magnitude = BigInt::from_biguint(Sign::Plus, coefficient.magnitude().clone());
+    let magnitude = ((coefficient_magnitude % &modulus) * exp_hash) % &modulus;
+    let value = i64::try_from(magnitude).unwrap_or(0);
+    let result = if dec.sign { -value } else { value };
+    ops::int_result(if result == -1 { -2 } else { result })
+}
+
 fn render(dec: &Dec) -> String {
     let sign = if dec.sign { "-" } else { "" };
     match dec.special {
@@ -555,6 +600,11 @@ fn decimal_class() -> i64 {
         (
             "__repr__".to_string(),
             native(REPR, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__hash__".to_string(),
+            native(HASH, 1),
             hydro_ir::MethodKind::Normal,
         ),
         (
@@ -797,6 +847,9 @@ fn operand_dec(v: i64) -> Option<Dec> {
     }
     if let Some(integer) = value::as_integer(v) {
         return Some(Dec::from_int(integer));
+    }
+    if let Some(integer) = value::as_bigint(v) {
+        return Some(Dec::from_bigint(integer.clone(), 0));
     }
     if let Some(float) = value::as_float(v) {
         return Some(dec_from_float(float));
@@ -1061,6 +1114,9 @@ fn parse_operand(raw: i64) -> Result<Dec, i64> {
     if let Some(integer) = value::as_integer(raw) {
         return Ok(Dec::from_int(integer));
     }
+    if let Some(integer) = value::as_bigint(raw) {
+        return Ok(Dec::from_bigint(integer.clone(), 0));
+    }
     if let Some(float) = value::as_float(raw) {
         return Ok(dec_from_float(float));
     }
@@ -1185,39 +1241,56 @@ fn cmp_dec(a: &Dec, b: &Dec) -> Option<Ordering> {
     })
 }
 
-fn comparison(args: &[i64], allow_unconvertible: Option<bool>) -> i64 {
+/// One side's opinion about a comparison operand.
+enum OperandOrder {
+    /// A recognized numeric operand; `None` is a NaN (unordered).
+    Order(Option<Ordering>),
+    /// Not comparable with `Decimal`; the reflected operand gets its chance.
+    NotImplemented,
+}
+
+/// Compares a `Decimal` with another operand. Complex values participate in
+/// equality when their imaginary part is zero (CPython's
+/// `_convert_for_comparison`), and otherwise decline so the operator
+/// protocol can try the reflected method.
+fn compare_operand(left: &Dec, other: i64, equality: bool) -> OperandOrder {
+    if let Some(right) = operand_dec(other) {
+        return OperandOrder::Order(cmp_dec(left, &right));
+    }
+    if crate::core::builtins::is_complex_instance(other) {
+        if let Some((real, imag)) = crate::core::builtins::complex_components(other) {
+            if equality && imag == 0.0 {
+                return OperandOrder::Order(cmp_dec(left, &dec_from_float(real)));
+            }
+        }
+    }
+    OperandOrder::NotImplemented
+}
+
+fn eq_args(args: &[i64]) -> i64 {
     let left = match read_dec(args[0]) {
         Ok(dec) => dec,
         Err(error) => return error,
     };
-    let right = match operand_dec(args[1]) {
-        Some(dec) => dec,
-        None => {
-            return match allow_unconvertible {
-                Some(equal_if_unconvertible) => value::bool_value(equal_if_unconvertible),
-                None => type_error(&format!(
-                    "unsupported comparison operand: {}",
-                    value::type_name(args[1])
-                )),
-            }
+    match compare_operand(&left, args[1], true) {
+        OperandOrder::NotImplemented => value::NOT_IMPLEMENTED,
+        OperandOrder::Order(order) => {
+            value::bool_value(order == Some(Ordering::Equal))
         }
-    };
-    match cmp_dec(&left, &right) {
-        None => value::FALSE,
-        Some(order) => value::bool_value(order == Ordering::Equal),
     }
-}
-
-fn eq_args(args: &[i64]) -> i64 {
-    comparison(args, Some(false))
 }
 
 fn ne_args(args: &[i64]) -> i64 {
-    let result = comparison(args, Some(false));
-    if exc::pending() {
-        return result;
+    let left = match read_dec(args[0]) {
+        Ok(dec) => dec,
+        Err(error) => return error,
+    };
+    match compare_operand(&left, args[1], true) {
+        OperandOrder::NotImplemented => value::NOT_IMPLEMENTED,
+        OperandOrder::Order(order) => {
+            value::bool_value(order != Some(Ordering::Equal))
+        }
     }
-    value::bool_value(!value::truthy(result))
 }
 
 fn ordered(args: &[i64], expected: fn(Ordering) -> bool) -> i64 {
@@ -1225,18 +1298,12 @@ fn ordered(args: &[i64], expected: fn(Ordering) -> bool) -> i64 {
         Ok(dec) => dec,
         Err(error) => return error,
     };
-    let right = match operand_dec(args[1]) {
-        Some(dec) => dec,
-        None => {
-            return type_error(&format!(
-                "unsupported comparison operand: {}",
-                value::type_name(args[1])
-            ))
+    match compare_operand(&left, args[1], false) {
+        OperandOrder::NotImplemented => value::NOT_IMPLEMENTED,
+        OperandOrder::Order(None) => {
+            exc::raise_with_message(ARITHMETIC_ERROR, "comparison involving NaN is undefined")
         }
-    };
-    match cmp_dec(&left, &right) {
-        None => exc::raise_with_message(ARITHMETIC_ERROR, "comparison involving NaN is undefined"),
-        Some(order) => value::bool_value(expected(order)),
+        OperandOrder::Order(Some(order)) => value::bool_value(expected(order)),
     }
 }
 
@@ -1672,6 +1739,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         STR => decimal_str(args),
         REPR => decimal_repr(args),
         AS_TUPLE => as_tuple(args),
+        HASH => hash_args(args),
         EQ => eq_args(args),
         NE => ne_args(args),
         LT => ordered(args, |order| order == Ordering::Less),
@@ -1790,9 +1858,39 @@ pub(crate) fn constant(name: &str) -> i64 {
 
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
+/// Internal method spec the central `_decimal` table does not declare.
+static HASH_SPEC: hydro_ir::stdlib::FunctionSpec = hydro_ir::stdlib::FunctionSpec {
+    name: HASH,
+    min_args: 1,
+    max_args: 1,
+    ret: hydro_ir::Type::Int,
+    params: &[],
+    dynamic_keywords: false,
+};
+
+/// `Decimal.from_float` is a classmethod whose bound call carries the class
+/// and the value; it is an internal entry point like `__hash__`.
+static FROM_FLOAT_SPEC: hydro_ir::stdlib::FunctionSpec = hydro_ir::stdlib::FunctionSpec {
+    name: FROM_FLOAT,
+    min_args: 2,
+    max_args: 2,
+    ret: hydro_ir::Type::Any,
+    params: &[],
+    dynamic_keywords: false,
+};
+
+fn function_spec(name: &str) -> Option<&'static hydro_ir::stdlib::FunctionSpec> {
+    match name {
+        HASH => Some(&HASH_SPEC),
+        FROM_FLOAT => Some(&FROM_FLOAT_SPEC),
+        _ => None,
+    }
+}
+
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     constant: Some(|name| Some(constant(name))),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 

@@ -27,10 +27,12 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     ..ModuleDef::EMPTY
 };
 
-/// Positional `runpy` dispatch: the detail helpers, then `run_module`.
+/// Positional `runpy` dispatch: the detail helpers, then `run_path`, then the
+/// `importlib`-backed `run_module`.
 fn runpy_call_adapter(function: &str, args: &[i64]) -> i64 {
     match runpy_details_call(function, args) {
         Some(result) => result,
+        None if function == "run_path" => runpy_run_path(args),
         None => crate::modules::importlib::runpy_call(function, args),
     }
 }
@@ -41,6 +43,8 @@ fn runpy_call_adapter(function: &str, args: &[i64]) -> i64 {
 fn runpy_call_kw_adapter(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     if function == "_get_main_module_details" {
         runpy_get_main_module_details_kw(args, keywords)
+    } else if function == "run_path" {
+        runpy_run_path_kw(args, keywords)
     } else {
         crate::modules::importlib::runpy_call_kw(function, args, keywords)
     }
@@ -50,6 +54,7 @@ fn runpy_call_kw_adapter(function: &str, args: &[i64], keywords: &[(String, i64)
 fn runpy_getattr(name: &str) -> Option<i64> {
     match name {
         "run_module" => Some(value::native_function_new("runpy", "run_module", 4)),
+        "run_path" => Some(value::native_function_new("runpy", "run_path", 3)),
         "_get_module_details" => Some(value::native_function_new(
             "runpy",
             "_get_module_details",
@@ -70,6 +75,158 @@ fn runpy_details_call(function: &str, args: &[i64]) -> Option<i64> {
         "_get_main_module_details" => Some(runpy_get_main_module_details(args)),
         _ => None,
     }
+}
+
+/// `runpy.run_path(path_name, init_globals=None, run_name=None)`.
+///
+/// CPython opens the file, compiles it and runs the body in a fresh module
+/// namespace. Hydro has a runtime source compiler
+/// (`crate::core::compile_runtime`) for exactly this shape, so the file is compiled with
+/// `compile(source, path_name, 'exec')` and executed through `exec()` against
+/// a new dict seeded with CPython's `_run_code` metadata. The dict is returned
+/// after the body runs; a missing path raises `FileNotFoundError`.
+fn runpy_run_path(args: &[i64]) -> i64 {
+    let path_arg = args.first().copied().unwrap_or(NONE);
+    let path = if let Some(text) = value::as_path_like(path_arg) {
+        text.to_string()
+    } else if let Some(bytes) = value::as_bytes(path_arg) {
+        String::from_utf8_lossy(bytes).into_owned()
+    } else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "expected str, bytes or os.PathLike object, not {}",
+                value::type_name(path_arg)
+            ),
+        );
+    };
+    let init_globals = args.get(1).copied().unwrap_or(NONE);
+    let init_pairs = if init_globals == NONE {
+        None
+    } else if let Some(pairs) = value::as_dict(init_globals) {
+        Some(pairs)
+    } else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "'{}' object is not iterable",
+                value::type_name(init_globals)
+            ),
+        );
+    };
+    let run_name = args
+        .get(2)
+        .copied()
+        .filter(|name| *name != NONE)
+        .unwrap_or_else(|| value::str_alloc("<run_path>".to_string()));
+    let Some(run_name_text) = value::as_str(run_name) else {
+        // CPython computes `run_name.rpartition(".")` before touching the
+        // filesystem, so a non-str `run_name` is an attribute error.
+        return exc::raise_with_message(
+            exc::ATTRIBUTE_ERROR,
+            &format!(
+                "'{}' object has no attribute 'rpartition'",
+                value::type_name(run_name)
+            ),
+        );
+    };
+    // `run_name.rpartition(".")[0]`: no dot means the empty package name.
+    let package = run_name_text
+        .rsplit_once('.')
+        .map(|(package, _)| package)
+        .unwrap_or("");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return exc::raise_with_message(
+                exc::FILE_NOT_FOUND_ERROR,
+                &format!(
+                    "[Errno 2] No such file or directory: {}",
+                    value::repr(path_arg)
+                ),
+            )
+        }
+        Err(error) => {
+            return exc::raise_with_message(
+                exc::OS_ERROR,
+                &format!("{error}: {}", value::repr(path_arg)),
+            )
+        }
+    };
+    let source = value::bytes_new(bytes);
+    let filename = value::str_alloc(path);
+    // Root the values that must survive the allocations below: the source
+    // bytes, the filename, and a freshly allocated default run name.
+    let roots = heap::root_values(&[source, filename, run_name]);
+    let mut pairs: Vec<(i64, i64)> = Vec::new();
+    if let Some(init) = init_pairs {
+        pairs.extend_from_slice(init);
+    }
+    // The metadata `_run_code` writes after merging `init_globals`, so it
+    // wins over same-named entries the caller supplied.
+    pairs.push((value::str_alloc("__name__".to_string()), run_name));
+    pairs.push((value::str_alloc("__file__".to_string()), filename));
+    pairs.push((value::str_alloc("__cached__".to_string()), NONE));
+    pairs.push((value::str_alloc("__doc__".to_string()), NONE));
+    pairs.push((value::str_alloc("__loader__".to_string()), NONE));
+    pairs.push((
+        value::str_alloc("__package__".to_string()),
+        value::str_alloc(package.to_string()),
+    ));
+    pairs.push((value::str_alloc("__spec__".to_string()), NONE));
+    let namespace = value::dict_new(pairs);
+    // The namespace is about to face compile/exec allocations, so root it
+    // before allocating the mode string.
+    let namespace_roots = heap::root_values(&[namespace]);
+    let mode = value::str_alloc("exec".to_string());
+    let mode_roots = heap::root_values(&[mode]);
+    let code = crate::core::compile_runtime::builtin_compile(&[source, filename, mode]);
+    if exc::pending() {
+        heap::release_roots(mode_roots);
+        heap::release_roots(namespace_roots);
+        heap::release_roots(roots);
+        return NONE;
+    }
+    let code_roots = heap::root_values(&[code]);
+    let result = crate::core::compile_runtime::builtin_exec(&[code, namespace]);
+    heap::release_roots(code_roots);
+    heap::release_roots(mode_roots);
+    heap::release_roots(namespace_roots);
+    heap::release_roots(roots);
+    if exc::pending() {
+        return NONE;
+    }
+    let _ = result;
+    namespace
+}
+
+/// Keyword entry point for `runpy.run_path(...)`.
+///
+/// The shared binder already moved declared parameter names into their
+/// positional slots; any name left here is either unexpected or duplicates a
+/// positional value.
+fn runpy_run_path_kw(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    const PARAMETERS: [&str; 3] = ["path_name", "init_globals", "run_name"];
+    let mut bound = args.to_vec();
+    if bound.len() < PARAMETERS.len() {
+        bound.resize(PARAMETERS.len(), NONE);
+    }
+    for (name, item) in keywords {
+        let Some(slot) = PARAMETERS.iter().position(|parameter| *parameter == name) else {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("run_path() got an unexpected keyword argument '{name}'"),
+            );
+        };
+        if slot < args.len() {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("run_path() got multiple values for argument '{name}'"),
+            );
+        }
+        bound[slot] = *item;
+    }
+    runpy_run_path(&bound)
 }
 
 fn runpy_get_module_details(args: &[i64]) -> i64 {

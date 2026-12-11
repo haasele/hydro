@@ -26,7 +26,15 @@ pub extern "C" fn hydro_false() -> i64 {
 
 #[no_mangle]
 pub extern "C" fn hydro_bool(b: i64) -> i64 {
-    value::bool_value(value::truthy(b))
+    let truth = if value::as_instance(b).is_some() {
+        methods::truth_test(b)
+    } else {
+        value::truthy(b)
+    };
+    if exc::pending() {
+        return value::NONE;
+    }
+    value::bool_value(truth)
 }
 
 #[no_mangle]
@@ -212,6 +220,21 @@ pub extern "C" fn hydro_set_new(argc: usize, argv: *const i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn hydro_set_from(iterable: i64) -> i64 {
     container::set_from(iterable)
+}
+
+/// `frozenset` literal from `argc` tagged items: deduplicates, then freezes
+/// into the native immutable `frozenset` class. Unhashable items raise
+/// `TypeError` and return `None`.
+#[no_mangle]
+pub extern "C" fn hydro_frozenset_new(argc: usize, argv: *const i64) -> i64 {
+    container::frozenset_new(argc, argv)
+}
+
+/// `frozenset(iterable)` for any iterable; a non-iterable raises `TypeError`
+/// and returns `None`. An exact `frozenset` argument is returned unchanged.
+#[no_mangle]
+pub extern "C" fn hydro_frozenset_from(iterable: i64) -> i64 {
+    container::frozenset_from(iterable)
 }
 
 /// `range(start, stop, step)`; tagged integer arguments, `step != 0`.
@@ -651,6 +674,81 @@ pub extern "C" fn hydro_function_new(
     value::function_new_with_flags(wrapper as usize, arity, name, flags)
 }
 
+/// Stamps the defining module of a generated function value.
+///
+/// `module_ptr..module_ptr+module_len` holds the UTF-8 module key the frontend
+/// uses for the definition site's globals (`__main__` for the entry unit,
+/// the dotted module name otherwise). Codegen calls this once, right after
+/// creating a function or closure value, so `func.__globals__` and
+/// `func.__module__` resolve the defining module even when the function is
+/// never bound in that module's namespace (a nested function, a decorated
+/// callable). An empty or invalid buffer, or a non-function `function`,
+/// reports `None` without raising; a valid call returns `function`.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn hydro_function_set_module(
+    function: i64,
+    module_ptr: *const c_uchar,
+    module_len: usize,
+) -> i64 {
+    if value::as_function(function).is_none() {
+        return value::NONE;
+    }
+    let Some(module) = required_name(module_ptr, module_len) else {
+        return value::NONE;
+    };
+    // The string becomes a GC edge of the function object, so it survives the
+    // collection that may run before the value is stored anywhere else.
+    value::function_set_module(function, value::str_alloc(module));
+    function
+}
+
+/// Looks up the cached first-class value of a capture-free function.
+///
+/// A `def` creates one function object in CPython; every later reference to
+/// the name loads that same object, so `f is f` holds and attribute writes
+/// persist. Codegen asks this cache before creating a value. `wrapper` is the
+/// generated entry point (`i64` function address); a cached value produced by
+/// a different wrapper (a recompiled program) is not reused. Returns `None`
+/// when the key has no usable entry.
+#[no_mangle]
+pub extern "C" fn hydro_function_cache_get(
+    key_ptr: *const c_uchar,
+    key_len: usize,
+    wrapper: i64,
+) -> i64 {
+    let Some(key) = required_name(key_ptr, key_len) else {
+        return value::NONE;
+    };
+    let Some(cached) = crate::core::globals::registry_get(&key) else {
+        return value::NONE;
+    };
+    let Some(function) = value::as_function(cached) else {
+        return value::NONE;
+    };
+    match &function.body {
+        value::FunctionBody::Wrapper { entry, .. } if *entry == wrapper as usize => cached,
+        _ => value::NONE,
+    }
+}
+
+/// Publishes a capture-free function value under the same key used by
+/// [`hydro_function_cache_get`]. The globals store roots stored values, so the
+/// cached function survives collections. Returns `function`.
+#[no_mangle]
+pub extern "C" fn hydro_function_cache_put(
+    key_ptr: *const c_uchar,
+    key_len: usize,
+    function: i64,
+) -> i64 {
+    if let Some(key) = required_name(key_ptr, key_len) {
+        if value::as_function(function).is_some() {
+            crate::core::globals::registry_set(&key, function);
+        }
+    }
+    function
+}
+
 /// Creates a closure value from a generated wrapper entry point, the
 /// user-visible arity and `capture_count` captured tagged values. A `NULL`
 /// wrapper or a missing/oversized capture buffer is an internal error
@@ -900,6 +998,25 @@ fn fiber_new(entry: *const c_uchar, argc: usize, argv: *const i64, kind: fiber::
             "cannot allocate a generator/coroutine stack",
         ),
     }
+}
+
+/// Announces a fiber's creation-time argument buffer to the runtime.
+///
+/// `argv` must be the entry wrapper's own argument pointer. The runtime marks
+/// the buffer for release only when it *is* the running fiber's creation
+/// buffer, so a nested wrapper call (whose `argv` is a caller-owned array)
+/// leaves the fiber alone. Loading the arguments happens after this call; the
+/// buffer is freed by [`hydro_fiber_finish_args_release`].
+#[no_mangle]
+pub extern "C" fn hydro_fiber_release_args(argv: *const i64) {
+    fiber::note_creation_args(argv)
+}
+
+/// Releases the running fiber's creation-time argument buffer once the target
+/// prologue has copied the entry arguments into frame locals.
+#[no_mangle]
+pub extern "C" fn hydro_fiber_finish_args_release() {
+    fiber::finish_creation_args_release()
 }
 
 /// `await value`: drives a coroutine object to completion. Values that are
@@ -1902,7 +2019,7 @@ pub extern "C" fn hydro_uncaught() -> i64 {
 /// running.
 #[no_mangle]
 pub extern "C" fn hydro_gc_collect() -> i64 {
-    heap::collect()
+    heap::collect_explicit()
 }
 
 /// Cooperative GC safepoint.
@@ -1939,8 +2056,30 @@ pub extern "C" fn hydro_gc_frame_push(base: *mut i64, capacity: usize) -> usize 
     roots::frame_push(base, capacity)
 }
 
+/// Registers a precise shadow frame together with the native stack extent of
+/// the generated frame that owns it, and returns its token (never `0`).
+///
+/// Same contract as [`hydro_gc_frame_push`], plus `sp` (the generated
+/// function's lowered stack pointer) and `stack_high` (the caller's stack
+/// pointer immediately before the call that entered it). The collector skips
+/// `[sp, stack_high)` in its conservative scan: the frame's live values are
+/// rooted precisely, while its spill slots may still hold tagged temporaries
+/// that were overwritten with `None` in the shadow frame. Rust caller frames
+/// lie above `stack_high` and stay conservatively scanned. The call allocates
+/// no Hydro objects and takes no heap lock.
+#[no_mangle]
+pub extern "C" fn hydro_gc_frame_push_sp(
+    base: *mut i64,
+    capacity: usize,
+    sp: usize,
+    stack_high: usize,
+) -> usize {
+    roots::frame_push_sp(base, capacity, sp, stack_high)
+}
+
 /// Unregisters the innermost shadow frame pushed by
-/// [`hydro_gc_frame_push`]. Tokens must be popped in LIFO order.
+/// [`hydro_gc_frame_push`] or [`hydro_gc_frame_push_sp`]. Tokens must be
+/// popped in LIFO order.
 #[no_mangle]
 pub extern "C" fn hydro_gc_frame_pop(token: usize) {
     roots::frame_pop(token);
@@ -2130,18 +2269,30 @@ pub extern "C" fn hydro_float_value(value: i64, out: *mut f64) -> i32 {
     ))
 }
 
-/// `bool` projection: Python truthiness, always succeeds for a valid value.
+/// `bool` projection: Python truthiness through `PyObject_IsTrue` semantics.
+///
+/// A user instance runs its `__bool__`/`__len__`. A pending exception returns
+/// `0` without writing `out`; on success `out` receives `0`/`1` and the
+/// function returns `1`.
 ///
 /// A NULL `out` is a caller bug; nothing can be reported through it, so the
 /// function still reports success without writing.
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: `out` is a writable slot.
 pub extern "C" fn hydro_bool_value(value: i64, out: *mut i32) -> i32 {
+    let truth = if value::as_instance(value).is_some() {
+        methods::truth_test(value)
+    } else {
+        value::truthy(value)
+    };
+    if exc::pending() {
+        return 0;
+    }
     if out.is_null() {
         return 1;
     }
     // SAFETY: NULL was rejected above.
-    unsafe { *out = if value::truthy(value) { 1 } else { 0 } };
+    unsafe { *out = if truth { 1 } else { 0 } };
     1
 }
 
@@ -3397,12 +3548,18 @@ mod tests {
 
         let source = make_list(&[1, 2]);
         let enumerated = hydro_enumerate(source, hydro_int(10));
-        assert_eq!(value::to_string(enumerated), "[(10, 1), (11, 2)]");
+        assert_eq!(
+            value::to_string(hydro_list_from(enumerated)),
+            "[(10, 1), (11, 2)]"
+        );
 
         let right = make_list(&[3, 4]);
         let sources = [source, right];
         let zipped = hydro_zip(sources.len(), sources.as_ptr());
-        assert_eq!(value::to_string(zipped), "[(1, 3), (2, 4)]");
+        assert_eq!(
+            value::to_string(hydro_list_from(zipped)),
+            "[(1, 3), (2, 4)]"
+        );
         assert_eq!(hydro_exc_pending(), 0);
 
         let key = hydro_str_new(b"a".as_ptr(), 1);
@@ -3520,8 +3677,8 @@ mod tests {
 
         assert_eq!(value::to_string(listed), "[0, 1, 2, 3]");
         assert_eq!(summed, hydro_int(6));
-        assert_eq!(value::to_string(enumerated), "[(0, 'a')]");
-        assert_eq!(value::to_string(zipped), "[('a',)]");
+        assert_eq!(value::to_string(hydro_list_from(enumerated)), "[(0, 'a')]");
+        assert_eq!(value::to_string(hydro_list_from(zipped)), "[('a',)]");
         assert_eq!(hydro_exc_pending(), 0);
     }
 
@@ -3663,6 +3820,54 @@ mod tests {
     }
 
     #[test]
+    fn function_set_module_stamps_the_defining_module() {
+        test_init();
+        let func = function(zero_wrapper, 0, "nested");
+        // The test holds the only Rust-side reference; root it across the
+        // allocations below.
+        crate::heap::add_global_root(func);
+        // A function never bound in any namespace still answers
+        // `__module__` once codegen stamps it.
+        let module = b"__main__";
+        assert_eq!(
+            hydro_function_set_module(func, module.as_ptr(), module.len()),
+            func
+        );
+        assert!(!exc::pending());
+        assert_eq!(
+            value::function_module(func).and_then(value::as_str),
+            Some("__main__")
+        );
+        // The owner resolution `__globals__` uses now succeeds without any
+        // binding for this value in the module namespace, and lands on the
+        // same live mapping `globals()` returns for that module.
+        assert_eq!(
+            methods::function_owner_module(func).as_deref(),
+            Some("__main__")
+        );
+        assert_eq!(
+            methods::function_globals(func),
+            Some(modules::module_dict("__main__"))
+        );
+
+        // Invalid input reports `None` and never raises: a missing buffer and
+        // a non-function value both leave the pending-exception state clear.
+        assert_eq!(
+            hydro_function_set_module(func, std::ptr::null(), 0),
+            value::NONE
+        );
+        assert_eq!(
+            hydro_function_set_module(hydro_none(), module.as_ptr(), module.len()),
+            value::NONE
+        );
+        assert!(!exc::pending());
+        assert_eq!(
+            value::function_module(func).and_then(value::as_str),
+            Some("__main__")
+        );
+    }
+
+    #[test]
     fn map_and_filter_values() {
         test_init();
         let double = function(double_wrapper, 1, "<lambda>");
@@ -3674,8 +3879,14 @@ mod tests {
             hydro_int(1),
         );
 
-        assert_eq!(value::to_string(hydro_map(double, r5)), "[0, 2, 4, 6, 8]");
-        assert_eq!(value::to_string(hydro_filter(even, r8)), "[0, 2, 4, 6]");
+        assert_eq!(
+            value::to_string(hydro_list_from(hydro_map(double, r5))),
+            "[0, 2, 4, 6, 8]"
+        );
+        assert_eq!(
+            value::to_string(hydro_list_from(hydro_filter(even, r8))),
+            "[0, 2, 4, 6]"
+        );
         assert_eq!(hydro_exc_pending(), 0);
 
         // filter(None, ...) uses item truthiness.
@@ -3690,7 +3901,7 @@ mod tests {
             [zero, one, empty_string, x, empty_list, one_list].as_ptr(),
         );
         let filtered = hydro_filter(hydro_none(), source);
-        assert_eq!(value::to_string(filtered), "[1, 'x', [1]]");
+        assert_eq!(value::to_string(hydro_list_from(filtered)), "[1, 'x', [1]]");
         assert_eq!(hydro_exc_pending(), 0);
 
         // map accepts any iterable, e.g. a list.
@@ -3698,7 +3909,7 @@ mod tests {
             double,
             hydro_list_new(3, [hydro_int(1), hydro_int(2), hydro_int(3)].as_ptr()),
         );
-        assert_eq!(value::to_string(listed), "[2, 4, 6]");
+        assert_eq!(value::to_string(hydro_list_from(listed)), "[2, 4, 6]");
         assert_eq!(hydro_exc_pending(), 0);
     }
 
@@ -3739,9 +3950,12 @@ mod tests {
         );
         hydro_exc_clear();
 
-        // Arity mismatches surface through the callback path.
+        // Arity mismatches surface through the callback path when the lazy
+        // iterator is consumed.
         let binary = function(add_wrapper, 2, "add");
-        assert_eq!(hydro_map(binary, source), hydro_none());
+        let mapped = hydro_map(binary, source);
+        let _ = hydro_list_from(mapped);
+        assert_eq!(hydro_exc_pending(), 1);
         assert_eq!(
             value::to_string(hydro_exc_value()),
             "function takes 2 arguments (1 given)"
@@ -3757,14 +3971,14 @@ mod tests {
         let right = make_list(&[10, 20]);
         let arguments = [add, left, right];
         let mapped = hydro_map_many(arguments.len() as u64, arguments.as_ptr());
-        assert_eq!(value::to_string(mapped), "[11, 22]");
+        assert_eq!(value::to_string(hydro_list_from(mapped)), "[11, 22]");
         assert_eq!(hydro_exc_pending(), 0);
 
         // A short source stops the result at its own length, like `map`.
         let short = make_list(&[5]);
         let arguments = [add, left, short];
         let mapped = hydro_map_many(arguments.len() as u64, arguments.as_ptr());
-        assert_eq!(value::to_string(mapped), "[6]");
+        assert_eq!(value::to_string(hydro_list_from(mapped)), "[6]");
         assert_eq!(hydro_exc_pending(), 0);
     }
 
@@ -3779,12 +3993,14 @@ mod tests {
         assert_eq!(value::to_string(hydro_exc_value()), "boom");
         hydro_exc_clear();
 
-        assert_eq!(hydro_map(fail, source), hydro_none());
+        let mapped = hydro_map(fail, source);
+        let _ = hydro_list_from(mapped);
         assert_eq!(hydro_exc_pending(), 1);
         assert_eq!(value::to_string(hydro_exc_value()), "boom");
         hydro_exc_clear();
 
-        assert_eq!(hydro_filter(fail, source), hydro_none());
+        let filtered = hydro_filter(fail, source);
+        let _ = hydro_list_from(filtered);
         assert_eq!(hydro_exc_pending(), 1);
         assert_eq!(value::to_string(hydro_exc_value()), "boom");
         hydro_exc_clear();
@@ -3817,10 +4033,10 @@ mod tests {
         );
         let second = hydro_subscript(funcs, hydro_int(1));
         assert_eq!(
-            value::to_string(hydro_map(
+            value::to_string(hydro_list_from(hydro_map(
                 second,
                 hydro_range_new(hydro_int(0), hydro_int(3), hydro_int(1))
-            )),
+            ))),
             "[0, 2, 4]"
         );
         assert_eq!(

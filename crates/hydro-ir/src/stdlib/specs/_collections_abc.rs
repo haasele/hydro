@@ -15,6 +15,7 @@ pub static _COLLECTIONS_ABC: ModuleSpec = ModuleSpec {
         f("_abc_register", 1, 1, Type::None),
         f("_abc_buffer", 2, 2, Type::Any),
         f("_abc_buffer_subclasshook", 2, 2, Type::Bool),
+        f("_abc_collections_subclasshook", 2, 2, Type::Any),
     ],
     constants: &[
         c("Buffer", Type::Any),

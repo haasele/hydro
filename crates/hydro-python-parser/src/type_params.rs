@@ -163,24 +163,24 @@ fn is_close(tok: &Tok) -> bool {
 
 /// True when `index` is the `[` that opens a PEP 695 type-parameter list,
 /// i.e. it directly follows the name of a `def`, `class` or `type` statement.
-fn opens_type_param_list(slots: &Slots, index: usize) -> bool {
+///
+/// The preceding tokens are looked up in `out`, the tokens already emitted:
+/// earlier loop iterations take their tokens out of `slots`, so the `def` /
+/// `class` / `type` keyword and the statement name are no longer there when
+/// the bracket is classified. Error tokens carry no `Tok` and are skipped.
+fn opens_type_param_list(slots: &Slots, out: &[LexResult], index: usize) -> bool {
     if !matches!(slots.tok(index), Some(Tok::Lsqb)) {
         return false;
     }
-    let Some(name_index) = index.checked_sub(1) else {
-        return false;
-    };
-    let Some(keyword_index) = index.checked_sub(2) else {
-        return false;
-    };
+    let mut preceding = out.iter().rev().filter_map(|token| match token {
+        Ok((tok, _)) => Some(tok),
+        Err(_) => None,
+    });
     let name = matches!(
-        slots.tok(name_index),
+        preceding.next(),
         Some(Tok::Name { .. } | Tok::Type | Tok::Match | Tok::Case)
     );
-    let keyword = matches!(
-        slots.tok(keyword_index),
-        Some(Tok::Def | Tok::Class | Tok::Type)
-    );
+    let keyword = matches!(preceding.next(), Some(Tok::Def | Tok::Class | Tok::Type));
     name && keyword
 }
 
@@ -195,7 +195,7 @@ fn strip_type_param_defaults(
     let mut out: Vec<LexResult> = Vec::with_capacity(slots.len());
     let mut index = 0;
     while index < slots.len() {
-        if !opens_type_param_list(&slots, index) {
+        if !opens_type_param_list(&slots, &out, index) {
             if let Some(token) = slots.take(index) {
                 out.push(token);
             }
@@ -280,11 +280,15 @@ fn matching_close(slots: &Slots, start: usize) -> Option<usize> {
     None
 }
 
-/// Bracket depth of every token in `start..=close`, where the list's own
-/// brackets are depth 0 and its contents depth 1.
+/// Bracket depth of every token in `start..=close`, where the list's contents
+/// are depth 1, nested brackets are deeper, and the list's closing bracket is
+/// depth 0.
+///
+/// `start` is the first token after the opening bracket, so that bracket is
+/// not part of the range: the contents begin one level into the list.
 fn token_depths(slots: &Slots, start: usize, close: usize) -> Vec<i32> {
     let mut depth = vec![0i32; close + 1];
-    let mut level = 0i32;
+    let mut level = 1i32;
     #[allow(clippy::needless_range_loop)] // index into both `depth` and `slots`
     for index in start..=close {
         if matches!(slots.tok(index), Some(tok) if is_close(tok)) {
@@ -466,4 +470,243 @@ fn scan_except_clause(slots: &Slots, start: usize) -> Option<ExceptClause> {
         index += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Parse;
+
+    const PATH: &str = "<test>";
+
+    fn parse(source: &str) -> crate::template::ParsedModule {
+        crate::parse_module_with_templates(source, PATH)
+            .unwrap_or_else(|error| panic!("failed to parse {source:?}: {error}"))
+    }
+
+    fn body(module: &ast::Mod) -> &[ast::Stmt] {
+        match module {
+            ast::Mod::Module(module) => &module.body,
+            other => panic!("expected a module, got {other:?}"),
+        }
+    }
+
+    fn type_params(stmt: &ast::Stmt) -> &[ast::TypeParam] {
+        match stmt {
+            ast::Stmt::FunctionDef(node) => &node.type_params,
+            ast::Stmt::AsyncFunctionDef(node) => &node.type_params,
+            ast::Stmt::ClassDef(node) => &node.type_params,
+            ast::Stmt::TypeAlias(node) => &node.type_params,
+            other => panic!("statement has no type parameters: {other:?}"),
+        }
+    }
+
+    fn name(expr: &ast::Expr) -> &str {
+        match expr {
+            ast::Expr::Name(node) => node.id.as_str(),
+            other => panic!("expected a name, got {other:?}"),
+        }
+    }
+
+    fn default_slice<'a>(
+        source: &'a str,
+        defaults: &TypeParamDefaults,
+        param: &ast::TypeParam,
+    ) -> &'a str {
+        let default = defaults
+            .for_param(param)
+            .unwrap_or_else(|| panic!("no default recorded for {param:?}"));
+        &source[usize::from(default.range().start())..usize::from(default.range().end())]
+    }
+
+    #[test]
+    fn def_default() {
+        let source = "def f[T = int](): pass";
+        let parsed = parse(source);
+        let params = type_params(&body(&parsed.module)[0]);
+        assert_eq!(params.len(), 1);
+        assert_eq!(parsed.type_param_defaults.len(), 1);
+        assert_eq!(
+            name(parsed.type_param_defaults.for_param(&params[0]).unwrap()),
+            "int"
+        );
+        // The key is exactly the start of the parameter's AST range.
+        assert_eq!(
+            parsed.type_param_defaults.iter().next().unwrap().0,
+            params[0].range().start()
+        );
+        assert_eq!(
+            default_slice(source, &parsed.type_param_defaults, &params[0]),
+            "int"
+        );
+    }
+
+    #[test]
+    fn class_default() {
+        let source = "class C[T = int]: pass";
+        let parsed = parse(source);
+        let params = type_params(&body(&parsed.module)[0]);
+        assert_eq!(params.len(), 1);
+        assert_eq!(
+            name(parsed.type_param_defaults.for_param(&params[0]).unwrap()),
+            "int"
+        );
+    }
+
+    #[test]
+    fn type_alias_default() {
+        let source = "type A[T = int] = list[T]";
+        let parsed = parse(source);
+        let params = type_params(&body(&parsed.module)[0]);
+        assert_eq!(params.len(), 1);
+        assert_eq!(
+            name(parsed.type_param_defaults.for_param(&params[0]).unwrap()),
+            "int"
+        );
+    }
+
+    #[test]
+    fn bound_and_default() {
+        let source = "def f[T: int = str](): pass";
+        let parsed = parse(source);
+        let params = type_params(&body(&parsed.module)[0]);
+        let ast::TypeParam::TypeVar(type_var) = &params[0] else {
+            panic!("expected a TypeVar, got {:?}", params[0]);
+        };
+        assert_eq!(name(type_var.bound.as_deref().unwrap()), "int");
+        assert_eq!(
+            name(parsed.type_param_defaults.for_param(&params[0]).unwrap()),
+            "str"
+        );
+    }
+
+    #[test]
+    fn parenthesised_bound_and_default() {
+        let source = "def f[T: (int, str) = int](): pass";
+        let parsed = parse(source);
+        let params = type_params(&body(&parsed.module)[0]);
+        assert!(matches!(
+            &params[0],
+            ast::TypeParam::TypeVar(ast::TypeParamTypeVar { bound: Some(_), .. })
+        ));
+        assert_eq!(
+            default_slice(source, &parsed.type_param_defaults, &params[0]),
+            "int"
+        );
+    }
+
+    #[test]
+    fn variadic_defaults() {
+        let source = "def f[T: int = int, **P = int, *Ts = int](): pass";
+        let parsed = parse(source);
+        let params = type_params(&body(&parsed.module)[0]);
+        assert_eq!(params.len(), 3);
+        assert!(matches!(
+            &params[0],
+            ast::TypeParam::TypeVar(ast::TypeParamTypeVar { bound: Some(_), .. })
+        ));
+        assert!(matches!(&params[1], ast::TypeParam::ParamSpec(_)));
+        assert!(matches!(&params[2], ast::TypeParam::TypeVarTuple(_)));
+        let names: Vec<_> = parsed
+            .type_param_defaults
+            .iter()
+            .map(|(_, expr)| name(expr))
+            .collect();
+        assert_eq!(names, ["int", "int", "int"]);
+        for param in params {
+            assert!(parsed.type_param_defaults.for_param(param).is_some());
+        }
+    }
+
+    #[test]
+    fn only_later_parameters_have_defaults() {
+        let source = "class C[T, U = int, V = str]: pass";
+        let parsed = parse(source);
+        let params = type_params(&body(&parsed.module)[0]);
+        assert_eq!(params.len(), 3);
+        assert!(parsed.type_param_defaults.for_param(&params[0]).is_none());
+        assert_eq!(
+            name(parsed.type_param_defaults.for_param(&params[1]).unwrap()),
+            "int"
+        );
+        assert_eq!(
+            name(parsed.type_param_defaults.for_param(&params[2]).unwrap()),
+            "str"
+        );
+        // Defaults are recorded in declaration order.
+        let entries: Vec<_> = parsed.type_param_defaults.iter().collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, params[1].range().start());
+        assert_eq!(entries[1].0, params[2].range().start());
+    }
+
+    #[test]
+    fn nested_brackets_in_default() {
+        let source = "def f[T = list[dict[str, int]], U = tuple[int, ...]](): pass";
+        let parsed = parse(source);
+        let params = type_params(&body(&parsed.module)[0]);
+        assert_eq!(params.len(), 2);
+        assert!(matches!(
+            parsed.type_param_defaults.for_param(&params[0]),
+            Some(ast::Expr::Subscript(_))
+        ));
+        assert_eq!(
+            default_slice(source, &parsed.type_param_defaults, &params[0]),
+            "list[dict[str, int]]"
+        );
+        assert_eq!(
+            default_slice(source, &parsed.type_param_defaults, &params[1]),
+            "tuple[int, ...]"
+        );
+    }
+
+    #[test]
+    fn comprehension_default() {
+        let source = "def f[T = [T for T in [T]]](): pass";
+        let parsed = parse(source);
+        let params = type_params(&body(&parsed.module)[0]);
+        assert_eq!(
+            default_slice(source, &parsed.type_param_defaults, &params[0]),
+            "[T for T in [T]]"
+        );
+        assert!(matches!(
+            parsed.type_param_defaults.for_param(&params[0]),
+            Some(ast::Expr::ListComp(_))
+        ));
+    }
+
+    #[test]
+    fn no_defaults_is_empty() {
+        let source = "def f[T, *Ts, **P](): pass";
+        let parsed = parse(source);
+        let params = type_params(&body(&parsed.module)[0]);
+        assert_eq!(params.len(), 3);
+        assert!(parsed.type_param_defaults.is_empty());
+        assert_eq!(parsed.type_param_defaults.len(), 0);
+        assert!(params
+            .iter()
+            .all(|param| parsed.type_param_defaults.for_param(param).is_none()));
+    }
+
+    #[test]
+    fn malformed_default_is_a_syntax_error() {
+        for source in [
+            "def f[T = ](): pass",
+            "class C[T = ]: pass",
+            "def f[T = int = str](): pass",
+        ] {
+            assert!(
+                crate::parse_module_with_templates(source, PATH).is_err(),
+                "expected a syntax error for {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_parser_still_rejects_defaults() {
+        // `ast::Suite::parse` feeds the lexer straight to the vendored
+        // grammar; the PEP 696 rewrite only applies to `parse`/`parse_starts_at`
+        // and `parse_module_with_templates`.
+        assert!(ast::Suite::parse("def f[T = int](): pass", PATH).is_err());
+    }
 }

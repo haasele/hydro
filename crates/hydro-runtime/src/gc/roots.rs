@@ -59,6 +59,10 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 /// * `low`/`high` are the half-open byte range of the slot array
 ///   (`low = base as usize`, `high = low + capacity * 8`). They let the
 ///   collector and debuggers validate a frame without recomputing the extent.
+/// * `sp`/`stack_high` are the half-open byte range of the owning generated
+///   function's native stack frame, recorded by [`frame_push_sp`]. `sp == 0`
+///   marks a Rust-side frame (interpreter, tests) with no native extent: its
+///   stack bytes stay conservatively scanned.
 #[derive(Clone, Copy, Debug)]
 pub struct RootFrame {
     /// First slot. Valid for `capacity` `i64`s until the matching pop.
@@ -71,6 +75,13 @@ pub struct RootFrame {
     pub low: usize,
     /// One past the last slot byte (`low + capacity * 8`).
     pub high: usize,
+    /// Bottom of the generated function's native stack frame, or `0` when the
+    /// push came from Rust code that owns no generated frame (see
+    /// [`frame_push_sp`]).
+    pub sp: usize,
+    /// One past the generated function's native stack frame (the caller's
+    /// stack pointer at the call that entered it), or `0` when unknown.
+    pub stack_high: usize,
 }
 
 /// One registered array of tagged values owned by the caller (`argv`, a
@@ -94,6 +105,13 @@ pub struct RootRange {
 pub struct PublishedRoots {
     frames: Vec<RootFrame>,
     ranges: Vec<RootRange>,
+    /// Tagged handles of the fibers executing on the owning thread when the
+    /// set was captured (see [`crate::fiber::running_fiber_roots`]).
+    ///
+    /// A running fiber is reached only through raw pointers and native
+    /// locals; its handle is not a slot anywhere, so it travels with the root
+    /// set instead of being discovered by scanning memory.
+    handles: Vec<i64>,
 }
 
 // SAFETY: a snapshot contains descriptors — raw addresses of shadow slots
@@ -182,6 +200,17 @@ pub fn switch_back(previous: *mut SavedRoots) {
     ACTIVE_ROOTS.with(|slot| slot.set(previous));
 }
 
+/// Returns the invoking thread's own root set.
+///
+/// While a fiber runs, [`switch_to`] selects the fiber's set and the caller's
+/// set is inactive. When the resumer was the thread's main context, its set is
+/// this thread-local `ROOTS` and there is no saved pointer to it, so the
+/// collector reaches it through this accessor instead. The address is stable
+/// for the lifetime of the thread.
+pub(crate) fn thread_roots_ptr() -> *mut SavedRoots {
+    ROOTS.with(|cell| cell.as_ptr())
+}
+
 /// Source of the per-thread registry keys.
 ///
 /// A thread token is unique for the lifetime of the OS thread and independent
@@ -223,9 +252,48 @@ fn lock_published() -> MutexGuard<'static, HashMap<u64, PublishedRoots>> {
 /// cover all locals, temporaries and return-value slots of the frame; the
 /// scanned prefix can later be narrowed with [`frame_used`].
 ///
+/// This is the Rust-side entry point: it records no native stack extent, so
+/// the conservatively scanned stack around the caller is unchanged. Generated
+/// code uses [`frame_push_sp`].
+///
 /// Allocates no Hydro objects and takes no heap lock.
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: generated code owns `base..base+capacity` slots.
 pub fn frame_push(base: *mut i64, capacity: usize) -> usize {
+    push_frame(base, capacity, 0, 0)
+}
+
+/// Registers a shadow frame plus the exact native stack extent of the
+/// generated function that owns its slots.
+///
+/// `sp` is the generated function's lowered stack pointer and `stack_high`
+/// the caller's stack pointer at the call that entered it, so `sp..stack_high`
+/// is exactly the generated frame and its call linkage. The collector skips
+/// that range in its conservative scan; the frame's live values are already
+/// rooted precisely, while its spill slots may retain tagged temporaries the
+/// shadow frame has forgotten. `sp == 0` disables the extent (Rust-side
+/// frame).
+///
+/// # Panics
+///
+/// Debug builds assert that a non-zero extent is well formed (`sp != 0`,
+/// `stack_high > sp`) and that stamped generated frames are pushed strictly
+/// down the same native stack.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: generated code owns `base..base+capacity` slots.
+pub fn frame_push_sp(base: *mut i64, capacity: usize, sp: usize, stack_high: usize) -> usize {
+    debug_assert!(
+        sp != 0 && stack_high > sp,
+        "hydro_gc_frame_push_sp: invalid frame extent {sp:#x}..{stack_high:#x}"
+    );
+    if sp == 0 || stack_high <= sp {
+        // Never publish a malformed extent: dereferencing it during a scan
+        // could read outside the stack mapping.
+        return push_frame(base, capacity, 0, 0);
+    }
+    push_frame(base, capacity, sp, stack_high)
+}
+
+/// Shared registration path for both pushes.
+fn push_frame(base: *mut i64, capacity: usize, sp: usize, stack_high: usize) -> usize {
     debug_assert!(
         !base.is_null() || capacity == 0,
         "hydro_gc_frame_push: NULL slot array for a non-empty frame"
@@ -244,6 +312,21 @@ pub fn frame_push(base: *mut i64, capacity: usize) -> usize {
         }
     }
     with_active(|roots| {
+        if sp != 0 {
+            // Generated frames are pushed in call order on one native stack
+            // (a fiber's frames use that fiber's own saved root set), so each
+            // stamped frame lies strictly below the previous one.
+            debug_assert!(
+                roots
+                    .frames
+                    .iter()
+                    .rev()
+                    .find(|frame| frame.sp != 0)
+                    .is_none_or(|frame| sp < frame.sp),
+                "hydro_gc_frame_push_sp: generated frame at {sp:#x} does not \
+                 nest below the previous generated frame"
+            );
+        }
         let token = roots.fresh_token();
         roots.frames.push(RootFrame {
             base,
@@ -251,6 +334,8 @@ pub fn frame_push(base: *mut i64, capacity: usize) -> usize {
             used: capacity,
             low: base as usize,
             high: base as usize + capacity * std::mem::size_of::<i64>(),
+            sp,
+            stack_high,
         });
         roots.frame_tokens.push(token);
         debug_assert_eq!(roots.frames.len(), roots.frame_tokens.len());
@@ -371,12 +456,14 @@ pub fn scope_pop(token: usize) {
 /// thread. Allocates only Rust vectors; takes no Hydro heap lock and no fiber
 /// lock, and is safe while the thread is parked.
 pub fn publish_current() {
-    let (frames, ranges) = ROOTS.with(|cell| {
-        let roots = cell.borrow();
-        (roots.frames.clone(), roots.ranges.clone())
+    let mut published = with_active(|roots| PublishedRoots {
+        frames: roots.frames.clone(),
+        ranges: roots.ranges.clone(),
+        handles: Vec::new(),
     });
+    append_running_fiber_roots(&mut published);
     let token = current_thread_token();
-    lock_published().insert(token, PublishedRoots { frames, ranges });
+    lock_published().insert(token, published);
 }
 
 /// Returns a consistent copy of every published root set, keyed by thread
@@ -403,10 +490,38 @@ pub fn snapshot_thread(token: u64) -> Option<PublishedRoots> {
 /// Used by the local-heap collector, which runs on the mutator thread and
 /// therefore needs no publication.
 pub fn snapshot_current() -> PublishedRoots {
-    with_active(|roots| PublishedRoots {
+    let mut snapshot = with_active(|roots| PublishedRoots {
         frames: roots.frames.clone(),
         ranges: roots.ranges.clone(),
-    })
+        handles: Vec::new(),
+    });
+    append_running_fiber_roots(&mut snapshot);
+    snapshot
+}
+
+/// Appends the root sets a running fiber chain parked on the resumer side,
+/// plus the tagged handles of those fibers.
+///
+/// While a fiber runs, its resumer's precise frames/ranges are inactive but
+/// live, and the fiber object itself is normally reachable *only* from them
+/// (the resumer's frame holds the generator it is driving): a cycle the
+/// collector cannot enter from the fiber's own root set. Marking both keeps
+/// the fiber's cell — and the native stack it is executing on — alive for the
+/// whole resume, including under strict precise scanning.
+fn append_running_fiber_roots(published: &mut PublishedRoots) {
+    let (sets, handles) = crate::fiber::running_fiber_roots();
+    for set in sets {
+        // SAFETY: `running_fiber_roots` returns the resumer root sets of the
+        // fibers executing on this thread right now. Each set lives in the
+        // suspended resumer context (an outer fiber's `saved_roots` or this
+        // thread's `ROOTS`) and stays valid until the innermost resume
+        // returns, which cannot happen while the collector runs on this
+        // thread or while the thread stays parked.
+        let set: &SavedRoots = unsafe { &*set };
+        published.frames.extend_from_slice(&set.frames);
+        published.ranges.extend_from_slice(&set.ranges);
+    }
+    published.handles.extend_from_slice(&handles);
 }
 
 /// Drops this thread's active roots and its published snapshot.
@@ -507,14 +622,23 @@ impl PublishedRoots {
         &self.ranges
     }
 
+    /// Tagged handles of the fibers that were executing on the owning thread
+    /// when the set was captured.
+    pub fn handles(&self) -> &[i64] {
+        &self.handles
+    }
+
     /// Whether the owning thread has no roots at all.
     pub fn is_empty(&self) -> bool {
-        self.frames.is_empty() && self.ranges.is_empty()
+        self.frames.is_empty() && self.ranges.is_empty() && self.handles.is_empty()
     }
 
     /// Marks all live values through `mark`; see [`mark_precise`].
-    pub fn mark(&self, mark: impl FnMut(i64)) {
-        mark_precise(&self.frames, &self.ranges, mark);
+    pub fn mark(&self, mut mark: impl FnMut(i64)) {
+        mark_precise(&self.frames, &self.ranges, &mut mark);
+        for &handle in &self.handles {
+            mark(handle);
+        }
     }
 }
 

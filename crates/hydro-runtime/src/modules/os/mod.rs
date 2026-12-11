@@ -1185,6 +1185,56 @@ fn os_lstat(args: &[i64]) -> i64 {
     os_stat(&[path, NONE, FALSE])
 }
 
+/// `os.statvfs(path)`: filesystem statistics as an `os.statvfs_result` value.
+#[cfg(unix)]
+fn os_statvfs(args: &[i64]) -> i64 {
+    let Some(path_value) = args.first().copied() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "statvfs() missing required argument 'path' (pos 1)",
+        );
+    };
+    let Some(path) = value::as_path_like(path_value) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "statvfs() argument must be a path string, not {}",
+                value::type_name(path_value)
+            ),
+        );
+    };
+    let Ok(cpath) = std::ffi::CString::new(path) else {
+        return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
+    };
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `statvfs` fills the provided struct for a valid NUL-terminated
+    // path.
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut stats) } != 0 {
+        return os_error_from_io("statvfs", std::io::Error::last_os_error(), Some(path));
+    }
+    value::namespace_new(vec![
+        ("f_bsize".to_string(), stat_int(i128::from(stats.f_bsize))),
+        ("f_frsize".to_string(), stat_int(i128::from(stats.f_frsize))),
+        ("f_blocks".to_string(), stat_int(i128::from(stats.f_blocks))),
+        ("f_bfree".to_string(), stat_int(i128::from(stats.f_bfree))),
+        ("f_bavail".to_string(), stat_int(i128::from(stats.f_bavail))),
+        ("f_files".to_string(), stat_int(i128::from(stats.f_files))),
+        ("f_ffree".to_string(), stat_int(i128::from(stats.f_ffree))),
+        ("f_favail".to_string(), stat_int(i128::from(stats.f_favail))),
+        ("f_flag".to_string(), stat_int(i128::from(stats.f_flag))),
+        ("f_namemax".to_string(), stat_int(i128::from(stats.f_namemax))),
+    ])
+}
+
+/// `os.statvfs` elsewhere: no portable filesystem-statistics call.
+#[cfg(not(unix))]
+fn os_statvfs(_args: &[i64]) -> i64 {
+    exc::raise_with_message(
+        RUNTIME_ERROR,
+        "os.statvfs is not supported on this platform",
+    )
+}
+
 /// Sequence-field labels plus the named extras of one CPython struct
 /// sequence (`os.stat_result`, `os.struct_rusage`, `sys.int_info`).
 /// Encodes a metadata integer, promoting past the tagged-integer range.
@@ -2430,6 +2480,38 @@ fn os_close(args: &[i64]) -> i64 {
         exc::raise_with_message(
             exc::NOT_IMPLEMENTED_ERROR,
             "os.close is not supported on this platform",
+        )
+    }
+}
+
+/// `os.closerange(fd_low, fd_high)`: closes every descriptor in
+/// `[fd_low, fd_high)`, ignoring errors from already-closed or invalid
+/// descriptors (`EBADF`), exactly like CPython's C loop. Negative bounds
+/// simply select an empty or clamped range.
+fn os_closerange(args: &[i64]) -> i64 {
+    let low = match os_fd_argument(args[0]) {
+        Ok(fd) => fd,
+        Err(err) => return err,
+    };
+    let high = match os_fd_argument(args[1]) {
+        Ok(fd) => fd,
+        Err(err) => return err,
+    };
+    #[cfg(unix)]
+    {
+        for fd in low.max(0)..high {
+            // SAFETY: the kernel validates the descriptor; a closed or
+            // invalid one reports `EBADF`, which CPython ignores here.
+            unsafe { libc::close(fd) };
+        }
+        NONE
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (low, high);
+        exc::raise_with_message(
+            exc::NOT_IMPLEMENTED_ERROR,
+            "os.closerange is not supported on this platform",
         )
     }
 }
@@ -5309,7 +5391,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                     let detail = detail.split(" (os error").next().unwrap_or(&detail);
                     match code {
                         Some(libc::ECHILD) => exc::raise_with_message(
-                            exc::CHILD_PROCESS_ERROR,
+                            crate::exc::CHILD_PROCESS_ERROR,
                             &format!("[Errno {}] {detail}", libc::ECHILD),
                         ),
                         Some(code) => exc::raise_with_message(
@@ -5437,6 +5519,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "fspath" => os_fspath(args[0]),
         "stat" => os_stat(args),
         "lstat" => os_lstat(args),
+        "statvfs" => os_statvfs(args),
         "sysconf" => os_sysconf(args),
         "getloadavg" => os_getloadavg(),
         "uname" => os_uname(),
@@ -5483,6 +5566,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "abort" => os_abort(),
         "getenvb" => os_getenvb(args),
         "close" => os_close(args),
+        "closerange" => os_closerange(args),
         "fstat" => os_fstat(args),
         "isatty" => os_isatty(args),
         "getcwdb" => os_getcwdb(),
@@ -7214,6 +7298,10 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         // are plain strings (`pathlib.Path` included), so the class carries no
         // members and exists for attribute/import compatibility.
         "PathLike" => value::class_new("PathLike".to_string(), NONE, Vec::new()),
+        // The `scandir()` result types, so `os.DirEntry` (importer and
+        // `type(entry)`) names one class object.
+        "DirEntry" => os_dir_entry_class(),
+        "ScandirIterator" => os_scandir_class(),
         "devnull" => {
             let devnull = if cfg!(windows) { "nul" } else { "/dev/null" };
             value::str_from_bytes(devnull.as_bytes())

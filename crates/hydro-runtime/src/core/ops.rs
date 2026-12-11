@@ -57,10 +57,23 @@ fn overflow() -> i64 {
 
 /// Python `is`: tagged identity, except that two opaque extension handles use
 /// the identity of the underlying extension pointer.
-fn identical(a: i64, b: i64) -> bool {
+///
+/// A builtin type has two runtime spellings — the cached native class
+/// `type(x)` returns and the function value source code names (`list`,
+/// `int`, ...). They denote one Python type object, so `type([]) is list`
+/// must hold exactly like `int is int`; known type names therefore compare
+/// equal here. Two different names (`list is dict`) and user values named like
+/// a builtin (which are not cached type classes) keep ordinary identity.
+pub(crate) fn identical(a: i64, b: i64) -> bool {
+    if a == b {
+        return true;
+    }
     match value::ext_objects_identical(a, b) {
         Some(identical) => identical,
-        None => a == b,
+        None => match (value::builtin_type_token(a), value::builtin_type_token(b)) {
+            (Some(left), Some(right)) => left == right,
+            _ => false,
+        },
     }
 }
 
@@ -503,6 +516,22 @@ pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
     }
 }
 
+/// `PyObject_RichCompareBool(a, b, Py_EQ)`: an identity shortcut first, then
+/// the rich comparison (which gives an `int` subclass's overridden `__eq__`
+/// CPython's subclass-first dispatch). A raised exception stays pending and
+/// the result is `false`.
+///
+/// Container membership walks use this instead of the structural
+/// [`container::equals`] so a range's element-wise fallback observes the same
+/// rich-comparison rules as CPython's `_PySequence_IterSearch`.
+pub(crate) fn rich_equals(a: i64, b: i64) -> bool {
+    if a == b {
+        return true;
+    }
+    let result = binop(OP_EQ, a, b);
+    !exc::pending() && value::truthy(result)
+}
+
 /// `&`, `|`, `^` on integers and booleans.
 ///
 /// Two booleans keep the boolean result type (Python's `bool` is an `int`
@@ -514,6 +543,24 @@ fn bitwise(op: u32, a: i64, b: i64) -> i64 {
         OP_BIT_OR => "|",
         _ => "^",
     };
+    // User classes may define the bitwise protocol; the native integer path
+    // must not swallow `WeakSet.__or__ = union`-style operators. A class
+    // alias (`__or__ = union`) is a normal function entry, so the shared
+    // instance dispatch resolves it exactly like an explicitly named method.
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        let (name, reflected) = match op {
+            OP_BIT_AND => ("__and__", "__rand__"),
+            OP_BIT_OR => ("__or__", "__ror__"),
+            _ => ("__xor__", "__rxor__"),
+        };
+        if let Some(result) = instance_dunder_binop(a, b, name, reflected) {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error(symbol, a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_bitwise(op, a, b);
     }
@@ -541,6 +588,20 @@ fn bitwise(op: u32, a: i64, b: i64) -> i64 {
 /// arithmetic shift for arbitrarily large counts.
 fn shift(a: i64, b: i64, left: bool) -> i64 {
     let symbol = if left { "<<" } else { ">>" };
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        let (name, reflected) = if left {
+            ("__lshift__", "__rlshift__")
+        } else {
+            ("__rshift__", "__rrshift__")
+        };
+        if let Some(result) = instance_dunder_binop(a, b, name, reflected) {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error(symbol, a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_shift(a, b, left);
     }
@@ -681,78 +742,161 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
             );
         }
         container::dict_view_contains(view, left)
-    } else if let Some(items) = value::as_set(right) {
+    } else if value::as_set(right).is_some() {
         // A mutable set is accepted as a lookup key (CPython freezes it for
         // the probe); every other unhashable keeps the set-element TypeError.
         if let Some(err) = container::set_lookup_error(left) {
             return err;
         }
-        container::set_contains(items, left)
-    } else if let Some((start, stop, step)) = value::as_range(right) {
-        range_contains(start, stop, step, left)
+        container::set_contains_value(right, left)
+    } else if let Some(bounds) = value::range_bounds(right) {
+        match range_contains(&bounds, left) {
+            Some(found) => found,
+            // A user `__eq__` raised during the element-wise fallback.
+            None => return value::NONE,
+        }
     } else if value::as_instance(right).is_some() {
-        match instance_method_call(right, "__contains__", &[right, left]) {
-            Some(result) => {
-                if exc::pending() {
-                    return result;
+        // A class `__contains__` decides the membership, even when it is the
+        // `None` sentinel: CPython's `sq_contains` slot then raises instead of
+        // falling back to iteration ("`__contains__ = None` blocks the
+        // fallback").
+        let has_contains = value::instance_class_value(right)
+            .and_then(|class| value::class_lookup(class, "__contains__"))
+            .is_some();
+        if has_contains {
+            match instance_method_call(right, "__contains__", &[right, left]) {
+                Some(result) => {
+                    if exc::pending() {
+                        return result;
+                    }
+                    return value::bool_value(value::truthy(result) != negate);
                 }
-                return value::bool_value(value::truthy(result) != negate);
-            }
-            None => {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!(
-                        "argument of type '{}' is not iterable",
-                        value::type_name_of(right)
-                    ),
-                )
+                None => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("'{}' object is not a container", value::type_name_of(right)),
+                    )
+                }
             }
         }
+        // No `__contains__`: `_PySequence_IterSearch` iterates the object,
+        // which also accepts the legacy `__getitem__` protocol.
+        return match iter_search_contains(right, left) {
+            Some(found) => value::bool_value(found != negate),
+            None => value::NONE,
+        };
     } else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "argument of type '{}' is not iterable",
-                operand_type_name(right)
-            ),
-        );
+        // Non-native containers (iterators, generators, extension objects)
+        // and non-containers: iterate, and report CPython's
+        // "not a container or iterable" when `iter()` rejects the operand.
+        return match iter_search_contains(right, left) {
+            Some(found) => value::bool_value(found != negate),
+            None => value::NONE,
+        };
     };
     value::bool_value(found != negate)
 }
 
-/// `needle in range(start, stop, step)` with Python semantics: only integral
-/// numbers can be members, everything else is simply absent.
-fn range_contains(start: i64, stop: i64, step: i64, needle: i64) -> bool {
-    if step == 0 {
-        return false;
-    }
-    let candidate = match value::num_of(needle) {
-        Some(Num::Int(n)) => n,
-        Some(Num::Float(f)) => {
-            if !f.is_finite() || f.fract() != 0.0 {
-                return false;
-            }
-            let n = f as i64;
-            if n as f64 != f {
-                return false;
-            }
-            n
+/// `_PySequence_IterSearch(..., PY_ITERSEARCH_CONTAINS)`: walk `haystack` and
+/// compare each item with identity-or-equality (`PyObject_RichCompareBool`).
+///
+/// A `TypeError` from `iter()` means the operand is neither a container nor
+/// iterable; CPython replaces it with its container-specific message. Every
+/// other failure (a user `__iter__`/`__next__` raising, for example)
+/// propagates unchanged. `None` reports a pending exception.
+fn iter_search_contains(haystack: i64, needle: i64) -> Option<bool> {
+    let iterator = crate::iter::iter_new(haystack);
+    if exc::pending() {
+        if exc::pending_tag() == i64::from(TYPE_ERROR) {
+            exc::clear();
+            exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "argument of type '{}' is not a container or iterable",
+                    value::type_name_of(haystack)
+                ),
+            );
         }
-        None => return false,
+        return None;
+    }
+    loop {
+        let mut item = value::NONE;
+        if crate::iter::iter_next(iterator, &mut item) == 0 {
+            return if exc::pending() { None } else { Some(false) };
+        }
+        if item == needle || container::equals(item, needle) {
+            return Some(true);
+        }
+        if exc::pending() {
+            return None;
+        }
+    }
+}
+
+/// `needle in range(start, stop, step)` with Python semantics.
+///
+/// Only exact `int`s (including `bool`) take CPython's arithmetic membership
+/// path; every other object — a float, an `int` subclass instance, an
+/// `ALWAYS_EQ`-style probe — is compared with the members element-wise by
+/// rich equality, exactly like CPython's `_PySequence_IterSearch` fallback.
+/// `None` means a comparison raised and the exception is pending.
+fn range_contains(bounds: &value::RangeBounds, needle: i64) -> Option<bool> {
+    if !value::is_exact_integer(needle) {
+        return range_iter_search_contains(bounds, needle);
+    }
+    if let Some((start, stop, step)) = bounds.small() {
+        if step == 0 {
+            return Some(false);
+        }
+        // An exact `int` that does not fit `i64` cannot equal any member of an
+        // `i64`-bounded range.
+        let Some(candidate) = value::as_integer(needle) else {
+            return Some(false);
+        };
+        let (start, stop, candidate) = (start as i128, stop as i128, candidate as i128);
+        let in_bounds = if step > 0 {
+            candidate >= start && candidate < stop
+        } else {
+            candidate <= start && candidate > stop
+        };
+        return Some(in_bounds && (candidate - start) % (step as i128) == 0);
+    }
+    // Arbitrary-precision membership: `start <= ob < stop` (reversed for a
+    // negative step) and `(ob - start) % step == 0`, all exact.
+    let Some(candidate) = value::to_bigint(needle) else {
+        return Some(false);
     };
-    let (start, stop, candidate) = (start as i128, stop as i128, candidate as i128);
-    let in_bounds = if step > 0 {
-        candidate >= start && candidate < stop
-    } else {
-        candidate <= start && candidate > stop
-    };
-    in_bounds && (candidate - start) % (step as i128) == 0
+    Some(bounds.contains(&candidate))
+}
+
+/// `_PySequence_IterSearch(..., PY_ITERSEARCH_CONTAINS)` over a range.
+///
+/// The range is walked lazily, so no members are materialised; `None` reports
+/// a pending exception from a user `__eq__`.
+fn range_iter_search_contains(bounds: &value::RangeBounds, needle: i64) -> Option<bool> {
+    let length = value::range_walk_len(bounds);
+    let mut position: u128 = 0;
+    while position < length {
+        let Some(item) = value::range_member_at(bounds, position) else {
+            break;
+        };
+        // `PyObject_RichCompareBool(item, needle, Py_EQ)`: an `int` subclass's
+        // overridden `__eq__` decides, exactly as in CPython's search.
+        if rich_equals(item, needle) {
+            return Some(true);
+        }
+        if exc::pending() {
+            return None;
+        }
+        position += 1;
+    }
+    Some(false)
 }
 
 /// Calls `a.__op__(b)` (or `b.__rop__(a)` when the left operand has no
 /// implementation) for user-class operands. Returns `None` when neither side
 /// defines the dunder, so the native operator path can continue.
-fn instance_dunder_binop(a: i64, b: i64, op: &str, reflected: &str) -> Option<i64> {
+pub(crate) fn instance_dunder_binop(a: i64, b: i64, op: &str, reflected: &str) -> Option<i64> {
     if let Some(result) = instance_method_call(a, op, &[a, b]) {
         if !exc::pending() && result == value::NOT_IMPLEMENTED {
             // Fall through to the reflected method / native path.
@@ -771,7 +915,26 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
     let state = value::as_instance(instance)?;
     match value::class_lookup(state.class, name)? {
         value::ClassEntry::Method(MethodKind::Normal, function) => {
-            Some(builtins::call(function, args.len(), args.as_ptr()))
+            // A class-body method with full signature metadata (for example
+            // `types.MethodType.__eq__`, whose body is a native full entry)
+            // must bind through the method binder; a plain positional call
+            // would dispatch the native name against the module spec instead.
+            if !value::function_signature(function).is_empty()
+                && value::function_full_entry(function) != 0
+            {
+                let rest = args.get(1..).unwrap_or_default();
+                Some(crate::core::methods::call_user_method(
+                    instance,
+                    state.class,
+                    MethodKind::Normal,
+                    function,
+                    name,
+                    rest,
+                    &[],
+                ))
+            } else {
+                Some(builtins::call(function, args.len(), args.as_ptr()))
+            }
         }
         // A runtime class assignment (`C.__lt__ = fn`, which is how
         // `functools.total_ordering` installs the derived comparisons) lands in
@@ -959,6 +1122,17 @@ fn repeat_count(v: i64) -> Option<i64> {
 }
 
 fn mul(a: i64, b: i64) -> i64 {
+    // User classes (including sequence wrappers) define `__mul__`/`__rmul__`;
+    // the operator protocol takes precedence over the native repeat paths.
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__mul__", "__rmul__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("*", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if let Some(((ar, ai), (br, bi))) = complex_operands(a, b) {
         return builtins::build_complex(ar * br - ai * bi, ar * bi + ai * br);
     }
@@ -1038,7 +1212,11 @@ fn matmul(a: i64, b: i64, inplace: bool) -> i64 {
         }
     }
     if let Some(result) = instance_dunder_binop(a, b, "__matmul__", "__rmatmul__") {
-        return result;
+        return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+            arithmetic_type_error(if inplace { "@=" } else { "@" }, a, b)
+        } else {
+            result
+        };
     }
     let numeric = |v: i64| value::num_of(v).is_some() || value::is_bigint(v);
     if numeric(a) && numeric(b) {
@@ -1134,6 +1312,15 @@ fn repeat_tuple(items: &[i64], n: i64) -> i64 {
 }
 
 fn div(a: i64, b: i64) -> i64 {
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__truediv__", "__rtruediv__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("/", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if let Some(result) = complex_divide(a, b) {
         return result;
     }
@@ -1151,6 +1338,15 @@ fn div(a: i64, b: i64) -> i64 {
 }
 
 fn floor_div(a: i64, b: i64) -> i64 {
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__floordiv__", "__rfloordiv__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("//", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_floor_div(a, b);
     }
@@ -1187,6 +1383,15 @@ fn floor_div(a: i64, b: i64) -> i64 {
 }
 
 fn modulo(a: i64, b: i64) -> i64 {
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__mod__", "__rmod__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("%", a, b)
+            } else {
+                result
+            };
+        }
+    }
     if needs_bigint(a, b) {
         return big_modulo(a, b);
     }
@@ -1733,7 +1938,7 @@ fn swapped_comparison(op: u32) -> u32 {
 ///
 /// Also used by [`crate::container::equals`], so a user class defines the
 /// equality of its instances even when they sit inside tuples/lists/dicts.
-pub(crate) fn instance_comparison(op: u32, a: i64, b: i64) -> Option<i64> {
+fn instance_comparison_raw(op: u32, a: i64, b: i64) -> Option<i64> {
     match op {
         OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT | OP_GE => {}
         _ => return None,
@@ -1754,7 +1959,7 @@ pub(crate) fn instance_comparison(op: u32, a: i64, b: i64) -> Option<i64> {
                 return Some(result);
             }
             if result != value::NOT_IMPLEMENTED {
-                return Some(value::bool_value(value::truthy(result)));
+                return Some(result);
             }
         }
     }
@@ -1763,7 +1968,7 @@ pub(crate) fn instance_comparison(op: u32, a: i64, b: i64) -> Option<i64> {
         return Some(result);
     }
     if result != value::NOT_IMPLEMENTED {
-        return Some(value::bool_value(value::truthy(result)));
+        return Some(result);
     }
     if !checked_reverse {
         let result = rich_compare_method(b, a, reflected);
@@ -1771,15 +1976,173 @@ pub(crate) fn instance_comparison(op: u32, a: i64, b: i64) -> Option<i64> {
             return Some(result);
         }
         if result != value::NOT_IMPLEMENTED {
-            return Some(value::bool_value(value::truthy(result)));
+            return Some(result);
         }
     }
     None
 }
 
+/// User-class rich comparison coerced to a Python bool.
+///
+/// Container equality asks `PyObject_RichCompareBool`, which applies
+/// truthiness to the method result; operator dispatch uses
+/// [`instance_comparison_raw`] and must return the method's value unchanged
+/// (`list < Vector` returns the Vector).
+pub(crate) fn instance_comparison(op: u32, a: i64, b: i64) -> Option<i64> {
+    instance_comparison_raw(op, a, b).map(|result| value::bool_value(value::truthy(result)))
+}
+
+/// Identity of the callable a bound-method value wraps.
+///
+/// A `FunctionBody::BoundMethod` names its method instead of storing the
+/// function, so the name is resolved through the receiver's class when
+/// possible. Two name spellings of one function (`g = f` in the class body)
+/// then compare equal, matching CPython's `im_func` comparison; a name that no
+/// longer resolves falls back to the name itself.
+pub(crate) enum BoundTarget<'a> {
+    Function(i64),
+    Name(&'a str),
+}
+
+impl BoundTarget<'_> {
+    /// CPython compares the underlying functions by equality (identity for
+    /// functions) and never mixes a resolved function with a bare name.
+    pub(crate) fn equal(&self, other: &BoundTarget<'_>) -> bool {
+        match (self, other) {
+            (BoundTarget::Function(left), BoundTarget::Function(right)) => left == right,
+            (BoundTarget::Name(left), BoundTarget::Name(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+/// Underlying function a class stores for `method`, if it is directly a
+/// function.
+///
+/// Deliberately avoids `methods::bound_method_function`: that resolves a
+/// descriptor by calling its `__get__`, while equality and hashing must stay
+/// side-effect free (and a dict hash may run under a container lock). A
+/// descriptor entry therefore falls back to the method name.
+fn stored_method_function(receiver: i64, method: &str) -> Option<i64> {
+    let class = if value::as_class(receiver).is_some() {
+        receiver
+    } else {
+        value::instance_class_value(receiver)?
+    };
+    match value::class_lookup(class, method)? {
+        value::ClassEntry::Method(MethodKind::Property, _) => None,
+        value::ClassEntry::Method(_, function) => Some(function),
+        value::ClassEntry::Attr(item) if value::as_function(item).is_some() => Some(item),
+        _ => None,
+    }
+}
+
+/// Splits a bound-method value into its receiver and underlying callable.
+///
+/// Two spellings denote a bound method in the runtime: a native
+/// `FunctionBody::BoundMethod`, and the `functools.partial` that binds a
+/// method resolved through `super()` or a classmethod descriptor (exactly one
+/// leading positional argument, no keywords). Both participate in method
+/// equality and hashing; a plain partial with several arguments stays an
+/// ordinary callable.
+pub(crate) fn bound_method_parts(v: i64) -> Option<(i64, BoundTarget<'static>)> {
+    let function = value::as_function(v)?;
+    match &function.body {
+        value::FunctionBody::BoundMethod { receiver, method } => {
+            let target = stored_method_function(*receiver, method)
+                .map(BoundTarget::Function)
+                .unwrap_or(BoundTarget::Name(method.as_str()));
+            Some((*receiver, target))
+        }
+        value::FunctionBody::Partial {
+            function: target,
+            args,
+            keywords,
+        } if keywords.is_empty() && args.len() == 1 && value::as_function(*target).is_some() => {
+            Some((args[0], BoundTarget::Function(*target)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `plain` is the stored function a class-bound partial denotes.
+///
+/// CPython's `super(C, E).name` (a class receiver, normal method) yields the
+/// unbound method descriptor, which the runtime spells as the class function
+/// itself (`E.__reduce__`). A classmethod bound through `super()` shares the
+/// partial shape but stays a distinct method object; only a class function
+/// that is not itself a method value qualifies here, and the target must be
+/// that exact function.
+fn class_bound_partial_matches(method: i64, plain: i64) -> bool {
+    let Some(function) = value::as_function(plain) else {
+        return false;
+    };
+    if matches!(
+        &function.body,
+        value::FunctionBody::Partial { .. } | value::FunctionBody::BoundMethod { .. }
+    ) {
+        return false;
+    }
+    match value::as_function(method).map(|function| &function.body) {
+        Some(value::FunctionBody::Partial {
+            function: target,
+            args,
+            keywords,
+        }) if keywords.is_empty() && args.len() == 1 && value::as_class(args[0]).is_some() => {
+            *target == plain
+        }
+        _ => false,
+    }
+}
+
+/// Structural equality of two bound-method values; `None` when either side is
+/// not a bound method.
+pub(crate) fn bound_method_parts_equal(a: i64, b: i64) -> Option<bool> {
+    let (left, left_target) = bound_method_parts(a)?;
+    let (right, right_target) = bound_method_parts(b)?;
+    Some(left == right && left_target.equal(&right_target))
+}
+
+/// Bound-method equality for `==`/`!=`; `None` keeps the generic fallback.
+fn bound_method_equality(a: i64, b: i64) -> Option<bool> {
+    if let Some(equal) = bound_method_parts_equal(a, b) {
+        return Some(equal);
+    }
+    if class_bound_partial_matches(a, b) || class_bound_partial_matches(b, a) {
+        return Some(true);
+    }
+    None
+}
+
+/// Compares two closure cells by contents; an empty cell orders below every
+/// non-empty one and two empty cells are equal (CPython's `cell_richcompare`).
+fn compare_cells(op: u32, a: i64, b: i64) -> i64 {
+    let a_contents = value::cell_get(a);
+    let b_contents = value::cell_get(b);
+    match (a_contents == value::NONE, b_contents == value::NONE) {
+        (true, true) => ordered_result(op, Some(Ordering::Equal)),
+        (true, false) => ordered_result(op, Some(Ordering::Less)),
+        (false, true) => ordered_result(op, Some(Ordering::Greater)),
+        (false, false) => compare(op, a_contents, b_contents),
+    }
+}
+
 fn compare(op: u32, a: i64, b: i64) -> i64 {
-    if let Some(result) = instance_comparison(op, a, b) {
+    if let Some(result) = instance_comparison_raw(op, a, b) {
         return result;
+    }
+    // Closure cells compare by their contents, with an empty cell below every
+    // non-empty one (test_funcattrs CellTest.test_comparison).
+    if value::is_cell(a) && value::is_cell(b) {
+        return compare_cells(op, a, b);
+    }
+    // Bound methods compare by receiver identity and underlying callable, not
+    // by handle: two accesses of `a1.f` are equal, `a1.f` and `A.f` are not.
+    // Ordering stays unsupported (the generic TypeError below).
+    if matches!(op, OP_EQ | OP_NE) {
+        if let Some(equal) = bound_method_equality(a, b) {
+            return value::bool_value(if op == OP_EQ { equal } else { !equal });
+        }
     }
     if needs_bigint(a, b) {
         if let (Some(x), Some(y)) = (big_operand(a), big_operand(b)) {
@@ -1887,12 +2250,44 @@ fn compare(op: u32, a: i64, b: i64) -> i64 {
     )
 }
 
+thread_local! {
+    /// Nesting depth of sequence ordering. Equality has its own container
+    /// depth guard, but ordering recurses through [`sequence_order`] and
+    /// [`binop`] without passing a depth, so a self-referential pair of lists
+    /// would exhaust the native stack instead of reporting CPython's
+    /// `RecursionError`.
+    static ORDER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct OrderDepthGuard;
+
+impl Drop for OrderDepthGuard {
+    fn drop(&mut self) {
+        ORDER_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
 /// Lexicographic ordering of two Python sequences. Equality is recursive;
 /// incomparable element types propagate the normal TypeError.
 fn sequence_order(a: &[i64], b: &[i64]) -> Option<Ordering> {
+    let limit = crate::modules::recursion_limit().min(64);
+    if ORDER_DEPTH.with(|depth| depth.get()) >= limit {
+        if !exc::pending() {
+            exc::raise_with_message(
+                exc::RECURSION_ERROR,
+                "maximum recursion depth exceeded in comparison",
+            );
+        }
+        return None;
+    }
+    ORDER_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let _guard = OrderDepthGuard;
     let common = a.len().min(b.len());
     for index in 0..common {
         if container::equals(a[index], b[index]) {
+            if exc::pending() {
+                return None;
+            }
             continue;
         }
         let result = binop(OP_LT, a[index], b[index]);
@@ -1914,6 +2309,7 @@ fn is_container(v: i64) -> bool {
         || value::as_iter(v).is_some()
         || value::as_tuple(v).is_some()
         || value::as_set(v).is_some()
+        || value::range_bounds(v).is_some()
 }
 
 fn cmp_symbol(op: u32) -> &'static str {
@@ -2069,12 +2465,14 @@ fn instance_dunder_unop(a: i64, op: &str) -> Option<i64> {
 }
 
 fn unary_type_error(op: &str, a: i64) -> i64 {
+    // CPython names the operand's type: a class object reports `'type'` and
+    // an instance its class, not the runtime's generic `instance` spelling.
     exc::raise_with_message(
         TYPE_ERROR,
         &format!(
             "bad operand type for unary {}: '{}'",
             op,
-            value::type_name(a)
+            operand_type_name(a)
         ),
     )
 }
@@ -2693,8 +3091,9 @@ mod tests {
         );
     }
 
-    /// `2 == 2+0j` (and a `Fraction` value, which the runtime spells as its
-    /// IEEE quotient) go through the numeric protocols, not identity.
+    /// `2 == 2+0j` and `2 == Fraction(2, 1)` go through the numeric
+    /// protocols (the native `Fraction` class implements `__eq__`), not
+    /// identity.
     #[test]
     fn numeric_cross_type_equality_includes_complex_and_fraction() {
         exc::init();
@@ -2877,6 +3276,63 @@ mod tests {
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     }
 
+    /// `-obj`, `+obj` and `~obj` dispatch the class's unary dunders
+    /// (`test_class.py`'s `testUnaryOps`).
+    #[test]
+    fn unary_operators_dispatch_instance_dunders() {
+        exc::init();
+        extern "C" fn returns_seven(_argv: *const i64) -> i64 {
+            int(7)
+        }
+        extern "C" fn returns_nine(_argv: *const i64) -> i64 {
+            int(9)
+        }
+        extern "C" fn returns_five(_argv: *const i64) -> i64 {
+            int(5)
+        }
+        let class = value::class_new(
+            "Unary".to_string(),
+            NONE,
+            vec![
+                (
+                    "__neg__".to_string(),
+                    value::function_new(
+                        returns_seven as *const () as usize,
+                        1,
+                        "__neg__".to_string(),
+                    ),
+                ),
+                (
+                    "__pos__".to_string(),
+                    value::function_new(
+                        returns_nine as *const () as usize,
+                        1,
+                        "__pos__".to_string(),
+                    ),
+                ),
+                (
+                    "__invert__".to_string(),
+                    value::function_new(
+                        returns_five as *const () as usize,
+                        1,
+                        "__invert__".to_string(),
+                    ),
+                ),
+            ],
+        );
+        let instance = value::instance_new(class);
+        assert_eq!(as_int(unop(OP_NEG, instance)), 7);
+        assert_eq!(as_int(unop(OP_POS, instance)), 9);
+        assert_eq!(as_int(unop(OP_INVERT, instance)), 5);
+        assert!(!exc::pending());
+
+        // A plain instance reports its class in the operand error.
+        let plain = value::instance_new(value::class_new("Empty".to_string(), NONE, Vec::new()));
+        unop(OP_NEG, plain);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(pending_message(), "bad operand type for unary -: 'Empty'");
+    }
+
     fn string(s: &str) -> i64 {
         value::str_from_bytes(s.as_bytes())
     }
@@ -2944,7 +3400,10 @@ mod tests {
         exc::init();
         assert_eq!(binop(OP_IN, int(1), int(2)), NONE);
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
-        assert_eq!(pending_message(), "argument of type 'int' is not iterable");
+        assert_eq!(
+            pending_message(),
+            "argument of type 'int' is not a container or iterable"
+        );
 
         // None is hashable, so this is a plain lookup and yields False.
         exc::init();
@@ -3089,6 +3548,164 @@ mod tests {
         assert_eq!(
             pending_message(),
             "unsupported operand type(s) for <<: 'int' and 'str'"
+        );
+    }
+
+    extern "C" fn op_returns_41(_argv: *const i64) -> i64 {
+        int(41)
+    }
+
+    extern "C" fn op_returns_42(_argv: *const i64) -> i64 {
+        int(42)
+    }
+
+    extern "C" fn op_returns_43(_argv: *const i64) -> i64 {
+        int(43)
+    }
+
+    extern "C" fn op_returns_44(_argv: *const i64) -> i64 {
+        int(44)
+    }
+
+    extern "C" fn op_returns_45(_argv: *const i64) -> i64 {
+        int(45)
+    }
+
+    extern "C" fn op_returns_46(_argv: *const i64) -> i64 {
+        int(46)
+    }
+
+    extern "C" fn op_returns_47(_argv: *const i64) -> i64 {
+        int(47)
+    }
+
+    extern "C" fn op_returns_not_implemented(_argv: *const i64) -> i64 {
+        value::NOT_IMPLEMENTED
+    }
+
+    fn dunder(name: &str, function: usize) -> (String, i64) {
+        (
+            name.to_string(),
+            value::function_new(function as *const () as usize, 2, name.to_string()),
+        )
+    }
+
+    fn instance_with(entries: Vec<(String, i64)>) -> i64 {
+        value::instance_new(value::class_new("Ops".to_string(), NONE, entries))
+    }
+
+    #[test]
+    fn bitwise_shift_and_pow_dispatch_instance_dunders() {
+        exc::init();
+        let cases = [
+            (
+                OP_BIT_OR,
+                "__or__",
+                op_returns_41 as *const () as usize,
+                41i64,
+            ),
+            (
+                OP_BIT_AND,
+                "__and__",
+                op_returns_42 as *const () as usize,
+                42i64,
+            ),
+            (
+                OP_BIT_XOR,
+                "__xor__",
+                op_returns_43 as *const () as usize,
+                43i64,
+            ),
+            (
+                OP_SHL,
+                "__lshift__",
+                op_returns_44 as *const () as usize,
+                44i64,
+            ),
+            (
+                OP_SHR,
+                "__rshift__",
+                op_returns_45 as *const () as usize,
+                45i64,
+            ),
+            (
+                OP_POW,
+                "__pow__",
+                op_returns_46 as *const () as usize,
+                46i64,
+            ),
+        ];
+        for (op, name, function, expected) in cases {
+            let receiver = instance_with(vec![dunder(name, function)]);
+            assert_eq!(
+                as_int(binop(op, receiver, int(1))),
+                expected,
+                "{name} must dispatch"
+            );
+            assert!(!exc::pending(), "{name} dispatch left an exception");
+        }
+
+        // The reflected form is tried when the left operand is native.
+        let reflected = instance_with(vec![dunder("__ror__", op_returns_47 as *const () as usize)]);
+        assert_eq!(as_int(binop(OP_BIT_OR, int(1), reflected)), 47);
+        let reflected_pow = instance_with(vec![dunder(
+            "__rpow__",
+            op_returns_47 as *const () as usize,
+        )]);
+        assert_eq!(as_int(binop(OP_POW, int(2), reflected_pow)), 47);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn binary_dunders_fall_back_to_type_error_on_not_implemented() {
+        exc::init();
+        let left = instance_with(vec![dunder(
+            "__or__",
+            op_returns_not_implemented as *const () as usize,
+        )]);
+        assert_eq!(binop(OP_BIT_OR, left, int(1)), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "unsupported operand type(s) for |: 'Ops' and 'int'"
+        );
+
+        // Both sides declining ends the protocol with a `TypeError`, not the
+        // `NotImplemented` singleton.
+        exc::init();
+        let right = instance_with(vec![dunder(
+            "__ror__",
+            op_returns_not_implemented as *const () as usize,
+        )]);
+        assert_eq!(binop(OP_BIT_OR, left, right), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "unsupported operand type(s) for |: 'Ops' and 'Ops'"
+        );
+
+        exc::init();
+        let shift = instance_with(vec![dunder(
+            "__lshift__",
+            op_returns_not_implemented as *const () as usize,
+        )]);
+        assert_eq!(binop(OP_SHL, shift, int(1)), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "unsupported operand type(s) for <<: 'Ops' and 'int'"
+        );
+
+        exc::init();
+        let matmul_right = instance_with(vec![dunder(
+            "__rmatmul__",
+            op_returns_not_implemented as *const () as usize,
+        )]);
+        assert_eq!(binop(OP_MATMUL, left, matmul_right), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "unsupported operand type(s) for @: 'Ops' and 'Ops'"
         );
     }
 
@@ -3530,5 +4147,156 @@ mod tests {
             pending_message(),
             "unsupported operand type(s) for |: 'str' and 'int'"
         );
+    }
+
+    /// The cached native class `type(x)` returns and the builtin function
+    /// spelling source code names denote one Python type object, so `is` and
+    /// `is not` must agree (`type([]) is list`). Different type names and
+    /// user values keep ordinary identity.
+    #[test]
+    fn builtin_type_spellings_share_identity() {
+        exc::init();
+        let list_spelling = value::builtin_function_new(hydro_ir::Builtin::List);
+        let list_class = value::native_class("list");
+        assert_eq!(binop(OP_IS, list_class, list_spelling), TRUE);
+        assert_eq!(binop(OP_IS_NOT, list_class, list_spelling), FALSE);
+        assert_eq!(binop(OP_IS, list_class, list_class), TRUE);
+
+        let dict_spelling = value::builtin_function_new(hydro_ir::Builtin::Dict);
+        assert_eq!(binop(OP_IS, list_spelling, dict_spelling), FALSE);
+        assert_eq!(binop(OP_IS_NOT, list_spelling, dict_spelling), TRUE);
+
+        // A user class named after a builtin is not the cached type.
+        let impostor = value::class_new("list".to_string(), value::NONE, Vec::new());
+        assert_eq!(binop(OP_IS, impostor, list_spelling), FALSE);
+        assert!(!exc::pending());
+    }
+
+    /// Two accesses of `a.f` are one bound method even though they are distinct
+    /// handles: equality uses receiver identity plus the class function, and
+    /// the hash stays consistent for equal methods (test_class
+    /// `testHashComparisonOfMethods`).
+    #[test]
+    fn bound_methods_compare_by_receiver_and_function() {
+        exc::init();
+        let method = value::function_new(0, 1, "f".to_string());
+        let other = value::function_new(0, 1, "g".to_string());
+        let class = value::class_new(
+            "A".to_string(),
+            NONE,
+            vec![
+                ("f".to_string(), method),
+                ("alias".to_string(), method),
+                ("g".to_string(), other),
+            ],
+        );
+        let receiver = value::instance_new(class);
+        let neutral = value::instance_new(class);
+
+        let first = value::bound_method_new(receiver, "f".to_string());
+        let second = value::bound_method_new(receiver, "f".to_string());
+        assert_ne!(first, second);
+        assert_eq!(binop(OP_EQ, first, second), TRUE);
+        assert_eq!(binop(OP_NE, first, second), FALSE);
+        assert_eq!(
+            crate::container::key_hash(first),
+            crate::container::key_hash(second)
+        );
+
+        // A second class name bound to the same function is the same method;
+        // a different receiver or a different class function is not.
+        let aliased = value::bound_method_new(receiver, "alias".to_string());
+        assert_eq!(binop(OP_EQ, first, aliased), TRUE);
+        assert_eq!(
+            crate::container::key_hash(first),
+            crate::container::key_hash(aliased)
+        );
+        assert_eq!(
+            binop(
+                OP_EQ,
+                first,
+                value::bound_method_new(neutral, "f".to_string())
+            ),
+            FALSE
+        );
+        assert_eq!(
+            binop(
+                OP_EQ,
+                first,
+                value::bound_method_new(receiver, "g".to_string())
+            ),
+            FALSE
+        );
+
+        // A plain class function is not the bound method.
+        assert_eq!(binop(OP_EQ, method, first), FALSE);
+
+        // Method ordering stays unsupported, exactly like CPython.
+        exc::init();
+        assert_eq!(binop(OP_LT, first, second), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    }
+
+    /// `super()` and classmethod descriptors bind a method through
+    /// `functools.partial`; that spelling is the same bound method
+    /// (test_super `test_special_methods`/`test_deep_copying`).
+    #[test]
+    fn partial_bound_methods_match_the_bound_method_spelling() {
+        exc::init();
+        let function = value::function_new(0, 1, "f".to_string());
+        let class = value::class_new("P".to_string(), NONE, vec![("f".to_string(), function)]);
+        let receiver = value::instance_new(class);
+        let bound = value::bound_method_new(receiver, "f".to_string());
+        let partial = value::partial_new(function, vec![receiver]);
+        assert_eq!(binop(OP_EQ, bound, partial), TRUE);
+        assert_eq!(binop(OP_EQ, partial, bound), TRUE);
+        assert_eq!(
+            crate::container::key_hash(bound),
+            crate::container::key_hash(partial)
+        );
+
+        // A plain partial with extra arguments is an ordinary callable, not a
+        // bound method: distinct handles stay unequal.
+        let plain = value::partial_new(function, vec![receiver, int(1)]);
+        let same_shape = value::partial_new(function, vec![receiver, int(1)]);
+        assert_eq!(binop(OP_EQ, plain, same_shape), FALSE);
+        assert_eq!(binop(OP_NE, plain, same_shape), TRUE);
+
+        // `super(C, E).__reduce__` binds a normal method to the *class*
+        // receiver; the runtime spells `E.__reduce__` as the class function
+        // itself, so both spellings of that stored function are equal.
+        let class_bound = value::partial_new(function, vec![class]);
+        assert_eq!(binop(OP_EQ, class_bound, function), TRUE);
+        assert_eq!(binop(OP_EQ, function, class_bound), TRUE);
+        let other = value::function_new(0, 1, "g".to_string());
+        assert_eq!(
+            binop(OP_EQ, value::partial_new(other, vec![class]), function),
+            FALSE
+        );
+    }
+
+    /// Cells compare by contents; an empty cell orders below every non-empty
+    /// one (test_funcattrs `CellTest.test_comparison`).
+    #[test]
+    fn cells_compare_by_contents_with_empty_first() {
+        exc::init();
+        let empty = value::cell_new(NONE);
+        let another_empty = value::cell_new(NONE);
+        let two = value::cell_new(int(2));
+        let three = value::cell_new(int(3));
+        let text = value::cell_new(value::str_from_bytes(b"saturday"));
+        let negative = value::cell_new(int(-36));
+        let negative_float = value::cell_new(value::float_new(-36.0));
+        let truth = value::cell_new(TRUE);
+
+        assert_eq!(binop(OP_LT, two, three), TRUE);
+        assert_eq!(binop(OP_GT, three, two), TRUE);
+        assert_eq!(binop(OP_LT, empty, text), TRUE);
+        assert_eq!(binop(OP_GT, truth, empty), TRUE);
+        assert_eq!(binop(OP_EQ, empty, another_empty), TRUE);
+        assert_eq!(binop(OP_EQ, negative, negative_float), TRUE);
+        assert_eq!(binop(OP_NE, two, three), TRUE);
+        assert_eq!(binop(OP_GE, two, two), TRUE);
+        assert!(!exc::pending());
     }
 }

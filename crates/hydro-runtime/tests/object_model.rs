@@ -842,6 +842,9 @@ fn metaclass_from_bare_type_builtin_and_inheritance() {
     assert_no_error();
     assert_eq!(call_builtin("type", &[d]), meta);
     assert_eq!(call_builtin("isinstance", &[d, meta]), hydro_true());
-    assert_repr(getattr(d, "__mro__"), "(<class 'D'>, <class 'C'>)");
+    assert_repr(
+        getattr(d, "__mro__"),
+        "(<class 'D'>, <class 'C'>, <class 'object'>)",
+    );
     assert_no_error();
 }

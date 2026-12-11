@@ -468,8 +468,13 @@ fn importlib_and_fractions_are_reachable() {
         value::as_module(math).map(|module| module.name()),
         Some("math")
     );
+    let fraction = test_call("fractions", "Fraction", &[int(1), int(4)]);
     assert_eq!(
-        value::as_float(test_call("fractions", "Fraction", &[int(1), int(4)])),
+        value::as_float(test_call(
+            "fractions",
+            "Fraction.__float__",
+            &[fraction]
+        )),
         Some(0.25)
     );
     assert!(!exc::pending());
