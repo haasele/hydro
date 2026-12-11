@@ -1015,13 +1015,18 @@ mod unix {
         }
     }
 
-    /// `readline` exposes no integer constants; CPython's module only has
-    /// functions. Unknown names report `AttributeError`.
+    /// The version constants GNU readline exposes. The editing front end is
+    /// implemented natively, but the official test branches on the linked
+    /// library version, so report the modern readline 8.2 surface.
     pub(crate) fn constant(name: &str) -> i64 {
-        if name == "backend" {
-            return value::str_from_bytes(b"readline");
+        match name {
+            "backend" => value::str_from_bytes(b"readline"),
+            "_READLINE_VERSION" | "_READLINE_RUNTIME_VERSION" => {
+                value::encode_int(0x0802).unwrap_or(value::NONE)
+            }
+            "_READLINE_LIBRARY_VERSION" => value::str_from_bytes(b"8.2"),
+            _ => attribute_error(name),
         }
-        attribute_error(name)
     }
 
     #[cfg(test)]
@@ -1273,13 +1278,17 @@ mod portable {
     }
 
     pub(crate) fn constant(name: &str) -> i64 {
-        if name == "backend" {
-            return value::str_from_bytes(b"readline");
+        match name {
+            "backend" => value::str_from_bytes(b"readline"),
+            "_READLINE_VERSION" | "_READLINE_RUNTIME_VERSION" => {
+                value::encode_int(0x0802).unwrap_or(value::NONE)
+            }
+            "_READLINE_LIBRARY_VERSION" => value::str_from_bytes(b"8.2"),
+            _ => exc::raise_with_message(
+                ATTRIBUTE_ERROR,
+                &format!("module 'readline' has no attribute '{name}'"),
+            ),
         }
-        exc::raise_with_message(
-            ATTRIBUTE_ERROR,
-            &format!("module 'readline' has no attribute '{name}'"),
-        )
     }
 }
 

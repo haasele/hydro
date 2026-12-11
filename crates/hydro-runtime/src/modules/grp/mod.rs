@@ -247,6 +247,12 @@ fn getgrgid(args: &[i64]) -> i64 {
         return type_error("getgrgid() missing required argument 'gid' (pos 1)");
     };
     let Some(gid) = value::as_integer(gid_value) else {
+        // A promoted BigInt is still an `int`; its value does not fit the
+        // platform's `gid_t`, so CPython raises `OverflowError`, not
+        // `TypeError`.
+        if value::is_bigint(gid_value) {
+            return exc::raise_with_message(OVERFLOW_ERROR, "getgrgid(): gid is out of range");
+        }
         return type_error(&format!(
             "getgrgid() argument must be int, not {}",
             value::type_name(gid_value)

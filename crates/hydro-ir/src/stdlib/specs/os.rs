@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_FUNCTIONS: [FunctionSpec; 105] = [
+pub(crate) static OS_FUNCTIONS: [FunctionSpec; 114] = [
         f("getpid", 0, 0, Type::Int),
         f("getppid", 0, 0, Type::Int),
         f("cpu_count", 0, 0, Type::Int),
@@ -74,6 +74,9 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 105] = [
         // runtime rejects anything except `None` (there is no descriptor-
         // relative lookup).
         kw("lstat", 1, 2, Type::Any, &["path", "dir_fd"]),
+        // `os.statvfs(path)`: filesystem statistics as an
+        // `os.statvfs_result`-shaped namespace.
+        f("statvfs", 1, 1, Type::Any),
         f("sysconf", 1, 1, Type::Int),
         f("getloadavg", 0, 0, Type::Tuple),
         // `os.uname()`: the POSIX identity as a `uname_result`-shaped value
@@ -184,6 +187,10 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 105] = [
         // `os.close(fd)` and `os.fstat(fd)`: the latter returns an
         // `os.stat_result`-shaped namespace.
         f("close", 1, 1, Type::None),
+        // `closerange(fd_low, fd_high, /)`: close every descriptor in
+        // `[fd_low, fd_high)`, ignoring `EBADF`. C-level in CPython, so both
+        // parameters are positional-only.
+        f("closerange", 2, 2, Type::None),
         f("fstat", 1, 1, Type::Any),
         // `isatty(fd)`/`read(fd, n)`/`write(fd, data)`: descriptor-level
         // queries and I/O. Every parameter of these C-level functions is
@@ -237,6 +244,22 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 105] = [
         f("device_encoding", 1, 1, Type::Any),
         // `execlp(file, arg0, *args)`: replaces the process image.
         f("execlp", 2, usize::MAX, Type::Any),
+        // `os.spawnl(mode, path, arg0, *args)`: the spawn(3) spelling used by
+        // `tempfile`'s isolation tests. `P_WAIT`/`P_NOWAIT` select blocking
+        // or asynchronous execution.
+        f("spawnl", 2, usize::MAX, Type::Int),
+        // `os.lchmod(path, mode)`: Linux has no `lchmod(2)`; the runtime
+        // reports `NotImplementedError` like CPython when the platform lacks
+        // it, but the name exists for `hasattr` checks.
+        f("lchmod", 2, 2, Type::None),
+        // `os.sendfile(out, in, offset, count)`: zero-copy file transfer.
+        f("sendfile", 3, 4, Type::Int),
+        // `os.pathconf(path, name)`: a POSIX path configuration value.
+        f("pathconf", 2, 2, Type::Int),
+        // CPython's 3.14 C fast paths are also exposed on `posix`; `os.path`
+        // calls them through the alias and `test_posixpath` asserts identity.
+        f("_path_splitroot_ex", 1, 1, Type::Any),
+        f("_path_normpath", 1, 1, Type::Any),
         f("forkpty", 0, 0, Type::Tuple),
         // `walk(top)`: directory entries as a materialised list of
         // `(path, dirnames, filenames)` triples.
@@ -250,6 +273,8 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 105] = [
         // caller), and `getgroups()`: the supplementary group ids.
         f("getsid", 1, 1, Type::Int),
         f("getgroups", 0, 0, Type::List),
+        // `listdrives()`: the drives known to the platform (empty on POSIX).
+        f("listdrives", 0, 0, Type::List),
         // Extended attributes. `follow_symlinks` is keyword-only in CPython,
         // but the binder keeps one positional slot per declared name;
         // `setxattr`'s `flags` slot precedes it, exactly as CPython's
@@ -308,7 +333,7 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 105] = [
         ),
 ];
 
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 53] = [
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 60] = [
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
@@ -318,6 +343,10 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 53] = [
         // `environb`: the same mapping with raw `bytes` keys and values.
         c("environb", Type::Dict),
         c("PathLike", Type::Any),
+        // `os.scandir` result types: `DirEntry` (imported by test_genericalias)
+        // and the iterator class returned by `scandir()`.
+        c("DirEntry", Type::Any),
+        c("ScandirIterator", Type::Any),
         c("devnull", Type::Str),
         c("linesep", Type::Str),
         c("O_BINARY", Type::Int),
@@ -368,9 +397,18 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 53] = [
         // The `os.stat` result type and the `dir_fd`/fd/`follow_symlinks`
         // support sets CPython derives from `os.supports_*`.
         c("stat_result", Type::Any),
+        // `os.DirEntry`: the scandir entry type.
         // `os.times()` returns the five-field `times_result` struct sequence.
         c("times_result", Type::Any),
         c("statvfs_result", Type::Any),
+        // `os.pathconf_names`: name -> number mapping for `pathconf`.
+        c("pathconf_names", Type::Any),
+        // `posix._COPYFILE_DATA`: the `sendfile`-backed fastcopy flag.
+        c("_COPYFILE_DATA", Type::Int),
+        // `spawn(3)` wait/overlay modes.
+        c("P_WAIT", Type::Int),
+        c("P_NOWAIT", Type::Int),
+        c("P_NOWAITO", Type::Int),
         c("supports_dir_fd", Type::Set),
         c("supports_fd", Type::Set),
         c("supports_follow_symlinks", Type::Set),
@@ -404,6 +442,19 @@ mod tests {
         assert!(
             listdir.dynamic_keywords,
             "listdir(path=...) is accepted by CPython's Python wrapper"
+        );
+    }
+
+    #[test]
+    fn os_closerange_spec_is_positional_only() {
+        let closerange = function("os", "closerange").expect("os.closerange");
+        assert_eq!(
+            (closerange.min_args, closerange.max_args, closerange.ret),
+            (2, 2, Type::None)
+        );
+        assert!(
+            closerange.params.is_empty(),
+            "os.closerange is a C-level function with positional-only parameters"
         );
     }
 

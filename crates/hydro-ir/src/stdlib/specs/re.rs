@@ -34,14 +34,14 @@ pub(crate) static RE_MODULE_FUNCTIONS: [FunctionSpec; 17] = [
         f("ascii_iscased", 1, 1, Type::Bool),
         f("unicode_iscased", 1, 1, Type::Bool),
         f("template", 1, 2, Type::Any),
-        // `finditer(pattern, string, flags=0)`: every non-overlapping match
-        // as a `Match` object in a list. `flags` may be passed by keyword,
-        // which rich does (`flags=re.MULTILINE`).
+        // `finditer(pattern, string, flags=0)`: a lazy iterator over the
+        // non-overlapping matches. `flags` may be passed by keyword, which
+        // rich does (`flags=re.MULTILINE`).
         kw(
             "finditer",
             2,
             3,
-            Type::List,
+            Type::Any,
             &["pattern", "string", "flags"],
         ),
 ];
@@ -153,6 +153,6 @@ mod tests {
         let finditer = function("re", "finditer").expect("re.finditer");
         assert_eq!((finditer.min_args, finditer.max_args), (2, 3));
         assert_eq!(finditer.params, &["pattern", "string", "flags"][..]);
-        assert_eq!(finditer.ret, Type::List);
+        assert_eq!(finditer.ret, Type::Any);
     }
 }

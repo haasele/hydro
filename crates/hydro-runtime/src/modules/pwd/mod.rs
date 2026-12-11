@@ -207,6 +207,17 @@ fn getpwnam(args: &[i64]) -> i64 {
             value::type_name(name_value)
         ));
     };
+    // The name is encoded with the filesystem encoding before the libc call,
+    // so a lone surrogate cannot be represented and CPython raises
+    // `UnicodeEncodeError` rather than looking up a mangled name.
+    if value::as_str_codes(name_value)
+        .is_some_and(|codes| codes.iter().any(|code| (0xD800..=0xDFFF).contains(code)))
+    {
+        return exc::raise_with_message(
+            exc::UNICODE_ENCODE_ERROR,
+            "surrogates not allowed",
+        );
+    }
     let name = match std::ffi::CString::new(name) {
         Ok(name) => name,
         Err(_) => return exc::raise_with_message(VALUE_ERROR, "embedded null character"),
@@ -236,6 +247,14 @@ fn getpwuid(args: &[i64]) -> i64 {
         return type_error("getpwuid() missing required argument 'uid' (pos 1)");
     };
     let Some(uid) = value::as_integer(uid_value) else {
+        // A promoted BigInt is still an `int`; CPython reports it as an
+        // account that cannot exist (`KeyError`), not a type error.
+        if value::is_bigint(uid_value) {
+            return raise_missing(format!(
+                "getpwuid(): uid not found: {}",
+                value::to_string(uid_value)
+            ));
+        }
         return type_error(&format!(
             "getpwuid() argument must be int, not {}",
             value::type_name(uid_value)

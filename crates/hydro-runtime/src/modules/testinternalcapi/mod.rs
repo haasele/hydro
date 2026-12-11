@@ -1500,10 +1500,8 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             RARE_SET_EVAL_FRAME_FUNC.fetch_add(1, Ordering::Relaxed);
             NONE
         }
-        "has_inline_values"
-        | "has_split_table"
-        | "has_deferred_refcount"
-        | "is_static_immortal" => value::FALSE,
+        "has_inline_values" => has_inline_values(args),
+        "has_split_table" | "has_deferred_refcount" | "is_static_immortal" => value::FALSE,
         "get_static_builtin_types" | "identify_type_slot_wrappers" => list_of(Vec::new()),
         "write_perf_map_entry" => write_perf_map_entry(args),
         "perf_map_state_teardown" => {
@@ -1651,3 +1649,30 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
 
 #[cfg(test)]
 mod tests;
+
+/// `_testinternalcapi.has_inline_values(obj)`: whether the instance stores its
+/// attributes in the type's inline value slots.
+///
+/// Hydro keeps an instance attribute table (its "managed dict") for every
+/// heap class without `__slots__` and without a variable-sized builtin base;
+/// deleting `obj.__dict__` or a fixed slots layout makes the value false. This
+/// mirrors CPython 3.14's `Py_TPFLAGS_INLINE_VALUES` observation used by
+/// `test_class.TestInlineValues`.
+fn has_inline_values(args: &[i64]) -> i64 {
+    let Some(&object) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "has_inline_values() takes 1 argument");
+    };
+    if value::as_instance(object).is_none() || value::instance_dict(object).is_none() {
+        return value::FALSE;
+    }
+    let Some(class) = value::instance_class_value(object) else {
+        return value::FALSE;
+    };
+    let variable_sized = ["list", "dict", "tuple", "set", "str", "bytes", "bytearray", "range"];
+    if value::class_mro(class).iter().any(|&ancestor| {
+        value::class_display_name(ancestor).is_some_and(|name| variable_sized.contains(&name))
+    }) {
+        return value::FALSE;
+    }
+    value::TRUE
+}

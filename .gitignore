@@ -46,3 +46,6 @@ venv/
 
 # Agent harness state
 .commandcode/
+
+# vendored CPython stdlib package (must be tracked despite the venv/ rule)
+!stdlib/py/venv/

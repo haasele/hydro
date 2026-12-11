@@ -3,6 +3,21 @@
 
 use super::*;
 
+/// One argument, positional-only: the shape of every internal `types` helper.
+const fn internal(name: &'static str) -> (&'static str, stdlib::FunctionSpec) {
+    (
+        name,
+        stdlib::FunctionSpec {
+            name,
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    )
+}
+
 static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
     (
         "CellType",
@@ -10,6 +25,100 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
             name: "CellType",
             min_args: 0,
             max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    // `types.BuiltinFunctionType`/`BuiltinMethodType`/`MethodDescriptorType`
+    // and the other descriptor type names are native predicate functions the
+    // `isinstance` dispatcher recognises; declaring one argument keeps a
+    // direct call an ordinary arity error.
+    internal("BuiltinFunctionType"),
+    internal("BuiltinMethodType"),
+    internal("ClassMethodDescriptorType"),
+    internal("MethodDescriptorType"),
+    internal("MethodWrapperType"),
+    internal("WrapperDescriptorType"),
+    // `_GeneratorWrapper` introspection properties delegate to the wrapped
+    // generator object.
+    internal("_generator_wrapper_get_gi_code"),
+    internal("_generator_wrapper_get_gi_frame"),
+    internal("_generator_wrapper_get_gi_running"),
+    internal("_generator_wrapper_get_gi_suspended"),
+    internal("_generator_wrapper_get_gi_yieldfrom"),
+    internal("_generator_wrapper_get_cr_code"),
+    internal("_generator_wrapper_get_cr_frame"),
+    internal("_generator_wrapper_get_cr_running"),
+    internal("_generator_wrapper_get_cr_suspended"),
+    internal("_generator_wrapper_get_cr_await"),
+    // `SimpleNamespace`'s slot methods: bound calls use the full-entry
+    // trampoline, but an unbound read off the class calls them positionally
+    // through the module dispatcher.
+    (
+        "_simple_namespace_repr",
+        stdlib::FunctionSpec {
+            name: "_simple_namespace_repr",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "_simple_namespace_eq",
+        stdlib::FunctionSpec {
+            name: "_simple_namespace_eq",
+            min_args: 2,
+            max_args: 2,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "_simple_namespace_ne",
+        stdlib::FunctionSpec {
+            name: "_simple_namespace_ne",
+            min_args: 2,
+            max_args: 2,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "_simple_namespace_replace",
+        stdlib::FunctionSpec {
+            name: "_simple_namespace_replace",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "SimpleNamespace.__init__",
+        stdlib::FunctionSpec {
+            name: "SimpleNamespace.__init__",
+            min_args: 1,
+            max_args: usize::MAX,
+            ret: hydro_ir::Type::None,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        // `types.MethodType(function, instance)`: the bound-method
+        // constructor. Both parameters are positional-only, like CPython's
+        // `method` type, so no keyword names are declared.
+        "MethodType",
+        stdlib::FunctionSpec {
+            name: "MethodType",
+            min_args: 2,
+            max_args: 2,
             ret: hydro_ir::Type::Any,
             params: &[],
             dynamic_keywords: false,

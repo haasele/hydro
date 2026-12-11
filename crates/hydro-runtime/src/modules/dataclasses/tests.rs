@@ -374,3 +374,36 @@ fn dataclasses_asdict_converts_nested_values() {
     heap::release_roots(roots);
     heap::release_roots(inner_roots);
 }
+
+#[test]
+fn field_and_initvar_class_subscription_builds_generic_aliases() {
+    exc::init();
+    let int_class = value::class_new("int".to_string(), NONE, Vec::new());
+    for name in ["Field", "InitVar"] {
+        let class = get("dataclasses", name);
+        assert!(value::as_class(class).is_some(), "{name} is a class");
+        assert_eq!(
+            get("dataclasses", name),
+            class,
+            "{name} keeps a stable identity"
+        );
+        // `Field[int]`/`InitVar[int]`: the classmethod hook builds a generic
+        // alias carrying the class as origin and the index as its argument.
+        let alias = crate::core::container::subscript(class, int_class);
+        assert!(!exc::pending(), "{}", message());
+        assert_eq!(value::instance_attr(alias, "__origin__"), Some(class));
+        assert_eq!(
+            value::as_tuple(value::instance_attr(alias, "__args__").expect("__args__")),
+            Some(&[int_class][..]),
+        );
+    }
+
+    // The added hook does not change what `field()` returns.
+    let field = call("dataclasses", "field", &[]);
+    assert!(!exc::pending(), "{}", message());
+    assert_eq!(value::instance_class_name(field), Some("Field"));
+    assert_eq!(
+        crate::core::builtins::isinstance(field, get("dataclasses", "Field")),
+        TRUE
+    );
+}

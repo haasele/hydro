@@ -285,6 +285,8 @@ fn constant(name: &str) -> Option<i64> {
         "prefix" => Some(value::str_alloc(crate::modules::installation_prefix())),
         "base_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
         "exec_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
+        "base_exec_prefix" => Some(value::str_alloc(crate::modules::base_prefix())),
+        "platlibdir" => Some(value::str_alloc("lib".to_string())),
         "executable" | "_base_executable" => Some(value::str_alloc(
             std::env::current_exe()
                 .map(|path| path.to_string_lossy().into_owned())
@@ -309,26 +311,39 @@ fn constant(name: &str) -> Option<i64> {
             "{PYTHON_VERSION_STRING} (Hydro {})",
             env!("CARGO_PKG_VERSION")
         ))),
-        "version_info" => Some(value::tuple_new(vec![
-            crate::modules::encode_int(i64::from(PYTHON_VERSION.0)),
-            crate::modules::encode_int(i64::from(PYTHON_VERSION.1)),
-            crate::modules::encode_int(i64::from(PYTHON_VERSION.2)),
-            value::str_from_bytes(b"final"),
-            crate::modules::encode_int(0),
-        ])),
+        "version_info" => Some(structseq_new(
+            &VERSION_INFO_LAYOUT,
+            vec![
+                crate::modules::encode_int(i64::from(PYTHON_VERSION.0)),
+                crate::modules::encode_int(i64::from(PYTHON_VERSION.1)),
+                crate::modules::encode_int(i64::from(PYTHON_VERSION.2)),
+                value::str_from_bytes(b"final"),
+                crate::modules::encode_int(0),
+            ],
+        )),
         "hexversion" => Some(crate::modules::encode_int(python_hexversion())),
         "implementation" => Some(crate::modules::sys_implementation()),
         "hydro_version" => Some(value::str_from_bytes(env!("CARGO_PKG_VERSION").as_bytes())),
-        "hydro_version_info" => Some(value::tuple_new(vec![
-            crate::modules::encode_int(0),
-            crate::modules::encode_int(1),
-            crate::modules::encode_int(0),
-            value::str_from_bytes(b"dev"),
-            crate::modules::encode_int(0),
+        "hydro_version_info" => Some(structseq_new(
+            &HYDRO_VERSION_INFO_LAYOUT,
+            vec![
+                crate::modules::encode_int(0),
+                crate::modules::encode_int(1),
+                crate::modules::encode_int(0),
+                value::str_from_bytes(b"dev"),
+                crate::modules::encode_int(0),
+            ],
+        )),
+        // `sys._git`: the build's source-control tag tuple
+        // `(implementation, branch, revision)` that `platform` reads.
+        "_git" => Some(value::tuple_new(vec![
+            value::str_from_bytes(b"Hydro"),
+            value::str_from_bytes(b""),
+            value::str_from_bytes(b""),
         ])),
-        // `i64::MAX` does not fit into the 61-bit tagged integer; the
-        // documented value is `2^60 - 1` (`value::MAX_INT`).
-        "maxsize" => Some(crate::modules::encode_int(value::MAX_INT)),
+        // CPython on a 64-bit build: `PY_SSIZE_T_MAX`, i.e. `2^63 - 1`. It
+        // does not fit the tagged integer, so it is promoted to a `BigInt`.
+        "maxsize" => Some(crate::core::ops::int_result(i64::MAX)),
         // `sys.maxunicode`: the maximum Unicode code point in a strict UTF-8
         // build, `0x10FFFF`.
         "maxunicode" => Some(crate::modules::encode_int(0x10FFFF)),
@@ -992,6 +1007,10 @@ fn sys_call(function: &str, args: &[i64]) -> i64 {
         "unraisablehook" => sys_unraisablehook(args),
         // `sys._jit.is_enabled()`: the bytecode JIT is never running here.
         "_jit.is_enabled" => FALSE,
+        // `sys._clear_internal_caches()`: CPython clears its lookup caches.
+        // Hydro keeps no such per-interpreter caches, so the call is a
+        // documented no-op.
+        "_clear_internal_caches" => NONE,
         "audit" => sys_audit(args),
         "addaudithook" => sys_addaudithook(args),
         "_monitoring_register_callback" => sys_monitoring_register_callback(args),

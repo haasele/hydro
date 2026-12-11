@@ -39,6 +39,21 @@ pub static TIME: ModuleSpec = ModuleSpec {
         // `monotonic`, `adjustable` and `resolution` for one clock name. The
         // name is positional-only in CPython.
         f("get_clock_info", 1, 1, Type::Any),
+        // `clock_gettime(clk_id)` / `clock_gettime_ns(clk_id)`: a POSIX clock
+        // reading in seconds (float) or integer nanoseconds.
+        f("clock_gettime", 1, 1, Type::Float),
+        f("clock_gettime_ns", 1, 1, Type::Int),
+        // `clock_getres(clk_id)`: the clock's resolution in seconds.
+        f("clock_getres", 1, 1, Type::Float),
+        // `clock_settime(clk_id, time)`: normally permission-checked by the
+        // kernel, so only `CLOCK_REALTIME` is settable.
+        f("clock_settime", 2, 2, Type::None),
+        // `thread_time()` / `thread_time_ns()`: consumed CPU time of the
+        // current thread.
+        f("thread_time", 0, 0, Type::Float),
+        f("thread_time_ns", 0, 0, Type::Int),
+        // `pthread_getcpuclockid(thread_id)`: a per-thread CPU clock id.
+        f("pthread_getcpuclockid", 1, 1, Type::Int),
         f("tzset", 0, 0, Type::None),
     ],
     constants: &[
@@ -50,8 +65,18 @@ pub static TIME: ModuleSpec = ModuleSpec {
         c("daylight", Type::Int),
         c("timezone", Type::Int),
         c("altzone", Type::Int),
-        // The nine `struct_time` field names (`['tm_year', ...]`), not a count.
-        c("_STRUCT_TM_ITEMS", Type::List),
+        // The total `struct_time` field count (11 in CPython 3.14); sequence
+        // access still exposes nine items.
+        c("_STRUCT_TM_ITEMS", Type::Int),
+        // POSIX clock identifiers accepted by `clock_gettime` & co.
+        c("CLOCK_REALTIME", Type::Int),
+        c("CLOCK_MONOTONIC", Type::Int),
+        c("CLOCK_PROCESS_CPUTIME_ID", Type::Int),
+        c("CLOCK_THREAD_CPUTIME_ID", Type::Int),
+        c("CLOCK_MONOTONIC_RAW", Type::Int),
+        c("CLOCK_REALTIME_COARSE", Type::Int),
+        c("CLOCK_MONOTONIC_COARSE", Type::Int),
+        c("CLOCK_BOOTTIME", Type::Int),
     ],
 };
 

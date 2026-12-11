@@ -1239,6 +1239,11 @@ const SYS_PATH_CACHE: &str = "sys.path";
 /// `sys.path_importer_cache`: a real dict, cached for stable identity.
 const SYS_PATH_IMPORTER_CACHE: &str = "sys.path_importer_cache";
 
+/// User-module generation already merged into the cached `sys.modules` dict.
+///
+/// Starts at `u64::MAX` so the first read always performs the scan.
+static LAST_USER_MODULE_SYNC: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// `sys.modules`: native modules from [`stdlib::MODULES`] plus every compiled
 /// user module discovered in the globals store, in deterministic order.
 ///
@@ -1276,8 +1281,24 @@ fn sys_modules() -> i64 {
 /// is registered it stays for the rest of the run (like CPython's
 /// `sys.modules`); only [`globals::reset`] clears the registry.
 fn sync_user_modules(modules: i64) {
+    // The globals store is scanned for user modules, which is O(globals) and
+    // therefore far too expensive to repeat on every name resolution (a tight
+    // loop resolving `sorted`/`list` would otherwise rescan the whole store on
+    // every iteration). Skip the scan while no user module global was stored.
+    let version = globals::user_module_version();
+    if LAST_USER_MODULE_SYNC.load(Ordering::Acquire) == version {
+        return;
+    }
+    let mut known: HashSet<String> = value::as_dict(modules)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(key, _)| value::as_str(*key).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     for name in globals::module_names() {
-        if registry_contains(modules, &name) {
+        if !known.insert(name.clone()) {
             continue;
         }
         let key = value::str_alloc(name.clone());
@@ -1286,6 +1307,7 @@ fn sync_user_modules(modules: i64) {
         container::dict_set(modules, key, module);
         crate::heap::release_roots(roots);
     }
+    LAST_USER_MODULE_SYNC.store(version, Ordering::Release);
 }
 
 /// Whether the registry dict already maps `name`, without rebuilding it.
@@ -2093,7 +2115,7 @@ mod tests {
         // Native function as a map callback.
         let values = value::list_new(vec![int(1), int(4), int(9)]);
         let mapped = crate::builtins::map(sqrt, values);
-        let items = value::as_list(mapped).expect("list");
+        let items = value::as_list(crate::core::builtins::list_from(mapped)).expect("list");
         assert_eq!(items.len(), 3);
         assert_eq!(as_float(items[0]), 1.0);
         assert_eq!(as_float(items[2]), 3.0);
@@ -2102,7 +2124,7 @@ mod tests {
         let truth = get("operator", "truth");
         let candidates = value::list_new(vec![int(0), int(2), NONE, string("x")]);
         let filtered = crate::builtins::filter(truth, candidates);
-        let items = value::as_list(filtered).expect("list");
+        let items = value::as_list(crate::core::builtins::list_from(filtered)).expect("list");
         assert_eq!(items.len(), 2);
     }
     #[test]
@@ -2377,7 +2399,7 @@ mod tests {
 
         let values = value::list_new(vec![int(1), int(9)]);
         let mapped = crate::abi::hydro_map(sqrt, values);
-        let items = value::as_list(mapped).expect("list");
+        let items = value::as_list(crate::abi::hydro_list_from(mapped)).expect("list");
         assert_eq!(as_float(items[1]), 3.0);
         exc::init();
         assert_eq!(
@@ -2582,7 +2604,11 @@ mod tests {
                 .name,
             "ABCMeta"
         );
-        assert_eq!(call("abc", "abstractmethod", &[payload]), payload);
+        // `abstractmethod` sets `__isabstractmethod__` on its argument; a
+        // string has no attribute namespace, so CPython reports AttributeError.
+        assert_eq!(call("abc", "abstractmethod", &[payload]), NONE);
+        assert_eq!(exc::pending_tag(), i64::from(crate::exc::ATTRIBUTE_ERROR));
+        exc::clear();
         assert!(value::as_integer(call("abc", "get_cache_token", &[])).is_some());
 
         // `enum` is the vendored `stdlib/enum.py`, so no native surface exists.

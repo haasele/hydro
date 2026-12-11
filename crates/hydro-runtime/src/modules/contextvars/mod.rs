@@ -30,18 +30,24 @@
 //! updating `_data` need check-then-act atomicity. `Context.run` holds that
 //! mutex only around the enter/leave bookkeeping, never while user code runs.
 //!
-//! Documented limits: `Context` implements the mapping protocol (`__iter__`
-//! yields the variable keys, `__eq__`/`__ne__` compare bindings) but is not
-//! registered as a `collections.abc.Mapping` subclass; `keys()`, `values()`
-//! and `items()` return snapshots as lists. Fibers share their thread's
-//! current context: `Context.run` restores the caller's context when its
-//! callback returns, so a context around a suspending coroutine is not
-//! automatically re-entered per task step.
+//! `Context` implements the mapping protocol (`__iter__` yields the variable
+//! keys, `__eq__`/`__ne__` compare bindings) and, exactly like CPython's pure
+//! Python `contextvars.py`, is registered as a virtual
+//! `collections.abc.Mapping` subclass. `keys()`, `values()` and `items()`
+//! return snapshots as lists. Fibers share their thread's current context:
+//! `Context.run` restores the caller's context when its callback returns, so a
+//! context around a suspending coroutine is not automatically re-entered per
+//! task step.
+//!
+//! `threading.Thread(context=...)` support lives in [`bind_thread_context`],
+//! which captures `context.run` and the thread target in a partial callable so
+//! the worker's body executes inside the requested context.
 
 use std::cell::RefCell;
 use std::sync::{Mutex, MutexGuard};
 
-use hydro_ir::{MethodKind, ParamKind};
+use hydro_ir::stdlib::FunctionSpec;
+use hydro_ir::{MethodKind, ParamKind, Type};
 
 use super::ModuleDef;
 
@@ -91,6 +97,44 @@ struct ClassCache {
 
 const NO_CLASS: i64 = NONE;
 
+/// Supplemental native-function specs for the class bodies.
+///
+/// A class method stored as a native function is invoked through
+/// `modules::call_native`, which validates the call against a
+/// [`FunctionSpec`]. Some of the entries (notably `__eq__`, `__ne__`,
+/// `__enter__`/`__exit__` and `__init_subclass__`) have no module-level
+/// spelling in the central spec, so this module owns them, exactly like the
+/// `DEF.function_spec` hook documents. They are consulted before the central
+/// table, which also lets `ContextVar.get` accept its optional default.
+static EXTRA_FUNCTIONS: [FunctionSpec; 11] = [
+    extra_spec("_contextvars_var_init", 1, 3, Type::None),
+    extra_spec("_contextvars_var_get", 1, 2, Type::Any),
+    extra_spec("_contextvars_var_setattr", 3, 3, Type::None),
+    extra_spec("_contextvars_ctx_iter", 1, 1, Type::Any),
+    extra_spec("_contextvars_ctx_eq", 2, 2, Type::Any),
+    extra_spec("_contextvars_ctx_ne", 2, 2, Type::Any),
+    extra_spec("_contextvars_token_enter", 1, 1, Type::Any),
+    extra_spec("_contextvars_token_exit", 4, 4, Type::None),
+    extra_spec("_contextvars_no_subclass_var", 1, 1, Type::None),
+    extra_spec("_contextvars_no_subclass_context", 1, 1, Type::None),
+    extra_spec("_contextvars_no_subclass_token", 1, 1, Type::None),
+];
+
+const fn extra_spec(name: &'static str, min: usize, max: usize, ret: Type) -> FunctionSpec {
+    FunctionSpec {
+        name,
+        min_args: min,
+        max_args: max,
+        ret,
+        params: &[],
+        dynamic_keywords: false,
+    }
+}
+
+fn function_spec(name: &str) -> Option<&'static FunctionSpec> {
+    EXTRA_FUNCTIONS.iter().find(|spec| spec.name == name)
+}
+
 thread_local! {
     static CLASS_CACHE: RefCell<ClassCache> = const {
         RefCell::new(ClassCache {
@@ -131,6 +175,13 @@ fn rooted_method(name: &str, function: &'static str, arity: usize) -> (String, i
     let entry = method(name, function, arity);
     heap::add_thread_root(entry.1);
     entry
+}
+
+/// `__init_subclass__` guard for a class CPython does not allow subclassing.
+/// The hook receives the new class and refuses the class statement.
+fn subclass_guard(function: &'static str) -> (String, i64, MethodKind) {
+    let (name, function_value, _) = rooted_method("__init_subclass__", function, 1);
+    (name, function_value, MethodKind::Classmethod)
 }
 
 /// A `self` parameter descriptor for native methods.
@@ -239,6 +290,16 @@ fn build_classes(generation: u64) -> ClassCache {
         NONE,
         vec![
             signature_method(
+                "__init__",
+                "_contextvars_var_init",
+                var_init_entry,
+                vec![
+                    self_parameter(),
+                    vararg_parameter("args"),
+                    kwargs_parameter(),
+                ],
+            ),
+            signature_method(
                 "get",
                 "_contextvars_var_get",
                 var_get_entry,
@@ -259,6 +320,8 @@ fn build_classes(generation: u64) -> ClassCache {
                     positional_parameter("value"),
                 ],
             ),
+            // `ContextVar` is not subclassable in CPython.
+            subclass_guard("_contextvars_no_subclass_var"),
         ],
         Vec::new(),
     );
@@ -284,7 +347,6 @@ fn build_classes(generation: u64) -> ClassCache {
                 ctx_run_entry,
                 vec![
                     self_parameter(),
-                    positional_parameter("callable"),
                     vararg_parameter("args"),
                     kwargs_parameter(),
                 ],
@@ -318,10 +380,22 @@ fn build_classes(generation: u64) -> ClassCache {
             rooted_method("values", "_contextvars_ctx_values", 1),
             rooted_method("items", "_contextvars_ctx_items", 1),
             rooted_method("__repr__", "_contextvars_ctx_repr", 1),
+            // `Context` is not subclassable in CPython.
+            subclass_guard("_contextvars_no_subclass_context"),
         ],
         Vec::new(),
     );
     heap::add_thread_root(context_class);
+    // CPython's pure-Python `contextvars.py` ends with
+    // `_collections_abc.Mapping.register(Context)`. Register the same
+    // virtual-subclass edge so `isinstance(ctx, Mapping)` and
+    // `issubclass(Context, Mapping)` hold.
+    let mapping = crate::modules::collections_abc::constant("Mapping");
+    if !exc::pending() && mapping != NONE {
+        let roots = heap::root_values(&[mapping, context_class]);
+        let _ = crate::modules::abc::register_from_method(&[mapping, context_class]);
+        heap::release_roots(roots);
+    }
 
     let missing_class = value::class_new_full(
         "MISSING".to_string(),
@@ -357,6 +431,8 @@ fn build_classes(generation: u64) -> ClassCache {
                     positional_parameter("traceback"),
                 ],
             ),
+            // `Token` is not subclassable in CPython.
+            subclass_guard("_contextvars_no_subclass_token"),
         ],
         vec![("MISSING".to_string(), missing)],
     );
@@ -430,6 +506,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "ContextVar" => new_var(args),
         "copy_context" => copy_context(),
         "_contextvars_var_get" => var_get(args),
+        "_contextvars_var_init" => var_init(args),
         "_contextvars_var_set" => var_set(args),
         "_contextvars_var_reset" => var_reset(args),
         "_contextvars_var_repr" => var_repr(args),
@@ -457,6 +534,18 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "_contextvars_ctx_items" => ctx_items(args),
         "_contextvars_ctx_repr" => ctx_repr(args),
         "_contextvars_missing_repr" => value::str_alloc("MISSING".to_string()),
+        "_contextvars_no_subclass_var" => exc::raise_with_message(
+            TYPE_ERROR,
+            "type 'contextvars.ContextVar' is not an acceptable base type",
+        ),
+        "_contextvars_no_subclass_context" => exc::raise_with_message(
+            TYPE_ERROR,
+            "type 'contextvars.Context' is not an acceptable base type",
+        ),
+        "_contextvars_no_subclass_token" => exc::raise_with_message(
+            TYPE_ERROR,
+            "type 'contextvars.Token' is not an acceptable base type",
+        ),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module 'contextvars' has no attribute '{function}'"),
@@ -469,6 +558,15 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     constant: Some(|name| Some(constant(name))),
+    // `contextvars.ContextVar` names the class at runtime (CPython's module
+    // attribute is the type object). Direct `ContextVar(...)` calls lower
+    // through the module spec and still reach `call("ContextVar")`, so this
+    // hook only affects value use such as `class X(ContextVar)`.
+    getattr: Some(|name| match name {
+        "ContextVar" => Some(var_class()),
+        _ => None,
+    }),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 
@@ -589,6 +687,74 @@ fn check_key(key: i64) -> Option<i64> {
     ))
 }
 
+/// Validates `ContextVar(name, default=...)` and returns the name plus the
+/// optional default. Used by both the module-level constructor and the
+/// `ContextVar.__init__` native body so `contextvars.ContextVar` can also be
+/// constructed through the class value.
+fn parse_var_args(args: &[i64]) -> Result<(i64, Option<i64>), i64> {
+    if args.len() > 2 {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "ContextVar() takes at most 2 arguments ({} given)",
+                args.len()
+            ),
+        ));
+    }
+    let Some(&name) = args.first() else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            "ContextVar() takes exactly 1 positional argument (0 given)",
+        ));
+    };
+    if value::as_str(name).is_none() {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            "context variable name must be a str",
+        ));
+    }
+    // CPython's type creation sets `__hash__ = None` on a class that defines
+    // `__eq__` without its own `__hash__`, making such a `str` subclass
+    // unhashable. The runtime's class path does not model that yet, so check
+    // the namespace here before hashing the name (CPython hashes it while
+    // validating the ContextVar).
+    if let Some(class) = value::instance_class_value(name) {
+        if value::class_own_lookup(class, "__eq__").is_some()
+            && value::class_own_lookup(class, "__hash__").is_none()
+        {
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "unhashable type: '{}'",
+                    value::class_display_name(class).unwrap_or("str")
+                ),
+            ));
+        }
+    }
+    // CPython hashes the name while validating it, so an unhashable `str`
+    // subclass (`__eq__` without `__hash__`) is rejected here with the
+    // standard "unhashable type" error.
+    let _ = crate::builtins::hash(name);
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Ok((name, args.get(1).copied()))
+}
+
+fn apply_var(var: i64, name: i64, default: Option<i64>) {
+    value::instance_setattr(var, VAR_NAME.to_string(), name);
+    match default {
+        Some(value) => {
+            value::instance_setattr(var, VAR_DEFAULT.to_string(), value);
+            value::instance_setattr(var, VAR_HAS_DEFAULT.to_string(), TRUE);
+        }
+        None => {
+            value::instance_setattr(var, VAR_DEFAULT.to_string(), NONE);
+            value::instance_setattr(var, VAR_HAS_DEFAULT.to_string(), FALSE);
+        }
+    }
+}
+
 /// `ContextVar(name, default=...)`: allocates the native variable object.
 ///
 /// A one-argument call has no default and `get()` raises `LookupError` when the
@@ -596,34 +762,105 @@ fn check_key(key: i64) -> Option<i64> {
 /// explicit `default=None` is distinguished from an omitted one by the
 /// argument count.
 fn new_var(args: &[i64]) -> i64 {
-    let name = args.first().copied().unwrap_or(NONE);
-    if value::as_str(name).is_none() {
-        return exc::raise_with_message(TYPE_ERROR, "context variable name must be a str");
-    }
-    // CPython hashes the name while validating it, so an unhashable `str`
-    // subclass (`__eq__` without `__hash__`) is rejected here with the
-    // standard "unhashable type" error.
-    let _ = crate::builtins::hash(name);
-    if exc::pending() {
-        return NONE;
-    }
+    let (name, default) = match parse_var_args(args) {
+        Ok(fields) => fields,
+        Err(raised) => return raised,
+    };
     let var = value::instance_new(var_class());
-    value::instance_setattr(var, VAR_NAME.to_string(), name);
-    if args.len() >= 2 {
-        value::instance_setattr(var, VAR_DEFAULT.to_string(), args[1]);
-        value::instance_setattr(var, VAR_HAS_DEFAULT.to_string(), TRUE);
-    } else {
-        value::instance_setattr(var, VAR_DEFAULT.to_string(), NONE);
-        value::instance_setattr(var, VAR_HAS_DEFAULT.to_string(), FALSE);
-    }
+    apply_var(var, name, default);
     var
 }
 
-/// `ContextVar.get()`: the value in the current context or the default.
+fn var_init(args: &[i64]) -> i64 {
+    let Some(&var) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "ContextVar.__init__() missing self");
+    };
+    let (name, default) = match parse_var_args(&args[1..]) {
+        Ok(fields) => fields,
+        Err(raised) => return raised,
+    };
+    apply_var(var, name, default);
+    NONE
+}
+
+extern "C" fn var_init_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self, args, kwargs]` for the variadic
+    // signature.
+    let (var, rest, keywords) = unsafe { (*argv, *argv.add(1), *argv.add(2)) };
+    let positional: Vec<i64> = value::as_list(rest)
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    if positional.len() > 2 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "ContextVar() takes at most 2 arguments ({} given)",
+                positional.len()
+            ),
+        );
+    }
+    let mut slots: [Option<i64>; 2] = [None, None];
+    for (index, &item) in positional.iter().enumerate() {
+        slots[index] = Some(item);
+    }
+    if let Some(pairs) = value::as_dict(keywords) {
+        for &(key, item) in pairs {
+            let Some(name) = value::as_str(key) else {
+                return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+            };
+            let index = match name {
+                "name" => 0,
+                "default" => 1,
+                other => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("ContextVar() got an unexpected keyword argument '{other}'"),
+                    )
+                }
+            };
+            if slots[index].is_some() {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("ContextVar() got multiple values for argument '{name}'"),
+                );
+            }
+            slots[index] = Some(item);
+        }
+    }
+    let Some(name) = slots[0] else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "ContextVar() missing required argument 'name'",
+        );
+    };
+    let mut call_args = vec![name];
+    if let Some(default) = slots[1] {
+        call_args.push(default);
+    }
+    let (name, default) = match parse_var_args(&call_args) {
+        Ok(fields) => fields,
+        Err(raised) => return raised,
+    };
+    apply_var(var, name, default);
+    NONE
+}
+
+/// `ContextVar.get([default])`: the value in the current context or the
+/// default. An explicit argument wins over the variable's own default when the
+/// variable is unset, exactly like CPython.
 fn var_get(args: &[i64]) -> i64 {
     let var = args.first().copied().unwrap_or(NONE);
     if !is_instance_of(var, "ContextVar") {
         return var_error();
+    }
+    if args.len() > 2 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "get expected at most 1 argument, got {}",
+                args.len() - 1
+            ),
+        );
     }
     let context = current_context();
     let Some(data) = context_data(context) else {
@@ -631,6 +868,9 @@ fn var_get(args: &[i64]) -> i64 {
     };
     if let Some(found) = data_lookup(data, var) {
         return found;
+    }
+    if let Some(default) = args.get(1) {
+        return *default;
     }
     if value::instance_attr(var, VAR_HAS_DEFAULT) == Some(TRUE) {
         return value::instance_attr(var, VAR_DEFAULT).unwrap_or(NONE);
@@ -733,8 +973,7 @@ fn var_reset(args: &[i64]) -> i64 {
     NONE
 }
 
-fn var_repr(args: &[i64]) -> i64 {
-    let var = args.first().copied().unwrap_or(NONE);
+fn var_repr_text(var: i64) -> String {
     let name = value::instance_attr(var, VAR_NAME).unwrap_or(NONE);
     let default = if value::instance_attr(var, VAR_HAS_DEFAULT) == Some(TRUE) {
         format!(
@@ -744,32 +983,34 @@ fn var_repr(args: &[i64]) -> i64 {
     } else {
         String::new()
     };
-    value::str_alloc(format!(
+    format!(
         "<ContextVar name={}{} at 0x{:x}>",
         value::repr(name),
         default,
         var as usize
-    ))
+    )
 }
 
+fn var_repr(args: &[i64]) -> i64 {
+    let var = args.first().copied().unwrap_or(NONE);
+    value::str_alloc(var_repr_text(var))
+}
+
+/// The token's repr embeds the variable's full repr (including a default),
+/// matching CPython's `token_repr`.
 fn token_repr_text(token: i64) -> String {
     let var = value::instance_attr(token, TOKEN_VAR).unwrap_or(NONE);
-    let var_name = value::instance_attr(var, VAR_NAME).unwrap_or(NONE);
-    if value::instance_attr(token, TOKEN_USED) == Some(TRUE) {
-        format!(
-            "<Token used var=<ContextVar name={} at 0x{:x}> at 0x{:x}>",
-            value::repr(var_name),
-            var as usize,
-            token as usize
-        )
+    let used = if value::instance_attr(token, TOKEN_USED) == Some(TRUE) {
+        "used "
     } else {
-        format!(
-            "<Token var=<ContextVar name={} at 0x{:x}> at 0x{:x}>",
-            value::repr(var_name),
-            var as usize,
-            token as usize
-        )
-    }
+        ""
+    };
+    format!(
+        "<Token {}var={} at 0x{:x}>",
+        used,
+        var_repr_text(var),
+        token as usize
+    )
 }
 
 fn token_repr(args: &[i64]) -> i64 {
@@ -836,18 +1077,29 @@ fn ctx_run(args: &[i64]) -> i64 {
         return context_error();
     }
     let Some(callable) = args.get(1).copied() else {
-        return exc::raise_with_message(TYPE_ERROR, "run() requires a callable");
+        return missing_run_callable();
     };
     ctx_run_slots(context, callable, &args[2..], &[])
 }
 
+fn missing_run_callable() -> i64 {
+    exc::raise_with_message(
+        TYPE_ERROR,
+        "Context.run() missing 1 required positional argument: 'callable'",
+    )
+}
+
 extern "C" fn ctx_run_entry(argv: *const i64) -> i64 {
-    // SAFETY: the binder passes `[self, callable, args, kwargs]`.
-    let (context, callable, rest, keywords) =
-        unsafe { (*argv, *argv.add(1), *argv.add(2), *argv.add(3)) };
+    // SAFETY: the binder passes `[self, args, kwargs]` because `run` declares
+    // a variadic positional parameter (the callable is parsed out here so the
+    // no-argument error keeps CPython's wording instead of the binder's).
+    let (context, rest, keywords) = unsafe { (*argv, *argv.add(1), *argv.add(2)) };
     let positional: Vec<i64> = value::as_list(rest)
         .map(|items| items.to_vec())
         .unwrap_or_default();
+    let Some((&callable, forwarded)) = positional.split_first() else {
+        return missing_run_callable();
+    };
     let pairs: Vec<(String, i64)> = value::as_dict(keywords)
         .map(|pairs| {
             pairs
@@ -863,10 +1115,10 @@ extern "C" fn ctx_run_entry(argv: *const i64) -> i64 {
     let mut owned = Vec::with_capacity(positional.len() + pairs.len() + 2);
     owned.push(rest);
     owned.push(keywords);
-    owned.extend_from_slice(&positional);
+    owned.extend_from_slice(forwarded);
     owned.extend(pairs.iter().map(|(_, item)| *item));
     let roots = heap::root_values(&owned);
-    let result = ctx_run_slots(context, callable, &positional, &pairs);
+    let result = ctx_run_slots(context, callable, forwarded, &pairs);
     heap::release_roots(roots);
     result
 }
@@ -918,6 +1170,43 @@ fn ctx_run_slots(context: i64, callable: i64, args: &[i64], keywords: &[(String,
 fn snapshot_pairs(context: i64) -> Option<Vec<(i64, i64)>> {
     let data = context_data(context)?;
     Some(value::as_dict(data)?.to_vec())
+}
+
+/// Binds `context.run(target)` for `threading.Thread(context=...)`.
+///
+/// CPython's `Thread` stores the requested `contextvars.Context` and runs the
+/// whole thread body inside `self._context.run(self.run)`. Hydro's native
+/// `Thread` takes its target at construction, so this returns
+/// `functools.partial(context.run, target)`: the thread's positional arguments
+/// are appended after the bound target and `Context.run` therefore forwards
+/// them exactly as CPython does. Resolving `run` through `getattr` keeps a
+/// user-provided Context override working.
+///
+/// A non-`Context` value raises `TypeError` and returns `None`.
+pub(crate) fn bind_thread_context(context: i64, target: i64) -> i64 {
+    if !is_instance_of(context, "Context") {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "Thread() argument 'context' must be a Context or None, not {}",
+                value::type_name(context)
+            ),
+        );
+    }
+    let roots = heap::root_values(&[context, target]);
+    let run = crate::core::methods::getattr(context, b"run".as_ptr(), 3);
+    let result = if exc::pending() {
+        NONE
+    } else {
+        // The bound `run` value is only reachable from this Rust frame until
+        // the partial takes ownership of it.
+        let run_roots = heap::root_values(&[run]);
+        let bound = value::partial_new(run, vec![target]);
+        heap::release_roots(run_roots);
+        bound
+    };
+    heap::release_roots(roots);
+    result
 }
 
 /// `copy_context()`: a new context holding the current bindings.

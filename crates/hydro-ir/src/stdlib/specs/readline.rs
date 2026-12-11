@@ -35,5 +35,13 @@ pub static READLINE: ModuleSpec = ModuleSpec {
         // here; the call succeeds and redraws nothing.
         f("redisplay", 0, 1, Type::None),
     ],
-    constants: &[c("backend", Type::Str)],
+    constants: &[
+        c("backend", Type::Str),
+        // `_READLINE_VERSION`/`_READLINE_RUNTIME_VERSION`: the linked
+        // library's numeric version, and `_READLINE_LIBRARY_VERSION`: its
+        // banner string. CPython's official test branches on these.
+        c("_READLINE_VERSION", Type::Int),
+        c("_READLINE_RUNTIME_VERSION", Type::Int),
+        c("_READLINE_LIBRARY_VERSION", Type::Str),
+    ],
 };

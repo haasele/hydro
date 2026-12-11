@@ -2096,15 +2096,26 @@ fn read_source(readline: i64, encoding: Option<&str>) -> Result<(String, bool), 
     Ok((source, implicit_newline))
 }
 
-fn token_value(token: &Token) -> i64 {
+fn token_value(token: &Token, line: i64) -> i64 {
     let int = |n: i64| value::encode_int(n).unwrap_or(NONE);
-    value::tuple_new(vec![
-        int(token.kind),
-        value::str_alloc(token.text.clone()),
-        value::tuple_new(vec![int(token.start.0), int(token.start.1)]),
-        value::tuple_new(vec![int(token.end.0), int(token.end.1)]),
-        value::str_alloc(token.line.clone()),
-    ])
+    // `line` is supplied by the caller, which shares one string per physical
+    // source line instead of allocating a copy for every token. Root it before
+    // allocating the token text, then every other component while the tuple is
+    // built: an allocation can trigger a collection that would otherwise
+    // reclaim an earlier component that only lives in a local.
+    let roots = heap::root_values(&[line]);
+    let text = value::str_alloc(token.text.clone());
+    let text_roots = heap::root_values(&[text]);
+    let start = value::tuple_new(vec![int(token.start.0), int(token.start.1)]);
+    let start_roots = heap::root_values(&[start]);
+    let end = value::tuple_new(vec![int(token.end.0), int(token.end.1)]);
+    let end_roots = heap::root_values(&[end]);
+    let result = value::tuple_new(vec![int(token.kind), text, start, end, line]);
+    heap::release_roots(end_roots);
+    heap::release_roots(start_roots);
+    heap::release_roots(text_roots);
+    heap::release_roots(roots);
+    result
 }
 
 /// Runs the tokenizer over the whole source, keeping the tokens produced
@@ -2127,21 +2138,27 @@ fn run_lexer(source: &str, extra: bool, implicit_newline: bool) -> (Vec<Token>, 
 
 fn error_value(error: &LexError) -> i64 {
     let int = |n: i64| value::encode_int(n).unwrap_or(NONE);
+    // The text string is rooted while the exception object (which stores it)
+    // is allocated.
+    let text = value::str_alloc(error.text.clone());
+    let text_roots = heap::root_values(&[text]);
     let mut keywords = vec![
         ("lineno".to_string(), int(error.lineno)),
         ("offset".to_string(), int(error.offset)),
-        ("text".to_string(), value::str_alloc(error.text.clone())),
+        ("text".to_string(), text),
     ];
     if let (Some(end_lineno), Some(end_offset)) = (error.end_lineno, error.end_offset) {
         keywords.push(("end_lineno".to_string(), int(end_lineno)));
         keywords.push(("end_offset".to_string(), int(end_offset)));
     }
-    exc::exception_value_with_keywords(
+    let result = exc::exception_value_with_keywords(
         error.tag,
         &error.message,
         vec![error.message.clone()],
         keywords,
-    )
+    );
+    heap::release_roots(text_roots);
+    result
 }
 
 fn store_tokens(
@@ -2151,9 +2168,29 @@ fn store_tokens(
     tokens: &[Token],
     error: Option<&LexError>,
 ) {
-    let items: Vec<i64> = tokens.iter().map(token_value).collect();
-    let list = value::list_new(items);
+    // Build the token list incrementally with the list rooted: collecting the
+    // tuples into an unrooted `Vec` first lets a collection triggered by a
+    // later `token_value` reclaim the earlier tuples. Source lines are shared
+    // between the tokens on the same row instead of allocating (and copying)
+    // the full line for every token.
+    let list = value::list_new(Vec::new());
     let roots = heap::root_values(&[list]);
+    let mut last_row = i64::MIN;
+    let mut last_line = NONE;
+    for token in tokens {
+        let line = if token.start.0 == last_row {
+            last_line
+        } else {
+            let computed = value::str_alloc(token.line.clone());
+            last_row = token.start.0;
+            last_line = computed;
+            computed
+        };
+        let item = token_value(token, line);
+        let item_roots = heap::root_values(&[item]);
+        container::list_append(list, item);
+        heap::release_roots(item_roots);
+    }
     let error_object = match error {
         Some(error) => error_value(error),
         None => NONE,

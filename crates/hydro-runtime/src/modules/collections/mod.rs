@@ -16,7 +16,7 @@ use crate::core::ops;
 use crate::exc::{self, ATTRIBUTE_ERROR, INDEX_ERROR, KEY_ERROR, TYPE_ERROR, VALUE_ERROR};
 use crate::heap;
 use crate::value::{self, FunctionBody, ParamMeta, FALSE, NONE};
-use hydro_ir::{MethodKind, ParamKind};
+use hydro_ir::{stdlib, MethodKind, ParamKind};
 
 use super::ModuleDef;
 use super::*;
@@ -193,6 +193,9 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     }
     if let Some(method) = function.strip_prefix("UserString.") {
         return userstring_method(method, args);
+    }
+    if let Some(op) = function.strip_prefix("deque.").and_then(deque_op) {
+        return deque_call(op, args);
     }
     if let Some(method) = function.strip_prefix("Counter.") {
         return counter_method(method, args);
@@ -1119,6 +1122,47 @@ fn userlist_receiver(method: &str, args: &[i64]) -> Result<i64, i64> {
     Ok(obj)
 }
 
+/// CPython's `UserList.__cast`: a `UserList` operand is replaced by its
+/// backing list, any other operand compares as itself, so a plain list on
+/// either side takes part in the comparison too. `None` means the operand is
+/// a `UserList` whose `__init__` never ran.
+fn userlist_compare_operand(other: i64) -> Option<i64> {
+    if userlist_instance(other) {
+        userlist_data(other)
+    } else {
+        Some(other)
+    }
+}
+
+/// `UserList.__lt__`/`__le__`/`__gt__`/`__ge__`.
+///
+/// CPython's `UserList` compares lexicographically through its backing list
+/// (`self.data < self.__cast(other)`), which is also what makes two wrappers
+/// whose data contain each other raise `RecursionError` (the runtime's
+/// sequence-ordering guard) instead of descending forever.
+fn userlist_order(args: &[i64], op: u32) -> i64 {
+    let name = match op {
+        ops::OP_LT => "__lt__",
+        ops::OP_LE => "__le__",
+        ops::OP_GT => "__gt__",
+        _ => "__ge__",
+    };
+    let obj = match userlist_receiver(name, args) {
+        Ok(obj) => obj,
+        Err(error) => return error,
+    };
+    let Some(data) = userlist_data(obj) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let Some(&other) = args.get(1) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    match userlist_compare_operand(other) {
+        Some(other) => ops::binop(op, data, other),
+        None => value::NOT_IMPLEMENTED,
+    }
+}
+
 /// `UserList.__repr__`: the backing list's rendering.
 extern "C" fn userlist_repr_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes one slot (`self`).
@@ -1234,17 +1278,22 @@ fn userlist_method(name: &str, args: &[i64]) -> i64 {
             let Some(&other) = args.get(1) else {
                 return value::NOT_IMPLEMENTED;
             };
-            let other_data = if userlist_instance(other) {
-                match userlist_data(other) {
-                    Some(other_data) => other_data,
-                    None => return value::NOT_IMPLEMENTED,
-                }
-            } else if value::as_list(other).is_some() {
-                other
-            } else {
-                return value::NOT_IMPLEMENTED;
+            // CPython's `UserList.__eq__` is `self.data == self.__cast(other)`,
+            // so the comparison (and any reflected `__eq__` of a non-list
+            // operand) runs against the backing list.
+            match userlist_compare_operand(other) {
+                Some(other) => ops::binop(ops::OP_EQ, data, other),
+                None => value::NOT_IMPLEMENTED,
+            }
+        }
+        "__lt__" | "__le__" | "__gt__" | "__ge__" => {
+            let op = match name {
+                "__lt__" => ops::OP_LT,
+                "__le__" => ops::OP_LE,
+                "__gt__" => ops::OP_GT,
+                _ => ops::OP_GE,
             };
-            value::bool_value(container::equals(data, other_data))
+            userlist_order(args, op)
         }
         "__ne__" => {
             let Some(&other) = args.get(1) else {
@@ -1261,28 +1310,6 @@ fn userlist_method(name: &str, args: &[i64]) -> i64 {
                 return value::NOT_IMPLEMENTED;
             };
             value::bool_value(!container::equals(data, right))
-        }
-        "__lt__" | "__le__" | "__gt__" | "__ge__" => {
-            let Some(&other) = args.get(1) else {
-                return value::NOT_IMPLEMENTED;
-            };
-            let right = if userlist_instance(other) {
-                match userlist_data(other) {
-                    Some(other_data) => other_data,
-                    None => return value::NOT_IMPLEMENTED,
-                }
-            } else if value::as_list(other).is_some() {
-                other
-            } else {
-                return value::NOT_IMPLEMENTED;
-            };
-            let op = match name {
-                "__lt__" => ops::OP_LT,
-                "__le__" => ops::OP_LE,
-                "__gt__" => ops::OP_GT,
-                _ => ops::OP_GE,
-            };
-            ops::binop(op, data, right)
         }
         "__add__" | "__radd__" => {
             let Some(&other) = args.get(1) else {
@@ -1684,6 +1711,29 @@ fn userstring_init(args: &[i64]) -> i64 {
     NONE
 }
 
+/// `UserString.__hash__(self)`: CPython hashes the backing `str`.
+extern "C" fn userstring_hash_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes the signature's single slot.
+    let args = unsafe { std::slice::from_raw_parts(argv, 1) };
+    userstring_hash(args)
+}
+
+fn userstring_hash(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return type_error("UserString.__hash__() missing required argument 'self'");
+    };
+    if !userstring_instance(instance) {
+        return type_error(&format!(
+            "descriptor '__hash__' for 'UserString' objects doesn't apply to a '{}' object",
+            value::type_name(instance)
+        ));
+    }
+    match value::instance_attr(instance, USERSTRING_DATA_ATTR) {
+        Some(data) => crate::core::builtins::hash(data),
+        None => type_error("UserString instance has no data"),
+    }
+}
+
 /// String methods `UserString` re-exports on its backing `str`. Methods that
 /// answer a `str` are wrapped in the same class, exactly like CPython.
 const USERSTRING_DELEGATED: &[&str] = &[
@@ -1753,6 +1803,7 @@ fn userstring_method(name: &str, args: &[i64]) -> i64 {
     let text = userstring_text(obj).unwrap_or_default();
     match name {
         "__str__" => value::str_alloc(text),
+        "__hash__" => userstring_hash(args),
         "__repr__" => {
             let data = value::instance_attr(obj, USERSTRING_DATA_ATTR).unwrap_or(NONE);
             value::str_alloc(value::repr(data))
@@ -1888,6 +1939,21 @@ pub(crate) fn userstring_class() -> i64 {
     );
     value::function_set_full_entry(init, userstring_init_entry as *const () as usize);
     methods.push(("__init__".to_string(), init, MethodKind::Normal));
+    // `__hash__` is defined explicitly: without it, defining `__eq__` would
+    // install the implicit `__hash__ = None` and make every `UserString`
+    // unhashable. The signature/trampoline pair sends `hash(x)` through the
+    // method binder instead of the module dispatcher.
+    let hash = value::native_function_new("collections", "UserString.__hash__", 1);
+    value::function_set_signature(
+        hash,
+        vec![ParamMeta {
+            name: "self".to_string(),
+            kind: ParamKind::Positional,
+            default: None,
+        }],
+    );
+    value::function_set_full_entry(hash, userstring_hash_entry as *const () as usize);
+    methods.push(("__hash__".to_string(), hash, MethodKind::Normal));
     for (name, arity) in [
         ("__str__", 1),
         ("__repr__", 1),
@@ -4242,15 +4308,31 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
             default: (index >= default_start).then(|| default_values[index - default_start]),
         });
     }
-    let init = keep(
+    // CPython's generated `__new__(_cls, fields...)` allocates the tuple
+    // payload from the field values (and their defaults) and stores the field
+    // attributes. Namedtuples define no `__init__`: a subclass that overrides
+    // `__new__` (like `doctest.TestResults`) reaches this through
+    // `super().__new__(cls, ...)` and keeps its own keyword-only parameters.
+    let new = keep(
         live,
-        value::native_function_new("collections", "_namedtuple_init", usize::MAX),
+        value::function_new_with_flags(
+            0,
+            usize::MAX,
+            "namedtuple.__new__".to_string(),
+            0,
+        ),
     );
-    value::function_set_signature(init, signature);
-    value::function_set_full_entry(init, namedtuple_init as *const () as usize);
+    let mut new_signature = signature;
+    if let Some(class_parameter) = new_signature.first_mut() {
+        // CPython names the generated `__new__` receiver `_cls` so a field
+        // named `cls` cannot collide with it.
+        class_parameter.name = "_cls".to_string();
+    }
+    value::function_set_signature(new, new_signature);
+    value::function_set_full_entry(new, namedtuple_new as *const () as usize);
 
     let mut methods: Vec<(String, i64, MethodKind)> = vec![
-        ("__init__".to_string(), init, MethodKind::Normal),
+        ("__new__".to_string(), new, MethodKind::Staticmethod),
         (
             "__iter__".to_string(),
             keep(live, native_method(namedtuple_iter, 1, "__iter__")),
@@ -4346,21 +4428,30 @@ fn string_list(items: &[i64]) -> Result<Vec<String>, i64> {
     Ok(names)
 }
 
-/// `namedtuple.__init__`: stores each bound positional slot as a field
-/// attribute. The binder has already filled defaults, so every slot exists.
-extern "C" fn namedtuple_init(argv: *const i64) -> i64 {
-    // SAFETY: the class-call binder passes one slot per declared parameter.
-    let instance = unsafe { *argv };
-    let Some(state) = value::as_instance(instance) else {
-        return NONE;
-    };
-    let class = state.class;
-    for (index, name) in field_names(class).into_iter().enumerate() {
-        // SAFETY: the signature declares `self` plus one slot per field.
-        let field = unsafe { *argv.add(index + 1) };
+/// `namedtuple.__new__(cls, fields...)`: allocates an instance of `cls` whose
+/// tuple payload holds the bound field values (defaults already filled by the
+/// binder). This is CPython's generated `_tuple_new` wrapper; subclass calls
+/// such as `super().__new__(cls, a, b)` reach it through the class MRO.
+extern "C" fn namedtuple_new(argv: *const i64) -> i64 {
+    // SAFETY: the signature declares `cls` plus one slot per field, so the
+    // class-call binder supplies exactly that many values.
+    let class = unsafe { *argv };
+    if value::as_class(class).is_none() {
+        return type_error("namedtuple.__new__() requires a type as its first argument");
+    }
+    let names = field_names(class);
+    let values = unsafe { std::slice::from_raw_parts(argv.add(1), names.len()) };
+    let payload = value::tuple_new(values.to_vec());
+    let roots = heap::root_values(std::slice::from_ref(&payload));
+    let instance = value::instance_new(class);
+    value::instance_set_container_payload(instance, payload);
+    let instance_roots = heap::root_values(std::slice::from_ref(&instance));
+    for (name, &field) in names.into_iter().zip(values.iter()) {
         value::instance_setattr(instance, name, field);
     }
-    NONE
+    heap::release_roots(instance_roots);
+    heap::release_roots(roots);
+    instance
 }
 
 /// `x.__iter__()`: iterates the field values in declaration order.
@@ -4378,10 +4469,21 @@ extern "C" fn namedtuple_len(argv: *const i64) -> i64 {
 }
 
 /// `x[index]`: positional field access with Python's negative indices.
+///
+/// CPython's namedtuple is a real tuple subclass, so a slice returns a plain
+/// tuple of the selected fields; materialise the fields into a tuple and reuse
+/// the core slice/subscript logic.
 extern "C" fn namedtuple_getitem(argv: *const i64) -> i64 {
     // SAFETY: the method ABI passes the receiver and the index.
     let instance = unsafe { *argv };
     let index = unsafe { *argv.add(1) };
+    if let Some((start, stop, step)) = slice_value_bounds(index) {
+        let tuple = value::tuple_new(field_values(instance));
+        let roots = heap::root_values(&[tuple]);
+        let sliced = container::slice(tuple, start, stop, step);
+        heap::release_roots(roots);
+        return sliced;
+    }
     let values = field_values(instance);
     let Some(raw) = value::as_integer(index) else {
         return type_error(&format!(
@@ -4523,6 +4625,10 @@ extern "C" fn namedtuple_replace(argv: *const i64) -> i64 {
 const DEQUE_DATA_ATTR: &str = "\u{0}deque_items";
 /// Public, read-only `maxlen` slot (CPython keeps it in the C struct).
 const DEQUE_MAXLEN_ATTR: &str = "maxlen";
+/// Hidden monotonic mutation counter, the analogue of CPython's
+/// `deque->state`. Every mutation that version counts bumps it, so live
+/// iterators detect mutations even when the length returns to its old value.
+const DEQUE_VERSION_ATTR: &str = "\u{0}deque_version";
 
 fn deque_instance(obj: i64) -> bool {
     value::instance_class_value(obj)
@@ -4544,6 +4650,32 @@ fn deque_len(obj: i64) -> usize {
     deque_data(obj)
         .and_then(value::as_list)
         .map_or(0, |items| items.len())
+}
+
+/// Mutation version of a deque, read by the tracked deque iterators in
+/// `core::iter`. A missing counter reads as zero, matching a fresh deque.
+pub(crate) fn deque_iter_version(obj: i64) -> usize {
+    value::instance_attr(obj, DEQUE_VERSION_ATTR)
+        .and_then(value::as_integer)
+        .and_then(|version| usize::try_from(version).ok())
+        .unwrap_or(0)
+}
+
+/// Backing list of a deque, read by the tracked deque iterators.
+pub(crate) fn deque_iter_data(obj: i64) -> Option<i64> {
+    deque_data(obj)
+}
+
+/// Bumps the deque's mutation version. Called at exactly the points CPython's
+/// `deque->state` increments, so a live iterator raises `RuntimeError` on any
+/// mutation it would have detected.
+fn deque_bump(obj: i64) {
+    let version = deque_iter_version(obj).wrapping_add(1);
+    value::instance_setattr(
+        obj,
+        DEQUE_VERSION_ATTR.to_string(),
+        ops::int_result(version as i64),
+    );
 }
 
 fn deque_maxlen(obj: i64) -> i64 {
@@ -4635,6 +4767,8 @@ fn deque_push_right(obj: i64, item: i64) -> i64 {
     };
     let limit = deque_limit(obj);
     if limit == Some(0) {
+        // CPython still advances its state through the trimming pop.
+        deque_bump(obj);
         return NONE;
     }
     if let Some(mut items) = value::list_items_mut(data) {
@@ -4647,6 +4781,7 @@ fn deque_push_right(obj: i64, item: i64) -> i64 {
             }
         }
     }
+    deque_bump(obj);
     NONE
 }
 
@@ -4656,6 +4791,7 @@ fn deque_push_left(obj: i64, item: i64) -> i64 {
     };
     let limit = deque_limit(obj);
     if limit == Some(0) {
+        deque_bump(obj);
         return NONE;
     }
     if let Some(mut items) = value::list_items_mut(data) {
@@ -4667,6 +4803,7 @@ fn deque_push_left(obj: i64, item: i64) -> i64 {
             }
         }
     }
+    deque_bump(obj);
     NONE
 }
 
@@ -4824,6 +4961,10 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if deque_ensure_data(obj).is_none() {
                 return type_error("deque.__init__() called on a non-deque instance");
             }
+            // CPython clears a non-empty deque and extends once per item.
+            if deque_len(obj) > 0 || !items.is_empty() {
+                deque_bump(obj);
+            }
             deque_store(obj, items);
             let maxlen = match limit {
                 Some(limit) => ops::int_result(limit as i64),
@@ -4856,14 +4997,15 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
         }
         DequeOp::Len => ops::int_result(deque_len(obj) as i64),
         DequeOp::Iter => match deque_ensure_data(obj) {
-            Some(data) => iter::iter_new(data),
+            // The tracked iterator holds the deque itself so it can compare
+            // the mutation version before every step.
+            Some(_) => iter::iter_new_deque(obj, false),
             None => type_error("deque instance has no storage"),
         },
-        DequeOp::Reversed => {
-            let mut items = deque_items(obj);
-            items.reverse();
-            iter::iter_new(value::list_new(items))
-        }
+        DequeOp::Reversed => match deque_ensure_data(obj) {
+            Some(_) => iter::iter_new_deque(obj, true),
+            None => type_error("deque instance has no storage"),
+        },
         DequeOp::Contains => {
             let Some(&needle) = args.get(1) else {
                 return FALSE;
@@ -4955,6 +5097,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if let Some(mut items) = value::list_items_mut(data) {
                 items.remove(position);
             }
+            deque_bump(obj);
             NONE
         }
         DequeOp::Eq | DequeOp::Ne => {
@@ -5004,8 +5147,12 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                 Ok(mut incoming) => {
                     let limit = deque_limit(obj);
                     let mut items = deque_items(obj);
+                    let added = !incoming.is_empty();
                     items.append(&mut incoming);
                     deque_trim(&mut items, limit);
+                    if added {
+                        deque_bump(obj);
+                    }
                     deque_store(obj, items);
                     obj
                 }
@@ -5031,6 +5178,11 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let limit = deque_limit(obj);
             deque_trim(&mut repeated, limit);
             if matches!(op, DequeOp::IMul) {
+                // CPython returns early for an empty deque or a factor of one;
+                // every other in-place repeat (including zero) bumps state.
+                if !items.is_empty() && count != 1 {
+                    deque_bump(obj);
+                }
                 deque_store(obj, repeated);
                 return obj;
             }
@@ -5063,6 +5215,9 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                     let Some(data) = deque_ensure_data(obj) else {
                         return type_error("deque instance has no storage");
                     };
+                    if !incoming.is_empty() {
+                        deque_bump(obj);
+                    }
                     if let Some(mut items) = value::list_items_mut(data) {
                         for item in incoming {
                             items.push(item);
@@ -5089,6 +5244,9 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                     let Some(data) = deque_ensure_data(obj) else {
                         return type_error("deque instance has no storage");
                     };
+                    if !incoming.is_empty() {
+                        deque_bump(obj);
+                    }
                     if let Some(mut items) = value::list_items_mut(data) {
                         for item in incoming {
                             items.insert(0, item);
@@ -5116,6 +5274,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if let Some(mut items) = value::list_items_mut(data) {
                 popped = items.remove(0);
             }
+            deque_bump(obj);
             popped
         }
         DequeOp::Pop => {
@@ -5145,12 +5304,17 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             if let Some(mut items) = value::list_items_mut(data) {
                 popped = items.remove(position);
             }
+            deque_bump(obj);
             popped
         }
         DequeOp::Clear => {
             if let Some(data) = deque_ensure_data(obj) {
-                if let Some(mut items) = value::list_items_mut(data) {
-                    items.clear();
+                // CPython's clear returns early on an already empty deque.
+                if deque_len(obj) > 0 {
+                    deque_bump(obj);
+                    if let Some(mut items) = value::list_items_mut(data) {
+                        items.clear();
+                    }
                 }
             }
             NONE
@@ -5236,6 +5400,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             } else {
                 usize::try_from(raw).unwrap_or(length).min(length)
             };
+            deque_bump(obj);
             if let Some(mut items) = value::list_items_mut(data) {
                 items.insert(position, item);
                 heap::write_barrier_edge(data, item);
@@ -5266,6 +5431,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             }
             match found {
                 Some(position) => {
+                    deque_bump(obj);
                     if let Some(mut items) = value::list_items_mut(data) {
                         items.remove(position);
                     }
@@ -5292,6 +5458,11 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let length = deque_items(obj).len();
             if length == 0 {
                 return NONE;
+            }
+            // CPython's `_deque_rotate` advances state for any deque with
+            // more than one element, even when the normalized shift is zero.
+            if length > 1 {
+                deque_bump(obj);
             }
             let length_i = match i64::try_from(length) {
                 Ok(length) => length,
@@ -5381,6 +5552,66 @@ deque_entry!(deque_remove_entry, DequeOp::Remove, 2);
 deque_entry!(deque_rotate_entry, DequeOp::Rotate, 2);
 deque_entry!(deque_reverse_entry, DequeOp::Reverse, 1);
 deque_entry!(deque_setattr_entry, DequeOp::SetAttr, 3);
+
+/// Declares the `deque` module-level surface: the native bodies live in this
+/// file, so the central spec table has no entries for them. Core slots (`in`,
+/// `len`, comparison operators) call the native function value through the
+/// module dispatcher instead of the method binder, so every body needs a
+/// supplemental spec plus a name-to-operation mapping. The list also feeds
+/// [`function_spec`].
+macro_rules! deque_surface {
+    ($(($name:literal, $op:ident, $min:literal, $max:literal)),* $(,)?) => {
+        static DEQUE_SPECS: &[stdlib::FunctionSpec] = &[
+            $(native_member(concat!("deque.", $name), $min, $max)),*
+        ];
+
+        fn deque_op(method: &str) -> Option<DequeOp> {
+            Some(match method {
+                $($name => DequeOp::$op,)*
+                _ => return None,
+            })
+        }
+    };
+}
+
+deque_surface![
+    ("__init__", Init, 1, 3),
+    ("__repr__", Repr, 1, 1),
+    ("__len__", Len, 1, 1),
+    ("__iter__", Iter, 1, 1),
+    ("__reversed__", Reversed, 1, 1),
+    ("__contains__", Contains, 2, 2),
+    ("__getitem__", GetItem, 2, 2),
+    ("__setitem__", SetItem, 3, 3),
+    ("__delitem__", DelItem, 2, 2),
+    ("__eq__", Eq, 2, 2),
+    ("__ne__", Ne, 2, 2),
+    ("__lt__", Lt, 2, 2),
+    ("__le__", Le, 2, 2),
+    ("__gt__", Gt, 2, 2),
+    ("__ge__", Ge, 2, 2),
+    ("__add__", Add, 2, 2),
+    ("__iadd__", IAdd, 2, 2),
+    ("__mul__", Mul, 2, 2),
+    ("__rmul__", RMul, 2, 2),
+    ("__imul__", IMul, 2, 2),
+    ("__copy__", Copy, 1, 1),
+    ("__setattr__", SetAttr, 3, 3),
+    ("append", Append, 2, 2),
+    ("appendleft", AppendLeft, 2, 2),
+    ("extend", Extend, 2, 2),
+    ("extendleft", ExtendLeft, 2, 2),
+    ("popleft", PopLeft, 1, 1),
+    ("pop", Pop, 1, 2),
+    ("clear", Clear, 1, 1),
+    ("count", Count, 2, 2),
+    ("index", Index, 2, 4),
+    ("insert", Insert, 3, 3),
+    ("remove", Remove, 2, 2),
+    ("rotate", Rotate, 1, 2),
+    ("reverse", Reverse, 1, 1),
+    ("copy", Copy, 1, 1),
+];
 
 fn deque_native_name(name: &str) -> &'static str {
     match name {
@@ -6513,6 +6744,37 @@ fn collections_repr_call(function: &str, args: &[i64]) -> Option<i64> {
 
 mod specs;
 
+/// `UserString.__hash__` shares the supplemental table even though it is the
+/// only member outside `deque`; the central spec table has no entry for it.
+static USERSTRING_HASH_SPEC: stdlib::FunctionSpec = native_member("UserString.__hash__", 1, 1);
+
+/// `UserList`'s ordering methods.
+///
+/// Like the comparison operators on `deque`, the operator machinery calls the
+/// class's native function value through the module dispatcher instead of the
+/// class binder, so each body needs an arity entry the central spec table does
+/// not carry.
+static USERLIST_ORDER_SPECS: &[stdlib::FunctionSpec] = &[
+    native_member("UserList.__lt__", 2, 2),
+    native_member("UserList.__le__", 2, 2),
+    native_member("UserList.__gt__", 2, 2),
+    native_member("UserList.__ge__", 2, 2),
+];
+
+/// `ModuleDef.function_spec` for `collections`: native bodies implemented in
+/// this file (`deque`'s whole surface, `UserString.__hash__` and `UserList`'s
+/// ordering methods) first, then the supplemental table in `specs`.
+fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {
+    if name == USERSTRING_HASH_SPEC.name {
+        return Some(&USERSTRING_HASH_SPEC);
+    }
+    USERLIST_ORDER_SPECS
+        .iter()
+        .chain(DEQUE_SPECS)
+        .find(|spec| spec.name == name)
+        .or_else(|| specs::function_spec(name))
+}
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
@@ -6520,7 +6782,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw: Some(call_kw),
     constant_module: Some(constant_module),
     getattr_module: Some(getattr_module),
-    function_spec: Some(specs::function_spec),
+    function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 
@@ -6564,6 +6826,8 @@ fn getattr_module(_module: &str, name: &str) -> Option<i64> {
         "UserDict" => userdict_class(),
         "UserList" => userlist_class(),
         "UserString" => userstring_class(),
+        // CPython's deque is a real class with native methods; the placeholder
+        // only existed while element storage was missing.
         "deque" => deque_class(),
         "ChainMap" => chainmap_class(),
         "_count_elements" => count_elements_function(),

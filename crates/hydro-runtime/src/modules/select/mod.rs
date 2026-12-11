@@ -46,6 +46,16 @@ fn encode_int(n: i64) -> i64 {
 }
 
 fn os_error(message: &str) -> i64 {
+    // Recognize the `[Errno N] detail` spelling the poller formats so the
+    // exception carries CPython's `(errno, strerror)` args and `.errno`
+    // member instead of a single message string.
+    if let Some(rest) = message.strip_prefix("[Errno ") {
+        if let Some((number, detail)) = rest.split_once("] ") {
+            if let Ok(code) = number.parse::<i64>() {
+                return exc::raise_os_error_with_members(message, code, detail, None);
+            }
+        }
+    }
     exc::raise_with_message(OS_ERROR, message)
 }
 
@@ -663,7 +673,7 @@ fn poll_poll(args: &[i64]) -> i64 {
 
 /// `poll.__init__`: a poll object is only created by `select.poll()`.
 fn poll_init(_args: &[i64]) -> i64 {
-    type_error("cannot create 'poll' instances")
+    type_error("cannot create 'select.poll' instances")
 }
 
 fn poll_close(args: &[i64]) -> i64 {

@@ -361,8 +361,12 @@ fn install_action(signal: i32, handler: Handler) -> Result<(), i32> {
     // SAFETY: `action.sa_mask` is a zeroed `sigset_t` owned by this frame and
     // `sigemptyset` only initialises it.
     unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    // CPython installs Python handlers without `SA_RESTART` (see
+    // `PyOS_setsig`), so a blocking syscall returns `EINTR` and the runtime can
+    // run the Python handler before retrying. `SA_ONSTACK` mirrors CPython and
+    // keeps tiny host thread stacks working.
     action.sa_flags = match handler {
-        Handler::Callable(_) => libc::SA_RESTART,
+        Handler::Callable(_) => libc::SA_ONSTACK,
         Handler::Default | Handler::Ignore => 0,
     };
     action.sa_sigaction = match handler {

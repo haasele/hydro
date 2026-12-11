@@ -11,6 +11,9 @@ pub static UNITTEST_UTIL: ModuleSpec = ModuleSpec {
         f("sorted_list_difference", 2, 2, Type::Tuple),
         f("unorderable_list_difference", 2, 2, Type::Tuple),
         f("three_way_cmp", 2, 2, Type::Int),
+        // The `assertCountEqual` helpers `unittest.case` imports by name.
+        f("_count_diff_all_purpose", 2, 2, Type::List),
+        f("_count_diff_hashable", 2, 2, Type::List),
         f("_common_shorten_repr", 0, usize::MAX, Type::Tuple),
     ],
     // The two test-like container classes are real class values.

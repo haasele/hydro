@@ -80,6 +80,19 @@ fn message() -> String {
     value::to_string(exc::pending_value())
 }
 
+/// Drains an iterator produced by `finditer` into a `Vec`, matching the
+/// element sequence CPython's lazy iterator yields.
+fn collect_iter(iter: i64) -> Vec<i64> {
+    let mut items = Vec::new();
+    let mut out = NONE;
+    while crate::core::iter::iter_next(iter, &mut out) == 1 {
+        items.push(out);
+        out = NONE;
+    }
+    assert!(!exc::pending(), "finditer iterator raised");
+    items
+}
+
 #[test]
 fn str_patterns_keep_str_semantics() {
     exc::init();
@@ -190,7 +203,7 @@ fn bytes_finditer_and_groups() {
     exc::init();
     let matches = call("finditer", &[bytes_value(b"a."), bytes_value(b"abac")]);
     assert!(!exc::pending());
-    let items = value::as_list(matches).unwrap();
+    let items = collect_iter(matches);
     assert_eq!(items.len(), 2);
     assert_eq!(as_bytes(match_method(items[0], "group", &[])), b"ab");
     assert_eq!(as_bytes(match_method(items[1], "group", &[])), b"ac");
@@ -700,7 +713,7 @@ fn finditer_matches_keep_capture_names() {
         "finditer",
         &[text(r"(?P<key>\w+)=(?P<value>\d+)"), text("a=1 b=2")],
     );
-    let items = value::as_list(items).unwrap().to_vec();
+    let items = collect_iter(items);
     assert_eq!(items.len(), 2);
     assert_eq!(
         value::as_str(match_method(items[1], "group", &[text("key")])),
@@ -816,7 +829,7 @@ fn backreferences_expand_urllib_basic_auth_pattern() {
             "{header}"
         );
         let items = call("finditer", &[text(pattern), text(header)]);
-        let items = value::as_list(items).expect("finditer list");
+        let items = collect_iter(items);
         assert_eq!(items.len(), 1, "{header}");
     }
     exc::init();

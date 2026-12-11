@@ -135,7 +135,7 @@ fn server_config() -> Arc<rustls::ServerConfig> {
             .collect::<Result<Vec<_>, _>>()
             .expect("fixture certificate must parse");
     let key = PrivateKeyDer::from_pem_slice(KEY_PEM.as_bytes()).expect("fixture key must parse");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("default protocol versions")
