@@ -614,6 +614,56 @@ fn io_open_keyword_binding_places_encoding_after_buffering() {
     assert!(message().contains("binary mode doesn't take an encoding argument"));
 }
 
+
+#[test]
+fn textio_writelines_consumes_user_iterables() {
+    let _heap_guard = crate::heap::heap_reset_test_guard();
+    exc::init();
+
+    // `Whatever.__iter__` returns another iterator object, CPython's
+    // `test_iter` writelines shape; the runner materialises any iterable.
+    extern "C" fn lines_iter(argv: *const i64) -> i64 {
+        // SAFETY: a `MethodKind::Normal` method receives the receiver first.
+        let receiver = unsafe { *argv };
+        let lines = value::instance_attr(receiver, "lines").unwrap_or(NONE);
+        crate::iter::iter_of(lines)
+    }
+    let iter_function =
+        value::function_new(lines_iter as *const () as usize, 1, "__iter__".to_string());
+    let roots = crate::heap::root_values(std::slice::from_ref(&iter_function));
+    let class = value::class_new(
+        "LinesHolder".to_string(),
+        NONE,
+        vec![("__iter__".to_string(), iter_function)],
+    );
+    crate::heap::release_roots(roots);
+    let holder = value::instance_new(class);
+    let lines = value::list_new(vec![string("a\n"), string("b\n"), string("c\n")]);
+    value::instance_setattr(holder, "lines".to_string(), lines);
+
+    let buffer = call("io", "BytesIO", &[]);
+    let writer = call("io", "TextIOWrapper", &[buffer]);
+    assert_eq!(method(writer, "writelines", &[holder]), NONE);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_bytes(method(buffer, "getvalue", &[])),
+        Some(&b"a\nb\nc\n"[..])
+    );
+
+    // Per-item type checks keep the `write()` diagnostic.
+    let bad = value::list_new(vec![value::encode_int(1).unwrap()]);
+    method(writer, "writelines", &[bad]);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert_eq!(message(), "write() argument must be str, not int");
+    exc::clear();
+
+    // A non-iterable argument propagates `iter()`'s own TypeError.
+    method(writer, "writelines", &[NONE]);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert!(message().contains("object is not iterable"));
+    exc::clear();
+}
+
 #[cfg(unix)]
 fn pipe_pair() -> (libc::c_int, libc::c_int) {
     let mut fds = [0; 2];

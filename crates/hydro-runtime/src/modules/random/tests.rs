@@ -283,6 +283,88 @@ fn random_gauss_and_normalvariate_are_seeded_draws() {
     assert!(value::as_instance(get("random", "Random")).is_some());
 }
 
+#[test]
+fn randrange_and_randint_accept_arbitrary_precision_bounds() {
+    exc::init();
+    let big = |text: &str| {
+        value::bigint_new(BigInt::parse_bytes(text.as_bytes(), 10).expect("big integer literal"))
+    };
+    let low = big("-10000000000000000000000000000000000000000");
+    let high = big("10000000000000000000000000000000000000000");
+    let low_value = value::to_bigint(low).expect("big integer");
+    let high_value = value::to_bigint(high).expect("big integer");
+    for _ in 0..32 {
+        let drawn = call("random", "randrange", &[low, high]);
+        assert!(!exc::pending(), "randrange raised: {}", message());
+        let drawn = value::to_bigint(drawn).expect("integer draw");
+        assert!(drawn >= low_value && drawn < high_value);
+    }
+
+    // A wide step keeps the draw on the progression and inside the range.
+    let stop = big("1000000000000000000000000000000000000000");
+    let step = big("100000000000000000000000000000000000000");
+    let stop_value = value::to_bigint(stop).expect("big integer");
+    let step_value = value::to_bigint(step).expect("big integer");
+    for _ in 0..16 {
+        let drawn = call("random", "randrange", &[int(0), stop, step]);
+        assert!(!exc::pending(), "wide-step randrange raised: {}", message());
+        let drawn = value::to_bigint(drawn).expect("integer draw");
+        assert!(drawn >= BigInt::from(0) && drawn < stop_value);
+        assert_eq!(&drawn % &step_value, BigInt::from(0));
+    }
+
+    // A negative wide step counts down from `start` without touching `stop`.
+    let down = big("100000000000000000000000000000000000000000");
+    let down_step = big("-10000000000000000000000000000000000000000");
+    let down_value = value::to_bigint(down).expect("big integer");
+    let down_step_value = value::to_bigint(down_step).expect("big integer");
+    for _ in 0..16 {
+        let drawn = call("random", "randrange", &[down, int(0), down_step]);
+        assert!(!exc::pending(), "downward randrange raised: {}", message());
+        let drawn = value::to_bigint(drawn).expect("integer draw");
+        assert!(drawn > BigInt::from(0) && drawn <= down_value);
+        assert_eq!(&drawn % &down_step_value, BigInt::from(0));
+    }
+
+    // A one-argument `randrange` draws below an arbitrary-precision stop.
+    let drawn = call("random", "randrange", &[high]);
+    assert!(!exc::pending(), "one-argument randrange raised: {}", message());
+    let drawn = value::to_bigint(drawn).expect("integer draw");
+    assert!(drawn >= BigInt::from(0) && drawn < high_value);
+
+    // `randint` is inclusive at both arbitrary-precision endpoints.
+    for _ in 0..16 {
+        let drawn = call("random", "randint", &[low, high]);
+        assert!(!exc::pending(), "randint raised: {}", message());
+        let drawn = value::to_bigint(drawn).expect("integer draw");
+        assert!(drawn >= low_value && drawn <= high_value);
+    }
+
+    // The `Random` method dispatch shares the implementation.
+    let rng = call("random", "Random", &[int(12345)]);
+    let drawn = crate::methods::call(rng, b"randrange".as_ptr(), 9, 2, [low, high].as_ptr());
+    assert!(!exc::pending(), "Random.randrange raised: {}", message());
+    let drawn = value::to_bigint(drawn).expect("integer draw");
+    assert!(drawn >= low_value && drawn < high_value);
+
+    // Empty big ranges and wide zero steps keep CPython's ValueError.
+    exc::init();
+    assert_eq!(call("random", "randrange", &[big("5"), big("5")]), NONE);
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    exc::init();
+    assert_eq!(
+        call(
+            "random",
+            "randrange",
+            &[int(0), big("100000000000000000000"), big("0")],
+        ),
+        NONE
+    );
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    exc::init();
+    assert_eq!(call("random", "randint", &[big("9"), big("5")]), NONE);
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+}
 
 #[test]
 fn random_mt19937_matches_cpython_seeded_sequences() {
@@ -463,5 +545,5 @@ fn random_randrange_sample_and_choices_basics() {
     let rng_ref = value::as_random(rng).unwrap();
     assert_eq!(dispatch(rng_ref, "sample", &[population, int(11)], &[]), NONE);
     assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
-    exc::clear();
+        exc::clear();
 }

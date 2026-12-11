@@ -204,5 +204,6 @@ mod tests {
     fn sys_implementation_specs_are_registered() {
         assert_eq!(constant("sys", "implementation").unwrap().ty, Type::Any);
         assert_eq!(constant("sys", "hexversion").unwrap().ty, Type::Int);
+        assert_eq!(constant("sys", "warnoptions").unwrap().ty, Type::List);
     }
 }

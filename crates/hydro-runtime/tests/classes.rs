@@ -603,11 +603,11 @@ fn generic_class_subscript_builds_a_typing_alias() {
     assert_no_error();
     assert_str(hydro_to_str(alias), "Box[int]");
 
-    // A class without `__type_params__` keeps the previous behaviour: the
-    // class value itself is the alias.
+    // A class without `__type_params__` is an ordinary class, and ordinary
+    // classes are not subscriptable (CPython's `type.__getitem__`).
     let plain = class("Plain", hydro_none(), &[]);
-    assert_eq!(hydro_subscript(plain, int_class), plain);
-    assert_no_error();
+    assert_eq!(hydro_subscript(plain, int_class), hydro_none());
+    assert_error_tag(TYPE_ERROR);
 
     // `class Child(Box[int])`: the base is specialized to its origin, so the
     // alias never reaches the MRO, and the parameters are inherited.

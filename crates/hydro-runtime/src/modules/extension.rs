@@ -678,6 +678,14 @@ fn value_to_shim_at(
     if value::is_int(value_arg) {
         return Ok(ShimValue::Int(value_arg >> 3));
     }
+    // An arbitrary-precision integer that fits C's `long` crosses as a plain
+    // integer (for example `sys.maxsize`, which is `i64::MAX` and therefore
+    // does not fit the tagged scalar).
+    if let Some(integer) = value::as_bigint(value_arg) {
+        if let Ok(integer) = i64::try_from(integer) {
+            return Ok(ShimValue::Int(integer));
+        }
+    }
     if let Some(f) = value::as_float(value_arg) {
         return Ok(ShimValue::Float(f));
     }

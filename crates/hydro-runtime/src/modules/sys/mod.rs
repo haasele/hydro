@@ -339,9 +339,9 @@ fn constant(name: &str) -> Option<i64> {
             value::str_from_bytes(b""),
             value::str_from_bytes(b""),
         ])),
-        // `i64::MAX` does not fit into the 61-bit tagged integer; the
-        // documented value is `2^60 - 1` (`value::MAX_INT`).
-        "maxsize" => Some(crate::modules::encode_int(value::MAX_INT)),
+        // CPython on a 64-bit build: `PY_SSIZE_T_MAX`, i.e. `2^63 - 1`. It
+        // does not fit the tagged integer, so it is promoted to a `BigInt`.
+        "maxsize" => Some(crate::core::ops::int_result(i64::MAX)),
         // `sys.maxunicode`: the maximum Unicode code point in a strict UTF-8
         // build, `0x10FFFF`.
         "maxunicode" => Some(crate::modules::encode_int(0x10FFFF)),

@@ -720,12 +720,12 @@
     "status": "hydro_fail"
   },
   "test_descr.py": {
-    "error": "error[HYD0103]: classmethod() does not accept the keyword argument 'kw'",
+    "error": "tea: internal codegen error: builtin dict expects at most 1 argument, got 2",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "hydro_fail"
   },
   "test_descrtut.py": {
     "error": "Hydro exited 0 but executed 0 tests",

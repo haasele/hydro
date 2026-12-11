@@ -737,6 +737,10 @@ fn string_io_class() -> i64 {
                 value::native_function_new("io", "StringIO.tell", 1),
             ),
             (
+                "truncate".to_string(),
+                value::native_function_new("io", "StringIO.truncate", 2),
+            ),
+            (
                 "close".to_string(),
                 value::native_function_new("io", "StringIO.close", 1),
             ),
@@ -763,6 +767,14 @@ fn string_io_class() -> i64 {
             (
                 "__exit__".to_string(),
                 value::native_function_new("io", "StringIO.__exit__", 4),
+            ),
+            (
+                "__iter__".to_string(),
+                value::native_function_new("io", "StringIO.__iter__", 1),
+            ),
+            (
+                "__next__".to_string(),
+                value::native_function_new("io", "StringIO.__next__", 1),
             ),
         ],
     )
@@ -870,16 +882,19 @@ pub(crate) fn io_set_pos(instance: i64, pos: usize) {
 }
 
 fn io_size_arg(value: i64) -> Result<i64, i64> {
-    match value::as_integer(value) {
-        Some(size) => Ok(size),
-        None => Err(exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "argument should be integer or None, not {}",
-                value::type_name(value)
-            ),
-        )),
+    if let Some(size) = container::index_or_none(value) {
+        return Ok(size);
     }
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Err(exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "argument should be integer or None, not {}",
+            value::type_name(value)
+        ),
+    ))
 }
 
 /// `io` seek offset: a heap `BigInt` is an integer but does not fit the
@@ -1108,14 +1123,56 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
             io_seek(instance, args, length)
         }
         "tell" => io_tell(instance),
+        "truncate" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            let size = match args.get(1).copied() {
+                None | Some(NONE) => io_pos(instance) as i64,
+                Some(value) => match io_size_arg(value) {
+                    Ok(size) => size,
+                    Err(error) => return error,
+                },
+            };
+            if size < 0 {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("Negative size value {size}"),
+                );
+            }
+            let size = size as usize;
+            let mut chars: Vec<char> = value::as_str(io_data(instance))
+                .unwrap_or_default()
+                .chars()
+                .collect();
+            // CPython removes the tail but never pads a stream that is shorter
+            // than the requested size, and leaves the position untouched.
+            if size < chars.len() {
+                chars.truncate(size);
+                io_store(
+                    instance,
+                    IO_DATA,
+                    value::str_alloc(chars.into_iter().collect()),
+                );
+            }
+            ops::int_result(size as i64)
+        }
         "close" => io_close(instance),
-        "flush" => match io_open_check(instance) {
-            Some(error) => error,
-            None => NONE,
-        },
+        "flush" => NONE,
         "readable" | "writable" | "seekable" => io_probe(instance),
         "__enter__" => io_enter(instance),
         "__exit__" => io_exit(instance),
+        "__iter__" => io_enter(instance),
+        "__next__" => {
+            let line = string_io_method("readline", args);
+            if exc::pending() {
+                return line;
+            }
+            match value::as_str(line) {
+                Some("") => exc::raise_with_message(exc::STOP_ITERATION, ""),
+                _ => line,
+            }
+        }
         _ => missing_attribute("io", method),
     }
 }
@@ -2490,26 +2547,32 @@ fn tw_write(instance: i64, argument: i64) -> i64 {
 
 /// `TextIOWrapper.writelines(lines)`.
 fn tw_writelines(instance: i64, argument: i64) -> i64 {
-    let items = value::as_list(argument)
-        .or_else(|| value::as_tuple(argument))
-        .or_else(|| value::as_set(argument));
-    let Some(items) = items else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "writelines() argument must be an iterable of strings, not {}",
-                value::type_name(argument)
-            ),
-        );
-    };
-    let items = items.to_vec();
-    for item in items {
-        let result = tw_write(instance, item);
-        if exc::pending() {
-            return result;
-        }
+    if let Some(error) = tw_check_open(instance) {
+        return error;
     }
-    NONE
+    let iterator = iter::iter_of(argument);
+    if exc::pending() {
+        return iterator;
+    }
+    let roots = heap::root_values(&[iterator]);
+    let result = loop {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            break item;
+        }
+        if status == 0 {
+            break NONE;
+        }
+        let item_roots = heap::root_values(&[item]);
+        let written = tw_write(instance, item);
+        heap::release_roots(item_roots);
+        if exc::pending() {
+            break written;
+        }
+    };
+    heap::release_roots(roots);
+    result
 }
 
 fn tw_close(instance: i64) -> i64 {
@@ -3191,6 +3254,44 @@ fn io_constant(module: &str, name: &str) -> Option<i64> {
     }
 }
 
+/// Method specs this file owns beyond the shared `specs::SPECS` table.
+///
+/// `StringIO.truncate`, `StringIO.__iter__` and `StringIO.__next__` are
+/// declared here so the directory module can add them without a second table;
+/// every other name falls through to [`specs::function_spec`].
+fn io_function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {
+    static TRUNCATE: stdlib::FunctionSpec = stdlib::FunctionSpec {
+        name: "StringIO.truncate",
+        min_args: 1,
+        max_args: 2,
+        ret: hydro_ir::Type::Int,
+        params: &[],
+        dynamic_keywords: false,
+    };
+    static ITER: stdlib::FunctionSpec = stdlib::FunctionSpec {
+        name: "StringIO.__iter__",
+        min_args: 1,
+        max_args: 1,
+        ret: hydro_ir::Type::Any,
+        params: &[],
+        dynamic_keywords: false,
+    };
+    static NEXT: stdlib::FunctionSpec = stdlib::FunctionSpec {
+        name: "StringIO.__next__",
+        min_args: 1,
+        max_args: 1,
+        ret: hydro_ir::Type::Str,
+        params: &[],
+        dynamic_keywords: false,
+    };
+    match name {
+        "StringIO.truncate" => Some(&TRUNCATE),
+        "StringIO.__iter__" => Some(&ITER),
+        "StringIO.__next__" => Some(&NEXT),
+        _ => specs::function_spec(name),
+    }
+}
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
@@ -3198,9 +3299,88 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw_module: Some(io_call_kw_module),
     getattr_module: Some(io_getattr),
     constant_module: Some(io_constant),
-    function_spec: Some(specs::function_spec),
+    function_spec: Some(io_function_spec),
     ..ModuleDef::EMPTY
 };
+
+#[cfg(test)]
+mod string_io_tests {
+    use super::*;
+    use crate::modules::helpers::test_support::*;
+
+    #[test]
+    fn string_io_truncate_matches_cpython() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let stream = call("io", "StringIO", &[string("1234567890")]);
+        method(stream, "seek", &[int(6)]);
+        // An explicit size truncates the tail and keeps the position.
+        assert_eq!(method(stream, "truncate", &[int(8)]), int(8));
+        assert_eq!(
+            value::as_str(method(stream, "getvalue", &[])),
+            Some("12345678")
+        );
+        // The default size is the current position.
+        assert_eq!(method(stream, "truncate", &[]), int(6));
+        assert_eq!(
+            value::as_str(method(stream, "getvalue", &[])),
+            Some("123456")
+        );
+        // Truncating below the position keeps the position unchanged.
+        assert_eq!(method(stream, "truncate", &[int(4)]), int(4));
+        assert_eq!(value::as_str(method(stream, "getvalue", &[])), Some("1234"));
+        assert_eq!(method(stream, "tell", &[]), int(6));
+        // A size past the end reports that size without padding the value.
+        assert_eq!(method(stream, "truncate", &[int(12)]), int(12));
+        assert_eq!(value::as_str(method(stream, "getvalue", &[])), Some("1234"));
+        assert_eq!(method(stream, "tell", &[]), int(6));
+        // `None` is the same as the default; negative sizes are rejected.
+        assert_eq!(method(stream, "seek", &[int(0)]), int(0));
+        assert_eq!(method(stream, "truncate", &[NONE]), int(0));
+        let result = method(stream, "truncate", &[int(-1)]);
+        assert_eq!(result, NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+        assert!(message().contains("Negative size value"));
+        exc::init();
+        method(stream, "close", &[]);
+        assert_eq!(method(stream, "truncate", &[]), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    }
+
+    #[test]
+    fn string_io_iterates_lines_and_writelines_accepts_any_iterable() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        let stream = call("io", "StringIO", &[string("a\nb\nc")]);
+        let iterator = crate::iter::iter_of(stream);
+        let mut lines = Vec::new();
+        loop {
+            let mut item = NONE;
+            let status = crate::iter::iter_next(iterator, &mut item);
+            assert!(!exc::pending());
+            if status == 0 {
+                break;
+            }
+            lines.push(value::as_str(item).expect("line").to_string());
+        }
+        assert_eq!(lines, ["a\n", "b\n", "c"]);
+
+        // `writelines` consumes a dict's keys and a generator in order.
+        let buffer = call("io", "BytesIO", &[]);
+        let wrapper = call("io", "TextIOWrapper", &[buffer]);
+        let mapping = value::dict_new(vec![(string("5\n"), NONE)]);
+        method(wrapper, "writelines", &[mapping]);
+        assert!(!exc::pending());
+        assert_eq!(
+            value::as_bytes(method(buffer, "getvalue", &[])),
+            Some(&b"5\n"[..])
+        );
+        method(wrapper, "writelines", &[value::dict_new(Vec::new())]);
+        let result = method(wrapper, "writelines", &[NONE]);
+        assert_eq!(result, NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    }
+}
 
 #[cfg(test)]
 mod tests;

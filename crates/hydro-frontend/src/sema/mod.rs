@@ -1451,6 +1451,15 @@ struct Checker<'a> {
     /// function like `narrow`, and it is conservative across branches: a
     /// widened read is only ever wider, so no branch can make it wrong.
     widened: HashSet<LocalId>,
+    /// Return values whose static type is only known after the operator and
+    /// builtin queues are solved: `(return slot, value slot)` pairs recorded
+    /// while walking a body whose inferred return type was already fixed by an
+    /// earlier branch. Pinning the still-open value slot to that earlier type
+    /// would make a later operand resolution look like a type conflict (a
+    /// function returning a tuple on one path and `'%s' % tuple` on another
+    /// reported "str result used where tuple is expected"), so the join is
+    /// checked once inference finished.
+    deferred_returns: Vec<(Ty, Ty)>,
 }
 
 impl<'a> Checker<'a> {
@@ -2200,7 +2209,29 @@ impl<'a> Checker<'a> {
                                 }
                             },
                             Ty::Var(_) => {
-                                let _ = self.inf.unify(f.ret_ty, value.ty);
+                                // The return type is inferred (an annotation is
+                                // always concrete), so a body that returns
+                                // values of different static types is
+                                // dynamically typed: joining them is never an
+                                // error. A value whose type is fixed now is
+                                // joined directly; one that is still open (an
+                                // operator or call result the solver has not
+                                // reached yet) is checked after inference.
+                                match self.inf.resolve(f.ret_ty) {
+                                    Ty::Var(_) => {
+                                        let _ = self.inf.unify(f.ret_ty, value.ty);
+                                    }
+                                    Ty::Concrete(expected) => match self.inf.resolve(value.ty) {
+                                        Ty::Concrete(got) => {
+                                            if !annotation_accepts(expected, got) {
+                                                self.force_any(f.ret_ty);
+                                            }
+                                        }
+                                        Ty::Var(_) => {
+                                            self.deferred_returns.push((f.ret_ty, value.ty))
+                                        }
+                                    },
+                                }
                             }
                         }
                     }
@@ -2744,11 +2775,32 @@ impl<'a> Checker<'a> {
                 // Python's conditional expression may mix branch types (the
                 // static result is then dynamic); only a shared branch type
                 // narrows the result.
-                match self.inf.unify(then.ty, orelse.ty) {
-                    Ok(ty) => {
-                        let _ = self.inf.unify(expr.ty, ty);
+                //
+                // A branch whose own type is still an open variable cannot be
+                // unified with the other branch's concrete type: that would
+                // pin the branch before its operations are solved below, and a
+                // `None if x is None else f() + x` would hand the whole
+                // expression `None`. Leave such branches alone and keep the
+                // result dynamic instead.
+                match (self.inf.resolve(then.ty), self.inf.resolve(orelse.ty)) {
+                    (Ty::Concrete(a), Ty::Concrete(b)) => match join(a, b) {
+                        Some(ty) => {
+                            let _ = self.inf.unify(expr.ty, Ty::Concrete(ty));
+                        }
+                        None => self.force_any(expr.ty),
+                    },
+                    (Ty::Var(_), Ty::Var(_)) => {
+                        // Both branches are still open: coupling them is safe
+                        // (no concrete type is pinned) and lets a later
+                        // operation resolve both through the shared variable.
+                        match self.inf.unify(then.ty, orelse.ty) {
+                            Ok(ty) => {
+                                let _ = self.inf.unify(expr.ty, ty);
+                            }
+                            Err(_) => self.force_any(expr.ty),
+                        }
                     }
-                    Err(_) => self.force_any(expr.ty),
+                    _ => self.force_any(expr.ty),
                 }
             }
             HExprKind::List(elems) => {
@@ -3055,6 +3107,14 @@ impl<'a> Checker<'a> {
                 self.force_any(expr.ty);
             }
             HExprKind::IndirectCall { callee, args, star } => {
+                // A dynamically-lowered `obj.method(...)` keeps the method
+                // table's declared result type and argument checks when the
+                // receiver's type becomes known (e.g. `xs = [1]; xs.extend(...)`):
+                // the lowering form is dynamic, the semantics are not.
+                if let HExprKind::GetAttr { object, name } = &callee.kind {
+                    self.check_method(expr, object, name, args, star.as_deref(), &[], None, f);
+                    return;
+                }
                 self.check_expr(callee, f);
                 for arg in args {
                     self.check_expr(arg, f);
@@ -3970,7 +4030,7 @@ impl<'a> Checker<'a> {
                         line,
                         col,
                         codes::CALL,
-                        format!("super() takes at most 2 arguments ({count} given)"),
+                        format!("super() expected at most 2 arguments, got {count}"),
                     );
                     return;
                 }
@@ -4999,6 +5059,28 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Applies the return-value joins whose value type was only known after
+    /// the operator and builtin queues were solved (see
+    /// [`Checker::deferred_returns`]).
+    ///
+    /// An inferred return type is never an error: a body whose branches return
+    /// different static types is dynamically typed, so a join that does not
+    /// hold widens the return slot to `Any` exactly like a mixed bare/value
+    /// return does. A value that is still open after solving is not pinned to
+    /// the earlier branch's type either.
+    fn apply_deferred_returns(&mut self) {
+        for (ret, value) in std::mem::take(&mut self.deferred_returns) {
+            match (self.inf.resolve(ret), self.inf.resolve(value)) {
+                (Ty::Concrete(expected), Ty::Concrete(got)) => {
+                    if !annotation_accepts(expected, got) {
+                        self.force_any(ret);
+                    }
+                }
+                (Ty::Concrete(_), Ty::Var(_)) | (Ty::Var(_), _) => {}
+            }
+        }
+    }
+
     fn apply_raise_checks(&mut self) {
         let checks = std::mem::take(&mut self.checks);
         for check in checks {
@@ -5378,6 +5460,7 @@ pub fn check(prog: &LHir, inf: &mut Infer, filename: &str) -> Result<(), Vec<Dia
         spans: HashMap::new(),
         narrow: HashMap::new(),
         widened: HashSet::new(),
+        deferred_returns: Vec::new(),
     };
 
     let functions = prog.functions.clone();
@@ -5387,6 +5470,7 @@ pub fn check(prog: &LHir, inf: &mut Infer, filename: &str) -> Result<(), Vec<Dia
 
     checker.apply_builtin_checks();
     checker.solve_ops();
+    checker.apply_deferred_returns();
     checker.apply_raise_checks();
 
     // Most semantic errors carry only a start column; widen them to the

@@ -528,6 +528,243 @@ fn pickle_pickler_class_dumps_through_the_module_helper() {
     assert!(value::as_class(get("pickle", "Pickler")).is_some());
 }
 
+
+#[test]
+fn pickle_shares_instance_and_iterator_target_identity() {
+    exc::init();
+    // The decoder resolves the class through `__module__`/`__qualname__`, so
+    // bind this test class in the entry module exactly like a script class.
+    let module = crate::modules::module_value_by_name("__main__");
+    let class = value::class_new_multi(
+        "PickleMemoInstance".to_string(),
+        vec![value::object_class()],
+        NONE,
+        Vec::new(),
+        vec![
+            ("__module__".to_string(), string("__main__")),
+            ("__qualname__".to_string(), string("PickleMemoInstance")),
+        ],
+    );
+    assert!(!exc::pending(), "class: {}", message());
+    crate::core::globals::set("__main__", "PickleMemoInstance", class);
+    let roots = heap::root_values(&[module, class]);
+
+    let instance = value::instance_new(class);
+    value::instance_setattr(instance, "n".to_string(), int(5));
+    // Self-referential state must decode back to the same instance.
+    value::instance_setattr(instance, "self_ref".to_string(), instance);
+    // The legacy sequence iterator stores the instance as its target, which
+    // is the pairing CPython's mutating-sequence pickle test asserts on.
+    let iterator = crate::iter::restore(instance, 1, false, false, 6, 0);
+    let pair = value::tuple_new(vec![iterator, instance]);
+
+    let text = value::as_str(call("pickle", "dumps", &[pair]))
+        .expect("shared instance pair is picklable")
+        .to_string();
+    assert!(!exc::pending(), "dumps: {}", message());
+    let decoded = call("pickle", "loads", &[string(&text)]);
+    assert!(!exc::pending(), "loads: {}", message());
+
+    let items = value::as_tuple(decoded).expect("tuple");
+    let state = value::as_iter(items[0]).expect("iterator");
+    assert_eq!(
+        state.target, items[1],
+        "unpickled iterator walks the tuple's instance, not a copy"
+    );
+    assert_eq!(value::instance_attr(items[1], "n"), Some(int(5)));
+    assert_eq!(
+        value::instance_attr(items[1], "self_ref"),
+        Some(items[1]),
+        "self-referential state decodes to the same instance"
+    );
+    heap::release_roots(roots);
+}
+
+/// Builds a class registered in `__main__` with an explicit module/qualname.
+fn pickled_class(name: &str, qualname: &str, module: &str) -> i64 {
+    value::class_new_multi(
+        name.to_string(),
+        vec![value::object_class()],
+        NONE,
+        Vec::new(),
+        vec![
+            ("__module__".to_string(), string(module)),
+            ("__qualname__".to_string(), string(qualname)),
+        ],
+    )
+}
+
+#[test]
+fn pickle_class_references_round_trip_by_module_and_qualname() {
+    exc::init();
+    let module = crate::modules::module_value_by_name("__main__");
+    let outer = pickled_class("PickleRefOuter", "PickleRefOuter", "__main__");
+    let inner = pickled_class("Inner", "PickleRefOuter.Inner", "__main__");
+    let base = pickled_class("PickleRefBase", "PickleRefBase", "__main__");
+    let roots = heap::root_values(&[module, outer, inner, base]);
+    value::class_set_attr(outer, "Inner".to_string(), inner);
+    crate::core::globals::set("__main__", "PickleRefOuter", outer);
+    crate::core::globals::set("__main__", "PickleRefBase", base);
+
+    // The reference is the defining module plus the dotted qualified name,
+    // and resolution walks nested class namespaces.
+    assert_eq!(
+        class_reference(inner),
+        Ok((
+            "__main__".to_string(),
+            "PickleRefOuter.Inner".to_string()
+        ))
+    );
+    assert_eq!(
+        resolve_class_reference("__main__", "PickleRefOuter.Inner"),
+        Ok(inner)
+    );
+
+    // A bare class round-trips to the registered class object itself.
+    let direct = value::as_str(call("pickle", "dumps", &[inner]))
+        .expect("class payload")
+        .to_string();
+    let restored_class = call("pickle", "loads", &[string(&direct)]);
+    assert!(!exc::pending(), "class loads: {}", message());
+    assert_eq!(restored_class, inner);
+
+    // A class mentioned by a container is encoded by reference: the decoded
+    // value is the registered class object itself, not a copy.
+    let pair = value::tuple_new(vec![inner, value::list_new(vec![inner])]);
+    let text = value::as_str(call("pickle", "dumps", &[pair]))
+        .expect("class payload")
+        .to_string();
+    assert!(!exc::pending(), "dumps: {}", message());
+    let decoded = call("pickle", "loads", &[string(&text)]);
+    assert!(!exc::pending(), "loads: {}", message());
+    let items = value::as_tuple(decoded).expect("tuple");
+    assert_eq!(items[0], inner);
+    assert_eq!(value::as_list(items[1]).map(|list| list[0]), Some(inner));
+
+    // `super(C, E)` with a class receiver uses the same class reference, so
+    // the reconstructed proxy keeps both slots (`__thisclass__`/`__self__`).
+    let proxy = value::super_new(base, outer);
+    let proxy_roots = heap::root_values(std::slice::from_ref(&proxy));
+    let text = value::as_str(call("pickle", "dumps", &[proxy]))
+        .expect("super payload")
+        .to_string();
+    assert!(!exc::pending(), "super dumps: {}", message());
+    let restored = call("pickle", "loads", &[string(&text)]);
+    assert!(!exc::pending(), "super loads: {}", message());
+    let state = value::as_super(restored).expect("restored super proxy");
+    assert_eq!(state.class, base);
+    assert_eq!(state.object, outer);
+    heap::release_roots(proxy_roots);
+    heap::release_roots(roots);
+}
+
+#[test]
+fn pickle_class_references_reject_local_and_unimportable_classes() {
+    exc::init();
+    let local = pickled_class("Local", "f.<locals>.Local", "__main__");
+    let unimportable = pickled_class("C", "C", "no_such_pickle_module_xyz");
+    let claimed = pickled_class("PickleMismatch", "PickleMismatch", "__main__");
+    let other = pickled_class("Other", "Other", "__main__");
+    let roots = heap::root_values(&[local, unimportable, claimed, other]);
+    crate::core::globals::set("__main__", "PickleMismatch", other);
+
+    // A function-local class can never be found on its module; CPython names
+    // the class in the `PicklingError`.
+    assert!(class_reference(local).is_err());
+    assert_eq!(
+        value::as_exc_instance(exc::pending_value()).map(|state| state.class),
+        Some(pickle_exception_class("PicklingError"))
+    );
+    assert_eq!(
+        message(),
+        "Can't pickle local object <class '__main__.f.<locals>.Local'>"
+    );
+
+    // The importer's reason is appended, exactly like `save_global`.
+    assert!(class_reference(unimportable).is_err());
+    assert_eq!(
+        value::as_exc_instance(exc::pending_value()).map(|state| state.class),
+        Some(pickle_exception_class("PicklingError"))
+    );
+    assert_eq!(
+        message(),
+        "Can't pickle <class 'no_such_pickle_module_xyz.C'>: \
+         No module named 'no_such_pickle_module_xyz'"
+    );
+
+    // A name bound to a different object is rejected instead of silently
+    // resolving to the impostor.
+    assert!(class_reference(claimed).is_err());
+    assert_eq!(
+        message(),
+        "Can't pickle <class '__main__.PickleMismatch'>: \
+         it's not the same object as __main__.PickleMismatch"
+    );
+
+    // `pickle.dumps` routes through the same validation and keeps the
+    // specific `PicklingError` (not the format's generic `TypeError`).
+    exc::clear();
+    assert_eq!(call("pickle", "dumps", &[local]), NONE);
+    assert_eq!(
+        value::as_exc_instance(exc::pending_value()).map(|state| state.class),
+        Some(pickle_exception_class("PicklingError"))
+    );
+    assert_eq!(
+        message(),
+        "Can't pickle local object <class '__main__.f.<locals>.Local'>"
+    );
+
+    // Non-class values keep the format's `cannot pickle '<type>' object`.
+    exc::clear();
+    assert!(class_reference(int(1)).is_err());
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert_eq!(message(), "cannot pickle 'int' object");
+    heap::release_roots(roots);
+}
+
+#[test]
+fn pickle_loads_restores_legacy_cpython_range_iterator_streams() {
+    exc::init();
+    // Copied from CPython 3.14.9 `Lib/test/test_range.py`'s
+    // `test_iterator_unpickle_compat`: protocol 0/2/3/4 streams that spell
+    // the iterator as `iter(xrange(...), state)` (and its `range` successor),
+    // including the protocol-0 `LONG` bounds/state and the binary `LONG1`
+    // forms. Every stream must decode to an iterator yielding 14, 16, 18.
+    let payloads: &[&[u8]] = &[
+        b"c__builtin__\niter\n(c__builtin__\nxrange\n(I10\nI20\nI2\ntRtRI2\nb.",
+        b"c__builtin__\niter\n(c__builtin__\nxrange\n(K\nK\x14K\x02tRtRK\x02b.",
+        b"\x80\x02c__builtin__\niter\nc__builtin__\nxrange\nK\nK\x14K\x02\x87R\x85RK\x02b.",
+        b"\x80\x03cbuiltins\niter\ncbuiltins\nrange\nK\nK\x14K\x02\x87R\x85RK\x02b.",
+        b"\x80\x04\x951\x00\x00\x00\x00\x00\x00\x00\x8c\x08builtins\x8c\x04iter\x93\x8c\x08builtins\x8c\x05range\x93K\nK\x14K\x02\x87R\x85RK\x02b.",
+        b"c__builtin__\niter\n(c__builtin__\nxrange\n(L-36893488147419103232L\nI20\nI2\ntRtRL18446744073709551623L\nb.",
+        b"c__builtin__\niter\n(c__builtin__\nxrange\n(L-36893488147419103232L\nK\x14K\x02tRtRL18446744073709551623L\nb.",
+        b"\x80\x02c__builtin__\niter\nc__builtin__\nxrange\n\x8a\t\x00\x00\x00\x00\x00\x00\x00\x00\xfeK\x14K\x02\x87R\x85R\x8a\t\x07\x00\x00\x00\x00\x00\x00\x00\x01b.",
+        b"\x80\x03cbuiltins\niter\ncbuiltins\nrange\n\x8a\t\x00\x00\x00\x00\x00\x00\x00\x00\xfeK\x14K\x02\x87R\x85R\x8a\t\x07\x00\x00\x00\x00\x00\x00\x00\x01b.",
+        b"\x80\x04\x95C\x00\x00\x00\x00\x00\x00\x00\x8c\x08builtins\x8c\x04iter\x93\x8c\x08builtins\x8c\x05range\x93\x8a\t\x00\x00\x00\x00\x00\x00\x00\x00\xfeK\x14K\x02\x87R\x85R\x8a\t\x07\x00\x00\x00\x00\x00\x00\x00\x01b.",
+    ];
+    for payload in payloads {
+        exc::clear();
+        let decoded = call("pickle", "loads", &[value::bytes_new(payload.to_vec())]);
+        assert!(!exc::pending(), "loads {payload:?}: {}", message());
+        assert!(
+            value::as_iter(decoded).is_some(),
+            "not an iterator: {}",
+            value::type_name(decoded)
+        );
+        // Drain with `next` (not `list`) so the huge range's length hint is
+        // never used for a preallocation; three members must come out.
+        let roots = heap::root_values(&[decoded]);
+        let mut items: Vec<i64> = Vec::new();
+        let mut item = NONE;
+        while crate::iter::iter_next(decoded, &mut item) == 1 {
+            items.push(item);
+        }
+        heap::release_roots(roots);
+        assert!(!exc::pending(), "next {payload:?}: {}", message());
+        assert_eq!(items, vec![int(14), int(16), int(18)], "{payload:?}");
+    }
+}
+
 #[test]
 fn pickle_buffer_missing_argument_raises_at_runtime() {
     exc::init();

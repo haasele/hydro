@@ -28,6 +28,20 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         },
     ),
     (
+        // `complex` is a builtins constant, not a central function spec. The
+        // compiler routes `complex(...)` calls through the module dispatcher,
+        // so the arity must be declared here.
+        "complex",
+        stdlib::FunctionSpec {
+            name: "complex",
+            min_args: 0,
+            max_args: 2,
+            ret: hydro_ir::Type::Any,
+            params: &["real", "imag"],
+            dynamic_keywords: false,
+        },
+    ),
+    (
         "__code_init__",
         stdlib::FunctionSpec {
             name: "__code_init__",

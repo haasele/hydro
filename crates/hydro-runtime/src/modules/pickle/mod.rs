@@ -17,6 +17,31 @@ mod specs;
 const IO_DATA: &str = "_hydro_io_data";
 
 fn pickle_error(error: serialize::PickleError, loading: bool) -> i64 {
+    // Class references resolve through the module registry. A class that
+    // cannot be written raises CPython's exact `PicklingError`, and one that
+    // cannot be resolved back raises the importer's `ModuleNotFoundError` or
+    // the lookup's `AttributeError`; keep that specific exception instead of
+    // replacing its message with the format's generic wording.
+    if exc::pending() {
+        let pending = exc::pending_value();
+        let tag = exc::pending_tag();
+        let pickle_specific = value::as_exc_instance(pending)
+            .map(|state| state.class)
+            .is_some_and(|class| {
+                class == pickle_exception_class("PicklingError")
+                    || class == pickle_exception_class("UnpicklingError")
+            });
+        if pickle_specific
+            || tag == crate::exc::ATTRIBUTE_ERROR as i64
+            || tag == crate::exc::MODULE_NOT_FOUND_ERROR as i64
+            || tag == crate::exc::IMPORT_ERROR as i64
+        {
+            // Leave the specific exception pending; raising callers return the
+            // `None` dummy and the ABI checks the pending flag.
+            return NONE;
+        }
+        exc::clear();
+    }
     let message = if loading {
         error.loads_message()
     } else {
@@ -34,14 +59,14 @@ fn pickle_error(error: serialize::PickleError, loading: bool) -> i64 {
     exc::raise_with_message(tag, &message)
 }
 
-/// Raises `pickle.UnpicklingError(message)` and returns the `None` dummy.
+/// Raises `pickle.<class_name>(message)` and returns the `None` dummy.
 ///
 /// The exception is a real instance of the module's cached class, so
 /// `except pickle.UnpicklingError:` and `type(e) is pickle.UnpicklingError`
 /// observe the class CPython raises (a plain `ValueError` would not be
 /// catchable through the pickle hierarchy).
-fn pickle_unpickling_error(message: &str) -> i64 {
-    let class = pickle_exception_class("UnpicklingError");
+fn pickle_raise_error(class_name: &str, message: &str) -> i64 {
+    let class = pickle_exception_class(class_name);
     let text = value::str_alloc(message.to_string());
     let roots = heap::root_values(&[text, class]);
     // Raising replaces the pending exception, so an exception left pending by
@@ -85,14 +110,194 @@ fn pickle_unpickling_error(message: &str) -> i64 {
     result
 }
 
+/// Raises `pickle.UnpicklingError(message)` (the reader's failure class).
+fn pickle_unpickling_error(message: &str) -> i64 {
+    pickle_raise_error("UnpicklingError", message)
+}
+
+/// Raises `pickle.PicklingError(message)` (the writer's failure class).
+fn pickle_pickling_error(message: &str) -> i64 {
+    pickle_raise_error("PicklingError", message)
+}
+
+/// Reads a string-valued attribute of a class (`__module__`, `__qualname__`).
+///
+/// A missing or non-string value reports `None`; the lookup's `AttributeError`
+/// is consumed so a class without the attribute can fall back to its display
+/// name (native classes carry no class-statement namespace).
+fn pickle_class_attribute(class: i64, name: &str) -> Option<String> {
+    // The caller may still be holding an earlier exception (a test probing
+    // several classes in a row, or an enclosing handler). Only an exception
+    // this `getattr` raised means the attribute is missing; never clear the
+    // caller's pending state.
+    let was_pending = exc::pending();
+    let attribute = crate::core::methods::getattr(class, name.as_ptr(), name.len());
+    if exc::pending() && !was_pending {
+        exc::clear();
+        return None;
+    }
+    value::as_str(attribute).map(str::to_owned)
+}
+
+/// `module.qualname` for a class reference, spelled the way CPython's
+/// `type.__repr__` does (the `builtins` prefix is omitted).
+fn pickle_class_qualified_name(module: &str, qualname: &str) -> String {
+    if module.is_empty() || module == "builtins" {
+        qualname.to_string()
+    } else {
+        format!("{module}.{qualname}")
+    }
+}
+
+/// `<class 'module.qualname'>`, CPython's `type.__repr__` spelling.
+fn pickle_class_repr(module: &str, qualname: &str) -> String {
+    format!(
+        "<class '{}'>",
+        pickle_class_qualified_name(module, qualname)
+    )
+}
+
+/// Encodes a class object by reference, exactly like CPython's `save_global`:
+/// the defining module and qualified name, validated against the live module
+/// registry so the payload resolves back to the same class.
+///
+/// A builtin type spelling (`int`, `str`, ...) is a function value in the
+/// runtime, so it is mapped through [`value::builtin_type_class`] and written
+/// as `builtins.<name>`. Failures raise `pickle.PicklingError` with CPython's
+/// wording (local classes, unimportable modules, names bound to another
+/// object) and return that raised value as `Err`.
+pub(crate) fn class_reference(value: i64) -> Result<(String, String), i64> {
+    let class = if value::as_class(value).is_some() {
+        value
+    } else if let Some(mapped) = value::builtin_type_class(value) {
+        mapped
+    } else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("cannot pickle '{}' object", value::type_name(value)),
+        ));
+    };
+    let module = pickle_class_attribute(class, "__module__")
+        .unwrap_or_else(|| "builtins".to_string());
+    let Some(qualname) = pickle_class_attribute(class, "__qualname__")
+        .filter(|name| !name.is_empty())
+        .or_else(|| value::class_display_name(class).map(str::to_owned))
+    else {
+        return Err(pickle_pickling_error(&format!(
+            "Can't pickle {}: it has no qualified name",
+            value::repr(class)
+        )));
+    };
+    let repr = pickle_class_repr(&module, &qualname);
+    // CPython reports a class defined inside a function before attempting the
+    // module lookup: such a qualname can never be found on the module.
+    if qualname.contains("<locals>") {
+        return Err(pickle_pickling_error(&format!(
+            "Can't pickle local object {repr}"
+        )));
+    }
+    match resolve_class_reference(&module, &qualname) {
+        Ok(resolved)
+            if resolved == class || value::builtin_type_class(resolved) == Some(class) =>
+        {
+            Ok((module, qualname))
+        }
+        Ok(_) => Err(pickle_pickling_error(&format!(
+            "Can't pickle {repr}: it's not the same object as {}",
+            pickle_class_qualified_name(&module, &qualname)
+        ))),
+        Err(raised) => {
+            // The resolver's exception already carries CPython's reason
+            // (`No module named '...'` / `module '...' has no attribute ...`).
+            let reason = value::to_string(raised);
+            exc::clear();
+            Err(pickle_pickling_error(&format!(
+                "Can't pickle {repr}: {reason}"
+            )))
+        }
+    }
+}
+
+/// Resolves `module.qualname` to a live value through the module registry,
+/// importing `module` on demand and walking dotted qualified names.
+///
+/// Mirrors CPython's `Unpickler.find_class`/`save_global` resolution. A failed
+/// import leaves its `ModuleNotFoundError`/`ImportError` pending, and a
+/// missing name raises `AttributeError("module '<module>' has no attribute
+/// '<qualname>'")`; both are returned as the `Err` value so the caller keeps
+/// the specific exception instead of a generic pickle error.
+pub(crate) fn resolve_class_reference(module: &str, qualname: &str) -> Result<i64, i64> {
+    // This resolver reports the exception raised by its own import/lookup.
+    // A caller's earlier pending exception must not short-circuit the import
+    // and masquerade as the reason `module.qualname` failed.
+    if exc::pending() {
+        exc::clear();
+    }
+    let module_value = value::str_alloc(module.to_string());
+    let roots = heap::root_values(std::slice::from_ref(&module_value));
+    let imported = crate::modules::builtins::import_from_core(&[module_value]);
+    heap::release_roots(roots);
+    if exc::pending() {
+        return Err(exc::pending_value());
+    }
+    let roots = heap::root_values(std::slice::from_ref(&imported));
+    let mut current = imported;
+    for part in qualname.split('.') {
+        current = crate::core::methods::getattr(current, part.as_ptr(), part.len());
+        if exc::pending() {
+            heap::release_roots(roots);
+            exc::clear();
+            exc::raise_with_message(
+                ATTRIBUTE_ERROR,
+                &format!("module '{module}' has no attribute '{qualname}'"),
+            );
+            return Err(exc::pending_value());
+        }
+    }
+    heap::release_roots(roots);
+    Ok(current)
+}
+
+/// Maps a Python-2 global spelling to the Python-3 definition that replaced
+/// it.
+///
+/// CPython's `pickle` applies this table (`_compat_pickle`) while restoring
+/// protocol < 3 streams with `fix_imports=True`, and the compatibility tests
+/// embed both spellings of the same objects. The runtime has no
+/// `__builtin__` module, so resolving the old name without this mapping would
+/// raise `ModuleNotFoundError`.
+fn pickle_legacy_global_name(module: &str, name: &str) -> (String, String) {
+    match (module, name) {
+        ("__builtin__", "xrange") => ("builtins".to_string(), "range".to_string()),
+        ("builtins", "xrange") => ("builtins".to_string(), "range".to_string()),
+        ("__builtin__", _) => ("builtins".to_string(), name.to_string()),
+        _ => (module.to_string(), name.to_string()),
+    }
+}
+
+/// Resolves a global from a legacy CPython pickle stream.
+///
+/// The lookup goes through the same module registry as
+/// [`resolve_class_reference`], after the Python-2 name mapping. A failed
+/// resolution leaves its specific exception pending and returns the raised
+/// dummy, like the other native entry points.
+fn pickle_legacy_resolve(module: &str, name: &str) -> i64 {
+    let (module, name) = pickle_legacy_global_name(module, name);
+    match resolve_class_reference(&module, &name) {
+        Ok(resolved) => resolved,
+        Err(raised) => raised,
+    }
+}
+
 /// Whether undecodable bytes look like a CPython binary pickle rather than
 /// malformed HYD1 text.
 ///
 /// CPython's protocol 2+ streams start with the `PROTO` opcode (`0x80`) and
 /// otherwise mix opcode bytes with raw binary payloads; HYD1 is hexadecimal
-/// ASCII. This only chooses the error message — both cases raise
-/// `UnpicklingError`, so a caller can never mistake a foreign payload for a
-/// successful decode.
+/// ASCII. This only chooses the error message for a stream
+/// [`pickle_decode_legacy`] does not accept — both cases raise
+/// `UnpicklingError`, so a payload outside the supported legacy subset is
+/// never mistaken for a successful decode.
 fn pickle_looks_like_cpython_binary(data: &[u8]) -> bool {
     data.iter().any(|byte| {
         !(byte.is_ascii_graphic()
@@ -100,23 +305,28 @@ fn pickle_looks_like_cpython_binary(data: &[u8]) -> bool {
     })
 }
 
-/// Decodes a HYD1 payload held in `data`.
+/// Decodes a payload held in `data`.
 ///
-/// HYD1 is the module's own hexadecimal text format. A byte string that is
-/// valid UTF-8 hexadecimal is decoded; anything else raises
-/// `UnpicklingError` naming the format mismatch (CPython binary pickles are
-/// explicitly unsupported, never silently accepted).
+/// HYD1 is the module's own hexadecimal text format, and the first branch
+/// accepts it exactly as before. Anything else is offered to the legacy
+/// CPython reader ([`pickle_decode_legacy`]), which understands the small
+/// opcode subset the stdlib's compatibility tests embed. A payload neither
+/// format accepts raises `UnpicklingError` naming the mismatch: HYD1 streams
+/// stay unchanged and foreign binary pickles are never silently accepted as
+/// HYD1.
 fn pickle_decode_bytes(data: &[u8]) -> i64 {
-    let Ok(text) = std::str::from_utf8(data) else {
-        return pickle_undecodable(data);
-    };
-    let Some(bytes) = serialize::from_hex(text) else {
-        return pickle_undecodable(data);
-    };
-    match serialize::decode(&bytes, false) {
-        Ok(decoded) => decoded,
-        Err(error) => pickle_error(error, true),
+    if let Ok(text) = std::str::from_utf8(data) {
+        if let Some(bytes) = serialize::from_hex(text) {
+            return match serialize::decode(&bytes, false) {
+                Ok(decoded) => decoded,
+                Err(error) => pickle_error(error, true),
+            };
+        }
     }
+    if let Some(decoded) = pickle_decode_legacy(data) {
+        return decoded;
+    }
+    pickle_undecodable(data)
 }
 
 fn pickle_undecodable(data: &[u8]) -> i64 {
@@ -127,6 +337,270 @@ fn pickle_undecodable(data: &[u8]) -> i64 {
         )
     } else {
         pickle_unpickling_error("invalid pickle data")
+    }
+}
+
+/// One step of the legacy CPython pickle reader.
+enum PickleLegacyStep {
+    /// The opcode completed and parsing continues.
+    Continue,
+    /// `STOP` popped the result.
+    Stop(i64),
+    /// An opcode (global resolution, `REDUCE`, `BUILD`) raised; the exception
+    /// is already pending and must propagate unchanged.
+    Raised,
+}
+
+/// Reads a protocol-0 line: the bytes up to (and past) the next newline.
+fn pickle_legacy_readline<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let rest = data.get(*pos..)?;
+    let end = rest.iter().position(|&byte| byte == b'\n')?;
+    *pos += end + 1;
+    Some(&rest[..end])
+}
+
+/// Decodes a little-endian two's-complement integer (`LONG1`/`LONG4`).
+fn pickle_legacy_bigint(bytes: &[u8]) -> BigInt {
+    if bytes.is_empty() {
+        return BigInt::from(0);
+    }
+    let unsigned = BigInt::from_bytes_le(Sign::Plus, bytes);
+    if bytes.last().is_some_and(|byte| byte & 0x80 != 0) {
+        unsigned - (BigInt::one() << (bytes.len() * 8))
+    } else {
+        unsigned
+    }
+}
+
+/// Advances the legacy reader by one opcode.
+///
+/// `None` means the stream is not one of the supported legacy shapes (unknown
+/// opcode, truncated operand, or a stack underflow), never a raised Python
+/// exception.
+fn pickle_legacy_step(
+    data: &[u8],
+    pos: &mut usize,
+    stack: &mut Vec<i64>,
+    marks: &mut Vec<usize>,
+) -> Option<PickleLegacyStep> {
+    let opcode = *data.get(*pos)?;
+    *pos += 1;
+    match opcode {
+        // STOP
+        b'.' => {
+            if !marks.is_empty() || stack.len() != 1 {
+                return None;
+            }
+            Some(PickleLegacyStep::Stop(stack.pop()?))
+        }
+        // MARK
+        b'(' => {
+            marks.push(stack.len());
+            Some(PickleLegacyStep::Continue)
+        }
+        // TUPLE: everything above the last mark becomes a tuple.
+        b't' => {
+            let mark = marks.pop()?;
+            if mark > stack.len() {
+                return None;
+            }
+            let items = stack.split_off(mark);
+            stack.push(value::tuple_new(items));
+            Some(PickleLegacyStep::Continue)
+        }
+        // TUPLE1/TUPLE2/TUPLE3.
+        b'\x85' | b'\x86' | b'\x87' => {
+            let count = usize::from(opcode - b'\x85') + 1;
+            if stack.len() < count {
+                return None;
+            }
+            let items = stack.split_off(stack.len() - count);
+            stack.push(value::tuple_new(items));
+            Some(PickleLegacyStep::Continue)
+        }
+        // REDUCE: call the callable below its argument tuple.
+        b'R' => {
+            let arguments = stack.pop()?;
+            let function = stack.pop()?;
+            let arguments = value::as_tuple(arguments)?;
+            let result = crate::builtins::call(function, arguments.len(), arguments.as_ptr());
+            if exc::pending() {
+                return Some(PickleLegacyStep::Raised);
+            }
+            stack.push(result);
+            Some(PickleLegacyStep::Continue)
+        }
+        // BUILD: apply the iterator's position (`rangeiter.__setstate__`).
+        b'b' => {
+            let state = stack.pop()?;
+            let instance = *stack.last()?;
+            // A `None` state marks a freshly reconstructed object; the legacy
+            // `iter(range(...), None)` spelling has nothing to restore.
+            if state == NONE {
+                return Some(PickleLegacyStep::Continue);
+            }
+            crate::core::methods::call(
+                instance,
+                b"__setstate__".as_ptr(),
+                b"__setstate__".len(),
+                1,
+                &state as *const i64,
+            );
+            if exc::pending() {
+                if exc::pending_tag() == ATTRIBUTE_ERROR as i64 {
+                    exc::clear();
+                    return Some(PickleLegacyStep::Continue);
+                }
+                return Some(PickleLegacyStep::Raised);
+            }
+            Some(PickleLegacyStep::Continue)
+        }
+        // GLOBAL: two newline-terminated names (`__builtin__` is legacy).
+        b'c' => {
+            let module = std::str::from_utf8(pickle_legacy_readline(data, pos)?).ok()?;
+            let name = std::str::from_utf8(pickle_legacy_readline(data, pos)?).ok()?;
+            let resolved = pickle_legacy_resolve(module, name);
+            if exc::pending() {
+                return Some(PickleLegacyStep::Raised);
+            }
+            stack.push(resolved);
+            Some(PickleLegacyStep::Continue)
+        }
+        // STACK_GLOBAL: the module and name were pushed as strings.
+        b'\x93' => {
+            let name = stack.pop()?;
+            let module = stack.pop()?;
+            let module = value::as_str(module)?;
+            let name = value::as_str(name)?;
+            let resolved = pickle_legacy_resolve(module, name);
+            if exc::pending() {
+                return Some(PickleLegacyStep::Raised);
+            }
+            stack.push(resolved);
+            Some(PickleLegacyStep::Continue)
+        }
+        // PROTO: one version byte.
+        b'\x80' => {
+            let version = *data.get(*pos)?;
+            *pos += 1;
+            if version > PICKLE_HIGHEST_PROTOCOL as u8 {
+                return None;
+            }
+            Some(PickleLegacyStep::Continue)
+        }
+        // FRAME: an eight-byte little-endian frame length follows. The frame
+        // boundary is informational for this reader, so only skip the prefix.
+        b'\x95' => {
+            let end = pos.checked_add(8)?;
+            data.get(*pos..end)?;
+            *pos = end;
+            Some(PickleLegacyStep::Continue)
+        }
+        // INT: protocol-0 decimal integer, newline-terminated.
+        b'I' => {
+            let text = std::str::from_utf8(pickle_legacy_readline(data, pos)?).ok()?;
+            stack.push(value::bigint_new(text.parse::<BigInt>().ok()?));
+            Some(PickleLegacyStep::Continue)
+        }
+        // LONG: protocol-0 decimal integer with an optional trailing `L`.
+        b'L' => {
+            let text = pickle_legacy_readline(data, pos)?;
+            let text = text.strip_suffix(b"L").unwrap_or(text);
+            let text = std::str::from_utf8(text).ok()?;
+            stack.push(value::bigint_new(text.parse::<BigInt>().ok()?));
+            Some(PickleLegacyStep::Continue)
+        }
+        // BININT/BININT1/BININT2: little-endian fixed-width integers.
+        b'J' => {
+            let end = pos.checked_add(4)?;
+            let bytes: [u8; 4] = data.get(*pos..end)?.try_into().ok()?;
+            *pos = end;
+            stack.push(value::bigint_new(BigInt::from(i32::from_le_bytes(bytes))));
+            Some(PickleLegacyStep::Continue)
+        }
+        b'K' => {
+            let byte = *data.get(*pos)?;
+            *pos += 1;
+            stack.push(value::bigint_new(BigInt::from(byte)));
+            Some(PickleLegacyStep::Continue)
+        }
+        b'M' => {
+            let end = pos.checked_add(2)?;
+            let bytes: [u8; 2] = data.get(*pos..end)?.try_into().ok()?;
+            *pos = end;
+            stack.push(value::bigint_new(BigInt::from(u16::from_le_bytes(bytes))));
+            Some(PickleLegacyStep::Continue)
+        }
+        // LONG1/LONG4: byte count then a little-endian two's-complement int.
+        b'\x8a' => {
+            let length = usize::from(*data.get(*pos)?);
+            *pos += 1;
+            let end = pos.checked_add(length)?;
+            let bytes = data.get(*pos..end)?;
+            *pos = end;
+            stack.push(value::bigint_new(pickle_legacy_bigint(bytes)));
+            Some(PickleLegacyStep::Continue)
+        }
+        b'\x8b' => {
+            let end = pos.checked_add(4)?;
+            let length = u32::from_le_bytes(data.get(*pos..end)?.try_into().ok()?);
+            *pos = end;
+            let end = pos.checked_add(usize::try_from(length).ok()?)?;
+            let bytes = data.get(*pos..end)?;
+            *pos = end;
+            stack.push(value::bigint_new(pickle_legacy_bigint(bytes)));
+            Some(PickleLegacyStep::Continue)
+        }
+        // SHORT_BINUNICODE/BINUNICODE: UTF-8 text with a fixed-width length.
+        b'\x8c' => {
+            let length = usize::from(*data.get(*pos)?);
+            *pos += 1;
+            let end = pos.checked_add(length)?;
+            let text = std::str::from_utf8(data.get(*pos..end)?).ok()?;
+            *pos = end;
+            stack.push(value::str_alloc(text.to_string()));
+            Some(PickleLegacyStep::Continue)
+        }
+        b'X' => {
+            let end = pos.checked_add(4)?;
+            let length = u32::from_le_bytes(data.get(*pos..end)?.try_into().ok()?);
+            *pos = end;
+            let end = pos.checked_add(usize::try_from(length).ok()?)?;
+            let text = std::str::from_utf8(data.get(*pos..end)?).ok()?;
+            *pos = end;
+            stack.push(value::str_alloc(text.to_string()));
+            Some(PickleLegacyStep::Continue)
+        }
+        _ => None,
+    }
+}
+
+/// Reads a CPython pickle stream containing the legacy iterator shapes the
+/// stdlib compatibility tests restore.
+///
+/// The supported subset is the one those streams use: protocol 0/2/3/4
+/// headers, integers (including the protocol-0 `LONG` text form and
+/// binary `LONG1`/`LONG4`), strings, tuples, `GLOBAL`/`STACK_GLOBAL`,
+/// `REDUCE` and `BUILD`. `STOP` yields the object. Everything outside the
+/// subset reports `None` so the caller keeps the format-mismatch error.
+///
+/// Values on the operand stack live in Rust memory, so each opcode runs with
+/// the stack registered as scoped GC roots; opcodes may import modules, call
+/// constructors and allocate tuples.
+fn pickle_decode_legacy(data: &[u8]) -> Option<i64> {
+    let mut stack: Vec<i64> = Vec::new();
+    let mut marks: Vec<usize> = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        data.get(pos)?;
+        let roots = heap::root_values(&stack);
+        let step = pickle_legacy_step(data, &mut pos, &mut stack, &mut marks);
+        heap::release_roots(roots);
+        match step? {
+            PickleLegacyStep::Continue => {}
+            PickleLegacyStep::Stop(value) => return Some(value),
+            PickleLegacyStep::Raised => return Some(NONE),
+        }
     }
 }
 
@@ -902,6 +1376,11 @@ fn pickle_unpickler_find_class(args: &[i64]) -> i64 {
             ),
         );
     };
+    // Python-2 global names (`__builtin__`, `xrange`) resolve to their
+    // Python-3 definitions, like CPython's `_compat_pickle` table.
+    let (mapped_module, mapped_name) = pickle_legacy_global_name(module_name, name);
+    let module_name = mapped_module.as_str();
+    let name = mapped_name.as_str();
     let module_value = match registry_lookup(module_name) {
         Some(module) => module,
         // A native module that has not been inserted into `sys.modules` yet
@@ -912,8 +1391,13 @@ fn pickle_unpickler_find_class(args: &[i64]) -> i64 {
         // resolves already-loaded compiled modules and raises the same
         // `ModuleNotFoundError` CPython does.
         None => {
+            // The mapped module may differ from the original argument, so the
+            // importer receives a fresh string value; root it across the call.
+            let mapped_module_arg = value::str_alloc(module_name.to_string());
+            let roots = heap::root_values(std::slice::from_ref(&mapped_module_arg));
             let imported =
-                crate::modules::builtins::import_from_core(std::slice::from_ref(&module_arg));
+                crate::modules::builtins::import_from_core(std::slice::from_ref(&mapped_module_arg));
+            heap::release_roots(roots);
             if exc::pending() {
                 return NONE;
             }

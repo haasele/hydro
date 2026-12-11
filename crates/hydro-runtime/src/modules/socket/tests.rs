@@ -884,3 +884,169 @@ fn wrap_socket_reports_unsupported_and_missing_hostname() {
 
     let _ = method(socket, "close", &[]);
 }
+
+#[cfg(unix)]
+#[test]
+fn cmsg_sizes_match_the_platform_macros() {
+    exc::init();
+    for length in [0_i64, 1, 4, 16, 4096] {
+        let space = call("socket", "CMSG_SPACE", &[encode_int(length)]);
+        assert!(!exc::pending(), "CMSG_SPACE({length}) failed");
+        // SAFETY: the macro is pure arithmetic on an in-range value.
+        let expected_space = unsafe { libc::CMSG_SPACE(length as libc::c_uint) };
+        assert_eq!(
+            value::as_integer(space),
+            Some(i64::from(expected_space)),
+            "CMSG_SPACE({length})"
+        );
+
+        let len = call("socket", "CMSG_LEN", &[encode_int(length)]);
+        assert!(!exc::pending(), "CMSG_LEN({length}) failed");
+        // SAFETY: as above.
+        let expected_len = unsafe { libc::CMSG_LEN(length as libc::c_uint) };
+        assert_eq!(
+            value::as_integer(len),
+            Some(i64::from(expected_len)),
+            "CMSG_LEN({length})"
+        );
+    }
+    // The header itself is the zero-length control message; the padded
+    // buffer adds the trailing alignment.
+    let header = call("socket", "CMSG_LEN", &[encode_int(0)]);
+    let space = call("socket", "CMSG_SPACE", &[encode_int(0)]);
+    assert!(!exc::pending());
+    assert!(
+        value::as_integer(space).unwrap() >= value::as_integer(header).unwrap(),
+        "CMSG_SPACE(0) must include the trailing padding"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cmsg_rejects_out_of_range_lengths() {
+    exc::init();
+    for name in ["CMSG_SPACE", "CMSG_LEN"] {
+        for length in [-1_i64, i64::from(i32::MAX)] {
+            let _ = call("socket", name, &[encode_int(length)]);
+            assert_eq!(
+                exc::pending_tag(),
+                crate::exc::OVERFLOW_ERROR as i64,
+                "{name}({length})"
+            );
+            assert!(context_error_message().contains("argument out of range"));
+            exc::clear();
+        }
+        // CPython parses the length with `n`, so a non-int is a TypeError.
+        let _ = call("socket", name, &[value::str_alloc("8".to_string())]);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64, "{name}");
+        exc::clear();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fromfd_duplicates_the_descriptor_instead_of_adopting_it() {
+    exc::init();
+    let pair = socketpair(&[]);
+    assert!(!exc::pending(), "socketpair() failed");
+    let socks = value::as_tuple(pair).expect("socketpair tuple");
+    let (left, right) = (socks[0], socks[1]);
+    let roots = heap::root_values(&[pair, left, right]);
+
+    let fd = value::as_integer(method(left, "fileno", &[])).expect("fileno");
+    let wrapped = call(
+        "socket",
+        "fromfd",
+        &[encode_int(fd), encode_int(AF_UNIX), encode_int(SOCK_STREAM)],
+    );
+    assert!(!exc::pending(), "fromfd() failed");
+    let wrapped_roots = heap::root_values(&[wrapped]);
+    assert!(value::as_socket(wrapped).is_some());
+    let wrapped_fd = value::as_integer(method(wrapped, "fileno", &[])).expect("wrapped fileno");
+    assert_ne!(wrapped_fd, fd, "fromfd() must duplicate the descriptor");
+
+    // Data written through the duplicate reaches the peer, and the original
+    // descriptor still works afterwards: it was neither adopted nor closed.
+    let payload = value::bytes_new(b"ping".to_vec());
+    let sent = method(wrapped, "send", &[payload]);
+    assert!(!exc::pending());
+    assert_eq!(value::as_integer(sent), Some(4));
+
+    let received = method(right, "recv", &[encode_int(4)]);
+    assert!(!exc::pending());
+    assert_eq!(value::as_bytes(received), Some(b"ping".as_slice()));
+
+    let sent_again = method(left, "send", &[payload]);
+    assert!(!exc::pending(), "the caller's descriptor must stay open");
+    assert_eq!(value::as_integer(sent_again), Some(4));
+    assert_eq!(
+        value::as_bytes(method(right, "recv", &[encode_int(4)])),
+        Some(b"ping".as_slice())
+    );
+
+    method(wrapped, "close", &[]);
+    method(left, "close", &[]);
+    method(right, "close", &[]);
+    heap::release_roots(wrapped_roots);
+    heap::release_roots(roots);
+}
+
+#[cfg(unix)]
+#[test]
+fn fromfd_accepts_keywords_and_rejects_non_sockets() {
+    exc::init();
+    let pair = socketpair(&[]);
+    assert!(!exc::pending());
+    let socks = value::as_tuple(pair).expect("socketpair tuple");
+    let left = socks[0];
+    let roots = heap::root_values(&[pair, left]);
+    let fd = value::as_integer(method(left, "fileno", &[])).expect("fileno");
+
+    let wrapped = call_kw(
+        "socket",
+        "fromfd",
+        &[encode_int(fd)],
+        vec![
+            ("family".to_string(), encode_int(AF_UNIX)),
+            ("type".to_string(), encode_int(SOCK_STREAM)),
+            ("proto".to_string(), encode_int(0)),
+        ],
+    );
+    assert!(!exc::pending(), "fromfd(family=..., type=...) failed");
+    let wrapped_roots = heap::root_values(&[wrapped]);
+    assert!(value::as_socket(wrapped).is_some());
+    method(wrapped, "close", &[]);
+    method(left, "close", &[]);
+    heap::release_roots(wrapped_roots);
+    heap::release_roots(roots);
+
+    // A regular file is not a socket: `getsockopt(SO_TYPE)` fails with
+    // ENOTSOCK and `fromfd` must report OSError, like CPython's constructor.
+    let file = std::fs::File::open("/dev/null").expect("/dev/null");
+    let file_fd = {
+        use std::os::unix::io::AsRawFd;
+        file.as_raw_fd()
+    };
+    let _ = call(
+        "socket",
+        "fromfd",
+        &[encode_int(i64::from(file_fd)), encode_int(AF_UNIX), encode_int(SOCK_STREAM)],
+    );
+    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+    exc::clear();
+    assert!(
+        file.metadata().is_ok(),
+        "fromfd() must not consume the caller's descriptor"
+    );
+
+    // A negative descriptor is rejected before any syscall, as CPython does
+    // in `socket(fileno=-1)`.
+    let _ = call(
+        "socket",
+        "fromfd",
+        &[encode_int(-1), encode_int(AF_UNIX), encode_int(SOCK_STREAM)],
+    );
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    assert!(context_error_message().contains("negative file descriptor"));
+    exc::clear();
+}

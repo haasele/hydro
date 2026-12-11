@@ -71,6 +71,17 @@ pub(crate) fn build_isa(pic: bool) -> Result<OwnedTargetIsa, CodegenError> {
     flag_builder
         .set("opt_level", "speed")
         .map_err(|e| CodegenError::new(format!("invalid cranelift flag opt_level: {e}")))?;
+    // Every generated prologue reports its exact native frame extent to the
+    // collector, so a preserved frame pointer is required: the caller's stack
+    // pointer at the call is `frame_pointer + 2 * word_size` on the supported
+    // ABIs (saved frame pointer and return address/link register).
+    flag_builder
+        .set("preserve_frame_pointers", "true")
+        .map_err(|e| {
+            CodegenError::new(format!(
+                "invalid cranelift flag preserve_frame_pointers: {e}"
+            ))
+        })?;
     // Alias analysis is part of the `speed` tier; keep it explicit so a
     // future Cranelift default change cannot silently lose redundant-load
     // elimination on the typed-int fast paths.
@@ -166,11 +177,17 @@ struct Runtime {
     set_new: FuncId,
     set_add: FuncId,
     set_from: FuncId,
+    frozenset_new: FuncId,
+    frozenset_from: FuncId,
     range_new: FuncId,
     list_from: FuncId,
     tuple_from: FuncId,
     dict_from: FuncId,
     function_new: FuncId,
+    /// Process cache of first-class function values
+    /// (`hydro_function_cache_get`/`hydro_function_cache_put`).
+    function_cache_get: FuncId,
+    function_cache_put: FuncId,
     closure_new: FuncId,
     cell_new: FuncId,
     cell_get: FuncId,
@@ -179,6 +196,9 @@ struct Runtime {
     /// Attaches the source docstring of a generated wrapper
     /// (`hydro_function_set_doc(function, ptr, len)`).
     function_set_doc: FuncId,
+    /// Stamps the defining module on a generated function value
+    /// (`hydro_function_set_module(function, ptr, len)`).
+    function_set_module: FuncId,
     function_meta: FuncId,
     coroutine_new: FuncId,
     generator_new: FuncId,
@@ -255,12 +275,20 @@ struct Runtime {
     frame_bind: FuncId,
     safepoint: FuncId,
     frame_leave: FuncId,
-    /// Precise shadow frame for locals/return/temporaries.
-    gc_frame_push: FuncId,
+    /// Precise shadow frame for locals/return/temporaries. The `_sp` variant
+    /// also records the exact native stack extent of the generated frame so
+    /// the conservative scan can skip its (possibly stale) spill slots.
+    gc_frame_push_sp: FuncId,
     gc_frame_pop: FuncId,
+    /// Narrows the scanned prefix of the innermost precise frame.
+    gc_frame_used: FuncId,
     /// Registered ranges over argument/literal stack arrays.
     gc_scope_push: FuncId,
     gc_scope_pop: FuncId,
+    /// Announces a fiber's creation-time argument buffer from the entry
+    /// wrapper, and releases it from the target prologue.
+    fiber_release_args: FuncId,
+    fiber_finish_args_release: FuncId,
     exc_pending: FuncId,
     exc_value: FuncId,
     exc_clear: FuncId,
@@ -392,6 +420,9 @@ impl Runtime {
             set_new: declare_runtime(module, "hydro_set_new", &[ptr, ptr], Some(i64t))?,
             set_add: declare_runtime(module, "hydro_set_add", &[i64t, i64t], Some(i64t))?,
             set_from: declare_runtime(module, "hydro_set_from", &[i64t], Some(i64t))?,
+            // `frozenset` builds the native immutable class instead of a set.
+            frozenset_new: declare_runtime(module, "hydro_frozenset_new", &[ptr, ptr], Some(i64t))?,
+            frozenset_from: declare_runtime(module, "hydro_frozenset_from", &[i64t], Some(i64t))?,
             range_new: declare_runtime(module, "hydro_range_new", &[i64t, i64t, i64t], Some(i64t))?,
             list_from: declare_runtime(module, "hydro_list_from", &[i64t], Some(i64t))?,
             tuple_from: declare_runtime(module, "hydro_tuple_from", &[i64t], Some(i64t))?,
@@ -403,6 +434,21 @@ impl Runtime {
                 module,
                 "hydro_function_new",
                 &[i64t, ptr, ptr, ptr, i32t],
+                Some(i64t),
+            )?,
+            // `hydro_function_cache_get(key_ptr, key_len, wrapper)` and
+            // `hydro_function_cache_put(key_ptr, key_len, function)`: the
+            // process-wide identity cache for capture-free function values.
+            function_cache_get: declare_runtime(
+                module,
+                "hydro_function_cache_get",
+                &[ptr, ptr, i64t],
+                Some(i64t),
+            )?,
+            function_cache_put: declare_runtime(
+                module,
+                "hydro_function_cache_put",
+                &[ptr, ptr, i64t],
                 Some(i64t),
             )?,
             // `wrapper` is an `i64`; `arity`, `name_len` and `capture_count`
@@ -432,6 +478,14 @@ impl Runtime {
                 "hydro_function_set_doc",
                 &[i64t, ptr, ptr],
                 None,
+            )?,
+            // Returns the stamped function value; invalid input reports
+            // `None` without raising, so the result needs no exception check.
+            function_set_module: declare_runtime(
+                module,
+                "hydro_function_set_module",
+                &[i64t, ptr, ptr],
+                Some(i64t),
             )?,
             function_meta: declare_runtime(
                 module,
@@ -734,14 +788,28 @@ impl Runtime {
             // it by name; the JIT binds it in `backend::jit::register_runtime_symbols`.
             safepoint: declare_runtime(module, "hydro_safepoint", &[], None)?,
             frame_leave: declare_runtime(module, "hydro_frame_leave", &[], None)?,
-            // Precise roots: `frame_push(base, capacity)` zero-fills the
-            // shadow frame, `frame_pop(token)` unregisters it, and
+            // Precise roots: `frame_push_sp(base, capacity, sp, stack_high)`
+            // zero-fills the shadow frame and records the generated frame's
+            // native stack extent, `frame_pop(token)` unregisters it, and
             // `frame_used(token, used)` sets the scanned prefix. Stack arrays
             // are registered with `scope_push(base, count)`/`scope_pop(token)`.
-            gc_frame_push: declare_runtime(module, "hydro_gc_frame_push", &[ptr, ptr], Some(ptr))?,
+            gc_frame_push_sp: declare_runtime(
+                module,
+                "hydro_gc_frame_push_sp",
+                &[ptr, ptr, ptr, ptr],
+                Some(ptr),
+            )?,
             gc_frame_pop: declare_runtime(module, "hydro_gc_frame_pop", &[ptr], None)?,
+            gc_frame_used: declare_runtime(module, "hydro_gc_frame_used", &[ptr, ptr], None)?,
             gc_scope_push: declare_runtime(module, "hydro_gc_scope_push", &[ptr, ptr], Some(ptr))?,
             gc_scope_pop: declare_runtime(module, "hydro_gc_scope_pop", &[ptr], None)?,
+            fiber_release_args: declare_runtime(module, "hydro_fiber_release_args", &[ptr], None)?,
+            fiber_finish_args_release: declare_runtime(
+                module,
+                "hydro_fiber_finish_args_release",
+                &[],
+                None,
+            )?,
             exc_pending: declare_runtime(module, "hydro_exc_pending", &[], Some(i64t))?,
             exc_value: declare_runtime(module, "hydro_exc_value", &[], Some(i64t))?,
             exc_clear: declare_runtime(module, "hydro_exc_clear", &[], Some(i64t))?,
@@ -1033,10 +1101,7 @@ fn lower_function<M: Module>(
             reserved,
         )?;
         lower.run()?;
-        (
-            (lower.next_temp - lower.temp_var_base) as usize,
-            lower.scratch_peak,
-        )
+        (lower.temp_peak, lower.scratch_peak)
     };
     let capacity = function
         .locals
@@ -1100,7 +1165,20 @@ fn wrapper_frame<M: Module>(
         builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
     let base = builder.ins().stack_addr(ptr_ty, slot, 0);
     let cap = builder.ins().iconst(ptr_ty, capacity as i64);
-    let token = call_val_extern(module, builder, runtime.gc_frame_push, &[base, cap]);
+    // Same frame extent as a lowered body (see `Lower::native_frame_extent`):
+    // the wrapper is generated code too, so its spill slots must not be
+    // conservatively scanned either.
+    let sp = builder.ins().get_stack_pointer(ptr_ty);
+    let frame_pointer = builder.ins().get_frame_pointer(ptr_ty);
+    let up = builder
+        .ins()
+        .iadd_imm(frame_pointer, 2 * i64::from(ptr_ty.bytes()));
+    let token = call_val_extern(
+        module,
+        builder,
+        runtime.gc_frame_push_sp,
+        &[base, cap, sp, up],
+    );
     Ok(WrapperRoots {
         slot,
         token,
@@ -1132,6 +1210,45 @@ fn wrapper_frame_pop<M: Module>(
     roots: &WrapperRoots,
 ) {
     call_void_extern(module, builder, runtime.gc_frame_pop, &[roots.token]);
+}
+
+/// Drops the wrapper's temporary argument roots once the values have been
+/// copied into the callee's frame locals.
+///
+/// The roots are needed while arguments are loaded and dynamically bound
+/// (defaults, `*args`, `**kwargs` allocate), but they must not survive into
+/// the callee: a generator body that rebinds a parameter would otherwise
+/// keep the original argument reachable. The callee publishes its own
+/// parameters into its shadow frame before its first safepoint, so the values
+/// stay live across the call; there is no allocation between this clear and
+/// that publication.
+fn wrapper_clear_args(
+    builder: &mut FunctionBuilder,
+    roots: &WrapperRoots,
+    count: usize,
+) -> Result<(), CodegenError> {
+    let none = builder.ins().iconst(types::I64, NONE_TAG);
+    for index in 0..count.min(roots.capacity) {
+        let offset = i32::try_from(index * 8)
+            .map_err(|_| CodegenError::new("wrapper GC root slot offset out of range"))?;
+        builder.ins().stack_store(none, roots.slot, offset);
+    }
+    Ok(())
+}
+
+/// Announces the entry wrapper's argument buffer so the target prologue can
+/// release it once the values live in frame locals.
+///
+/// Called before the arguments are loaded: the buffer must stay valid for the
+/// loads, and this call carries no tagged values, so it cannot force them to
+/// be spilled into the conservatively scanned stack.
+fn wrapper_note_fiber_args<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    runtime: &Runtime,
+    argv: Value,
+) {
+    call_void_extern(module, builder, runtime.fiber_release_args, &[argv]);
 }
 
 fn push_wrapper_arg(
@@ -1179,6 +1296,12 @@ fn define_wrapper<M: Module>(
                 "internal error: wrapper {index} has no argv parameter"
             ))
         })?;
+        // Generator/coroutine wrappers are fiber entry points. Announce the
+        // creation buffer before loading it; the target prologue releases it
+        // once the values are copied into frame locals.
+        if function.is_generator || function.is_async {
+            wrapper_note_fiber_args(module, &mut builder, runtime, argv);
+        }
         let epilogue = builder.create_block();
         let ret_var = Variable::from_u32(function.params.len() as u32);
         builder.declare_var(ret_var, types::I64);
@@ -1214,6 +1337,13 @@ fn define_wrapper<M: Module>(
                 wrapper_root(&mut builder, &roots, position, value)?;
                 args.push(value);
             }
+        }
+
+        // The values now live in the target's parameters; a fiber body that
+        // rebinds a parameter must not be kept alive by the wrapper's copies.
+        // The creation buffer is released by the target prologue.
+        if function.is_generator || function.is_async {
+            wrapper_clear_args(&mut builder, &roots, args.len())?;
         }
 
         let reference = declare_ref(module, &mut builder, target);
@@ -1273,6 +1403,11 @@ fn define_full_wrapper<M: Module>(
                 "internal error: full wrapper {index} has no argv parameter"
             ))
         })?;
+        // See `define_wrapper`: a generator/coroutine wrapper is a fiber
+        // entry point.
+        if function.is_generator || function.is_async {
+            wrapper_note_fiber_args(module, &mut builder, runtime, argv);
+        }
         let mut values = Vec::with_capacity(function.params.len());
         let roots = wrapper_frame(
             module,
@@ -1288,6 +1423,10 @@ fn define_full_wrapper<M: Module>(
                 .load(types::I64, MemFlags::new(), argv, offset);
             wrapper_root(&mut builder, &roots, position, value)?;
             values.push(value);
+        }
+        // See `define_wrapper`: a fiber body owns the values from here on.
+        if function.is_generator || function.is_async {
+            wrapper_clear_args(&mut builder, &roots, values.len())?;
         }
         let reference = declare_ref(module, &mut builder, target);
         let call = builder.ins().call(reference, &values);
@@ -1417,6 +1556,12 @@ fn wrapper_const<M: Module>(
             }
             let value = call_val_extern(module, builder, runtime.tuple_new, &[len_ptr, ptr]);
             call_void_extern(module, builder, runtime.gc_scope_pop, &[scope]);
+            // Drop the dead argument copies; the scope is gone, so the
+            // conservative stack scan would otherwise keep them alive.
+            let none = builder.ins().iconst(types::I64, NONE_TAG);
+            for index in 0..items.len() {
+                builder.ins().stack_store(none, slot, (index * 8) as i32);
+            }
             value
         }
     })
@@ -2023,7 +2168,7 @@ struct Lower<'a, 'b, M: Module> {
     needs_handler_unwind: bool,
     /// Explicit, 8-byte-aligned stack slot backing the precise shadow frame.
     root_slot: StackSlot,
-    /// Token returned by `hydro_gc_frame_push`; valid until the epilogue.
+    /// Token returned by `hydro_gc_frame_push_sp`; valid until the epilogue.
     root_token: Variable,
     /// Last line number reported to the runtime. Loops execute the same
     /// static statement repeatedly; comparing against this cache avoids a
@@ -2031,6 +2176,11 @@ struct Lower<'a, 'b, M: Module> {
     line_cache: Variable,
     /// Number of tagged shadow slots (`root_slot` size / 8).
     root_capacity: usize,
+    /// Highest number of temporary slots any single statement reserved.
+    temp_peak: usize,
+    /// Number of `temp_var` ids declared so far. Temporary ids are reused
+    /// across statements, so each Cranelift variable is declared only once.
+    declared_temps: u32,
     /// First shadow index reserved for `temp_var` roots.
     temp_root_base: usize,
     /// First Cranelift variable id handed out by `temp_var`.
@@ -2053,6 +2203,12 @@ struct Lower<'a, 'b, M: Module> {
     /// exceptions must be cleared before transferring control out of them.
     suppress_pending: usize,
     next_temp: u32,
+    /// Whether any statement has already narrowed the frame's scanned prefix.
+    /// Calls emitted after the first narrowing re-publish the live prefix
+    /// before they can enter the runtime.
+    frame_narrowed: bool,
+    /// Whether the current block already widened the prefix after a narrow.
+    statement_widened: bool,
     terminated: bool,
     func_refs: HashMap<FuncId, FuncRef>,
 }
@@ -2125,6 +2281,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             root_token,
             line_cache,
             root_capacity: capacity,
+            temp_peak: 0,
+            declared_temps: 0,
             temp_root_base: locals + 1,
             temp_var_base,
             scratch_base: locals + 1 + temp_roots,
@@ -2137,6 +2295,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             finally_slots: Vec::new(),
             suppress_pending: 0,
             next_temp: temp_var_base,
+            frame_narrowed: false,
+            statement_widened: false,
             terminated: false,
             func_refs: HashMap::new(),
         })
@@ -2162,7 +2322,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .builder
             .ins()
             .stack_addr(self.ptr_ty, self.root_slot, 0);
-        let token = self.call_rt(self.runtime.gc_frame_push, &[base, capacity])?;
+        let (sp, stack_high) = self.native_frame_extent();
+        let token = self.call_rt(
+            self.runtime.gc_frame_push_sp,
+            &[base, capacity, sp, stack_high],
+        )?;
         self.builder.declare_var(self.root_token, self.ptr_ty);
         self.builder.def_var(self.root_token, token);
 
@@ -2203,6 +2367,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             })?;
             self.define_var(var, value)?;
         }
+        // A generator/coroutine body runs on a fiber whose entry wrapper
+        // announced the creation buffer. Every parameter is now in a precise
+        // local slot, so the original argument values can be released
+        // (`test_contextlib.test_nokeepref` observes this with weak refs).
+        if self.is_generator || self.is_async {
+            let id = self.runtime.fiber_finish_args_release;
+            self.call_void(id, &[]);
+        }
 
         self.emit_frame_enter()?;
         // Every function (including the module body) polls once on entry so a
@@ -2240,6 +2412,28 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
     fn none(&mut self) -> Value {
         self.builder.ins().iconst(types::I64, NONE_TAG)
+    }
+
+    /// The generated function's exact native stack extent: its own lowered
+    /// stack pointer and the caller's stack pointer at the call that entered
+    /// it.
+    ///
+    /// With `preserve_frame_pointers` enabled (see [`build_isa`]), Cranelift
+    /// puts the standard frame record at the top of the frame: the saved
+    /// frame pointer at `fp` and the return address (x86_64) or link
+    /// register (AArch64) at `fp + word_size`. The caller's stack pointer
+    /// before that call is therefore `fp + 2 * word_size` on both ABIs, so
+    /// `[sp, up)` covers exactly this frame and its call linkage. Bytes
+    /// outside it belong to the Rust caller's frame and stay conservatively
+    /// scanned.
+    fn native_frame_extent(&mut self) -> (Value, Value) {
+        let sp = self.builder.ins().get_stack_pointer(self.ptr_ty);
+        let frame_pointer = self.builder.ins().get_frame_pointer(self.ptr_ty);
+        let up = self
+            .builder
+            .ins()
+            .iadd_imm(frame_pointer, 2 * i64::from(self.ptr_ty.bytes()));
+        (sp, up)
     }
 
     fn tagged_int(&mut self, value: i64) -> Value {
@@ -2284,6 +2478,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let var = Variable::from_u32(self.next_temp);
         self.next_temp += 1;
         let ordinal = (var.as_u32() - self.temp_var_base) as usize;
+        self.temp_peak = self.temp_peak.max(ordinal + 1);
         let index = self.temp_root_base + ordinal;
         if index >= self.scratch_base {
             let function_name = self.name;
@@ -2291,7 +2486,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 "function {function_name} exceeds its GC root capacity (temporary {ordinal})"
             )));
         }
-        self.builder.declare_var(var, types::I64);
+        // Ids are reused by the next statement, so they are declared once.
+        if ordinal >= self.declared_temps as usize {
+            self.declared_temps = ordinal as u32 + 1;
+            self.builder.declare_var(var, types::I64);
+        }
         Ok(var)
     }
 
@@ -2314,6 +2513,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     fn define_var(&mut self, var: Variable, value: Value) -> Result<(), CodegenError> {
         self.builder.def_var(var, value);
         if let Some(index) = self.root_index(var) {
+            if index >= self.temp_root_base {
+                self.ensure_frame_wide();
+            }
             self.write_root(index, value)?;
         }
         Ok(())
@@ -2337,6 +2539,94 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.builder
             .ins()
             .stack_store(value, self.root_slot, offset);
+        Ok(())
+    }
+
+    /// Publish `used` as the scanned prefix of this function's precise frame.
+    ///
+    /// Emits the ABI call directly (not through [`Self::call_void`]) so the
+    /// widening helpers cannot recurse into themselves. The frame is always
+    /// the innermost one while generated code lowers statements and blocks;
+    /// runtime helpers push and pop their own frames within a call.
+    fn emit_frame_used(&mut self, used: usize) {
+        let used = used.min(self.root_capacity);
+        let token = self.builder.use_var(self.root_token);
+        let used_value = self.builder.ins().iconst(self.ptr_ty, used as i64);
+        let id = self.runtime.gc_frame_used;
+        let reference = self.func_ref(id);
+        self.builder.ins().call(reference, &[token, used_value]);
+    }
+
+    /// Re-expose every temporary and scratch slot before the current block
+    /// writes one.
+    ///
+    /// Statement ends narrow the scanned prefix to the values that outlive the
+    /// statement, so a later temporary (or scratch operand) must widen it
+    /// again before the next runtime call can observe the slot. A widening
+    /// covers the whole reservation; dead slots stay tagged `None` because
+    /// statement ends clear them. One call per block is enough: it dominates
+    /// every subsequent write in that block.
+    fn ensure_frame_wide(&mut self) {
+        if self.terminated || !self.frame_narrowed || self.statement_widened {
+            return;
+        }
+        self.emit_frame_used(self.root_capacity);
+        self.statement_widened = true;
+    }
+
+    /// Clear the temporaries `stmt` reserved and narrow the frame to the
+    /// values that outlive it.
+    ///
+    /// `temp_snapshot`/`scratch_snapshot` are the watermarks taken at
+    /// statement entry: temporaries below them belong to enclosing statements
+    /// (a `try`'s cleanup slots, a comprehension's iterator) and stay live.
+    fn release_statement_temps(
+        &mut self,
+        temp_snapshot: u32,
+        scratch_snapshot: usize,
+    ) -> Result<(), CodegenError> {
+        let start = (temp_snapshot - self.temp_var_base) as usize;
+        let end = (self.next_temp - self.temp_var_base) as usize;
+        if start >= end {
+            // The statement allocated no temporary: its argument buffers are
+            // cleared where they are registered, and the scanned prefix may
+            // already be narrower than this point needs. Leave it alone.
+            return Ok(());
+        }
+        self.next_temp = temp_snapshot;
+        let none = self.none();
+        for ordinal in start..end {
+            self.write_root(self.temp_root_base + ordinal, none)?;
+        }
+        let temps_used = self.temp_root_base + start;
+        let live_scratch = scratch_snapshot.max(self.scratch_next);
+        let used = if live_scratch == 0 {
+            temps_used
+        } else {
+            temps_used.max(self.scratch_base + live_scratch)
+        };
+        self.emit_frame_used(used);
+        self.frame_narrowed = true;
+        self.statement_widened = false;
+        Ok(())
+    }
+
+    /// Overwrite an argument/literal stack array with tagged `None`.
+    ///
+    /// The array is only a scope range for the duration of the call; once the
+    /// scope is popped its words are ordinary native stack memory and the
+    /// conservative scan would keep otherwise dead copies of the arguments
+    /// alive. Sizes are known at compile time, so this costs only stores.
+    fn clear_stack_array(&mut self, slot: StackSlot, count: usize) -> Result<(), CodegenError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let none = self.none();
+        for index in 0..count {
+            let offset = i32::try_from(index * 8)
+                .map_err(|_| CodegenError::new("argument GC slot offset out of range"))?;
+            self.builder.ins().stack_store(none, slot, offset);
+        }
         Ok(())
     }
 
@@ -2369,6 +2659,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// Root one value on the scratch stack and return its absolute slot.
     fn scratch_push(&mut self, value: Value) -> Result<usize, CodegenError> {
         let index = self.scratch_reserve(1)?;
+        self.ensure_frame_wide();
         self.write_root(index, value)?;
         Ok(index)
     }
@@ -2465,6 +2756,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         if self.terminated {
             return;
         }
+        // A loop body may narrow the frame before the next iteration reaches
+        // this block. Widening on the first temporary write here keeps the
+        // condition's scratch and temporary slots scannable on every pass.
+        self.frame_narrowed = true;
         let counter = self.builder.use_var(self.safepoint_counter);
         let next = self.builder.ins().iadd_imm(counter, 1);
         self.builder.def_var(self.safepoint_counter, next);
@@ -2484,6 +2779,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     fn switch_to(&mut self, block: Block) {
         self.builder.switch_to_block(block);
         self.terminated = false;
+        // The widening (if any) emitted in the previous block does not
+        // dominate this one; let the first temporary write widen again.
+        self.statement_widened = false;
     }
 
     fn jump(&mut self, block: Block) {
@@ -2584,6 +2882,26 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let target = self.exc_target;
         self.emit_jump_exc_target(target)?;
         self.switch_to(continuation);
+        Ok(())
+    }
+
+    /// Re-raises an already-raised exception object with CPython's `RERAISE`
+    /// semantics.
+    ///
+    /// A plain `raise value` is a source-level raise and attaches the handler
+    /// active at the raise site as `__context__` when the object has none.
+    /// Re-raising a parked exception must instead preserve its context
+    /// exactly (including an explicit `__context__ = None`), so the object is
+    /// published with itself as the active handler: `raise_value` then finds
+    /// no *other* context to attach. The handler marker is popped immediately
+    /// after, before any user code can observe it.
+    fn emit_reraise(&mut self, value: Value) -> Result<(), CodegenError> {
+        let push_id = self.runtime.exc_handler_push;
+        self.call_rt(push_id, &[value])?;
+        let raise_id = self.runtime.raise_value;
+        self.call_rt(raise_id, &[value])?;
+        let pop_id = self.runtime.exc_handler_pop;
+        self.call_rt(pop_id, &[])?;
         Ok(())
     }
 
@@ -2808,8 +3126,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // exception target, re-raising the parked exception object first.
         self.switch_to(exceptional);
         let value = self.builder.use_var(info.pending_root);
-        let raise_id = self.runtime.raise_value;
-        self.call_rt(raise_id, &[value])?;
+        self.emit_reraise(value)?;
         let target = info.outer_exc;
         self.emit_jump_exc_target(target)?;
         Ok(())
@@ -2892,7 +3209,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// activation so `sys._getframe` can observe live locals.
     ///
     /// The slot base is the same shadow frame registered by
-    /// `hydro_gc_frame_push`; the names blob is a NUL-separated UTF-8 list in
+    /// `hydro_gc_frame_push_sp`; the names blob is a NUL-separated UTF-8 list in
     /// local-slot order. Both live in stack slots for the activation's
     /// lifetime and are only decoded if frame introspection materialises the
     /// record.
@@ -3013,6 +3330,13 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         if self.terminated {
             return Ok(());
         }
+        // Temporaries allocated while lowering this statement are dead once it
+        // completes. Remember the watermarks so their shadow slots can be
+        // cleared (and the scanned prefix narrowed) without disturbing the
+        // temporaries an enclosing statement still holds live.
+        let temp_snapshot = self.next_temp;
+        let scratch_snapshot = self.scratch_next;
+        self.statement_widened = false;
         self.set_line(stmt.line)?;
         match &stmt.kind {
             StmtKind::Expr(expr) => {
@@ -3298,6 +3622,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     ],
                 )?;
                 self.close_scope(captures_scope);
+                self.clear_stack_array(captures_slot, captures.len())?;
                 self.emit_exc_check()?;
                 // Metadata attachment allocates (default values, trampoline
                 // registration); keep the new closure in a permanent root slot
@@ -3473,6 +3798,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.close_scope(attr_names_scope);
                 self.close_scope(funcs_scope);
                 self.close_scope(names_scope);
+                self.clear_stack_array(bases_slot, bases.len())?;
+                self.clear_stack_array(attr_values_slot, attributes.len())?;
+                self.clear_stack_array(attr_names_slot, attributes.len())?;
+                self.clear_stack_array(funcs_slot, methods.len())?;
+                self.clear_stack_array(names_slot, methods.len())?;
                 self.scratch_release(mark)?;
                 self.emit_exc_check()?;
                 let var = self.local_var(*target)?;
@@ -3657,6 +3987,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 )?;
             }
         }
+        if !self.terminated {
+            self.release_statement_temps(temp_snapshot, scratch_snapshot)?;
+        }
         Ok(())
     }
 
@@ -3670,6 +4003,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         else_body: &'a [Stmt],
     ) -> Result<(), CodegenError> {
         let local = self.local_var(var)?;
+        // A plain range loop: the condition and tail blocks are re-entered
+        // after the body may have narrowed the frame.
+        self.frame_narrowed = true;
         let statically_zero = match step {
             Some(expr) => matches!(
                 &expr.kind,
@@ -3940,6 +4276,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             }
         }
         self.switch_to(after);
+        // The last yielded value only lived in the loop's output slot; drop
+        // the dead copy so the conservative stack scan cannot retain it.
+        self.clear_stack_array(out_slot, 1)?;
         Ok(())
     }
 
@@ -3978,7 +4317,67 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.emit_exc_check()?;
 
         self.lower_comp_level(clauses, 0, result_var, emit)?;
+        // CPython runs an eager comprehension in its own frame, so its target
+        // variables die when the comprehension finishes. Here the targets are
+        // synthetic `$compN` locals of the enclosing function; clearing them
+        // keeps the last iterated element from staying rooted until this
+        // function returns (which would retain a whole object cycle).
+        let none = self.none();
+        for clause in clauses {
+            self.clear_comp_target(&clause.target, none)?;
+        }
         Ok(self.builder.use_var(result_var))
+    }
+
+    /// Overwrite every synthetic local bound by a comprehension target with
+    /// tagged `None`, recursing through sequence targets.
+    ///
+    /// Only [`CompTarget::Name`]/[`UnpackTarget::Name`] refer to the
+    /// implicitly created `$compN` slots. Attribute/subscript targets bind
+    /// through the runtime and own no local, so nothing is cleared for them.
+    fn clear_comp_target(
+        &mut self,
+        target: &'a CompTarget,
+        none: Value,
+    ) -> Result<(), CodegenError> {
+        match target {
+            CompTarget::Name(id) => {
+                let var = self.local_var(*id)?;
+                self.define_var(var, none)?;
+            }
+            CompTarget::Unpack(targets) => {
+                for target in targets {
+                    self.clear_unpack_target(target, none)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursive half of [`Self::clear_comp_target`].
+    fn clear_unpack_target(
+        &mut self,
+        target: &'a UnpackTarget,
+        none: Value,
+    ) -> Result<(), CodegenError> {
+        match target {
+            UnpackTarget::Name(id) => {
+                let var = self.local_var(*id)?;
+                self.define_var(var, none)?;
+            }
+            UnpackTarget::Star(inner) => self.clear_unpack_target(inner, none)?,
+            UnpackTarget::Nested(targets) => {
+                for target in targets {
+                    self.clear_unpack_target(target, none)?;
+                }
+            }
+            UnpackTarget::Cell(_) | UnpackTarget::Global { .. } => {
+                // A comprehension target never binds a cell or a module
+                // global; keep the match explicit for future IR variants.
+            }
+            UnpackTarget::Attr { .. } | UnpackTarget::Subscript { .. } => {}
+        }
+        Ok(())
     }
 
     /// Lower one `for target in iterable if ...` level of a comprehension.
@@ -4060,6 +4459,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.jump(loop_block);
         }
         self.switch_to(after);
+        // The comprehension's last yielded element lived only in the output
+        // slot; clear the dead copy before the enclosing expression continues.
+        self.clear_stack_array(out_slot, 1)?;
+        // The exhausted iterator still references the source sequence (which
+        // may itself reference the last element); clear it so an eager
+        // comprehension releases its loop state when it finishes, like
+        // CPython's comprehension frame.
+        let none = self.none();
+        self.define_var(iter_var, none)?;
         Ok(())
     }
 
@@ -4416,8 +4824,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                             .brif(failed, unmatched, &[], restore, &[]);
                         self.switch_to(restore);
                         let exception = self.builder.use_var(parked);
-                        let raise_id = self.runtime.raise_value;
-                        self.call_rt(raise_id, &[exception])?;
+                        self.emit_reraise(exception)?;
                         self.jump(dispatch);
                         self.switch_to(dispatch);
                         self.builder
@@ -4714,8 +5121,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.builder.ins().brif(is_none, done, &[], reraise, &[]);
 
         self.switch_to(reraise);
-        let raise_id = self.runtime.raise_value;
-        self.call_rt(raise_id, &[remainder])?;
+        self.emit_reraise(remainder)?;
         let target = handler_exc;
         self.emit_jump_exc_target(target)?;
 
@@ -4835,8 +5241,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // exception object, preserving type, message and location.
                 if let Some(exc_var) = self.current_exc {
                     let value = self.builder.use_var(exc_var);
-                    let id = self.runtime.raise_value;
-                    self.call_rt(id, &[value])?;
+                    self.emit_reraise(value)?;
                     let target = self.exc_target;
                     self.emit_jump_exc_target(target)?;
                 } else if let Some(slot) = self.finally_slots.last().copied() {
@@ -4856,8 +5261,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         .brif(has_value, parked, &[], fallback, &[]);
 
                     self.switch_to(parked);
-                    let id = self.runtime.raise_value;
-                    self.call_rt(id, &[value])?;
+                    self.emit_reraise(value)?;
                     let target = self.exc_target;
                     self.emit_jump_exc_target(target)?;
 
@@ -5160,6 +5564,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 )?;
                 self.close_scope(interpolations_scope);
                 self.close_scope(strings_scope);
+                self.clear_stack_array(interpolations_slot, interpolation_values.len())?;
+                self.clear_stack_array(strings_slot, string_values.len())?;
                 self.scratch_release(mark)?;
                 self.emit_exc_check()?;
                 Ok(result)
@@ -5199,6 +5605,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let result = self.call_rt(id, &[argc, keys_ptr, values_ptr])?;
                 self.close_scope(values_scope);
                 self.close_scope(keys_scope);
+                self.clear_stack_array(value_slot, pairs.len())?;
+                self.clear_stack_array(key_slot, pairs.len())?;
                 self.scratch_release(mark)?;
                 self.emit_exc_check()?;
                 Ok(result)
@@ -5831,6 +6239,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.close_scope(star_scope);
             self.close_scope(kw_scope);
             self.close_scope(argv_scope);
+            self.clear_stack_array(star_slot, 1)?;
+            self.clear_stack_array(map_slot, 1)?;
+            self.clear_stack_array(kw_slot, pairs)?;
+            self.clear_stack_array(argv_slot, args.len())?;
             result
         } else if keywords.is_empty() {
             let argv_scope = self.open_scope(argv, args.len())?;
@@ -5838,6 +6250,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             let result: Result<Value, CodegenError> =
                 self.call_rt(id, &[receiver, name, name_len, argc, argv]);
             self.close_scope(argv_scope);
+            self.clear_stack_array(argv_slot, args.len())?;
             result
         } else {
             let argv_scope = self.open_scope(argv, args.len())?;
@@ -5847,9 +6260,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.call_rt(id, &[receiver, name, name_len, argc, argv, kwargc, kw_argv]);
             self.close_scope(kw_scope);
             self.close_scope(argv_scope);
+            self.clear_stack_array(kw_slot, pairs)?;
+            self.clear_stack_array(argv_slot, args.len())?;
             result
         };
         self.close_scope(receiver_scope);
+        self.clear_stack_array(receiver_slot, 1)?;
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -5968,6 +6384,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.close_scope(star_scope);
         self.close_scope(kw_scope);
         self.close_scope(argv_scope);
+        self.clear_stack_array(star_slot, 1)?;
+        self.clear_stack_array(map_slot, 1)?;
+        self.clear_stack_array(kw_slot, pairs)?;
+        self.clear_stack_array(argv_slot, args.len())?;
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -6062,6 +6482,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 ],
             );
             self.close_scope(argv_scope);
+            self.clear_stack_array(argv_slot, args.len())?;
             result
         } else {
             let kwargc = self
@@ -6085,6 +6506,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             );
             self.close_scope(kw_scope);
             self.close_scope(argv_scope);
+            self.clear_stack_array(kw_slot, pairs)?;
+            self.clear_stack_array(argv_slot, args.len())?;
             result
         };
         self.scratch_release(mark)?;
@@ -6239,6 +6662,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.terminated = true;
 
         self.switch_to(join);
+        // The fallback's argument buffer is dead on both paths; clear it so
+        // the conservative stack scan cannot retain the operand.
+        self.clear_stack_array(argv_slot, 1)?;
         self.builder
             .block_params(join)
             .first()
@@ -6424,6 +6850,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             &[path_ptr, path_len, member_ptr, member_len, argc, argv],
         )?;
         self.close_scope(scope);
+        self.clear_stack_array(argv_slot, args.len())?;
         self.scratch_release(mark)?;
         self.emit_exc_check()?;
         Ok(result)
@@ -6512,6 +6939,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let id = self.runtime.call;
         let result = self.call_rt(id, &[function, argc, argv])?;
         self.close_scope(scope);
+        self.clear_stack_array(argv_slot, args.len())?;
         self.scratch_release(mark)?;
         self.emit_exc_check()?;
         Ok(result)
@@ -6578,6 +7006,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let scope = self.open_scope(items_ptr, values.len())?;
         let result = self.call_rt(id, &[argc, items_ptr])?;
         self.close_scope(scope);
+        self.clear_stack_array(slot, values.len())?;
         self.scratch_release(mark)?;
         self.emit_exc_check()?;
         Ok(result)
@@ -6646,6 +7075,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let scope = self.open_scope(ptr, items.len())?;
                 let result = self.call_rt(id, &[len, ptr])?;
                 self.close_scope(scope);
+                self.clear_stack_array(slot, items.len())?;
                 self.scratch_release(mark)?;
                 Ok(result)
             }
@@ -6711,6 +7141,34 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let name = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
         let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
         let flags = self.function_flags(function);
+        // A `def` creates one function object in CPython; every later
+        // reference to the name loads that same object. Consult the process
+        // cache first so `f is f` holds, attribute writes persist and default
+        // expressions are evaluated once. The key is unique to this program's
+        // source and function id; the wrapper check inside the runtime keeps a
+        // recompiled program from reusing a stale value.
+        let key = format!("\0hydro.fn\0{}\0{}", self.program.source_name, id);
+        let (key_slot, key_len) = make_bytes_slot(&mut self.builder, key.as_bytes())?;
+        let key_ptr = self.builder.ins().stack_addr(self.ptr_ty, key_slot, 0);
+        let key_len = self.builder.ins().iconst(self.ptr_ty, key_len as i64);
+        let cached = self.call_rt(
+            self.runtime.function_cache_get,
+            &[key_ptr, key_len, wrapper_address],
+        )?;
+        let result_var = self.temp_var()?;
+        let cached_block = self.builder.create_block();
+        let create_block = self.builder.create_block();
+        let join_block = self.builder.create_block();
+        let missing = self.builder.ins().icmp_imm(IntCC::Equal, cached, NONE_TAG);
+        self.builder
+            .ins()
+            .brif(missing, create_block, &[], cached_block, &[]);
+
+        self.switch_to(cached_block);
+        self.define_var(result_var, cached)?;
+        self.jump(join_block);
+
+        self.switch_to(create_block);
         let call_id = self.runtime.function_new;
         let result = self.call_rt(call_id, &[wrapper_address, arity, name, name_len, flags])?;
         // Metadata attachment allocates (defaults, trampoline registration);
@@ -6720,6 +7178,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.emit_exc_check()?;
         let result = self.builder.use_var(holder);
         let result = self.attach_function_signature(result, function, id)?;
+        let result = self.call_rt(self.runtime.function_cache_put, &[key_ptr, key_len, result])?;
+        self.define_var(result_var, result)?;
+        self.jump(join_block);
+
+        self.switch_to(join_block);
+        let result = self.builder.use_var(result_var);
         Ok(result)
     }
 
@@ -6771,6 +7235,20 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // the parameter defaults are evaluated.
         let mark = self.scratch_mark();
         self.scratch_push(value)?;
+        // CPython stamps a freshly defined function with its defining
+        // module's `__name__`. Do it here, before the value is cached or
+        // bound, so `f.__globals__` resolves the module even for a nested
+        // function that no namespace holds. Cache hits keep the module the
+        // first created value carried.
+        let program: &'a Program = self.program;
+        let module: &'a str = program.module_of(id);
+        if !module.is_empty() {
+            let (slot, len) = make_bytes_slot(&mut self.builder, module.as_bytes())?;
+            let module_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+            let module_len = self.builder.ins().iconst(self.ptr_ty, len as i64);
+            let call_id = self.runtime.function_set_module;
+            self.call_rt(call_id, &[value, module_ptr, module_len])?;
+        }
         // The leading string statement of the definition is the function's
         // `__doc__`. It lives in the IR body, so attach it here where both
         // named functions and closures publish their metadata; the value is
@@ -6882,6 +7360,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             ],
         )?;
         self.close_scope(defaults_scope);
+        self.clear_stack_array(defaults, count)?;
         self.scratch_release(mark)?;
         self.emit_exc_check()?;
         Ok(value)
@@ -7096,6 +7575,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.call_rt(id, &[callee, argc, argv])
         };
         self.close_scope(argv_scope);
+        if let Some(star_slot) = star_slot {
+            self.clear_stack_array(star_slot, 1)?;
+        }
+        self.clear_stack_array(argv_slot, args.len())?;
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -7137,6 +7620,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let id = self.runtime.deferred_call;
         let result = self.call_rt(id, &[argc, argv])?;
         self.close_scope(scope);
+        self.clear_stack_array(argv_slot, count)?;
         self.scratch_release(mark)?;
         self.emit_exc_check()?;
         Ok(result)
@@ -7320,6 +7804,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 .ok_or_else(|| {
                     CodegenError::new("internal error: class initializer returned no value")
                 })?;
+            self.clear_stack_array(slot, args.len())?;
             self.emit_exc_check()?;
             return Ok(self.builder.use_var(instance_holder));
         }
@@ -7421,6 +7906,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             };
             let result = self.call_rt(runtime_id, &[entry, argc, argv])?;
             self.close_scope(scope);
+            self.clear_stack_array(argv_slot, values.len())?;
             self.scratch_release(mark)?;
             self.emit_exc_check()?;
             return Ok(result);
@@ -7580,6 +8066,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let result = self.call_rt(id, &[function, argc, argv, kwargc, kw_argv])?;
         self.close_scope(kw_scope);
         self.close_scope(argv_scope);
+        self.clear_stack_array(kw_slot, pairs)?;
+        self.clear_stack_array(argv_slot, args.len())?;
         self.scratch_release(mark)?;
         self.emit_exc_check()?;
         Ok(result)
@@ -7669,6 +8157,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let id = self.runtime.call;
         let result = self.call_rt(id, &[function, argc_value, argv_ptr])?;
         self.close_scope(scope);
+        self.clear_stack_array(argv, argc)?;
         self.scratch_release(mark)?;
         self.emit_exc_check()?;
         Ok(result)
@@ -7715,6 +8204,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             ],
         );
         self.close_scope(scope);
+        self.clear_stack_array(argv_slot, argc)?;
         let result = result?;
         self.emit_exc_check()?;
         Ok(result)
@@ -7952,6 +8442,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let argc = self.builder.ins().iconst(types::I64, values.len() as i64);
                 let id = self.runtime.print;
                 let result = self.call_rt(id, &[argc, argv])?;
+                self.clear_stack_array(slot, values.len())?;
                 self.emit_exc_check()?;
                 Ok(result)
             }
@@ -7972,6 +8463,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let argc = self.builder.ins().iconst(self.ptr_ty, values.len() as i64);
                 let id = self.runtime.bytes_build;
                 let result = self.call_rt(id, &[argc, argv])?;
+                self.clear_stack_array(slot, values.len())?;
                 self.emit_exc_check()?;
                 Ok(result)
             }
@@ -8008,9 +8500,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.emit_exc_check()?;
                 Ok(result)
             }
-            Builtin::Set | Builtin::Frozenset => {
-                // Hydro has a single immutable set representation, so
-                // `frozenset(...)` shares the `set(...)` lowering.
+            Builtin::Set => {
                 let name = builtin.name();
                 match values.len() {
                     0 => {
@@ -8025,6 +8515,32 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     }
                     1 => {
                         let id = self.runtime.set_from;
+                        let result = self.call_rt(id, &values[..1])?;
+                        self.emit_exc_check()?;
+                        Ok(result)
+                    }
+                    actual => Err(CodegenError::new(format!(
+                        "builtin {name} expects at most 1 argument, got {actual}"
+                    ))),
+                }
+            }
+            Builtin::Frozenset => {
+                // `frozenset` is the native immutable class, not the mutable
+                // `set` representation.
+                let name = builtin.name();
+                match values.len() {
+                    0 => {
+                        // A valid dummy pointer is required by the ABI.
+                        let slot = self.stack_array_slot(0, name)?;
+                        let dummy = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                        let argc = self.builder.ins().iconst(self.ptr_ty, 0);
+                        let id = self.runtime.frozenset_new;
+                        let result = self.call_rt(id, &[argc, dummy])?;
+                        self.emit_exc_check()?;
+                        Ok(result)
+                    }
+                    1 => {
+                        let id = self.runtime.frozenset_from;
                         let result = self.call_rt(id, &values[..1])?;
                         self.emit_exc_check()?;
                         Ok(result)
@@ -8053,12 +8569,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     [stop] => [self.tagged_int(0), *stop, one],
                     [start, stop] => [*start, *stop, one],
                     [start, stop, step] => [*start, *stop, *step],
-                    actual => {
-                        let actual = actual.len();
-                        return Err(CodegenError::new(format!(
-                            "builtin range expects 1 to 3 arguments, got {actual}"
-                        )));
-                    }
+                    // An out-of-range arity is valid Python: the call raises
+                    // `TypeError` at run time. Go through the generic builtin
+                    // dispatcher, which reports CPython's
+                    // "range expected at least/most ... arguments" message.
+                    _ => return self.lower_builtin_values(Builtin::Range, values),
                 };
                 let id = self.runtime.range_new;
                 let result = self.call_rt(id, &args)?;
@@ -8157,6 +8672,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let argc = self.builder.ins().iconst(self.ptr_ty, values.len() as i64);
                 let id = self.runtime.zip;
                 let result = self.call_rt(id, &[argc, argv])?;
+                self.clear_stack_array(slot, values.len())?;
                 self.emit_exc_check()?;
                 Ok(result)
             }
@@ -8187,7 +8703,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     }
                     let argv = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
                     let argc = self.builder.ins().iconst(self.ptr_ty, values.len() as i64);
-                    self.call_rt(self.runtime.map_many, &[argc, argv])?
+                    let many = self.call_rt(self.runtime.map_many, &[argc, argv])?;
+                    self.clear_stack_array(slot, values.len())?;
+                    many
                 } else {
                     let id = match builtin {
                         Builtin::Map => self.runtime.map,
@@ -8657,7 +9175,7 @@ mod tests {
             1,
         ));
         let object = crate::compile_object(&program).expect("module call must lower");
-        assert!(runtime_call_sites(&object, "hydro_gc_frame_push") > 0);
+        assert!(runtime_call_sites(&object, "hydro_gc_frame_push_sp") > 0);
         assert!(runtime_call_sites(&object, "hydro_gc_frame_pop") > 0);
         // The activation publishes its locals and module for frame
         // introspection.
@@ -9357,6 +9875,7 @@ mod tests {
         let object =
             crate::compile_object(&program).expect("a closure-valued class method must lower");
         assert!(runtime_call_sites(&object, "hydro_closure_new") > 0);
+        assert!(runtime_call_sites(&object, "hydro_function_set_module") > 0);
         assert!(runtime_call_sites(&object, "hydro_class_new") > 0);
     }
 
@@ -9406,6 +9925,9 @@ mod tests {
         };
         let object = crate::compile_object(&program).expect("a documented function must lower");
         assert!(runtime_call_sites(&object, "hydro_function_set_doc") > 0);
+        // The defining module is stamped on every created value, which is what
+        // lets a nested (never module-bound) function answer `__globals__`.
+        assert!(runtime_call_sites(&object, "hydro_function_set_module") > 0);
     }
 
     #[test]
@@ -11856,6 +12378,73 @@ mod tests {
     }
 
     #[test]
+    fn wrappers_release_the_fiber_creation_buffer_after_binding() {
+        let parameter = |local: LocalId, name: &str| Param {
+            local,
+            name: name.to_string(),
+            ty: Type::Any,
+            default: None,
+            default_expr: None,
+            declared: true,
+            kind: ParamKind::Positional,
+        };
+        let target = Function {
+            name: "yielder".to_string(),
+            params: vec![parameter(0, "value")],
+            capture_count: 0,
+            ret_ty: Type::Any,
+            locals: vec![LocalInfo {
+                name: "value".to_string(),
+                ty: Type::Any,
+            }],
+            body: vec![Stmt::new(
+                StmtKind::Yield {
+                    value: Some(Expr::new(ExprKind::Local(0), Type::Any, 1)),
+                },
+                1,
+            )],
+            is_async: false,
+            // A generator function's wrapper is its fiber entry point, so it
+            // emits the creation-buffer release.
+            is_generator: true,
+        };
+        let module_body = Function {
+            name: "<module>".to_string(),
+            params: Vec::new(),
+            capture_count: 0,
+            ret_ty: Type::None,
+            locals: vec![LocalInfo {
+                name: "f".to_string(),
+                ty: Type::Function,
+            }],
+            body: vec![Stmt::new(
+                StmtKind::Assign {
+                    target: 0,
+                    value: Expr::new(ExprKind::FunctionRef(1), Type::Function, 1),
+                },
+                1,
+            )],
+            is_async: false,
+            is_generator: false,
+        };
+        let program = Program {
+            source_name: "test.py".to_string(),
+            functions: vec![module_body, target],
+            main: 0,
+            initializers: Vec::new(),
+        };
+        let object = crate::compile_object(&program).expect("wrapper must lower");
+        assert!(
+            runtime_call_sites(&object, "hydro_fiber_release_args") > 0,
+            "the entry wrapper must announce the fiber's creation buffer"
+        );
+        assert!(
+            runtime_call_sites(&object, "hydro_fiber_finish_args_release") > 0,
+            "the target prologue must release the fiber's creation buffer"
+        );
+    }
+
+    #[test]
     fn ord_and_chr_builtins_lower_to_their_abi_entries() {
         let string =
             |value: &str| Expr::new(ExprKind::Const(Const::Str(value.to_string())), Type::Str, 1);
@@ -11878,5 +12467,42 @@ mod tests {
                 "{symbol} was not called"
             );
         }
+    }
+
+    /// Compiles and runs source through the frontend and the JIT. An `assert`
+    /// in the program must hold; a failing one raises and returns exit code 1.
+    fn run_source(source: &str) {
+        let program = hydro_frontend::check_source(source, "comprehension_gc.py")
+            .expect("frontend must accept the program");
+        let code = crate::run_jit(&program).expect("jit");
+        assert_eq!(code, 0, "the program raised: {source}");
+    }
+
+    #[test]
+    fn comprehension_target_is_cleared_before_collection() {
+        // CPython evaluates an eager comprehension in its own frame, so the
+        // target binding disappears when the comprehension ends. The last
+        // iterated object must therefore be collectable by a `gc.collect()`
+        // in the *enclosing* function; if the synthetic `$compN` local kept
+        // it, its `__del__` would never run here.
+        run_source(
+            "\
+import gc
+finalized = []
+
+class Marker:
+    def __del__(self):
+        finalized.append(1)
+
+def probe():
+    markers = [Marker()]
+    empty = [x for x in markers if False]
+    markers = None
+    gc.collect()
+    return len(finalized)
+
+assert probe() >= 1, 'the comprehension target kept the last element alive'
+",
+        );
     }
 }
