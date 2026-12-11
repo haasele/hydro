@@ -1981,19 +1981,15 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
         }
         let builtins = crate::modules::testinternalcapi::is_builtins_namespace(obj);
         return match dict.remove(index) {
-<<<<<<< HEAD
             Some(_) => {
                 if builtins {
                     crate::modules::testinternalcapi::note_rare_builtin_dict();
                 }
                 NONE
             }
-            // Python's `KeyError` message is the repr of the missing key.
-=======
-            Some(_) => NONE,
-            // The guard must be released before the exception allocates; the
-            // KeyError keeps the key object itself, not its rendered repr.
->>>>>>> main
+            // Python's `KeyError` message is the repr of the missing key; the
+            // payload also keeps the key object itself. The guard must be
+            // released before the exception allocates.
             None => {
                 drop(dict);
                 exc::raise_key_error(index)

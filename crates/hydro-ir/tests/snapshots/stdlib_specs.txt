@@ -6796,7 +6796,6 @@ module _hydro_sidecar
   fn alive min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   const PROTOCOL_VERSION ty=Int
   const MAX_FRAME ty=Int
-<<<<<<< HEAD
 module _testcapi
   fn config_get min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn pyobject_vectorcall min=3 max=3 ret=Any params=[] dynamic_keywords=false
@@ -6823,7 +6822,5 @@ module _testcapi
   const PY_SSIZE_T_MIN ty=Int
   const PY_SSIZE_T_MAX ty=Int
   const awaitType ty=Any
-=======
 module _posixsubprocess
   fn fork_exec min=0 max=18446744073709551615 ret=Int params=[] dynamic_keywords=false
->>>>>>> main

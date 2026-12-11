@@ -4017,20 +4017,9 @@ mod tests {
             hydro_int(1),
         );
 
-<<<<<<< HEAD
         assert_eq!(value::to_string(hydro_map(double, r5)), "[0, 2, 4, 6, 8]");
         // `filter` is lazy: its result is an iterator, not a materialised list.
         assert_eq!(collect_iter(hydro_filter(even, r8)), ["0", "2", "4", "6"]);
-=======
-        assert_eq!(
-            value::to_string(hydro_list_from(hydro_map(double, r5))),
-            "[0, 2, 4, 6, 8]"
-        );
-        assert_eq!(
-            value::to_string(hydro_list_from(hydro_filter(even, r8))),
-            "[0, 2, 4, 6]"
-        );
->>>>>>> main
         assert_eq!(hydro_exc_pending(), 0);
 
         // filter(None, ...) uses item truthiness.
@@ -4045,11 +4034,7 @@ mod tests {
             [zero, one, empty_string, x, empty_list, one_list].as_ptr(),
         );
         let filtered = hydro_filter(hydro_none(), source);
-<<<<<<< HEAD
         assert_eq!(collect_iter(filtered), ["1", "x", "[1]"]);
-=======
-        assert_eq!(value::to_string(hydro_list_from(filtered)), "[1, 'x', [1]]");
->>>>>>> main
         assert_eq!(hydro_exc_pending(), 0);
 
         // map accepts any iterable, e.g. a list.
@@ -4147,16 +4132,11 @@ mod tests {
         assert_eq!(value::to_string(hydro_exc_value()), "boom");
         hydro_exc_clear();
 
-<<<<<<< HEAD
         // `filter` is lazy: the predicate's exception surfaces on iteration.
         let filtered = hydro_filter(fail, source);
         assert_eq!(hydro_exc_pending(), 0);
         let mut out = 0i64;
         assert_eq!(hydro_iter_next(filtered, &mut out), 0);
-=======
-        let filtered = hydro_filter(fail, source);
-        let _ = hydro_list_from(filtered);
->>>>>>> main
         assert_eq!(hydro_exc_pending(), 1);
         assert_eq!(value::to_string(hydro_exc_value()), "boom");
         hydro_exc_clear();

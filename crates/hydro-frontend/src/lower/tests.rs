@@ -3106,11 +3106,7 @@ fn with_open_lowers_to_try_with_exit_guard() {
     assert!(locals[*target as usize].name.starts_with("$wexc"));
     assert!(matches!(value.kind, HExprKind::Const(Const::None)));
 
-<<<<<<< HEAD
-    let HStmtKind::Assign { target, value } = &prelude[4].kind else {
-=======
     let HStmtKind::Assign { target, value } = &with_guard_inner(&prelude[2]).kind else {
->>>>>>> main
         panic!("expected the `as f` assignment");
     };
     assert_eq!(locals[*target as usize].name, "f");
@@ -3146,15 +3142,8 @@ fn with_without_target_still_calls_enter() {
     assert!(diags.is_empty(), "{diags:?}");
     let locals = &hir.functions[0].locals;
     let (prelude, _) = with_parts(&hir.functions[0].body[0]);
-<<<<<<< HEAD
-    assert_eq!(prelude.len(), 5);
-    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
-    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
-    let HStmtKind::Expr(enter) = &prelude[4].kind else {
-=======
     assert_eq!(prelude.len(), 3);
     let HStmtKind::Expr(enter) = &with_guard_inner(&prelude[2]).kind else {
->>>>>>> main
         panic!("expected an __enter__() expression statement");
     };
     let HExprKind::MethodCall {
@@ -3227,19 +3216,10 @@ fn with_exit_runs_from_finally_after_a_raising_body() {
     // checks are part of the guard that wraps the enter statement.
     assert_eq!(
         prelude.len(),
-<<<<<<< HEAD
-        5,
-        "context expression, exception seed, protocol guards, enter"
-    );
-    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
-    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
-    let HStmtKind::Expr(enter) = &prelude[4].kind else {
-=======
         3,
         "context expression, exception seed, protocol-guarded enter"
     );
     let HStmtKind::Expr(enter) = &with_guard_inner(&prelude[2]).kind else {
->>>>>>> main
         panic!(
             "expected the __enter__() statement, got {:?}",
             prelude[4].kind
@@ -3288,28 +3268,15 @@ fn with_attribute_target_stores_the_entered_value() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let (prelude, try_stmt) = with_parts(&f.body[0]);
-<<<<<<< HEAD
-    // The context expression, the exception seed, the protocol guards and the
-    // attribute store run before the guarded body. `__enter__()` is evaluated
-    // first and the receiver afterwards, exactly like CPython's `STORE_ATTR`.
-    assert_eq!(prelude.len(), 5);
-    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
-    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
-=======
     // The context expression, the exception seed, the protocol checks and the
     // attribute store run before the guarded body. `__enter__()` is evaluated
     // first and the receiver afterwards, exactly like CPython's `STORE_ATTR`.
     assert_eq!(prelude.len(), 3);
->>>>>>> main
     let HStmtKind::SetAttr {
         object,
         name,
         value,
-<<<<<<< HEAD
-    } = &prelude[4].kind
-=======
     } = &with_guard_inner(&prelude[2]).kind
->>>>>>> main
     else {
         panic!("expected the attribute store, got {:?}", prelude[4].kind);
     };
@@ -3336,11 +3303,7 @@ fn with_subscript_target_stores_the_entered_value() {
         object,
         index,
         value,
-<<<<<<< HEAD
-    } = &prelude[4].kind
-=======
     } = &with_guard_inner(&prelude[2]).kind
->>>>>>> main
     else {
         panic!("expected the subscript store, got {:?}", prelude[4].kind);
     };
@@ -3360,17 +3323,9 @@ fn with_tuple_target_unpacks_the_entered_value() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let (prelude, try_stmt) = with_parts(&f.body[0]);
-<<<<<<< HEAD
-    assert_eq!(prelude.len(), 5);
-    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
-    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
-    let HStmtKind::Unpack { targets, value } = &prelude[4].kind else {
-        panic!("expected the unpacking store, got {:?}", prelude[4].kind);
-=======
     assert_eq!(prelude.len(), 3);
     let HStmtKind::Unpack { targets, value } = &with_guard_inner(&prelude[2]).kind else {
         panic!("expected the unpacking store, got {:?}", prelude[2].kind);
->>>>>>> main
     };
     // `__enter__()` is the source value; the plain names bind left to right.
     assert_eq!(method_name(value), "__enter__");
@@ -3393,15 +3348,8 @@ fn with_nested_tuple_target_unpacks_the_entered_value() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let (prelude, _) = with_parts(&f.body[0]);
-<<<<<<< HEAD
-    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
-    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
-    let HStmtKind::Unpack { targets, value } = &prelude[4].kind else {
-        panic!("expected the unpacking store, got {:?}", prelude[4].kind);
-=======
     let HStmtKind::Unpack { targets, value } = &with_guard_inner(&prelude[2]).kind else {
         panic!("expected the unpacking store, got {:?}", prelude[2].kind);
->>>>>>> main
     };
     assert_eq!(method_name(value), "__enter__");
     assert_eq!(targets.len(), 2, "the outer sequence has two elements");
@@ -3667,17 +3615,6 @@ fn with_enter_failure_does_not_call_exit() {
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let (prelude, try_stmt) = with_parts(&f.body[0]);
-<<<<<<< HEAD
-    // `$with = cm`, `$wexc = None`, the protocol guards and `cm.__enter__()`
-    // all precede the try, so an exception from either the context expression
-    // or `__enter__` leaves this manager without an `__exit__` call.
-    assert_eq!(prelude.len(), 5);
-    assert_eq!(assigned_local(&f.locals, &prelude[0]), "$with0");
-    assert!(assigned_local(&f.locals, &prelude[1]).starts_with("$wexc"));
-    assert!(matches!(&prelude[2].kind, HStmtKind::If { .. }));
-    assert!(matches!(&prelude[3].kind, HStmtKind::If { .. }));
-    let HStmtKind::Expr(enter) = &prelude[4].kind else {
-=======
     // `$with = cm`, `$wexc = None`, the protocol checks and `cm.__enter__()`
     // all precede the try, so an exception from either the context expression
     // or `__enter__` leaves this manager without an `__exit__` call.
@@ -3685,7 +3622,6 @@ fn with_enter_failure_does_not_call_exit() {
     assert_eq!(assigned_local(&f.locals, &prelude[0]), "$with0");
     assert!(assigned_local(&f.locals, &prelude[1]).starts_with("$wexc"));
     let HStmtKind::Expr(enter) = &with_guard_inner(&prelude[2]).kind else {
->>>>>>> main
         panic!("expected the __enter__() statement");
     };
     assert_eq!(method_name(enter), "__enter__");
@@ -7426,7 +7362,6 @@ fn find_stmt<'a>(stmts: &'a [HStmt], pred: &dyn Fn(&HStmt) -> bool) -> Option<&'
     None
 }
 
-<<<<<<< HEAD
 /// Entries of a `def`/`class` `__annotations__` mapping in source order.
 ///
 /// Without `from __future__ import annotations`, the mapping is a hidden
@@ -7490,7 +7425,8 @@ fn annotation_entries(stmts: &[HStmt]) -> Vec<(&str, &HExpr)> {
     let mut entries = Vec::new();
     walk(stmts, &mut entries);
     entries
-=======
+}
+
 /// Every `__annotations__` attachment in `stmts` and their nested statement
 /// blocks, in source order.
 fn annotation_attachments<'a>(stmts: &'a [HStmt], out: &mut Vec<&'a HExpr>) {
@@ -7533,21 +7469,6 @@ fn annotation_attachments<'a>(stmts: &'a [HStmt], out: &mut Vec<&'a HExpr>) {
             _ => {}
         }
     }
-}
-
-/// Dictionary keys of an `HExprKind::Dict` literal.
-fn dict_keys(expr: &HExpr) -> Vec<&str> {
-    let HExprKind::Dict(pairs) = &expr.kind else {
-        panic!("expected a dict literal, got {:?}", expr.kind);
-    };
-    pairs
-        .iter()
-        .map(|(key, _)| match &key.kind {
-            HExprKind::Const(Const::Str(name)) => name.as_str(),
-            other => panic!("expected a string key, got {other:?}"),
-        })
-        .collect()
->>>>>>> main
 }
 
 #[test]
@@ -20817,37 +20738,22 @@ fn function_type_parameter_constraints_are_rejected() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn pep696_type_parameter_defaults_parse_and_lower() {
-    // PEP 696 defaults (`[T = int]`) are part of the 3.14 grammar. The parser
-    // rewrites them into the `TypeParam` node's default slot and lowering
-    // accepts every form.
-=======
-fn pep696_type_parameter_defaults_parse() {
     // PEP 696 defaults (`[T = int]`) are accepted by the token-rewriting
     // parser entry point the frontend uses; the vendored grammar has no `=`
     // production, so the rewrite records the defaults in a side table
-    // (`hydro_python_parser::TypeParamDefaults`). Lowering does not consume
-    // that side table yet, so this test pins the accepted syntax and the
-    // absence of a syntax diagnostic.
->>>>>>> main
+    // (`hydro_python_parser::TypeParamDefaults`) and strips them from the
+    // stream. Lowering then accepts every form without diagnostics; it does
+    // not consume the side table yet.
     for source in [
         "def f[T = int]():\n    pass\n",
         "class C[T = int]:\n        pass\n",
         "type A[T = int] = list[T]\n",
     ] {
-<<<<<<< HEAD
         let (_, _, diags) = lower_source(source, &parse(source));
         assert!(
             diags.is_empty(),
             "unexpected diagnostics for {source:?}: {diags:?}"
-=======
-        let module = parse(source);
-        let (_, _, diags) = lower_source(source, &module);
-        assert!(
-            diags.iter().all(|diag| diag.code != codes::SYNTAX),
-            "unexpected syntax diagnostic for {source:?}: {diags:?}"
->>>>>>> main
         );
     }
 }

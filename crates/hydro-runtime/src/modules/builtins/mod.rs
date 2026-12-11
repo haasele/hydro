@@ -338,18 +338,6 @@ pub(crate) fn constant(name: &str) -> i64 {
         // Python 3.15's immutable mapping, provided for pydantic 2.14's
         // version-gated import and its handler tables.
         "frozendict" => frozendict_class(),
-<<<<<<< HEAD
-        _ => match exception_tag(name) {
-            Some(tag) => exc::exception_class(tag),
-            // CPython 3.14 additions without an `ExcKind` tag
-            // (`PythonFinalizationError`, `_IncompleteInputError`) are real
-            // subclasses of their tagged base, cached in the registry.
-            None => match exc::dynamic_exception_class(name) {
-                Some(class) => class,
-                None => missing_attribute(name),
-            },
-        },
-=======
         _ => {
             // Builtin type spellings (`str`, `int`, ...) denote the same type
             // as their cached native class. Resolving them here keeps module
@@ -361,10 +349,15 @@ pub(crate) fn constant(name: &str) -> i64 {
             }
             match exception_tag(name) {
                 Some(tag) => exc::exception_class(tag),
-                None => missing_attribute(name),
+                // CPython 3.14 additions without an `ExcKind` tag
+                // (`PythonFinalizationError`, `_IncompleteInputError`) are real
+                // subclasses of their tagged base, cached in the registry.
+                None => match exc::dynamic_exception_class(name) {
+                    Some(class) => class,
+                    None => missing_attribute(name),
+                },
             }
         }
->>>>>>> main
     }
 }
 

@@ -1504,7 +1504,6 @@ pub(crate) fn code_value(value: i64) -> i64 {
     }
 }
 
-<<<<<<< HEAD
 /// `coroutine.cr_origin`: where the coroutine was created, innermost frame
 /// first, or `None` when `sys.set_coroutine_origin_tracking_depth` was zero at
 /// creation time.
@@ -1528,7 +1527,8 @@ pub(crate) fn origin_value(value: i64) -> i64 {
         (*ptr).origin_object = tuple;
         tuple
     }
-=======
+}
+
 /// Installs the creating function's code object on a generator/coroutine
 /// fiber.
 ///
@@ -1551,7 +1551,6 @@ pub(crate) fn code(value: i64) -> i64 {
     value::as_fiber(value)
         .map(|fiber| fiber.code)
         .unwrap_or(NONE)
->>>>>>> main
 }
 
 /// Depth from the top of `current`'s spliced activation chain of `target`'s
@@ -2267,7 +2266,6 @@ pub(crate) fn async_generator_aiter(value: i64) -> i64 {
     }
 }
 
-<<<<<<< HEAD
 /// What one resume of an async generator produced for a method awaitable.
 ///
 /// CPython distinguishes the async generator's own `yield` (which the
@@ -2287,46 +2285,6 @@ pub(crate) enum AsyncGenStep {
     Done(i64),
     /// The resume raised; the exception was detached from the fiber.
     Failed(i64),
-=======
-/// Resumes an async generator and drives its wait requests, returning the
-/// yielded item. The caller has already validated `ptr` and the resume value.
-fn drive_async_generator(agen: i64, ptr: *mut FiberState, first_value: i64) -> i64 {
-    note_self_handle(ptr, agen);
-    let Some(_depth) = AwaitDepthGuard::enter() else {
-        return exc::raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
-    };
-    let mut resume_value = first_value;
-    loop {
-        // SAFETY: `ptr` is a live fiber that is not running.
-        unsafe {
-            resume_raw(ptr, resume_value);
-        }
-        resume_value = NONE;
-        if unsafe { (*ptr).error != NONE } {
-            return raise_error(agen);
-        }
-        if unsafe { (*ptr).done } {
-            return exc::raise_with_message(exc::STOP_ASYNC_ITERATION, "");
-        }
-        let has_request = unsafe { (*ptr).request.is_some() };
-        if has_request {
-            if current_ptr().is_none() {
-                service_pending_request(ptr);
-                continue;
-            }
-            // Propagate the suspension outwards; the enclosing task's driver
-            // resumes us and this loop continues the async generator.
-            let request = unsafe { (*ptr).request.take() };
-            let _ = suspend_current(request);
-            if exc::pending() {
-                return NONE;
-            }
-            continue;
-        }
-        // No request: the body executed `yield`, so `yielded` holds the item.
-        return unsafe { (*ptr).yielded };
-    }
->>>>>>> main
 }
 
 /// Resumes `agen` once on behalf of a method awaitable.
@@ -2362,7 +2320,6 @@ pub(crate) fn async_gen_step(agen: i64, sent: i64, inject: i64, closing: bool) -
                 "can't send non-None value to a just-started async generator",
             ));
         }
-<<<<<<< HEAD
         if inject != NONE {
             if !(*ptr).started {
                 // Throwing into a just-started async generator raises the
@@ -2371,81 +2328,6 @@ pub(crate) fn async_gen_step(agen: i64, sent: i64, inject: i64, closing: bool) -
                 (*ptr).finish_seq = next_finish_seq();
                 (*ptr).release_finished_storage();
                 return AsyncGenStep::Failed(inject);
-=======
-    }
-    drive_async_generator(agen, ptr, value)
-}
-
-/// `async_generator.athrow(exception)`: raises `exception` at the suspension
-/// point and returns the item the handler yields, or raises
-/// `StopAsyncIteration` when the body finishes.
-pub(crate) fn athrow_value(agen: i64, exception: i64) -> i64 {
-    let Some(ptr) = value::fiber_raw(agen) else {
-        return exc::raise_with_message(TYPE_ERROR, "athrow() requires an async generator");
-    };
-    if value::exception_data(exception).is_none() {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            "athrow() argument must be an exception instance",
-        );
-    }
-    // SAFETY: `fiber_raw` returned a live fiber payload.
-    unsafe {
-        if (*ptr).kind != FiberKind::AsyncGenerator {
-            return exc::raise_with_message(TYPE_ERROR, "athrow() requires an async generator");
-        }
-        if reject_when_running(ptr) {
-            return NONE;
-        }
-        if (*ptr).done {
-            return exc::raise_with_message(exc::STOP_ASYNC_ITERATION, "");
-        }
-        if !(*ptr).started {
-            (*ptr).done = true;
-            (*ptr).finish_seq = next_finish_seq();
-            return exc::raise_value_unchained(exception);
-        }
-        (*ptr).injected = Some(exception);
-    }
-    drive_async_generator(agen, ptr, NONE)
-}
-
-/// `async_generator.aclose()`: runs the generator's `finally` blocks by
-/// raising `GeneratorExit` at its suspension point.
-pub(crate) fn aclose_value(agen: i64) -> i64 {
-    let Some(ptr) = value::fiber_raw(agen) else {
-        return exc::raise_with_message(TYPE_ERROR, "aclose() requires an async generator");
-    };
-    note_self_handle(ptr, agen);
-    // SAFETY: `fiber_raw` returned a live fiber payload.
-    unsafe {
-        if (*ptr).kind != FiberKind::AsyncGenerator {
-            return exc::raise_with_message(TYPE_ERROR, "aclose() requires an async generator");
-        }
-        if reject_when_running(ptr) {
-            return NONE;
-        }
-        if (*ptr).done {
-            return NONE;
-        }
-        if !(*ptr).started {
-            (*ptr).done = true;
-            (*ptr).finish_seq = next_finish_seq();
-            return NONE;
-        }
-        (*ptr).injected = Some(detached_exception(exc::GENERATOR_EXIT, ""));
-        (*ptr).closing = true;
-    }
-    loop {
-        // SAFETY: `ptr` is a live, suspended async generator.
-        unsafe { resume_raw(ptr, NONE) };
-        let error = unsafe { std::mem::replace(&mut (*ptr).error, NONE) };
-        if error != NONE {
-            let tag = value::exception_data(error).map(|data| data.tag);
-            if tag == Some(exc::GENERATOR_EXIT) {
-                unsafe { (*ptr).closing = false };
-                return NONE;
->>>>>>> main
             }
             (*ptr).injected = Some(inject);
         }

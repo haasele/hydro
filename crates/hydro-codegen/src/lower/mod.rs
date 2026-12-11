@@ -5345,7 +5345,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         "invalid IR: bare raise cannot have an explicit cause",
                     ));
                 }
-<<<<<<< HEAD
                 // A `finally` body entered by an exception sees that
                 // in-flight exception as its innermost exception state, so a
                 // bare `raise` there re-raises it — even when an enclosing
@@ -5354,22 +5353,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // completion, return, break, continue) parks `None`, and the
                 // enclosing handler is the next candidate.
                 if let Some(slot) = self.finally_slots.last().copied() {
-=======
-                // Bare raise inside an `except` arm re-raises the handled
-                // exception object, preserving type, message and location.
-                if let Some(exc_var) = self.current_exc {
-                    let value = self.builder.use_var(exc_var);
-                    self.emit_reraise(value)?;
-                    let target = self.exc_target;
-                    self.emit_jump_exc_target(target)?;
-                } else if let Some(slot) = self.finally_slots.last().copied() {
-                    // A bare `raise` in a `finally` body re-raises the
-                    // exception that forced the `finally` to run. The root
-                    // holds it only for an exception entry; every other entry
-                    // (normal completion, return, break, continue) reset it
-                    // to tagged `None`, in which case CPython reports that no
-                    // exception is active.
->>>>>>> main
                     let value = self.builder.use_var(slot);
                     let none = self.none();
                     let has_value = self.builder.ins().icmp(IntCC::NotEqual, value, none);
@@ -5389,8 +5372,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         // The `finally` completed normally inside an
                         // `except` arm: that arm's exception is handled.
                         let value = self.builder.use_var(exc_var);
-                        let id = self.runtime.raise_value;
-                        self.call_rt(id, &[value])?;
+                        self.emit_reraise(value)?;
                         let target = self.exc_target;
                         self.emit_jump_exc_target(target)?;
                     } else {
@@ -5400,8 +5382,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     // Bare raise inside an `except` arm re-raises the handled
                     // exception object, preserving type, message and location.
                     let value = self.builder.use_var(exc_var);
-                    let id = self.runtime.raise_value;
-                    self.call_rt(id, &[value])?;
+                    self.emit_reraise(value)?;
                     let target = self.exc_target;
                     self.emit_jump_exc_target(target)?;
                 } else {
@@ -5442,8 +5423,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .brif(has_handled, reraise, &[], missing, &[]);
 
         self.switch_to(reraise);
-        let id = self.runtime.raise_value;
-        self.call_rt(id, &[handled])?;
+        self.emit_reraise(handled)?;
         let target = self.exc_target;
         self.emit_jump_exc_target(target)?;
 

@@ -611,26 +611,17 @@ fn bitwise(op: u32, a: i64, b: i64) -> i64 {
         OP_BIT_OR => "|",
         _ => "^",
     };
-<<<<<<< HEAD
-    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
-        let (dunder, reflected) = match op {
-=======
     // User classes may define the bitwise protocol; the native integer path
     // must not swallow `WeakSet.__or__ = union`-style operators. A class
     // alias (`__or__ = union`) is a normal function entry, so the shared
     // instance dispatch resolves it exactly like an explicitly named method.
     if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
         let (name, reflected) = match op {
->>>>>>> main
             OP_BIT_AND => ("__and__", "__rand__"),
             OP_BIT_OR => ("__or__", "__ror__"),
             _ => ("__xor__", "__rxor__"),
         };
-<<<<<<< HEAD
-        if let Some(result) = instance_dunder_binop(a, b, dunder, reflected) {
-=======
         if let Some(result) = instance_dunder_binop(a, b, name, reflected) {
->>>>>>> main
             return if result == value::NOT_IMPLEMENTED && !exc::pending() {
                 arithmetic_type_error(symbol, a, b)
             } else {
@@ -666,20 +657,12 @@ fn bitwise(op: u32, a: i64, b: i64) -> i64 {
 fn shift(a: i64, b: i64, left: bool) -> i64 {
     let symbol = if left { "<<" } else { ">>" };
     if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
-<<<<<<< HEAD
-        let (dunder, reflected) = if left {
-=======
         let (name, reflected) = if left {
->>>>>>> main
             ("__lshift__", "__rlshift__")
         } else {
             ("__rshift__", "__rrshift__")
         };
-<<<<<<< HEAD
-        if let Some(result) = instance_dunder_binop(a, b, dunder, reflected) {
-=======
         if let Some(result) = instance_dunder_binop(a, b, name, reflected) {
->>>>>>> main
             return if result == value::NOT_IMPLEMENTED && !exc::pending() {
                 arithmetic_type_error(symbol, a, b)
             } else {
@@ -1003,30 +986,20 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
     let class = value::instance_class_value(instance)?;
     match value::class_lookup(class, name)? {
         value::ClassEntry::Method(MethodKind::Normal, function) => {
-<<<<<<< HEAD
             // A native method with a declared signature and a full-argv entry
-            // (`TypeVar.__or__`, for one) is bound by the same user-method
-            // binder as a generated method. Reaching it through
-            // `builtins::call` would dispatch by its module/name pair and
-            // require a module-level spec entry that operator-only slots do
-            // not have.
-=======
-            // A class-body method with full signature metadata (for example
-            // `types.MethodType.__eq__`, whose body is a native full entry)
-            // must bind through the method binder; a plain positional call
-            // would dispatch the native name against the module spec instead.
->>>>>>> main
+            // (`TypeVar.__or__`, for one. A class-body method with full
+            // signature metadata, for example `types.MethodType.__eq__`, is
+            // the same shape) is bound by the same user-method binder as a
+            // generated method. Reaching it through `builtins::call` would
+            // dispatch by its module/name pair and require a module-level spec
+            // entry that operator-only slots do not have.
             if !value::function_signature(function).is_empty()
                 && value::function_full_entry(function) != 0
             {
                 let rest = args.get(1..).unwrap_or_default();
                 Some(crate::core::methods::call_user_method(
                     instance,
-<<<<<<< HEAD
                     class,
-=======
-                    state.class,
->>>>>>> main
                     MethodKind::Normal,
                     function,
                     name,
@@ -1232,11 +1205,8 @@ fn repeat_count(v: i64) -> Option<i64> {
 }
 
 fn mul(a: i64, b: i64) -> i64 {
-<<<<<<< HEAD
-=======
     // User classes (including sequence wrappers) define `__mul__`/`__rmul__`;
     // the operator protocol takes precedence over the native repeat paths.
->>>>>>> main
     if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
         if let Some(result) = instance_dunder_binop(a, b, "__mul__", "__rmul__") {
             return if result == value::NOT_IMPLEMENTED && !exc::pending() {
@@ -1543,10 +1513,6 @@ fn modulo(a: i64, b: i64) -> i64 {
 }
 
 fn pow(a: i64, b: i64) -> i64 {
-<<<<<<< HEAD
-    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
-        if let Some(result) = instance_dunder_binop(a, b, "__pow__", "__rpow__") {
-=======
     // `**` is a protocol hook first, like `+`: a user `__pow__` on the left
     // operand, then `__rpow__` on the right one. This makes
     // `None ** TestRpow()` invoke `TestRpow.__rpow__(None)` (test_pow's
@@ -1555,7 +1521,6 @@ fn pow(a: i64, b: i64) -> i64 {
         if let Some(result) = instance_dunder_binop(a, b, "__pow__", "__rpow__") {
             // Both dunders declined: Python's operator protocol raises instead
             // of leaking the `NotImplemented` singleton to user code.
->>>>>>> main
             return if result == value::NOT_IMPLEMENTED && !exc::pending() {
                 arithmetic_type_error("**", a, b)
             } else {

@@ -2291,7 +2291,6 @@ mod tests {
         let truth = get("operator", "truth");
         let candidates = value::list_new(vec![int(0), int(2), NONE, string("x")]);
         let filtered = crate::builtins::filter(truth, candidates);
-<<<<<<< HEAD
         let mut items = Vec::new();
         let mut item = NONE;
         loop {
@@ -2302,9 +2301,6 @@ mod tests {
             }
             items.push(item);
         }
-=======
-        let items = value::as_list(crate::core::builtins::list_from(filtered)).expect("list");
->>>>>>> main
         assert_eq!(items.len(), 2);
     }
     #[test]

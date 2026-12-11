@@ -679,7 +679,6 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
         ),
     ),
     (
-<<<<<<< HEAD
         "rfind",
         MethodSig::new(
             1,
@@ -689,8 +688,6 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
         ),
     ),
     (
-=======
->>>>>>> main
         "index",
         MethodSig::new(
             1,
@@ -700,18 +697,6 @@ const BYTES_METHODS: &[(&str, MethodSig)] = &[
         ),
     ),
     (
-<<<<<<< HEAD
-=======
-        "rfind",
-        MethodSig::new(
-            1,
-            3,
-            &[ArgKind::Bytes, ArgKind::Int, ArgKind::Int],
-            Type::Int,
-        ),
-    ),
-    (
->>>>>>> main
         "rindex",
         MethodSig::new(
             1,
@@ -4723,13 +4708,8 @@ impl<'a> Checker<'a> {
                     Ty::Var(_) => {
                         let _ = self.inf.unify(ty, Ty::Concrete(Type::Str));
                     }
-<<<<<<< HEAD
                     // CPython's `ord` also accepts a `bytes`/`bytearray`
                     // payload of length one (`ord(b'A') == 65`).
-=======
-                    // CPython also accepts bytes-like arguments of length one
-                    // (`ord(b'1') == 49`).
->>>>>>> main
                     Ty::Concrete(Type::Str)
                     | Ty::Concrete(Type::Bytes)
                     | Ty::Concrete(Type::Any)

@@ -2880,17 +2880,10 @@ fn os_fdopen(args: &[i64]) -> i64 {
             }
         }
         let name = format!("<fd {fd}>");
-<<<<<<< HEAD
-        if mode.base == 'r' && !mode.plus {
-            let mut content = Vec::new();
-            if let Err(error) = file.read_to_end(&mut content) {
-                return os_syscall_error("fdopen", error, None);
-=======
         let buffered = !(mode.binary && buffering == 0);
         match (mode.base, mode.plus) {
             ('r', false) => {
                 value::file_new_fd_read(name, fd, mode.base, mode.binary, encoding, buffered)
->>>>>>> main
             }
             (_, true) => {
                 value::file_new_fd_read_write(name, fd, mode.base, mode.binary, encoding)
@@ -5368,7 +5361,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
             Err(error) => os_syscall_error("getcwd", error, None),
         },
         "chdir" => {
-            let (path, display) = if let Some(text) = value::as_str(args[0]) {
+            let (path, _display) = if let Some(text) = value::as_str(args[0]) {
                 (std::path::PathBuf::from(text), text.to_string())
             } else if let Some(bytes) = value::as_bytes(args[0]) {
                 use std::os::unix::ffi::OsStringExt;
@@ -5388,11 +5381,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
             let display = path.to_string_lossy().into_owned();
             match std::env::set_current_dir(path) {
                 Ok(()) => NONE,
-<<<<<<< HEAD
-                Err(error) => os_syscall_error("chdir", error, Some(&display)),
-=======
                 Err(err) => os_error_from_io("chdir", err, Some(&display)),
->>>>>>> main
             }
         }
         "makedev" | "major" | "minor" => {
@@ -5463,9 +5452,6 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                     }
                     value::tuple_new(vec![reaped, status])
                 }
-<<<<<<< HEAD
-                Err(message) => os_raise_process_error("waitpid", &message),
-=======
                 Err(error) => {
                     let code = error.raw_os_error();
                     let detail = error.to_string();
@@ -5482,7 +5468,6 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                         None => exc::raise_with_message(OS_ERROR, &format!("waitpid: {detail}")),
                     }
                 }
->>>>>>> main
             }
         }
         // `os.kill(pid, sig)`: both parameters are positional-only integers.
@@ -6822,12 +6807,6 @@ fn os_readinto(args: &[i64]) -> i64 {
             None => return exc::raise_with_message(TYPE_ERROR, "readinto() n must be an integer"),
         },
     };
-<<<<<<< HEAD
-    // SAFETY: the destination slice is valid for `length` bytes.
-    let read = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), length) };
-    if read < 0 {
-        return os_syscall_error("readinto", std::io::Error::last_os_error(), None);
-=======
     loop {
         // SAFETY: the destination is valid for `length` bytes.
         let read = unsafe { libc::read(fd, pointer.cast(), length) };
@@ -6844,7 +6823,6 @@ fn os_readinto(args: &[i64]) -> i64 {
             return os_error_from_io("readinto", error, None);
         }
         return encode_int(read as i64);
->>>>>>> main
     }
 }
 

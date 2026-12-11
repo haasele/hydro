@@ -4563,7 +4563,6 @@ fn lower_modules(
         // binding. The entry module has no importers: mirroring every
         // assignment would add a global store to every loop iteration, so it
         // mirrors only the names its own functions read (see
-<<<<<<< HEAD
         // `Lowerer::collect_function_read_globals`). The exception is a
         // unittest entry unit (`load_tests`/`unittest.main()`): the protocol
         // introspects the complete `sys.modules['__main__']` namespace, which
@@ -4571,14 +4570,10 @@ fn lower_modules(
         lowerer.set_mirror_all_globals(
             index != entry_index || entry_unit_is_unittest_module(&unit.module.body),
         );
-=======
-        // `Lowerer::collect_function_read_globals`).
-        lowerer.set_mirror_all_globals(index != entry_index);
         // Imported units can be monkeypatched through their module object, so
         // their module-level function bindings resolve through the runtime
         // global table at use time. The entry module keeps static linking.
         lowerer.set_dynamic_module_bindings(index != entry_index);
->>>>>>> main
         lowerer.set_imported_classes(class_registry.clone(), function_registry.clone());
         if index != entry_index {
             lowerer.set_dunder_name(&unit.name);

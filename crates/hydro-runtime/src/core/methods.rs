@@ -2382,7 +2382,6 @@ fn call_user_method_kw(
                 crate::heap::release_roots(roots);
                 return match created {
                     Some(fiber) => {
-<<<<<<< HEAD
                         // `@types.coroutine` marks a generator function as an
                         // awaitable; the marker lives on the function, so copy
                         // it onto the freshly created fiber before it can be
@@ -2393,9 +2392,7 @@ fn call_user_method_kw(
                         {
                             crate::fiber::mark_iterable_coroutine(fiber);
                         }
-=======
                         crate::core::builtins::attach_generator_code(function, fiber);
->>>>>>> main
                         fiber
                     }
                     None => exc::raise_with_message(
@@ -3151,13 +3148,8 @@ pub(crate) fn method_star_kw(
 }
 
 /// Keyword dispatch for string methods: `split`, `rsplit`, `splitlines`,
-<<<<<<< HEAD
 /// `expandtabs`, `replace`, `startswith`, `endswith`, `removeprefix`,
 /// `removesuffix` and `count` bind their named parameters; every other method
-=======
-/// `replace`, `startswith`, `endswith`, `removeprefix`, `removesuffix`,
-/// `expandtabs` and `count` bind their named parameters; every other method
->>>>>>> main
 /// rejects them.
 fn str_method_kw(
     obj: i64,
@@ -4732,7 +4724,6 @@ fn function_doc_attribute(obj: i64) -> i64 {
     }
 }
 
-<<<<<<< HEAD
 /// Whether `function` is a Python-level function with the CPython
 /// `__defaults__`/`__kwdefaults__` slots (not a native callable, builtin or
 /// `functools.partial`).
@@ -4821,7 +4812,7 @@ fn function_kwdefaults(function: i64) -> i64 {
     }
     crate::heap::release_roots(root);
     dict
-=======
+}
 /// Whether `obj` is an instance carrying a builtin-container payload, so its
 /// own attribute table answers reads rather than the plain container shortcut.
 ///
@@ -4856,7 +4847,6 @@ fn container_method(type_name: &str, receiver: i64, method: &str, args: &[i64]) 
         "tuple" => tuple_method(receiver, method, args),
         _ => set_method(receiver, method, args),
     }
->>>>>>> main
 }
 
 /// The default attribute lookup: data descriptors, the instance dictionary,
@@ -4882,7 +4872,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                     }
                 }
                 match entry {
-<<<<<<< HEAD
                     // A class attribute may be a descriptor (`property(...)`,
                     // `classmethod(...)`, `staticmethod(...)`, or a user
                     // object with `__get__`): bind it to the instance exactly
@@ -4893,19 +4882,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                             Some(resolved) => resolved,
                             None => item,
                         }
-=======
-                    value::ClassEntry::Attr(item) => {
-                        if is_descriptor_function(item) {
-                            return value::bound_method_new(obj, attr.to_string());
-                        }
-                        if let Some(result) = descriptor_get(item, obj, class) {
-                            return result;
-                        }
-                        return item;
-                    }
-                    value::ClassEntry::Method(hydro_ir::MethodKind::Property, function) => {
-                        return crate::builtins::call(function, 1, &obj as *const i64);
->>>>>>> main
                     }
                     value::ClassEntry::Method(kind, function) => {
                         return match kind {
@@ -4963,7 +4939,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         return attribute;
     }
     if let Some(fiber) = value::as_fiber(obj) {
-<<<<<<< HEAD
         // Protocol methods (`send`, `throw`, `close`, `__next__`, `__iter__`,
         // `asend`, `athrow`, `aclose`, `__anext__`, `__aiter__`) are native
         // descriptors on the fiber's type in CPython, so attribute lookup must
@@ -4971,13 +4946,8 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         if let Some(attribute) = crate::fiber::protocol_attr(obj, attr) {
             return attribute;
         }
-        if fiber.kind == crate::fiber::FiberKind::Generator {
-            match attr {
-                "__name__" | "__qualname__" => return value::str_alloc(fiber.name.clone()),
-=======
         match fiber.kind {
             crate::fiber::FiberKind::Generator => match attr {
->>>>>>> main
                 "gi_running" => return value::bool_value(crate::fiber::is_running(obj)),
                 // CPython 3.14: true while the generator is suspended at a
                 // `yield` (started, not finished, not running).
@@ -5233,29 +5203,19 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                         None => attribute_error(obj, attr),
                     }
                 }
-<<<<<<< HEAD
-                // CPython's method objects proxy the underlying function's
-                // annotation and closure slots.
-                "__annotations__" | "__closure__" => {
-                    return match bound_method_function(*receiver, method) {
-                        // A class namespace can itself hold this same bound
-                        // method; never re-enter the identical lookup.
-                        Some(inner) if inner != obj => getattr_named(inner, attr),
-                        _ => attribute_error(obj, attr),
-                    };
-                }
-                _ => {}
-=======
                 // CPython method objects forward every other attribute to the
                 // underlying function (`m.__dict__`, `m.__defaults__`,
                 // `m.__closure__`, `m.known_attr`), including the abstract
-                // flag `abstractclassmethod` reads.
+                // flag `abstractclassmethod` reads. A class namespace can
+                // itself hold this same bound method; never re-enter the
+                // identical lookup.
                 _ => {
                     if let Some(inner) = bound_method_function(*receiver, method) {
-                        return getattr_named(inner, attr);
+                        if inner != obj {
+                            return getattr_named(inner, attr);
+                        }
                     }
                 }
->>>>>>> main
             }
         }
         if let value::FunctionBody::Partial {
@@ -5373,13 +5333,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             // `str.__doc__`/`str.__module__` describe the type, not a plain
             // function; `inspect_namespace` reads them off `value.__class__`.
             "__doc__" => function_doc_attribute(obj),
-<<<<<<< HEAD
             "__defaults__" => function_defaults(obj),
             "__kwdefaults__" => function_kwdefaults(obj),
-            "__module__" => match value::function_module(obj) {
-=======
             "__module__" => match function_module_name(obj) {
->>>>>>> main
                 Some(module) => module,
                 None if value::builtin_type_name(obj).is_some() => {
                     value::str_alloc("builtins".to_string())
@@ -5417,12 +5373,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 Some(signature) => value::str_alloc(signature.to_string()),
                 None => attribute_error(obj, attr),
             },
-            // `f.__call__(...)` is the method-wrapper every callable has. The
-            // forwarding partial applies the arguments to the function itself.
-            "__call__" => match value::function_attribute(obj, attr) {
-                Some(attribute) => attribute,
-                None => value::partial_new(obj, Vec::new()),
-            },
             // Captured free variables, as CPython's tuple of cells. A callable
             // without a closure reports `None`, never `AttributeError`.
             "__closure__" => value::function_closure(obj),
@@ -5445,27 +5395,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                     namespace
                 } else if value::function_has_attributes(obj) {
                     value::function_dict(obj).unwrap_or(NONE)
-                } else {
-                    attribute_error(obj, attr)
-                }
-            }
-            "__defaults__" => {
-                if is_python_function(obj) {
-                    value::function_defaults(obj)
-                } else {
-                    attribute_error(obj, attr)
-                }
-            }
-            "__kwdefaults__" => {
-                if is_python_function(obj) {
-                    value::function_kwdefaults(obj)
-                } else {
-                    attribute_error(obj, attr)
-                }
-            }
-            "__closure__" => {
-                if is_python_function(obj) {
-                    value::function_closure(obj)
                 } else {
                     attribute_error(obj, attr)
                 }
@@ -5606,17 +5535,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         // bound context-manager methods from the cached socket type.
         return value::bound_method_new(obj, attr.to_string());
     }
-<<<<<<< HEAD
-    if matches!(attr, "__enter__" | "__exit__")
-        && (value::as_lock(obj).is_some()
-            || value::as_event(obj).is_some()
-            || value::as_pool(obj).is_some())
-    {
-        // Same for the native `_thread` lock, the `threading.Condition`
-        // event and `multiprocessing.Pool`: their method tables implement the
-        // context-manager protocol, so attribute reads must resolve it too.
-        return value::bound_method_new(obj, attr.to_string());
-=======
     // Native locks and events are not `KIND_INSTANCE`, so the attribute
     // surface their `*_method` dispatchers implement must be synthesized here
     // for `with lock:` and for bound-method values such as
@@ -5649,7 +5567,10 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             return value::bound_method_new(obj, attr.to_string());
         }
         return attribute_error(obj, attr);
->>>>>>> main
+    }
+    if matches!(attr, "__enter__" | "__exit__") && value::as_pool(obj).is_some() {
+        // `multiprocessing.Pool` also implements the context-manager protocol.
+        return value::bound_method_new(obj, attr.to_string());
     }
     if value::as_thread(obj).is_some() {
         return thread_attr(obj, attr);
@@ -6432,19 +6353,6 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
     if let Some(result) = crate::modules::argparse::handle_setattr(obj, attr, new_value) {
         return result;
     }
-<<<<<<< HEAD
-    // Generator/coroutine/async-generator objects expose a writable
-    // `__name__`/`__qualname__` (CPython 3.11+ for async generators). The
-    // runtime stores one bare name, so both spellings update it.
-    if value::as_fiber(obj).is_some() && matches!(attr, "__name__" | "__qualname__") {
-        let Some(text) = value::as_str(new_value) else {
-            return type_error(format!("{attr} must be a string"));
-        };
-        if let Some(state) = value::fiber_state_mut(obj) {
-            state.name = text.to_string();
-        }
-        return NONE;
-=======
     if value::is_cell(obj) {
         if attr == "cell_contents" {
             value::cell_set(obj, new_value);
@@ -6480,6 +6388,19 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
                 }
             }
         }
+        // Coroutines and async generators expose the writable
+        // `__name__`/`__qualname__` pair too (CPython 3.11+ for async
+        // generators). The runtime stores one bare name, so both spellings
+        // update it.
+        if matches!(attr, "__name__" | "__qualname__") {
+            let Some(text) = value::as_str(new_value) else {
+                return type_error(format!("{attr} must be a string"));
+            };
+            if let Some(state) = value::fiber_state_mut(obj) {
+                state.name = text.to_string();
+            }
+            return NONE;
+        }
     }
     // `collections.defaultdict.default_factory` is a C-level getset slot, not
     // an instance-dict entry: it lives in the native payload. CPython accepts
@@ -6491,7 +6412,6 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             crate::heap::write_barrier_edge(obj, new_value);
             return NONE;
         }
->>>>>>> main
     }
     // Exception members (`StopIteration.value`, `__context__`, `__cause__`,
     // `__suppress_context__`) are writable C-level slots, not instance-dict
@@ -6565,18 +6485,6 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
                     value::type_name(new_value)
                 ));
             }
-<<<<<<< HEAD
-            // `__kwdefaults__` is a getset slot, not a `__dict__` entry: it
-            // accepts a dict or `None` and changes how later calls bind the
-            // function's keyword-only parameters.
-            "__kwdefaults__" if python_function_with_defaults(obj) => {
-                if new_value != NONE && value::as_dict(new_value).is_none() {
-                    return type_error("__kwdefaults__ must be set to a dict object".to_string());
-                }
-                value::function_set_kwdefaults(obj, new_value);
-                crate::modules::testinternalcapi::note_rare_func_modification();
-                return NONE;
-=======
             "__defaults__" if new_value != NONE && value::as_tuple(new_value).is_none() => {
                 return type_error("__defaults__ must be set to a tuple object".to_string());
             }
@@ -6656,7 +6564,6 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
                     );
                 }
                 return attribute_error(obj, attr);
->>>>>>> main
             }
             _ => {}
         }
@@ -7089,21 +6996,20 @@ pub(crate) fn delete_attr(obj: i64, name: *const u8, name_len: usize) -> i64 {
 
 /// The default `del obj.name` deletion (see [`delete_attr`]).
 fn delete_attr_named(obj: i64, attr: &str) -> i64 {
-<<<<<<< HEAD
     // Deleting an attribute of a namespace-backed source module drops the
     // binding from the runtime global store, the live `globals()` view and the
     // namespace pairs, exactly like deleting from a module's `__dict__`.
     if value::as_namespace(obj).is_some() {
         if let Some(result) = modules::namespace_module_del_attr(obj, attr) {
             return result;
-=======
+        }
+    }
     // Deleting `defaultdict.default_factory` resets the slot to `None`, like
     // CPython's getset deleter.
     if attr == "default_factory" {
         if let Some(mut state) = value::defaultdict_state_mut(obj) {
             state.factory = NONE;
             return NONE;
->>>>>>> main
         }
     }
     // Deleting a module attribute drops the override (restoring the spec
@@ -7111,21 +7017,6 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
     if let Some(module) = value::as_module(obj) {
         return modules::module_del_attr(module, attr);
     }
-<<<<<<< HEAD
-    // Exception members with a delete slot (`OSError.characters_written`)
-    // reset the member; every other name falls through to the generic error.
-    if let Some(result) = exc::exception_delattr(obj, attr) {
-        return result;
-    }
-    // `del f.__kwdefaults__` clears the getset slot, making every keyword-only
-    // parameter required again; the slot itself always reads back as `None`.
-    if attr == "__kwdefaults__"
-        && value::as_function(obj).is_some()
-        && python_function_with_defaults(obj)
-    {
-        value::function_set_kwdefaults(obj, NONE);
-        return NONE;
-=======
     if let Some(result) = exc::exception_delattr(obj, attr) {
         return result;
     }
@@ -7207,7 +7098,6 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
             return NONE;
         }
         return attribute_error(obj, attr);
->>>>>>> main
     }
     if let Some(class) = value::instance_class_value(obj) {
         // `del obj.__class__` names a data descriptor's getset; CPython
@@ -8527,12 +8417,11 @@ fn int_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) 
         "bit_length" => int_bit_length(obj, args, keywords),
         "__index__" => int_index(obj, args, keywords),
         "__round__" => int_round(obj, args, keywords),
-<<<<<<< HEAD
         // `(1).__lt__(2)` binds the receiver and delegates to the same slot
         // wrapper as the type-level spelling.
         "__lt__" | "__le__" | "__gt__" | "__ge__" | "__eq__" | "__ne__" => {
             crate::core::sort::int_comparison_instance(method, obj, args, keywords)
-=======
+        }
         // `numbers.Integral.conjugate()`: an integer is its own conjugate;
         // `bool` answers the plain `int` value, like CPython.
         "conjugate" => {
@@ -8557,7 +8446,6 @@ fn int_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) 
                 return type_error("is_integer() takes no keyword arguments".to_string());
             }
             value::TRUE
->>>>>>> main
         }
         _ => attribute_error(obj, method),
     }
@@ -9511,43 +9399,6 @@ fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
                 out.push('0');
             }
             out.push_str(rest);
-            value::str_alloc(out)
-        }
-        "expandtabs" => {
-            if let Some(err) = check_arity("str", method, args.len(), 0, 1) {
-                return err;
-            }
-            let tabsize = match args.first() {
-                Some(arg) => match int_arg(*arg) {
-                    Ok(n) => n.max(0) as usize,
-                    Err(err) => return err,
-                },
-                None => 8,
-            };
-            // CPython treats a non-positive tabsize as "delete tabs" and
-            // resets the column on every LF or CR. Every Unicode scalar
-            // advances the column by one, so `chars` already matches.
-            let mut out = String::with_capacity(s.len());
-            let mut column = 0usize;
-            for ch in s.chars() {
-                match ch {
-                    '\t' => {
-                        if tabsize != 0 {
-                            let padding = tabsize - column % tabsize;
-                            out.extend(std::iter::repeat_n(' ', padding));
-                            column = column.saturating_add(padding);
-                        }
-                    }
-                    '\n' | '\r' => {
-                        out.push(ch);
-                        column = 0;
-                    }
-                    _ => {
-                        out.push(ch);
-                        column = column.saturating_add(1);
-                    }
-                }
-            }
             value::str_alloc(out)
         }
         "split" => {
@@ -17068,7 +16919,6 @@ mod tests {
     #[test]
     fn str_expandtabs_matches_cpython() {
         reset();
-<<<<<<< HEAD
         // The default tab size is 8.
         assert_eq!(text(invoke(string("a\tb"), "expandtabs", &[])), "a       b");
         // A tab at the start of a line fills the whole tab stop.
@@ -17125,31 +16975,6 @@ mod tests {
         invoke(string("a"), "expandtabs", &[int(4), int(4)]);
         assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
         crate::exc::clear();
-=======
-        assert_eq!(text(invoke(string("a\tb"), "expandtabs", &[])), "a       b");
-        assert_eq!(
-            text(invoke(string("a\tb"), "expandtabs", &[int(4)])),
-            "a   b"
-        );
-        // Columns count characters, not bytes; LF and CR reset the column and
-        // a non-positive size deletes tabs.
-        assert_eq!(
-            text(invoke(string("é\tb"), "expandtabs", &[int(4)])),
-            "é   b"
-        );
-        assert_eq!(
-            text(invoke(string("ab\tc\td\ne\rf"), "expandtabs", &[int(4)])),
-            "ab  c   d\ne\rf"
-        );
-        assert_eq!(text(invoke(string("a\tb"), "expandtabs", &[int(-1)])), "ab");
-        assert!(!crate::exc::pending());
-
-        // The attribute is a callable bound method.
-        let bound = getattr(string("a\tb"), b"expandtabs".as_ptr(), 10);
-        assert_eq!(
-            text(crate::builtins::call(bound, 0, std::ptr::null())),
-            "a       b"
-        );
     }
 
     #[test]
@@ -17276,7 +17101,6 @@ mod tests {
         invoke(commas, "split", &[value::bytes_new(Vec::new())]);
         assert_eq!(error_tag(), crate::exc::VALUE_ERROR as i64);
         assert_eq!(message(), "empty separator");
->>>>>>> main
     }
 
     /// `bytes.hex`/`bytearray.hex` follow CPython's separator rules: positive
@@ -22398,7 +22222,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn universal_object_slots_dispatch_for_builtin_receivers() {
         reset();
         // `[].__dir__()` is `object.__dir__`: it must return exactly what the
@@ -22548,7 +22371,9 @@ mod tests {
         crate::builtins::call_kw(function, 1, args.as_ptr(), 0, std::ptr::null());
         assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
         assert!(message().contains("'k1'"), "{}", message());
-=======
+    }
+
+    #[test]
     fn lock_at_fork_reinit_method_resets_plain_and_reentrant_locks() {
         reset();
         for lock in [value::lock_new(), value::lock_new_reentrant()] {
@@ -22626,12 +22451,10 @@ mod tests {
         invoke(huge, "__len__", &[]);
         assert_eq!(error_tag(), crate::exc::OVERFLOW_ERROR as i64);
         assert_eq!(message(), "Python int too large to convert to C ssize_t");
->>>>>>> main
         crate::exc::clear();
     }
 
     #[test]
-<<<<<<< HEAD
     fn instance_truthiness_uses_bool_then_len() {
         reset();
         // A `__bool__` result decides directly; `__len__` is only consulted
@@ -22684,7 +22507,9 @@ mod tests {
         // A class with neither slot stays truthy.
         let plain = value::class_new("P".to_string(), NONE, Vec::new());
         assert!(value::truthy(value::instance_new(plain)));
-=======
+    }
+
+    #[test]
     fn object_getstate_reports_slots_including_inherited_and_mangled() {
         reset();
         let base = value::class_new_multi(
@@ -22757,12 +22582,10 @@ mod tests {
         // `object.__reduce_ex__` is a varargs slot: tagged count first.
         let arguments = [int(2), instance, int(4)];
         assert_eq!(super::object_reduce_ex_entry(arguments.as_ptr()), int(77));
->>>>>>> main
         assert!(!crate::exc::pending(), "{}", message());
     }
 
     #[test]
-<<<<<<< HEAD
     fn code_replace_copies_unchanged_fields_and_co_lines_is_callable() {
         reset();
         let code = value::code_new(value::CodeState {
@@ -22915,7 +22738,10 @@ mod tests {
     /// Async-generator body: yields one item, then returns.
     extern "C" fn async_generator_yields_once(_argv: *const i64) -> i64 {
         crate::fiber::yield_value(int(1));
-=======
+        NONE
+    }
+
+    #[test]
     fn default_reduce_includes_container_subclass_contents() {
         reset();
         // A `dict` subclass keeps its mapping in the reserved native storage.
@@ -22974,12 +22800,10 @@ mod tests {
         // passes exactly two slots.
         let slots = unsafe { std::slice::from_raw_parts(argv, 2) };
         RECORDED_SLOTS.with(|cell| *cell.borrow_mut() = slots.to_vec());
->>>>>>> main
         NONE
     }
 
     #[test]
-<<<<<<< HEAD
     fn athrow_and_aclose_on_exhausted_async_generator_complete_normally() {
         reset();
         let agen = value::fiber_async_generator_new(
@@ -23119,7 +22943,9 @@ mod tests {
         assert_eq!(cells, &[cell]);
         crate::heap::release_roots(closure_root);
         crate::heap::release_roots(roots);
-=======
+    }
+
+    #[test]
     fn bound_vararg_method_keeps_receiver_out_of_explicit_args() {
         reset();
         let class = value::class_new_full("Wrapper".to_string(), NONE, Vec::new(), Vec::new());
@@ -23911,6 +23737,5 @@ mod tests {
         );
         assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
         crate::exc::clear();
->>>>>>> main
     }
 }

@@ -680,7 +680,6 @@ fn value_to_shim_at(
     if value::is_int(value_arg) {
         return Ok(ShimValue::Int(value_arg >> 3));
     }
-<<<<<<< HEAD
     // A value outside the tagged range is a heap `BigInt` (`sys.maxsize` is
     // one). The C contract carries integers as `int64`, so a value that fits
     // crosses unchanged; a larger one has no representation here.
@@ -689,15 +688,6 @@ fn value_to_shim_at(
             .to_i64()
             .map(ShimValue::Int)
             .ok_or_else(|| format!("integer {integer} is outside the C extension int64 range"));
-=======
-    // An arbitrary-precision integer that fits C's `long` crosses as a plain
-    // integer (for example `sys.maxsize`, which is `i64::MAX` and therefore
-    // does not fit the tagged scalar).
-    if let Some(integer) = value::as_bigint(value_arg) {
-        if let Ok(integer) = i64::try_from(integer) {
-            return Ok(ShimValue::Int(integer));
-        }
->>>>>>> main
     }
     if let Some(f) = value::as_float(value_arg) {
         return Ok(ShimValue::Float(f));

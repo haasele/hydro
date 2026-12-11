@@ -580,7 +580,6 @@ pub(crate) fn exception_tag_of_class(class: i64) -> Option<u32> {
     })
 }
 
-<<<<<<< HEAD
 /// CPython 3.14 built-in exception classes that have no `ExcKind` tag in the
 /// frozen taxonomy (~`hydro_ir::ExcKind` predates them): each is an ordinary
 /// subclass of an existing tagged class, created once and cached in the
@@ -645,7 +644,8 @@ pub(crate) fn dynamic_exception_class(name: &str) -> Option<i64> {
     crate::heap::add_thread_root(class);
     crate::core::globals::registry_set(&key, class);
     Some(class)
-=======
+}
+
 /// CPython's `OSError.__str__` for the positional constructor payload.
 ///
 /// One argument renders as its `str()`; two or more follow CPython's errno
@@ -944,7 +944,6 @@ fn has_reserved_os_keywords(data: &ExcData) -> bool {
     data.keywords
         .iter()
         .any(|(key, _)| key == OS_ERRNO_KEY || key == OS_STRERROR_KEY || key == OS_FILENAME_KEY)
->>>>>>> main
 }
 
 /// Builds a plain built-in exception object `Tag(message)` without raising
@@ -1187,7 +1186,7 @@ pub(crate) fn exception_value_from_os_call(
 /// The table is ordered; aliases (`EAGAIN`/`EWOULDBLOCK`, `EACCES`/`EPERM`)
 /// simply list their own entries so the first numeric match wins.
 #[cfg(unix)]
-fn os_error_tag_for_errno(errno: i64) -> u32 {
+fn os_error_tag_for_errno_or_base(errno: i64) -> u32 {
     const MAP: &[(i32, u32)] = &[
         (libc::EAGAIN, BLOCKING_IO_ERROR),
         (libc::EALREADY, BLOCKING_IO_ERROR),
@@ -1216,7 +1215,7 @@ fn os_error_tag_for_errno(errno: i64) -> u32 {
 }
 
 #[cfg(not(unix))]
-fn os_error_tag_for_errno(_errno: i64) -> u32 {
+fn os_error_tag_for_errno_or_base(_errno: i64) -> u32 {
     OS_ERROR
 }
 
@@ -1336,7 +1335,7 @@ fn os_error_payload(
     };
     let mapped = if map_errno && tag == OS_ERROR {
         value::as_integer(values[0])
-            .map(os_error_tag_for_errno)
+            .map(os_error_tag_for_errno_or_base)
             .unwrap_or(tag)
     } else {
         tag
@@ -3539,7 +3538,7 @@ pub(crate) fn raise_os_error_with_members(
     strerror: &str,
     filename: Option<&str>,
 ) -> i64 {
-    let tag = os_error_tag_for_errno(errno).unwrap_or(OS_ERROR);
+    let tag = os_error_tag_for_errno_or_base(errno);
     let errno_value = value::encode_int(errno).unwrap_or(NONE);
     let strerror_value = value::str_from_bytes(strerror.as_bytes());
     // The allocated `strerror` is only reachable through this Rust local while
@@ -6206,7 +6205,6 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             data.suppress_context = value::truthy(new_value);
             Some(NONE)
         }
-<<<<<<< HEAD
         // CPython's `OSError` member descriptors are writable.
         "errno" | "strerror" | "filename" | "filename2" if is_os_error_tag(tag) => {
             let data = exception_data_mut(object)?;
@@ -6229,38 +6227,6 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             let data = exception_data_mut(object)?;
             set_exception_keyword(data, name, stored);
             Some(NONE)
-=======
-        // PEP 678: `e.__notes__ = value` installs the member, exactly like
-        // CPython's writable getset (any object is accepted).
-        "__notes__" => {
-            set_notes(object, new_value);
-            Some(NONE)
-        }
-        _ => None,
-    }
-}
-
-/// Deletion of a key-backed `BaseException` member (`del e.__notes__`).
-///
-/// `None` means the name is not part of the deletion surface; a missing
-/// `__notes__` reports CPython's `AttributeError`.
-pub(crate) fn exception_delattr(object: i64, name: &str) -> Option<i64> {
-    value::exception_data(object)?;
-    match name {
-        "__notes__" => {
-            let removed = NOTES.with(|notes| notes.borrow_mut().remove(&object).is_some());
-            if removed {
-                Some(NONE)
-            } else {
-                Some(raise_with_message(
-                    ATTRIBUTE_ERROR,
-                    &format!(
-                        "'{}' object has no attribute '__notes__'",
-                        value::type_name_of(object)
-                    ),
-                ))
-            }
->>>>>>> main
         }
         _ => None,
     }

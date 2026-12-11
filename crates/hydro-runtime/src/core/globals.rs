@@ -126,7 +126,6 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     // never observe the map entry before the value is marked reachable.
     heap::add_global_root(value);
     let store_key = key(module, name);
-<<<<<<< HEAD
     // Replacing a binding keeps its module-dict position; a first insertion
     // appends to the module's order.
     let is_new = {
@@ -140,13 +139,11 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
             .entry(module.to_string())
             .or_default()
             .push(name.to_string());
-=======
-    write_globals().insert(store_key, value);
+    }
     // Reserved pseudo-modules carry runtime caches, not user modules, so they
     // must not invalidate the module-registry scan.
     if !module.is_empty() && !module.starts_with('\0') {
         USER_MODULE_VERSION.fetch_add(1, Ordering::Release);
->>>>>>> main
     }
 }
 

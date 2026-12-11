@@ -886,20 +886,8 @@ pub(crate) fn io_set_pos(instance: i64, pos: usize) {
 }
 
 fn io_size_arg(value: i64) -> Result<i64, i64> {
-<<<<<<< HEAD
-    match value::as_integer(value) {
-        Some(size) => Ok(size),
-        None => Err(exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "argument should be integer or None, not '{}'",
-                value::type_name(value)
-            ),
-        )),
-=======
     if let Some(size) = container::index_or_none(value) {
         return Ok(size);
->>>>>>> main
     }
     if exc::pending() {
         return Err(NONE);
@@ -1183,40 +1171,6 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
             io_seek(instance, args, length)
         }
         "tell" => io_tell(instance),
-        "truncate" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            let size = match args.get(1).copied() {
-                None | Some(NONE) => io_pos(instance) as i64,
-                Some(value) => match io_size_arg(value) {
-                    Ok(size) => size,
-                    Err(error) => return error,
-                },
-            };
-            if size < 0 {
-                return exc::raise_with_message(
-                    VALUE_ERROR,
-                    &format!("Negative size value {size}"),
-                );
-            }
-            let size = size as usize;
-            let mut chars: Vec<char> = value::as_str(io_data(instance))
-                .unwrap_or_default()
-                .chars()
-                .collect();
-            // CPython removes the tail but never pads a stream that is shorter
-            // than the requested size, and leaves the position untouched.
-            if size < chars.len() {
-                chars.truncate(size);
-                io_store(
-                    instance,
-                    IO_DATA,
-                    value::str_alloc(chars.into_iter().collect()),
-                );
-            }
-            ops::int_result(size as i64)
-        }
         "close" => io_close(instance),
         "flush" => NONE,
         "readable" | "writable" | "seekable" => io_probe(instance),
@@ -3166,7 +3120,6 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
 /// filename)` goes through the same constructor CPython uses; the runtime's
 /// PEP 3151 mapping then selects `FileNotFoundError`, `PermissionError`, …
 fn os_failure(path: &str, error: &std::io::Error) -> i64 {
-<<<<<<< HEAD
     let Some(errno) = error.raw_os_error() else {
         return exc::raise_with_message(OS_ERROR, &format!("{error}: '{path}'"));
     };
@@ -3191,17 +3144,6 @@ fn os_failure(path: &str, error: &std::io::Error) -> i64 {
     let raised = exc::raise_value(exception);
     crate::heap::release_roots(exception_roots);
     raised
-=======
-    let text = error.to_string();
-    let detail = text.split(" (os error").next().unwrap_or(text.as_str());
-    match error.raw_os_error() {
-        Some(code) => exc::raise_with_message(
-            OS_ERROR,
-            &format!("[Errno {code}] {detail}: '{path}'"),
-        ),
-        None => exc::raise_with_message(OS_ERROR, &format!("{detail}: '{path}'")),
-    }
->>>>>>> main
 }
 
 /// Parsed `io.open` mode string.

@@ -136,11 +136,7 @@ fn intern_returns_one_object_per_text() {
         assert_eq!(as_int(hydro_info[2]), 0);
         assert_eq!(value::as_str(hydro_info[3]), Some("dev"));
         assert_eq!(as_int(hydro_info[4]), 0);
-<<<<<<< HEAD
         assert_eq!(as_int(get("sys", "maxsize")), i64::MAX);
-=======
-        assert_eq!(as_big(get("sys", "maxsize")), BigInt::from(i64::MAX));
->>>>>>> main
         assert!(value::as_list(get("sys", "path")).is_some());
         assert!(value::as_dict(get("sys", "modules")).is_some());
         let builtin_names = value::as_tuple(get("sys", "builtin_module_names")).expect("tuple");

@@ -481,9 +481,6 @@ impl FunctionMetadata {
 
     /// Copies the collector's GC edges: the values are read under the metadata
     /// lock, so a concurrent assignment cannot tear them.
-<<<<<<< HEAD
-    pub(crate) fn trace_edges(&self) -> (Option<i64>, Option<i64>, Option<i64>, Option<i64>, i64) {
-=======
     #[allow(clippy::type_complexity)]
     pub(crate) fn trace_edges(
         &self,
@@ -491,24 +488,20 @@ impl FunctionMetadata {
         Option<i64>,
         Option<i64>,
         Option<i64>,
+        Option<i64>,
         i64,
         Option<i64>,
         Option<i64>,
     ) {
->>>>>>> main
         let state = self.lock();
         (
             state.doc,
             state.module,
             state.annotations,
-<<<<<<< HEAD
             state.kwdefaults,
-            state.dict,
-=======
             state.dict,
             state.name_value,
             state.qualname_value,
->>>>>>> main
         )
     }
 }
@@ -9569,18 +9562,16 @@ fn restore_method_kinds(class: i64, methods: &[(String, i64, MethodKind)]) {
 /// `AttributeError` raised *inside* the hook, which is not mistaken for a
 /// missing hook.
 fn call_set_name(owner: i64, value: i64, name: &str) {
-<<<<<<< HEAD
-    // CPython probes the hook with `_PyObject_LookupSpecial`, which consults
-    // the type only and never raises for a missing name. Deciding the type
-    // first keeps an ordinary value from generating (and tracing) a transient
-    // `AttributeError`; probing a class creation with a trace hook installed
-    // would otherwise recurse through traceback materialisation. Opaque
-    // extension objects keep the raising probe because their type is only
-    // known to the extension.
-    let hook_possible = if let Some(instance) = as_instance(value) {
-        Some(class_lookup(instance.class, "__set_name__").is_some())
-    } else if let Some(exception) = as_exc_instance(value) {
-        Some(class_lookup(exception.class, "__set_name__").is_some())
+    // CPython resolves the hook with `_PyObject_LookupSpecial`: the search runs
+    // over the value's type (its MRO) and never through the instance
+    // dictionary or an instance `__getattr__`. A descriptor class that only
+    // defines `__getattr__` therefore has no `__set_name__`, exactly like
+    // CPython. Deciding the type first also keeps an ordinary value from
+    // generating (and tracing) a transient `AttributeError`. A class value is
+    // probed through its metaclass; opaque extension objects, whose type is
+    // only known to the extension, keep the raising probe.
+    let hook_possible = if let Some(class) = instance_class_value(value) {
+        Some(class_lookup(class, "__set_name__").is_some())
     } else if as_class(value).is_some() {
         let metaclass = class_metaclass(value);
         Some(metaclass != NONE && class_lookup(metaclass, "__set_name__").is_some())
@@ -9592,26 +9583,8 @@ fn call_set_name(owner: i64, value: i64, name: &str) {
     if hook_possible == Some(false) {
         return;
     }
-    // Probe the hook through the regular lookup first. Every value that owns
-    // one answers it; a name the type provides but that is not reachable on
-    // this value reports `AttributeError`, which only the probe swallows.
-    let has_hook = crate::core::methods::hasattr(value, b"__set_name__".as_ptr(), 12);
-    if crate::exc::pending() {
-        // A non-`AttributeError` failure during the lookup propagates and
-        // aborts class creation.
-        return;
-    }
-    if has_hook != TRUE {
-=======
-    // CPython resolves the hook with `_PyObject_LookupSpecial`: the search runs
-    // over the value's type (its MRO) and never through the instance
-    // dictionary or an instance `__getattr__`. A descriptor class that only
-    // defines `__getattr__` therefore has no `__set_name__`, exactly like
-    // CPython. Values with no instance class (native callables, builtin
-    // descriptors) keep the regular probe, which cannot consult an arbitrary
-    // `__getattr__` either.
-    let has_hook = match instance_class_value(value) {
-        Some(class) => class_lookup(class, "__set_name__").is_some(),
+    let has_hook = match hook_possible {
+        Some(found) => found,
         None => {
             let probed = crate::core::methods::hasattr(value, b"__set_name__".as_ptr(), 12);
             if crate::exc::pending() {
@@ -9623,7 +9596,6 @@ fn call_set_name(owner: i64, value: i64, name: &str) {
         }
     };
     if !has_hook {
->>>>>>> main
         return;
     }
     let name_value = str_alloc(name.to_string());
@@ -10417,6 +10389,10 @@ pub(crate) fn iter_filter_new(predicate: i64, source: i64) -> i64 {
             from_callable: false,
             from_filter: true,
             exhausted: false,
+            mutation_kind: 0,
+            expected_len: 0,
+            dict_len: usize::MAX,
+            dict_epoch: 0,
         })),
     );
     crate::gc::heap::release_roots(roots);
@@ -10650,7 +10626,7 @@ pub(crate) fn function_new_with_flags(
     name: String,
     flags: u32,
 ) -> i64 {
-<<<<<<< HEAD
+    let metadata = FunctionMetadata::with_definition(&name);
     let generation = crate::heap::generation();
     // Entry `0` is the internal sentinel used by runtime-compiled function
     // bodies and helper values with no generated entry point; those are
@@ -10670,10 +10646,6 @@ pub(crate) fn function_new_with_flags(
     }
     let def_line = crate::exc::source_line();
     let function = alloc(
-=======
-    let metadata = FunctionMetadata::with_definition(&name);
-    alloc(
->>>>>>> main
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
             body: FunctionBody::Wrapper {
@@ -10713,11 +10685,8 @@ pub(crate) fn closure_new_with_flags(
     captures: Vec<i64>,
     flags: u32,
 ) -> i64 {
-<<<<<<< HEAD
     let def_line = crate::exc::source_line();
-=======
     let metadata = FunctionMetadata::with_definition(&name);
->>>>>>> main
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -10894,14 +10863,11 @@ pub(crate) fn host_function_new(
         .filter(|param| param.kind == ParamKind::Positional)
         .map(|param| param.name.clone())
         .collect();
-<<<<<<< HEAD
     // The interpreter publishes the statement's line before evaluating it, so
     // a `def` reached here records the same definition line a compiled `def`
     // does.
     let def_line = crate::exc::source_line();
-=======
     let metadata = FunctionMetadata::with_definition(&name);
->>>>>>> main
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -10913,12 +10879,8 @@ pub(crate) fn host_function_new(
             // through the runtime binder for interpreter functions too.
             full_entry: 1,
             signature,
-<<<<<<< HEAD
             def_line,
-            metadata: FunctionMetadata::default(),
-=======
             metadata,
->>>>>>> main
             params: positional,
         }),
     )
@@ -10967,12 +10929,8 @@ pub(crate) fn exec_function_new(
             // runtime binder before it consults the signature.
             full_entry: 0,
             signature,
-<<<<<<< HEAD
             def_line: 0,
-            metadata: FunctionMetadata::default(),
-=======
             metadata,
->>>>>>> main
             params,
         }),
     )
@@ -11408,7 +11366,6 @@ pub(crate) fn function_annotations(function: i64) -> Option<i64> {
     as_function(function).and_then(|func| func.metadata.lock().annotations)
 }
 
-<<<<<<< HEAD
 /// `__annotations__` for attribute access: the assigned mapping, or the empty
 /// dictionary CPython creates lazily on the first read of a Python-level
 /// function's annotations.
@@ -11485,16 +11442,6 @@ pub(crate) fn function_kwdefaults_slot(function: i64) -> Option<i64> {
     as_function(function).and_then(|func| func.metadata.lock().kwdefaults)
 }
 
-/// Stores the `__kwdefaults__` slot; the caller validates that `new_value` is
-/// a dictionary or `None`.
-pub(crate) fn function_set_kwdefaults(function: i64, new_value: i64) {
-    let Some(func) = as_function(function) else {
-        return;
-    };
-    func.metadata.lock().kwdefaults = Some(new_value);
-    crate::heap::write_barrier_edge(function, new_value);
-}
-
 /// The default a call must use for `param`, honoring an assigned
 /// `__kwdefaults__` snapshot from [`function_kwdefaults_slot`].
 ///
@@ -11521,7 +11468,6 @@ pub(crate) fn default_for_param(
     }
 }
 
-=======
 /// `f.__annotations__`: create (and cache) the empty dictionary CPython
 /// materializes on first access, so repeated reads are the same object.
 pub(crate) fn function_annotations_value(function: i64) -> i64 {
@@ -11661,7 +11607,6 @@ pub(crate) fn clear_shared_function_attributes() {
         .clear();
 }
 
->>>>>>> main
 /// Reads `name` from a function's attribute dictionary.
 ///
 /// Builtin type spellings (`int`, `tuple`, `dict`, `object`, ...) additionally
@@ -12039,22 +11984,6 @@ pub(crate) fn function_clear_kwdefaults(function: i64) {
     }
 }
 
-/// `function.__closure__`: the closure cells as a tuple, or [`NONE`] for a
-/// function with no free variables.
-pub(crate) fn function_closure(function: i64) -> i64 {
-    let Some(func) = as_function(function) else {
-        return NONE;
-    };
-    match &func.body {
-        FunctionBody::Wrapper { captures, .. } | FunctionBody::Host { captures, .. }
-            if !captures.is_empty() =>
-        {
-            tuple_new(captures.clone())
-        }
-        _ => NONE,
-    }
-}
-
 /// Number of free variables a function value carries (CPython's
 /// `len(co_freevars)`).
 pub(crate) fn function_freevar_count(function: i64) -> usize {
@@ -12287,6 +12216,7 @@ pub(crate) fn function_from_code(code: i64, globals: i64, name: Option<String>) 
             flags,
             full_entry,
             signature,
+            def_line: 0,
             metadata: FunctionMetadata::new(),
             params,
         }),
@@ -13133,7 +13063,6 @@ pub(crate) fn native_class(name: &str) -> i64 {
             Vec::new(),
             Vec::new(),
         )
-<<<<<<< HEAD
     } else if matches!(name, "generator" | "coroutine" | "async_generator") {
         // `type(gen)`/`type(agen)` report real classes whose protocol methods
         // are reachable both unbound (`type(it).__anext__(it)`) and through
@@ -13152,7 +13081,6 @@ pub(crate) fn native_class(name: &str) -> i64 {
         class_set_attr(class, "__match_args__".to_string(), tuple_new(fields));
         crate::heap::release_roots(roots);
         class
-=======
     } else if name == "property" {
         // `type(property(...))`, the base of `class P(property)` and the
         // `builtins.property` spelling share this class.
@@ -13164,7 +13092,6 @@ pub(crate) fn native_class(name: &str) -> i64 {
     } else if name == "super" {
         // The base of `class mysuper(super)`.
         super_native_class()
->>>>>>> main
     } else {
         class_new(name.to_string(), NONE, Vec::new())
     };
@@ -14877,7 +14804,6 @@ pub(crate) fn truthy(v: i64) -> bool {
     false
 }
 
-<<<<<<< HEAD
 /// Truthiness of a class instance.
 ///
 /// Native payloads keep their established rules first: a scalar subclass
@@ -14990,7 +14916,8 @@ fn call_instance_slot(instance: i64, entry: ClassEntry) -> Option<i64> {
     let result = call_instance_dunder(instance, function);
     crate::heap::release_roots(roots);
     Some(result)
-=======
+}
+
 /// Python truthiness for a value, consulting the instance protocol.
 ///
 /// Returns [`TRUE`] or [`FALSE`]. A user `__bool__` must return a real bool;
@@ -15055,7 +14982,6 @@ fn instance_truthy_value(v: i64, class: i64) -> i64 {
     // Scalar payload subclasses and native set/dict subclass instances keep
     // their builtin truthiness, like CPython's inherited slots.
     bool_value(truthy(v))
->>>>>>> main
 }
 
 /// Calls a class-level dunder found by [`class_lookup`] with `instance` bound
@@ -15313,16 +15239,6 @@ pub(crate) fn to_string(v: i64) -> String {
                 ObjDataRef::MemoryView(state) => memoryview_repr(state),
                 ObjDataRef::DictView(state) => dict_view_repr(state, v),
                 ObjDataRef::Super(state) => super_repr(state),
-<<<<<<< HEAD
-                // `str(exception instance)` is its message, or the original
-                // extension object's `str()` when it came from a C extension.
-                ObjDataRef::ExcInstance(state) => match state.data.object {
-                    Some(object) => crate::capi::object_str(
-                        ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
-                    ),
-                    None => crate::exc::exception_message(&state.data),
-                },
-=======
                 // `str(exception instance)` is a user subclass's `__str__`
                 // when it defines one (subprocess.TimeoutExpired formats its
                 // timeout that way); otherwise it is the exception message or
@@ -15350,10 +15266,9 @@ pub(crate) fn to_string(v: i64) -> String {
                         Some(object) => crate::capi::object_str(
                             ext_object_pointer(object).unwrap_or(std::ptr::null_mut()),
                         ),
-                        None => state.data.msg.clone(),
+                        None => crate::exc::exception_message(&state.data),
                     }
                 }
->>>>>>> main
                 ObjDataRef::Descriptor(state) => descriptor_repr(state),
                 ObjDataRef::Float(f) => format_float(f),
                 ObjDataRef::BigInt(n) => n.to_string(),

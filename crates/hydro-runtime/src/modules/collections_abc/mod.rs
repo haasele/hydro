@@ -317,7 +317,6 @@ fn class_for(name: &str) -> i64 {
     class
 }
 
-<<<<<<< HEAD
 /// Virtual-subclass edges CPython installs when `_collections_abc` is
 /// imported: the builtin sequence/mapping/set types are registered under the
 /// ABCs they structurally satisfy, so `isinstance([], Sequence)` and
@@ -351,7 +350,6 @@ fn register_builtin_edges() {
     }
 }
 
-=======
 /// The method name (`(method, native body)`) pairs installed on `name`.
 fn mixin_methods(name: &str) -> &'static [(&'static str, &'static str)] {
     match name {
@@ -465,7 +463,6 @@ const VALUES_VIEW_METHODS: &[(&str, &str)] = &[
     ("__iter__", "_abc_valuesview_iter"),
 ];
 
->>>>>>> main
 /// Returns (creating on first use) the `collections.abc.Buffer` class.
 ///
 /// `Buffer` is an `ABCMeta` class like every other ABC (so `register` comes

@@ -885,7 +885,6 @@ fn wrap_socket_reports_unsupported_and_missing_hostname() {
     let _ = method(socket, "close", &[]);
 }
 
-<<<<<<< HEAD
 #[test]
 fn socket_exception_classes_follow_cpython_314() {
     exc::init();
@@ -990,7 +989,9 @@ fn socket_exception_classes_follow_cpython_314() {
     assert_eq!(value::to_string(pending), "timed out");
     assert_eq!(exc::matches_handler_value(pending, timeout_class), 1);
     assert_eq!(exc::matches_handler_value(pending, os_error), 1);
-=======
+    exc::clear();
+}
+
 #[cfg(unix)]
 #[test]
 fn cmsg_sizes_match_the_platform_macros() {
@@ -1154,6 +1155,5 @@ fn fromfd_accepts_keywords_and_rejects_non_sockets() {
     );
     assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
     assert!(context_error_message().contains("negative file descriptor"));
->>>>>>> main
     exc::clear();
 }

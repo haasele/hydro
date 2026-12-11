@@ -164,41 +164,6 @@ fn filter_accessors_report_and_mutate_the_stack() {
     assert!(!exc::pending());
 }
 
-<<<<<<< HEAD
-#[test]
-fn warning_category_accepts_user_warning_subclasses() {
-    exc::init();
-    let warning = exc::exception_class(WARNING);
-    let subclass = value::class_new("MyWarning".to_string(), warning, Vec::new());
-    assert_eq!(warning_category(subclass, WARNING), Some(WARNING));
-
-    // A mixin before the warning base still makes a real `Warning` subclass:
-    // the first base is not the warning base, but the MRO holds it.
-    let mixin = value::class_new("Mixin".to_string(), NONE, Vec::new());
-    let mixed = value::class_new_multi(
-        "MixedWarning".to_string(),
-        vec![mixin, warning],
-        NONE,
-        Vec::new(),
-        Vec::new(),
-    );
-    assert_eq!(warning_category(mixed, WARNING), Some(WARNING));
-
-    // Native categories keep their own tag.
-    assert_eq!(
-        warning_category(exc::exception_class(exc::SYNTAX_WARNING), WARNING),
-        Some(exc::SYNTAX_WARNING)
-    );
-
-    // Non-classes and classes outside the warning hierarchy are rejected.
-    assert_eq!(
-        warning_category(value::str_alloc("Warning".to_string()), WARNING),
-        None
-    );
-    assert_eq!(
-        warning_category(exc::exception_class(exc::VALUE_ERROR), WARNING),
-        None
-=======
 /// Calls `warnings.warn` through the central native keyword binder, exactly
 /// like a Python call with keyword arguments.
 fn warn_native(args: &[i64], keywords: &[(&str, i64)]) -> i64 {
@@ -229,27 +194,11 @@ fn exit_recording(manager: i64) {
     assert_eq!(
         call("_catch_warnings_exit", &[manager, NONE, NONE, NONE]),
         value::FALSE
->>>>>>> main
     );
     assert!(!exc::pending());
 }
 
 #[test]
-<<<<<<< HEAD
-fn user_warning_category_can_install_a_filter() {
-    exc::init();
-    let saved = filters();
-    let warning = exc::exception_class(WARNING);
-    let subclass = value::class_new("MyWarning".to_string(), warning, Vec::new());
-    assert_eq!(
-        install_filter(
-            "error",
-            String::new(),
-            subclass,
-            String::new(),
-            0,
-            false
-=======
 fn warn_accepts_source_keyword_and_records_it() {
     let _record = record_lock();
     exc::init();
@@ -287,38 +236,10 @@ fn warn_accepts_source_keyword_and_records_it() {
         warn_native(
             &[positional_message, category, NONE, positional_source],
             &[]
->>>>>>> main
         ),
         NONE
     );
     assert!(!exc::pending());
-<<<<<<< HEAD
-    assert!(state().filters.iter().any(|filter| filter.category_tag == WARNING));
-    restore_filters(saved);
-    assert!(!exc::pending());
-}
-
-#[test]
-fn simplefilter_accepts_a_category_tuple() {
-    exc::init();
-    let categories = value::tuple_new(vec![
-        exc::exception_class(exc::SYNTAX_WARNING),
-        exc::exception_class(DEPRECATION_WARNING),
-    ]);
-    assert_eq!(
-        simplefilter(&[value::str_alloc("ignore".to_string()), categories]),
-        NONE
-    );
-    assert!(!exc::pending(), "tuple categories must be accepted");
-
-    // Both tuple elements installed their own filter.
-    let before = value::as_list(call("_get_filters", &[]))
-        .map(|filters| filters.len())
-        .unwrap_or(0);
-    resetwarnings();
-    let _ = before;
-    assert!(call("_get_filters", &[]) != NONE);
-=======
     let entries = value::as_list(log).expect("recording list");
     assert_eq!(entries.len(), 2);
     assert_eq!(
@@ -388,5 +309,86 @@ fn warn_defaults_are_unchanged() {
     assert_eq!(value::instance_attr(entries[1], "category"), Some(category));
 
     exit_recording(manager);
->>>>>>> main
+}
+
+#[test]
+fn warning_category_accepts_user_warning_subclasses() {
+    exc::init();
+    let warning = exc::exception_class(WARNING);
+    let subclass = value::class_new("MyWarning".to_string(), warning, Vec::new());
+    assert_eq!(warning_category(subclass, WARNING), Some(WARNING));
+
+    // A mixin before the warning base still makes a real `Warning` subclass:
+    // the first base is not the warning base, but the MRO holds it.
+    let mixin = value::class_new("Mixin".to_string(), NONE, Vec::new());
+    let mixed = value::class_new_multi(
+        "MixedWarning".to_string(),
+        vec![mixin, warning],
+        NONE,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(warning_category(mixed, WARNING), Some(WARNING));
+
+    // Native categories keep their own tag.
+    assert_eq!(
+        warning_category(exc::exception_class(exc::SYNTAX_WARNING), WARNING),
+        Some(exc::SYNTAX_WARNING)
+    );
+
+    // Non-classes and classes outside the warning hierarchy are rejected.
+    assert_eq!(
+        warning_category(value::str_alloc("Warning".to_string()), WARNING),
+        None
+    );
+    assert_eq!(
+        warning_category(exc::exception_class(exc::VALUE_ERROR), WARNING),
+        None
+    );
+    assert!(!exc::pending());
+}
+
+#[test]
+fn user_warning_category_can_install_a_filter() {
+    exc::init();
+    let saved = filters();
+    let warning = exc::exception_class(WARNING);
+    let subclass = value::class_new("MyWarning".to_string(), warning, Vec::new());
+    assert_eq!(
+        install_filter(
+            "error",
+            String::new(),
+            subclass,
+            String::new(),
+            0,
+            false
+        ),
+        NONE
+    );
+    assert!(!exc::pending());
+    assert!(state().filters.iter().any(|filter| filter.category_tag == WARNING));
+    restore_filters(saved);
+    assert!(!exc::pending());
+}
+
+#[test]
+fn simplefilter_accepts_a_category_tuple() {
+    exc::init();
+    let categories = value::tuple_new(vec![
+        exc::exception_class(exc::SYNTAX_WARNING),
+        exc::exception_class(DEPRECATION_WARNING),
+    ]);
+    assert_eq!(
+        simplefilter(&[value::str_alloc("ignore".to_string()), categories]),
+        NONE
+    );
+    assert!(!exc::pending(), "tuple categories must be accepted");
+
+    // Both tuple elements installed their own filter.
+    let before = value::as_list(call("_get_filters", &[]))
+        .map(|filters| filters.len())
+        .unwrap_or(0);
+    resetwarnings();
+    let _ = before;
+    assert!(call("_get_filters", &[]) != NONE);
 }

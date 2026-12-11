@@ -4335,7 +4335,6 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
             default: (index >= default_start).then(|| default_values[index - default_start]),
         });
     }
-<<<<<<< HEAD
     // `__new__` carries the same field signature with the class slot named
     // `cls`. CPython defines it as a static method, so an explicit
     // `super().__new__(cls, ...)` passes the class itself and no receiver is
@@ -4360,30 +4359,6 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
     );
     value::function_set_signature(new, new_signature);
     value::function_set_full_entry(new, namedtuple_new_entry as *const () as usize);
-=======
-    // CPython's generated `__new__(_cls, fields...)` allocates the tuple
-    // payload from the field values (and their defaults) and stores the field
-    // attributes. Namedtuples define no `__init__`: a subclass that overrides
-    // `__new__` (like `doctest.TestResults`) reaches this through
-    // `super().__new__(cls, ...)` and keeps its own keyword-only parameters.
-    let new = keep(
-        live,
-        value::function_new_with_flags(
-            0,
-            usize::MAX,
-            "namedtuple.__new__".to_string(),
-            0,
-        ),
-    );
-    let mut new_signature = signature;
-    if let Some(class_parameter) = new_signature.first_mut() {
-        // CPython names the generated `__new__` receiver `_cls` so a field
-        // named `cls` cannot collide with it.
-        class_parameter.name = "_cls".to_string();
-    }
-    value::function_set_signature(new, new_signature);
-    value::function_set_full_entry(new, namedtuple_new as *const () as usize);
->>>>>>> main
 
     let mut methods: Vec<(String, i64, MethodKind)> = vec![
         ("__new__".to_string(), new, MethodKind::Staticmethod),
@@ -4482,7 +4457,6 @@ fn string_list(items: &[i64]) -> Result<Vec<String>, i64> {
     Ok(names)
 }
 
-<<<<<<< HEAD
 /// `namedtuple.__init__`: stores each bound positional slot as a field
 /// attribute. The binder has already filled defaults, so every slot exists.
 /// `namedtuple.__new__`: allocates an instance of the class the caller passes
@@ -4505,29 +4479,6 @@ extern "C" fn namedtuple_new_entry(argv: *const i64) -> i64 {
     for (index, name) in names.into_iter().enumerate() {
         value::instance_setattr(instance, name, args[index + 1]);
     }
-=======
-/// `namedtuple.__new__(cls, fields...)`: allocates an instance of `cls` whose
-/// tuple payload holds the bound field values (defaults already filled by the
-/// binder). This is CPython's generated `_tuple_new` wrapper; subclass calls
-/// such as `super().__new__(cls, a, b)` reach it through the class MRO.
-extern "C" fn namedtuple_new(argv: *const i64) -> i64 {
-    // SAFETY: the signature declares `cls` plus one slot per field, so the
-    // class-call binder supplies exactly that many values.
-    let class = unsafe { *argv };
-    if value::as_class(class).is_none() {
-        return type_error("namedtuple.__new__() requires a type as its first argument");
-    }
-    let names = field_names(class);
-    let values = unsafe { std::slice::from_raw_parts(argv.add(1), names.len()) };
-    let payload = value::tuple_new(values.to_vec());
-    let roots = heap::root_values(std::slice::from_ref(&payload));
-    let instance = value::instance_new(class);
-    value::instance_set_container_payload(instance, payload);
-    let instance_roots = heap::root_values(std::slice::from_ref(&instance));
-    for (name, &field) in names.into_iter().zip(values.iter()) {
-        value::instance_setattr(instance, name, field);
-    }
->>>>>>> main
     heap::release_roots(instance_roots);
     heap::release_roots(roots);
     instance
@@ -6707,9 +6658,6 @@ fn collections_defaultdict_class() -> i64 {
     class
 }
 
-<<<<<<< HEAD
-/// Instance `__repr__` bodies for the cached `collections` classes.
-=======
 /// `defaultdict.__repr__` stored as a class attribute (a stable identity for
 /// `pprint`'s dispatch table). The base storage value renders itself; a
 /// subclass instance is an ordinary attribute-bag object and is rendered here
@@ -6772,7 +6720,6 @@ fn defaultdict_reduce_value(obj: i64) -> i64 {
 }
 
 /// Instance `__repr__` bodies for the placeholder `collections` classes.
->>>>>>> main
 ///
 /// The class attributes are stored as plain data, so a read through the class
 /// returns the same function value (the shape `pprint` keys its dispatch table
@@ -6780,14 +6727,10 @@ fn defaultdict_reduce_value(obj: i64) -> i64 {
 /// real `deque`/`ChainMap` renderers are wired back here as well.
 fn collections_repr_call(function: &str, args: &[i64]) -> Option<i64> {
     match function {
-<<<<<<< HEAD
-        "defaultdict.__repr__" => {
-=======
         // Direct module-level calls of the stored `__repr__` functions bypass
         // the receiver binder; render the actual receiver instead of a fixed
         // placeholder.
         "defaultdict.__repr__" | "deque.__repr__" | "ChainMap.__repr__" => {
->>>>>>> main
             let Some(&obj) = args.first() else {
                 return Some(exc::raise_with_message(
                     TYPE_ERROR,
@@ -6796,10 +6739,6 @@ fn collections_repr_call(function: &str, args: &[i64]) -> Option<i64> {
             };
             Some(value::str_alloc(value::repr(obj)))
         }
-<<<<<<< HEAD
-        "deque.__repr__" => Some(deque_call(DequeOp::Repr, args)),
-        "ChainMap.__repr__" => Some(chainmap_call(ChainOp::Repr, args)),
-=======
         // `copy.copy` reads `cls.__copy__` and calls it with the receiver;
         // pickle reads `x.__reduce__()`. Both spellings reach the same body.
         "defaultdict.__copy__" => {
@@ -6820,7 +6759,6 @@ fn collections_repr_call(function: &str, args: &[i64]) -> Option<i64> {
             };
             Some(defaultdict_reduce_value(obj))
         }
->>>>>>> main
         _ => None,
     }
 }
@@ -6909,11 +6847,8 @@ fn getattr_module(_module: &str, name: &str) -> Option<i64> {
         "UserDict" => userdict_class(),
         "UserList" => userlist_class(),
         "UserString" => userstring_class(),
-<<<<<<< HEAD
-=======
         // CPython's deque is a real class with native methods; the placeholder
         // only existed while element storage was missing.
->>>>>>> main
         "deque" => deque_class(),
         "ChainMap" => chainmap_class(),
         "_count_elements" => count_elements_function(),

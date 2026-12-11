@@ -614,7 +614,6 @@ fn io_open_keyword_binding_places_encoding_after_buffering() {
     assert!(message().contains("binary mode doesn't take an encoding argument"));
 }
 
-<<<<<<< HEAD
 /// The `StringIO.truncate` method value and its siblings, as an unbound
 /// class-member function (the shape `doctest._SpoofOut` calls them through).
 fn string_io_member(name: &str) -> i64 {
@@ -736,7 +735,7 @@ fn string_io_members_work_unbound_for_a_spoofout_subclass() {
     assert!(!exc::pending(), "{}", message());
     crate::heap::release_roots(spoof_roots);
     crate::heap::release_roots(class_roots);
-=======
+}
 
 #[test]
 fn textio_writelines_consumes_user_iterables() {
@@ -1364,5 +1363,4 @@ fn raw_open_and_fdopen_do_not_read_ahead() {
         method(file, "close", &[]);
         assert!(!fd_is_open(read_end), "{module}.{function}");
     }
->>>>>>> main
 }

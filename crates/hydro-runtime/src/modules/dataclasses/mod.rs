@@ -20,10 +20,8 @@ fn dataclasses_call(function: &str, args: &[i64]) -> i64 {
         "is_dataclass" => dataclasses_is_dataclass(args[0]),
         "fields" => dataclasses_fields(args[0]),
         "asdict" => dataclasses_asdict(args, &[]),
-<<<<<<< HEAD
         "dataclass" => dataclasses_dataclass(args, Vec::new()),
         "make_dataclass" => dataclasses_make_dataclass(args, &[]),
-=======
         // `Field[int]`/`InitVar[int]`: CPython installs
         // `__class_getitem__ = classmethod(types.GenericAlias)`, so the bound
         // owner and the subscript index become the alias origin/arguments.
@@ -32,7 +30,6 @@ fn dataclasses_call(function: &str, args: &[i64]) -> i64 {
             let index = args.get(1).copied().unwrap_or(NONE);
             crate::modules::typing::generic_alias_of_class(owner, index)
         }
->>>>>>> main
         _ => missing_attribute("dataclasses", function),
     }
 }
@@ -707,10 +704,6 @@ static DATACLASS_FUNCTION_SPEC: hydro_ir::stdlib::FunctionSpec =
         params: &["cls"],
         dynamic_keywords: true,
     };
-
-fn dataclasses_function_spec(name: &str) -> Option<&'static hydro_ir::stdlib::FunctionSpec> {
-    (name == "dataclass").then_some(&DATACLASS_FUNCTION_SPEC)
-}
 
 /// `dataclasses.dataclass(...)`: the decorator in its bare, called and
 /// functional forms.
@@ -1774,22 +1767,6 @@ fn is_python_identifier(name: &str) -> bool {
     characters.all(|character| character == '_' || character.is_alphanumeric())
 }
 
-/// The cached `dataclasses.InitVar` class.
-///
-/// Runtime annotations evaluate `InitVar[...]` with the ordinary class
-/// subscript, which returns the class itself, so a single stable class is the
-/// marker every InitVar annotation observes.
-fn dataclasses_initvar_class() -> i64 {
-    if let Some(cached) = globals::registry_get("dataclasses.InitVar.class") {
-        return cached;
-    }
-    let class = value::class_new("InitVar".to_string(), NONE, Vec::new());
-    let roots = heap::root_values(&[class]);
-    globals::registry_set("dataclasses.InitVar.class", class);
-    heap::release_roots(roots);
-    class
-}
-
 /// The private `_FIELD_INITVAR` marker stored in a synthesized field's
 /// `_field_type`; `fields()`/`asdict()` skip such pseudo-fields, while the
 /// generated `__init__` still binds them and forwards them to `__post_init__`.
@@ -1844,16 +1821,10 @@ fn field_is_initvar(field: i64) -> bool {
 /// this module's constants.
 fn dataclasses_constant(name: &str) -> Option<i64> {
     match name {
-<<<<<<< HEAD
         // The frontend expands a statically visible `@dataclass`; a module
         // compiled at runtime evaluates the decorator expression, so the
         // module attribute is the real callable.
         "dataclass" => Some(dataclass_function()),
-=======
-        // The `@dataclass` decorator is expanded by the frontend; the runtime
-        // value only has to exist for the import.
-        "dataclass" => Some(NONE),
->>>>>>> main
         "InitVar" => Some(dataclasses_initvar_class()),
         // `Field` is a real class: `dataclasses.field()` returns instances of
         // it and `isinstance`/`type` observe the cached class.
@@ -1886,7 +1857,10 @@ static CLASS_GETITEM_SPECS: &[stdlib::FunctionSpec] = &[
     native_member(GETITEM_INITVAR, 2, 2),
 ];
 
-fn dataclasses_function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {
+fn dataclasses_function_spec(name: &str) -> Option<&'static hydro_ir::stdlib::FunctionSpec> {
+    if name == "dataclass" {
+        return Some(&DATACLASS_FUNCTION_SPEC);
+    }
     CLASS_GETITEM_SPECS.iter().find(|spec| spec.name == name)
 }
 
@@ -1894,12 +1868,9 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(dataclasses_call),
     call_kw: Some(dataclasses_call_kw_hook),
     constant: Some(dataclasses_constant),
-<<<<<<< HEAD
     // `dataclasses.dataclass` is also a callable value (the module constant),
     // so a call through that value resolves its arity and keyword support
     // here; the central spec only declares the constant.
-=======
->>>>>>> main
     function_spec: Some(dataclasses_function_spec),
     ..ModuleDef::EMPTY
 };

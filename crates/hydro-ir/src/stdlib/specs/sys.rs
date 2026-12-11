@@ -210,7 +210,6 @@ mod tests {
     fn sys_implementation_specs_are_registered() {
         assert_eq!(constant("sys", "implementation").unwrap().ty, Type::Any);
         assert_eq!(constant("sys", "hexversion").unwrap().ty, Type::Int);
-<<<<<<< HEAD
         let depth = function("sys", "get_coroutine_origin_tracking_depth").expect("get depth spec");
         assert_eq!((depth.min_args, depth.max_args), (0, 0));
         assert_eq!(depth.ret, Type::Int);
@@ -223,8 +222,6 @@ mod tests {
             function("sys", "getprofile").expect("getprofile spec").ret,
             Type::Any
         );
-=======
         assert_eq!(constant("sys", "warnoptions").unwrap().ty, Type::List);
->>>>>>> main
     }
 }

@@ -21306,12 +21306,8 @@ PyMODINIT_FUNC PyInit_gc_probe(void) {
 
         let maxsize = PySys_GetObject(c"maxsize".as_ptr());
         assert!(!maxsize.is_null(), "sys.maxsize is missing");
-<<<<<<< HEAD
         // CPython's sys.maxsize is Py_ssize_t's maximum: i64::MAX on the
         // verified 64-bit target (not the tagged-int immediate range).
-=======
-        // CPython on a 64-bit build: `PY_SSIZE_T_MAX`.
->>>>>>> main
         assert_eq!(PyLong_AsLong(maxsize), i64::MAX);
 
         let implementation = PySys_GetObject(c"implementation".as_ptr());

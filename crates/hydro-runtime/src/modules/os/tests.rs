@@ -187,27 +187,18 @@ use crate::modules::helpers::test_support::*;
             .iter()
             .any(|entry| value::as_bytes(*entry) == Some(&b"alpha.txt"[..])));
 
-<<<<<<< HEAD
-        // A missing directory reports the errno-mapped subclass with the
-        // directory in the message.
-=======
         // A missing directory reports FileNotFoundError with the directory in
         // the message.
->>>>>>> main
         let missing = root.join("does-not-exist");
         exc::init();
         assert_eq!(
             call("os", "listdir", &[string(&missing.to_string_lossy())]),
             NONE
         );
-<<<<<<< HEAD
-        assert_eq!(exc::pending_tag(), exc::FILE_NOT_FOUND_ERROR as i64);
-=======
         assert_eq!(
             exc::pending_tag(),
             crate::exc::FILE_NOT_FOUND_ERROR as i64
         );
->>>>>>> main
         let missing_text = missing.to_string_lossy().into_owned();
         assert!(message().contains(missing_text.as_str()), "{}", message());
 
@@ -756,14 +747,10 @@ use crate::modules::helpers::test_support::*;
             ),
             NONE
         );
-<<<<<<< HEAD
-        assert_eq!(exc::pending_tag(), exc::FILE_EXISTS_ERROR as i64);
-=======
         assert_eq!(
             exc::pending_tag(),
             crate::exc::FILE_EXISTS_ERROR as i64
         );
->>>>>>> main
         assert!(message().contains("[Errno 17]"), "{}", message());
         exc::clear();
 
@@ -892,14 +879,10 @@ use crate::modules::helpers::test_support::*;
             ),
             NONE
         );
-<<<<<<< HEAD
-        assert_eq!(exc::pending_tag(), crate::exc::FILE_NOT_FOUND_ERROR as i64);
-=======
         assert_eq!(
             exc::pending_tag(),
             crate::exc::FILE_NOT_FOUND_ERROR as i64
         );
->>>>>>> main
         let text = message();
         assert!(text.starts_with("[Errno 2]"), "{text}");
         assert!(text.contains("/nonexistent/hydro-open-test"), "{text}");
@@ -1778,14 +1761,10 @@ use crate::modules::helpers::test_support::*;
         assert_eq!(call("os", "unlink", &[argument]), NONE);
         assert!(!path.exists());
         assert_eq!(call("os", "remove", &[argument]), NONE);
-<<<<<<< HEAD
-        assert_eq!(exc::pending_tag(), exc::FILE_NOT_FOUND_ERROR as i64);
-=======
         assert_eq!(
             exc::pending_tag(),
             crate::exc::FILE_NOT_FOUND_ERROR as i64
         );
->>>>>>> main
         exc::clear();
         // A non-None dir_fd has no descriptor-relative form here.
         assert_eq!(call("os", "unlink", &[argument, int(1)]), NONE);
@@ -1795,7 +1774,6 @@ use crate::modules::helpers::test_support::*;
     }
 
     #[test]
-<<<<<<< HEAD
     fn os_unlink_missing_path_raises_file_not_found() {
         exc::init();
         let root = temp_root("unlink-enoent");
@@ -1842,7 +1820,9 @@ use crate::modules::helpers::test_support::*;
         );
         exc::clear();
         std::fs::remove_dir_all(&root).expect("remove scratch directory");
-=======
+    }
+
+    #[test]
     fn os_get_exec_path_uses_environment_and_mapping_path() {
         exc::init();
         let default = call("os", "get_exec_path", &[]);
@@ -1915,12 +1895,10 @@ use crate::modules::helpers::test_support::*;
         assert_eq!(call("os", "WIFSTOPPED", &[int(-1)]), NONE);
         assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
         assert_eq!(message(), "invalid wait status");
->>>>>>> main
     }
 
     #[cfg(unix)]
     #[test]
-<<<<<<< HEAD
     fn os_waitpid_echild_raises_child_process_error() {
         exc::init();
         // nextest runs every test in its own process, so no child is
@@ -1940,7 +1918,10 @@ use crate::modules::helpers::test_support::*;
                 && rendered.contains("No child processes"),
             "{rendered}"
         );
-=======
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn os_posix_spawn_dups_stdout_and_reaps_the_child() {
         exc::init();
         let mut fds: [libc::c_int; 2] = [-1; 2];
@@ -2245,7 +2226,6 @@ use crate::modules::helpers::test_support::*;
         // Non-path operands still raise.
         assert_eq!(call("os.path", "basename", &[int(1)]), NONE);
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
->>>>>>> main
         exc::clear();
     }
 

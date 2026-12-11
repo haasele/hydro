@@ -543,7 +543,6 @@ fn dict_set_str(dict: i64, roots: &mut Roots, name: &str, item: i64) -> i64 {
     container::dict_set(dict, key, item)
 }
 
-<<<<<<< HEAD
 /// The builtin a callable value denotes, whether it is the canonical `Builtin`
 /// singleton or the `builtins` module's `Native` function wrapper (name lookup
 /// through the module produces the latter).
@@ -556,7 +555,8 @@ fn builtin_of_callable(function: i64) -> Option<Builtin> {
         }
         _ => None,
     }
-=======
+}
+
 /// Whether `value` can serve as an `exec`/`eval` namespace mapping.
 ///
 /// CPython requires a `dict` (or subclass) for the globals argument and any
@@ -691,7 +691,6 @@ fn inject_builtins(globals_ns: i64) {
     let roots = heap::root_values(&[key, builtins]);
     namespace_insert(globals_ns, key, builtins);
     heap::release_roots(roots);
->>>>>>> main
 }
 
 /// Encodes a small Rust integer as a tagged runtime integer.
@@ -718,7 +717,6 @@ fn line_of_offset(source: &str, offset: rustpython_parser::text_size::TextSize) 
     1 + source[..offset].matches('\n').count()
 }
 
-<<<<<<< HEAD
 fn line_start_of(source: &str, offset: usize) -> usize {
     let offset = offset.min(source.len());
     source[..offset].rfind('\n').map_or(0, |index| index + 1)
@@ -4062,13 +4060,11 @@ fn mixed_except_issue(text: &str) -> Option<Issue> {
     None
 }
 
-=======
 /// `globals()['__name__']`, used to stamp `__module__` on classes and
 /// functions defined by dynamic code. Frame setup reads it with a plain
 /// storage lookup: CPython's `PyDict_GetItem` bypasses a `dict` subclass's
 /// `__missing__`, so evaluating code with such a mapping must not run the
 /// hook for `__name__`.
->>>>>>> main
 fn module_label(globals: i64) -> String {
     namespace_entry(globals, "__name__")
         .and_then(value::as_str)
@@ -4465,7 +4461,6 @@ fn missing_module_name(exception: i64) -> Option<String> {
 struct Interp {
     globals: i64,
     locals: i64,
-<<<<<<< HEAD
     /// Whether this activation is a module body, a class body, a function body
     /// or a comprehension scope.
     scope: InterpScope,
@@ -4473,11 +4468,9 @@ struct Interp {
     /// every other activation this is `locals`; a comprehension inherits the
     /// nearest enclosing non-comprehension namespace (PEP 572).
     walrus: i64,
-=======
     /// Builtins namespace of this frame: `globals["__builtins__"]` when the
     /// caller supplied one, else `NONE` for the process-wide builtins module.
     builtins: i64,
->>>>>>> main
     /// Module key mirrored into the global store and its `globals()` view when
     /// the caller supplied no explicit namespace. `None` for explicit dicts and
     /// for function bodies.
@@ -4532,12 +4525,9 @@ impl Interp {
         Interp {
             globals: globals_ns,
             locals: locals_ns,
-<<<<<<< HEAD
             scope: InterpScope::Function,
             walrus: locals_ns,
-=======
             builtins: builtins_namespace(globals_ns),
->>>>>>> main
             module,
             captures,
             handled: Vec::new(),
@@ -5986,23 +5976,6 @@ impl Interp {
         )
     }
 
-    /// Whether `function` is the builtin `builtin`/`name` pair, in either the
-    /// compiler form (`Builtin`) or the module-value form native lookups
-    /// produce.
-    fn is_named_builtin(function: i64, builtin: Builtin, name: &str) -> bool {
-        let Some(function) = value::as_function(function) else {
-            return false;
-        };
-        match &function.body {
-            value::FunctionBody::Builtin(candidate) => *candidate == builtin,
-            value::FunctionBody::Native {
-                module,
-                name: native,
-            } => *module == "builtins" && *native == name,
-            _ => false,
-        }
-    }
-
     fn call_value(
         &mut self,
         function: i64,
@@ -6422,7 +6395,6 @@ impl Interp {
                 }
             }
         }
-<<<<<<< HEAD
         // A missing (or explicit `None`) globals argument means the call
         // inherits the caller's frame namespaces, which the evaluator must
         // supply itself because no generated activation describes it.
@@ -6434,30 +6406,6 @@ impl Interp {
                 Some(Builtin::Eval) => return self.call_nested_eval(&args),
                 Some(Builtin::Exec) => return self.call_nested_exec(&args),
                 _ => {}
-=======
-        // Inside dynamically executed code the namespace builtins are
-        // caller-relative: `globals()`/`locals()`/`vars()` read this
-        // activation's namespaces and `eval`/`exec` default to them, exactly
-        // as CPython's frame-relative builtins do. The static path lowers
-        // these calls directly; here the callee is a builtin function value.
-        if keywords.is_empty() {
-            if Self::is_named_builtin(function, Builtin::Globals, "globals") {
-                if args.is_empty() {
-                    return Ok(self.globals);
-                }
-            } else if Self::is_named_builtin(function, Builtin::Locals, "locals")
-                || Self::is_named_builtin(function, Builtin::Vars, "vars")
-            {
-                if args.is_empty() {
-                    return Ok(self.locals);
-                }
-            } else if (Self::is_named_builtin(function, Builtin::Eval, "eval")
-                || Self::is_named_builtin(function, Builtin::Exec, "exec"))
-                && args.len() == 1
-            {
-                args.push(self.globals);
-                args.push(self.locals);
->>>>>>> main
             }
         }
         if args.is_empty()
@@ -7389,15 +7337,6 @@ fn resolve_namespaces(
             ),
         ));
     }
-<<<<<<< HEAD
-    let (globals_ns, mirror) = if globals_arg == value::NONE {
-        match scope {
-            Some(scope) => (scope.globals, scope.mirror.clone()),
-            None => match crate::exc::frame_module_at(0) {
-                Some(module) => (globals::view(&module), Some(module)),
-                None => (value::dict_new(Vec::new()), None),
-            },
-=======
     if locals_arg != value::NONE && !is_namespace_mapping(locals_arg) {
         return Err(exc::raise_with_message(
             ExcKind::TypeError.tag(),
@@ -7407,28 +7346,19 @@ fn resolve_namespaces(
             ),
         ));
     }
-    // An omitted globals mapping means the calling frame's globals, and an
-    // omitted locals mapping means the calling frame's locals (CPython's
-    // `eval`/`exec` default). At module level `locals is globals`.
-    let caller = if globals_arg == value::NONE {
-        caller_namespaces()
-    } else {
-        None
-    };
-    let (globals_ns, mirror, frame_locals) = if globals_arg == value::NONE {
-        match caller {
-            Some((frame_globals, frame_locals, module)) => {
-                (frame_globals, module, Some(frame_locals))
-            }
-            None => (value::dict_new(Vec::new()), None, None),
->>>>>>> main
+    let (globals_ns, mirror) = if globals_arg == value::NONE {
+        match scope {
+            Some(scope) => (scope.globals, scope.mirror.clone()),
+            None => match crate::exc::frame_module_at(0) {
+                Some(module) => (globals::view(&module), Some(module)),
+                None => (value::dict_new(Vec::new()), None),
+            },
         }
     } else {
-        (globals_arg, None, None)
+        (globals_arg, None)
     };
     let locals_ns = if locals_arg != value::NONE {
         locals_arg
-<<<<<<< HEAD
     } else if globals_arg == value::NONE {
         // CPython's frame rule: `eval(source)` / `exec(source)` with no
         // explicit namespaces see the caller's globals *and locals*. A
@@ -7443,35 +7373,8 @@ fn resolve_namespaces(
     } else {
         // `eval(source, globals)`: locals default to the same mapping.
         globals_ns
-=======
-    } else if globals_arg != value::NONE {
-        globals_ns
-    } else {
-        frame_locals.unwrap_or(globals_ns)
->>>>>>> main
     };
     Ok((globals_ns, locals_ns, mirror))
-}
-
-/// The calling frame's globals and locals, when there is an active frame.
-///
-/// `f_globals` is the live module view; `f_locals` is materialised from the
-/// activation slots (a module-level frame reuses its globals, like CPython).
-/// Values the caller must keep alive are rooted by the caller.
-fn caller_namespaces() -> Option<(i64, i64, Option<String>)> {
-    let frame = crate::exc::frame_at(0)?;
-    let module = frame.module_name();
-    let (globals_ns, mirror) = if module.is_empty() {
-        (value::dict_new(Vec::new()), None)
-    } else {
-        (globals::view(&module), Some(module))
-    };
-    let locals_ns = if frame.code_name() == "<module>" {
-        globals_ns
-    } else {
-        crate::exc::frame_locals(&frame)
-    };
-    Some((globals_ns, locals_ns, mirror))
 }
 
 // ---------------------------------------------------------------------------
@@ -7823,22 +7726,11 @@ fn exec_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
     }
     let globals_arg = args.get(1).copied().unwrap_or(value::NONE);
     let locals_arg = args.get(2).copied().unwrap_or(value::NONE);
-<<<<<<< HEAD
     let (globals_ns, locals_ns, mirror) =
         match resolve_namespaces(globals_arg, locals_arg, "exec", scope) {
             Ok(namespaces) => namespaces,
             Err(raised) => return raised,
         };
-    let result = if value::as_code(args[0]).is_some() {
-        match unit_for_code(args[0]) {
-            Some(unit) => run_unit(&unit, globals_ns, locals_ns, mirror),
-            None => return unsupported_code_object("exec", args[0]),
-=======
-    let (globals_ns, locals_ns, mirror) = match resolve_namespaces(globals_arg, locals_arg, "exec")
-    {
-        Ok(namespaces) => namespaces,
-        Err(raised) => return raised,
-    };
     // Keep both namespaces (and a frame locals snapshot) alive across parsing
     // and execution; `run_unit` roots them only after the source is parsed.
     let roots = heap::root_values(&[globals_ns, locals_ns]);
@@ -7850,14 +7742,7 @@ fn exec_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
     let result = if value::as_code(args[0]).is_some() {
         match unit_for_code(args[0]) {
             Some(unit) => run_unit(&unit, globals_ns, locals_ns, mirror),
-            None => {
-                let _ = exc::raise_with_message(
-                    ExcKind::RuntimeError.tag(),
-                    "exec(): this code object is not a runtime-compiled unit",
-                );
-                Err(Flow::Raise)
-            }
->>>>>>> main
+            None => return unsupported_code_object("exec", args[0]),
         }
     } else {
         match source_text(args[0]) {
@@ -7899,22 +7784,11 @@ fn eval_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
     }
     let globals_arg = args.get(1).copied().unwrap_or(value::NONE);
     let locals_arg = args.get(2).copied().unwrap_or(value::NONE);
-<<<<<<< HEAD
     let (globals_ns, locals_ns, mirror) =
         match resolve_namespaces(globals_arg, locals_arg, "eval", scope) {
             Ok(namespaces) => namespaces,
             Err(raised) => return raised,
         };
-    let result = if value::as_code(args[0]).is_some() {
-        match unit_for_code(args[0]) {
-            Some(unit) => run_unit(&unit, globals_ns, locals_ns, mirror),
-            None => return unsupported_code_object("eval", args[0]),
-=======
-    let (globals_ns, locals_ns, mirror) = match resolve_namespaces(globals_arg, locals_arg, "eval")
-    {
-        Ok(namespaces) => namespaces,
-        Err(raised) => return raised,
-    };
     // Keep both namespaces (and a frame locals snapshot) alive across parsing
     // and execution; `run_unit` roots them only after the source is parsed.
     let roots = heap::root_values(&[globals_ns, locals_ns]);
@@ -7926,14 +7800,7 @@ fn eval_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
     let result = if value::as_code(args[0]).is_some() {
         match unit_for_code(args[0]) {
             Some(unit) => run_unit(&unit, globals_ns, locals_ns, mirror),
-            None => {
-                let _ = exc::raise_with_message(
-                    ExcKind::RuntimeError.tag(),
-                    "eval(): this code object is not a runtime-compiled unit",
-                );
-                Err(Flow::Raise)
-            }
->>>>>>> main
+            None => return unsupported_code_object("eval", args[0]),
         }
     } else {
         match source_text(args[0]) {
@@ -7959,7 +7826,6 @@ fn eval_impl(args: &[i64], scope: Option<&CallerScope>) -> i64 {
 }
 
 #[cfg(test)]
-<<<<<<< HEAD
 mod validation_tests {
     use super::*;
 
@@ -8741,7 +8607,10 @@ mod async_exec_tests {
         let roots = crate::heap::root_values(&[globals_ns]);
         assert_eq!(dict_lookup(globals_ns, "caught"), Some(value::TRUE));
         crate::heap::release_roots(roots);
-=======
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::value::{encode_int, NONE};
@@ -8816,6 +8685,5 @@ mod tests {
 
         globals::remove_attribute_override("sys", "displayhook");
         assert!(!exc::pending());
->>>>>>> main
     }
 }

@@ -1084,7 +1084,6 @@ struct ClassNs {
     /// Qualname of the class whose body is executing. A nested class prepends
     /// it to its own name (`Outer.Inner`), matching CPython.
     qualname: String,
-<<<<<<< HEAD
     /// Names the class body declares `global`. CPython compiles those reads
     /// and writes with `LOAD_GLOBAL`/`STORE_GLOBAL`, bypassing the class
     /// namespace even when an earlier body statement bound the name there.
@@ -1092,7 +1091,6 @@ struct ClassNs {
     /// Names the class body declares `nonlocal`. Their binding is the
     /// enclosing function's cell, not the class namespace (`STORE_DEREF`).
     nonlocals: HashSet<String>,
-=======
     /// The class body declares `global __class__`: assignments store in the
     /// module global table and reads resolve there, never in the namespace.
     global_class: bool,
@@ -1102,7 +1100,6 @@ struct ClassNs {
     /// Enclosing function's `__class__` cell, used by a `nonlocal __class__`
     /// assignment or deletion in the class body.
     outer_class_cell: Option<LocalId>,
->>>>>>> main
 }
 
 struct FuncState {
@@ -1143,7 +1140,6 @@ struct FuncState {
     /// Class-namespace context of a dynamic class body being lowered; `None`
     /// in ordinary module/function scopes.
     class_ns: Option<ClassNs>,
-<<<<<<< HEAD
     /// User locals that start out unbound: function entry seeds them (or
     /// their closure cell) with the module's unbound sentinel, and a read
     /// before any store raises `UnboundLocalError`. Parameters and hidden
@@ -1156,7 +1152,6 @@ struct FuncState {
     /// Unbound checks produced by reads since the current statement began.
     /// `lower_statements` emits them just before that statement.
     pending_guards: Vec<HStmt>,
-=======
     /// First positional parameter of this function, the operand CPython's
     /// zero-argument `super()` reads as `arg[0]`.
     first_arg: Option<LocalId>,
@@ -1165,7 +1160,6 @@ struct FuncState {
     /// the slot to `None`, so the flag preserves the distinction for
     /// `super()`.
     first_arg_deleted: Option<LocalId>,
->>>>>>> main
 }
 
 impl FuncState {
@@ -3884,14 +3878,11 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: false,
             class_ns: None,
-<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
-=======
             first_arg: None,
             first_arg_deleted: None,
->>>>>>> main
         };
         let mut body = Vec::new();
         // `(body index, store start, store end, module)` for every module-level
@@ -5590,19 +5581,15 @@ impl<'a> Lowerer<'a> {
     /// With `from __future__ import annotations` this is the expression's
     /// source text, matching CPython's stringified mode; otherwise the
     /// expression is evaluated in the declaring scope (Hydro's eager
-<<<<<<< HEAD
     /// annotation model). Callers wrap the evaluation so a `NameError` for a
     /// not-yet-bound name stores the source text instead of aborting the
     /// definition (see [`Self::annotation_dict_statements`]).
-=======
-    /// annotation model).
     ///
     /// A starred annotation (`def f(*args: *Ts)`) is PEP 646's spelling of
     /// `typing.Unpack[Ts]`: CPython evaluates the star as that subscript
     /// rather than as an unpacking expression, so the same lowering applies
     /// here. Any other starred expression still reports the Phase 1
     /// unsupported diagnostic in [`Self::expr`].
->>>>>>> main
     fn annotation_value(&mut self, annotation: &ast::Expr, fs: &mut FuncState) -> HExpr {
         if self.future_annotations {
             let (line, col) = self.span(annotation.range());
@@ -5613,45 +5600,27 @@ impl<'a> Lowerer<'a> {
                 col,
             };
         }
-<<<<<<< HEAD
-        // PEP 646: `*args: *iterable` evaluates the annotation as the
-        // single-element unpack `(*iterable,)[0]`. Hydro has no expression
-        // form for unpacking, so the value is `next(iter(iterable))`: it
-        // consumes the first element of the annotating iterable exactly like
-        // the single-element unpack (`next(iter(Ts))` is `(*Ts,)[0]` for a
-        // TypeVarTuple). A length other than one is not detected statically.
-        if let ast::Expr::Starred(starred) = annotation {
-            let (line, col) = self.span(annotation.range());
-            let iterable = self.expr(&starred.value, fs);
-            let iterator = HExpr {
-                kind: HExprKind::Call {
-                    callee: Callee::Builtin(Builtin::Iter),
-                    args: vec![iterable],
-=======
+        // PEP 646: a starred annotation (`*args: *Ts`) is `typing.Unpack[Ts]`.
+        // CPython evaluates the star as that subscript rather than as an
+        // unpacking expression, so `__annotations__` stores the parametrised
+        // `Unpack` alias. Any other starred expression still reports the
+        // unsupported diagnostic in [`Self::expr`].
         if let ast::Expr::Starred(starred) = annotation {
             let (line, col) = self.span(annotation.range());
             let unpack = HExpr {
                 kind: HExprKind::ModuleAttr {
                     module: "typing".to_string(),
                     name: "Unpack".to_string(),
->>>>>>> main
                 },
                 ty: Ty::Concrete(Type::Any),
                 line,
                 col,
             };
-<<<<<<< HEAD
-            return HExpr {
-                kind: HExprKind::Call {
-                    callee: Callee::Builtin(Builtin::Next),
-                    args: vec![iterator],
-=======
             let index = self.expr(&starred.value, fs);
             return HExpr {
                 kind: HExprKind::Subscript {
                     object: Box::new(unpack),
                     index: Box::new(index),
->>>>>>> main
                 },
                 ty: Ty::Concrete(Type::Any),
                 line,
@@ -6257,6 +6226,7 @@ impl<'a> Lowerer<'a> {
                 module: submodule,
                 member: None,
                 path: None,
+                eager: false,
             }
         } else {
             // An extension module is materialised from its shared object;
@@ -6273,6 +6243,7 @@ impl<'a> Lowerer<'a> {
                 module: module.to_string(),
                 member: Some(member.to_string()),
                 path,
+                eager: false,
             }
         };
         self.function_shadow_imports
@@ -9346,11 +9317,9 @@ impl<'a> Lowerer<'a> {
         let mut fields: Vec<DataclassField<'s>> = Vec::new();
         let mut attributes: Vec<(String, usize)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-<<<<<<< HEAD
         // `_: dataclasses.KW_ONLY` switches the following dataclass fields to
         // keyword-only parameters; the sentinel itself is never a field.
         let mut kw_only = false;
-=======
         // A method that reads or rebinds the implicit `__class__` cell needs
         // the cell created in this scope, published as `__classcell__`, and
         // passed to the method as a closure capture. The static `ClassDef`
@@ -9366,7 +9335,6 @@ impl<'a> Lowerer<'a> {
         let class_cell = class_body_needs_class_cell(&s.body)
             || (self.method_capture_scope.is_some() && class_body_uses_zero_arg_super(&s.body));
         let (global_class, nonlocal_class) = class_body_class_declarations(&s.body);
->>>>>>> main
         // A class registered from inside a function or a class method carries
         // captures, and a method with a generic decorator needs its decorated
         // value built at runtime: both shapes execute the class body through
@@ -10316,14 +10284,11 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: false,
             class_ns: None,
-<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
-=======
             first_arg: None,
             first_arg_deleted: None,
->>>>>>> main
         };
 
         let self_expr = HExpr {
@@ -10491,14 +10456,11 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: false,
             class_ns: None,
-<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
-=======
             first_arg: None,
             first_arg_deleted: None,
->>>>>>> main
         };
         let fs = match scope {
             Some(scope) => scope,
@@ -10807,14 +10769,11 @@ impl<'a> Lowerer<'a> {
             is_generator: function.is_generator,
             genexp_frame: false,
             class_ns: None,
-<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
-=======
             first_arg: None,
             first_arg_deleted: None,
->>>>>>> main
         };
         // Only locals the body can read before a definite store (or after
         // `del`) need the sentinel and the read check. Ordinary functions
@@ -10931,8 +10890,6 @@ impl<'a> Lowerer<'a> {
         let mut entry = Vec::new();
         let mut owned: Vec<LocalId> = fs.cells.difference(&fs.cell_aliases).copied().collect();
         owned.sort_unstable();
-<<<<<<< HEAD
-        let mut init = Vec::new();
         let mut needs_sentinel = false;
         for target in owned {
             let value = if param_ids.contains(&target) {
@@ -10959,23 +10916,12 @@ impl<'a> Lowerer<'a> {
             if value.is_some() && !param_ids.contains(&target) {
                 needs_sentinel = true;
             }
-            init.push(HStmt {
-=======
-        for target in owned {
-            let value = param_ids.contains(&target).then_some(HExpr {
-                kind: HExprKind::Local(target),
-                ty: Ty::Concrete(Type::Any),
-                line,
-                col,
-            });
             entry.push(HStmt {
->>>>>>> main
                 kind: HStmtKind::CellInit { target, value },
                 line,
                 col,
             });
         }
-<<<<<<< HEAD
         let mut plain: Vec<LocalId> = fs
             .unbound
             .iter()
@@ -10989,11 +10935,15 @@ impl<'a> Lowerer<'a> {
         plain.sort_unstable();
         for target in plain {
             needs_sentinel = true;
-            init.push(HStmt {
+            entry.push(HStmt {
                 kind: HStmtKind::Assign {
                     target,
                     value: self.unbound_sentinel_expr(line, col),
-=======
+                },
+                line,
+                col,
+            });
+        }
         if let Some(flag) = deleted_flag {
             entry.push(HStmt {
                 kind: HStmtKind::Assign {
@@ -11004,24 +10954,17 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     },
->>>>>>> main
                 },
                 line,
                 col,
             });
         }
-<<<<<<< HEAD
         if needs_sentinel {
             self.needs_unbound_sentinel = true;
         }
-        if !init.is_empty() {
-            init.append(&mut result);
-            result = init;
-=======
         if !entry.is_empty() {
             entry.append(&mut result);
             result = entry;
->>>>>>> main
         }
         if let Some(docstring) = leading_docstring {
             result.insert(0, docstring);
@@ -14677,7 +14620,6 @@ impl<'a> Lowerer<'a> {
                 })
             })
             .collect();
-<<<<<<< HEAD
         // A class body is its own symbol-table scope: `global`/`nonlocal`
         // declarations there only affect the body (never the enclosing
         // function or a sibling function), and they change how its
@@ -14704,7 +14646,6 @@ impl<'a> Lowerer<'a> {
                 );
             }
         }
-=======
         // CPython's class body owns an implicit `__class__` cell when a method
         // needs it. The cell starts with the enclosing scope's class (a class
         // body's `LOAD_FROM_DICT_OR_DEREF` reads that before the new class
@@ -14750,7 +14691,6 @@ impl<'a> Lowerer<'a> {
             fs.locals.insert("__class__".to_string(), cell);
             previous
         });
->>>>>>> main
         let previous = fs.class_ns.take();
         // Names the class machinery itself installs in the namespace before or
         // while the body runs; a body read must find them there.
@@ -14773,14 +14713,11 @@ impl<'a> Lowerer<'a> {
             default_lookup: false,
             methods,
             qualname,
-<<<<<<< HEAD
             globals: class_globals,
             nonlocals: class_nonlocals,
-=======
             global_class: plan.global_class,
             nonlocal_class: plan.nonlocal_class,
             outer_class_cell,
->>>>>>> main
         });
         let saved_mangle = self.class_mangle.replace(name.to_string());
         let body = self.lower_block(&s.body, fs);
@@ -14791,9 +14728,7 @@ impl<'a> Lowerer<'a> {
             .dataclass
             .then(|| self.dataclass_fields_metadata(s, fs, line, col));
         fs.class_ns = previous;
-<<<<<<< HEAD
         self.class_mangle = saved_mangle;
-=======
         match saved_class_local {
             Some(Some(local)) => {
                 fs.locals.insert("__class__".to_string(), local);
@@ -14803,7 +14738,6 @@ impl<'a> Lowerer<'a> {
             }
             None => {}
         }
->>>>>>> main
         statements.extend(body);
         if let Some(metadata) = dataclass_metadata {
             statements.push(HStmt {
@@ -16511,29 +16445,6 @@ impl<'a> Lowerer<'a> {
                         value,
                     })
                 } else if let Some(class_ns) = &fs.class_ns {
-<<<<<<< HEAD
-                    if class_nonlocal {
-                        let Some(local) = fs.lookup(name_text) else {
-                            self.error_name(
-                                name.range,
-                                name_text,
-                                fs,
-                                format!("no binding for nonlocal '{name_text}' found"),
-                            );
-                            return None;
-                        };
-                        return Some(if fs.is_cell(local) {
-                            HStmtKind::CellAssign {
-                                target: local,
-                                value,
-                            }
-                        } else {
-                            HStmtKind::Assign {
-                                target: local,
-                                value,
-                            }
-                        });
-=======
                     // `global __class__` and `nonlocal __class__` declared by
                     // the class body redirect its assignment away from the
                     // namespace: CPython's class scope has no local binding
@@ -16558,7 +16469,28 @@ impl<'a> Lowerer<'a> {
                                 });
                             }
                         }
->>>>>>> main
+                    }
+                    if class_nonlocal && name_text != "__class__" {
+                        let Some(local) = fs.lookup(name_text) else {
+                            self.error_name(
+                                name.range,
+                                name_text,
+                                fs,
+                                format!("no binding for nonlocal '{name_text}' found"),
+                            );
+                            return None;
+                        };
+                        return Some(if fs.is_cell(local) {
+                            HStmtKind::CellAssign {
+                                target: local,
+                                value,
+                            }
+                        } else {
+                            HStmtKind::Assign {
+                                target: local,
+                                value,
+                            }
+                        });
                     }
                     // A dynamic class body binds through `STORE_NAME`: the
                     // name always lands in the class namespace, shadowing any
@@ -16719,6 +16651,15 @@ impl<'a> Lowerer<'a> {
             if targets.is_empty() {
                 return Vec::new();
             }
+            // CPython unbinds the argument slot; Hydro clears it to `None`.
+            // Remember whether this statement deletes the first positional
+            // argument so `super()` can report `arg[0] deleted`.
+            let deleted_first_arg = targets.iter().any(|target| match target {
+                HDeleteTarget::Name(local) | HDeleteTarget::Cell(local) => {
+                    fs.first_arg == Some(*local)
+                }
+                _ => false,
+            });
             let mut out = Vec::new();
             // Receiver/index expressions of an attribute or subscript target
             // may have queued unbound checks; they run before the deletion.
@@ -16766,14 +16707,28 @@ impl<'a> Lowerer<'a> {
                     col,
                 });
             }
+            if deleted_first_arg {
+                if let Some(flag) = fs.first_arg_deleted {
+                    // The slot now holds the unbound sentinel; the flag keeps
+                    // `super()` able to distinguish that from a stored `None`.
+                    out.push(HStmt {
+                        kind: HStmtKind::Assign {
+                            target: flag,
+                            value: HExpr {
+                                kind: HExprKind::Const(Const::Bool(true)),
+                                ty: Ty::Concrete(Type::Bool),
+                                line,
+                                col,
+                            },
+                        },
+                        line,
+                        col,
+                    });
+                }
+            }
             return out;
         }
-<<<<<<< HEAD
         let mut out = Vec::new();
-=======
-        let mut targets = Vec::with_capacity(s.targets.len());
-        let mut deleted_first_arg = false;
->>>>>>> main
         for target in &s.targets {
             self.lower_delete_target(target, fs, line, col, &mut out);
         }
@@ -16877,7 +16832,6 @@ impl<'a> Lowerer<'a> {
                             name: text.to_string(),
                         });
                     }
-<<<<<<< HEAD
                 } else if fs.is_module {
                     if self.forget_module_binding(text) {
                         // An import binding lives only in the compile-time
@@ -16888,54 +16842,11 @@ impl<'a> Lowerer<'a> {
                     // A statically linked function without a mirrored global
                     // has no runtime binding to remove.
                     let was_function = self.fn_ids.remove(text).is_some();
-                    if was_function && !self.mirror_all_globals && !self.used_globals.contains(text)
+                    if was_function
+                        && !self.mirrors_module_globals()
+                        && !self.used_globals.contains(text)
                     {
                         return None;
-=======
-                    if let Some(local) = fs.lookup(text) {
-                        targets.push(if fs.is_cell(local) {
-                            HDeleteTarget::Cell(local)
-                        } else {
-                            HDeleteTarget::Name(local)
-                        });
-                        if fs.first_arg == Some(local) {
-                            deleted_first_arg = true;
-                        }
-                        // A module-body name is mirrored into the runtime
-                        // global table (see `push_lowered_stmt`), so a later
-                        // read from a function must miss it too.
-                        if fs.is_module
-                            && (self.mirrors_module_globals() || self.used_globals.contains(text))
-                        {
-                            targets.push(HDeleteTarget::Global {
-                                module: self.dunder_name.clone(),
-                                name: text.to_string(),
-                            });
-                        }
-                        continue;
-                    }
-                    if fs.is_module {
-                        if self.forget_module_binding(text) {
-                            // An import binding lives only in the compile-time
-                            // tables; it was never stored in the runtime
-                            // global table.
-                            continue;
-                        }
-                        // A statically linked function without a mirrored
-                        // global has no runtime binding to remove.
-                        let was_function = self.fn_ids.remove(text).is_some();
-                        if was_function
-                            && !self.mirrors_module_globals()
-                            && !self.used_globals.contains(text)
-                        {
-                            continue;
-                        }
-                        targets.push(HDeleteTarget::Global {
-                            module: self.dunder_name.clone(),
-                            name: text.to_string(),
-                        });
-                        continue;
->>>>>>> main
                     }
                     targets.push(HDeleteTarget::Global {
                         module: self.dunder_name.clone(),
@@ -16956,37 +16867,7 @@ impl<'a> Lowerer<'a> {
         if targets.is_empty() {
             return None;
         }
-<<<<<<< HEAD
         Some(targets)
-=======
-        let delete = HStmt {
-            kind: HStmtKind::Delete { targets },
-            line,
-            col,
-        };
-        if !deleted_first_arg {
-            return Some(delete);
-        }
-        let Some(flag) = fs.first_arg_deleted else {
-            return Some(delete);
-        };
-        // CPython unbinds the argument slot; Hydro clears it to `None`. The
-        // flag keeps `super()` able to report `arg[0] deleted`.
-        let mark = HStmt {
-            kind: HStmtKind::Assign {
-                target: flag,
-                value: HExpr {
-                    kind: HExprKind::Const(Const::Bool(true)),
-                    ty: Ty::Concrete(Type::Bool),
-                    line,
-                    col,
-                },
-            },
-            line,
-            col,
-        };
-        Some(if_true_block(vec![delete, mark], line, col))
->>>>>>> main
     }
 
     /// Lower an attribute, subscript or slice deletion target.
@@ -17041,7 +16922,6 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
         line: u32,
         col: u32,
-<<<<<<< HEAD
         out: &mut Vec<HStmt>,
     ) {
         let Some(ns) = fs.class_ns.as_ref().map(|state| state.ns) else {
@@ -17063,97 +16943,6 @@ impl<'a> Lowerer<'a> {
                         targets: vec![HDeleteTarget::Global {
                             module: self.dunder_name.clone(),
                             name: name.id.to_string(),
-=======
-    ) -> Option<HStmt> {
-        let ns = fs.class_ns.as_ref()?.ns;
-        let mut statements = Vec::new();
-        for target in &s.targets {
-            if let ast::Expr::Name(name) = target {
-                let (name_line, name_col) = self.span(name.range);
-                if name.id.as_str() == "__class__" {
-                    let class_ns = fs.class_ns.as_ref()?;
-                    let global_class = class_ns.global_class;
-                    let nonlocal_class = class_ns.nonlocal_class;
-                    let outer_class_cell = class_ns.outer_class_cell;
-                    if global_class {
-                        self.used_globals.insert("__class__".to_string());
-                        statements.push(HStmt {
-                            kind: HStmtKind::Delete {
-                                targets: vec![HDeleteTarget::Global {
-                                    module: self.dunder_name.clone(),
-                                    name: "__class__".to_string(),
-                                }],
-                            },
-                            line: name_line,
-                            col: name_col,
-                        });
-                        continue;
-                    }
-                    if nonlocal_class {
-                        if let Some(cell) = outer_class_cell {
-                            statements.push(HStmt {
-                                kind: HStmtKind::Delete {
-                                    targets: vec![HDeleteTarget::Cell(cell)],
-                                },
-                                line: name_line,
-                                col: name_col,
-                            });
-                            continue;
-                        }
-                    }
-                }
-                let namespace = HExpr {
-                    kind: HExprKind::Local(ns),
-                    ty: Ty::Concrete(Type::Dict),
-                    line: name_line,
-                    col: name_col,
-                };
-                let key = HExpr {
-                    kind: HExprKind::Const(Const::Str(name.id.to_string())),
-                    ty: Ty::Concrete(Type::Str),
-                    line: name_line,
-                    col: name_col,
-                };
-                let present = HExpr {
-                    kind: HExprKind::Bin {
-                        op: BinOp::In,
-                        lhs: Box::new(key.clone()),
-                        rhs: Box::new(namespace.clone()),
-                    },
-                    ty: Ty::Concrete(Type::Bool),
-                    line: name_line,
-                    col: name_col,
-                };
-                statements.push(HStmt {
-                    kind: HStmtKind::If {
-                        cond: present,
-                        then_body: vec![HStmt {
-                            kind: HStmtKind::Delete {
-                                targets: vec![HDeleteTarget::Subscript {
-                                    object: namespace,
-                                    index: key,
-                                }],
-                            },
-                            line: name_line,
-                            col: name_col,
-                        }],
-                        else_body: vec![HStmt {
-                            kind: HStmtKind::Raise {
-                                exc: Some(ExcKind::NameError),
-                                msg: Some(HExpr {
-                                    kind: HExprKind::Const(Const::Str(format!(
-                                        "name '{}' is not defined",
-                                        name.id
-                                    ))),
-                                    ty: Ty::Concrete(Type::Str),
-                                    line: name_line,
-                                    col: name_col,
-                                }),
-                                cause: None,
-                            },
-                            line: name_line,
-                            col: name_col,
->>>>>>> main
                         }],
                     },
                     line,
@@ -17161,7 +16950,40 @@ impl<'a> Lowerer<'a> {
                 });
                 return;
             }
-            if class_nonlocal {
+            // `global __class__` / `nonlocal __class__` declared by the class
+            // body redirect the deletion away from the namespace. The class
+            // body's own `__class__` cell is not the `nonlocal` target: the
+            // outer function's cell is.
+            if name.id.as_str() == "__class__" {
+                let class_ns = fs.class_ns.as_ref().expect("class body active");
+                if class_ns.global_class {
+                    self.used_globals.insert("__class__".to_string());
+                    out.push(HStmt {
+                        kind: HStmtKind::Delete {
+                            targets: vec![HDeleteTarget::Global {
+                                module: self.dunder_name.clone(),
+                                name: "__class__".to_string(),
+                            }],
+                        },
+                        line,
+                        col,
+                    });
+                    return;
+                }
+                if class_ns.nonlocal_class {
+                    if let Some(cell) = class_ns.outer_class_cell {
+                        out.push(HStmt {
+                            kind: HStmtKind::Delete {
+                                targets: vec![HDeleteTarget::Cell(cell)],
+                            },
+                            line,
+                            col,
+                        });
+                        return;
+                    }
+                }
+            }
+            if class_nonlocal && name.id.as_str() != "__class__" {
                 let Some(local) = fs.lookup(name.id.as_str()) else {
                     self.error_name(
                         name.range,
@@ -18918,14 +18740,11 @@ impl<'a> Lowerer<'a> {
             is_generator: true,
             genexp_frame: true,
             class_ns: None,
-<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
-=======
             first_arg: None,
             first_arg_deleted: None,
->>>>>>> main
         };
 
         let mut saved = Vec::new();
@@ -19112,14 +18931,11 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: true,
             class_ns: None,
-<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
-=======
             first_arg: None,
             first_arg_deleted: None,
->>>>>>> main
         };
         let accum_ref = HExpr {
             kind: HExprKind::Local(accum),
@@ -20904,7 +20720,7 @@ impl<'a> Lowerer<'a> {
     /// both reports the missing exit method. The runtime's ordinary method
     /// dispatch would report `AttributeError`; the protocol method lookup
     /// reports `TypeError` with this exact message instead.
-    fn with_protocol_guard(
+    fn with_protocol_precheck(
         &mut self,
         receiver: &HExpr,
         known: &'static str,
@@ -21080,30 +20896,10 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             });
-            // CPython checks `__exit__` first, then `__enter__`, and reports a
-            // TypeError instead of the raw attribute lookup failure.
-            const ASYNC_HINT: &str = " but it supports the asynchronous context manager protocol. \
-                 Did you mean to use 'async with'?";
-            prelude.push(self.with_protocol_guard(
-                &temp_ref,
-                "__exit__",
-                "context manager protocol",
-                Some(("__aexit__", ASYNC_HINT)),
-                line,
-                col,
-            ));
-            prelude.push(self.with_protocol_guard(
-                &temp_ref,
-                "__enter__",
-                "context manager protocol",
-                Some(("__aenter__", ASYNC_HINT)),
-                line,
-                col,
-            ));
             // `with EXPR:` calls `__enter__()` even without an `as` target;
             // the result is bound to the target when one is given. A missing
             // protocol method surfaces as CPython's `TypeError` through the
-            // guard.
+            // wrapper guard below.
             let enter = self.method_call_expr(temp_ref.clone(), "__enter__", Vec::new(), line, col);
             if let Some(stmt) =
                 self.with_target_stmt(item.optional_vars.as_deref(), enter, fs, line, col)
@@ -21491,7 +21287,7 @@ impl<'a> Lowerer<'a> {
             });
             const SYNC_HINT: &str = " but it supports the context manager protocol. \
                  Did you mean to use 'with'?";
-            prelude.push(self.with_protocol_guard(
+            prelude.push(self.with_protocol_precheck(
                 &temp_ref,
                 "__aexit__",
                 "asynchronous context manager protocol",
@@ -21499,7 +21295,7 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             ));
-            prelude.push(self.with_protocol_guard(
+            prelude.push(self.with_protocol_precheck(
                 &temp_ref,
                 "__aenter__",
                 "asynchronous context manager protocol",
@@ -21910,7 +21706,6 @@ impl<'a> Lowerer<'a> {
                     let ty = self.infer.fresh();
                     return self.local_read(fs, local, ty, line, col);
                 }
-<<<<<<< HEAD
                 // A dynamic class body keeps its namespace in a runtime dict.
                 // CPython resolves every body read with `LOAD_NAME`: the
                 // namespace first, then the enclosing globals/closure/builtins
@@ -21918,22 +21713,13 @@ impl<'a> Lowerer<'a> {
                 // `LOAD_GLOBAL` and bypass the namespace entirely.
                 if fs.class_ns.is_some() {
                     let state = fs.class_ns.as_ref().expect("class namespace checked above");
-                    if state.globals.contains(name) {
-                        self.used_globals.insert(name.to_string());
-=======
-                // A dynamic class body keeps its namespace in a runtime dict;
-                // every name bound anywhere in the body reads from it first
-                // (CPython's `LOAD_NAME` order), before module bindings and
-                // builtins.
-                if let Some(class_ns) = &fs.class_ns {
-                    // `global __class__` / `nonlocal __class__` in a class
-                    // body bypass the class namespace, exactly like CPython's
-                    // `LOAD_GLOBAL` / free-variable load.
+                    // `global __class__` / `nonlocal __class__` in a class body
+                    // bypass the class namespace, exactly like CPython's
+                    // `LOAD_GLOBAL` / free-variable load. A `nonlocal
+                    // __class__` reads the enclosing function's cell, not the
+                    // class body's own implicit one.
                     if name == "__class__" {
-                        let global_class = class_ns.global_class;
-                        let nonlocal_class = class_ns.nonlocal_class;
-                        let outer_class_cell = class_ns.outer_class_cell;
-                        if global_class {
+                        if state.global_class {
                             self.used_globals.insert(name.to_string());
                             return HExpr {
                                 kind: HExprKind::GlobalGet {
@@ -21945,8 +21731,8 @@ impl<'a> Lowerer<'a> {
                                 col,
                             };
                         }
-                        if nonlocal_class {
-                            if let Some(cell) = outer_class_cell {
+                        if state.nonlocal_class {
+                            if let Some(cell) = state.outer_class_cell {
                                 return HExpr {
                                     kind: HExprKind::CellGet(cell),
                                     ty: Ty::Concrete(Type::Any),
@@ -21956,20 +21742,8 @@ impl<'a> Lowerer<'a> {
                             }
                         }
                     }
-                    if class_ns.bindings.contains(name) {
-                        let namespace = HExpr {
-                            kind: HExprKind::Local(class_ns.ns),
-                            ty: Ty::Concrete(Type::Dict),
-                            line,
-                            col,
-                        };
-                        let key = HExpr {
-                            kind: HExprKind::Const(Const::Str(name.to_string())),
-                            ty: Ty::Concrete(Type::Str),
-                            line,
-                            col,
-                        };
->>>>>>> main
+                    if state.globals.contains(name) {
+                        self.used_globals.insert(name.to_string());
                         return HExpr {
                             kind: HExprKind::GlobalGet {
                                 module: self.dunder_name.clone(),
@@ -23199,12 +22973,6 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) -> HExpr {
-        // A `yield`/`yield from` in the body makes the lambda a generator
-        // function, exactly like a nested `def`: calling the lambda creates a
-        // generator object and the expression's value is produced on resume.
-        // The scan stops at nested lambdas and comprehensions, so only this
-        // lambda's own yields count.
-        let is_generator = expr_has_yield(&l.body);
         // Free names in first-use order that this scope binds: the captures.
         // Names bound by the lambda itself were already removed.
         //
@@ -23384,14 +23152,11 @@ impl<'a> Lowerer<'a> {
                     is_generator: false,
                     genexp_frame: false,
                     class_ns: None,
-<<<<<<< HEAD
                     unbound: HashSet::new(),
                     deleted: HashSet::new(),
                     pending_guards: Vec::new(),
-=======
                     first_arg: None,
                     first_arg_deleted: None,
->>>>>>> main
                 };
                 self.lambda_default_exprs(l, &mut binder_scope).into_iter()
             }
@@ -23542,14 +23307,11 @@ impl<'a> Lowerer<'a> {
             is_generator,
             genexp_frame: false,
             class_ns: None,
-<<<<<<< HEAD
             unbound: HashSet::new(),
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
-=======
             first_arg: None,
             first_arg_deleted: None,
->>>>>>> main
         };
         let value = self.expr(&l.body, &mut fs);
         let (body_line, body_col) = self.span(l.body.range());
@@ -24699,7 +24461,6 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-<<<<<<< HEAD
     /// The builtin a class-body read of `name` falls back to when the class
     /// namespace does not hold the name, or `None` when an enclosing or
     /// imported binding shadows the builtin.
@@ -24844,7 +24605,8 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         }
-=======
+    }
+
     /// Whether `object.method(...)` may keep the static method-dispatch ABI.
     ///
     /// CPython reads `object.method` before it evaluates the arguments. The
@@ -24859,7 +24621,6 @@ impl<'a> Lowerer<'a> {
             self.infer.resolve(object.ty),
             Ty::Concrete(ty) if !matches!(ty, Type::Any | Type::Never)
         )
->>>>>>> main
     }
 
     fn call_expr(
@@ -26151,7 +25912,6 @@ impl<'a> Lowerer<'a> {
                     col,
                 };
             }
-<<<<<<< HEAD
             // A call inside a function body that the static builtin binder
             // would reject for a reason CPython reports when the call runs
             // (`max()`, `round(number=...)`, `sum(..., start=...)`) is valid
@@ -26168,10 +25928,7 @@ impl<'a> Lowerer<'a> {
                 };
                 return self.lower_dynamic_callee_call(callee, call, fs, line, col);
             }
-            let Some(mut args) = self.builtin_call_arguments(builtin, call, fs, line, col) else {
-=======
             let Some(operands) = self.builtin_call_arguments(builtin, call, fs, line, col) else {
->>>>>>> main
                 return self.error_expr(call.range);
             };
             let mut args = match operands {
@@ -28119,7 +27876,6 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-<<<<<<< HEAD
     /// Whether [`Self::builtin_call_arguments`] would reject `call` for a
     /// reason CPython reports only when the call executes: an unknown or
     /// duplicate keyword, too many positional arguments or no argument at all
@@ -28250,7 +28006,8 @@ impl<'a> Lowerer<'a> {
             }
         }
         accepts_key && call.args.is_empty()
-=======
+    }
+
     /// Lower a builtin call with keywords the compiler does not bind itself to
     /// the runtime keyword binder (`hydro_call_kw` on the builtin value).
     ///
@@ -28313,7 +28070,6 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         })
->>>>>>> main
     }
 
     fn builtin_call_arguments(

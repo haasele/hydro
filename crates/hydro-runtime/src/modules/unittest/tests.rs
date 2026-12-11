@@ -520,7 +520,6 @@ fn unittest_test_suite_container_and_run() {
     assert_eq!(exc::pending_tag(), ATTRIBUTE_ERROR as i64);
 }
 
-<<<<<<< HEAD
 #[test]
 fn module_level_skip_becomes_a_skipped_test() {
     let _guard = serial();
@@ -571,7 +570,9 @@ fn import_failures_are_not_reported_as_skips() {
         .map(|state| state.class)
         .expect("failed-test instance");
     assert_eq!(class_name(class), "_FailedTest");
-=======
+    reset();
+}
+
 /// Decodes the `(actual_count, expected_count, element)` triples returned by
 /// the `unittest.util` difference counters; the element is rendered for
 /// comparison so both integers and strings can be checked.
@@ -789,6 +790,5 @@ fn failure_report_preserves_a_multiline_assertion_message() {
     );
 
     heap::release_roots(roots);
->>>>>>> main
     reset();
 }

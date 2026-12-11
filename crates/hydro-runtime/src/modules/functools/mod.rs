@@ -3037,67 +3037,6 @@ fn lru_cache_new(args: &[i64]) -> i64 {
     new_lru_decorator(maxsize, typed)
 }
 
-<<<<<<< HEAD
-/// `lru_cache(maxsize=128, typed=False)` with the same shorthand as
-/// [`lru_cache_new`], but binding the documented keyword arguments.
-fn lru_cache_new_kw(args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
-    let mut maxsize = args.first().copied();
-    let mut typed = args.get(1).copied();
-    for (name, item) in keywords {
-        match name.as_str() {
-            "maxsize" => {
-                if maxsize.is_some() {
-                    return exc::raise_with_message(
-                        TYPE_ERROR,
-                        "lru_cache() got multiple values for argument 'maxsize'",
-                    );
-                }
-                maxsize = Some(item);
-            }
-            "typed" => {
-                if typed.is_some() {
-                    return exc::raise_with_message(
-                        TYPE_ERROR,
-                        "lru_cache() got multiple values for argument 'typed'",
-                    );
-                }
-                typed = Some(item);
-            }
-            _ => {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!("lru_cache() got an unexpected keyword argument '{name}'"),
-                )
-            }
-        }
-    }
-    // `@lru_cache` with no parentheses passes the callable itself.
-    if let Some(candidate) = maxsize {
-        if value::as_integer(candidate).is_none()
-            && candidate != NONE
-            && typed.is_none()
-            && is_callable_or_descriptor(candidate)
-        {
-            return new_lru_cache(candidate, Some(128), false);
-        }
-    }
-    let limit = match maxsize {
-        None => Some(128),
-        Some(item) if item == NONE => None,
-        Some(item) => match value::as_integer(item) {
-            Some(limit) if limit >= 0 => Some(limit),
-            Some(_) => return exc::raise_with_message(VALUE_ERROR, "maxsize must be non-negative"),
-            None => {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    "Expected first argument to be an integer, a callable, or None",
-                )
-            }
-        },
-    };
-    let typed = typed.is_some_and(value::truthy);
-    new_lru_decorator(limit, typed)
-=======
 /// Binds `lru_cache(maxsize=128, typed=False)` keywords for the
 /// keyword-aware dispatcher, including the bare `lru_cache(func)` decorator
 /// spelling. Unknown names and names that repeat a positional argument raise
@@ -3142,7 +3081,6 @@ fn lru_cache_keyword_args(args: &[i64], keywords: &[(String, i64)]) -> Option<Ve
         bound[0].unwrap_or_else(|| encode_int(128)),
         bound[1].unwrap_or(value::FALSE),
     ])
->>>>>>> main
 }
 
 /// Dispatches the `functools` internals, the `partialmethod` class methods and
@@ -3530,9 +3468,6 @@ fn functools_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>)
             Some(class) => total_ordering(class),
             None => NONE,
         },
-<<<<<<< HEAD
-        "lru_cache" => lru_cache_new_kw(args, keywords),
-=======
         // `cache(user_function, /)`: CPython makes the parameter
         // positional-only, so a keyword call reports the positional-only
         // error rather than binding it.
@@ -3553,7 +3488,6 @@ fn functools_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>)
                 ),
             }
         }
->>>>>>> main
         _ => exc::raise_with_message(
             TYPE_ERROR,
             &format!("functools.{function}() does not accept keyword arguments"),

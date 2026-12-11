@@ -67,19 +67,6 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>
     dispatch(function, args, &keywords)
 }
 
-<<<<<<< HEAD
-/// Completes the `_assertNotWarns` helper on a native `TestCase` class.
-///
-/// The assertion methods this module owns are declared in
-/// [`crate::modules::unittest::test_case`]'s native method table, so they bind
-/// `self` as instance methods; class attributes would be plain callables and
-/// would receive no receiver. Only the private helper needs extra metadata:
-/// it is not in the static spec table and carries its own full signature and
-/// entry, so the shared method binder binds `msg=` and calls the trampoline
-/// directly, exactly like the signed public assertions.
-pub(crate) fn install(class: i64) {
-    let Some(attribute) = value::class_lookup(class, "_assertNotWarns") else {
-=======
 /// Attaches the parameter signatures these assertions need to a native
 /// `TestCase` class.
 ///
@@ -231,31 +218,11 @@ pub(crate) fn install(class: i64) {
 /// its full-argv entry at `entry`.
 fn sign_method(class: i64, method: &str, params: &[(&str, ParamKind, Option<i64>)], entry: usize) {
     let Some(attribute) = value::class_lookup(class, method) else {
->>>>>>> main
         return;
     };
     let function = match attribute {
         value::ClassEntry::Method(_, function) | value::ClassEntry::Attr(function) => function,
     };
-<<<<<<< HEAD
-    let signature = vec![
-        value::ParamMeta {
-            name: "self".to_string(),
-            kind: ParamKind::Positional,
-            default: None,
-        },
-        value::ParamMeta {
-            name: "expected_warning".to_string(),
-            kind: ParamKind::Positional,
-            default: None,
-        },
-        value::ParamMeta {
-            name: "msg".to_string(),
-            kind: ParamKind::Positional,
-            default: Some(NONE),
-        },
-    ];
-=======
     let signature = params
         .iter()
         .map(|(name, kind, default)| value::ParamMeta {
@@ -264,7 +231,6 @@ fn sign_method(class: i64, method: &str, params: &[(&str, ParamKind, Option<i64>
             default: *default,
         })
         .collect();
->>>>>>> main
     value::function_set_signature(function, signature);
     value::function_set_full_entry(function, entry);
 }

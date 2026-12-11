@@ -36,7 +36,6 @@ fn render_args(argv: &[i64]) -> String {
     out
 }
 
-<<<<<<< HEAD
 /// Writes `text` to the process' standard output and flushes it.
 fn write_native_stdout(text: &str) -> i64 {
     let stdout = std::io::stdout();
@@ -85,59 +84,6 @@ fn write_default_stdout(text: String, flush: bool) -> i64 {
 
 /// `print(*argv)`: space-separated `str()` output plus a newline, written to
 /// the current `sys.stdout`. Returns `None`.
-=======
-/// A program rebinding of `sys.stdout` (`contextlib.redirect_stdout` and
-/// friends), which `print` must route through exactly like CPython.
-///
-/// `None` means the module still exposes the native stream, so the fast
-/// descriptor write path is used.
-fn redirected_stdout() -> Option<i64> {
-    crate::core::globals::attribute_override("sys", "stdout")
-}
-
-/// Writes `text` through a rebound `sys.stdout` object's `write` method and
-/// optionally flushes it.
-fn write_redirected_stdout(stream: i64, text: &str, flush: bool) -> i64 {
-    let written = value::str_alloc(text.to_string());
-    let arguments = [written];
-    let _ = crate::core::methods::call(
-        stream,
-        b"write".as_ptr(),
-        5,
-        arguments.len(),
-        arguments.as_ptr(),
-    );
-    if exc::pending() {
-        return NONE;
-    }
-    if flush {
-        let _ = crate::core::methods::call(stream, b"flush".as_ptr(), 5, 0, std::ptr::null());
-    }
-    NONE
-}
-
-/// Writes `text` to the current `sys.stdout`, falling back to the process
-/// stream when the module value has not been rebound.
-///
-/// CPython's `print` writes through the object bound to `sys.stdout`, so a
-/// program (or `contextlib.redirect_stdout`/doctest) that rebinds it captures
-/// the output. `flush=true` calls the same object's `flush`.
-fn write_sys_stdout(text: &str, flush: bool) -> i64 {
-    if let Some(stream) = redirected_stdout() {
-        return write_redirected_stdout(stream, text, flush);
-    }
-    let stdout = std::io::stdout();
-    let mut stdout = stdout.lock();
-    let _ = stdout.write_all(text.as_bytes());
-    if flush {
-        let _ = stdout.flush();
-    }
-    NONE
-}
-
-/// `print(*argv)`: space-separated `str()` output plus a newline, flushed.
-/// Returns `None`.
->>>>>>> main
 pub(crate) fn print(argc: usize, argv: *const i64) -> i64 {
     let args: &[i64] = if argc == 0 || argv.is_null() {
         &[]
@@ -147,11 +93,7 @@ pub(crate) fn print(argc: usize, argv: *const i64) -> i64 {
     };
     let mut text = render_args(args);
     text.push('\n');
-<<<<<<< HEAD
     write_default_stdout(text, false)
-=======
-    write_sys_stdout(&text, true)
->>>>>>> main
 }
 
 /// `print(*args, sep=..., end=..., file=..., flush=...)`.
@@ -218,18 +160,11 @@ pub(crate) fn print_with_keywords(
     }
     text.push_str(&end);
     if file == NONE {
-<<<<<<< HEAD
         // `file` not supplied: write to the current `sys.stdout`, which a
         // program may have rebound (`contextlib.redirect_stdout`). The native
         // descriptor stays the fast path only while it is still the original
         // stream; an explicit `flush=True` reaches a rebound object too.
         return write_default_stdout(text, flush);
-=======
-        // `file` defaults to the current `sys.stdout`, which a program may
-        // have rebound (doctest and `contextlib.redirect_stdout` do). The
-        // existing positional `print` always flushes; keep that behaviour.
-        return write_sys_stdout(&text, true);
->>>>>>> main
     }
     let written = value::str_alloc(text);
     let arguments = [written];
@@ -2198,7 +2133,6 @@ fn super_unbound(class: i64) -> i64 {
     value::super_new(class, NONE)
 }
 
-<<<<<<< HEAD
 /// Whether a `Builtin` value names a callable type rather than a C function.
 ///
 /// CPython profiles the call of a C function object (`len`, `repr`, ...) but
@@ -2246,7 +2180,8 @@ fn call_builtin_traced(builtin: Builtin, callable: i64, argc: usize, argv: *cons
     } else {
         call_with_c_events(callable, || call_builtin(builtin, argc, argv))
     }
-=======
+}
+
 /// Records the creating function's code object on a fresh generator or
 /// coroutine fiber, so `gen.gi_code` reports that function's code object
 /// (including flags such as `CO_ITERABLE_COROUTINE` that `types.coroutine`
@@ -2261,7 +2196,6 @@ pub(crate) fn attach_generator_code(function: i64, fiber: i64) {
         crate::fiber::set_code(fiber, code);
     }
     crate::heap::release_roots(roots);
->>>>>>> main
 }
 
 /// `fn(args...)`: calls a function value.
@@ -2507,7 +2441,6 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
                 crate::heap::release_roots(roots);
                 return match created {
                     Some(fiber) => {
-<<<<<<< HEAD
                         if func.flags & value::FUNCTION_FLAG_GENERATOR != 0
                             && func.flags & value::FUNCTION_FLAG_ASYNC == 0
                             && crate::fiber::function_is_coroutine_marked(function)
@@ -2517,9 +2450,7 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
                             // `CO_ITERABLE_COROUTINE` so `await` accepts it.
                             crate::fiber::mark_iterable_coroutine(fiber);
                         }
-=======
                         attach_generator_code(function, fiber);
->>>>>>> main
                         fiber
                     }
                     None => exc::raise_with_message(
@@ -3306,7 +3237,6 @@ pub(crate) fn call_kw(
         if let Some(tag) = exc::exception_tag_of_class(class) {
             return instantiate_exception_kw(tag, &args, &keywords);
         }
-<<<<<<< HEAD
         // A user class derived from a native exception class packages its
         // keywords through the same subclass-aware exception payload as the
         // positional constructor, so `MyError(msg, name=...)` keeps the
@@ -3326,67 +3256,14 @@ pub(crate) fn call_kw(
             if let Some((kind, init)) = value::class_member(class, "__init__") {
                 if !value::function_signature(init).is_empty()
                     && value::function_full_entry(init) != 0
-=======
-        // A user class derived from a native exception class constructs as a
-        // real exception payload in the positional path; the keyword path
-        // must do the same, or `raise TimeoutExpired(..., output=...)` fails
-        // with `TypeError: exceptions must derive from BaseException`.
-        // `BaseException.__new__` stores only the positional arguments, so the
-        // payload is built from `args`; the keywords go to the user
-        // `__init__` (subprocess.TimeoutExpired accepts `output`/`stderr`).
-        if let Some(tag) = value::exception_tag_of_derived_class(class) {
-            let payload = exc::exception_value_from_call(tag, &args, &[]);
-            if exc::pending() {
-                return NONE;
-            }
-            let Some(data) = value::exception_clone(payload) else {
-                return payload;
-            };
-            let instance = value::exc_instance_new(class, data);
-            let mut roots_source = Vec::with_capacity(1 + args.len() + keywords.len());
-            roots_source.push(instance);
-            roots_source.extend_from_slice(&args);
-            roots_source.extend(keywords.iter().map(|(_, item)| *item));
-            let roots = crate::heap::root_values(&roots_source);
-            let result = match value::class_member(class, "__init__") {
-                Some((kind, init))
-                    if !value::function_signature(init).is_empty()
-                        && value::function_full_entry(init) != 0 =>
->>>>>>> main
                 {
                     let _ = methods::call_user_method(
                         instance, class, kind, init, "__init__", &args, &keywords,
                     );
-<<<<<<< HEAD
                     return if exc::pending() { NONE } else { instance };
                 }
             }
             return instance;
-=======
-                    if exc::pending() {
-                        NONE
-                    } else {
-                        instance
-                    }
-                }
-                // `BaseException.__init__` accepts no keywords; a user class
-                // without its own `__init__` inherits that contract, so name
-                // the class exactly like CPython instead of silently dropping
-                // the keyword arguments.
-                _ if !keywords.is_empty() => {
-                    let name = value::class_display_name(class)
-                        .unwrap_or("exception")
-                        .to_string();
-                    exc::raise_with_message(
-                        TYPE_ERROR,
-                        &format!("{name}() takes no keyword arguments"),
-                    )
-                }
-                _ => instance,
-            };
-            crate::heap::release_roots(roots);
-            return result;
->>>>>>> main
         }
         // `functools.partial` is a real class value (its type checks and PEP
         // 604 union membership need one), so calling the value must still
@@ -4640,7 +4517,6 @@ pub(crate) fn call_kw(
             crate::heap::release_roots(roots);
             return match created {
                 Some(fiber) => {
-<<<<<<< HEAD
                     if func.flags & value::FUNCTION_FLAG_GENERATOR != 0
                         && func.flags & value::FUNCTION_FLAG_ASYNC == 0
                         && crate::fiber::function_is_coroutine_marked(function)
@@ -4649,9 +4525,7 @@ pub(crate) fn call_kw(
                         // `await` accepts only generator-based coroutines.
                         crate::fiber::mark_iterable_coroutine(fiber);
                     }
-=======
                     attach_generator_code(function, fiber);
->>>>>>> main
                     fiber
                 }
                 None => exc::raise_with_message(
@@ -4998,77 +4872,10 @@ fn instantiate_exception_kw(tag: u32, args: &[i64], keywords: &[(String, i64)]) 
         // `BaseException` payload.
         return exc::os_error_from_call(tag, args, keywords);
     }
-<<<<<<< HEAD
     // The general constructor stores every positional argument and validates
     // the class-specific keyword set (`AttributeError(name=...)`,
     // `SyntaxError(filename=...)`, ...), exactly like `BaseException_new`.
     exc::exception_value_from_call(tag, args, keywords)
-=======
-    if args.len() > 4 {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "{}() takes at most 4 arguments ({} given)",
-                exc::tag_name(tag),
-                args.len()
-            ),
-        );
-    }
-    if args.len() > 1 {
-        return exc::exception_value_from_os_call(tag, args, keywords);
-    }
-    let allowed = exc::exception_keyword_names(tag);
-    for (name, _) in keywords {
-        if !allowed.contains(&name.as_str()) {
-            let message = if allowed.is_empty() {
-                format!("{}() takes no keyword arguments", exc::tag_name(tag))
-            } else {
-                format!(
-                    "{}() got an unexpected keyword argument '{}'",
-                    exc::tag_name(tag),
-                    name
-                )
-            };
-            return exc::raise_with_message(TYPE_ERROR, &message);
-        }
-    }
-    let (message, rendered_args) = match args.first() {
-        Some(&argument) => {
-            let text = value::to_string(argument);
-            // `KeyError` renders its argument with `repr()` in
-            // `str(exception)` while `args` keeps the argument itself (as
-            // text).
-            let message = if tag == exc::KEY_ERROR {
-                value::repr(argument)
-            } else {
-                text.clone()
-            };
-            (message, vec![text])
-        }
-        None => (String::new(), Vec::new()),
-    };
-    exc::exception_value_with_keywords(tag, &message, rendered_args, keywords.to_vec())
-}
-
-/// Builds the native payload for a user-defined exception class.
-///
-/// Unlike the built-in exception constructors this accepts any argument count
-/// (matching a Python class deriving from `BaseException`): every rendered
-/// argument becomes an `args` element and the first one is the message.
-fn derived_exception_payload(tag: u32, argc: usize, argv: *const i64) -> i64 {
-    if argc == 0 || argv.is_null() {
-        return exc::exception_value(tag, "", Vec::new());
-    }
-    if argc > isize::MAX as usize / std::mem::size_of::<i64>() {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            "exception instantiation has too many arguments",
-        );
-    }
-    // SAFETY: ABI contract: `argv` points at `argc` readable values.
-    let values = unsafe { std::slice::from_raw_parts(argv, argc) };
-    exc::exception_value_from_call(tag, values, &[])
->>>>>>> main
 }
 
 /// Constructs a TypedDict class call. TypedDict classes are annotation-only
@@ -6461,12 +6268,6 @@ fn caller_globals() -> Option<i64> {
     Some(globals::view(&module))
 }
 
-/// The locals mapping of the innermost active frame, if any.
-fn caller_locals() -> Option<i64> {
-    let frame = exc::frame_at(0)?;
-    Some(exc::frame_locals(&frame))
-}
-
 /// `vars(object)`: the object's namespace mapping.
 fn vars_value(object: i64) -> i64 {
     if let Some(module) = value::as_module(object) {
@@ -6523,14 +6324,121 @@ fn insert_namespace_pair(namespace: i64, name: &str, item: i64) {
     crate::heap::release_roots(roots);
 }
 
-<<<<<<< HEAD
 /// CPython's attribute surface of `object`, which every builtin type inherits.
 ///
 /// Used for builtin receivers whose type has no method table in Hydro yet
 /// (`NoneType`, `NotImplementedType`). Kept in one place so the core builtin
 /// and the `builtins` module dispatcher agree.
 pub(crate) const OBJECT_PROTOCOL_NAMES: &[&str] = &[
-=======
+    "__class__",
+    "__delattr__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__format__",
+    "__ge__",
+    "__getattribute__",
+    "__getstate__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__le__",
+    "__lt__",
+    "__ne__",
+    "__new__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__setattr__",
+    "__sizeof__",
+    "__str__",
+    "__subclasshook__",
+];
+
+/// Whether a builtin receiver's type inherits the object protocol but adds no
+/// method table of its own.
+///
+/// `NoneType` (and the other truth-tested singleton types) also defines
+/// `__bool__`, which `dir()` reports alongside the inherited names.
+fn builtin_scalar_dir_names(type_name: &str, names: &mut Vec<String>) -> bool {
+    match type_name {
+        "NoneType" | "NotImplementedType" => {
+            names.extend(OBJECT_PROTOCOL_NAMES.iter().map(|name| (*name).to_string()));
+            names.push("__bool__".to_string());
+            true
+        }
+        "generator" => {
+            names.extend(OBJECT_PROTOCOL_NAMES.iter().map(|name| (*name).to_string()));
+            names.extend(
+                [
+                    "__iter__",
+                    "__next__",
+                    "close",
+                    "send",
+                    "throw",
+                    "gi_code",
+                    "gi_frame",
+                    "gi_running",
+                    "gi_yieldfrom",
+                ]
+                .map(str::to_string),
+            );
+            true
+        }
+        "async_generator" => {
+            names.extend(OBJECT_PROTOCOL_NAMES.iter().map(|name| (*name).to_string()));
+            names.extend(
+                [
+                    "__aiter__",
+                    "__anext__",
+                    "aclose",
+                    "asend",
+                    "athrow",
+                    "ag_await",
+                    "ag_code",
+                    "ag_frame",
+                    "ag_running",
+                ]
+                .map(str::to_string),
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Locals of the innermost running Hydro activation, or `None` outside any
+/// generated frame.
+///
+/// `globals()`/`locals()`/`vars()`/`dir()` are normally materialised by
+/// codegen from the static module and slot lists. A first-class function
+/// value reaches the runtime entries instead, so those recover the calling
+/// frame's binding directly, as CPython does through its frame chain.
+fn innermost_frame_locals() -> Option<i64> {
+    let frame = exc::frame_at(0)?;
+    Some(exc::frame_locals(&frame))
+}
+
+/// `dir()` without arguments: the sorted names of the calling frame's locals.
+fn dir_from_locals(locals: i64) -> i64 {
+    let mut names: Vec<&str> = value::as_dict(locals)
+        .map(|pairs| {
+            pairs
+                .iter()
+                .filter_map(|(name, _)| value::as_str(*name))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort_unstable();
+    value::list_new(
+        names
+            .into_iter()
+            .map(|name| value::str_alloc(name.to_string()))
+            .collect(),
+    )
+}
+
 /// CPython's owned-namespace method surface of a builtin native type.
 ///
 /// Hydro stores builtin methods in dispatch tables rather than class entries,
@@ -7380,7 +7288,6 @@ const MEMORYVIEW_DIR: &[&str] = &[
 ];
 
 const OBJECT_DIR: &[&str] = &[
->>>>>>> main
     "__class__",
     "__delattr__",
     "__dir__",
@@ -7407,90 +7314,6 @@ const OBJECT_DIR: &[&str] = &[
     "__subclasshook__",
 ];
 
-<<<<<<< HEAD
-/// Whether a builtin receiver's type inherits the object protocol but adds no
-/// method table of its own.
-///
-/// `NoneType` (and the other truth-tested singleton types) also defines
-/// `__bool__`, which `dir()` reports alongside the inherited names.
-fn builtin_scalar_dir_names(type_name: &str, names: &mut Vec<String>) -> bool {
-    match type_name {
-        "NoneType" | "NotImplementedType" => {
-            names.extend(OBJECT_PROTOCOL_NAMES.iter().map(|name| (*name).to_string()));
-            names.push("__bool__".to_string());
-            true
-        }
-        "generator" => {
-            names.extend(OBJECT_PROTOCOL_NAMES.iter().map(|name| (*name).to_string()));
-            names.extend(
-                [
-                    "__iter__",
-                    "__next__",
-                    "close",
-                    "send",
-                    "throw",
-                    "gi_code",
-                    "gi_frame",
-                    "gi_running",
-                    "gi_yieldfrom",
-                ]
-                .map(str::to_string),
-            );
-            true
-        }
-        "async_generator" => {
-            names.extend(OBJECT_PROTOCOL_NAMES.iter().map(|name| (*name).to_string()));
-            names.extend(
-                [
-                    "__aiter__",
-                    "__anext__",
-                    "aclose",
-                    "asend",
-                    "athrow",
-                    "ag_await",
-                    "ag_code",
-                    "ag_frame",
-                    "ag_running",
-                ]
-                .map(str::to_string),
-            );
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Locals of the innermost running Hydro activation, or `None` outside any
-/// generated frame.
-///
-/// `globals()`/`locals()`/`vars()`/`dir()` are normally materialised by
-/// codegen from the static module and slot lists. A first-class function
-/// value reaches the runtime entries instead, so those recover the calling
-/// frame's binding directly, as CPython does through its frame chain.
-fn innermost_frame_locals() -> Option<i64> {
-    let frame = exc::frame_at(0)?;
-    Some(exc::frame_locals(&frame))
-}
-
-/// `dir()` without arguments: the sorted names of the calling frame's locals.
-fn dir_from_locals(locals: i64) -> i64 {
-    let mut names: Vec<&str> = value::as_dict(locals)
-        .map(|pairs| {
-            pairs
-                .iter()
-                .filter_map(|(name, _)| value::as_str(*name))
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort_unstable();
-    value::list_new(
-        names
-            .into_iter()
-            .map(|name| value::str_alloc(name.to_string()))
-            .collect(),
-    )
-}
-=======
 const TYPE_DIR: &[&str] = &[
     "__abstractmethods__",
     "__annotate__",
@@ -7542,7 +7365,6 @@ const TYPE_DIR: &[&str] = &[
     "__weakrefoffset__",
     "mro",
 ];
->>>>>>> main
 
 /// `dir(object)`: sorted attribute names of a module, class or instance.
 ///
@@ -7650,26 +7472,11 @@ fn dir_value(object: i64) -> i64 {
         if matches!(&function.body, FunctionBody::Partial { .. }) {
             names.extend(["func", "args", "keywords"].map(str::to_string));
         }
-<<<<<<< HEAD
-    } else if let Some(methods) = methods::builtin_type_method_names(value::type_name(object)) {
-        // Builtin values are not class instances, so their method names come
-        // from the runtime's documented per-type table plus the universal
-        // `object` protocol. `[].__dir__()` dispatches here too, which keeps
-        // it identical to `dir([])`.
-        names.extend(methods.iter().map(|name| name.to_string()));
-        names.extend(
-            value::class_namespace(value::object_class())
-                .into_iter()
-                .map(|(name, _)| name),
-        );
-    } else if !builtin_scalar_dir_names(value::type_name(object), &mut names) {
-=======
     } else if let Some(surface) = native_class_dir(value::type_reference(object)) {
         // `dir([])`, `dir("")`, ... enumerate the builtin type dictionary,
         // exactly like CPython's instance `__dir__` (`dir(x) == dir(type(x))`).
         names.extend(surface.iter().map(|name| (*name).to_string()));
-    } else {
->>>>>>> main
+    } else if !builtin_scalar_dir_names(value::type_name(object), &mut names) {
         return exc::raise_with_message(
             NOT_IMPLEMENTED_ERROR,
             &format!(
@@ -7691,10 +7498,6 @@ fn dir_value(object: i64) -> i64 {
 }
 
 /// Appends the own-namespace names of `class` and its base chain.
-///
-/// A builtin ancestor contributes CPython's full type dictionary ([`native_class_dir`])
-/// instead of the empty runtime namespace, so a user subclass of `list`/`dict`
-/// sees the inherited methods through `dir()`.
 fn collect_class_names_dir(class: i64, names: &mut Vec<String>) {
     let mut current = class;
     for _ in 0..1024 {
@@ -9250,7 +9053,6 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         },
         // `globals()` carries the module name as its hidden trailing argument
         // (see the frontend call lowering). A first-class `globals` value has
-<<<<<<< HEAD
         // no compiled-in module, so recover the owning module from the
         // innermost running frame, exactly like CPython's frame-based lookup.
         Builtin::Globals => match args {
@@ -9277,26 +9079,6 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         // same activation stack while they run).
         Builtin::Locals => match args {
             [] => match innermost_frame_locals() {
-=======
-        // no hidden argument, so it reads the calling frame's module instead.
-        Builtin::Globals => match args {
-            [module] => globals_builtin(*module),
-            [] => match caller_globals() {
-                Some(view) => view,
-                None => exc::raise_with_message(
-                    RUNTIME_ERROR,
-                    "globals() has no frame context when called through a first-class value; \
-                     call globals() directly",
-                ),
-            },
-            _ => builtin_arity_error("globals", "no", argc),
-        },
-        // Direct `locals()` is materialised by codegen from the live local
-        // slots; a first-class `locals` value reads the calling frame's
-        // locals instead.
-        Builtin::Locals => match args {
-            [] => match caller_locals() {
->>>>>>> main
                 Some(locals) => locals,
                 None => exc::raise_with_message(
                     RUNTIME_ERROR,
@@ -9322,11 +9104,7 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         // shape directly.
         Builtin::Vars => match args {
             [object] => vars_value(*object),
-<<<<<<< HEAD
             [] => match innermost_frame_locals() {
-=======
-            [] => match caller_locals() {
->>>>>>> main
                 Some(locals) => locals,
                 None => exc::raise_with_message(
                     RUNTIME_ERROR,
@@ -9422,7 +9200,6 @@ pub(crate) fn map(function: i64, iterable: i64) -> i64 {
 
 /// Multi-iterable body of [`map`]; see [`crate::iter::iter_new_map`].
 pub(crate) fn map_many(function: i64, iterables: &[i64]) -> i64 {
-<<<<<<< HEAD
     map_many_impl(function, iterables, false)
 }
 
@@ -9568,19 +9345,6 @@ pub(crate) fn filter(function: i64, iterable: i64) -> i64 {
     let result = value::iter_filter_new(function, source);
     crate::heap::release_roots(roots);
     result
-=======
-    iter::iter_new_map(function, iterables)
-}
-
-/// `filter(function_or_none, iterable)`: a lazy iterator over the elements
-/// for which the predicate is truthy (or the element itself when `None` is
-/// passed).
-///
-/// The predicate is validated eagerly, the source is stepped only by the
-/// result's `next`, like CPython's `filter` type.
-pub(crate) fn filter(function: i64, iterable: i64) -> i64 {
-    iter::iter_new_filter(function, iterable, false)
->>>>>>> main
 }
 
 // `all` and dict unpacking
@@ -13660,8 +13424,11 @@ mod tests {
     }
 
     #[test]
-    fn map_and_filter_step_lazily_through_callback_collections() {
+    fn map_and_filter_root_their_loop_locals_across_callback_collections() {
         let _guard = crate::heap::heap_reset_test_guard();
+        // Register this test thread with the heap so `root_values` actually
+        // records scoped roots; without a registration they are no-ops and
+        // the root-count assertion below would not describe the loop state.
         crate::heap::reset();
         exc::init();
         let source = value::list_new(vec![int(1), int(2), int(3), int(4)]);
@@ -13673,25 +13440,20 @@ mod tests {
         // The callback allocates, so the test's own values are rooted too:
         // precise mode does not scan this native stack.
         let test_roots = crate::heap::root_values(&[source, callback]);
+        let baseline = crate::heap::scoped_root_count();
 
-        // `map` validates eagerly but consumes nothing until it is stepped;
-        // each step roots its argument list across the callback's collection.
-        GC_CALLBACK_ROOTS.store(0, std::sync::atomic::Ordering::SeqCst);
+        // `map(function, iterable)`: the callback and iterator must be rooted
+        // when the collection runs, and the loop must keep stepping afterwards.
         let mapped = builtin_call(Builtin::Map, &[callback, source]);
         assert!(!exc::pending(), "{}", pending_message());
-        assert_eq!(
-            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "map consumed its source before the first step"
+        assert_eq!(crate::heap::scoped_root_count(), baseline);
+        assert!(
+            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) >= baseline + 3,
+            "map ran its callback without rooting the iterator and result"
         );
         let mapped_roots = crate::heap::root_values(&[mapped]);
-        assert_eq!(integers(list_from(mapped)), vec![1, 2, 3, 4]);
-        assert!(
-            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) > 0,
-            "map ran its callback without rooting the step's arguments"
-        );
+        assert_eq!(integers(mapped), vec![1, 2, 3, 4]);
 
-<<<<<<< HEAD
         // `filter(function, iterable)` is lazy: building it runs no predicate,
         // and advancing it roots the same loop locals across callback
         // collections.
@@ -13711,23 +13473,6 @@ mod tests {
             GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) >= baseline + 3,
             "filter ran its predicate without rooting the iterator and pair"
         );
-=======
-        // `filter` has the same lazy stepping and rooting.
-        GC_CALLBACK_ROOTS.store(0, std::sync::atomic::Ordering::SeqCst);
-        let filtered = builtin_call(Builtin::Filter, &[callback, source]);
-        assert!(!exc::pending(), "{}", pending_message());
-        assert_eq!(
-            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "filter consumed its source before the first step"
-        );
-        let filtered_roots = crate::heap::root_values(&[filtered]);
-        assert_eq!(integers(list_from(filtered)), vec![1, 2, 3, 4]);
-        assert!(
-            GC_CALLBACK_ROOTS.load(std::sync::atomic::Ordering::SeqCst) > 0,
-            "filter ran its predicate without rooting the step's argument"
-        );
->>>>>>> main
 
         crate::heap::release_roots(filtered_roots);
         crate::heap::release_roots(mapped_roots);
@@ -15879,7 +15624,7 @@ mod tests {
     /// (`contextlib.redirect_stdout`, `test.support.captured_stdout`) instead
     /// of writing straight to the native descriptor.
     #[test]
-    fn print_writes_to_the_current_sys_stdout() {
+    fn print_routes_to_a_rebound_sys_stdout() {
         let _heap_guard = crate::heap::heap_reset_test_guard();
         exc::init();
         globals::reset();

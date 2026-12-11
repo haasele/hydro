@@ -590,17 +590,10 @@ pub(crate) fn test_case() -> i64 {
         ("assertRaisesRegex", "TestCase.assertRaisesRegex", 3),
         ("assertHasAttr", "TestCase.assertHasAttr", 3),
         ("assertNotHasAttr", "TestCase.assertNotHasAttr", 3),
-<<<<<<< HEAD
-        // Assertions owned by `unittest_assertions`. They are declared in the
-        // class method table (not installed as class attributes) so instance
-        // calls bind `self` exactly like the assertions above; the dispatch
-        // name is the same qualified spelling that module resolves.
-=======
         // Assertions implemented by `unittest_assertions`. They are class
         // *methods* (not plain attributes) so instance access binds the
         // receiver, exactly like the assertions above; `install` attaches
         // their signatures and full-argv entries.
->>>>>>> main
         ("assertIsSubclass", "TestCase.assertIsSubclass", 3),
         ("assertNotIsSubclass", "TestCase.assertNotIsSubclass", 3),
         ("assertWarns", "TestCase.assertWarns", 2),
@@ -611,14 +604,10 @@ pub(crate) fn test_case() -> i64 {
         ("assertNotStartsWith", "TestCase.assertNotStartsWith", 3),
         ("assertEndsWith", "TestCase.assertEndsWith", 3),
         ("assertNotEndsWith", "TestCase.assertNotEndsWith", 3),
-<<<<<<< HEAD
         // CPython's private `_assertNotWarns` helper (`assertNotWarns` is not
         // public). Its signature and full-argv entry are attached by
         // `unittest_assertions::install`.
-        ("_assertNotWarns", "TestCase.assertWarns", 2),
-=======
         ("_assertNotWarns", "TestCase._assertNotWarns", 2),
->>>>>>> main
         ("fail", "TestCase.fail", 1),
     ];
     let class = cached_class(TEST_CASE_KEY, "TestCase", NONE, METHODS);
