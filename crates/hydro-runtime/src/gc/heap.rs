@@ -4579,8 +4579,8 @@ unsafe fn trace(addr: usize) {
                         mark_value(value);
                     }
                 }
-                ObjDataRef::Set(items) => {
-                    for &item in items {
+                ObjDataRef::Set(data) => {
+                    for &item in data.items() {
                         mark_value(item);
                     }
                 }

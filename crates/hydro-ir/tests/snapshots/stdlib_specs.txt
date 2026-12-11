@@ -993,6 +993,7 @@ module os
   fn urandom min=1 max=1 ret=Bytes params=[] dynamic_keywords=false
   fn stat min=1 max=3 ret=Any params=["path", "dir_fd", "follow_symlinks"] dynamic_keywords=false
   fn lstat min=1 max=2 ret=Any params=["path", "dir_fd"] dynamic_keywords=false
+  fn statvfs min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn sysconf min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn getloadavg min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
   fn uname min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -5087,6 +5088,7 @@ module posix
   fn urandom min=1 max=1 ret=Bytes params=[] dynamic_keywords=false
   fn stat min=1 max=3 ret=Any params=["path", "dir_fd", "follow_symlinks"] dynamic_keywords=false
   fn lstat min=1 max=2 ret=Any params=["path", "dir_fd"] dynamic_keywords=false
+  fn statvfs min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn sysconf min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn getloadavg min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
   fn uname min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -5722,6 +5724,7 @@ module _multiprocessing
   const BufferTooShort ty=Any
   const TimeoutError ty=Any
   const AuthenticationError ty=Any
+  const SemLock ty=Any
 module _zoneinfo
   fn available_timezones min=0 max=0 ret=Set params=[] dynamic_keywords=false
   fn reset_tzpath min=0 max=1 ret=None params=[] dynamic_keywords=false

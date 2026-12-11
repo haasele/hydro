@@ -51,12 +51,38 @@ fn multiprocessing_exception(name: &str) -> i64 {
 
 /// The package's exception constants (see [`MULTIPROCESSING_EXCEPTIONS`]).
 fn multiprocessing_constant(module: &str, name: &str) -> Option<i64> {
+    if module == "_multiprocessing" && name == "SemLock" {
+        return Some(multiprocessing_semlock_class());
+    }
     if !matches!(module, "multiprocessing" | "_multiprocessing")
         || !MULTIPROCESSING_EXCEPTIONS.contains(&name)
     {
         return None;
     }
     Some(multiprocessing_exception(name))
+}
+
+/// `_multiprocessing.SemLock`: the native semaphore type.
+///
+/// `multiprocessing.synchronize` imports and subclasses it, and reads
+/// `SemLock.SEM_VALUE_MAX` while its module body runs. The runtime has no POSIX
+/// semaphore implementation, so the class exists with the documented limit and
+/// no constructible state; code that actually creates one reports that it is
+/// unsupported instead of failing to compile or import.
+fn multiprocessing_semlock_class() -> i64 {
+    const KEY: &str = "multiprocessing.SemLock.class";
+    if let Some(class) = globals::registry_get(KEY) {
+        return class;
+    }
+    let limit = crate::modules::encode_int(i64::from(i32::MAX));
+    let class =
+        value::class_new_full("SemLock".to_string(), NONE, Vec::new(), vec![
+            ("SEM_VALUE_MAX".to_string(), limit),
+        ]);
+    if class != NONE {
+        globals::registry_set(KEY, class);
+    }
+    class
 }
 
 /// Parses a descriptor argument as a C `int`, mirroring `os`'s checks.

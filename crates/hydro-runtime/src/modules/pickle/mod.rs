@@ -126,8 +126,13 @@ fn pickle_pickling_error(message: &str) -> i64 {
 /// is consumed so a class without the attribute can fall back to its display
 /// name (native classes carry no class-statement namespace).
 fn pickle_class_attribute(class: i64, name: &str) -> Option<String> {
+    // The caller may still be holding an earlier exception (a test probing
+    // several classes in a row, or an enclosing handler). Only an exception
+    // this `getattr` raised means the attribute is missing; never clear the
+    // caller's pending state.
+    let was_pending = exc::pending();
     let attribute = crate::core::methods::getattr(class, name.as_ptr(), name.len());
-    if exc::pending() {
+    if exc::pending() && !was_pending {
         exc::clear();
         return None;
     }
@@ -222,6 +227,12 @@ pub(crate) fn class_reference(value: i64) -> Result<(String, String), i64> {
 /// '<qualname>'")`; both are returned as the `Err` value so the caller keeps
 /// the specific exception instead of a generic pickle error.
 pub(crate) fn resolve_class_reference(module: &str, qualname: &str) -> Result<i64, i64> {
+    // This resolver reports the exception raised by its own import/lookup.
+    // A caller's earlier pending exception must not short-circuit the import
+    // and masquerade as the reason `module.qualname` failed.
+    if exc::pending() {
+        exc::clear();
+    }
     let module_value = value::str_alloc(module.to_string());
     let roots = heap::root_values(std::slice::from_ref(&module_value));
     let imported = crate::modules::builtins::import_from_core(&[module_value]);

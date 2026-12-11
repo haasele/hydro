@@ -732,14 +732,14 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
             );
         }
         container::dict_view_contains(view, left)
-    } else if let Some(items) = value::as_set(right) {
+    } else if value::as_set(right).is_some() {
         if container::unhashable_name(left).is_some() {
             return exc::raise_with_message(
                 TYPE_ERROR,
                 &container::set_element_unhashable_message(left),
             );
         }
-        container::set_contains(items, left)
+        container::set_contains_value(right, left)
     } else if let Some(bounds) = value::range_bounds(right) {
         match range_contains(&bounds, left) {
             Some(found) => found,

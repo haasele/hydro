@@ -20,7 +20,7 @@
 //! a program run.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::exc::{self, NAME_ERROR};
@@ -42,6 +42,18 @@ static GLOBALS: LazyLock<RwLock<HashMap<String, i64>>> =
 /// flag keeps the common (no overrides) case to one atomic load instead of a
 /// store lookup.
 static HAS_ATTRIBUTE_OVERRIDES: AtomicBool = AtomicBool::new(false);
+
+/// Bumped whenever a user (non reserved) module global is stored.
+///
+/// The module registry discovers user modules by scanning this store, which is
+/// far too expensive to repeat on every name resolution. Consumers cache the
+/// version they last synced and skip the scan while it is unchanged.
+static USER_MODULE_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the current user-module generation (see [`USER_MODULE_VERSION`]).
+pub(crate) fn user_module_version() -> u64 {
+    USER_MODULE_VERSION.load(Ordering::Acquire)
+}
 
 /// Reads the store. Poisoning is ignored: the map stays a valid set of tagged
 /// values even if a test panics while holding the lock.
@@ -92,6 +104,11 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     heap::add_global_root(value);
     let store_key = key(module, name);
     write_globals().insert(store_key, value);
+    // Reserved pseudo-modules carry runtime caches, not user modules, so they
+    // must not invalidate the module-registry scan.
+    if !module.is_empty() && !module.starts_with('\0') {
+        USER_MODULE_VERSION.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Reads `module.name` from the store only, without raising; used by runtime
@@ -150,6 +167,7 @@ fn builtin_fallback(name: &str) -> Option<i64> {
 pub(crate) fn reset() {
     write_globals().clear();
     HAS_ATTRIBUTE_OVERRIDES.store(false, Ordering::Release);
+    USER_MODULE_VERSION.fetch_add(1, Ordering::Release);
     // Only after the map is empty: no collection can find a value whose root
     // was already dropped.
     heap::clear_global_roots();

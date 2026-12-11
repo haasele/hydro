@@ -1514,6 +1514,12 @@ pub(crate) fn running_fiber_roots() -> (Vec<*const SavedRoots>, Vec<i64>) {
             let caller = (*current.ptr).caller_roots_ptr;
             if !caller.is_null() {
                 sets.push(caller);
+            } else {
+                // Resumed from the thread's own stack: `switch_to` reports the
+                // main context as null, but its precise roots live in the
+                // thread-local `ROOTS`. Publish that set so the caller's frames
+                // stay scannable while the fiber runs.
+                sets.push(crate::gc::roots::thread_roots_ptr());
             }
             let owner = (*current.ptr).frame_owner;
             if owner.is_null() {
@@ -2755,7 +2761,11 @@ mod tests {
         // its body runs; `frame_push` publishes that slot precisely.
         let mut caller_slots = [NONE; 2];
         let token = crate::gc::roots::frame_push(caller_slots.as_mut_ptr(), caller_slots.len());
-        caller_slots[0] = generator;
+        // SAFETY: `frame_push` registered slot 0 for the frame's lifetime and
+        // only overwrites it during registration, which has already happened.
+        // The collector reads the slot through `base`, so the write has no
+        // Rust-level reader for the compiler to observe.
+        unsafe { caller_slots.as_mut_ptr().write(generator) };
         assert_eq!(resume_value(generator), Some(false));
         roots::frame_pop(token);
         assert!(!exc::pending());

@@ -282,8 +282,9 @@ use crate::Type;
         }
 
         // `mmap.mmap` is both the constructor spec and the class hook; every
-        // `_mmap_*` body is an internal method entry.
-        assert_eq!(function("mmap", "mmap").unwrap().max_args, 7);
+        // `_mmap_*` body is an internal method entry. `trackfd` (3.13+) and
+        // the Windows `tagname` are the trailing keywords.
+        assert_eq!(function("mmap", "mmap").unwrap().max_args, 8);
         assert_eq!(function("mmap", "_mmap_init").unwrap().min_args, 3);
         for name in [
             "_mmap_close",
@@ -1856,11 +1857,20 @@ use crate::Type;
                 std::ptr::eq(alias_spec.functions, target_spec.functions),
                 "{alias}.functions must be the {target} table"
             );
-            assert!(
-                std::ptr::eq(alias_spec.constants, target_spec.constants),
-                "{alias}.constants must be the {target} table"
-            );
+            // `_multiprocessing` extends the shared constant table with the
+            // native `SemLock` type the accelerator alone exports; every other
+            // alias reuses the target table verbatim.
+            if alias != "_multiprocessing" {
+                assert!(
+                    std::ptr::eq(alias_spec.constants, target_spec.constants),
+                    "{alias}.constants must be the {target} table"
+                );
+            }
         }
+        // The accelerator adds `SemLock` without exposing it on the package.
+        assert!(constant("_multiprocessing", "SemLock").is_some());
+        assert!(constant("_multiprocessing", "ProcessError").is_some());
+        assert!(constant("multiprocessing", "SemLock").is_none());
         // `_ssl` imports and member access resolve the `ssl` surface the
         // standard library uses (`http.client`, `urllib.request`, `smtplib`).
         let context = function("_ssl", "SSLContext").expect("_ssl.SSLContext");

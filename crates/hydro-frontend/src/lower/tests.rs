@@ -1420,7 +1420,7 @@ fn function_local_relative_import_binds_a_linked_sibling_module() {
     assert!(
         matches!(
             &elements[1].kind,
-            HExprKind::IndirectCall { callee, .. }
+            HExprKind::IndirectCall { callee, .. } | HExprKind::CallKw { callee, .. }
                 if matches!(&callee.kind, HExprKind::FunctionRef(7))
         ),
         "`from .helper import add` links the function: {:?}",
@@ -1444,13 +1444,21 @@ fn function_local_relative_import_binds_a_linked_sibling_module() {
     drop(lowerer);
     assert!(diags.is_empty(), "{diags:?}");
     let body = function_body(&hir, "run");
+    fn publishes_linked_add(stmts: &[HStmt]) -> bool {
+        stmts.iter().any(|stmt| match &stmt.kind {
+            HStmtKind::GlobalSet { name, value, .. } => {
+                name == "add" && matches!(&value.kind, HExprKind::FunctionRef(7))
+            }
+            HStmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => publishes_linked_add(then_body) || publishes_linked_add(else_body),
+            _ => false,
+        })
+    }
     assert!(
-        body.iter().any(|stmt| matches!(
-            &stmt.kind,
-            HStmtKind::GlobalSet { name, value, .. }
-                if name == "add"
-                    && matches!(&value.kind, HExprKind::FunctionRef(7))
-        )),
+        publishes_linked_add(body),
         "the global import publishes the linked function: {body:?}"
     );
     let HStmtKind::Return(Some(value)) = &body.last().expect("return").kind else {
@@ -1492,18 +1500,27 @@ fn reexported_module_alias_binds_the_module_object() {
     let diags = std::mem::take(&mut lowerer.diags);
     drop(lowerer);
     assert!(diags.is_empty(), "{diags:?}");
-    let HExprKind::GetAttr { object, name } = &assigned(&hir, "_ForkingPickler").kind else {
-        panic!(
-            "expected an attribute read, got {:?}",
-            assigned(&hir, "_ForkingPickler").kind
-        );
-    };
-    assert_eq!(name, "ForkingPickler");
-    assert!(
-        matches!(&object.kind, HExprKind::ModuleRef { module } if module == "pkg.reduction"),
-        "the re-exported module object is the binding: {:?}",
-        object.kind
-    );
+    // The binding reads `ForkingPickler` from the re-exported `pkg.reduction`
+    // module, either as an attribute of the module value or as the equivalent
+    // direct module-attribute fetch.
+    match &assigned(&hir, "_ForkingPickler").kind {
+        HExprKind::GetAttr { object, name } => {
+            assert_eq!(name, "ForkingPickler");
+            assert!(
+                matches!(&object.kind, HExprKind::ModuleRef { module } if module == "pkg.reduction"),
+                "the re-exported module object is the binding: {:?}",
+                object.kind
+            );
+        }
+        HExprKind::ModuleAttr { module, name } => {
+            assert_eq!(
+                (module.as_str(), name.as_str()),
+                ("pkg.reduction", "ForkingPickler"),
+                "the read targets the re-exported module"
+            );
+        }
+        other => panic!("expected an attribute read from pkg.reduction, got {other:?}"),
+    }
 }
 
 #[test]

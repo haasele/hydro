@@ -1753,6 +1753,16 @@ impl ModuleLoader {
             // dependency edge.
             return true;
         }
+        // A site-packages module is preloaded only when its body is
+        // declaration-only, exactly like a nested absolute import. An
+        // executable body stays a deferred runtime stub; compiling it would
+        // run its module-level work while this unit initializes.
+        let site_module = resolve_module(&module_search_roots(importer_dir, root), name)
+            .and_then(|chain| chain.into_iter().last())
+            .is_some_and(|module| !module.namespace && is_site_package_path(&module.path));
+        if site_module && !self.preloadable_nested_module(name, importer_dir, root) {
+            return false;
+        }
         let units_before = self.units.len();
         let diags_before = self.diags.len();
         let loaded_before: Vec<PathBuf> = self.loaded.keys().cloned().collect();
@@ -1775,6 +1785,13 @@ impl ModuleLoader {
             for index in loaded {
                 if !scan.deps.contains(&index) {
                     scan.deps.push(index);
+                }
+                // A nested relative import only runs when its enclosing
+                // function does, so the edge is soft: the initializer order
+                // may relax it to break a cycle. A freshly loaded target must
+                // be classified like one that was already present.
+                if !scan.deferred_deps.contains(&index) {
+                    scan.deferred_deps.push(index);
                 }
             }
         }

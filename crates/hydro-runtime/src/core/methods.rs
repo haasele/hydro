@@ -2513,6 +2513,21 @@ pub(crate) fn call_kw(
                         );
                     }
                 }
+                // Some metaclass slots are synthesized by attribute lookup
+                // rather than stored in the namespace (the native `type`
+                // classmethod `__prepare__`, which ignores the class-header
+                // keywords). `Meta.__prepare__(name, bases, **kwds)` must
+                // still resolve and bind those keywords through the callable.
+                let bound = getattr_named(obj, &method);
+                if exc::pending() {
+                    if exc::pending_tag() == i64::from(ATTRIBUTE_ERROR) {
+                        exc::clear();
+                    } else {
+                        return NONE;
+                    }
+                } else if bound != NONE {
+                    return builtins::call_kw(bound, args.len(), args.as_ptr(), kwargc, kw_argv);
+                }
             }
             _ => {}
         }
@@ -4758,7 +4773,12 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         ) {
             return value::bound_method_new(obj, attr.to_string());
         }
-        return attribute_error(obj, attr);
+        // A native-container subclass instance resolves remaining names
+        // through its class (data descriptors, the instance dictionary,
+        // `__class__`), exactly like any other instance.
+        if value::instance_class_value(obj).is_none() {
+            return attribute_error(obj, attr);
+        }
     }
     if value::as_dict(obj).is_some() {
         if matches!(
@@ -4780,7 +4800,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         ) {
             return value::bound_method_new(obj, attr.to_string());
         }
-        return attribute_error(obj, attr);
+        if value::instance_class_value(obj).is_none() {
+            return attribute_error(obj, attr);
+        }
     }
     if value::as_set(obj).is_some() {
         // Native bound method values let set methods be passed as callbacks
@@ -4809,7 +4831,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         ) {
             return value::bound_method_new(obj, attr.to_string());
         }
-        return attribute_error(obj, attr);
+        if value::instance_class_value(obj).is_none() {
+            return attribute_error(obj, attr);
+        }
     }
     if value::as_socket(obj).is_some() && matches!(attr, "__enter__" | "__exit__") {
         // Native socket instances are not `KIND_INSTANCE`; synthesize the
@@ -4981,6 +5005,12 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
         // 3. Class attributes, non-data descriptors and methods.
         let Some(entry) = entry else {
+            // An instance with no `__doc__` of its own reports its type's
+            // `__doc__`, exactly like CPython's type-based attribute lookup
+            // (`None` when the class body has no docstring).
+            if attr == "__doc__" {
+                return getattr_named(class, "__doc__");
+            }
             // A scalar subclass instance inherits the wrapped builtin's
             // attribute surface (`class S(str): pass; S('a').upper`); a
             // container subclass instance inherits the native container's
@@ -11219,9 +11249,7 @@ fn set_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_set_hashable(item) {
                 return err;
             }
-            let found =
-                value::as_set(obj).is_some_and(|items| container::set_contains(items, item));
-            value::bool_value(found)
+            value::bool_value(container::set_contains_value(obj, item))
         }
         "__len__" => {
             if let Some(err) = check_arity("set", method, args.len(), 0, 0) {
@@ -11248,11 +11276,11 @@ fn set_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_set_hashable(item) {
                 return err;
             }
-            let position = value::as_set(obj).and_then(|items| container::set_find(items, item));
+            let position = container::set_find_value(obj, item);
             match position {
                 Some(index) => {
-                    if let Some(mut items) = value::set_items_mut(obj) {
-                        items.remove(index);
+                    if let Some(mut data) = value::set_data_mut(obj) {
+                        data.remove(index);
                     }
                     NONE
                 }
@@ -11362,11 +11390,11 @@ fn set_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             let result = if method == "issuperset" {
                 other_items
                     .iter()
-                    .all(|item| container::set_contains(receiver, *item))
+                    .all(|item| container::set_contains_value(obj, *item))
             } else {
                 receiver
                     .iter()
-                    .all(|item| container::set_contains(other_items, *item))
+                    .all(|item| container::set_contains_value(other, *item))
             };
             value::bool_value(result)
         }
@@ -15771,7 +15799,7 @@ mod tests {
         value::function_set_full_entry(call_fn, metaclass_call_slots as *const () as usize);
         let metaclass = value::class_new(
             "Meta".to_string(),
-            NONE,
+            value::native_type_class(),
             vec![("__call__".to_string(), call_fn)],
         );
         let class = value::class_new_multi(

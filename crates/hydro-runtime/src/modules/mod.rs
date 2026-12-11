@@ -1226,6 +1226,11 @@ const SYS_PATH_CACHE: &str = "sys.path";
 /// `sys.path_importer_cache`: a real dict, cached for stable identity.
 const SYS_PATH_IMPORTER_CACHE: &str = "sys.path_importer_cache";
 
+/// User-module generation already merged into the cached `sys.modules` dict.
+///
+/// Starts at `u64::MAX` so the first read always performs the scan.
+static LAST_USER_MODULE_SYNC: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// `sys.modules`: native modules from [`stdlib::MODULES`] plus every compiled
 /// user module discovered in the globals store, in deterministic order.
 ///
@@ -1263,8 +1268,24 @@ fn sys_modules() -> i64 {
 /// is registered it stays for the rest of the run (like CPython's
 /// `sys.modules`); only [`globals::reset`] clears the registry.
 fn sync_user_modules(modules: i64) {
+    // The globals store is scanned for user modules, which is O(globals) and
+    // therefore far too expensive to repeat on every name resolution (a tight
+    // loop resolving `sorted`/`list` would otherwise rescan the whole store on
+    // every iteration). Skip the scan while no user module global was stored.
+    let version = globals::user_module_version();
+    if LAST_USER_MODULE_SYNC.load(Ordering::Acquire) == version {
+        return;
+    }
+    let mut known: HashSet<String> = value::as_dict(modules)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(key, _)| value::as_str(*key).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     for name in globals::module_names() {
-        if registry_contains(modules, &name) {
+        if !known.insert(name.clone()) {
             continue;
         }
         let key = value::str_alloc(name.clone());
@@ -1273,6 +1294,7 @@ fn sync_user_modules(modules: i64) {
         container::dict_set(modules, key, module);
         crate::heap::release_roots(roots);
     }
+    LAST_USER_MODULE_SYNC.store(version, Ordering::Release);
 }
 
 /// Whether the registry dict already maps `name`, without rebuilding it.

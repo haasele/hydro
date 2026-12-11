@@ -551,7 +551,12 @@ fn reduce_range(iter_fn: i64, bounds: &value::RangeBounds, index: u128) -> i64 {
     let stop = &current + remaining * &step;
     let range = value::range_new_bounds(value::RangeBounds::new(current, stop, step));
     let roots = crate::heap::root_values(&[range]);
-    let result = reduce_pair(iter_fn, vec![range], None);
+    let arg_tuple = value::tuple_new(vec![range]);
+    let args_roots = crate::heap::root_values(&[arg_tuple]);
+    // CPython's `range_iterator.__reduce__` is `(iter, (rebased_range,), None)`:
+    // the rebound range carries the position, so the index slot is `None`.
+    let result = value::tuple_new(vec![iter_fn, arg_tuple, value::NONE]);
+    crate::heap::release_roots(args_roots);
     crate::heap::release_roots(roots);
     result
 }
@@ -713,13 +718,12 @@ pub(crate) fn length_hint(iter: i64) -> Option<usize> {
         items.len()
     } else if let Some(pairs) = value::as_namespace(target) {
         pairs.len()
-    } else if let Some(bounds) = value::range_bounds(target) {
+    } else {
+        let bounds = value::range_bounds(target)?;
         // Forward range iterators report the remaining count exactly; it may
         // exceed `i64::MAX` for `range(i64::MIN, i64::MAX)` and is unbounded
         // for a big range.
         usize::try_from(value::range_walk_len(&bounds)).unwrap_or(usize::MAX)
-    } else {
-        return None;
     };
     let index = usize::try_from(state.index).unwrap_or(usize::MAX);
     Some(len.saturating_sub(index))

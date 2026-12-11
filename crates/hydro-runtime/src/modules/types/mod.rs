@@ -3211,7 +3211,7 @@ extern "C" fn simple_namespace_replace(argv: *const i64) -> i64 {
         })
         .unwrap_or_default();
     if let Some(pairs) = value::as_dict(changes) {
-        for (key, item) in pairs.to_vec() {
+        for (key, item) in pairs.iter().copied() {
             let Some(name) = value::as_str(key) else {
                 return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
             };

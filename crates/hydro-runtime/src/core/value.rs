@@ -32,7 +32,7 @@ use num_traits::{FromPrimitive, ToPrimitive};
 
 use hydro_ir::{MethodKind, ParamKind};
 
-use crate::container::DictData;
+use crate::container::{DictData, SetData};
 use crate::exc::ExcData;
 
 /// Mask selecting the representation bits of a tagged value.
@@ -3853,7 +3853,7 @@ pub(crate) enum ObjData {
     /// Immutable sequence of tagged elements.
     Tuple(Vec<i64>),
     /// Insertion-ordered unique elements (Python equality, all hashable).
-    Set(Vec<i64>),
+    Set(SetData),
     /// Lazy integer range whose bounds all fit `i64`; holds no Hydro values.
     Range {
         start: i64,
@@ -4249,7 +4249,7 @@ pub(crate) enum ObjDataRef<'a> {
     Dict(&'a DictData),
     Iter(&'a Box<IterState>),
     Tuple(&'a Vec<i64>),
-    Set(&'a Vec<i64>),
+    Set(&'a SetData),
     /// Borrowed range payload; [`RangeData`] exposes the exact bounds through
     /// the module accessors instead of inline `i64` fields so a big range
     /// cannot be read as its placeholder bounds.
@@ -4315,7 +4315,7 @@ pub(crate) enum ObjDataMut<'a> {
     Dict(&'a mut DictData),
     Iter(&'a mut Box<IterState>),
     Tuple(&'a mut Vec<i64>),
-    Set(&'a mut Vec<i64>),
+    Set(&'a mut SetData),
     Range(&'a mut RangeData),
     Function(&'a mut FunctionObj),
     Lock(&'a mut LockState),
@@ -4388,7 +4388,7 @@ impl HydroObj {
                 KIND_DICT => ObjDataRef::Dict(&*(payload as *const DictData)),
                 KIND_ITER => ObjDataRef::Iter(&*(payload as *const Box<IterState>)),
                 KIND_TUPLE => ObjDataRef::Tuple(&*(payload as *const Vec<i64>)),
-                KIND_SET => ObjDataRef::Set(&*(payload as *const Vec<i64>)),
+                KIND_SET => ObjDataRef::Set(&*(payload as *const SetData)),
                 KIND_RANGE => ObjDataRef::Range {
                     data: &*(payload as *const RangeData),
                 },
@@ -4483,7 +4483,7 @@ impl HydroObj {
                 KIND_DICT => ObjDataMut::Dict(&mut *(payload as *mut DictData)),
                 KIND_ITER => ObjDataMut::Iter(&mut *(payload as *mut Box<IterState>)),
                 KIND_TUPLE => ObjDataMut::Tuple(&mut *(payload as *mut Vec<i64>)),
-                KIND_SET => ObjDataMut::Set(&mut *(payload as *mut Vec<i64>)),
+                KIND_SET => ObjDataMut::Set(&mut *(payload as *mut SetData)),
                 KIND_RANGE => ObjDataMut::Range(&mut *(payload as *mut RangeData)),
                 KIND_FUNCTION => ObjDataMut::Function(&mut *(payload as *mut FunctionObj)),
                 KIND_LOCK => ObjDataMut::Lock(&mut *(payload as *mut LockState)),
@@ -4568,7 +4568,7 @@ macro_rules! for_each_payload_type {
         $m!(KIND_DICT, Dict, DictData);
         $m!(KIND_ITER, Iter, Box<IterState>);
         $m!(KIND_TUPLE, Tuple, Vec<i64>);
-        $m!(KIND_SET, Set, Vec<i64>);
+        $m!(KIND_SET, Set, SetData);
         $m!(KIND_RANGE, Range, RangeData);
         $m!(KIND_FUNCTION, Function, FunctionObj);
         $m!(KIND_LOCK, Lock, LockState);
@@ -4705,7 +4705,7 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
         KIND_DICT, Dict, DictData,
         KIND_ITER, Iter, Box<IterState>,
         KIND_TUPLE, Tuple, Vec<i64>,
-        KIND_SET, Set, Vec<i64>,
+        KIND_SET, Set, SetData,
         KIND_FUNCTION, Function, FunctionObj,
         KIND_LOCK, Lock, LockState,
         KIND_THREAD, Thread, ThreadState,
@@ -6566,7 +6566,23 @@ pub(crate) fn as_set(v: i64) -> Option<&'static [i64]> {
         return container_payload_of(v, KIND_SET).and_then(as_set);
     }
     match obj.data_ref() {
-        ObjDataRef::Set(items) => Some(items.as_slice()),
+        ObjDataRef::Set(data) => Some(data.items()),
+        _ => None,
+    }
+}
+
+/// The indexed payload of a set (or of a `set`/`frozenset` subclass instance).
+pub(crate) fn set_data(v: i64) -> Option<&'static SetData> {
+    if !is_heap(v) {
+        return None;
+    }
+    // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind != KIND_SET {
+        return container_payload_of(v, KIND_SET).and_then(set_data);
+    }
+    match obj.data_ref() {
+        ObjDataRef::Set(data) => Some(data),
         _ => None,
     }
 }
@@ -7195,7 +7211,30 @@ pub(crate) fn set_items_mut(v: i64) -> Option<ContainerGuard<Vec<i64>>> {
     // SAFETY: see `list_items_mut`.
     let obj: &'static mut HydroObj = unsafe { &mut *((v & !TAG_MASK) as *mut HydroObj) };
     match obj.data_mut() {
-        ObjDataMut::Set(items) => Some(ContainerGuard::new(items, graph)),
+        ObjDataMut::Set(data) => {
+            // The caller may mutate the raw vector arbitrarily; drop the index
+            // so a later lookup cannot trust it.
+            data.invalidate();
+            Some(ContainerGuard::new(&mut data.items, graph))
+        }
+        _ => None,
+    }
+}
+
+/// Returns exclusive access to a set's indexed payload. Unlike
+/// [`set_items_mut`], this keeps the hash index current for insertions made
+/// through [`SetData`].
+pub(crate) fn set_data_mut(v: i64) -> Option<ContainerGuard<SetData>> {
+    if is_frozen_set(v) {
+        crate::exc::raise_with_message(crate::exc::TYPE_ERROR, "'frozenset' object is immutable");
+        return None;
+    }
+    let v = container_payload_of(v, KIND_SET).unwrap_or(v);
+    let graph = lock_container(v, KIND_SET)?;
+    // SAFETY: see `list_items_mut`.
+    let obj: &'static mut HydroObj = unsafe { &mut *((v & !TAG_MASK) as *mut HydroObj) };
+    match obj.data_mut() {
+        ObjDataMut::Set(data) => Some(ContainerGuard::new(data, graph)),
         _ => None,
     }
 }
@@ -9450,7 +9489,7 @@ fn allocate_class(
     has_dict: bool,
     definition_order: Vec<String>,
 ) -> i64 {
-    let class = alloc(
+    alloc(
         KIND_CLASS,
         ObjData::Class(ClassState {
             name,
@@ -9466,8 +9505,7 @@ fn allocate_class(
             slots,
             has_dict,
         }),
-    );
-    class
+    )
 }
 
 /// ABI body of `hydro_class_new_multi`.
@@ -9758,7 +9796,7 @@ pub(crate) fn tuple_new(items: Vec<i64>) -> i64 {
 
 pub(crate) fn set_new(items: Vec<i64>) -> i64 {
     let roots = crate::gc::heap::root_values(&items);
-    let result = alloc(KIND_SET, ObjData::Set(items));
+    let result = alloc(KIND_SET, ObjData::Set(SetData::new(items)));
     crate::gc::heap::release_roots(roots);
     result
 }

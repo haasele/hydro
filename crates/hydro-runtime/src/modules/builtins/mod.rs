@@ -287,10 +287,20 @@ pub(crate) fn constant(name: &str) -> i64 {
         // Python 3.15's immutable mapping, provided for pydantic 2.14's
         // version-gated import and its handler tables.
         "frozendict" => frozendict_class(),
-        _ => match exception_tag(name) {
-            Some(tag) => exc::exception_class(tag),
-            None => missing_attribute(name),
-        },
+        _ => {
+            // Builtin type spellings (`str`, `int`, ...) denote the same type
+            // as their cached native class. Resolving them here keeps module
+            // attribute lookups and internal callers on one value per type.
+            if let Some(builtin) = hydro_ir::Builtin::from_name(name) {
+                if value::is_builtin_type(&builtin) {
+                    return value::native_class(builtin.name());
+                }
+            }
+            match exception_tag(name) {
+                Some(tag) => exc::exception_class(tag),
+                None => missing_attribute(name),
+            }
+        }
     }
 }
 

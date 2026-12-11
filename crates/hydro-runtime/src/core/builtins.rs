@@ -15022,7 +15022,7 @@ mod tests {
         let call_roots = crate::heap::root_values(&[metaclass_call]);
         let metaclass = value::class_new(
             "_TypedDictMeta".to_string(),
-            NONE,
+            value::native_type_class(),
             vec![("__call__".to_string(), metaclass_call)],
         );
         let typed_dict = value::class_new("TypedDict".to_string(), NONE, Vec::new());
@@ -15067,8 +15067,8 @@ mod tests {
         assert_eq!(value::to_string(result), "metaclass __call__ ran");
     }
 
-    fn int_method_class(name: &str, methods: &[(&str, extern "C" fn(*const i64) -> i64)]) -> i64 {
-        let entries = methods
+    fn method_entries(methods: &[(&str, extern "C" fn(*const i64) -> i64)]) -> Vec<(String, i64)> {
+        methods
             .iter()
             .map(|(method, probe)| {
                 (
@@ -15076,8 +15076,20 @@ mod tests {
                     value::function_new(*probe as *const () as usize, 1, method.to_string()),
                 )
             })
-            .collect();
-        value::class_new(name.to_string(), NONE, entries)
+            .collect()
+    }
+
+    fn int_method_class(name: &str, methods: &[(&str, extern "C" fn(*const i64) -> i64)]) -> i64 {
+        value::class_new(name.to_string(), NONE, method_entries(methods))
+    }
+
+    /// A metaclass fixture: a `type` subclass carrying the given methods.
+    fn type_method_class(name: &str, methods: &[(&str, extern "C" fn(*const i64) -> i64)]) -> i64 {
+        value::class_new(
+            name.to_string(),
+            value::native_type_class(),
+            method_entries(methods),
+        )
     }
 
     #[test]
@@ -15128,7 +15140,7 @@ mod tests {
         exc::clear();
 
         // A class object converts through its metaclass's `__int__`.
-        let meta = int_method_class("Meta", &[("__int__", int_probe_seven)]);
+        let meta = type_method_class("Meta", &[("__int__", int_probe_seven)]);
         let class = value::class_new_multi(
             "MetaInstance".to_string(),
             Vec::new(),

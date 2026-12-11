@@ -2,7 +2,7 @@
 
 use super::super::prelude::*;
 
-pub(crate) static OS_FUNCTIONS: [FunctionSpec; 90] = [
+pub(crate) static OS_FUNCTIONS: [FunctionSpec; 91] = [
         f("getpid", 0, 0, Type::Int),
         f("getppid", 0, 0, Type::Int),
         f("cpu_count", 0, 0, Type::Int),
@@ -74,6 +74,9 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 90] = [
         // runtime rejects anything except `None` (there is no descriptor-
         // relative lookup).
         kw("lstat", 1, 2, Type::Any, &["path", "dir_fd"]),
+        // `os.statvfs(path)`: filesystem statistics as an
+        // `os.statvfs_result`-shaped namespace.
+        f("statvfs", 1, 1, Type::Any),
         f("sysconf", 1, 1, Type::Int),
         f("getloadavg", 0, 0, Type::Tuple),
         // `os.uname()`: the POSIX identity as a `uname_result`-shaped value

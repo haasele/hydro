@@ -158,9 +158,8 @@ pub(crate) fn frozenset_from(iterable: i64) -> i64 {
 
 /// Inserts `item` into `set` unless Python equality says it is present.
 pub(crate) fn insert_set_item(set: i64, item: i64) {
-    if let Some(mut items) = value::set_items_mut(set) {
-        if set_find(&items, item).is_none() {
-            items.push(item);
+    if let Some(mut data) = value::set_data_mut(set) {
+        if data.insert(item) {
             crate::heap::write_barrier_edge(set, item);
         }
     }
@@ -174,6 +173,16 @@ pub(crate) fn set_find(items: &[i64], target: i64) -> Option<usize> {
 /// Membership under Python equality.
 pub(crate) fn set_contains(items: &[i64], target: i64) -> bool {
     set_find(items, target).is_some()
+}
+
+/// First position of `target` in the indexed payload of `set`.
+pub(crate) fn set_find_value(set: i64, target: i64) -> Option<usize> {
+    value::set_data(set).and_then(|data| data.find(target))
+}
+
+/// Membership of `target` in the indexed payload of `set`.
+pub(crate) fn set_contains_value(set: i64, target: i64) -> bool {
+    value::set_data(set).is_some_and(|data| data.contains(target))
 }
 
 /// Length of a value that can be unpacked without consuming an iterator.
@@ -478,6 +487,123 @@ impl DictData {
                 .push(position as u32);
         }
     }
+}
+
+/// Insertion-ordered unique elements with a hash index over them, so
+/// construction and membership do not degrade to quadratic deep equality.
+///
+/// The index is rebuilt lazily after a mutation path that hands out the raw
+/// `Vec` (see [`SetData::invalidate`]); programs that only insert through the
+/// set API keep it current.
+pub(crate) struct SetData {
+    pub(crate) items: Vec<i64>,
+    index: Option<HashMap<u64, Vec<u32>>>,
+}
+
+impl SetData {
+    /// Builds a set from `items`, keeping the first occurrence of each element
+    /// under Python equality.
+    pub(crate) fn new(items: Vec<i64>) -> SetData {
+        let mut data = SetData {
+            items: Vec::with_capacity(items.len()),
+            index: Some(HashMap::with_capacity(items.len())),
+        };
+        for item in items {
+            data.insert(item);
+        }
+        data
+    }
+
+    pub(crate) fn items(&self) -> &[i64] {
+        &self.items
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Position of the element equal to `target` under Python equality.
+    pub(crate) fn find(&self, target: i64) -> Option<usize> {
+        let Some(index) = &self.index else {
+            return self.items.iter().position(|&item| equals(item, target));
+        };
+        let bucket = index.get(&set_element_hash(target))?;
+        bucket.iter().copied().find_map(|position| {
+            let position = position as usize;
+            equals(self.items[position], target).then_some(position)
+        })
+    }
+
+    pub(crate) fn contains(&self, target: i64) -> bool {
+        self.find(target).is_some()
+    }
+
+    /// Appends `item` unless an equal element is already present.
+    pub(crate) fn insert(&mut self, item: i64) -> bool {
+        if self.contains(item) {
+            return false;
+        }
+        let position = self.items.len() as u32;
+        self.items.push(item);
+        if let Some(index) = &mut self.index {
+            index
+                .entry(set_element_hash(item))
+                .or_default()
+                .push(position);
+        }
+        true
+    }
+
+    /// Removes the element at `position`, rebuilding the index because the
+    /// removal shifts every later position.
+    pub(crate) fn remove(&mut self, position: usize) -> i64 {
+        let item = self.items.remove(position);
+        self.reindex();
+        item
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+        if let Some(index) = &mut self.index {
+            index.clear();
+        }
+    }
+
+    /// Drops the index; the next [`SetData::find`] falls back to linear search
+    /// (and further inserts keep the index absent).
+    pub(crate) fn invalidate(&mut self) {
+        self.index = None;
+    }
+
+    fn reindex(&mut self) {
+        let Some(index) = &mut self.index else {
+            return;
+        };
+        index.clear();
+        index.reserve(self.items.len());
+        for (position, &item) in self.items.iter().enumerate() {
+            index
+                .entry(set_element_hash(item))
+                .or_default()
+                .push(position as u32);
+        }
+    }
+}
+
+/// Bucket hash for a set element, using the value `hash()` exposes.
+///
+/// [`key_hash`] is the runtime's internal dict-key hash, but a user
+/// `__hash__` can legitimately return the public `hash(other)` of another
+/// object (`__hash__ = lambda self: hash('halibut')`). Bucketing through the
+/// public hash keeps such a key in the same bucket as the object it compares
+/// equal to, which is what CPython guarantees.
+fn set_element_hash(v: i64) -> u64 {
+    let tagged = crate::builtins::hash(v);
+    value::as_integer(tagged).map_or(0, |hash| hash as u64)
 }
 
 /// Read side of a `(key, value)` table: the hashed [`DictData`] and the plain
@@ -1069,12 +1195,29 @@ pub(crate) fn is_set_like(v: i64) -> bool {
 pub(crate) fn set_operation(op: SetOp, a: i64, b: i64) -> Option<i64> {
     let left = set_like_elements(a)?;
     let right = set_like_elements(b)?;
+    // The payload views below are borrowed across the result allocation and the
+    // loop, and inserting elements runs user `__hash__` slots, so keep both
+    // operands rooted for the whole operation.
+    let operand_roots = crate::heap::root_values(&[a, b]);
+    // A set operand carries a hash index; use it instead of scanning the
+    // element vector for every membership test (set algebra over large sets is
+    // otherwise quadratic).
+    let left_data = value::set_data(a);
+    let right_data = value::set_data(b);
+    let in_left = |item: i64| match left_data {
+        Some(data) => data.contains(item),
+        None => set_contains(&left, item),
+    };
+    let in_right = |item: i64| match right_data {
+        Some(data) => data.contains(item),
+        None => set_contains(&right, item),
+    };
     let frozen = value::is_frozen_set(a) && value::is_frozen_set(b);
     let result = value::set_new(Vec::new());
     match op {
         SetOp::And => {
             for &item in &left {
-                if set_contains(&right, item) {
+                if in_right(item) {
                     insert_set_item(result, item);
                 }
             }
@@ -1086,24 +1229,25 @@ pub(crate) fn set_operation(op: SetOp, a: i64, b: i64) -> Option<i64> {
         }
         SetOp::Sub => {
             for &item in &left {
-                if !set_contains(&right, item) {
+                if !in_right(item) {
                     insert_set_item(result, item);
                 }
             }
         }
         SetOp::Xor => {
             for &item in &left {
-                if !set_contains(&right, item) {
+                if !in_right(item) {
                     insert_set_item(result, item);
                 }
             }
             for &item in &right {
-                if !set_contains(&left, item) {
+                if !in_left(item) {
                     insert_set_item(result, item);
                 }
             }
         }
     }
+    crate::heap::release_roots(operand_roots);
     Some(if frozen {
         value::frozenset_from_set(result)
     } else {
@@ -4397,29 +4541,27 @@ mod tests {
     #[test]
     fn big_range_subscript_and_slices_are_exact() {
         exc::init();
-        let start = num_bigint::BigInt::from(1) << 100usize;
-        let stop = &start + num_bigint::BigInt::from(10);
-        let range = crate::builtins::range_new(
-            value::bigint_new(start.clone()),
-            value::bigint_new(stop.clone()),
-            int(1),
-        );
+        // A huge-length range starting at 0: the indices below are positions
+        // beyond `i64`, and each selected member equals its position.
+        let base = num_bigint::BigInt::from(1) << 100usize;
+        let stop = &base + num_bigint::BigInt::from(10);
+        let range = crate::builtins::range_new(int(0), value::bigint_new(stop.clone()), int(1));
         assert!(!exc::pending());
 
         // A big index selects the exact member.
         let member = subscript(
             range,
-            value::bigint_new(&start + num_bigint::BigInt::from(3)),
+            value::bigint_new(&base + num_bigint::BigInt::from(3)),
         );
         assert_eq!(
             value::as_bigint(member),
-            Some(&(&start + num_bigint::BigInt::from(3)))
+            Some(&(&base + num_bigint::BigInt::from(3)))
         );
         // Negative indices resolve against the exact length.
         let last = subscript(range, int(-1));
         assert_eq!(
             value::as_bigint(last),
-            Some(&(&start + num_bigint::BigInt::from(9)))
+            Some(&(&base + num_bigint::BigInt::from(9)))
         );
         // The end of the range is exclusive, like CPython.
         exc::init();
@@ -4428,12 +4570,12 @@ mod tests {
         exc::clear();
 
         // A slice re-bases onto the same progression with exact bounds.
-        let two = value::bigint_new(&start + num_bigint::BigInt::from(2));
-        let four = value::bigint_new(&start + num_bigint::BigInt::from(4));
+        let two = value::bigint_new(&base + num_bigint::BigInt::from(2));
+        let four = value::bigint_new(&base + num_bigint::BigInt::from(4));
         let sliced = slice(range, two, four, NONE);
         let bounds = value::range_bounds(sliced).expect("range payload");
-        assert_eq!(bounds.start(), &start + num_bigint::BigInt::from(2));
-        assert_eq!(bounds.stop(), &start + num_bigint::BigInt::from(4));
+        assert_eq!(bounds.start(), &base + num_bigint::BigInt::from(2));
+        assert_eq!(bounds.stop(), &base + num_bigint::BigInt::from(4));
         assert_eq!(bounds.step(), num_bigint::BigInt::from(1));
         assert!(!exc::pending());
     }

@@ -50,6 +50,16 @@ pub(crate) static MULTIPROCESSING_CONSTANTS: [ConstantSpec; 4] = [
         c("AuthenticationError", Type::Any),
 ];
 
+/// `_multiprocessing` additions: the extension exports the native `SemLock`
+/// type, which `multiprocessing.synchronize` imports and subclasses.
+pub(crate) static _MULTIPROCESSING_CONSTANTS: [ConstantSpec; 5] = [
+        c("ProcessError", Type::Any),
+        c("BufferTooShort", Type::Any),
+        c("TimeoutError", Type::Any),
+        c("AuthenticationError", Type::Any),
+        c("SemLock", Type::Any),
+];
+
 pub static MULTIPROCESSING: ModuleSpec = ModuleSpec {
     name: "multiprocessing",
     functions: &MULTIPROCESSING_FUNCTIONS,

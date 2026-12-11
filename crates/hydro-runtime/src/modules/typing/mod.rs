@@ -806,7 +806,9 @@ fn placeholder_class(name: &str) -> i64 {
         }
     }
     let class = value::class_new(name.to_string(), NONE, Vec::new());
-    let roots = heap::root_values(&[class]);
+    let module = value::str_alloc("typing".to_string());
+    let roots = heap::root_values(&[class, module]);
+    value::class_set_attr(class, "__module__".to_string(), module);
     crate::core::globals::registry_set(&key, class);
     crate::core::globals::registry_set(&generation_key, generation);
     heap::release_roots(roots);
@@ -1867,7 +1869,7 @@ extern "C" fn typed_dict_factory_entry(argv: *const i64) -> i64 {
     }
     let factory = constant("TypedDict");
     let module = crate::exc::frame_module_at(0)
-        .map(|module| value::str_alloc(module))
+        .map(value::str_alloc)
         .unwrap_or_else(|| value::str_alloc("typing".to_string()));
     let annotations = value::str_alloc("__annotations__".to_string());
     let module_key = value::str_alloc("__module__".to_string());
@@ -2063,25 +2065,25 @@ fn typed_dict_create(name: i64, bases: i64, namespace: i64, total: i64) -> i64 {
             continue;
         }
         for key in typed_dict_own_keys(base, "__required_keys__") {
-            if !required.iter().any(|existing| *existing == key) {
+            if !required.contains(&key) {
                 required.push(key);
             }
             optional.retain(|existing| *existing != key);
         }
         for key in typed_dict_own_keys(base, "__optional_keys__") {
-            if !optional.iter().any(|existing| *existing == key) {
+            if !optional.contains(&key) {
                 optional.push(key);
             }
             required.retain(|existing| *existing != key);
         }
         for key in typed_dict_own_keys(base, "__readonly_keys__") {
-            if !readonly.iter().any(|existing| *existing == key) {
+            if !readonly.contains(&key) {
                 readonly.push(key);
             }
             mutable.retain(|existing| *existing != key);
         }
         for key in typed_dict_own_keys(base, "__mutable_keys__") {
-            if !mutable.iter().any(|existing| *existing == key) {
+            if !mutable.contains(&key) {
                 mutable.push(key);
             }
             readonly.retain(|existing| *existing != key);
@@ -2092,23 +2094,23 @@ fn typed_dict_create(name: i64, bases: i64, namespace: i64, total: i64) -> i64 {
         let (qualifier, is_readonly) = typed_dict_qualifiers(*annotation);
         let is_required = qualifier.unwrap_or(total_is_true);
         if is_required {
-            if !required.iter().any(|existing| *existing == *key) {
+            if !required.contains(key) {
                 required.push(*key);
             }
             optional.retain(|existing| *existing != *key);
         } else {
-            if !optional.iter().any(|existing| *existing == *key) {
+            if !optional.contains(key) {
                 optional.push(*key);
             }
             required.retain(|existing| *existing != *key);
         }
         if is_readonly {
-            if !readonly.iter().any(|existing| *existing == *key) {
+            if !readonly.contains(key) {
                 readonly.push(*key);
             }
             mutable.retain(|existing| *existing != *key);
         } else {
-            if !mutable.iter().any(|existing| *existing == *key) {
+            if !mutable.contains(key) {
                 mutable.push(*key);
             }
             readonly.retain(|existing| *existing != *key);
@@ -2201,10 +2203,16 @@ pub(crate) fn is_typeddict_class(tp: i64) -> bool {
     if value::as_class(tp).is_none() {
         return false;
     }
-    if is_typed_dict_metaclass(value::class_metaclass(tp)) {
-        return true;
+    // Construction must dispatch to the dict factory only for real TypedDicts.
+    // The metaclass name alone is not enough: a regular class constructed under
+    // `_TypedDictMeta` still calls the metaclass `__call__`.
+    if value::class_display_name(tp) == Some("TypedDict") {
+        return false;
     }
-    is_typeddict(tp)
+    class_chain_contains(tp, "TypedDict")
+        || class_chain_contains(tp, "_TypedDict")
+        || value::class_lookup(tp, "__required_keys__").is_some()
+        || value::class_lookup(tp, "__optional_keys__").is_some()
 }
 
 fn is_typeddict(tp: i64) -> bool {

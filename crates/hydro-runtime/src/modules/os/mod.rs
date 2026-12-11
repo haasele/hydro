@@ -891,6 +891,56 @@ fn os_lstat(args: &[i64]) -> i64 {
     os_stat(&[path, NONE, FALSE])
 }
 
+/// `os.statvfs(path)`: filesystem statistics as an `os.statvfs_result` value.
+#[cfg(unix)]
+fn os_statvfs(args: &[i64]) -> i64 {
+    let Some(path_value) = args.first().copied() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "statvfs() missing required argument 'path' (pos 1)",
+        );
+    };
+    let Some(path) = value::as_path_like(path_value) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "statvfs() argument must be a path string, not {}",
+                value::type_name(path_value)
+            ),
+        );
+    };
+    let Ok(cpath) = std::ffi::CString::new(path) else {
+        return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
+    };
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `statvfs` fills the provided struct for a valid NUL-terminated
+    // path.
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut stats) } != 0 {
+        return os_error_from_io("statvfs", std::io::Error::last_os_error(), Some(path));
+    }
+    value::namespace_new(vec![
+        ("f_bsize".to_string(), stat_int(i128::from(stats.f_bsize))),
+        ("f_frsize".to_string(), stat_int(i128::from(stats.f_frsize))),
+        ("f_blocks".to_string(), stat_int(i128::from(stats.f_blocks))),
+        ("f_bfree".to_string(), stat_int(i128::from(stats.f_bfree))),
+        ("f_bavail".to_string(), stat_int(i128::from(stats.f_bavail))),
+        ("f_files".to_string(), stat_int(i128::from(stats.f_files))),
+        ("f_ffree".to_string(), stat_int(i128::from(stats.f_ffree))),
+        ("f_favail".to_string(), stat_int(i128::from(stats.f_favail))),
+        ("f_flag".to_string(), stat_int(i128::from(stats.f_flag))),
+        ("f_namemax".to_string(), stat_int(i128::from(stats.f_namemax))),
+    ])
+}
+
+/// `os.statvfs` elsewhere: no portable filesystem-statistics call.
+#[cfg(not(unix))]
+fn os_statvfs(_args: &[i64]) -> i64 {
+    exc::raise_with_message(
+        RUNTIME_ERROR,
+        "os.statvfs is not supported on this platform",
+    )
+}
+
 /// Sequence-field labels plus the named extras of one CPython struct
 /// sequence (`os.stat_result`, `os.struct_rusage`, `sys.int_info`).
 /// Encodes a metadata integer, promoting past the tagged-integer range.
@@ -3848,6 +3898,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "fspath" => os_fspath(args[0]),
         "stat" => os_stat(args),
         "lstat" => os_lstat(args),
+        "statvfs" => os_statvfs(args),
         "sysconf" => os_sysconf(args),
         "getloadavg" => os_getloadavg(),
         "uname" => os_uname(),

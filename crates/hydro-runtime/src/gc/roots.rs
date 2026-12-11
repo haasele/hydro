@@ -200,6 +200,17 @@ pub fn switch_back(previous: *mut SavedRoots) {
     ACTIVE_ROOTS.with(|slot| slot.set(previous));
 }
 
+/// Returns the invoking thread's own root set.
+///
+/// While a fiber runs, [`switch_to`] selects the fiber's set and the caller's
+/// set is inactive. When the resumer was the thread's main context, its set is
+/// this thread-local `ROOTS` and there is no saved pointer to it, so the
+/// collector reaches it through this accessor instead. The address is stable
+/// for the lifetime of the thread.
+pub(crate) fn thread_roots_ptr() -> *mut SavedRoots {
+    ROOTS.with(|cell| cell.as_ptr())
+}
+
 /// Source of the per-thread registry keys.
 ///
 /// A thread token is unique for the lifetime of the OS thread and independent

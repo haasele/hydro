@@ -1885,6 +1885,9 @@ fn test_case_run(args: &[i64]) -> i64 {
         .and_then(value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| "runTest".to_string());
+    if std::env::var_os("HYDRO_UNITTEST_TRACE").is_some() {
+        eprintln!("RUN {}::{}", class_name(class), name);
+    }
     // CPython resolves the test method with `getattr` after `startTest`, and a
     // missing method propagates (only `stopTest`/`stopTestRun` run).
     let method = method_function(class, &name);
