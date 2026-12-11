@@ -5553,7 +5553,7 @@ fn context_cert_chain(ctx: i64) -> Vec<Vec<u8>> {
 fn build_client_config(ctx: i64) -> Result<Arc<ClientConfig>, i64> {
     let verify_mode = context_verify_mode(ctx);
     let default_roots = context_bool(ctx, "_default_roots", false);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|error| ssl_error(&error.to_string()))?;
