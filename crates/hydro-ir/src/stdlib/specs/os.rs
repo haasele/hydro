@@ -333,7 +333,7 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 114] = [
         ),
 ];
 
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 61] = [
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 60] = [
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
@@ -398,7 +398,6 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 61] = [
         // support sets CPython derives from `os.supports_*`.
         c("stat_result", Type::Any),
         // `os.DirEntry`: the scandir entry type.
-        c("DirEntry", Type::Any),
         // `os.times()` returns the five-field `times_result` struct sequence.
         c("times_result", Type::Any),
         c("statvfs_result", Type::Any),

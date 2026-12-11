@@ -1145,7 +1145,6 @@ module os
   const O_ACCMODE ty=Int
   const O_LARGEFILE ty=Int
   const stat_result ty=Any
-  const DirEntry ty=Any
   const times_result ty=Any
   const statvfs_result ty=Any
   const pathconf_names ty=Any
@@ -5269,7 +5268,6 @@ module posix
   const O_ACCMODE ty=Int
   const O_LARGEFILE ty=Int
   const stat_result ty=Any
-  const DirEntry ty=Any
   const times_result ty=Any
   const statvfs_result ty=Any
   const pathconf_names ty=Any

@@ -7298,9 +7298,7 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         // are plain strings (`pathlib.Path` included), so the class carries no
         // members and exists for attribute/import compatibility.
         "PathLike" => value::class_new("PathLike".to_string(), NONE, Vec::new()),
-        // The `scandir()` result types, so `os.DirEntry` (importer and
-        // `type(entry)`) names one class object.
-        "DirEntry" => os_dir_entry_class(),
+        // The `scandir()` result types (`os.DirEntry` is handled above).
         "ScandirIterator" => os_scandir_class(),
         "devnull" => {
             let devnull = if cfg!(windows) { "nul" } else { "/dev/null" };

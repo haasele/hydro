@@ -109,7 +109,8 @@ fn decompress_object_tracks_tail_and_eof() {
     assert_eq!(data(first), b"abcd".to_vec());
     let tail = value::instance_attr(obj, "unconsumed_tail").expect("tail attribute");
     assert!(!data(tail).is_empty());
-    let rest = call("_zlib_decompress", &[obj, bytes(b"")]);
+    // CPython: the caller passes `unconsumed_tail` back as the next input.
+    let rest = call("_zlib_decompress", &[obj, tail]);
     assert_eq!(data(rest), b"ef".to_vec());
     assert_eq!(value::instance_attr(obj, "eof"), Some(value::TRUE));
 
