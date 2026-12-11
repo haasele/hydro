@@ -3687,6 +3687,11 @@ module codecs
   fn open min=1 max=5 ret=Any params=["filename", "mode", "encoding", "errors", "buffering"] dynamic_keywords=false
   fn surrogateescape_errors min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn readbuffer_encode min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
+  fn latin_1_encode min=1 max=2 ret=Tuple params=[] dynamic_keywords=false
+  fn latin_1_decode min=1 max=2 ret=Tuple params=[] dynamic_keywords=false
+  fn ascii_encode min=1 max=2 ret=Tuple params=[] dynamic_keywords=false
+  fn ascii_decode min=1 max=2 ret=Tuple params=[] dynamic_keywords=false
+  fn escape_encode min=1 max=2 ret=Tuple params=[] dynamic_keywords=false
   fn utf_7_encode min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
   fn utf_7_decode min=1 max=2 ret=Tuple params=[] dynamic_keywords=false
   fn utf_8_encode min=1 max=1 ret=Bytes params=[] dynamic_keywords=false
@@ -4391,6 +4396,7 @@ module unicodedata
   fn east_asian_width min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn bidirectional min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn decomposition min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn mirrored min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn normalize min=2 max=2 ret=Str params=[] dynamic_keywords=false
   fn is_normalized min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn name min=1 max=2 ret=Str params=[] dynamic_keywords=false
@@ -6627,7 +6633,7 @@ module _zstd
   fn get_frame_info min=1 max=1 ret=Tuple params=[] dynamic_keywords=false
   fn train_dict min=3 max=3 ret=Bytes params=[] dynamic_keywords=false
   fn finalize_dict min=5 max=5 ret=Bytes params=[] dynamic_keywords=false
-  fn get_param_bounds min=2 max=2 ret=Tuple params=[] dynamic_keywords=false
+  fn get_param_bounds min=2 max=2 ret=Tuple params=["parameter", "is_compress"] dynamic_keywords=false
   fn set_parameter_types min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _zstd_compressor_init min=1 max=4 ret=Any params=[] dynamic_keywords=false
   fn _zstd_compress min=2 max=3 ret=Bytes params=[] dynamic_keywords=false
