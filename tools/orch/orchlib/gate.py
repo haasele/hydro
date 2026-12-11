@@ -170,7 +170,7 @@ def stage_commands(stage: str, task: Task, repo_root: Path) -> list[list[str]]:
             ["cargo", "clippy", *scope_args(task), "--all-targets", "--", "-D", "warnings"]
         ]
     if stage == "nextest":
-        return [["cargo", "nextest", "run", *scope_args(task)]]
+        return [["cargo", "nextest", "run", "--no-fail-fast", *scope_args(task)]]
     if stage == "build":
         return [["cargo", "build", "--release", "-p", "hydro-runtime"]]
     if stage == "tea":

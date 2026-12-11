@@ -74,7 +74,7 @@ class StageCommandTests(unittest.TestCase):
         )
         self.assertEqual(
             stage_commands("nextest", make_task(), root),
-            [["cargo", "nextest", "run", "--workspace"]],
+            [["cargo", "nextest", "run", "--no-fail-fast", "--workspace"]],
         )
 
     def test_crate_scope(self):
@@ -86,7 +86,7 @@ class StageCommandTests(unittest.TestCase):
         )
         self.assertEqual(
             stage_commands("nextest", task, Path("/tmp")),
-            [["cargo", "nextest", "run", "-p", "a", "-p", "b"]],
+            [["cargo", "nextest", "run", "--no-fail-fast", "-p", "a", "-p", "b"]],
         )
 
     def test_build_stage_only_builds_the_runtime(self):
