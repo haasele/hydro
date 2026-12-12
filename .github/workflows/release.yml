@@ -102,6 +102,14 @@ jobs:
           echo "publish=true" >> "$GITHUB_OUTPUT"
           echo "new_tag=true" >> "$GITHUB_OUTPUT"
 
+      - name: Install native development libraries
+        if: steps.version.outputs.publish == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libbz2-dev liblzma-dev libgdbm-dev libgdbm-compat-dev \
+            libexpat1-dev libsqlite3-dev zlib1g-dev libzstd-dev libssl-dev
+
       - name: Install Rust (stable)
         if: steps.version.outputs.publish == 'true'
         uses: dtolnay/rust-toolchain@stable
