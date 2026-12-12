@@ -20,7 +20,7 @@ from xml.sax.saxutils import escape
 ROOT = Path(__file__).resolve().parent.parent
 # Newest official-suite triage (relevant tests only; excludes tests that are
 # unsupported by design or fail under CPython itself).
-CPYTHON_REPORT = ROOT / "tests/orch/triage-postclusters.json"
+CPYTHON_REPORT = ROOT / "tests/orch/triage-round2.json"
 STDLIB_REPORT = ROOT / "benchmarks/compat/latest.json"
 OUTPUT = ROOT / "docs/progress.svg"
 
