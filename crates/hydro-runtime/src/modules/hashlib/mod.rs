@@ -2320,9 +2320,9 @@ fn hmac_digest_call(args: &[i64], keywords: &mut Vec<(String, i64)>) -> i64 {
         Ok(None) => return type_error("hmac_digest() missing required argument 'msg' (pos 2)"),
         Err(err) => return err,
     };
-    let digestmod = match take(args, keywords, 2, "digestmod") {
+    let digestmod = match take(args, keywords, 2, "digest") {
         Ok(Some(digestmod)) => digestmod,
-        Ok(None) => return type_error("Missing required parameter 'digestmod'."),
+        Ok(None) => return type_error("Missing required parameter 'digest'."),
         Err(err) => return err,
     };
     if let Some(err) = extra_keyword(keywords, "hmac_digest") {

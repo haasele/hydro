@@ -983,6 +983,9 @@ module csv
   const Dialect ty=Any
   const Sniffer ty=Any
   const Error ty=Any
+  const excel ty=Any
+  const excel_tab ty=Any
+  const unix_dialect ty=Any
 module os
   fn getpid min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn getppid min=0 max=0 ret=Int params=[] dynamic_keywords=false
@@ -2075,6 +2078,7 @@ module re
 module socket
   fn socket min=0 max=3 ret=Any params=[] dynamic_keywords=true
   fn getdefaulttimeout min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn has_dualstack_ipv6 min=0 max=0 ret=Bool params=[] dynamic_keywords=false
   fn setdefaulttimeout min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn create_connection min=1 max=3 ret=Any params=["address", "timeout", "source_address"] dynamic_keywords=true
   fn create_server min=1 max=1 ret=Any params=[] dynamic_keywords=true
@@ -2199,6 +2203,7 @@ module socket
 module _socket
   fn socket min=0 max=3 ret=Any params=[] dynamic_keywords=true
   fn getdefaulttimeout min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn has_dualstack_ipv6 min=0 max=0 ret=Bool params=[] dynamic_keywords=false
   fn setdefaulttimeout min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn create_connection min=1 max=3 ret=Any params=["address", "timeout", "source_address"] dynamic_keywords=true
   fn create_server min=1 max=1 ret=Any params=[] dynamic_keywords=true
@@ -2439,6 +2444,7 @@ module ssl
   const _TLSContentType ty=Any
   const _TLSMessageType ty=Any
   const _TLSAlertType ty=Any
+  const _PROTOCOL_NAMES ty=Any
   const _SSLContext ty=Any
   const _SSLSocket ty=Any
   const Certificate ty=Any
@@ -2510,6 +2516,7 @@ module _ssl
   const _TLSContentType ty=Any
   const _TLSMessageType ty=Any
   const _TLSAlertType ty=Any
+  const _PROTOCOL_NAMES ty=Any
   const _SSLContext ty=Any
   const _SSLSocket ty=Any
   const Certificate ty=Any
@@ -2919,6 +2926,19 @@ module shutil
   fn copymode min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn copystat min=2 max=3 ret=None params=["src", "dst", "follow_symlinks"] dynamic_keywords=false
   fn make_archive min=2 max=9 ret=Str params=["base_name", "format", "root_dir", "base_dir", "verbose", "dry_run", "owner", "group", "logger"] dynamic_keywords=false
+  fn register_archive_format min=2 max=4 ret=None params=["name", "function", "extra_args", "description"] dynamic_keywords=false
+  fn unregister_archive_format min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn get_archive_formats min=0 max=0 ret=List params=[] dynamic_keywords=false
+  fn unpack_archive min=1 max=3 ret=None params=["filename", "extract_dir", "format"] dynamic_keywords=false
+  fn register_unpack_format min=2 max=5 ret=None params=["name", "extensions", "function", "extra_args", "description"] dynamic_keywords=false
+  fn unregister_unpack_format min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn get_unpack_formats min=0 max=0 ret=List params=[] dynamic_keywords=false
+  const Error ty=Any
+  const SameFileError ty=Any
+  const RegistryError ty=Any
+  const ReadError ty=Any
+  const ExecError ty=Any
+  const _GiveupOnFastCopy ty=Any
 module textwrap
   fn dedent min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _textwrap_split min=2 max=2 ret=List params=[] dynamic_keywords=false
@@ -4714,9 +4734,9 @@ module gzip
   fn open min=1 max=6 ret=Any params=["filename", "mode", "compresslevel", "encoding", "errors", "newline"] dynamic_keywords=false
   fn compress min=1 max=3 ret=Bytes params=["data", "compresslevel", "mtime"] dynamic_keywords=false
   fn decompress min=1 max=1 ret=Bytes params=[] dynamic_keywords=false
-  fn GzipFile min=0 max=5 ret=Any params=["filename", "mode", "compresslevel", "fileobj", "mtime"] dynamic_keywords=false
   fn _read_gzip_header min=1 max=1 ret=Tuple params=[] dynamic_keywords=false
   fn _read_exact min=2 max=2 ret=Bytes params=[] dynamic_keywords=false
+  fn GzipFile.__init__ min=1 max=6 ret=None params=["self", "filename", "mode", "compresslevel", "fileobj", "mtime"] dynamic_keywords=false
   fn GzipFile.read min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
   fn GzipFile.read1 min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
   fn GzipFile.readline min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
@@ -4738,6 +4758,7 @@ module gzip
   fn GzipFile.__exit__ min=1 max=4 ret=Any params=[] dynamic_keywords=false
   fn GzipFile.__repr__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   const BadGzipFile ty=Any
+  const GzipFile ty=Any
   const FTEXT ty=Int
   const FHCRC ty=Int
   const FEXTRA ty=Int
@@ -5856,6 +5877,9 @@ module _csv
   const Dialect ty=Any
   const Sniffer ty=Any
   const Error ty=Any
+  const excel ty=Any
+  const excel_tab ty=Any
+  const unix_dialect ty=Any
 module _pickle
   fn dumps min=1 max=2 ret=Str params=["obj", "protocol"] dynamic_keywords=false
   fn dump min=2 max=5 ret=None params=["obj", "file", "protocol", "fix_imports", "buffer_callback"] dynamic_keywords=false
@@ -6371,7 +6395,7 @@ module hashlib
   fn pbkdf2_hmac min=4 max=5 ret=Bytes params=["hash_name", "password", "salt", "iterations", "dklen"] dynamic_keywords=false
   fn compare_digest min=2 max=2 ret=Bool params=["a", "b"] dynamic_keywords=false
   fn hmac_new min=1 max=3 ret=Any params=["key", "msg", "digestmod"] dynamic_keywords=false
-  fn hmac_digest min=3 max=3 ret=Bytes params=["key", "msg", "digestmod"] dynamic_keywords=false
+  fn hmac_digest min=3 max=3 ret=Bytes params=["key", "msg", "digest"] dynamic_keywords=false
   fn file_digest min=2 max=2 ret=Any params=["fileobj", "digest"] dynamic_keywords=false
   fn get_fips_mode min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn _is_fips_mode min=0 max=0 ret=Bool params=[] dynamic_keywords=false
@@ -6388,7 +6412,7 @@ module hashlib
 module _hashlib
   fn new min=1 max=2 ret=Any params=["name", "data"] dynamic_keywords=true
   fn hmac_new min=1 max=3 ret=Any params=["key", "msg", "digestmod"] dynamic_keywords=false
-  fn hmac_digest min=3 max=3 ret=Bytes params=["key", "msg", "digestmod"] dynamic_keywords=false
+  fn hmac_digest min=3 max=3 ret=Bytes params=["key", "msg", "digest"] dynamic_keywords=false
   fn compare_digest min=2 max=2 ret=Bool params=["a", "b"] dynamic_keywords=false
   fn get_fips_mode min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn _is_fips_mode min=0 max=0 ret=Bool params=[] dynamic_keywords=false
@@ -6434,7 +6458,7 @@ module _blake2
   fn blake2s min=0 max=1 ret=Any params=["data"] dynamic_keywords=false
 module _hmac
   fn new min=1 max=3 ret=Any params=["key", "msg", "digestmod"] dynamic_keywords=false
-  fn compute_digest min=3 max=3 ret=Bytes params=[] dynamic_keywords=false
+  fn compute_digest min=3 max=3 ret=Bytes params=["key", "msg", "digest"] dynamic_keywords=false
   const UnknownHashError ty=Any
   const HMAC ty=Any
 module _uuid

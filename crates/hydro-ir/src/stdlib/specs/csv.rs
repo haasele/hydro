@@ -37,7 +37,7 @@ pub(crate) static CSV_FUNCTIONS: [FunctionSpec; 9] = [
         f("field_size_limit", 0, 1, Type::Int),
 ];
 
-pub(crate) static CSV_CONSTANTS: [ConstantSpec; 9] = [
+pub(crate) static CSV_CONSTANTS: [ConstantSpec; 12] = [
         c("QUOTE_MINIMAL", Type::Int),
         c("QUOTE_ALL", Type::Int),
         c("QUOTE_NONNUMERIC", Type::Int),
@@ -50,6 +50,11 @@ pub(crate) static CSV_CONSTANTS: [ConstantSpec; 9] = [
         c("Dialect", Type::Any),
         c("Sniffer", Type::Any),
         c("Error", Type::Any),
+        // The three built-in dialect classes the pure-Python wrapper defines as
+        // subclasses of `Dialect`.
+        c("excel", Type::Any),
+        c("excel_tab", Type::Any),
+        c("unix_dialect", Type::Any),
 ];
 
 pub static CSV: ModuleSpec = ModuleSpec {

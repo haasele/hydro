@@ -50,6 +50,57 @@ pub static SHUTIL: ModuleSpec = ModuleSpec {
                 "logger",
             ],
         ),
+        // The process-global archive-format registry CPython keeps in
+        // `_ARCHIVE_FORMATS`. `register_archive_format` stores the archiver
+        // callable with its `(name, value)` extra keyword arguments and the
+        // description `get_archive_formats` reports; `make_archive` dispatches
+        // to a registered format exactly like to a built-in one.
+        kw(
+            "register_archive_format",
+            2,
+            4,
+            Type::None,
+            &["name", "function", "extra_args", "description"],
+        ),
+        f("unregister_archive_format", 1, 1, Type::None),
+        // A list of `(name, description)` tuples, sorted by name.
+        f("get_archive_formats", 0, 0, Type::List),
+        // CPython's `unpack_archive(filename, extract_dir=None, format=None)`:
+        // the destination defaults to the current directory and the format to
+        // the one whose registered extensions claim the filename.
+        kw(
+            "unpack_archive",
+            1,
+            3,
+            Type::None,
+            &["filename", "extract_dir", "format"],
+        ),
+        // The process-global unpack-format registry CPython keeps in
+        // `_UNPACK_FORMATS`; each entry is
+        // `(extensions, function, extra_args, description)` and an extension
+        // may belong to one format only.
+        kw(
+            "register_unpack_format",
+            2,
+            5,
+            Type::None,
+            &["name", "extensions", "function", "extra_args", "description"],
+        ),
+        f("unregister_unpack_format", 1, 1, Type::None),
+        // A list of `(name, extensions, description)` tuples, sorted by name.
+        f("get_unpack_formats", 0, 0, Type::List),
     ],
-    constants: &[],
+    // The exception classes CPython defines at module level. `Error` is an
+    // `OSError` subclass, `SameFileError` derives from it and `ReadError` is
+    // the base of the archive-decoding failures; `ExecError` is a deprecated
+    // alias resolved through the module's `__getattr__` in 3.14 and
+    // `_GiveupOnFastCopy` is the private signal the copy helpers catch.
+    constants: &[
+        c("Error", Type::Any),
+        c("SameFileError", Type::Any),
+        c("RegistryError", Type::Any),
+        c("ReadError", Type::Any),
+        c("ExecError", Type::Any),
+        c("_GiveupOnFastCopy", Type::Any),
+    ],
 };

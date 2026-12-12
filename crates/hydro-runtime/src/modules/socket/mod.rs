@@ -112,6 +112,40 @@ const SHUT_RDWR: i64 = 2;
 static HAS_IPV6: LazyLock<bool> =
     LazyLock::new(|| UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).is_ok());
 
+/// `socket.has_dualstack_ipv6()`.
+///
+/// CPython opens an `AF_INET6` stream socket and reads `IPV6_V6ONLY`; the
+/// default is dual-stack when the option is `0`. Probing the live kernel
+/// keeps the answer correct when `net.ipv6.bindv6only` is set.
+fn has_dualstack_ipv6() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: `socket`/`getsockopt`/`close` are plain libc calls on a
+        // descriptor this function owns; the option buffer is a `c_int`.
+        let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            return false;
+        }
+        let mut value: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let status = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                &mut value as *mut _ as *mut libc::c_void,
+                &mut length,
+            )
+        };
+        unsafe { libc::close(fd) };
+        status == 0 && value == 0
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// `socket.has_ipv6`: whether the platform's socket layer supports IPv6.
 pub(crate) fn has_ipv6() -> bool {
     *HAS_IPV6
@@ -636,6 +670,90 @@ fn parked<T>(timeout: Option<Duration>, operation: impl FnOnce() -> T) -> T {
         result
     } else {
         operation()
+    }
+}
+
+/// Runs Python signal handlers recorded since the last drain.
+///
+/// Returns `true` when a handler raised, leaving an exception pending. A signal
+/// can be recorded between two writes (or while the thread is parked for the
+/// collector), so every blocking loop drains before issuing the next syscall;
+/// otherwise a blocking call would park with the handler still undelivered.
+fn dispatch_interrupted() -> bool {
+    crate::modules::signal_mod::dispatch_pending();
+    crate::exc::pending()
+}
+
+/// `Err` reported after a handler raised while a syscall was interrupted.
+fn handler_interrupted() -> io::Error {
+    io::Error::from(io::ErrorKind::Interrupted)
+}
+
+/// Writes all of `data`, running Python handlers for interrupts.
+fn write_all_interruptible(
+    stream: &mut TcpStream,
+    data: &[u8],
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    let mut written = 0;
+    while written < data.len() {
+        if dispatch_interrupted() {
+            return Err(handler_interrupted());
+        }
+        let chunk = &data[written..];
+        match parked(timeout, || stream.write(chunk)) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write")),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if dispatch_interrupted() {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Sends at most one bufferful, retrying only when a handler interrupts it.
+fn send_interruptible(
+    stream: &mut TcpStream,
+    data: &[u8],
+    timeout: Option<Duration>,
+) -> io::Result<usize> {
+    loop {
+        if dispatch_interrupted() {
+            return Err(handler_interrupted());
+        }
+        match parked(timeout, || stream.write(data)) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if dispatch_interrupted() {
+                    return Err(error);
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Reads into `buffer`, retrying interrupted calls after running handlers.
+fn read_interruptible(
+    stream: &mut TcpStream,
+    buffer: &mut [u8],
+    timeout: Option<Duration>,
+) -> io::Result<usize> {
+    loop {
+        if dispatch_interrupted() {
+            return Err(handler_interrupted());
+        }
+        match parked(timeout, || stream.read(buffer)) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if dispatch_interrupted() {
+                    return Err(error);
+                }
+            }
+            other => return other,
+        }
     }
 }
 
@@ -2115,6 +2233,9 @@ pub(crate) fn call(module: &str, function: &str, args: &[i64]) -> i64 {
     match function {
         "socket" => construct(args),
         "getdefaulttimeout" => getdefaulttimeout(),
+        // `has_dualstack_ipv6()`: whether an `AF_INET6` stream socket is
+        // dual-stack by default (IPv6 sockets accept IPv4 mappings).
+        "has_dualstack_ipv6" => value::bool_value(has_dualstack_ipv6()),
         "setdefaulttimeout" => setdefaulttimeout(args),
         "create_connection" => create_connection(args),
         "create_server" => create_server(args),
@@ -4589,10 +4710,13 @@ fn send(state: &SocketState, args: &[i64]) -> i64 {
                 return err;
             }
             let result = if flags == 0 {
-                parked(timeout, || stream.write(&data))
+                send_interruptible(&mut stream, &data, timeout)
             } else {
                 send_flags_stream(&stream, &data, flags, timeout)
             };
+            if crate::exc::pending() {
+                return NONE;
+            }
             match result {
                 Ok(written) => encode_int(written as i64),
                 Err(error) => map_net_error(error, timeout),
@@ -4653,10 +4777,13 @@ fn send_all(state: &SocketState, args: &[i64]) -> i64 {
                 return err;
             }
             let result = if flags == 0 {
-                parked(timeout, || stream.write_all(&data))
+                write_all_interruptible(&mut stream, &data, timeout)
             } else {
                 stream_write_all_flags(&stream, &data, flags, timeout)
             };
+            if crate::exc::pending() {
+                return NONE;
+            }
             match result {
                 Ok(()) => NONE,
                 Err(error) => map_net_error(error, timeout),
@@ -4714,12 +4841,18 @@ fn recv(state: &SocketState, args: &[i64]) -> i64 {
             }
             if flags == 0 {
                 let mut buffer = vec![0u8; size];
-                match parked(timeout, || stream.read(&mut buffer)) {
+                match read_interruptible(&mut stream, &mut buffer, timeout) {
                     Ok(read) => {
                         buffer.truncate(read);
                         value::bytes_new(buffer)
                     }
-                    Err(error) => map_net_error(error, timeout),
+                    Err(error) => {
+                        if crate::exc::pending() {
+                            NONE
+                        } else {
+                            map_net_error(error, timeout)
+                        }
+                    }
                 }
             } else {
                 match recv_flags_stream(&stream, size, flags, timeout) {

@@ -1168,6 +1168,25 @@ pub(crate) fn zipimporter_class() -> i64 {
 /// `issubclass()` checks true across both spellings.
 pub(crate) fn abc_constant(name: &str) -> i64 {
     match name {
+        "__all__" => {
+            let names: Vec<i64> = [
+                "Loader",
+                "MetaPathFinder",
+                "PathEntryFinder",
+                "Finder",
+                "ResourceLoader",
+                "InspectLoader",
+                "ExecutionLoader",
+                "FileLoader",
+                "SourceLoader",
+                "ResourceReader",
+                "TraversableResources",
+            ]
+            .into_iter()
+            .map(|name| value::str_alloc(name.to_string()))
+            .collect();
+            value::list_new(names)
+        }
         "Loader" => loader_class(),
         "MetaPathFinder" => meta_path_finder_class(),
         "PathEntryFinder" => path_entry_finder_class(),
