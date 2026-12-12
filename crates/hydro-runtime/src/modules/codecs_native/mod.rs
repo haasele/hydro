@@ -632,8 +632,22 @@ fn call_error_handler(errors: &str, error: i64) -> Result<(Replacement, i64), i6
     } else {
         return Err(type_error("error handler replacement must be str or bytes"));
     };
-    let Some(position) = value::as_integer(items[1]) else {
-        return Err(type_error("error handler position must be an int"));
+    let position = match value::as_integer(items[1]) {
+        Some(position) => position,
+        None => {
+            // An integer too large for a native position is out of bounds,
+            // not a type error: CPython reports `IndexError` for it.
+            if value::as_bigint(items[1]).is_some() {
+                return Err(exc::raise_with_message(
+                    INDEX_ERROR,
+                    &format!(
+                        "position {} from error handler out of bounds",
+                        value::repr(items[1])
+                    ),
+                ));
+            }
+            return Err(type_error("error handler position must be an int"));
+        }
     };
     Ok((replacement, position))
 }

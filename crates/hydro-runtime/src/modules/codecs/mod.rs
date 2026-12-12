@@ -46,8 +46,8 @@ use super::ModuleDef;
 use crate::builtins as core_builtins;
 use crate::core::globals;
 use crate::exc::{
-    self, LOOKUP_ERROR, RUNTIME_ERROR, TYPE_ERROR, UNICODE_DECODE_ERROR, UNICODE_ENCODE_ERROR,
-    UNICODE_ERROR, VALUE_ERROR,
+    self, INDEX_ERROR, LOOKUP_ERROR, RUNTIME_ERROR, TYPE_ERROR, UNICODE_DECODE_ERROR,
+    UNICODE_ENCODE_ERROR, UNICODE_ERROR, VALUE_ERROR,
 };
 use crate::heap;
 use crate::ops;
@@ -402,6 +402,13 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "lookup" => lookup(args),
         "getdecoder" => codec_member(args, "decode"),
         "getencoder" => codec_member(args, "encode"),
+        // `_codecs.getreader(encoding)`/`getwriter(encoding)` return the
+        // registry entry's `streamreader`/`streamwriter` class. The vendored
+        // `encodings.*` search functions provide them for the multibyte
+        // codecs; a codec without a stream class reports `None`, exactly like
+        // CPython's accessors.
+        "getreader" => codec_member(args, "streamreader"),
+        "getwriter" => codec_member(args, "streamwriter"),
         // CPython's `Lib/codecs.py`: the incremental getters read the
         // `incrementalencoder`/`incrementaldecoder` member of the registry
         // entry and raise `LookupError(encoding)` when the codec provides
@@ -1074,10 +1081,10 @@ fn charmap_encode_entry(args: &[i64]) -> i64 {
                                 }
                             }
                         }
-                        if position <= start as i64 || position > codes.len() as i64 {
+                        if position < 0 || position > codes.len() as i64 {
                             return exc::raise_with_message(
-                                VALUE_ERROR,
-                                &format!("error handler returned invalid position {position}"),
+                                INDEX_ERROR,
+                                &format!("position {position} from error handler out of bounds"),
                             );
                         }
                         index = position as usize;
@@ -1190,10 +1197,10 @@ fn charmap_decode_entry(args: &[i64]) -> i64 {
                             Ok(valid) => valid,
                             Err(error) => return error,
                         };
-                        if position <= start as i64 || position > data.len() as i64 {
+                        if position < 0 || position > data.len() as i64 {
                             return exc::raise_with_message(
-                                VALUE_ERROR,
-                                &format!("error handler returned invalid position {position}"),
+                                INDEX_ERROR,
+                                &format!("position {position} from error handler out of bounds"),
                             );
                         }
                         out.extend(value::str_codes(replacement));
@@ -1387,10 +1394,10 @@ fn encode_utf8(text: &str, mode: &ErrorMode) -> Result<Vec<u8>, i64> {
                         }
                     }
                 }
-                if position <= start as i64 || position > codes.len() as i64 {
+                if position < 0 || position > codes.len() as i64 {
                     return Err(exc::raise_with_message(
-                        VALUE_ERROR,
-                        &format!("error handler returned invalid position {position}"),
+                        INDEX_ERROR,
+                        &format!("position {position} from error handler out of bounds"),
                     ));
                 }
                 index = position as usize;
@@ -1566,10 +1573,10 @@ fn decode_error(
                 return Err(result);
             }
             let (replacement, position) = error_handler_result(result)?;
-            if position <= start as i64 || position > data.len() as i64 {
+            if position < 0 || position > data.len() as i64 {
                 return Err(exc::raise_with_message(
-                    VALUE_ERROR,
-                    &format!("error handler returned invalid position {position}"),
+                    INDEX_ERROR,
+                    &format!("position {position} from error handler out of bounds"),
                 ));
             }
             out.extend(value::str_codes(replacement));
@@ -1775,10 +1782,10 @@ fn encode_utf16(
                     return Err(result);
                 }
                 let (replacement, position) = encode_handler_result(result)?;
-                if position <= start as i64 || position > codes.len() as i64 {
+                if position < 0 || position > codes.len() as i64 {
                     return Err(exc::raise_with_message(
-                        VALUE_ERROR,
-                        &format!("error handler returned invalid position {position}"),
+                        INDEX_ERROR,
+                        &format!("position {position} from error handler out of bounds"),
                     ));
                 }
                 match replacement {
@@ -1910,10 +1917,10 @@ fn encode_utf32(
                     return Err(result);
                 }
                 let (replacement, position) = encode_handler_result(result)?;
-                if position <= start as i64 || position > codes.len() as i64 {
+                if position < 0 || position > codes.len() as i64 {
                     return Err(exc::raise_with_message(
-                        VALUE_ERROR,
-                        &format!("error handler returned invalid position {position}"),
+                        INDEX_ERROR,
+                        &format!("position {position} from error handler out of bounds"),
                     ));
                 }
                 match replacement {
@@ -2694,10 +2701,10 @@ fn iconv_encode(charset: &str, codec: Codec, text: &str, mode: &ErrorMode) -> Re
                     return Err(result);
                 }
                 let (replacement, position) = encode_handler_result(result)?;
-                if position <= start as i64 || position > codes.len() as i64 {
+                if position < 0 || position > codes.len() as i64 {
                     return Err(exc::raise_with_message(
-                        VALUE_ERROR,
-                        &format!("error handler returned invalid position {position}"),
+                        INDEX_ERROR,
+                        &format!("position {position} from error handler out of bounds"),
                     ));
                 }
                 match replacement {
@@ -2863,10 +2870,10 @@ fn encode_single_byte(text: &str, codec: Codec, mode: &ErrorMode) -> Result<Vec<
                     return Err(result);
                 }
                 let (replacement, position) = encode_handler_result(result)?;
-                if position <= start as i64 || position > codes.len() as i64 {
+                if position < 0 || position > codes.len() as i64 {
                     return Err(exc::raise_with_message(
-                        VALUE_ERROR,
-                        &format!("error handler returned invalid position {position}"),
+                        INDEX_ERROR,
+                        &format!("position {position} from error handler out of bounds"),
                     ));
                 }
                 match replacement {
@@ -2994,6 +3001,26 @@ fn escaped_code(code: u32) -> String {
     }
 }
 
+/// The `new_position` element of an error-handler result.
+///
+/// A value that is an integer but too large for a native position is out of
+/// bounds (`IndexError`, like CPython), while a non-integer is a `TypeError`.
+fn handler_position(value: i64) -> Result<i64, i64> {
+    if let Some(position) = value::as_integer(value) {
+        return Ok(position);
+    }
+    if value::as_bigint(value).is_some() {
+        return Err(exc::raise_with_message(
+            INDEX_ERROR,
+            &format!(
+                "position {} from error handler out of bounds",
+                value::repr(value)
+            ),
+        ));
+    }
+    Err(type_error("error handler position must be an int"))
+}
+
 /// Validates a handler result: a `(replacement: str, new_position: int)`
 /// tuple.
 fn error_handler_result(result: i64) -> Result<(&'static str, i64), i64> {
@@ -3010,9 +3037,7 @@ fn error_handler_result(result: i64) -> Result<(&'static str, i64), i64> {
     let Some(replacement) = value::as_str(items[0]) else {
         return Err(type_error("error handler replacement must be a str"));
     };
-    let Some(position) = value::as_integer(items[1]) else {
-        return Err(type_error("error handler position must be an int"));
-    };
+    let position = handler_position(items[1])?;
     Ok((replacement, position))
 }
 
@@ -3050,9 +3075,7 @@ fn encode_handler_result(result: i64) -> Result<(EncodeReplacement, i64), i64> {
             "error handler replacement must be a str or bytes",
         ));
     };
-    let Some(position) = value::as_integer(items[1]) else {
-        return Err(type_error("error handler position must be an int"));
-    };
+    let position = handler_position(items[1])?;
     Ok((replacement, position))
 }
 
