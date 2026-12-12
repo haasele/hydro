@@ -3771,7 +3771,15 @@ module importlib.metadata
 module importlib.resources
   fn files min=1 max=1 ret=Any params=["package"] dynamic_keywords=false
   fn as_file min=1 max=1 ret=Any params=["path"] dynamic_keywords=false
+  fn path min=1 max=18446744073709551615 ret=Any params=["anchor"] dynamic_keywords=true
+  fn read_text min=1 max=18446744073709551615 ret=Str params=["anchor"] dynamic_keywords=true
+  fn read_binary min=1 max=18446744073709551615 ret=Bytes params=["anchor"] dynamic_keywords=true
+  fn open_text min=1 max=18446744073709551615 ret=Any params=["anchor"] dynamic_keywords=true
+  fn open_binary min=1 max=18446744073709551615 ret=Any params=["anchor"] dynamic_keywords=true
+  fn is_resource min=1 max=18446744073709551615 ret=Bool params=["anchor"] dynamic_keywords=true
   fn _traversable_init min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn _traversable_enter min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn _traversable_exit min=4 max=4 ret=None params=[] dynamic_keywords=false
   fn _traversable_joinpath min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
   fn _traversable_read_text min=1 max=3 ret=Str params=[] dynamic_keywords=false
   fn _traversable_read_bytes min=1 max=1 ret=Bytes params=[] dynamic_keywords=false

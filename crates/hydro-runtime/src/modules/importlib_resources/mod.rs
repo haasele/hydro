@@ -45,6 +45,12 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
         "files" => files(args),
         "as_file" => as_file(args),
+        "path" => legacy_path(args),
+        "read_text" => legacy_read_text(args),
+        "read_binary" => legacy_read_binary(args),
+        "open_text" => legacy_open_text(args),
+        "open_binary" => legacy_open_binary(args),
+        "is_resource" => legacy_is_resource(args),
         TRAVERSABLE_INIT => traversable_init(args),
         TRAVERSABLE_ENTER => traversable_enter(args),
         TRAVERSABLE_EXIT => NONE,
@@ -239,6 +245,200 @@ fn as_file(args: &[i64]) -> i64 {
         );
     };
     traversable(PathBuf::from(path.to_string()))
+}
+
+/// Resolves the deprecated `(anchor, *path_names)` resource form.
+fn legacy_target(args: &[i64]) -> Result<PathBuf, i64> {
+    let anchor = args.first().copied().unwrap_or(NONE);
+    let name = if let Some(text) = value::as_str(anchor) {
+        text.to_string()
+    } else if let Some(module) = value::as_module(anchor) {
+        module.name().to_string()
+    } else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "resource access argument must be a module or str, not '{}'",
+                value::type_name(anchor)
+            ),
+        ));
+    };
+    if name.is_empty() {
+        return Err(exc::raise_with_message(VALUE_ERROR, "Empty module name"));
+    }
+    let Some(location) = util::package_location(&name) else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("'{name}' is not a package with a filesystem location"),
+        ));
+    };
+    let mut path = location;
+    for argument in &args[1..] {
+        let Some(part) = value::as_path_like(*argument) else {
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "resource path argument must be str or os.PathLike, not '{}'",
+                    value::type_name(*argument)
+                ),
+            ));
+        };
+        path = PathBuf::from(value::join_paths(&path.to_string_lossy(), part));
+    }
+    Ok(path)
+}
+
+/// `path(anchor, *path_names)`: a context manager yielding the resource path.
+fn legacy_path(args: &[i64]) -> i64 {
+    match legacy_target(args) {
+        Ok(path) => traversable(path),
+        Err(raised) => raised,
+    }
+}
+
+fn legacy_read_text(args: &[i64]) -> i64 {
+    match legacy_target(args) {
+        Ok(path) => read_resource_text(&path, None, None),
+        Err(raised) => raised,
+    }
+}
+
+fn legacy_read_binary(args: &[i64]) -> i64 {
+    match legacy_target(args) {
+        Ok(path) => match std::fs::read(&path) {
+            Ok(bytes) => value::bytes_new(bytes),
+            Err(error) => read_error(&path, &error),
+        },
+        Err(raised) => raised,
+    }
+}
+
+fn legacy_open_text(args: &[i64]) -> i64 {
+    match legacy_target(args) {
+        Ok(path) => {
+            let text = read_resource_text(&path, None, None);
+            if exc::pending() {
+                return text;
+            }
+            let Some(text) = value::as_str(text) else {
+                return text;
+            };
+            value::file_new_read(path.to_string_lossy().into_owned(), text.to_string())
+        }
+        Err(raised) => raised,
+    }
+}
+
+fn legacy_open_binary(args: &[i64]) -> i64 {
+    match legacy_target(args) {
+        Ok(path) => match std::fs::read(&path) {
+            Ok(bytes) => value::file_new_read_bytes(path.to_string_lossy().into_owned(), bytes),
+            Err(error) => read_error(&path, &error),
+        },
+        Err(raised) => raised,
+    }
+}
+
+fn legacy_is_resource(args: &[i64]) -> i64 {
+    match legacy_target(args) {
+        Ok(path) => value::bool_value(path.is_file()),
+        Err(raised) => raised,
+    }
+}
+
+/// Reads a resource as text with the deprecated helpers' `encoding`/`errors`
+/// keywords.
+fn read_resource_text(path: &Path, encoding: Option<i64>, errors: Option<i64>) -> i64 {
+    let ascii = match check_encoding(encoding) {
+        Ok(ascii) => ascii,
+        Err(raised) => return raised,
+    };
+    let errors = match errors {
+        Some(value) if value != NONE => match value::as_str(value) {
+            Some(text) => text.to_string(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "read_text() argument 'errors' must be str, not '{}'",
+                        value::type_name(value)
+                    ),
+                )
+            }
+        },
+        _ => "strict".to_string(),
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => return read_error(path, &error),
+    };
+    if ascii && bytes.iter().any(|byte| *byte >= 0x80) {
+        return exc::raise_with_message(
+            UNICODE_DECODE_ERROR,
+            &format!("'ascii' codec can't decode byte in '{}'", path.to_string_lossy()),
+        );
+    }
+    match errors.as_str() {
+        "strict" => match String::from_utf8(bytes) {
+            Ok(text) => value::str_alloc(text),
+            Err(error) => exc::raise_with_message(
+                UNICODE_DECODE_ERROR,
+                &format!(
+                    "'utf-8' codec can't decode byte 0x{:02x} in '{}'",
+                    error.as_bytes().first().copied().unwrap_or(0),
+                    path.to_string_lossy()
+                ),
+            ),
+        },
+        "replace" => value::str_alloc(String::from_utf8_lossy(&bytes).into_owned()),
+        "ignore" => value::str_alloc(
+            String::from_utf8_lossy(&bytes)
+                .chars()
+                .filter(|ch| *ch != '\u{FFFD}')
+                .collect(),
+        ),
+        other => exc::raise_with_message(LOOKUP_ERROR, &format!("unknown error handler name '{other}'")),
+    }
+}
+
+/// Keyword-aware dispatch for the deprecated resource helpers. The generic
+/// binder consumes `anchor`; `encoding`/`errors` reach this arm.
+pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if function != "read_text" && function != "open_text" {
+        if let Some((name, _)) = keywords.first() {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("{function}() got an unexpected keyword argument '{name}'"),
+            );
+        }
+        return call(function, args);
+    }
+    let mut encoding = None;
+    let mut errors = None;
+    for (name, value) in keywords {
+        match name.as_str() {
+            "encoding" => encoding = Some(*value),
+            "errors" => errors = Some(*value),
+            other => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("{function}() got an unexpected keyword argument '{other}'"),
+                )
+            }
+        }
+    }
+    let path = match legacy_target(args) {
+        Ok(path) => path,
+        Err(raised) => return raised,
+    };
+    let text = read_resource_text(&path, encoding, errors);
+    if function == "read_text" || exc::pending() {
+        return text;
+    }
+    let Some(text) = value::as_str(text) else {
+        return text;
+    };
+    value::file_new_read(path.to_string_lossy().into_owned(), text.to_string())
 }
 
 fn traversable_enter(args: &[i64]) -> i64 {
@@ -445,6 +645,7 @@ fn open(args: &[i64]) -> i64 {
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
+    call_kw: Some(call_kw),
     constant: Some(|name| Some(constant(name))),
     ..ModuleDef::EMPTY
 };

@@ -14,7 +14,18 @@ pub static IMPORTLIB_RESOURCES: ModuleSpec = ModuleSpec {
         // Hydro's filesystem-backed Traversable the Traversable itself is the
         // context manager (`__enter__` yields its path).
         kw("as_file", 1, 1, Type::Any, &["path"]),
+        // The pre-3.12 module-level helpers, still present in 3.14 as
+        // deprecated shims: `path(anchor, *names)` is a context manager for
+        // the resource path, the `read_*`/`open_*` helpers operate on it.
+        kw_dynamic("path", 1, usize::MAX, Type::Any, &["anchor"]),
+        kw_dynamic("read_text", 1, usize::MAX, Type::Str, &["anchor"]),
+        kw_dynamic("read_binary", 1, usize::MAX, Type::Bytes, &["anchor"]),
+        kw_dynamic("open_text", 1, usize::MAX, Type::Any, &["anchor"]),
+        kw_dynamic("open_binary", 1, usize::MAX, Type::Any, &["anchor"]),
+        kw_dynamic("is_resource", 1, usize::MAX, Type::Bool, &["anchor"]),
         f("_traversable_init", 2, 2, Type::None),
+        f("_traversable_enter", 1, 1, Type::Str),
+        f("_traversable_exit", 4, 4, Type::None),
         f("_traversable_joinpath", 1, usize::MAX, Type::Any),
         f("_traversable_read_text", 1, 3, Type::Str),
         f("_traversable_read_bytes", 1, 1, Type::Bytes),
