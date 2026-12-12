@@ -48,6 +48,7 @@ const VALUE_ERROR: i64 = 0;
 const TYPE_ERROR: i64 = 1;
 const ATTRIBUTE_ERROR: i64 = 9;
 const OS_ERROR: i64 = 10;
+const EXCEPTION: i64 = 12;
 
 /// Compares a pending exception message without requiring a clear state.
 fn assert_error_text(actual: i64, expected: &str) {
@@ -299,7 +300,7 @@ fn dict_writer_header_missing_and_extra_fields() {
 }
 
 #[test]
-fn malformed_quotes_raise_value_error() {
+fn malformed_quotes_raise_csv_error() {
     hydro_runtime_init();
     let temp = TempFile::new("malformed");
     std::fs::write(&temp.path, "\"a,b").expect("write fixture");
@@ -307,7 +308,7 @@ fn malformed_quotes_raise_value_error() {
     let file = open(temp.value(), "r");
     let reader = module("csv", "reader", &[file]);
     assert_eq!(reader, hydro_none());
-    assert_eq!(error_tag(), VALUE_ERROR);
+    assert_eq!(error_tag(), EXCEPTION);
     assert_error_text(error_message(), "unexpected end of data");
     clear_error();
     close(file);

@@ -4910,15 +4910,26 @@ fn attribute_getter_call(names: &[String], argc: usize, argv: *const i64) -> i64
     }
     // SAFETY: exactly one argument was checked above.
     let object = unsafe { *argv };
+    // A dot in a stored name is a nested attribute path
+    // (`attrgetter("__class__.__name__")`), exactly like CPython.
+    let resolve = |object: i64, name: &str| -> i64 {
+        let mut current = object;
+        for part in name.split('.') {
+            current = methods::getattr(current, part.as_ptr(), part.len());
+            if exc::pending() {
+                return NONE;
+            }
+        }
+        current
+    };
     if names.len() == 1 {
-        let name = &names[0];
-        return methods::getattr(object, name.as_ptr(), name.len());
+        return resolve(object, &names[0]);
     }
     // Root the results in a list while later attribute reads allocate, then
     // copy the snapshot into the tuple CPython returns.
     let collected = value::list_new(Vec::new());
     for name in names {
-        let item = methods::getattr(object, name.as_ptr(), name.len());
+        let item = resolve(object, name);
         if exc::pending() {
             return NONE;
         }

@@ -980,6 +980,14 @@ fn bytes_io_class() -> i64 {
                 "__exit__".to_string(),
                 value::native_function_new("io", "BytesIO.__exit__", 4),
             ),
+            (
+                "__iter__".to_string(),
+                value::native_function_new("io", "BytesIO.__iter__", 1),
+            ),
+            (
+                "__next__".to_string(),
+                value::native_function_new("io", "BytesIO.__next__", 1),
+            ),
         ],
     )
 }
@@ -1549,6 +1557,17 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
             match value::instance_attr(instance, IO_DATA) {
                 Some(data) => data,
                 None => value::bytes_new(Vec::new()),
+            }
+        }
+        "__iter__" => io_enter(instance),
+        "__next__" => {
+            let line = bytes_io_method("readline", args);
+            if exc::pending() {
+                return line;
+            }
+            match value::as_bytes(line) {
+                Some([]) => exc::raise_with_message(exc::STOP_ITERATION, ""),
+                _ => line,
             }
         }
         "seek" => {

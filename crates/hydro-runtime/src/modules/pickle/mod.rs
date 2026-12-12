@@ -736,13 +736,6 @@ fn pickle_call(function: &str, args: &[i64]) -> i64 {
                 return raised;
             }
             let file_value = args[1];
-            let Some(file) = value::as_file(file_value) else {
-                let ty = value::type_name_of(file_value);
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!("file must be a writable file object, not {ty}"),
-                );
-            };
             let bytes = match serialize::encode(args[0], false) {
                 Ok(bytes) => bytes,
                 Err(error) => return pickle_error(error, false),
@@ -750,15 +743,43 @@ fn pickle_call(function: &str, args: &[i64]) -> i64 {
             // HYD1 is one hexadecimal string: binary files receive its UTF-8
             // bytes, text files receive the `str` itself.
             let payload = serialize::to_hex(&bytes);
-            let written = if file.binary() {
-                file.write_bytes(payload.as_bytes())
-            } else {
-                file.write(&payload)
-            };
-            match written {
-                Ok(_) => NONE,
-                Err(error) => value::raise_file_error(error),
+            if let Some(file) = value::as_file(file_value) {
+                let written = if file.binary() {
+                    file.write_bytes(payload.as_bytes())
+                } else {
+                    file.write(&payload)
+                };
+                return match written {
+                    Ok(_) => NONE,
+                    Err(error) => value::raise_file_error(error),
+                };
             }
+            // An in-memory stream (`io.BytesIO`/`io.StringIO`) or any other
+            // object with a `write` method is a valid sink, exactly like
+            // CPython's duck-typed `pickle.dump`.
+            if value::instance_attr(file_value, IO_DATA).is_none() && !pickle_writable_sink(file_value)
+            {
+                let ty = value::type_name_of(file_value);
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("file must be a writable file object, not {ty}"),
+                );
+            }
+            let method = crate::methods::getattr(file_value, b"write".as_ptr(), 5);
+            if exc::pending() {
+                return NONE;
+            }
+            let binary = value::as_bytes(crate::modules::io::io_data(file_value)).is_some()
+                || value::instance_attr(file_value, IO_DATA).is_none();
+            let argument = if binary {
+                value::bytes_new(payload.into_bytes())
+            } else {
+                value::str_alloc(payload)
+            };
+            let roots = heap::root_values(&[method, argument]);
+            crate::builtins::call(method, 1, &argument as *const i64);
+            crate::heap::release_roots(roots);
+            NONE
         }
         // `loads(data)`: CPython accepts any bytes-like object. HYD1 payloads
         // are hexadecimal text, so both `str` (the `dumps` result) and its
@@ -1058,7 +1079,7 @@ fn pickle_pickler_init(args: &[i64]) -> i64 {
             "Pickler.__init__() missing required argument 'file' (pos 1)",
         );
     };
-    if value::as_file(file).is_none() {
+    if !pickle_writable_sink(file) {
         let ty = value::type_name(file);
         return exc::raise_with_message(
             TYPE_ERROR,
@@ -1119,6 +1140,21 @@ fn pickle_source_readable(source: i64) -> bool {
     value::as_file(source).is_some()
         || crate::modules::io::tw_file(source).is_some()
         || value::instance_attr(source, IO_DATA).is_some()
+}
+
+/// Whether `target` can receive `pickle.dump` output: a native file, an
+/// in-memory stream, or any object exposing a `write` method (CPython's
+/// duck-typed sink protocol).
+fn pickle_writable_sink(target: i64) -> bool {
+    if value::as_file(target).is_some() || value::instance_attr(target, IO_DATA).is_some() {
+        return true;
+    }
+    crate::methods::getattr(target, b"write".as_ptr(), 5);
+    if exc::pending() {
+        exc::clear();
+        return false;
+    }
+    true
 }
 
 /// Cached `pickle._Unpickler` class: CPython's pure-Python reader.

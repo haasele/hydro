@@ -600,6 +600,14 @@ pub(crate) fn rich_equals(a: i64, b: i64) -> bool {
     !exc::pending() && value::truthy(result)
 }
 
+/// `a < b` through the rich-comparison protocol, used by the ordered queue
+/// implementations. A raised exception stays pending and the result is
+/// `false`.
+pub(crate) fn rich_less(a: i64, b: i64) -> bool {
+    let result = binop(OP_LT, a, b);
+    !exc::pending() && value::truthy(result)
+}
+
 /// `&`, `|`, `^` on integers and booleans.
 ///
 /// Two booleans keep the boolean result type (Python's `bool` is an `int`

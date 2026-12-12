@@ -1287,11 +1287,26 @@ pub(crate) enum QueueError {
 ///
 /// The mutex is held only for short bookkeeping; a waiting operation releases
 /// it inside `Condvar::wait` and parks for the collector beforehand.
+/// Dequeue order of a `queue.Queue` variant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueueKind {
+    /// `queue.Queue`: remove from the front.
+    Fifo,
+    /// `queue.LifoQueue`: remove from the back.
+    Lifo,
+    /// `queue.PriorityQueue`: remove the smallest item.
+    Priority,
+}
+
 pub(crate) struct QueueState {
+    kind: QueueKind,
     maxsize: usize,
     items: Mutex<VecDeque<i64>>,
     not_empty: Condvar,
     not_full: Condvar,
+    /// Items put but not yet marked done (`Queue.task_done`/`Queue.join`).
+    unfinished: Mutex<usize>,
+    all_tasks_done: Condvar,
     /// Tagged value of the owning queue object, installed right after the
     /// allocation. A queue push publishes an insertion barrier for the new
     /// item so a black queue's item is marked without re-tracing the queue.
@@ -1300,11 +1315,18 @@ pub(crate) struct QueueState {
 
 impl QueueState {
     fn new(maxsize: usize) -> QueueState {
+        QueueState::new_kind(QueueKind::Fifo, maxsize)
+    }
+
+    fn new_kind(kind: QueueKind, maxsize: usize) -> QueueState {
         QueueState {
+            kind,
             maxsize,
             items: Mutex::new(VecDeque::new()),
             not_empty: Condvar::new(),
             not_full: Condvar::new(),
+            unfinished: Mutex::new(0),
+            all_tasks_done: Condvar::new(),
             owner: AtomicI64::new(0),
         }
     }
@@ -1385,8 +1407,59 @@ impl QueueState {
         // never slip past a completed trace.
         self.barrier(item);
         drop(items);
+        {
+            let mut unfinished = self
+                .unfinished
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *unfinished += 1;
+        }
         self.not_empty.notify_one();
         Ok(())
+    }
+
+    /// `Queue.task_done()`: mark one enqueued item done. Returns `false` when
+    /// the queue has no outstanding items (CPython raises `ValueError`).
+    pub(crate) fn task_done(&self) -> bool {
+        let mut unfinished = self
+            .unfinished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *unfinished == 0 {
+            return false;
+        }
+        *unfinished -= 1;
+        if *unfinished == 0 {
+            drop(unfinished);
+            self.all_tasks_done.notify_all();
+        }
+        true
+    }
+
+    /// `Queue.join()`: wait until every enqueued item was marked done.
+    pub(crate) fn join(&self) {
+        crate::heap::blocking_enter();
+        {
+            let mut unfinished = self
+                .unfinished
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while *unfinished > 0 {
+                unfinished = self
+                    .all_tasks_done
+                    .wait(unfinished)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        crate::heap::blocking_leave();
+    }
+
+    /// `Queue.unfinished_tasks`: the items put but not yet marked done.
+    pub(crate) fn unfinished_tasks(&self) -> usize {
+        *self
+            .unfinished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Waits for room while parked for the collector. The item mutex is only
@@ -1448,7 +1521,31 @@ impl QueueState {
     /// Removes and returns one item without waiting.
     fn try_get(&self) -> Result<i64, QueueError> {
         let mut items = self.items();
-        let Some(item) = items.pop_front() else {
+        if items.is_empty() {
+            return Err(QueueError::Empty);
+        }
+        let item = match self.kind {
+            QueueKind::Fifo => items.pop_front(),
+            QueueKind::Lifo => items.pop_back(),
+            QueueKind::Priority => {
+                // `heapq` pops the smallest element: find it with the Python
+                // `<` protocol, which also covers tuples and user types.
+                let mut best = 0usize;
+                for index in 1..items.len() {
+                    let candidate = items[index];
+                    let current = items[best];
+                    if !crate::ops::rich_less(candidate, current) {
+                        if crate::exc::pending() {
+                            crate::exc::clear();
+                        }
+                        continue;
+                    }
+                    best = index;
+                }
+                items.remove(best)
+            }
+        };
+        let Some(item) = item else {
             return Err(QueueError::Empty);
         };
         drop(items);
@@ -12700,7 +12797,16 @@ pub(crate) fn event_new() -> i64 {
 /// item. No allocation and no safepoint happen between the two statements, so
 /// the queue is never traced with a missing owner tag.
 pub(crate) fn queue_new(maxsize: usize) -> i64 {
-    let value = alloc(KIND_QUEUE, ObjData::Queue(QueueState::new(maxsize)));
+    queue_new_kind(QueueKind::Fifo, maxsize)
+}
+
+/// Allocates a queue with an explicit dequeue order (`LifoQueue`,
+/// `PriorityQueue`).
+pub(crate) fn queue_new_kind(kind: QueueKind, maxsize: usize) -> i64 {
+    let value = alloc(
+        KIND_QUEUE,
+        ObjData::Queue(QueueState::new_kind(kind, maxsize)),
+    );
     if let Some(queue) = as_queue(value) {
         queue.set_owner(value);
     }
@@ -15556,9 +15662,9 @@ pub(crate) fn to_string(v: i64) -> String {
                 ObjDataRef::Namespace(_) => repr_depth(v),
                 ObjDataRef::DefaultDict(_) => repr_depth(v),
                 ObjDataRef::Pattern(state) => format!("re.compile({})", quote_str(&state.source)),
-                ObjDataRef::Match(state) => {
-                    format!("<re.Match object; pattern={}>", quote_str(&state.pattern))
-                }
+                // `str(match)` falls back to `__repr__`, which reports the
+                // span and the matched text (CPython has no `__str__` here).
+                ObjDataRef::Match(_) => repr_depth(v),
                 ObjDataRef::Socket(state) => state.render(),
                 ObjDataRef::Class(_) => format!("<class '{}'>", class_repr_name(v)),
                 ObjDataRef::Instance(state) => {

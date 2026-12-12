@@ -2156,6 +2156,12 @@ fn random_global_method(method: &str, args: &[i64]) -> i64 {
     dispatch(&GLOBAL_RANDOM, method, args, &[])
 }
 
+/// Whether `name` is a method of the generator object. Attribute lookup on a
+/// `RandomState` binds exactly this surface (see `methods::getattr_named`).
+pub(crate) fn random_has_method(name: &str) -> bool {
+    RANDOM_METHODS.contains(&name)
+}
+
 /// Arity-checked dispatch for a `Random` method on a real generator.
 pub(crate) fn random_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     let Some(rng) = value::as_random(obj) else {

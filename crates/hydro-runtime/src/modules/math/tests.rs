@@ -142,27 +142,30 @@ fn math_domain_and_type_errors() {
     exc::init();
     assert_eq!(call("math", "sqrt", &[int(-1)]), NONE);
     assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
-    assert_eq!(message(), "math domain error");
+    assert_eq!(message(), "expected a nonnegative input, got -1.0");
     exc::init();
     assert_eq!(call("math", "log", &[int(0)]), NONE);
-    assert_eq!(message(), "math domain error");
+    assert_eq!(message(), "expected a positive input");
     exc::init();
     assert_eq!(call("math", "log2", &[int(0)]), NONE);
     assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
-    assert_eq!(message(), "math domain error");
+    assert_eq!(message(), "expected a positive input");
     exc::init();
     assert_eq!(call("math", "log2", &[int(-8)]), NONE);
-    assert_eq!(message(), "math domain error");
+    assert_eq!(message(), "expected a positive input");
     exc::init();
     assert_eq!(call("math", "log2", &[value::float_new(-0.0)]), NONE);
-    assert_eq!(message(), "math domain error");
+    assert_eq!(message(), "expected a positive input");
     exc::init();
     assert_eq!(call("math", "log2", &[string("x")]), NONE);
     assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
     assert_eq!(message(), "must be real number, not str");
     exc::init();
     assert_eq!(call("math", "asin", &[value::float_new(2.0)]), NONE);
-    assert_eq!(message(), "math domain error");
+    assert_eq!(
+        message(),
+        "expected a number in range from -1 up to 1, got 2.0"
+    );
     exc::init();
     assert_eq!(
         call("math", "sin", &[value::float_new(f64::INFINITY)]),

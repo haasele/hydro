@@ -35,6 +35,10 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("OrderedDict.__iter__", 1, 1),
     ),
     (
+        "OrderedDict.__reversed__",
+        native_member("OrderedDict.__reversed__", 1, 1),
+    ),
+    (
         "OrderedDict.__len__",
         native_member("OrderedDict.__len__", 1, 1),
     ),
