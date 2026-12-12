@@ -6712,12 +6712,14 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
         match attr {
             "__defaults__" => {
                 if value::function_set_defaults(obj, new_value) {
+                    crate::modules::testinternalcapi::note_rare_func_modification();
                     return NONE;
                 }
                 return attribute_error(obj, attr);
             }
             "__kwdefaults__" => {
                 if value::function_set_kwdefaults(obj, new_value) {
+                    crate::modules::testinternalcapi::note_rare_func_modification();
                     return NONE;
                 }
                 return attribute_error(obj, attr);
@@ -6754,6 +6756,7 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
                     }
                 }
                 if value::function_set_code(obj, new_value) {
+                    crate::modules::testinternalcapi::note_rare_func_modification();
                     return NONE;
                 }
                 return attribute_error(obj, attr);
