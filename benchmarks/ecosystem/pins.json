@@ -272,16 +272,6 @@
         "wheel_sha256": "a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427"
       },
       {
-        "rank": 14,
-        "name": "pycparser",
-        "version": "3.12",
-        "kind": "pure",
-        "status": null,
-        "dist_info": "pycparser-3.12.dist-info",
-        "dist_info_record_sha256": "82e22bb4a55fcfb3e999c69dcbf31cadd864bfdb818b530dbef6e4d9528bb1f7",
-        "wheel_sha256": "a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e"
-      },
-      {
         "rank": 15,
         "name": "pygments",
         "version": "2.21.0",
@@ -363,16 +353,6 @@
         "wheel_sha256": "bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39"
       },
       {
-        "rank": 23,
-        "name": "annotated-types",
-        "version": "0.8.0",
-        "kind": "pure",
-        "status": null,
-        "dist_info": "annotated_types-0.8.0.dist-info",
-        "dist_info_record_sha256": "8191d3aa1ac93480688819b4db2385606219a3f7a453b85e086646134ded4f96",
-        "wheel_sha256": "f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0"
-      },
-      {
         "rank": 24,
         "name": "pytest",
         "version": "9.2.0",
@@ -391,16 +371,6 @@
         "dist_info": "h11-0.16.0.dist-info",
         "dist_info_record_sha256": "3779e13c17d8e21c769ed9ee8780af123cc3f8656185f5f8d3af258ff5639b3e",
         "wheel_sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86"
-      },
-      {
-        "rank": 26,
-        "name": "iniconfig",
-        "version": "2.3.1",
-        "kind": "pure",
-        "status": null,
-        "dist_info": "iniconfig-2.3.1.dist-info",
-        "dist_info_record_sha256": "0000f3396bc6bfd4ddf9c29d9a1f4c099b1b18479ef23a3a6548278c7cf9f48d",
-        "wheel_sha256": "9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7"
       },
       {
         "rank": 27,
@@ -493,16 +463,6 @@
         "wheel_sha256": "42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193"
       },
       {
-        "rank": 36,
-        "name": "s3transfer",
-        "version": "0.19.3",
-        "kind": "pure",
-        "status": null,
-        "dist_info": "s3transfer-0.19.3.dist-info",
-        "dist_info_record_sha256": "0ff3ca0af3a1d60f278934833d13593ee6eb0f059ef64a3913bb8a5457659cd7",
-        "wheel_sha256": "24eb7535804306355e31c952a90022bf5b2f9d760f9a11062c7493a217c08553"
-      },
-      {
         "rank": 37,
         "name": "opentelemetry-api",
         "version": "1.46.1",
@@ -573,16 +533,6 @@
         "wheel_sha256": "978b4f27e7959078085df9213cc290aa1e3eb03de47dbee9dc3522dbd861827d"
       },
       {
-        "rank": 44,
-        "name": "rpds-py",
-        "version": "2026.9.1",
-        "kind": "native",
-        "status": null,
-        "dist_info": "rpds_py-2026.9.1.dist-info",
-        "dist_info_record_sha256": "a800904334d01eb6c5ab3e3c232809f3b8eab7c8225917da7ac251771e5baf54",
-        "wheel_sha256": "eac2f5dbafd585dfe31f86a23ebf0d3ba480a9d49ebc87947267b5608d4ea0cd"
-      },
-      {
         "rank": 45,
         "name": "jsonschema",
         "version": "4.26.0",
@@ -601,16 +551,6 @@
         "dist_info": "platformdirs-4.14.10.dist-info",
         "dist_info_record_sha256": "198ef37600362a205c603cd60c4d5dccee2d47e930598e7096e0d9aabd04de1d",
         "wheel_sha256": "07e98f10d92bf06a67da3ed7c0ddaf972b44d2325294e42e63bf7ac56eb98207"
-      },
-      {
-        "rank": 47,
-        "name": "referencing",
-        "version": "0.37.0",
-        "kind": "pure",
-        "status": null,
-        "dist_info": "referencing-0.37.0.dist-info",
-        "dist_info_record_sha256": "d7ecf9906a4a4ea4837d16e324e344f9f00b328570cf695a96a8de46b8766982",
-        "wheel_sha256": "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231"
       },
       {
         "rank": 48,
@@ -784,16 +724,6 @@
         "wheel_sha256": "ef03fb4b3685df0ed9dc6a074a090f030345cad2c23c61818da3e08e693a9caa"
       },
       {
-        "rank": 65,
-        "name": "propcache",
-        "version": "0.5.4",
-        "kind": "native",
-        "status": null,
-        "dist_info": "propcache-0.5.4.dist-info",
-        "dist_info_record_sha256": "6f7d6dc79677725899d325b9c044a19b787490086e76ac25344401ab62793e76",
-        "wheel_sha256": "cc07876cfb079b6f6f36d21ce75784ad6c2c6b563eeac0ed26c2fa2669b85df9"
-      },
-      {
         "rank": 66,
         "name": "python-multipart",
         "version": "0.0.34",
@@ -842,16 +772,6 @@
         "dist_info": "aiosignal-1.4.0.dist-info",
         "dist_info_record_sha256": "b9a6cd07dac78298d856613e8140b7da26b20506ed07747802bd513bf9b3ea35",
         "wheel_sha256": "053243f8b92b990551949e63930a839ff0cf0b0ebbe0597b0f3fb19e1a0fe82e"
-      },
-      {
-        "rank": 71,
-        "name": "aiohappyeyeballs",
-        "version": "2.7.1",
-        "kind": "pure",
-        "status": null,
-        "dist_info": "aiohappyeyeballs-2.7.1.dist-info",
-        "dist_info_record_sha256": "14263431f101aad85e690b74756640a356c3f311654f0db92305c7fd5fcfa75c",
-        "wheel_sha256": "9243213661e29250eb41368e5daa826fc017156c3b8a11440826b2e3ed376472"
       },
       {
         "rank": 72,
@@ -922,16 +842,6 @@
         "dist_info": "httpcore2-2.18.1.dist-info",
         "dist_info_record_sha256": "b7e123ee96a77219dc65b739e249e86585b1e5c1f72246bddf8ddfc08dd16dd5",
         "wheel_sha256": "7efa2a2bb6ee1c499859276252e65083b7ac434f9781a96c9a6d7178b9eec252"
-      },
-      {
-        "rank": 79,
-        "name": "wrapt",
-        "version": "2.5.2",
-        "kind": "native",
-        "status": null,
-        "dist_info": "wrapt-2.5.2.dist-info",
-        "dist_info_record_sha256": "4da83408b7d3d946bf4cbfa97349a08d4c14e70afb5f61ad5f606308f61fafb4",
-        "wheel_sha256": "59b7e6d1dea7c3f38bab21954f587499c27c16ea537058eee4add6e4da1780ea"
       },
       {
         "rank": 80,
@@ -1076,16 +986,6 @@
         "wheel_sha256": "1fa4ecf83bcdf6e6c8f4449aff98eefb5d0604bf88cb883d7da3d8d2d909546a"
       },
       {
-        "rank": 94,
-        "name": "pyasn1-modules",
-        "version": "0.4.2",
-        "kind": "pure",
-        "status": null,
-        "dist_info": "pyasn1_modules-0.4.2.dist-info",
-        "dist_info_record_sha256": "6645737688eada1bc4448276028ef35d5a1132cf61f292667af044f0d8703b24",
-        "wheel_sha256": "29253a9207ce32b64c3ac6600edc75368f98473906e8fd1043bd6b5b1de2c14a"
-      },
-      {
         "rank": 95,
         "name": "zipp",
         "version": "4.1.2",
@@ -1145,6 +1045,18 @@
         "dist_info_record_sha256": "5a119baca5b90d89c1865d6d7a97dd052dabab737110a22e888f5d192bfa14a4",
         "wheel_sha256": "3eab914117329874ce1b1906c64046d5059ac86a04679198ec9313571fd1a37d"
       }
+    ],
+    "excluded_cpython_fail": [
+      "aiohappyeyeballs",
+      "annotated-types",
+      "iniconfig",
+      "propcache",
+      "pyasn1-modules",
+      "pycparser",
+      "referencing",
+      "rpds-py",
+      "s3transfer",
+      "wrapt"
     ]
   }
 }
