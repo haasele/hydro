@@ -1,17 +1,14 @@
 name: Release
 
-# Every push to main produces a release of the Hydro runtime artifacts (Tea
-# releases its CLI/AOT binaries in the separate Tea repository).
-#
-# Version rule (0.x series, tag `v0.MINOR.PATCH`):
-#   * normal push            -> next minor:  v0.3.2 -> v0.4.0
-#   * hotfix push            -> next patch:  v0.3.2 -> v0.3.3
-# A push is a hotfix when its head commit subject starts with `hotfix`
-# (`hotfix: ...`, `hotfix(scope): ...`, `[hotfix] ...`) or its message contains a
-# line `Release: patch`. A message containing `[skip release]` or a line
-# `Release: skip` is not released. The first release is v0.1.0.
-#
-# A manually pushed `v*` tag or a manual run with an explicit bump also works.
+# A release is cut only when a push to main asks for it (no release flood):
+#   * commit message line `Release: minor`  -> next minor:  v0.3.2 -> v0.4.0
+#   * commit message line `Release: patch`, or subject starting `hotfix` /
+#     `[hotfix]`                             -> next patch:  v0.3.2 -> v0.3.3
+#   * any other push (work in progress)      -> no release
+# A manual run (Actions -> Release -> Run workflow) picks the bump explicitly.
+# A manually pushed `v*` tag is published as-is. The first release is v0.1.0.
+# Tea releases its CLI/AOT binaries in the separate Tea repository, which embeds
+# the newest Hydro runtime; this workflow packages the runtime staticlib.
 on:
   push:
     branches: [main]
@@ -65,8 +62,20 @@ jobs:
           subject="$(git log -1 --format=%s "$GITHUB_SHA")"
           message="$(git log -1 --format=%B "$GITHUB_SHA")"
 
-          if grep -qiE '\[skip release\]|^Release:[[:space:]]*skip[[:space:]]*$' <<<"$message"; then
-            echo "Release skipped by commit message."
+          # Releases are opt-in: only an explicit marker (or a manual run) cuts one.
+          bump=""
+          if grep -qiE '^Release:[[:space:]]*minor[[:space:]]*$' <<<"$message"; then
+            bump=minor
+          fi
+          if grep -qiE '^(hotfix|\[hotfix\])' <<<"$subject" \
+             || grep -qiE '^Release:[[:space:]]*patch[[:space:]]*$' <<<"$message"; then
+            bump=patch
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            bump="${MANUAL_BUMP:-minor}"
+          fi
+          if [[ -z "$bump" ]]; then
+            echo "No release requested by this push (add 'Release: minor' or 'Release: patch' to the commit message)."
             echo "publish=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -77,13 +86,6 @@ jobs:
             echo "Commit already released as $existing."
             echo "publish=false" >> "$GITHUB_OUTPUT"
             exit 0
-          fi
-
-          bump=minor
-          if grep -qiE '^(hotfix|\[hotfix\])' <<<"$subject" \
-             || grep -qiE '^Release:[[:space:]]*patch[[:space:]]*$' <<<"$message" \
-             || [[ "${MANUAL_BUMP:-}" == "patch" ]]; then
-            bump=patch
           fi
 
           latest="$(git tag --list 'v0.*' | sed 's/^v//' | sort -t. -k2,2n -k3,3n | tail -n1)"

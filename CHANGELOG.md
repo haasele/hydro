@@ -8,16 +8,15 @@ initial state of the first runnable core.
 
 ## [Unreleased]
 
-### Release workflow — one release per push to main
-- `.github/workflows/release.yml` now publishes a GitHub release (runtime
-  staticlib tarball + sha256) for every push to `main`. Versions follow the
-  0.x series: a normal push bumps the minor (`v0.3.2` -> `v0.4.0`), a hotfix
-  bumps the patch (`v0.3.2` -> `v0.3.3`). A hotfix is a push whose head commit
-  subject starts with `hotfix` / `[hotfix]` or whose message has the line
-  `Release: patch`; `[skip release]` / `Release: skip` suppresses the release.
-  The first release is `v0.1.0`. Manually pushed `v*` tags and manual runs
-  (`workflow_dispatch` with a `bump` choice) keep working; releases are
-  serialized so numbers follow push order.
+### Release workflow — releases are opt-in
+- `.github/workflows/release.yml` publishes a GitHub release (runtime
+  staticlib tarball + sha256) only when asked: a push to `main` whose commit
+  message has the line `Release: minor` (next minor, `v0.3.2` -> `v0.4.0`) or
+  `Release: patch` / a subject starting `hotfix` or `[hotfix]` (next patch,
+  `v0.3.2` -> `v0.3.3`). Every other push is a no-op, so work in progress does
+  not create releases. Manual runs (`workflow_dispatch`, `bump` choice) and
+  manually pushed `v*` tags also work; releases are serialized and a commit is
+  never released twice. The first release is `v0.1.0`.
 
 ### Generator finalization — abandoned stacks under threads
 
