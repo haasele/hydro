@@ -30,8 +30,9 @@ profiling flavors) and `tea brew`/`tea build` (AOT).
 ![Hydro compatibility progress: CPython 3.14.9 test suite and stdlib modules](docs/progress.svg)
 
 The chart is generated from the differential reports by
-`python3 scripts/progress.py`. The CPython row counts relevant official test files that pass under
-both CPython 3.14.9 and Hydro; "importable" rows only show that a module loads.
+`python3 scripts/progress.py`. The CPython row covers **all** official `Lib/test` files; those that are
+platform-specific or fail under CPython 3.14.9 itself are n/a (orange), and the
+percentage is the share of the remaining testable files that pass under Hydro; "importable" rows only show that a module loads.
 The two behaviour rows show what actually *runs*: `tests/modules` executes one
 program per stdlib module and `tests/packages` one application per top-100 PyPI
 package, each differentially against CPython (byte-identical output required).
@@ -48,7 +49,7 @@ rows split the import matrix by implementation layer. Exact case lists live in
 Current state of work (Cargo version 0.1.0, no public release yet): the runtime
 monorepo carries the unit/integration suites; CLI/E2E/AOT tests live in Tea.
 Compatibility target: **CPython 3.14.9**. The latest triage of the official
-`Lib/test` suite (2026-12-12, relevant tests only) has **106 of 346** tests
+`Lib/test` suite (2026-12-12; 398 files, of which 54 are n/a: platform-specific or failing under CPython itself) has **106 of 344 testable** files
 passing under Hydro (31 at the start of the fix-loop clusters, 66 after the first wave); the
 remaining backlog is grouped by first error in
 [`docs/CPYTHON_TESTS.md`](docs/CPYTHON_TESTS.md). The generated stdlib import

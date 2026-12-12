@@ -28,6 +28,9 @@ STDLIB_REPORT = ROOT / "benchmarks/compat/latest.json"
 MODULES_REPORT = ROOT / "tests/modules/report.json"
 PACKAGES_REPORT = ROOT / "tests/packages/report.json"
 PINS = ROOT / "benchmarks/ecosystem/pins.json"
+# Official test files excluded from the relevant set (platform-specific or
+# failing under CPython 3.14.9 itself) are n/a, not Hydro failures.
+RELEVANT = ROOT / "tests/orch/relevant.json"
 OUTPUT = ROOT / "docs/progress.svg"
 
 GREEN = "#2da44e"
@@ -135,17 +138,28 @@ def render(cpython: dict, stdlib: dict, modules: dict | None = None, packages: d
                 na=cpython_failed_by_layer.get(name, 0),
             )
         )
+    # All official files = relevant ones that were run + excluded ones; files whose
+    # oracle run fails too (expected_fail) are n/a as well.
+    run_total = suite.get("selected", suite.get("total", suite.get("completed", 0)))
+    try:
+        excluded_files = len(json.loads(RELEVANT.read_text(encoding="utf-8")).get("excluded", {}))
+    except (OSError, ValueError):
+        excluded_files = 0
+    oracle_failed = cpython.get("summary", {}).get("by_status", {}).get("expected_fail", 0)
+    official_total = run_total + excluded_files
+    official_na = excluded_files + oracle_failed
     module_pass, module_tested, module_na = behaviour_counts(modules)
     package_pass, package_tested, package_na = behaviour_counts(packages, PACKAGES_EXCLUDED)
     # Modules without a behaviour program yet are "no test", not failures.
     module_untested = counts["total"] - module_tested - module_na
     svg_rows = [
         row(
-            "CPython 3.14.9 Lib/test (relevant)",
+            "CPython 3.14.9 Lib/test (all files)",
             suite["passed"],
-            suite.get("selected", suite.get("total", suite.get("completed", 0))),
+            official_total,
             42,
             True,
+            official_na,
         ),
         row("Stdlib modules importable", counts["ok"], counts["total"], 72, True, import_na),
         row(
