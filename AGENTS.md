@@ -109,13 +109,15 @@ Other docs must link here instead of repeating the total.
   harness now sets `HYDRO_STDLIB` to the pinned CPython `Lib` tree; the earlier
   159 count used the toolchain's default subset. Report: `docs/COMPATIBILITY.md`, JSON
   `benchmarks/compat/latest.json`.
-- **Official suite:** **95/346 relevant `Lib/test` files pass** under Hydro
-  (triage 2026-12-12 after clusters C12-C16, `tests/orch/triage-round2.{json,md}`;
-  31 → 66 → 83 → 84 → 95 over the day's waves). Backlog: 225 `hydro_fail`,
-  24 `timeout`, 2 `expected_fail` (the oracle fails too). The nine regressions
-  of the first parallel merge were repaired (R1). The strict inventory is
-  [`docs/FULL_COMPAT.md`](docs/FULL_COMPAT.md); the generated backlog is
-  `docs/CPYTHON_TESTS.md`.
+- **Official suite:** **106/346 relevant `Lib/test` files pass** under Hydro
+  (triage 2026-12-12 after clusters C12-C21, `tests/orch/triage-round3.{json,md}`;
+  31 → 66 → 83 → 84 → 95 → 106 over the day's waves). Backlog: 222 `hydro_fail`,
+  16 `timeout`, 2 `expected_fail` (the oracle fails too). `test_bufio` and
+  `test_univnewlines` passed in round 2 and fail now (queued for repair). The
+  strict inventory is [`docs/FULL_COMPAT.md`](docs/FULL_COMPAT.md); the generated
+  backlog is `docs/CPYTHON_TESTS.md`. Behaviour suites beyond the official tests:
+  `tests/modules` (stdlib programs, `scripts/module_compat.py`) and `tests/packages`
+  (top-100 PyPI apps, `scripts/package_compat.py`), both differential vs CPython.
 - **Ecosystem:** **5/13 cases pass** under JIT and AOT (python-dateutil,
   six, typing-inspection, annotated-types, tzdata). Typing-extensions and
   pydantic-core pass JIT but AOT stops in `enum._proto_member.__set_name__`

@@ -39,7 +39,7 @@ by implementation layer. Exact case lists live in
 Current state of work (Cargo version 0.1.0, no public release yet): the runtime
 monorepo carries the unit/integration suites; CLI/E2E/AOT tests live in Tea.
 Compatibility target: **CPython 3.14.9**. The latest triage of the official
-`Lib/test` suite (2026-12-12, relevant tests only) has **95 of 346** tests
+`Lib/test` suite (2026-12-12, relevant tests only) has **106 of 346** tests
 passing under Hydro (31 at the start of the fix-loop clusters, 66 after the first wave); the
 remaining backlog is grouped by first error in
 [`docs/CPYTHON_TESTS.md`](docs/CPYTHON_TESTS.md). The generated stdlib import
