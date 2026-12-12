@@ -2621,10 +2621,17 @@ pub struct Lowerer<'a> {
     /// when lowering a single source file without the loader, where every
     /// nested import is treated as deferred.
     deferred_modules: HashSet<String>,
+<<<<<<< HEAD
     /// `module.member` pairs from module-level control flow whose member is not
     /// a loadable submodule. The branch may not run, so an unexported member
     /// binds a runtime import stub instead of a compile error.
     conditional_from: HashSet<String>,
+=======
+    /// Module-level `from <module> import <member>` bindings recorded in a
+    /// branch that may not execute. A member the linked module does not export
+    /// binds a runtime `ImportError` instead of failing compilation.
+    conditional_members: HashSet<(String, String)>,
+>>>>>>> origin/main
     /// User modules whose module body initializes *after* this unit. The
     /// loader reverses a package/submodule cycle only when the package's
     /// module-level import of the submodule binds values it does not read
@@ -3331,7 +3338,11 @@ impl<'a> Lowerer<'a> {
             collecting_optional_try: false,
             top_level_imports: HashSet::new(),
             deferred_modules: HashSet::new(),
+<<<<<<< HEAD
             conditional_from: HashSet::new(),
+=======
+            conditional_members: HashSet::new(),
+>>>>>>> origin/main
             initializer_deferred_modules: HashSet::new(),
             deferred_initializer_stores: Vec::new(),
             collect_initializer_segment: false,
@@ -3414,9 +3425,16 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(crate) fn exported_class_signatures(&self) -> Vec<(String, FunctionId, CallSignature)> {
+        // The stored snapshot predates the class body: a method default that
+        // reads a class-body name is re-lowered while the body executes, so
+        // the authoritative signature is the live function record.
         self.class_signatures
-            .iter()
-            .map(|(name, (init, signature))| (name.clone(), *init, signature.clone()))
+            .keys()
+            .filter_map(|name| {
+                let init = self.class_inits.get(name)?;
+                let signature = self.call_signature(*init)?;
+                Some((name.clone(), *init, signature))
+            })
             .collect()
     }
 
@@ -3602,12 +3620,19 @@ impl<'a> Lowerer<'a> {
         self.deferred_modules = modules;
     }
 
+<<<<<<< HEAD
     /// Records `from <module> import <member>` pairs written inside
     /// module-level control flow whose member is not a loadable submodule.
     /// Their unexported names bind a runtime import stub, because the branch
     /// may not execute on this host.
     pub fn set_conditional_from_imports(&mut self, pairs: HashSet<String>) {
         self.conditional_from = pairs;
+=======
+    /// Names the `(module, member)` bindings the loader recorded inside a
+    /// branch that may not execute (see [`Self::may_defer_from`]).
+    pub fn set_conditional_members(&mut self, members: HashSet<(String, String)>) {
+        self.conditional_members = members;
+>>>>>>> origin/main
     }
 
     /// Names the modules whose initializer the loader orders *after* this
@@ -3658,11 +3683,24 @@ impl<'a> Lowerer<'a> {
         if self.may_defer_at(module, nested) {
             return true;
         }
+<<<<<<< HEAD
         let full = format!("{module}.{member}");
         if self.conditional_from.contains(&full) {
             return true;
         }
         nested && self.may_defer(&full)
+=======
+        if self
+            .conditional_members
+            .contains(&(module.to_string(), member.to_string()))
+        {
+            if std::env::var_os("HYDRO_DEBUG_DEFER").is_some() {
+                eprintln!("DBG may defer conditional {module}.{member}");
+            }
+            return true;
+        }
+        nested && self.may_defer(&format!("{module}.{member}"))
+>>>>>>> origin/main
     }
 
     /// Records the runtime stub of a nested `from <module> import <member>`.
@@ -6227,11 +6265,17 @@ impl<'a> Lowerer<'a> {
                         self.collecting_optional_try = true;
                     }
                     self.collect_nested_imports(&s.body, false, scope);
-                    self.collecting_optional_try = saved;
                     for handler in &s.handlers {
                         let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                        // A handler is itself a fallback path: a name it binds
+                        // may be unavailable and the `ImportError` propagates,
+                        // so its imports are runtime imports too.
+                        if optional {
+                            self.collecting_optional_try = true;
+                        }
                         self.collect_nested_imports(&handler.body, false, scope);
                     }
+                    self.collecting_optional_try = saved;
                     self.collect_nested_imports(&s.orelse, false, scope);
                     self.collect_nested_imports(&s.finalbody, false, scope);
                 }
@@ -6988,7 +7032,20 @@ impl<'a> Lowerer<'a> {
                             self.bind_user_global(binding, imported, member);
                             continue;
                         }
-                        self.error_unknown_member(alias.range, module, member)
+                        // A member the spec does not list may still be absent
+                        // only on this build (a platform-specific constant) or
+                        // behind a branch that never runs here: keep a runtime
+                        // `AttributeError` instead of rejecting the program.
+                        if self.may_defer_from(imported, member, nested) {
+                            self.record_deferred(
+                                binding,
+                                imported,
+                                Some(member),
+                                scope == ImportScope::Module,
+                            );
+                        } else {
+                            self.error_unknown_member(alias.range, module, member)
+                        }
                     }
                 }
             }
@@ -12449,6 +12506,12 @@ impl<'a> Lowerer<'a> {
                 if fs.is_module {
                     let start = u32::from(s.range.start()) as usize;
                     let Some(&fid) = self.conditional_defs.get(&start) else {
+                        // `@overload` stubs inside a module-level control-flow
+                        // block bind nothing by design (the real definition
+                        // follows); they must not be lowered or rejected.
+                        if s.decorator_list.iter().any(is_overload_decorator) {
+                            return None;
+                        }
                         self.error_at(
                             s.range,
                             "function definitions are only supported directly at module level",
@@ -12480,6 +12543,9 @@ impl<'a> Lowerer<'a> {
                 if fs.is_module {
                     let start = u32::from(s.range.start()) as usize;
                     let Some(&fid) = self.conditional_defs.get(&start) else {
+                        if s.decorator_list.iter().any(is_overload_decorator) {
+                            return None;
+                        }
                         self.error_at(
                             s.range,
                             "function definitions are only supported directly at module level",
@@ -27517,11 +27583,15 @@ impl<'a> Lowerer<'a> {
     /// Resolves a class constructor available at a call site: a class of this
     /// unit or an imported class exported by an already-lowered dependency.
     fn resolve_class(&self, name: &str) -> Option<(FunctionId, CallSignature)> {
-        if let Some((init, signature)) = self.class_signatures.get(name) {
-            return Some((*init, signature.clone()));
-        }
+        // `class_inits` keeps the live function id, whose parameter defaults
+        // are finalized while the class body executes; the `class_signatures`
+        // snapshot was taken before that and may still hold an unbound read of
+        // a class-body name.
         if let Some(&init) = self.class_inits.get(name) {
             return self.call_signature(init).map(|signature| (init, signature));
+        }
+        if let Some((init, signature)) = self.class_signatures.get(name) {
+            return Some((*init, signature.clone()));
         }
         let (module, exported) = self.imported_user_globals.get(name)?;
         self.imported_classes

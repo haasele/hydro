@@ -528,6 +528,7 @@ pub(crate) struct LoadedModule {
     /// library and replaces their records with dependency edges; a record that
     /// survives binds a runtime import stub instead.
     deferred: Vec<(String, Option<String>)>,
+<<<<<<< HEAD
     /// `from <module> import <member>` statements inside module-level control
     /// flow whose member is not a loadable submodule. The branch may never run
     /// on this host (NumPy's `if __NUMPY_SETUP__: ... else:`, protobuf's
@@ -536,6 +537,14 @@ pub(crate) struct LoadedModule {
     /// from `deferred` because the base module is linked: the deferred-preload
     /// pass consumes those records to bind the member statically.
     conditional_from: Vec<(String, Option<String>)>,
+=======
+    /// Module-level `from <module> import <member>` bindings inside a
+    /// control-flow branch that may not run (`if`/loop/`with`/`try` handler).
+    /// The member is bound only if that branch executes, so a member the
+    /// linked module does not export stays a runtime `ImportError` instead of
+    /// a compile-time rejection.
+    conditional_members: Vec<(String, String)>,
+>>>>>>> origin/main
     /// Module-level `from X import *` targets of this unit (see
     /// [`ImportScan::star_imports`]).
     star_imports: Vec<String>,
@@ -562,10 +571,16 @@ struct ImportScan {
     /// They are never loaded; the lowerer binds the names to a runtime error
     /// stub (`dynamic import ... is not supported`).
     deferred: Vec<(String, Option<String>)>,
+<<<<<<< HEAD
     /// `from <module> import <member>` statements in module-level control flow
     /// whose member is not a loadable submodule: the branch may not run, so an
     /// unexported member binds a runtime stub instead of failing compilation.
     conditional_from: Vec<(String, Option<String>)>,
+=======
+    /// Module-level `from <module> import <member>` bindings inside a branch
+    /// that may not execute (see [`LoadedModule::conditional_members`]).
+    conditional_members: Vec<(String, String)>,
+>>>>>>> origin/main
     /// User modules this unit star-imports at module level (`from X import *`).
     /// Their literal `__all__` feeds the unit's effective `__all__`, mirroring
     /// the runtime `extend_all(module)` pattern NumPy uses to re-export whole
@@ -599,12 +614,23 @@ impl ImportScan {
         }
     }
 
+<<<<<<< HEAD
     /// Records a `from <module> import <member>` of module-level control flow
     /// that must stay a runtime stub when the member is not an exported name.
     fn record_conditional_from(&mut self, module: &str, member: Option<&str>) {
         let edge = (module.to_string(), member.map(str::to_string));
         if !self.conditional_from.contains(&edge) {
             self.conditional_from.push(edge);
+=======
+    /// Records a module-level member binding inside a branch that may not run.
+    fn record_conditional_member(&mut self, module: &str, member: &str) {
+        if std::env::var_os("HYDRO_DEBUG_DEFER").is_some() {
+            eprintln!("DBG conditional member {module}.{member}");
+        }
+        let edge = (module.to_string(), member.to_string());
+        if !self.conditional_members.contains(&edge) {
+            self.conditional_members.push(edge);
+>>>>>>> origin/main
         }
     }
 
@@ -744,7 +770,11 @@ impl ModuleLoader {
             deferred_deps: scan.deferred_deps,
             late: scan.late,
             deferred: scan.deferred,
+<<<<<<< HEAD
             conditional_from: scan.conditional_from,
+=======
+            conditional_members: scan.conditional_members,
+>>>>>>> origin/main
             star_imports: scan.star_imports,
             extensions: scan.extensions,
         });
@@ -848,7 +878,11 @@ impl ModuleLoader {
             deferred_deps: scan.deferred_deps,
             late: scan.late,
             deferred: scan.deferred,
+<<<<<<< HEAD
             conditional_from: scan.conditional_from,
+=======
+            conditional_members: scan.conditional_members,
+>>>>>>> origin/main
             star_imports: scan.star_imports,
             extensions: scan.extensions,
         });
@@ -1036,6 +1070,43 @@ impl ModuleLoader {
             }
             NamedLoad::Missing | NamedLoad::Failed => None,
         }
+    }
+
+    /// Probes a `pkg.name` submodule inside a module-level conditional block.
+    ///
+    /// The branch may not run on this host (`if WINDOWS:` in `psutil`), so a
+    /// target that resolves but cannot compile must not fail the program: the
+    /// load is rolled back and the caller keeps a deferred runtime stub, which
+    /// is only reached if the branch actually executes. An unconditional
+    /// probe keeps the ordinary hard-failure semantics.
+    fn probe_submodule_conditional(
+        &mut self,
+        name: &str,
+        importer_dir: &Path,
+        module_root: &Path,
+        scan: &mut ImportScan,
+        conditional: bool,
+    ) -> Option<usize> {
+        if !conditional {
+            return self.probe_submodule(name, importer_dir, module_root, scan);
+        }
+        let units_before = self.units.len();
+        let diags_before = self.diags.len();
+        let loaded_before: Vec<PathBuf> = self.loaded.keys().cloned().collect();
+        let names_before: Vec<String> = self.by_name.keys().cloned().collect();
+        let namespaces_before = self.namespaces.clone();
+        let failed_before = self.failed.clone();
+        let probed = self.probe_submodule(name, importer_dir, module_root, scan);
+        if probed.is_none() && self.diags.len() > diags_before {
+            self.diags.truncate(diags_before);
+            self.units.truncate(units_before);
+            self.loaded.retain(|path, _| loaded_before.contains(path));
+            self.by_name
+                .retain(|existing, _| names_before.contains(existing));
+            self.namespaces = namespaces_before;
+            self.failed = failed_before;
+        }
+        probed
     }
 
     /// Whether `from` (transitively) depends on `to` in the current unit graph.
@@ -2044,15 +2115,19 @@ impl ModuleLoader {
             }
             return true;
         }
-        if self
-            .stack
-            .iter()
-            .any(|(_, frame)| frame.as_str() == name || skip_if_initializing == Some(name))
-        {
-            // The target is initializing right now (an ancestor package the
-            // importer belongs to): it exists in the program but is not a
-            // dependency edge.
+        if skip_if_initializing == Some(name) {
+            // The statement names the importer's own module (`from . import
+            // name`): the lowerer resolves it through the self-package path.
             return true;
+        }
+        if self.stack.iter().any(|(_, frame)| frame.as_str() == name) {
+            // The target is initializing right now (an ancestor package or a
+            // module that closes an import cycle): it cannot become a
+            // dependency edge, so leave the statement deferred. The lowerer
+            // then binds a runtime import stub, which resolves the module value
+            // once initialization finished — exactly CPython's partially
+            // initialized module.
+            return false;
         }
         // A site-packages module is preloaded only when its body is
         // declaration-only, exactly like a nested absolute import. An
@@ -2401,8 +2476,9 @@ impl ModuleLoader {
                     // `from . import name` inside the package's own
                     // `__init__.py` names this very module; importing it again
                     // would look like a cycle.
+                    let mut deferred_base = false;
                     if module_name != current {
-                        self.resolve_import(
+                        deferred_base = self.resolve_import(
                             source,
                             display,
                             package,
@@ -2423,12 +2499,29 @@ impl ModuleLoader {
                             continue;
                         }
                         let full = format!("{module_name}.{}", alias.name);
-                        if let Some(index) = self.probe_submodule(&full, importer_dir, root, scan) {
-                            if !scan.deps.contains(&index) {
-                                scan.deps.push(index);
+                        if !deferred_base {
+                            if let Some(index) = self.probe_submodule_conditional(
+                                &full,
+                                importer_dir,
+                                root,
+                                scan,
+                                conditional,
+                            ) {
+                                if !scan.deps.contains(&index) {
+                                    scan.deps.push(index);
+                                }
+                                continue;
                             }
+                        }
+                        // The base module is installed at runtime by a
+                        // meta-path finder: bind the member through the
+                        // deferred import stub, which imports the base and
+                        // reads its attribute when the statement executes.
+                        if deferred_base && module_name != current {
+                            scan.record_deferred(&module_name, Some(alias.name.as_str()));
                             continue;
                         }
+<<<<<<< HEAD
                         // Inside module-level control flow the branch may not
                         // run here, so a member that is not a loadable
                         // submodule must not reject the program even when the
@@ -2438,6 +2531,24 @@ impl ModuleLoader {
                         // the real base module and member (not a synthetic
                         // `base.member` path, which would make the runtime look
                         // for an unrelated submodule).
+=======
+                        // The branch may not run: a member the linked module
+                        // does not export must stay a runtime `ImportError`
+                        // instead of rejecting the whole program.
+                        if conditional && module_name != current {
+                            scan.record_conditional_member(&module_name, alias.name.as_str());
+                        }
+                        // Inside module-level control flow an absent module
+                        // may simply be a branch that does not run here.
+                        // Record the real base module and member so the
+                        // lowerer binds `from base import member` late
+                        // instead of rejecting the program: the runtime
+                        // imports the base (executing it in its own namespace)
+                        // and then reads the attribute. Recording the
+                        // synthetic `base.member` module path instead would
+                        // make the runtime look for an unrelated submodule
+                        // and fail with "`base` is not a package".
+>>>>>>> origin/main
                         //
                         // The package's own `from . import name` is the
                         // exception: the lowerer gates that binding on the
@@ -2456,6 +2567,7 @@ impl ModuleLoader {
                         }
                     }
                     if module_name != current
+                        && !deferred_base
                         && s.names.iter().any(|alias| alias.name.as_str() == "*")
                     {
                         scan.star_imports.push(module_name.clone());
@@ -2763,16 +2875,16 @@ impl ModuleLoader {
         range: rustpython_parser::text_size::TextRange,
         scan: &mut ImportScan,
         conditional: bool,
-    ) {
+    ) -> bool {
         if hydro_ir::stdlib::module(name).is_some() && vendored_native_source(name).is_none() {
-            return;
+            return false;
         }
         if name == "__main__" {
             // The entry module is never loaded as a dependency: the runtime
             // publishes its module value under the canonical name, and the
             // lowerer binds `import __main__` / `from __main__ import x`
             // against the entry global namespace.
-            return;
+            return false;
         }
 
         // A compiled extension is resolved by the lowerer: it binds
@@ -2798,7 +2910,7 @@ impl ModuleLoader {
                 // link those support modules (see
                 // `preload_extension_support_modules`).
                 scan.record_extension(name, &path.to_string_lossy());
-                return;
+                return false;
             }
             lower::ExtensionLookup::Incompatible { path, reason } => {
                 self.push_span(
@@ -2812,7 +2924,7 @@ impl ModuleLoader {
                     ),
                 );
                 scan.failed = true;
-                return;
+                return false;
             }
             lower::ExtensionLookup::Ambiguous { paths } => {
                 self.push_span(
@@ -2823,7 +2935,7 @@ impl ModuleLoader {
                     lower::ambiguous_artifacts_message(&paths),
                 );
                 scan.failed = true;
-                return;
+                return false;
             }
             lower::ExtensionLookup::PackageInit { path, reason } => {
                 self.push_span(
@@ -2834,11 +2946,17 @@ impl ModuleLoader {
                     lower::package_init_artifact_message(&path, &reason),
                 );
                 scan.failed = true;
-                return;
+                return false;
             }
             lower::ExtensionLookup::Missing => {}
         }
 
+        let units_before = self.units.len();
+        let diags_before = self.diags.len();
+        let loaded_before: Vec<PathBuf> = self.loaded.keys().cloned().collect();
+        let names_before: Vec<String> = self.by_name.keys().cloned().collect();
+        let namespaces_before = self.namespaces.clone();
+        let failed_before = self.failed.clone();
         match self.load_named(name, importer_dir, module_root) {
             NamedLoad::Loaded(loaded) => {
                 for index in loaded {
@@ -2846,20 +2964,42 @@ impl ModuleLoader {
                         scan.deps.push(index);
                     }
                 }
+                false
             }
-            NamedLoad::Failed => scan.failed = true,
+            NamedLoad::Failed => {
+                if conditional {
+                    // A branch that may not run must not reject the program:
+                    // roll the failed load back and defer the import to the
+                    // runtime stub, which only the executing branch reaches.
+                    self.diags.truncate(diags_before);
+                    self.units.truncate(units_before);
+                    self.loaded.retain(|path, _| loaded_before.contains(path));
+                    self.by_name
+                        .retain(|existing, _| names_before.contains(existing));
+                    self.namespaces = namespaces_before;
+                    self.failed = failed_before;
+                    scan.record_deferred(name, None);
+                    return true;
+                }
+                scan.failed = true;
+                false
+            }
             // The module is initializing right now: an ancestor package, or a
             // module reached through a true import cycle. No second unit is
             // created; members are read late from its global table once the
             // outer frame finishes its one-time initializer.
-            NamedLoad::InProgress => scan.record_late(name),
+            NamedLoad::InProgress => {
+                scan.record_late(name);
+                false
+            }
             NamedLoad::Missing => {
-                if conditional {
-                    // The branch may not run on this platform/interpreter;
-                    // link nothing and let the runtime importer report the
-                    // missing module only if the branch executes.
+                if conditional || runtime_dynamic_submodule(name, importer_dir, module_root) {
+                    // The branch may not run on this platform/interpreter, or
+                    // a meta-path finder installs the module at runtime
+                    // (`six.moves`): link nothing and let the runtime importer
+                    // resolve it when the statement executes.
                     scan.record_deferred(name, None);
-                    return;
+                    return true;
                 }
                 self.push_span(
                     source,
@@ -2873,6 +3013,7 @@ impl ModuleLoader {
                         Some("expected a module file on the import search path".to_string());
                 }
                 scan.failed = true;
+                false
             }
         }
     }
@@ -3217,6 +3358,10 @@ fn preloadable_body_stmt(stmt: &ast::Stmt, name: &str) -> bool {
 fn vendored_native_submodule(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "unittest.mock" => Some(("unittest/mock.py", "unittest")),
+        // The native `html` module covers `escape`/`unescape`; the parser and
+        // the HTML5 entity table are the vendored pure-Python children.
+        "html.entities" => Some(("html/entities.py", "html")),
+        "html.parser" => Some(("html/parser.py", "html")),
         _ => None,
     }
 }
@@ -3363,6 +3508,24 @@ fn resolve_module(roots: &[PathBuf], name: &str) -> Option<Vec<ResolvedModule>> 
         }
     }
     namespace
+}
+
+/// Whether a missing dotted module may be installed at runtime by a
+/// `sys.meta_path` finder.
+///
+/// `six.moves` is the canonical case: `six.py` registers a finder that serves
+/// the whole `six.moves` tree out of an in-memory table, so no module file
+/// exists for the static loader to link. Such a name is deferred to the
+/// runtime importer, which walks the live `sys.meta_path`.
+fn runtime_dynamic_submodule(name: &str, importer_dir: &Path, module_root: &Path) -> bool {
+    let Some((parent, _)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if parent.is_empty() {
+        return false;
+    }
+    let roots = module_search_roots(importer_dir, module_root);
+    resolve_module(&roots, parent).is_some()
 }
 
 fn resolve_module_in(root: &Path, parts: &[&str]) -> Option<Vec<ResolvedModule>> {
@@ -4908,6 +5071,7 @@ fn lower_modules(
                 .map(|(module, _)| module.clone())
                 .collect(),
         );
+<<<<<<< HEAD
         lowerer.set_conditional_from_imports(
             unit.conditional_from
                 .iter()
@@ -4916,6 +5080,9 @@ fn lower_modules(
                 })
                 .collect(),
         );
+=======
+        lowerer.set_conditional_members(unit.conditional_members.iter().cloned().collect());
+>>>>>>> origin/main
         // Modules whose body the loader ordered after this unit (a reversed
         // package/submodule cycle): their module-level import bindings move to
         // extra initializer segments.

@@ -1,21 +1,35 @@
 {
   "meta": {
+<<<<<<< HEAD
     "date": "2026-12-12T18:19:46Z",
     "python": "CPython 3.14.9",
     "python_executable": "/home/lh/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/bin/python3.14",
     "tea": "/home/lh/Documents/GitHub/private/haasele/lanes/2/tea/target/release/tea",
+=======
+    "date": "2026-12-12T17:58:37Z",
+    "python": "CPython 3.14.9",
+    "python_executable": "/home/lh/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/bin/python3.14",
+    "tea": "/home/lh/Documents/GitHub/private/haasele/lanes/1/tea/target/release/tea",
+>>>>>>> origin/main
     "site": "/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site",
     "source": "https://hugovk.dev/top-pypi-packages/",
     "source_json": "https://hugovk.github.io/top-pypi-packages/top-pypi-packages.min.json",
     "ranking_date": "2026-12-01",
+<<<<<<< HEAD
     "elapsed_seconds": 102.0,
     "options": {
       "only": "charset-normalizer,cryptography,pyyaml,cffi,pydantic,pydantic-core,numpy,markupsafe,protobuf,pandas,pillow,multidict,yarl,aiohttp,frozenlist,lxml,jiter,sqlalchemy,scipy,pyarrow,greenlet,regex,grpcio",
+=======
+    "elapsed_seconds": 33.9,
+    "options": {
+      "only": "certifi,httpcore,certifi,urllib3,python-dateutil,requests,boto3,botocore",
+>>>>>>> origin/main
       "timeout": 120.0,
       "aot": false
     }
   },
   "counts": {
+<<<<<<< HEAD
     "compile_error": 9,
     "runtime_error": 14
   },
@@ -156,31 +170,61 @@
       "app": "tests/packages/pydantic/app.py",
       "status": "compile_error",
       "detail": "jit: error[HYD0002]: function definitions are only supported directly at module level",
+=======
+    "compile_error": 3,
+    "runtime_error": 4
+  },
+  "results": [
+    {
+      "rank": 1,
+      "name": "boto3",
+      "kind": "pure",
+      "version": "1.43.117",
+      "app": "tests/packages/boto3/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'ssl' has no attribute 'OP_NO_TICKET'",
+>>>>>>> origin/main
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
+<<<<<<< HEAD
           "duration_ms": 251.5,
           "stdout_sha256": "4abf9330540bb09f61462683b1cb46b92dd1b4a57a3f9d1d00b21ff3da255989",
           "stdout_bytes": 501,
           "stdout": "model name='Ada Lovelace' age=36 role='user' tags=['math'] score=2.5\ndump {'name': 'Ada Lovelace', 'age': 36, 'role': 'user', 'tags': ['math'], 'score': 2.5}\njson {\"name\":\"Ada Lovelace\",\"age\":36,\"role\":\"user\",\"tags\":[\"math\"],\"score\":2.5}\npartial {'name': 'Ada Lovelace', 'age': 36, 'role': 'user', 'score': 2.5}\ncopy 37\nerrors 3\nerror ['name'] string_too_short\nerror ['age'] greater_than_equal\nerror ['score'] greater_than\nschema ['age', 'name', 'role', 'score', 'tags'] ['name', 'age']\nrebuild Grace\n",
+=======
+          "duration_ms": 300.1,
+          "stdout_sha256": "7baaccf632a016b1289ccf141f824cc06a3b20027751ccfccda057b700e437dd",
+          "stdout_bytes": 83,
+          "stdout": "buckets ['demo', 'backup']\ntable users 3\nsession_region us-east-1\nversion 1.43.117\n",
+>>>>>>> origin/main
           "stderr_tail": ""
         },
         "jit": {
           "exit": 1,
           "timed_out": false,
+<<<<<<< HEAD
           "duration_ms": 5988.0,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
           "stderr_tail": "error[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:106:5\n     |\n 106 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\n\nerror[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:123:5\n     |\n 123 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\n\nerror[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:143:5\n     |\n 143 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\n\nerror[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:159:5\n     |\n 159 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\nerror: could not compile '/tmp/hydro-apps-qi1m24q1/app.py' due to 4 previous error(s)\n"
+=======
+          "duration_ms": 4487.4,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'ssl' has no attribute 'OP_NO_TICKET'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/botocore/httpsession.py:39:21\n    |\n 39 |     from ssl import OP_NO_TICKET, PROTOCOL_TLS_CLIENT\n    |                     ^^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-rvwzirxd/app.py' due to 1 previous error(s)\n"
+>>>>>>> origin/main
         },
         "aot": null
       },
       "aot_build": null
     },
     {
+<<<<<<< HEAD
       "rank": 17,
       "name": "pydantic-core",
       "kind": "native",
@@ -188,31 +232,56 @@
       "app": "tests/packages/pydantic_core/app.py",
       "status": "runtime_error",
       "detail": "jit: NameError: name 'CoreConfig' is not defined",
+=======
+      "rank": 4,
+      "name": "certifi",
+      "kind": "pure",
+      "version": "2026.11.20",
+      "app": "tests/packages/certifi/app.py",
+      "status": "runtime_error",
+      "detail": "jit: AttributeError: module 'importlib.resources' has no attribute '_traversable_enter'",
+>>>>>>> origin/main
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
+<<<<<<< HEAD
           "duration_ms": 57.4,
           "stdout_sha256": "de6eeee8cc118b7afeb230f88de91fbd505aeda05931af2514eec841484998ad",
           "stdout_bytes": 128,
           "stdout": "valid {'x': 3, 'y': 'ok'}\njson {'x': 4}\nerrors 1\nfirst int_parsing ['x']\nfrom_json {'a': [1, 2]}\nto_json {\"b\":2}\nversion 2.50.5\n",
+=======
+          "duration_ms": 42.1,
+          "stdout_sha256": "d04fe433784cef0da41e9cbc37910a997800991bf94c6002dbb8dad8097077d1",
+          "stdout_bytes": 83,
+          "stdout": "exists True\nname cacert.pem\ncerts 113\nheader \ncontents_match True\nhas_fixture True\n",
+>>>>>>> origin/main
           "stderr_tail": ""
         },
         "jit": {
           "exit": 1,
           "timed_out": false,
+<<<<<<< HEAD
           "duration_ms": 2955.7,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
           "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-0e5nbl8i/app.py\", line 31, in pydantic_core.<module>\nNameError: name 'CoreConfig' is not defined\n"
+=======
+          "duration_ms": 20.1,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-gdazkvwl/app.py\", line 41, in certifi.core.where\nAttributeError: module 'importlib.resources' has no attribute '_traversable_enter'\n"
+>>>>>>> origin/main
         },
         "aot": null
       },
       "aot_build": null
     },
     {
+<<<<<<< HEAD
       "rank": 18,
       "name": "numpy",
       "kind": "native",
@@ -220,31 +289,120 @@
       "app": "tests/packages/numpy/app.py",
       "status": "compile_error",
       "detail": "jit: error[HYD0002]: 'from numpy.f2py.auxfuncs import *' is not supported while 'numpy.f2py.auxfuncs' is still initializing",
+=======
+      "rank": 6,
+      "name": "urllib3",
+      "kind": "pure",
+      "version": "2.8.0",
+      "app": "tests/packages/urllib3/app.py",
+      "status": "runtime_error",
+      "detail": "jit: TypeError: NamedTuple() takes no arguments",
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 175.7,
-          "stdout_sha256": "c10226b48018d07a4735428191498f98532eaa8e8af80737dbaabcc9cdaf4cc0",
-          "stdout_bytes": 217,
-          "stdout": "a [[0, 1, 2], [3, 4, 5]]\nsum [[1, 2, 3], [4, 5, 6]]\nmatmul [[3, 3], [12, 12]]\nmean 2.5 sum 15\nbroadcast [[10, 11, 12], [20, 21, 22]]\nlinalg [0.2, 0.6]\ndtype float64\nslice [[1, 2], [4, 5]]\nwhere [[0, 0, 0], [3, 4, 5]]\n",
+          "duration_ms": 582.3,
+          "stdout_sha256": "d8d08b49452b3ef3c4bf60f8137f6a5ade53d262474458ca31801e86b7fa057e",
+          "stdout_bytes": 90,
+          "stdout": "status 200\npath /hello?x=1\njson python-urllib3/2.8.0\nparsed /hello x=1\nhelpers True 2.8.0\n",
           "stderr_tail": ""
         },
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 6191.7,
+          "duration_ms": 6539.0,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "error[HYD0002]: 'from numpy.f2py.auxfuncs import *' is not supported while 'numpy.f2py.auxfuncs' is still initializing\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/numpy/f2py/crackfortran.py:162:23\n     |\n 162 | from .auxfuncs import *\n     |                       ^\nerror: could not compile '/tmp/hydro-apps-tif96owh/app.py' due to 1 previous error(s)\n"
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-11f5nqji/app.py\", line 86, in urllib3.util.url.<module>\nTypeError: NamedTuple() takes no arguments\n"
         },
         "aot": null
       },
       "aot_build": null
     },
     {
+      "rank": 8,
+      "name": "requests",
+      "kind": "pure",
+      "version": "2.34.2",
+      "app": "tests/packages/requests/app.py",
+      "status": "runtime_error",
+      "detail": "jit: AttributeError: module 'codecs' has no attribute 'BufferedIncrementalEncoder'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 623.1,
+          "stdout_sha256": "5ec8d12c534d997b5477fb88ecb92c3782f762edbce8b8c90840f3b40c07fb57",
+          "stdout_bytes": 177,
+          "stdout": "get 200 {'method': 'GET', 'path': '/items?q=a+b'}\npost 200 {'method': 'POST', 'echo': {'n': 3}}\nencoding utf-8 application/json\nprepared GET <base>/prepared?z=1\nexceptions True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 10259.8,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-iaqctyh6/app.py\", line 272, in encodings.idna.<module>\nAttributeError: module 'codecs' has no attribute 'BufferedIncrementalEncoder'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 13,
+      "name": "python-dateutil",
+      "kind": "pure",
+      "version": "2.9.0.post0",
+      "app": "tests/packages/python_dateutil/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'fractions' has no attribute 'gcd'",
+>>>>>>> origin/main
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+<<<<<<< HEAD
+          "duration_ms": 175.7,
+          "stdout_sha256": "c10226b48018d07a4735428191498f98532eaa8e8af80737dbaabcc9cdaf4cc0",
+          "stdout_bytes": 217,
+          "stdout": "a [[0, 1, 2], [3, 4, 5]]\nsum [[1, 2, 3], [4, 5, 6]]\nmatmul [[3, 3], [12, 12]]\nmean 2.5 sum 15\nbroadcast [[10, 11, 12], [20, 21, 22]]\nlinalg [0.2, 0.6]\ndtype float64\nslice [[1, 2], [4, 5]]\nwhere [[0, 0, 0], [3, 4, 5]]\n",
+=======
+          "duration_ms": 31.7,
+          "stdout_sha256": "b2b9eb129767f207faa0a6e8380f53258b8304d22783cb05997ab0eeff34a08b",
+          "stdout_bytes": 179,
+          "stdout": "iso 2024-03-05T12:30:00+00:00\ntext 2024-03-05\nrelative 2024-02-29T00:00:00\ndelta 2 0 0\ndelta_add 2024-03-04\nrrule ['2024-01-01', '2024-02-01', '2024-03-01']\ntz True\noffset 7200.0\n",
+>>>>>>> origin/main
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+<<<<<<< HEAD
+          "duration_ms": 6191.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: 'from numpy.f2py.auxfuncs import *' is not supported while 'numpy.f2py.auxfuncs' is still initializing\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/numpy/f2py/crackfortran.py:162:23\n     |\n 162 | from .auxfuncs import *\n     |                       ^\nerror: could not compile '/tmp/hydro-apps-tif96owh/app.py' due to 1 previous error(s)\n"
+=======
+          "duration_ms": 871.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'fractions' has no attribute 'gcd'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/rrule.py:27:27\n    |\n 27 |     from fractions import gcd\n    |                           ^^^\nerror: could not compile '/tmp/hydro-apps-o4g06r3f/app.py' due to 1 previous error(s)\n"
+>>>>>>> origin/main
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+<<<<<<< HEAD
       "rank": 30,
       "name": "markupsafe",
       "kind": "native",
@@ -284,31 +442,56 @@
       "app": "tests/packages/protobuf/app.py",
       "status": "compile_error",
       "detail": "jit: error[HYD0103]: codecs.raw_unicode_escape_decode() takes 1 to 2 argument(s) (3 given)",
+=======
+      "rank": 27,
+      "name": "botocore",
+      "kind": "pure",
+      "version": "1.43.117",
+      "app": "tests/packages/botocore/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'ssl' has no attribute 'OP_NO_TICKET'",
+>>>>>>> origin/main
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
+<<<<<<< HEAD
           "duration_ms": 43.0,
           "stdout_sha256": "9cbad800486ed98f3ff0b3b8104d9bc99951f521d27c6a054b660c9932c58564",
           "stdout_bytes": 121,
           "stdout": "json 2023-11-14T22:13:20.000000005Z\nbytes 0880e2cfaa061005\nroundtrip 1700000000 5\nwrapper 7 0807\nstruct 1.0 x\nfield id 3\n",
+=======
+          "duration_ms": 179.5,
+          "stdout_sha256": "079e3485ab2e55f22b20bbe48c0824dfc2323a55144ec776f80b35ba11c5b2ce",
+          "stdout_bytes": 81,
+          "stdout": "buckets ['alpha', 'beta']\nservice s3\nregion us-east-1\nerror 404\nversion 1.43.117\n",
+>>>>>>> origin/main
           "stderr_tail": ""
         },
         "jit": {
           "exit": 1,
           "timed_out": false,
+<<<<<<< HEAD
           "duration_ms": 349.6,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
           "stderr_tail": "error[HYD0103]: codecs.raw_unicode_escape_decode() takes 1 to 2 argument(s) (3 given)\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/encodings/raw_unicode_escape.py:26:16\n    |\n 26 |         return codecs.raw_unicode_escape_decode(input, errors, final)\n    |                ^\n\nerror[HYD0103]: codecs.raw_unicode_escape_decode() takes 1 to 2 argument(s) (3 given)\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/encodings/raw_unicode_escape.py:33:16\n    |\n 33 |         return codecs.raw_unicode_escape_decode(input, errors, False)\n    |                ^\nerror: could not compile '/tmp/hydro-apps-_pa63pm8/app.py' due to 2 previous error(s)\n"
+=======
+          "duration_ms": 4194.6,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'ssl' has no attribute 'OP_NO_TICKET'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/botocore/httpsession.py:39:21\n    |\n 39 |     from ssl import OP_NO_TICKET, PROTOCOL_TLS_CLIENT\n    |                     ^^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-4ghwsr0j/app.py' due to 1 previous error(s)\n"
+>>>>>>> origin/main
         },
         "aot": null
       },
       "aot_build": null
     },
     {
+<<<<<<< HEAD
       "rank": 40,
       "name": "pandas",
       "kind": "native",
@@ -348,20 +531,37 @@
       "app": "tests/packages/pillow/app.py",
       "status": "runtime_error",
       "detail": "jit: TypeError: object.__new__() takes exactly one argument (the type to instantiate)",
+=======
+      "rank": 32,
+      "name": "httpcore",
+      "kind": "pure",
+      "version": "1.0.9",
+      "app": "tests/packages/httpcore/app.py",
+      "status": "runtime_error",
+      "detail": "jit: ValueError: call stack is not deep enough",
+>>>>>>> origin/main
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
+<<<<<<< HEAD
           "duration_ms": 83.6,
           "stdout_sha256": "724b998b3ee0c8337f309863886df4d2b19617a9234bed2eaec539c8a6f7eed5",
           "stdout_bytes": 144,
           "stdout": "size (8, 8) RGB\npixel (0, 255, 0)\ncrop (4, 4)\nresize (4, 4)\nfilter (8, 8)\nconvert 150\npng_header b'\\x89PNG'\npng_bytes True\nroundtrip (8, 8) RGB\n",
+=======
+          "duration_ms": 576.5,
+          "stdout_sha256": "e507499b1b86dcf40c12fae9458a2c84aa5a23bd180a684ab98149d1f748fd61",
+          "stdout_bytes": 56,
+          "stdout": "status 200\nbody hello /demo\nheader None\nmodule httpcore\n",
+>>>>>>> origin/main
           "stderr_tail": ""
         },
         "jit": {
           "exit": 1,
           "timed_out": false,
+<<<<<<< HEAD
           "duration_ms": 7049.1,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
@@ -751,6 +951,13 @@
           "stdout_bytes": 0,
           "stdout": "",
           "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-u01re3h3/app.py\", line 45, in grpc._typing.<module>\nImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/grpc/_cython/cygrpc.cpython-314-x86_64-linux-gnu.so: undefined symbol: PySequence_GetSlice\n"
+=======
+          "duration_ms": 5168.1,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/anyio/_lazyimport.py\", line 19, in install_lazy_importer\nValueError: call stack is not deep enough\n"
+>>>>>>> origin/main
         },
         "aot": null
       },

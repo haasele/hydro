@@ -1788,6 +1788,7 @@ module rich.status
 module multiprocessing
   fn Process min=1 max=3 ret=Any params=["target", "args", "name"] dynamic_keywords=false
   fn Queue min=0 max=1 ret=Any params=["maxsize"] dynamic_keywords=false
+  fn RLock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn Pool min=0 max=1 ret=Any params=["processes"] dynamic_keywords=false
   fn cpu_count min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn get_start_method min=0 max=1 ret=Str params=["allow_none"] dynamic_keywords=false
@@ -2033,6 +2034,7 @@ module _weakref
   fn getweakrefcount min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn getweakrefs min=1 max=1 ret=List params=[] dynamic_keywords=false
   fn _remove_dead_weakref min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn _weakref_ref_new min=2 max=3 ret=Any params=[] dynamic_keywords=false
   fn _weakref_ref_init min=2 max=3 ret=None params=[] dynamic_keywords=false
   fn _weakref_ref_call min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _weakref_ref_eq min=2 max=2 ret=Bool params=[] dynamic_keywords=false
@@ -2051,16 +2053,16 @@ module _weakref
   const CallableProxyType ty=Any
   const ProxyTypes ty=Tuple
 module re
-  fn search min=2 max=3 ret=Any params=[] dynamic_keywords=false
-  fn match min=2 max=3 ret=Any params=[] dynamic_keywords=false
-  fn fullmatch min=2 max=3 ret=Any params=[] dynamic_keywords=false
-  fn findall min=2 max=3 ret=List params=[] dynamic_keywords=false
-  fn sub min=3 max=6 ret=Any params=[] dynamic_keywords=false
-  fn subn min=3 max=6 ret=Tuple params=[] dynamic_keywords=false
-  fn split min=2 max=5 ret=List params=[] dynamic_keywords=false
+  fn search min=2 max=3 ret=Any params=["pattern", "string", "flags"] dynamic_keywords=false
+  fn match min=2 max=3 ret=Any params=["pattern", "string", "flags"] dynamic_keywords=false
+  fn fullmatch min=2 max=3 ret=Any params=["pattern", "string", "flags"] dynamic_keywords=false
+  fn findall min=2 max=3 ret=List params=["pattern", "string", "flags"] dynamic_keywords=false
+  fn sub min=3 max=6 ret=Any params=["pattern", "repl", "string", "count", "flags"] dynamic_keywords=false
+  fn subn min=3 max=6 ret=Tuple params=["pattern", "repl", "string", "count", "flags"] dynamic_keywords=false
+  fn split min=2 max=5 ret=List params=["pattern", "string", "maxsplit", "flags"] dynamic_keywords=false
   fn purge min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn escape min=1 max=1 ret=Any params=[] dynamic_keywords=false
-  fn compile min=1 max=6 ret=Any params=[] dynamic_keywords=false
+  fn compile min=1 max=6 ret=Any params=["pattern", "flags"] dynamic_keywords=false
   fn _compile min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn ascii_tolower min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn unicode_tolower min=1 max=1 ret=Int params=[] dynamic_keywords=false
@@ -3798,7 +3800,15 @@ module importlib.metadata
 module importlib.resources
   fn files min=1 max=1 ret=Any params=["package"] dynamic_keywords=false
   fn as_file min=1 max=1 ret=Any params=["path"] dynamic_keywords=false
+  fn path min=1 max=18446744073709551615 ret=Any params=["anchor"] dynamic_keywords=true
+  fn read_text min=1 max=18446744073709551615 ret=Str params=["anchor"] dynamic_keywords=true
+  fn read_binary min=1 max=18446744073709551615 ret=Bytes params=["anchor"] dynamic_keywords=true
+  fn open_text min=1 max=18446744073709551615 ret=Any params=["anchor"] dynamic_keywords=true
+  fn open_binary min=1 max=18446744073709551615 ret=Any params=["anchor"] dynamic_keywords=true
+  fn is_resource min=1 max=18446744073709551615 ret=Bool params=["anchor"] dynamic_keywords=true
   fn _traversable_init min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn _traversable_enter min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn _traversable_exit min=4 max=4 ret=None params=[] dynamic_keywords=false
   fn _traversable_joinpath min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
   fn _traversable_read_text min=1 max=3 ret=Str params=[] dynamic_keywords=false
   fn _traversable_read_bytes min=1 max=1 ret=Bytes params=[] dynamic_keywords=false
@@ -5306,16 +5316,16 @@ module _typing
   const _prohibited ty=Any
   const _ASSERT_NEVER_REPR_MAX_LENGTH ty=Int
 module _sre
-  fn search min=2 max=3 ret=Any params=[] dynamic_keywords=false
-  fn match min=2 max=3 ret=Any params=[] dynamic_keywords=false
-  fn fullmatch min=2 max=3 ret=Any params=[] dynamic_keywords=false
-  fn findall min=2 max=3 ret=List params=[] dynamic_keywords=false
-  fn sub min=3 max=6 ret=Any params=[] dynamic_keywords=false
-  fn subn min=3 max=6 ret=Tuple params=[] dynamic_keywords=false
-  fn split min=2 max=5 ret=List params=[] dynamic_keywords=false
+  fn search min=2 max=3 ret=Any params=["pattern", "string", "flags"] dynamic_keywords=false
+  fn match min=2 max=3 ret=Any params=["pattern", "string", "flags"] dynamic_keywords=false
+  fn fullmatch min=2 max=3 ret=Any params=["pattern", "string", "flags"] dynamic_keywords=false
+  fn findall min=2 max=3 ret=List params=["pattern", "string", "flags"] dynamic_keywords=false
+  fn sub min=3 max=6 ret=Any params=["pattern", "repl", "string", "count", "flags"] dynamic_keywords=false
+  fn subn min=3 max=6 ret=Tuple params=["pattern", "repl", "string", "count", "flags"] dynamic_keywords=false
+  fn split min=2 max=5 ret=List params=["pattern", "string", "maxsplit", "flags"] dynamic_keywords=false
   fn purge min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn escape min=1 max=1 ret=Any params=[] dynamic_keywords=false
-  fn compile min=1 max=6 ret=Any params=[] dynamic_keywords=false
+  fn compile min=1 max=6 ret=Any params=["pattern", "flags"] dynamic_keywords=false
   fn _compile min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn ascii_tolower min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn unicode_tolower min=1 max=1 ret=Int params=[] dynamic_keywords=false
@@ -6103,6 +6113,7 @@ module _asyncio
 module _multiprocessing
   fn Process min=1 max=3 ret=Any params=["target", "args", "name"] dynamic_keywords=false
   fn Queue min=0 max=1 ret=Any params=["maxsize"] dynamic_keywords=false
+  fn RLock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn Pool min=0 max=1 ret=Any params=["processes"] dynamic_keywords=false
   fn cpu_count min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn get_start_method min=0 max=1 ret=Str params=["allow_none"] dynamic_keywords=false

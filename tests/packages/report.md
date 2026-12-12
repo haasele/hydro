@@ -8,14 +8,21 @@ An app passes only when the oracle, Hydro JIT and (unless `--no-aot`) the AOT bi
 
 | Status | Packages |
 | --- | ---: |
+<<<<<<< HEAD
 | compile_error | 9 |
 | runtime_error | 14 |
 | **Total** | 23 |
+=======
+| compile_error | 3 |
+| runtime_error | 4 |
+| **Total** | 7 |
+>>>>>>> origin/main
 
 ## Packages
 
 | # | Package | Kind | Version | Status | Detail |
 | ---: | --- | --- | --- | --- | --- |
+<<<<<<< HEAD
 | 7 | `charset-normalizer` | native | 3.5.3 | runtime_error | jit: ImportError: module definition 'cd' uses Py_mod_create, which is not supported |
 | 9 | `cryptography` | native | 51.0.1 | compile_error | jit: error[HYD0201]: module 'cryptography.hazmat.bindings._rust' does not export a function named 'exceptions' |
 | 10 | `pyyaml` | native | 6.0.4 | runtime_error | jit: TypeError: object.__init__() takes exactly one argument (the instance to initialize) |
@@ -39,3 +46,12 @@ An app passes only when the oracle, Hydro JIT and (unless `--no-aot`) the AOT bi
 | 90 | `greenlet` | native | 3.5.6 | runtime_error | jit: ImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/greenlet/_gre… |
 | 91 | `regex` | native | 2026.12.10 | runtime_error | jit: ImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/regex/_regex.… |
 | 100 | `grpcio` | native | 1.86.0 | runtime_error | jit: ImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/grpc/_cython/… |
+=======
+| 1 | `boto3` | pure | 1.43.117 | compile_error | jit: error[HYD0201]: module 'ssl' has no attribute 'OP_NO_TICKET' |
+| 4 | `certifi` | pure | 2026.11.20 | runtime_error | jit: AttributeError: module 'importlib.resources' has no attribute '_traversable_enter' |
+| 6 | `urllib3` | pure | 2.8.0 | runtime_error | jit: TypeError: NamedTuple() takes no arguments |
+| 8 | `requests` | pure | 2.34.2 | runtime_error | jit: AttributeError: module 'codecs' has no attribute 'BufferedIncrementalEncoder' |
+| 13 | `python-dateutil` | pure | 2.9.0.post0 | compile_error | jit: error[HYD0201]: module 'fractions' has no attribute 'gcd' |
+| 27 | `botocore` | pure | 1.43.117 | compile_error | jit: error[HYD0201]: module 'ssl' has no attribute 'OP_NO_TICKET' |
+| 32 | `httpcore` | pure | 1.0.9 | runtime_error | jit: ValueError: call stack is not deep enough |
+>>>>>>> origin/main

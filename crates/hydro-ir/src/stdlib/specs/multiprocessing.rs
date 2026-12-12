@@ -2,9 +2,12 @@
 
 use super::super::prelude::*;
 
-pub(crate) static MULTIPROCESSING_FUNCTIONS: [FunctionSpec; 11] = [
+pub(crate) static MULTIPROCESSING_FUNCTIONS: [FunctionSpec; 12] = [
         kw("Process", 1, 3, Type::Any, &["target", "args", "name"]),
         kw("Queue", 0, 1, Type::Any, &["maxsize"]),
+        // `multiprocessing.RLock`: the reentrant lock factory re-exported from
+        // the synchronize module.
+        f("RLock", 0, 0, Type::Any),
         kw("Pool", 0, 1, Type::Any, &["processes"]),
         f("cpu_count", 0, 0, Type::Int),
         // `get_start_method(allow_none=False)` / `set_start_method(method,
