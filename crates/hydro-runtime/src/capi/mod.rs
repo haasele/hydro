@@ -10536,6 +10536,39 @@ pub extern "C" fn PyMapping_Items(object: *mut ShimObject) -> *mut ShimObject {
     new_object(ShimKind::List(list))
 }
 
+/// `PyMapping_Keys`: the mapping's keys, as `keys()` returns them.
+///
+/// A shim dict is enumerated directly into a new list; every other mapping is
+/// asked through its `keys()` method, exactly like CPython.
+#[no_mangle]
+pub extern "C" fn PyMapping_Keys(object: *mut ShimObject) -> *mut ShimObject {
+    if object.is_null() {
+        bad_internal_call();
+        return ptr::null_mut();
+    }
+    if let Some(ShimKind::Dict(pairs)) = kind_ref(object) {
+        let mut list = Vec::with_capacity(pairs.len());
+        for &(key, _) in pairs {
+            inc_ref(key as *mut ShimObject);
+            list.push(key);
+        }
+        return new_object(ShimKind::List(list));
+    }
+    let keys = match attribute_lookup(object, "keys") {
+        Ok(keys) => keys,
+        Err(_) => {
+            set_error(format!(
+                "TypeError: argument of type '{}' is not a mapping",
+                object_type_name(object)
+            ));
+            return ptr::null_mut();
+        }
+    };
+    let result = PyObject_CallNoArgs(keys);
+    dec_ref(keys);
+    result
+}
+
 /// Releases handles returned by [`iterable_elements`].
 fn release_elements(elements: &[usize]) {
     for &element in elements {
@@ -16195,6 +16228,7 @@ pub(crate) fn anchor() {
         types::PyMapping_Size as *const (),
         types::PyMapping_GetItemString as *const (),
         types::PyMapping_SetItemString as *const (),
+        PyMapping_Keys as *const (),
         types::PyObject_Length as *const (),
         types::PyObject_Size as *const (),
         types::PyObject_GetItem as *const (),
@@ -16382,6 +16416,7 @@ pub(crate) fn anchor() {
         unicode_api::PyUnicode_CopyCharacters as *const (),
         unicode_api::PyUnicode_DecodeLocale as *const (),
         unicode_api::PyUnicode_DecodeUTF8 as *const (),
+        unicode_api::PyUnicode_DecodeUTF32 as *const (),
         unicode_api::PyUnicode_EncodeLocale as *const (),
         unicode_api::PyUnicode_Equal as *const (),
         unicode_api::PyUnicode_Find as *const (),

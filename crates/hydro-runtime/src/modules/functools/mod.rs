@@ -529,6 +529,7 @@ pub(crate) fn constant(name: &str) -> i64 {
         // are value tuples, so a caller can pass them back explicitly.
         "WRAPPER_ASSIGNMENTS" => default_assigned(),
         "WRAPPER_UPDATES" => default_updated(),
+        "_CacheInfo" => cache_info_class(),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module 'functools' has no attribute '{name}'"),

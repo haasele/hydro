@@ -3667,9 +3667,6 @@ impl<'a> Lowerer<'a> {
             .conditional_members
             .contains(&(module.to_string(), member.to_string()))
         {
-            if std::env::var_os("HYDRO_DEBUG_DEFER").is_some() {
-                eprintln!("DBG may defer conditional {module}.{member}");
-            }
             return true;
         }
         nested && self.may_defer(&format!("{module}.{member}"))

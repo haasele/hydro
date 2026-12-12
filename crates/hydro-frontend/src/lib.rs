@@ -598,9 +598,6 @@ impl ImportScan {
 
     /// Records a module-level member binding inside a branch that may not run.
     fn record_conditional_member(&mut self, module: &str, member: &str) {
-        if std::env::var_os("HYDRO_DEBUG_DEFER").is_some() {
-            eprintln!("DBG conditional member {module}.{member}");
-        }
         let edge = (module.to_string(), member.to_string());
         if !self.conditional_members.contains(&edge) {
             self.conditional_members.push(edge);
@@ -2028,7 +2025,25 @@ impl ModuleLoader {
             let full = format!("{module_name}.{}", alias.name);
             let exists = self.by_name.contains_key(&full)
                 || resolve_module(&module_search_roots(importer_dir, root), &full).is_some();
-            if exists && !self.link_relative_target(&full, importer_dir, root, scan, None) {
+            if !exists {
+                continue;
+            }
+            // The submodule is initializing right now because it imported this
+            // unit back (`PIL.Image` imports `ImageFilter`, which imports
+            // `Image` from a method). No dependency edge is possible without a
+            // cycle, but the target is a linked unit of this program: keep the
+            // binding as a deferred module stub so the lowerer binds the module
+            // value from the registry at call time instead of rejecting the
+            // missing package attribute.
+            if self
+                .stack
+                .iter()
+                .any(|(_, frame)| frame.as_str() == full.as_str())
+            {
+                scan.record_deferred(&full, None);
+                continue;
+            }
+            if !self.link_relative_target(&full, importer_dir, root, scan, None) {
                 return false;
             }
         }
