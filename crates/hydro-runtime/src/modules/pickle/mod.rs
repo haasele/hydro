@@ -715,11 +715,11 @@ fn pickle_load(args: &[i64]) -> i64 {
 /// `pickle.dumps(obj, protocol=None)` / `pickle.dump(obj, file, protocol=None,
 /// *, fix_imports=True, buffer_callback=None)`.
 ///
-/// `dumps` returns the HYD1 payload as one hexadecimal string and `dump`
-/// writes that same text to a file object: UTF-8 bytes into binary files, the
-/// `str` into text files. `fix_imports` and `buffer_callback` are accepted and
-/// ignored because HYD1 stores class references inline and has no out-of-band
-/// buffers.
+/// `dumps` returns the HYD1 payload as `bytes` (the hexadecimal text, matching
+/// CPython's bytes return) and `dump` writes that same text to a file object:
+/// UTF-8 bytes into binary files, the `str` into text files. `fix_imports` and
+/// `buffer_callback` are accepted and ignored because HYD1 stores class
+/// references inline and has no out-of-band buffers.
 fn pickle_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "dumps" | "_dumps" => {
@@ -727,7 +727,7 @@ fn pickle_call(function: &str, args: &[i64]) -> i64 {
                 return raised;
             }
             match serialize::encode(args[0], false) {
-                Ok(bytes) => value::str_alloc(serialize::to_hex(&bytes)),
+                Ok(bytes) => value::bytes_new(serialize::to_hex(&bytes).into_bytes()),
                 Err(error) => pickle_error(error, false),
             }
         }

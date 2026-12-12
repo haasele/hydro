@@ -1296,6 +1296,70 @@ fn is_descriptor_function(item: i64) -> bool {
     }
 }
 
+/// Whether a function value is a Python-defined function descriptor.
+///
+/// CPython's `function` type implements `__get__`; bound methods, `partial`,
+/// native callables and builtin type spellings do not reach this shape.
+fn is_plain_function(function: i64) -> bool {
+    value::as_function(function).is_some_and(|function| {
+        matches!(
+            &function.body,
+            value::FunctionBody::Wrapper { .. }
+                | value::FunctionBody::Host { .. }
+                | value::FunctionBody::Exec { .. }
+        )
+    })
+}
+
+/// `function.__get__(instance, owner)`: binds a plain Python function.
+///
+/// With a receiver this yields a bound method (so `f.__get__(obj, C)()` and
+/// `inspect.getattr_static`'s static lookup see the same callable as class
+/// attribute access); `instance is None` returns the function itself, exactly
+/// like CPython's `function_descr_get`.
+extern "C" fn function_get_trampoline(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes the three declared slots in order.
+    let function = unsafe { *argv };
+    let instance = unsafe { *argv.add(1) };
+    if instance == NONE {
+        return function;
+    }
+    let name = value::as_function(function)
+        .map(|function| function.name.clone())
+        .unwrap_or_else(|| "function".to_string());
+    value::bound_method_snapshot(instance, name, function)
+}
+
+/// Builds the `function.__get__` bound method for `function`.
+fn function_descriptor_get_value(function: i64) -> i64 {
+    let getter = value::native_function_new("builtins", "function.__get__", 3);
+    value::function_set_signature(
+        getter,
+        vec![
+            value::ParamMeta {
+                name: "self".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            value::ParamMeta {
+                name: "instance".to_string(),
+                kind: ParamKind::PosOnly,
+                default: None,
+            },
+            value::ParamMeta {
+                name: "owner".to_string(),
+                kind: ParamKind::PosOnly,
+                default: Some(NONE),
+            },
+        ],
+    );
+    value::function_set_full_entry(getter, function_get_trampoline as *const () as usize);
+    let roots = crate::heap::root_values(&[function, getter]);
+    let bound = value::partial_new(getter, vec![function]);
+    crate::heap::release_roots(roots);
+    bound
+}
+
 /// Whether a class-namespace entry is a data descriptor.
 ///
 /// Properties are data descriptors; an object whose class implements
@@ -2929,6 +2993,30 @@ pub(crate) fn call_kw(
             }
             return bytes_method_kw(obj, data, "bytes", &method, &mut args, &keywords);
         }
+    }
+    if value::as_pattern(obj).is_some() {
+        // `Pattern.match(string, pos=0, endpos=...)`, `sub(repl, string,
+        // count=...)` and friends bind their trailing positional parameters by
+        // name; the positional dispatcher then sees the full slot vector.
+        let params: &[&str] = match method.as_str() {
+            "search" | "match" | "fullmatch" | "findall" | "finditer" => {
+                &["string", "pos", "endpos"]
+            }
+            "sub" | "subn" => &["repl", "string", "count"],
+            "split" => &["string", "maxsplit"],
+            _ => &[],
+        };
+        if params.is_empty() {
+            return keywords.reject("Pattern", &method);
+        }
+        let min = match method.as_str() {
+            "sub" | "subn" => 2,
+            _ => 1,
+        };
+        if let Err(err) = keywords.bind("Pattern", &method, params, min, &mut args) {
+            return err;
+        }
+        return crate::modules::re::pattern_method(obj, &method, args.as_slice());
     }
     if value::as_path(obj).is_some() {
         return path_method_kw(obj, &method, &mut args, &keywords);
@@ -5730,6 +5818,13 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
         if attr == "__func__" {
             return obj;
+        }
+        // CPython's plain `function` type is a descriptor: `f.__get__(obj, C)`
+        // binds `obj` as the first argument (class access passes `None` and
+        // returns `f`). `inspect.getattr_static`-based lookup in pluggy/attrs
+        // calls this directly instead of `getattr`.
+        if attr == "__get__" && is_plain_function(obj) {
+            return function_descriptor_get_value(obj);
         }
         return match attr {
             // Every function value is callable; `hasattr(f, "__call__")` and
