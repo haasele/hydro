@@ -249,6 +249,35 @@ fn setlogmask(args: &[i64]) -> i64 {
     value::encode_int(i64::from(previous)).unwrap_or(NONE)
 }
 
+/// `syslog.LOG_MASK(priority)`: the single-priority mask `1 << priority`.
+fn log_mask(args: &[i64]) -> i64 {
+    let Some(&priority) = args.first() else {
+        return type_error("LOG_MASK() missing required argument 'pri' (pos 1)");
+    };
+    let Some(priority) = value::as_integer(priority) else {
+        return type_error(&format!(
+            "LOG_MASK() argument 'pri' must be an integer, not {}",
+            value::type_name(priority)
+        ));
+    };
+    value::bigint_new((num_bigint::BigInt::from(1)) << priority)
+}
+
+/// `syslog.LOG_UPTO(priority)`: the mask of every priority up to `priority`
+/// (`(1 << (priority + 1)) - 1`).
+fn log_upto(args: &[i64]) -> i64 {
+    let Some(&priority) = args.first() else {
+        return type_error("LOG_UPTO() missing required argument 'pri' (pos 1)");
+    };
+    let Some(priority) = value::as_integer(priority) else {
+        return type_error(&format!(
+            "LOG_UPTO() argument 'pri' must be an integer, not {}",
+            value::type_name(priority)
+        ));
+    };
+    value::bigint_new((num_bigint::BigInt::from(1) << (priority + 1)) - 1)
+}
+
 #[cfg(unix)]
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
@@ -256,6 +285,8 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "syslog" => syslog(args),
         "closelog" => closelog(args),
         "setlogmask" => setlogmask(args),
+        "LOG_MASK" => log_mask(args),
+        "LOG_UPTO" => log_upto(args),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module 'syslog' has no attribute '{function}'"),

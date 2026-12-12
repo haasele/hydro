@@ -12,11 +12,17 @@ use super::super::prelude::*;
 /// is the one `kw_dynamic` entry.
 pub(crate) static DATETIME_FUNCTIONS: [FunctionSpec; 46] = [
         // Class-level constructors (`@staticmethod`s in CPython).
-        f("_datetime_now", 0, 1, Type::Any),
+        kw("_datetime_now", 0, 1, Type::Any, &["tz"]),
         f("_datetime_utcnow", 0, 0, Type::Any),
         f("_date_today", 0, 0, Type::Any),
         f("_datetime_today", 0, 0, Type::Any),
-        f("_datetime_fromtimestamp", 1, 2, Type::Any),
+        kw(
+            "_datetime_fromtimestamp",
+            1,
+            2,
+            Type::Any,
+            &["timestamp", "tz"],
+        ),
         f("_datetime_combine", 2, 2, Type::Any),
         // Classmethod bodies landed for the date/datetime API.
         f("_date_fromordinal", 1, 1, Type::Any),

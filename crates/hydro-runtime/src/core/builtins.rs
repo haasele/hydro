@@ -2768,6 +2768,37 @@ fn recover_function_signature(function: i64) -> Option<Vec<value::ParamMeta>> {
     None
 }
 
+/// The keyword-bindable signature of a native module function, taken from its
+/// `ModuleSpec`.
+///
+/// Native function values carry no attached metadata, so a call that reaches
+/// the generic binder (a class-attribute method such as
+/// `datetime.fromtimestamp(t, tz=...)`) would otherwise reject keywords. The
+/// spec's declared parameter names restore CPython's positional-or-keyword
+/// binding; parameters past `min_args` default to `None`, which every native
+/// dispatcher already treats as "use the default".
+fn native_spec_signature(function: i64) -> Option<Vec<value::ParamMeta>> {
+    let func = value::as_function(function)?;
+    let FunctionBody::Native { module, name } = &func.body else {
+        return None;
+    };
+    let spec = hydro_ir::stdlib::function(module, name)?;
+    if spec.params.is_empty() {
+        return None;
+    }
+    Some(
+        spec.params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| value::ParamMeta {
+                name: (*param).to_string(),
+                kind: ParamKind::Positional,
+                default: (index >= spec.min_args).then_some(NONE),
+            })
+            .collect(),
+    )
+}
+
 /// The name CPython reports when argument binding fails: the function's
 /// `__name__`, never its `Class.method` qualname. Hydro stores the qualified
 /// name on a method value, so the last component is the plain name; a
@@ -4265,7 +4296,13 @@ pub(crate) fn call_kw(
         if names.is_empty() {
             // A serialized function keeps no attached names; recover the
             // declaration from a live prototype with the same wrapper entry.
-            let Some(recovered) = recover_function_signature(function) else {
+            // A native module function has no attached metadata either, so it
+            // falls back to the parameter names its module spec declares
+            // (`datetime.fromtimestamp(t, tz=...)` is a native method called
+            // through the class attribute).
+            let Some(recovered) =
+                recover_function_signature(function).or_else(|| native_spec_signature(function))
+            else {
                 return exc::raise_with_message(
                     TYPE_ERROR,
                     &format!("{display}() does not accept keyword arguments"),
@@ -5593,12 +5630,13 @@ fn container_instance_new(class: i64, argc: usize, argv: *const i64) -> Option<i
             _ => None,
         }
     })?;
-    // List subclasses without their own `__new__` share the native storage;
-    // tuple subclasses (namedtuple and friends) keep their generated
-    // construction path.
+    // Container subclasses without their own `__new__` share the native
+    // storage. Classes that generate a `__new__` (namedtuple and friends) are
+    // handled by `call_user_new` before this path, and the owner check below
+    // skips any remaining class with a non-native `__new__`.
     if !matches!(
         base,
-        ContainerNew::List | ContainerNew::Set | ContainerNew::Frozenset
+        ContainerNew::Tuple | ContainerNew::List | ContainerNew::Set | ContainerNew::Frozenset
     ) {
         return None;
     }
