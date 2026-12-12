@@ -82,12 +82,12 @@ was not regenerated after this slice.
 
 ### Test counts (canonical — update only here)
 
-`cargo nextest run --workspace` on 2026-12-12: **4011 tests run
-(4011 passed, 1 skipped)**; the per-crate breakdown below sums to 4011:
+`cargo nextest run --workspace` on 2026-12-12: **4028 tests run
+(4028 passed, 1 skipped)**; the per-crate breakdown below sums to 4028:
 
 | Crate | Tests |
 |---|---:|
-| runtime (unit + integration) | 2709 |
+| runtime (unit + integration) | 2726 |
 | frontend | 1011 |
 | codegen | 82 |
 | IR | 77 |
@@ -109,13 +109,11 @@ Other docs must link here instead of repeating the total.
   harness now sets `HYDRO_STDLIB` to the pinned CPython `Lib` tree; the earlier
   159 count used the toolchain's default subset. Report: `docs/COMPATIBILITY.md`, JSON
   `benchmarks/compat/latest.json`.
-- **Official suite:** **83/346 relevant `Lib/test` files pass** under Hydro
-  (triage 2026-12-11, `tests/orch/triage-postclusters.{json,md}`; 31 after Wave
-  A, 66 after the first fix-loop wave). Backlog: 236 `hydro_fail`, 25
-  `timeout`, 2 `expected_fail` (the oracle fails too). Nine files that passed
-  before regressed in the merge of the parallel clusters (`test_abc`, the five
-  `test_codecmaps_*`, `test_finalization`, `test_poll`, `test_type_comments`)
-  and are queued for repair. The strict inventory is
+- **Official suite:** **95/346 relevant `Lib/test` files pass** under Hydro
+  (triage 2026-12-12 after clusters C12-C16, `tests/orch/triage-round2.{json,md}`;
+  31 → 66 → 83 → 84 → 95 over the day's waves). Backlog: 225 `hydro_fail`,
+  24 `timeout`, 2 `expected_fail` (the oracle fails too). The nine regressions
+  of the first parallel merge were repaired (R1). The strict inventory is
   [`docs/FULL_COMPAT.md`](docs/FULL_COMPAT.md); the generated backlog is
   `docs/CPYTHON_TESTS.md`.
 - **Ecosystem:** **5/13 cases pass** under JIT and AOT (python-dateutil,
