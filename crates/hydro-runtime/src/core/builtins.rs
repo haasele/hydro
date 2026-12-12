@@ -3308,6 +3308,14 @@ pub(crate) fn call_kw(
         // positional constructor, so `MyError(msg, name=...)` keeps the
         // class identity and the group/OSError parsers see the real class.
         if let Some(tag) = value::exception_tag_of_derived_class(class) {
+            // `type.__call__` runs a compiled `__new__` before the native
+            // payload exists exactly as it does for a positional call, so a
+            // subclass whose `__new__` accepts keyword-only extras builds
+            // itself here instead of inheriting the built-in exception
+            // constructor's "takes no keyword arguments" contract.
+            if let Some(result) = call_user_new(class, &args, &keywords) {
+                return result;
+            }
             let payload = exc::exception_value_from_call(tag, &args, &[]);
             if exc::pending() {
                 return NONE;

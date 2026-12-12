@@ -13562,8 +13562,48 @@ fn dict_native_method(method: &str, args: &[i64], keywords: &[(String, i64)]) ->
             }
             dict_popitem(receiver, storage)
         }
-        "__getitem__" | "__setitem__" | "__delitem__" | "__contains__" | "__len__" | "get"
-        | "keys" | "values" | "items" | "setdefault" | "pop" | "copy" | "clear" => {
+        // CPython's `dict.__getitem__` slot calls a subclass's `__missing__`
+        // hook on a cache miss, so `collections.Counter`-style mappings and
+        // `urllib.parse._Quoter` keep their lookups. A plain `dict` has no
+        // hook and still raises `KeyError`.
+        "__getitem__" => {
+            if let Some(err) = reject_dict_keywords(method, keywords) {
+                return err;
+            }
+            if let Some(err) = check_arity("dict", method, rest.len(), 1, 1) {
+                return err;
+            }
+            let key = rest[0];
+            if let Some(found) = value::as_dict_data(storage)
+                .and_then(|dict| dict.find(key).map(|position| dict.entries()[position].1))
+            {
+                return found;
+            }
+            if exc::pending() {
+                return NONE;
+            }
+            if value::as_instance(receiver).is_some() {
+                if let Some(class) = value::instance_class_value(receiver) {
+                    if let Some(value::ClassEntry::Method(_, function)) =
+                        value::class_lookup(class, "__missing__")
+                    {
+                        if !value::is_native_dict_method(function) {
+                            let arguments = [key];
+                            return call(
+                                receiver,
+                                b"__missing__".as_ptr(),
+                                11,
+                                arguments.len(),
+                                arguments.as_ptr(),
+                            );
+                        }
+                    }
+                }
+            }
+            exc::raise_key_error(key)
+        }
+        "__setitem__" | "__delitem__" | "__contains__" | "__len__" | "get" | "keys" | "values"
+        | "items" | "setdefault" | "pop" | "copy" | "clear" => {
             if let Some(err) = reject_dict_keywords(method, keywords) {
                 return err;
             }
