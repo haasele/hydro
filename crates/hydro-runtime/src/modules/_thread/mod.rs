@@ -114,6 +114,9 @@ fn thread_error() -> i64 {
 /// literal.
 fn thread_constant(name: &str) -> Option<i64> {
     match name {
+        // CPython's `PY_TIMEOUT_MAX` expressed in seconds: the largest lock
+        // timeout accepted before the nanosecond count overflows a 64-bit int.
+        "TIMEOUT_MAX" => Some(value::float_new(9_223_372_036.854_775)),
         "error" => Some(thread_error()),
         _ => None,
     }

@@ -5218,8 +5218,13 @@ unsafe fn trace(addr: usize) {
                             mark_value(*manager);
                             mark_value(*function);
                         }
-                        FunctionBody::BoundMethod { receiver, .. } => {
+                        FunctionBody::BoundMethod {
+                            receiver, function, ..
+                        } => {
                             mark_value(*receiver);
+                            if *function != crate::value::NONE {
+                                mark_value(*function);
+                            }
                         }
                         // Exec-compiled functions resolve their check names
                         // against these mappings at call time, so both stay

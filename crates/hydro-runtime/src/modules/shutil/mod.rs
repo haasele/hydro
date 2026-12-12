@@ -7,9 +7,11 @@
 //! containers because the runtime has no `tarfile`/`zipfile`).
 //! Path arguments are strings or `pathlib.Path` objects; every other type is
 //! rejected with `TypeError`, and filesystem failures surface as `OSError`
-//! with Python's `[Errno N] message: 'path'` rendering. `copyfileobj` instead
-//! streams between file-like objects through their own `read`/`write`
-//! methods, so their errors propagate unchanged.
+//! with Python's `[Errno N] message: 'path'` rendering, except that a source
+//! which is its own destination raises the module's `SameFileError` subclass,
+//! as `copyfile` does in CPython. `copyfileobj` instead streams between
+//! file-like objects through their own `read`/`write` methods, so their errors
+//! propagate unchanged.
 //!
 //! `copy2` preserves permissions (and file access/modification times where
 //! the platform exposes them); `copy` copies contents and permissions.
@@ -17,11 +19,34 @@
 //! files (sockets, fifos, devices) are rejected by the entry points and
 //! skipped while walking a directory, matching `shutil.copytree`'s
 //! `ignore_dangling_symlinks`-style tolerance for unsupported entries.
+//!
+//! `make_archive` dispatches through the process-global archive-format
+//! registry, which mirrors CPython's `_ARCHIVE_FORMATS` ordered dict:
+//! [`register_archive_format`] adds a callable format,
+//! [`unregister_archive_format`] removes one and [`get_archive_formats`]
+//! reports the `(name, description)` pairs. The built-in formats (`zip`,
+//! `tar`, `gztar`, `bztar`, `xztar`) are installed on first use and write their
+//! container natively; a format a program registers runs its callable with the
+//! keyword arguments CPython's `make_archive` builds.
+//!
+//! `unpack_archive` is the mirror image: it resolves the format through the
+//! process-global unpack-format registry (`_UNPACK_FORMATS`, ordered by
+//! extension), extracts the container natively (see [`archive`]'s readers) and
+//! reports a filename no format claims as `ReadError`. The registry has the same
+//! three entry points as the archive one: [`register_unpack_format`],
+//! [`unregister_unpack_format`] and [`get_unpack_formats`].
+//!
+//! The module's exception classes (`Error`, `SameFileError`, `RegistryError`,
+//! `ReadError`, `_GiveupOnFastCopy`) are real class values deriving from the
+//! `OSError`/`Exception` bases CPython gives them, and `ExecError` keeps its
+//! 3.14 meaning: a deprecated alias that warns and answers the `RuntimeError`
+//! class.
 
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use super::ModuleDef;
 use crate::exc::{self, ATTRIBUTE_ERROR, OS_ERROR, TYPE_ERROR};
@@ -735,6 +760,11 @@ fn copyfile(args: &[i64]) -> i64 {
     if let Some(error) = reject_special_destination(destination_path) {
         return error;
     }
+    // CPython checks this before it opens anything, so a file copied onto
+    // itself is never truncated.
+    if same_file(source_path, destination_path) {
+        return same_file_error(&source, &destination);
+    }
     match copy_regular_file(source_path, destination_path, false) {
         Ok(()) => value::str_alloc(destination),
         Err(error) => io_error(error, destination_path),
@@ -769,6 +799,11 @@ fn copy_entry(args: &[i64], function: &str, preserve: bool) -> i64 {
     };
     if let Some(error) = reject_special_destination(&target) {
         return error;
+    }
+    if !metadata.is_dir() && same_file(source_path, &target) {
+        // `copy`/`copy2` reach the same-file check through `copyfile`, which
+        // raises `SameFileError`.
+        return same_file_error(&source, &destination);
     }
     let result = if metadata.is_dir() {
         if is_inside(source_path, &target) {
@@ -889,6 +924,977 @@ fn move_entry(args: &[i64]) -> i64 {
     }
 }
 
+// Exception classes
+
+/// Cached `shutil.<name>` exception class deriving directly from `base`.
+///
+/// The classes are real values — `except shutil.Error`, `raise
+/// shutil.SameFileError(...)` and `cls.__bases__` all have to see the hierarchy
+/// — so they are built with [`value::class_new`] and cached in the shared
+/// registry exactly like `csv.Error` and `socket.gaierror`. The native
+/// exception classes are rebuilt per heap generation, so an entry whose direct
+/// base is not the base the live generation installed belongs to an earlier
+/// runtime initialisation and is replaced; a fresh entry is rooted while the
+/// registry publishes it.
+fn cached_exception_class(name: &str, base: i64, doc: &str) -> i64 {
+    let key = format!("shutil.{name}.class");
+    if let Some(class) = crate::core::globals::registry_get(&key) {
+        if value::class_mro(class).get(1) == Some(&base) {
+            return class;
+        }
+    }
+    if base == NONE && exc::pending() {
+        return NONE;
+    }
+    let class = value::class_new(name.to_string(), base, Vec::new());
+    let roots = crate::heap::root_values(std::slice::from_ref(&class));
+    if !doc.is_empty() {
+        let text = value::str_alloc(doc.to_string());
+        crate::heap::push_scoped_root(text);
+        value::class_set_attr(class, "__doc__".to_string(), text);
+    }
+    crate::core::globals::registry_set(&key, class);
+    crate::heap::release_roots(roots);
+    class
+}
+
+/// `shutil.Error`: the module's filesystem error, an `OSError` subclass like
+/// CPython's (`class Error(OSError)`).
+fn error_class() -> i64 {
+    cached_exception_class("Error", exc::exception_class(OS_ERROR), "")
+}
+
+/// `shutil.SameFileError`: raised when a source and its destination are the
+/// same file (`class SameFileError(Error)`).
+fn same_file_error_class() -> i64 {
+    cached_exception_class(
+        "SameFileError",
+        error_class(),
+        "Raised when source and destination are the same file.",
+    )
+}
+
+/// `shutil.RegistryError`: a failed registry operation (`class
+/// RegistryError(Exception)`).
+fn registry_error_class() -> i64 {
+    cached_exception_class(
+        "RegistryError",
+        exc::exception_class(exc::EXCEPTION),
+        "Raised when a registry operation with the archiving and unpacking registries fails",
+    )
+}
+
+/// `shutil.ReadError`: an archive that cannot be read (`class
+/// ReadError(OSError)`).
+fn read_error_class() -> i64 {
+    cached_exception_class(
+        "ReadError",
+        exc::exception_class(OS_ERROR),
+        "Raised when an archive cannot be read",
+    )
+}
+
+/// `shutil._GiveupOnFastCopy`: the private signal the copy helpers catch to
+/// fall back on a plain `read`/`write` loop (`class
+/// _GiveupOnFastCopy(Exception)`).
+fn giveup_on_fast_copy_class() -> i64 {
+    cached_exception_class(
+        "_GiveupOnFastCopy",
+        exc::exception_class(exc::EXCEPTION),
+        "Raised as a signal to fallback on using raw read()/write() file copy when fast-copy functions fail to do so.",
+    )
+}
+
+/// `shutil.ExecError`: CPython 3.14 has no such class any more.
+///
+/// `Lib/shutil.py` resolves the name through the module `__getattr__`, which
+/// calls `warnings._deprecated("shutil.ExecError", f"{_DEPRECATED_MSG}; it
+/// isn't raised by any shutil function.", remove=(3, 16))` and answers the
+/// `RuntimeError` class. The message below is that helper's rendering with
+/// `name="shutil.ExecError"` and `remove="3.16"`, so a reader that imports the
+/// deprecated name sees the same warning and the same class.
+fn exec_error_value() -> i64 {
+    const MESSAGE: &str = "'shutil.ExecError' is deprecated and slated for removal in \
+                           Python 3.16; it isn't raised by any shutil function.";
+    crate::modules::warnings::warn_category(MESSAGE, exc::DEPRECATION_WARNING);
+    if exc::pending() {
+        // A filter turned the warning into an error; the attribute read
+        // reports it exactly like the CPython `__getattr__` would.
+        return NONE;
+    }
+    exc::exception_class(exc::RUNTIME_ERROR)
+}
+
+/// Raises `class(message)` and returns the dummy value.
+fn raise_exception(class: i64, message: &str) -> i64 {
+    let text = value::str_alloc(message.to_string());
+    let roots = crate::heap::root_values(&[class, text]);
+    let instance = crate::builtins::call(class, 1, [text].as_ptr());
+    crate::heap::release_roots(roots);
+    if exc::pending() {
+        return NONE;
+    }
+    exc::raise_value(instance)
+}
+
+/// Raises `shutil.ReadError(message)` and returns the dummy value.
+///
+/// This is what `_unpack_zipfile`/`_unpack_tarfile` report for an archive they
+/// cannot decode, and what `unpack_archive` raises when no registered format
+/// claims the filename.
+fn read_error(message: &str) -> i64 {
+    raise_exception(read_error_class(), message)
+}
+
+/// Raises the `SameFileError` CPython's `copyfile` raises when both names refer
+/// to one file: `SameFileError("{src!r} and {dst!r} are the same file")`.
+fn same_file_error(source: &str, destination: &str) -> i64 {
+    raise_exception(
+        same_file_error_class(),
+        &format!("'{source}' and '{destination}' are the same file"),
+    )
+}
+
+/// Materialises the class-valued module attributes `shutil` exposes.
+fn constant_module(_module: &str, name: &str) -> Option<i64> {
+    Some(match name {
+        "Error" => error_class(),
+        "SameFileError" => same_file_error_class(),
+        "RegistryError" => registry_error_class(),
+        "ReadError" => read_error_class(),
+        "_GiveupOnFastCopy" => giveup_on_fast_copy_class(),
+        "ExecError" => exec_error_value(),
+        _ => return None,
+    })
+}
+
+// Archive format registry
+
+/// The archiver of one registered format.
+///
+/// A built-in format has no Python-level function in CPython either: its
+/// container is written by `_make_tarball`/`_make_zipfile`, which this module
+/// implements natively in [`archive`]. A program-registered format stores the
+/// callable itself, exactly like `_ARCHIVE_FORMATS[name]`.
+#[derive(Clone, Copy)]
+enum Archiver {
+    /// A built-in format, written by the runtime.
+    Native(ArchiveFormat),
+    /// The callable a program registered with `register_archive_format`.
+    Callable(i64),
+}
+
+/// One `_ARCHIVE_FORMATS` value: `(function, extra_args, description)`.
+struct ArchiveFormatEntry {
+    /// The archiver function.
+    archiver: Archiver,
+    /// The `(name, value)` keyword arguments stored with the format, or `None`
+    /// when none were supplied. The names stay the registered values (CPython
+    /// does not require strings here; a non-string name is rejected when the
+    /// archiver is called).
+    extra_args: Option<Vec<(i64, i64)>>,
+    /// The value `get_archive_formats` reports for the format.
+    description: i64,
+}
+
+/// The formats CPython's `shutil` registers at import time, with the
+/// description `get_archive_formats` reports for each (`zstdtar` is absent:
+/// the runtime links no zstd).
+const BUILTIN_ARCHIVE_FORMATS: [(&str, &str); 5] = [
+    ("tar", "uncompressed tar file"),
+    ("gztar", "gzip'ed tar-file"),
+    ("zip", "ZIP file"),
+    ("bztar", "bzip2'ed tar-file"),
+    ("xztar", "xz'ed tar-file"),
+];
+
+/// The process-global archive-format registry, mirroring CPython's
+/// `_ARCHIVE_FORMATS` ordered dict: `entries` keeps registration order, a
+/// repeated name replaces its entry in place, and the built-in formats are
+/// installed on first use.
+struct ArchiveRegistry {
+    /// The heap generation the entries belong to. A program reset drops every
+    /// root and the values it referenced, so entries from an older generation
+    /// are discarded instead of being dereferenced (see
+    /// [`crate::heap::generation`]).
+    generation: u64,
+    /// Whether the built-in formats are installed for this generation
+    /// (`unregister_archive_format` may remove one of them permanently).
+    installed: bool,
+    /// Registered formats in dict order.
+    entries: Vec<(String, ArchiveFormatEntry)>,
+}
+
+/// The registry; its values live in Rust memory, so they are rooted
+/// explicitly (see [`root_registered_value`]).
+static ARCHIVE_FORMATS: LazyLock<Mutex<ArchiveRegistry>> = LazyLock::new(|| {
+    Mutex::new(ArchiveRegistry {
+        generation: 0,
+        installed: false,
+        entries: Vec::new(),
+    })
+});
+
+/// Keeps a registry-owned value reachable for the collector.
+///
+/// The registry outlives every call and every thread, so it needs a
+/// process-wide root: a scoped root ([`crate::heap::root_values`]) is released
+/// by the marker of the call that created it, and a persistent root belongs to
+/// the registering thread's registration and dies with that thread. A process
+/// root is dropped only by a program reset, which also drops the entries above
+/// (their generation then differs).
+///
+/// A removed entry keeps its root: the collector has no per-value release for
+/// process roots, so unregistering retains the archiver instead of handing the
+/// collector a value that may still be reachable from a copy taken under the
+/// registry lock.
+fn root_registered_value(value: i64) {
+    crate::heap::add_global_root(value);
+}
+
+/// Locks the registry, recovering the guard if a previous panic poisoned it,
+/// and installs the built-in formats for the current heap generation.
+fn archive_registry() -> MutexGuard<'static, ArchiveRegistry> {
+    let mut registry = ARCHIVE_FORMATS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let generation = crate::heap::generation();
+    if registry.generation != generation {
+        // The reset already dropped the roots (and the values they kept); the
+        // Rust-side entries must not outlive them.
+        registry.entries.clear();
+        registry.generation = generation;
+        registry.installed = false;
+    }
+    if !registry.installed {
+        registry.installed = true;
+        for (name, description) in BUILTIN_ARCHIVE_FORMATS {
+            let Some(format) = ArchiveFormat::parse(name) else {
+                continue;
+            };
+            let description = value::str_alloc(description.to_string());
+            root_registered_value(description);
+            registry.entries.push((
+                name.to_string(),
+                ArchiveFormatEntry {
+                    archiver: Archiver::Native(format),
+                    extra_args: None,
+                    description,
+                },
+            ));
+        }
+    }
+    registry
+}
+
+/// The archiver and extra keyword arguments of `name`, copied out of the
+/// registry.
+///
+/// The registry lock is not held while the archiver runs: a registered format
+/// is ordinary Python code, which may register another format itself.
+fn archive_format_lookup(name: &str) -> Option<(Archiver, Vec<(i64, i64)>)> {
+    let registry = archive_registry();
+    let (_, entry) = registry
+        .entries
+        .iter()
+        .find(|(registered, _)| registered.as_str() == name)?;
+    Some((entry.archiver, entry.extra_args.clone().unwrap_or_default()))
+}
+
+/// `shutil.register_archive_format(name, function, extra_args=None,
+/// description='')`.
+///
+/// `extra_args` is a sequence of `(name, value)` pairs that are passed as
+/// keyword arguments to `function`; a non-sequence, or an element that is not
+/// a 2-item sequence, raises the `TypeError` CPython raises.
+fn register_archive_format(args: &[i64]) -> i64 {
+    let Some(name) = args.first().copied() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "register_archive_format() missing required argument: 'name'",
+        );
+    };
+    let Some(name) = value::as_str(name) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "register_archive_format() argument 'name' must be str, not {}",
+                value::type_name(name)
+            ),
+        );
+    };
+    let Some(function) = args.get(1).copied() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "register_archive_format() missing required argument: 'function'",
+        );
+    };
+    if !value::truthy(crate::builtins::callable(function)) {
+        // CPython: `raise TypeError('The %s object is not callable' % function)`.
+        let rendered = value::to_string(function);
+        let rendered = if exc::pending() {
+            exc::clear();
+            value::type_name(function).to_string()
+        } else {
+            rendered
+        };
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("The {rendered} object is not callable"),
+        );
+    }
+    let extra_args = match args.get(2).copied() {
+        // `None` (also the padded slot of an omitted argument) selects no
+        // extra arguments, exactly like CPython's `extra_args = []`.
+        None | Some(NONE) => None,
+        Some(target) => {
+            let Some(items) = value::as_tuple(target).or_else(|| value::as_list(target)) else {
+                return exc::raise_with_message(TYPE_ERROR, "extra_args needs to be a sequence");
+            };
+            let mut pairs = Vec::with_capacity(items.len());
+            for item in items {
+                let pair = value::as_tuple(*item).or_else(|| value::as_list(*item));
+                let Some(pair) = pair.filter(|pair| pair.len() == 2) else {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "extra_args elements are : (arg_name, value)",
+                    );
+                };
+                pairs.push((pair[0], pair[1]));
+            }
+            Some(pairs)
+        }
+    };
+    let description = match args.get(3).copied() {
+        // An omitted `description` is the empty string (the compiler pads the
+        // slot with `None`), which is also CPython's default.
+        None | Some(NONE) => value::str_alloc(String::new()),
+        Some(description) => description,
+    };
+    {
+        let mut registry = archive_registry();
+        root_registered_value(function);
+        root_registered_value(description);
+        if let Some(pairs) = &extra_args {
+            for (name, value) in pairs {
+                root_registered_value(*name);
+                root_registered_value(*value);
+            }
+        }
+        let entry = ArchiveFormatEntry {
+            archiver: Archiver::Callable(function),
+            extra_args,
+            description,
+        };
+        match registry
+            .entries
+            .iter_mut()
+            .find(|(registered, _)| registered.as_str() == name)
+        {
+            // A repeated name replaces its entry but keeps its dict position,
+            // like `_ARCHIVE_FORMATS[name] = ...`.
+            Some((_, existing)) => *existing = entry,
+            None => registry.entries.push((name.to_string(), entry)),
+        }
+    }
+    NONE
+}
+
+/// `shutil.unregister_archive_format(name)`.
+///
+/// CPython 3.14.9 removes the dict item (`del`), which reports an unknown name
+/// as `KeyError`; this module reports the `ValueError` its public contract
+/// documents (`unknown archive format: <name>`).
+fn unregister_archive_format(args: &[i64]) -> i64 {
+    let Some(name) = args.first().copied() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "unregister_archive_format() missing required argument: 'name'",
+        );
+    };
+    let Some(name) = value::as_str(name) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "unregister_archive_format() argument 'name' must be str, not {}",
+                value::type_name(name)
+            ),
+        );
+    };
+    let mut registry = archive_registry();
+    let Some(position) = registry
+        .entries
+        .iter()
+        .position(|(registered, _)| registered.as_str() == name)
+    else {
+        return exc::raise_with_message(
+            exc::VALUE_ERROR,
+            &format!("unknown archive format: {name}"),
+        );
+    };
+    registry.entries.remove(position);
+    NONE
+}
+
+/// `shutil.get_archive_formats()`: the `(name, description)` pairs of every
+/// registered format, sorted by name.
+///
+/// CPython builds the pairs in dict order and sorts the resulting list, which
+/// orders it by name (names are unique). The list, not the dict, is what the
+/// caller sees; both are built here from the registry snapshot.
+fn get_archive_formats() -> i64 {
+    let mut formats: Vec<(String, i64)> = {
+        let registry = archive_registry();
+        registry
+            .entries
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.description))
+            .collect()
+    };
+    formats.sort_by(|left, right| left.0.cmp(&right.0));
+    let list = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[list]);
+    // The descriptions only live in the registry, which another thread may
+    // clear while the list is built: root the snapshot for the whole build.
+    let descriptions: Vec<i64> = formats.iter().map(|(_, description)| *description).collect();
+    let description_roots = crate::heap::root_values(&descriptions);
+    for (name, description) in formats {
+        let name = value::str_alloc(name);
+        let item_roots = crate::heap::root_values(&[name, description]);
+        let pair = value::tuple_new(vec![name, description]);
+        crate::heap::release_roots(item_roots);
+        let pair_roots = crate::heap::root_values(std::slice::from_ref(&pair));
+        crate::container::list_append(list, pair);
+        crate::heap::release_roots(pair_roots);
+    }
+    crate::heap::release_roots(description_roots);
+    crate::heap::release_roots(roots);
+    list
+}
+
+// Unpack format registry
+
+/// The extractor of one registered unpack format.
+///
+/// A built-in format has no Python-level function in CPython either: its
+/// container is unpacked by `_unpack_tarfile`/`_unpack_zipfile`, which this
+/// module implements natively in [`archive`]. A program-registered format
+/// stores the callable itself, exactly like `_UNPACK_FORMATS[name][1]`.
+#[derive(Clone, Copy)]
+enum Unpacker {
+    /// A built-in format, extracted by the runtime.
+    Native(UnpackFormat),
+    /// The callable a program registered with `register_unpack_format`.
+    Callable(i64),
+}
+
+/// The containers the runtime extracts itself.
+///
+/// One variant serves every tar flavor because CPython registers all of them
+/// with `_unpack_tarfile`, which lets `tarfile.open` sniff the compression from
+/// the stream instead of from the format name.
+#[derive(Clone, Copy)]
+enum UnpackFormat {
+    Tar,
+    Zip,
+}
+
+/// One `_UNPACK_FORMATS` value:
+/// `(extensions, function, extra_args, description)`.
+struct UnpackFormatEntry {
+    /// The `extensions` value as registered. CPython stores the sequence
+    /// object itself and `get_unpack_formats` reports that same object.
+    extensions: i64,
+    /// The extensions as plain strings, for the filename-suffix lookup.
+    suffixes: Vec<String>,
+    /// The extractor.
+    unpacker: Unpacker,
+    /// The `(name, value)` keyword arguments stored with the format, or `None`
+    /// when none were supplied.
+    extra_args: Option<Vec<(i64, i64)>>,
+    /// The value `get_unpack_formats` reports for the format.
+    description: i64,
+}
+
+/// The unpack formats CPython's `shutil` registers at import time, in its
+/// registration order (`_find_unpack_format` takes the first suffix match, so
+/// the order is part of the contract).
+///
+/// The compression flavors share [`UnpackFormat::Tar`]; `zstdtar` is absent for
+/// the same reason `make_archive` has no `zstdtar`: the runtime links no zstd.
+const BUILTIN_UNPACK_FORMATS: [(&str, &[&str], UnpackFormat, &str); 5] = [
+    ("tar", &[".tar"], UnpackFormat::Tar, "uncompressed tar file"),
+    ("zip", &[".zip"], UnpackFormat::Zip, "ZIP file"),
+    (
+        "gztar",
+        &[".tar.gz", ".tgz"],
+        UnpackFormat::Tar,
+        "gzip'ed tar-file",
+    ),
+    (
+        "bztar",
+        &[".tar.bz2", ".tbz2"],
+        UnpackFormat::Tar,
+        "bzip2'ed tar-file",
+    ),
+    (
+        "xztar",
+        &[".tar.xz", ".txz"],
+        UnpackFormat::Tar,
+        "xz'ed tar-file",
+    ),
+];
+
+/// The process-global unpack-format registry, mirroring CPython's
+/// `_UNPACK_FORMATS` ordered dict: `entries` keeps registration order, a
+/// repeated name replaces its entry in place, and the built-in formats are
+/// installed on first use.
+struct UnpackRegistry {
+    /// The heap generation the entries belong to (see [`archive_registry`]).
+    generation: u64,
+    /// Whether the built-in formats are installed for this generation
+    /// (`unregister_unpack_format` may remove one of them permanently).
+    installed: bool,
+    /// Registered formats in dict order.
+    entries: Vec<(String, UnpackFormatEntry)>,
+}
+
+/// The registry; its values live in Rust memory, so they are rooted explicitly
+/// through the same [`root_registered_value`] the archive registry uses.
+static UNPACK_FORMATS: LazyLock<Mutex<UnpackRegistry>> = LazyLock::new(|| {
+    Mutex::new(UnpackRegistry {
+        generation: 0,
+        installed: false,
+        entries: Vec::new(),
+    })
+});
+
+/// Locks the unpack registry, recovering the guard if a previous panic poisoned
+/// it, and installs the built-in formats for the current heap generation.
+fn unpack_registry() -> MutexGuard<'static, UnpackRegistry> {
+    let mut registry = UNPACK_FORMATS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let generation = crate::heap::generation();
+    if registry.generation != generation {
+        // The reset already dropped the roots (and the values they kept).
+        registry.entries.clear();
+        registry.generation = generation;
+        registry.installed = false;
+    }
+    if !registry.installed {
+        registry.installed = true;
+        for (name, suffixes, format, description) in BUILTIN_UNPACK_FORMATS {
+            let mut items = Vec::with_capacity(suffixes.len());
+            for suffix in suffixes {
+                let item = value::str_alloc((*suffix).to_string());
+                root_registered_value(item);
+                items.push(item);
+            }
+            let extensions = value::list_new(items);
+            root_registered_value(extensions);
+            let description = value::str_alloc(description.to_string());
+            root_registered_value(description);
+            registry.entries.push((
+                name.to_string(),
+                UnpackFormatEntry {
+                    extensions,
+                    suffixes: suffixes.iter().map(|suffix| (*suffix).to_string()).collect(),
+                    unpacker: Unpacker::Native(format),
+                    extra_args: None,
+                    description,
+                },
+            ));
+        }
+    }
+    registry
+}
+
+/// The extractor and extra keyword arguments of the format registered as
+/// `name`, copied out of the registry.
+///
+/// The lock is not held while the extractor runs: a registered format is
+/// ordinary Python code, which may register another format itself.
+fn unpack_format_lookup(name: &str) -> Option<(Unpacker, Vec<(i64, i64)>)> {
+    let registry = unpack_registry();
+    let (_, entry) = registry
+        .entries
+        .iter()
+        .find(|(registered, _)| registered.as_str() == name)?;
+    Some((
+        entry.unpacker,
+        entry.extra_args.clone().unwrap_or_default(),
+    ))
+}
+
+/// The extractor and extra keyword arguments of the first registered format
+/// whose extensions claim `filename` (CPython's `_find_unpack_format`).
+fn unpack_format_find(filename: &str) -> Option<(Unpacker, Vec<(i64, i64)>)> {
+    let registry = unpack_registry();
+    registry
+        .entries
+        .iter()
+        .find(|(_, entry)| {
+            entry
+                .suffixes
+                .iter()
+                .any(|suffix| filename.ends_with(suffix.as_str()))
+        })
+        .map(|(_, entry)| {
+            (
+                entry.unpacker,
+                entry.extra_args.clone().unwrap_or_default(),
+            )
+        })
+}
+
+/// The extensions of a format registration as plain strings.
+///
+/// CPython iterates whatever sequence it was given (`for extension in
+/// extensions`), and a `str` is a sequence of characters. A member that is not
+/// a string can never match a filename suffix, so it is dropped instead of
+/// failing the registration.
+fn extension_suffixes(extensions: i64) -> Option<Vec<String>> {
+    if let Some(text) = value::as_str(extensions) {
+        return Some(text.chars().map(|ch| ch.to_string()).collect());
+    }
+    let items = value::as_tuple(extensions).or_else(|| value::as_list(extensions))?;
+    Some(
+        items
+            .iter()
+            .filter_map(|item| value::as_str(*item).map(str::to_string))
+            .collect(),
+    )
+}
+
+/// The `(name, value)` extra-argument pairs of `extra_args`, validated the way
+/// `register_archive_format` validates its own.
+///
+/// CPython stores `extra_args` unchecked and fails when the format is unpacked
+/// (`dict(extra_args)`); this module rejects a malformed sequence at
+/// registration time, like its archive counterpart.
+fn extra_args_pairs(extra_args: i64) -> Result<Option<Vec<(i64, i64)>>, i64> {
+    if extra_args == NONE {
+        return Ok(None);
+    }
+    let Some(items) = value::as_tuple(extra_args).or_else(|| value::as_list(extra_args)) else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            "extra_args needs to be a sequence",
+        ));
+    };
+    let mut pairs = Vec::with_capacity(items.len());
+    for item in items {
+        let pair = value::as_tuple(*item).or_else(|| value::as_list(*item));
+        let Some(pair) = pair.filter(|pair| pair.len() == 2) else {
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                "extra_args elements are : (arg_name, value)",
+            ));
+        };
+        pairs.push((pair[0], pair[1]));
+    }
+    Ok(Some(pairs))
+}
+
+/// `shutil.register_unpack_format(name, extensions, function, extra_args=None,
+/// description='')`.
+///
+/// CPython runs `_check_unpack_options` first: no extension may belong to
+/// another (or the same) format yet, and `function` must be callable. Both
+/// checks precede the registration, so a rejected call leaves the registry
+/// untouched.
+fn register_unpack_format(args: &[i64]) -> i64 {
+    let Some(name) = args.first().copied() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "register_unpack_format() missing required argument: 'name'",
+        );
+    };
+    let Some(name) = value::as_str(name) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "register_unpack_format() argument 'name' must be str, not {}",
+                value::type_name(name)
+            ),
+        );
+    };
+    let Some(extensions) = args.get(1).copied() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "register_unpack_format() missing required argument: 'extensions'",
+        );
+    };
+    let Some(suffixes) = extension_suffixes(extensions) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "register_unpack_format() argument 'extensions' must be a sequence, not {}",
+                value::type_name(extensions)
+            ),
+        );
+    };
+    let Some(function) = args.get(2).copied() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "register_unpack_format() missing required argument: 'function'",
+        );
+    };
+    {
+        // `_check_unpack_options`: every extension must still be free.
+        let registry = unpack_registry();
+        let conflict = registry.entries.iter().find_map(|(registered, entry)| {
+            entry
+                .suffixes
+                .iter()
+                .find(|suffix| suffixes.contains(suffix))
+                .map(|suffix| (suffix.clone(), registered.clone()))
+        });
+        if let Some((extension, registered)) = conflict {
+            drop(registry);
+            return raise_exception(
+                registry_error_class(),
+                &format!("{extension} is already registered for \"{registered}\""),
+            );
+        }
+    }
+    if !value::truthy(crate::builtins::callable(function)) {
+        // CPython: `raise TypeError('The registered function must be a
+        // callable')`.
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "The registered function must be a callable",
+        );
+    }
+    let extra_args = match extra_args_pairs(args.get(3).copied().unwrap_or(NONE)) {
+        Ok(pairs) => pairs,
+        Err(raised) => return raised,
+    };
+    let description = match args.get(4).copied() {
+        // An omitted `description` is the empty string (the compiler pads the
+        // slot with `None`), which is also CPython's default.
+        None | Some(NONE) => value::str_alloc(String::new()),
+        Some(description) => description,
+    };
+    {
+        let mut registry = unpack_registry();
+        root_registered_value(extensions);
+        root_registered_value(function);
+        root_registered_value(description);
+        if let Some(pairs) = &extra_args {
+            for (name, value) in pairs {
+                root_registered_value(*name);
+                root_registered_value(*value);
+            }
+        }
+        let entry = UnpackFormatEntry {
+            extensions,
+            suffixes,
+            unpacker: Unpacker::Callable(function),
+            extra_args,
+            description,
+        };
+        match registry
+            .entries
+            .iter_mut()
+            .find(|(registered, _)| registered.as_str() == name)
+        {
+            // A repeated name replaces its entry but keeps its dict position,
+            // like `_UNPACK_FORMATS[name] = ...`.
+            Some((_, existing)) => *existing = entry,
+            None => registry.entries.push((name.to_string(), entry)),
+        }
+    }
+    NONE
+}
+
+/// `shutil.unregister_unpack_format(name)`.
+///
+/// CPython removes the dict item (`del _UNPACK_FORMATS[name]`), so an unknown
+/// name raises `KeyError` carrying that name.
+fn unregister_unpack_format(args: &[i64]) -> i64 {
+    let Some(name) = args.first().copied() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "unregister_unpack_format() missing required argument: 'name'",
+        );
+    };
+    if value::as_str(name).is_none() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "unregister_unpack_format() argument 'name' must be str, not {}",
+                value::type_name(name)
+            ),
+        );
+    }
+    let mut registry = unpack_registry();
+    let position = value::as_str(name).and_then(|name| {
+        registry
+            .entries
+            .iter()
+            .position(|(registered, _)| registered.as_str() == name)
+    });
+    let Some(position) = position else {
+        drop(registry);
+        return exc::raise_key_error(name);
+    };
+    registry.entries.remove(position);
+    NONE
+}
+
+/// `get_unpack_formats()`: the `(name, extensions, description)` triples of
+/// every registered format, sorted by name.
+fn get_unpack_formats() -> i64 {
+    let mut formats: Vec<(String, i64, i64)> = {
+        let registry = unpack_registry();
+        registry
+            .entries
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.extensions, entry.description))
+            .collect()
+    };
+    formats.sort_by(|left, right| left.0.cmp(&right.0));
+    let list = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[list]);
+    // The extensions and descriptions only live in the registry, which another
+    // thread may clear while the list is built: root the snapshot.
+    let owned: Vec<i64> = formats
+        .iter()
+        .flat_map(|(_, extensions, description)| [*extensions, *description])
+        .collect();
+    let owned_roots = crate::heap::root_values(&owned);
+    for (name, extensions, description) in formats {
+        let name = value::str_alloc(name);
+        let item_roots = crate::heap::root_values(&[name, extensions, description]);
+        let triple = value::tuple_new(vec![name, extensions, description]);
+        crate::heap::release_roots(item_roots);
+        let triple_roots = crate::heap::root_values(std::slice::from_ref(&triple));
+        crate::container::list_append(list, triple);
+        crate::heap::release_roots(triple_roots);
+    }
+    crate::heap::release_roots(owned_roots);
+    crate::heap::release_roots(roots);
+    list
+}
+
+// unpack_archive
+
+/// `shutil.unpack_archive(filename, extract_dir=None, format=None)`: extracts
+/// an archive into `extract_dir` (the current directory by default).
+///
+/// CPython's two branches are kept apart: an explicit `format` must name a
+/// registered format (`ValueError: Unknown unpack format '<name>'`), while a
+/// missing one is resolved from the filename's registered extensions and
+/// reports `ReadError: Unknown archive format '<filename>'` when no format
+/// claims it. The destination directory is created by the extractor as it
+/// writes members, exactly like `extractall`.
+fn unpack_archive(args: &[i64]) -> i64 {
+    let filename = match required_path(args, 0, "unpack_archive", "filename") {
+        Ok(path) => path,
+        Err(raised) => return raised,
+    };
+    let extract_dir = match optional_path(args, 1, "unpack_archive", "extract_dir") {
+        Ok(Some(dir)) => dir,
+        Ok(None) => match env::current_dir() {
+            Ok(directory) => directory.to_string_lossy().into_owned(),
+            Err(error) => return io_error(error, Path::new(".")),
+        },
+        Err(raised) => return raised,
+    };
+    let format_name = match optional_text(args, 2, "unpack_archive", "format") {
+        Ok(format) => format,
+        Err(raised) => return raised,
+    };
+    let resolved = match format_name {
+        Some(name) => match unpack_format_lookup(&name) {
+            Some(resolved) => resolved,
+            None => {
+                return exc::raise_with_message(
+                    exc::VALUE_ERROR,
+                    &format!("Unknown unpack format '{name}'"),
+                )
+            }
+        },
+        None => match unpack_format_find(&filename) {
+            Some(resolved) => resolved,
+            None => {
+                return read_error(&format!("Unknown archive format '{filename}'"));
+            }
+        },
+    };
+    run_unpacker(resolved.0, &resolved.1, &filename, &extract_dir)
+}
+
+/// Runs one unpack format's extractor with its stored extra arguments.
+fn run_unpacker(
+    unpacker: Unpacker,
+    extra_args: &[(i64, i64)],
+    filename: &str,
+    extract_dir: &str,
+) -> i64 {
+    match unpacker {
+        Unpacker::Native(format) => {
+            let extracted = match format {
+                UnpackFormat::Tar => archive::unpack_tar(Path::new(filename), Path::new(extract_dir)),
+                UnpackFormat::Zip => archive::unpack_zip(Path::new(filename), Path::new(extract_dir)),
+            };
+            match extracted {
+                Ok(()) => NONE,
+                Err(raised) => raised,
+            }
+        }
+        Unpacker::Callable(function) => {
+            call_unpacker(function, extra_args, filename, extract_dir)
+        }
+    }
+}
+
+/// Calls a program-registered extractor as `function(filename, extract_dir,
+/// **extra_args)`, which is the shape CPython's `unpack_archive` uses and what
+/// an unpacker expects (it raises `ReadError` itself when it cannot decode the
+/// archive). Its result is discarded: `unpack_archive` returns `None`.
+fn call_unpacker(
+    function: i64,
+    extra_args: &[(i64, i64)],
+    filename: &str,
+    extract_dir: &str,
+) -> i64 {
+    // Everything the extractor receives lives only in Rust memory until the
+    // call returns, so root it for exactly this call: one marker taken before
+    // the first allocation covers every value pushed after it.
+    let roots = crate::heap::root_values(&[function]);
+    let mut pairs: Vec<i64> = Vec::with_capacity(extra_args.len() * 2);
+    for (name, value) in extra_args {
+        let Some(name) = value::as_str(*name) else {
+            // `func(**kwargs)` in CPython rejects a non-string key with this
+            // message.
+            crate::heap::release_roots(roots);
+            return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+        };
+        let name = value::str_alloc(name.to_string());
+        crate::heap::push_scoped_root(name);
+        crate::heap::push_scoped_root(*value);
+        pairs.push(name);
+        pairs.push(*value);
+    }
+    let filename = value::str_alloc(filename.to_string());
+    crate::heap::push_scoped_root(filename);
+    let extract_dir = value::str_alloc(extract_dir.to_string());
+    crate::heap::push_scoped_root(extract_dir);
+    let argv = [filename, extract_dir];
+    crate::builtins::call_kw(
+        function,
+        argv.len(),
+        argv.as_ptr(),
+        pairs.len() / 2,
+        pairs.as_ptr(),
+    );
+    crate::heap::release_roots(roots);
+    NONE
+}
+
 // make_archive
 
 /// The archive formats `make_archive` recognises, mirroring CPython's
@@ -941,14 +1947,18 @@ impl ArchiveFormat {
 /// requested archive and returns its filename.
 ///
 /// CPython implements this wrapper in Python over `tarfile`/`zipfile`; the
-/// runtime writes the container itself (see [`archive`]) and keeps everything
-/// the wrapper does around the writer: an unknown `format` raises
+/// runtime writes the built-in containers itself (see [`archive`]) and keeps
+/// everything the wrapper does around the writer: an unknown `format` raises
 /// `ValueError`, `root_dir` must be a directory, `base_dir` defaults to the
-/// current directory, the archive's parent directory is created, `dry_run`
-/// skips the write, and the returned name is absolute exactly when `root_dir`
-/// was given — the spelling `_make_tarball`/`_make_zipfile` report when they
-/// handle `root_dir` themselves and therefore never `chdir`. `verbose` is
-/// unused, exactly as CPython's deprecated parameter is.
+/// current directory, `dry_run` skips the write, and the returned name is
+/// absolute exactly when `root_dir` was given — the spelling
+/// `_make_tarball`/`_make_zipfile` report when they handle `root_dir`
+/// themselves and therefore never `chdir`. `verbose` is unused, exactly as
+/// CPython's deprecated parameter is.
+///
+/// The `format` is resolved through the archive-format registry, so a format a
+/// program registered runs its own archiver
+/// ([`make_callable_archive`]) instead of a built-in writer.
 fn make_archive(args: &[i64]) -> i64 {
     let base_name = match required_path(args, 0, "make_archive", "base_name") {
         Ok(name) => name,
@@ -964,7 +1974,9 @@ fn make_archive(args: &[i64]) -> i64 {
         }
         Err(raised) => return raised,
     };
-    let Some(format) = ArchiveFormat::parse(&format_name) else {
+    // CPython looks the format up before anything else, so an unknown name
+    // wins over a bad `root_dir` (both raise before the archive is written).
+    let Some((archiver, extra_args)) = archive_format_lookup(&format_name) else {
         return exc::raise_with_message(
             exc::VALUE_ERROR,
             &format!("unknown archive format '{format_name}'"),
@@ -979,11 +1991,35 @@ fn make_archive(args: &[i64]) -> i64 {
         Ok(None) => ".".to_string(),
         Err(raised) => return raised,
     };
+    match archiver {
+        Archiver::Native(format) => {
+            make_native_archive(format, &base_name, root_dir.as_deref(), &base_dir, args)
+        }
+        Archiver::Callable(function) => make_callable_archive(
+            function,
+            &extra_args,
+            &base_name,
+            root_dir.as_deref(),
+            &base_dir,
+            args,
+        ),
+    }
+}
+
+/// Writes one of the built-in archives (`zip`, `tar`, `gztar`, `bztar`,
+/// `xztar`) with the runtime's own container writer.
+fn make_native_archive(
+    format: ArchiveFormat,
+    base_name: &str,
+    root_dir: Option<&str>,
+    base_dir: &str,
+    args: &[i64],
+) -> i64 {
     let dry_run = optional_flag(args, 5);
     let ownership = archive_ownership(args.get(6).copied(), args.get(7).copied());
     // CPython stats `root_dir` first: a non-directory raises
     // `NotADirectoryError(ENOTDIR)` before the archive name is looked at.
-    if let Some(root) = root_dir.as_deref() {
+    if let Some(root) = root_dir {
         match fs::metadata(root) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => {
@@ -1002,16 +2038,16 @@ fn make_archive(args: &[i64]) -> i64 {
     if dry_run {
         return value::str_alloc(archive_filename(&archive_name, root_dir.is_some()));
     }
-    let read_root = match root_dir.as_deref() {
-        Some(root) => Path::new(root).join(&base_dir),
-        None => PathBuf::from(&base_dir),
+    let read_root = match root_dir {
+        Some(root) => Path::new(root).join(base_dir),
+        None => PathBuf::from(base_dir),
     };
     // The zip format skips the `base_dir` entry when that is the current
     // directory; the tar formats always store `base_dir` as the first member.
     let include_root =
-        !matches!(format, ArchiveFormat::Zip) || archive::zip_name(&base_dir) != ".";
+        !matches!(format, ArchiveFormat::Zip) || archive::zip_name(base_dir) != ".";
     let mut entries = Vec::new();
-    if let Err(raised) = collect_entries(&read_root, &base_dir, include_root, &mut entries) {
+    if let Err(raised) = collect_entries(&read_root, base_dir, include_root, &mut entries) {
         return raised;
     }
     let result = match format {
@@ -1027,6 +2063,147 @@ fn make_archive(args: &[i64]) -> i64 {
         Ok(()) => value::str_alloc(archive_filename(&archive_name, root_dir.is_some())),
         Err(raised) => raised,
     }
+}
+
+/// Runs the archiver a program registered for `format`, exactly like CPython's
+/// generic branch of `make_archive`.
+///
+/// CPython calls `func(base_name, base_dir, **kwargs)` where `kwargs` starts as
+/// `dry_run`, `logger`, `owner` and `group`, takes the registered extra
+/// arguments next (an existing name keeps its position) and gets `root_dir`
+/// last — but only when the archiver declares `supports_root_dir`. Any other
+/// archiver is called with the process changed into `root_dir` instead, which
+/// is why the working directory is restored around the call. The archiver's
+/// result is returned unchanged.
+fn make_callable_archive(
+    function: i64,
+    extra_args: &[(i64, i64)],
+    base_name: &str,
+    root_dir: Option<&str>,
+    base_dir: &str,
+    args: &[i64],
+) -> i64 {
+    let dry_run = optional_flag(args, 5);
+    let mut keywords: Vec<(String, i64)> = vec![
+        ("dry_run".to_string(), args.get(5).copied().unwrap_or(NONE)),
+        ("logger".to_string(), args.get(8).copied().unwrap_or(NONE)),
+        ("owner".to_string(), args.get(6).copied().unwrap_or(NONE)),
+        ("group".to_string(), args.get(7).copied().unwrap_or(NONE)),
+    ];
+    for (name, value) in extra_args {
+        let Some(name) = value::as_str(*name) else {
+            // `func(**kwargs)` in CPython rejects a non-string key with this
+            // message, so a format registered with `[(1, 2)]` only fails when
+            // it is actually used.
+            return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+        };
+        match keywords
+            .iter_mut()
+            .find(|(existing, _)| existing.as_str() == name)
+        {
+            Some(entry) => entry.1 = *value,
+            None => keywords.push((name.to_string(), *value)),
+        }
+    }
+    let supports_root_dir = archiver_supports_root_dir(function);
+    if exc::pending() {
+        return NONE;
+    }
+    let mut base_name = base_name.to_string();
+    // The `root_dir` keyword value, when the archiver accepts it.
+    let mut root_keyword: Option<String> = None;
+    let mut saved_dir = None;
+    if let Some(root) = root_dir {
+        match fs::metadata(root) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                let message = format!("[Errno 20] Not a directory: '{root}'");
+                return exc::raise_os_error_with_members(
+                    &message,
+                    i64::from(libc::ENOTDIR),
+                    "Not a directory",
+                    Some(root),
+                );
+            }
+            Err(error) => return io_error(error, Path::new(root)),
+        }
+        if supports_root_dir {
+            // `kwargs['root_dir'] = root_dir`, added after the extra arguments.
+            root_keyword = Some(root.to_string());
+        } else {
+            // CPython makes the name absolute before changing directory, so
+            // the archiver still sees the caller's `base_name` spelling.
+            base_name = archive_filename(&base_name, true);
+            saved_dir = match env::current_dir() {
+                Ok(directory) => Some(directory),
+                Err(error) => return io_error(error, Path::new(root)),
+            };
+            if !dry_run {
+                if let Err(error) = env::set_current_dir(root) {
+                    return io_error(error, Path::new(root));
+                }
+            }
+        }
+    }
+    // Everything the archiver receives lives only in Rust memory until the call
+    // returns, so root it for exactly this call: one marker taken before the
+    // first allocation covers every value pushed after it, including the
+    // keyword-name strings allocated in the loop.
+    let roots = crate::heap::root_values(&[function]);
+    let base_name_value = value::str_alloc(base_name);
+    crate::heap::push_scoped_root(base_name_value);
+    let base_dir_value = value::str_alloc(base_dir.to_string());
+    crate::heap::push_scoped_root(base_dir_value);
+    if let Some(root) = root_keyword {
+        let root = value::str_alloc(root);
+        crate::heap::push_scoped_root(root);
+        keywords.push(("root_dir".to_string(), root));
+    }
+    let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
+    for (name, value) in keywords {
+        let name = value::str_alloc(name);
+        // `pairs` is Rust memory the collector does not scan: the name must
+        // stay rooted while the remaining pairs are allocated.
+        crate::heap::push_scoped_root(name);
+        crate::heap::push_scoped_root(value);
+        pairs.push(name);
+        pairs.push(value);
+    }
+    let argv = [base_name_value, base_dir_value];
+    let result = crate::builtins::call_kw(
+        function,
+        argv.len(),
+        argv.as_ptr(),
+        pairs.len() / 2,
+        pairs.as_ptr(),
+    );
+    crate::heap::release_roots(roots);
+    if let Some(previous) = saved_dir {
+        // CPython restores the working directory in a `finally`; a failure to
+        // restore must not replace the archiver's own exception.
+        if let Err(error) = env::set_current_dir(&previous) {
+            if !exc::pending() {
+                return io_error(error, &previous);
+            }
+        }
+    }
+    result
+}
+
+/// Whether a registered archiver declares CPython's `supports_root_dir` flag.
+fn archiver_supports_root_dir(function: i64) -> bool {
+    const ATTRIBUTE: &str = "supports_root_dir";
+    let attribute = crate::methods::getattr(function, ATTRIBUTE.as_ptr(), ATTRIBUTE.len());
+    if exc::pending() {
+        // CPython's `getattr(func, 'supports_root_dir', False)`: only a missing
+        // attribute selects the default, any other failure propagates (the
+        // caller returns while it is still pending).
+        if exc::pending_tag() == ATTRIBUTE_ERROR as i64 {
+            exc::clear();
+        }
+        return false;
+    }
+    value::truthy(attribute)
 }
 
 /// Collects the archive members of `path`, whose archive name is `name`.
@@ -1166,6 +2343,13 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "rmtree" => rmtree(args),
         "move" => move_entry(args),
         "make_archive" => make_archive(args),
+        "register_archive_format" => register_archive_format(args),
+        "unregister_archive_format" => unregister_archive_format(args),
+        "get_archive_formats" => get_archive_formats(),
+        "unpack_archive" => unpack_archive(args),
+        "register_unpack_format" => register_unpack_format(args),
+        "unregister_unpack_format" => unregister_unpack_format(args),
+        "get_unpack_formats" => get_unpack_formats(),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module 'shutil' has no attribute '{function}'"),
@@ -1173,10 +2357,26 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     }
 }
 
+/// Keyword-aware dispatch: the central spec declares every parameter this
+/// module accepts (`make_archive`'s `root_dir`, `register_archive_format`'s
+/// `extra_args`, ...), and the shared binder already moved a named one into
+/// its positional slot. A name that reaches this hook is therefore unknown.
+pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if let Some((name, _)) = keywords.first() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("shutil.{function}() got an unexpected keyword argument '{name}'"),
+        );
+    }
+    call(function, args)
+}
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
+    call_kw: Some(call_kw),
+    constant_module: Some(constant_module),
     ..ModuleDef::EMPTY
 };
 

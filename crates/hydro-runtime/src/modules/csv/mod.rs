@@ -179,6 +179,42 @@ pub(crate) fn csv_dialect_class() -> i64 {
     class
 }
 
+/// Cached built-in dialect classes `csv.excel`, `csv.excel_tab` and
+/// `csv.unix_dialect`.
+///
+/// CPython defines them as subclasses of `csv.Dialect` that override a few
+/// slots; user code subclasses them (for example `class EscapedExcel(csv.excel):
+/// quoting = csv.QUOTE_NONE`), so they must be real class values whose
+/// attributes the dialect resolver reads through the MRO.
+fn csv_builtin_dialect_class(name: &str) -> i64 {
+    let key = format!("csv.{name}.class");
+    if let Some(class) = globals::registry_get(&key) {
+        return class;
+    }
+    let parent = csv_dialect_class();
+    let (delimiter, lineterminator, quoting) = match name {
+        "excel_tab" => ('\t', "\r\n", CSV_QUOTE_MINIMAL),
+        "unix_dialect" => (',', "\n", CSV_QUOTE_ALL),
+        _ => (',', "\r\n", CSV_QUOTE_MINIMAL),
+    };
+    let attrs = vec![
+        ("delimiter".to_string(), value::str_alloc(delimiter.to_string())),
+        ("quotechar".to_string(), value::str_alloc("\"".to_string())),
+        ("doublequote".to_string(), TRUE),
+        ("skipinitialspace".to_string(), FALSE),
+        (
+            "lineterminator".to_string(),
+            value::str_alloc(lineterminator.to_string()),
+        ),
+        ("quoting".to_string(), encode_int(quoting)),
+    ];
+    let class = value::class_new_full(name.to_string(), parent, Vec::new(), attrs);
+    let roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(&key, class);
+    heap::release_roots(roots);
+    class
+}
+
 /// Cached `csv.Sniffer` class, whose `sniff` method is a native function value.
 pub(crate) fn csv_sniffer_class() -> i64 {
     let key = "csv.Sniffer.class";
@@ -1603,6 +1639,9 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
         "Dialect" => Some(csv_dialect_class()),
         "Sniffer" => Some(csv_sniffer_class()),
         "Error" => Some(csv_error_class()),
+        "excel" if module == "csv" => Some(csv_builtin_dialect_class("excel")),
+        "excel_tab" if module == "csv" => Some(csv_builtin_dialect_class("excel_tab")),
+        "unix_dialect" if module == "csv" => Some(csv_builtin_dialect_class("unix_dialect")),
         "QUOTE_MINIMAL" => Some(encode_int(0)),
         "QUOTE_ALL" => Some(encode_int(1)),
         "QUOTE_NONNUMERIC" => Some(encode_int(2)),
@@ -1622,6 +1661,9 @@ fn getattr_module(module: &str, name: &str) -> Option<i64> {
         "Dialect" => Some(csv_dialect_class()),
         "Sniffer" => Some(csv_sniffer_class()),
         "Error" => Some(csv_error_class()),
+        "excel" if module == "csv" => Some(csv_builtin_dialect_class("excel")),
+        "excel_tab" if module == "csv" => Some(csv_builtin_dialect_class("excel_tab")),
+        "unix_dialect" if module == "csv" => Some(csv_builtin_dialect_class("unix_dialect")),
         _ => None,
     }
 }

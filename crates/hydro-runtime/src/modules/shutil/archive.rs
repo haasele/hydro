@@ -15,7 +15,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::exc;
 use crate::value::{self, NONE};
@@ -619,6 +619,698 @@ fn compress_with(compressor: i64, data: &[u8]) -> Result<i64, i64> {
         return Err(result);
     }
     Ok(result)
+}
+
+// unpacking
+
+/// Decompresses `data` through the native `zlib` module.
+///
+/// `wbits` selects the wrapper: `31` is the gzip container `.tar.gz` uses and
+/// `-15` the raw deflate stream a ZIP member carries.
+fn inflate_zlib(data: &[u8], wbits: i64) -> Result<Vec<u8>, i64> {
+    let input = value::bytes_from_slice(data);
+    let roots = crate::heap::root_values(&[input]);
+    let window = value::encode_int(wbits).unwrap_or(NONE);
+    let result = crate::modules::zlib_mod::call("decompress", &[input, window]);
+    let output = if exc::pending() {
+        None
+    } else {
+        value::as_bytes(result).map(<[u8]>::to_vec)
+    };
+    crate::heap::release_roots(roots);
+    match output {
+        Some(bytes) => Ok(bytes),
+        None if exc::pending() => Err(NONE),
+        None => Err(exc::raise_with_message(
+            exc::RUNTIME_ERROR,
+            "shutil.unpack_archive: zlib produced no output",
+        )),
+    }
+}
+
+/// Decompresses `data` with one of the native `bz2`/`lzma` codec classes.
+fn codec_decompress(module: &str, class: &str, data: &[u8]) -> Result<Vec<u8>, i64> {
+    let decompressor = crate::modules::compression_native::call(module, class, &[]);
+    if exc::pending() {
+        return Err(decompressor);
+    }
+    let roots = crate::heap::root_values(&[decompressor]);
+    let result = codec_decompress_into(decompressor, data);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// Feeds the whole stream to a decompressor instance's `decompress(data)`.
+///
+/// The default `max_length=-1` makes the codec return every byte it can
+/// produce, which is a one-shot decompression of the member payload.
+fn codec_decompress_into(decompressor: i64, data: &[u8]) -> Result<Vec<u8>, i64> {
+    let input = value::bytes_from_slice(data);
+    let roots = crate::heap::root_values(&[input]);
+    let result = crate::methods::call(
+        decompressor,
+        b"decompress".as_ptr(),
+        10,
+        1,
+        [input].as_ptr(),
+    );
+    let output = if exc::pending() {
+        None
+    } else {
+        value::as_bytes(result).map(<[u8]>::to_vec)
+    };
+    crate::heap::release_roots(roots);
+    match output {
+        Some(bytes) => Ok(bytes),
+        None => Err(result),
+    }
+}
+
+/// Creates `path` as a directory, including its parents.
+fn write_directory(path: &Path) -> Result<(), i64> {
+    fs::create_dir_all(path).map_err(|error| io_error(error, path))
+}
+
+/// Writes `data` to `path`, creating its parents first the way
+/// `zipfile._extract_member` and `tarfile.extract` do.
+fn write_member_file(path: &Path, data: &[u8]) -> Result<(), i64> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|error| io_error(error, parent))?;
+        }
+    }
+    fs::write(path, data).map_err(|error| io_error(error, path))
+}
+
+// unpacking: zip
+
+/// One central-directory record of a ZIP file being read.
+struct ZipMember {
+    /// The stored name, with `/` separators.
+    name: String,
+    /// The compression method (`0` stored, `8` deflate).
+    method: u16,
+    /// The compressed payload length.
+    compressed_size: usize,
+    /// The offset of the member's local header.
+    header_offset: usize,
+    /// Whether the record describes a directory.
+    is_dir: bool,
+}
+
+/// Why a byte string cannot be read as a ZIP archive.
+enum ZipReadError {
+    /// The bytes are not a ZIP file (`zipfile.is_zipfile` answers `False`).
+    NotZip,
+    /// The archive is damaged: a member the directory describes is missing or
+    /// its payload does not decompress.
+    Corrupt(String),
+    /// The archive uses a feature this reader does not implement.
+    Unsupported(String),
+}
+
+/// Extracts the ZIP file at `archive` into `extract_dir`.
+///
+/// This is `zipfile.ZipFile.extractall` with `_ignore_invalid_names = True`,
+/// the flag `shutil._unpack_zipfile` sets: a member whose name is absolute, has
+/// a `..` component or is empty after sanitising is skipped instead of being
+/// written, so an archive cannot plant files outside `extract_dir`. `stored`
+/// and `deflate` members are supported, which is everything `make_archive`
+/// writes and everything `zipfile` produces by default.
+pub(super) fn unpack_zip(archive: &Path, extract_dir: &Path) -> Result<(), i64> {
+    // `zipfile.is_zipfile` answers `False` for a file it cannot read either, so
+    // an unreadable archive is a read error and not the `open` failure the tar
+    // branch reports.
+    let bytes = match fs::read(archive) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err(super::read_error(&format!(
+                "{} is not a zip file",
+                archive.to_string_lossy()
+            )))
+        }
+    };
+    let members = zip_members(&bytes).map_err(|problem| zip_problem(archive, problem))?;
+    for member in members {
+        let Some(target) = zip_member_path(extract_dir, &member.name, member.is_dir) else {
+            continue;
+        };
+        if member.is_dir {
+            write_directory(&target)?;
+            continue;
+        }
+        let payload =
+            zip_payload(&bytes, &member).map_err(|problem| zip_problem(archive, problem))?;
+        write_member_file(&target, &payload)?;
+    }
+    Ok(())
+}
+
+/// Raises the exception `zipfile` raises for `problem`.
+fn zip_problem(archive: &Path, problem: ZipReadError) -> i64 {
+    match problem {
+        // `shutil._unpack_zipfile` reports a file `zipfile.is_zipfile` rejects
+        // as a `ReadError`.
+        ZipReadError::NotZip => super::read_error(&format!(
+            "{} is not a zip file",
+            archive.to_string_lossy()
+        )),
+        // `zipfile` reports a damaged member through `BadZipFile`; the runtime
+        // has no `zipfile` module, so the archive reader's own error carries
+        // the detail.
+        ZipReadError::Corrupt(detail) => {
+            super::read_error(&format!("{}: {detail}", archive.to_string_lossy()))
+        }
+        // `zipfile` reports an implementation gap as `NotImplementedError`.
+        ZipReadError::Unsupported(detail) => exc::raise_with_message(
+            exc::NOT_IMPLEMENTED_ERROR,
+            &format!("shutil.unpack_archive: {detail} is not supported"),
+        ),
+    }
+}
+
+/// The destination of a ZIP member, or `None` when the member must be skipped.
+///
+/// `zipfile._extract_member` interprets the name as a relative path and, with
+/// `_ignore_invalid_names` set, drops a member whose name has a drive/root or a
+/// `..` component. Empty and `.` components are dropped for the remaining
+/// names, and a directory keeps an empty name (it names the destination
+/// itself).
+fn zip_member_path(extract_dir: &Path, name: &str, is_dir: bool) -> Option<PathBuf> {
+    if name.starts_with('/') {
+        return None;
+    }
+    let mut target = extract_dir.to_path_buf();
+    let mut parts = 0usize;
+    for part in name.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            other => {
+                target.push(other);
+                parts += 1;
+            }
+        }
+    }
+    if parts == 0 && !is_dir {
+        return None;
+    }
+    Some(target)
+}
+
+/// Parses the central directory of a ZIP file.
+///
+/// The end-of-central-directory record locates the directory; every record then
+/// supplies the member's name, method, sizes and local-header offset. ZIP64
+/// archives (whose counts and offsets overflow the 32-bit fields) are reported
+/// as unsupported rather than mis-read.
+fn zip_members(bytes: &[u8]) -> Result<Vec<ZipMember>, ZipReadError> {
+    let end = find_end_of_directory(bytes).ok_or(ZipReadError::NotZip)?;
+    let count = read_u16(bytes, end + 10).ok_or(ZipReadError::NotZip)?;
+    let directory_offset = read_u32(bytes, end + 16).ok_or(ZipReadError::NotZip)?;
+    if count == u16::MAX || directory_offset == u32::MAX {
+        return Err(ZipReadError::Unsupported(
+            "a ZIP64 archive".to_string(),
+        ));
+    }
+    let mut members = Vec::with_capacity(usize::from(count));
+    let mut offset = usize::try_from(directory_offset).map_err(|_| ZipReadError::NotZip)?;
+    for _ in 0..count {
+        if bytes.get(offset..offset.saturating_add(4)) != Some(ZIP_CENTRAL_HEADER.as_slice()) {
+            return Err(ZipReadError::NotZip);
+        }
+        let method = read_u16(bytes, offset + 10).ok_or(ZipReadError::NotZip)?;
+        let compressed_size = read_u32(bytes, offset + 20).ok_or(ZipReadError::NotZip)?;
+        let name_len = usize::from(read_u16(bytes, offset + 28).ok_or(ZipReadError::NotZip)?);
+        let extra_len = usize::from(read_u16(bytes, offset + 30).ok_or(ZipReadError::NotZip)?);
+        let comment_len = usize::from(read_u16(bytes, offset + 32).ok_or(ZipReadError::NotZip)?);
+        let external = read_u32(bytes, offset + 38).ok_or(ZipReadError::NotZip)?;
+        let header_offset = read_u32(bytes, offset + 42).ok_or(ZipReadError::NotZip)?;
+        let name_start = offset.saturating_add(46);
+        let name_bytes = bytes
+            .get(name_start..name_start.saturating_add(name_len))
+            .ok_or(ZipReadError::NotZip)?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        members.push(ZipMember {
+            // A directory entry ends with `/`, carries the MS-DOS directory
+            // attribute or a Unix `S_IFDIR` mode in its external attributes.
+            is_dir: name.ends_with('/')
+                || (external & 0x10) != 0
+                || ((external >> 16) & 0o170000) == S_IFDIR,
+            compressed_size: usize::try_from(compressed_size)
+                .map_err(|_| ZipReadError::NotZip)?,
+            header_offset: usize::try_from(header_offset).map_err(|_| ZipReadError::NotZip)?,
+            method,
+            name,
+        });
+        offset = name_start
+            .saturating_add(name_len)
+            .saturating_add(extra_len)
+            .saturating_add(comment_len);
+    }
+    Ok(members)
+}
+
+/// The offset of the end-of-central-directory record, searched the way
+/// `zipfile` searches it: backwards from the end, within the reach its 16-bit
+/// comment length allows.
+fn find_end_of_directory(bytes: &[u8]) -> Option<usize> {
+    const RECORD: usize = 22;
+    if bytes.len() < RECORD {
+        return None;
+    }
+    let start = bytes.len().saturating_sub(RECORD + usize::from(u16::MAX));
+    (start..=bytes.len() - RECORD)
+        .rev()
+        .find(|offset| bytes.get(*offset..*offset + 4) == Some(ZIP_END_OF_DIRECTORY.as_slice()))
+}
+
+/// Reads one member's payload, decompressing a deflated member.
+fn zip_payload(bytes: &[u8], member: &ZipMember) -> Result<Vec<u8>, ZipReadError> {
+    let header = member.header_offset;
+    if bytes.get(header..header.saturating_add(4)) != Some(ZIP_LOCAL_HEADER.as_slice()) {
+        return Err(ZipReadError::NotZip);
+    }
+    let name_len = usize::from(read_u16(bytes, header + 26).ok_or(ZipReadError::NotZip)?);
+    let extra_len = usize::from(read_u16(bytes, header + 28).ok_or(ZipReadError::NotZip)?);
+    let start = header
+        .saturating_add(30)
+        .saturating_add(name_len)
+        .saturating_add(extra_len);
+    let payload = bytes
+        .get(start..start.saturating_add(member.compressed_size))
+        .ok_or(ZipReadError::NotZip)?;
+    match member.method {
+        ZIP_STORED => Ok(payload.to_vec()),
+        ZIP_DEFLATED => match inflate_zlib(payload, ZIP_DEFLATE_WBITS) {
+            Ok(plain) => Ok(plain),
+            Err(_) => {
+                // A deflate stream `zlib` rejects is damaged data, not a
+                // container `zipfile` would refuse to open.
+                if exc::pending() {
+                    exc::clear();
+                }
+                Err(ZipReadError::Corrupt(format!(
+                    "bad compressed data in member '{}'",
+                    member.name
+                )))
+            }
+        },
+        other => Err(ZipReadError::Unsupported(format!(
+            "compression type {other}"
+        ))),
+    }
+}
+
+/// The ZIP signatures the reader matches.
+const ZIP_LOCAL_HEADER: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+const ZIP_CENTRAL_HEADER: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+const ZIP_END_OF_DIRECTORY: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+
+/// Reads a little-endian 16-bit field.
+fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let field = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([field[0], field[1]]))
+}
+
+/// Reads a little-endian 32-bit field.
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let field = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([field[0], field[1], field[2], field[3]]))
+}
+
+// unpacking: tar
+
+/// One tar member header.
+struct TarMember {
+    /// The archive name (after `prefix` and any PAX/GNU override).
+    name: String,
+    /// The link target of a symbolic or hard link member.
+    linkname: String,
+    /// The permission bits stored in the header.
+    mode: u32,
+    /// The payload length.
+    size: u64,
+    /// The modification time in seconds since the epoch.
+    mtime: u64,
+    /// The member type (`'0'`/`'\0'` file, `'5'` directory, `'2'` symlink,
+    /// `'1'` hard link, ...).
+    typeflag: u8,
+}
+
+/// The attribute overrides an extended header applies to the member that
+/// follows it: PAX records (`x`) and GNU long names (`L`/`K`).
+#[derive(Default)]
+struct TarOverrides {
+    path: Option<String>,
+    linkpath: Option<String>,
+    size: Option<u64>,
+}
+
+/// Extracts the tar file at `archive` into `extract_dir`.
+///
+/// The container is sniffed from the stream the way `tarfile.open(filename)`
+/// does, so the same reader serves `tar`, `gztar`, `bztar` and `xztar`. Members
+/// are unpacked with the policy CPython 3.14 applies by default (the `data`
+/// filter): a leading separator is stripped from a name, permission bits are
+/// limited to `0o755` with owner read/write added, ownership is not applied,
+/// and a member that would land outside `extract_dir` — an escaping name, an
+/// absolute symbolic link, a device node or a fifo — is skipped instead of
+/// being created.
+pub(super) fn unpack_tar(archive: &Path, extract_dir: &Path) -> Result<(), i64> {
+    let raw = fs::read(archive).map_err(|error| io_error(error, archive))?;
+    // `_unpack_tarfile` reports a stream `tarfile.open` rejects as a
+    // `ReadError`; a container that does not decompress is one of those.
+    let not_a_tar = format!(
+        "{} is not a compressed or uncompressed tar file",
+        archive.to_string_lossy()
+    );
+    let plain = match inflate_container(&raw) {
+        Ok(plain) => plain,
+        Err(_) => {
+            if exc::pending() {
+                exc::clear();
+            }
+            return Err(super::read_error(&not_a_tar));
+        }
+    };
+    let mut offset = 0usize;
+    let mut overrides = TarOverrides::default();
+    while let Some(header) = plain.get(offset..offset + TAR_BLOCK) {
+        // Two zero blocks (or any run of them) end the archive.
+        if header.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        if !tar_checksum_matches(header) {
+            return Err(super::read_error(&not_a_tar));
+        }
+        let member = tar_member(header, &overrides);
+        let data_start = offset + TAR_BLOCK;
+        let size = usize::try_from(member.size).unwrap_or(usize::MAX);
+        let Some(data_end) = data_start.checked_add(size) else {
+            return Err(super::read_error(&not_a_tar));
+        };
+        let Some(data) = plain.get(data_start..data_end) else {
+            // A header that promises more data than the archive holds is a
+            // truncated archive.
+            return Err(super::read_error(&not_a_tar));
+        };
+        match member.typeflag {
+            // PAX extended header for the next member.
+            b'x' => overrides = pax_overrides(data),
+            // GNU long name / long link target.
+            b'L' => overrides.path = Some(tar_text(data)),
+            b'K' => overrides.linkpath = Some(tar_text(data)),
+            // A global extended header applies to every following member;
+            // `make_archive` never writes one, so it is read and dropped.
+            b'g' => {}
+            _ => {
+                extract_tar_member(&member, data, extract_dir)?;
+                overrides = TarOverrides::default();
+            }
+        }
+        let remainder = data_end % TAR_BLOCK;
+        offset = if remainder == 0 {
+            data_end
+        } else {
+            data_end + (TAR_BLOCK - remainder)
+        };
+    }
+    Ok(())
+}
+
+/// Decompresses a tar stream, sniffing the container the way `tarfile.open`
+/// does.
+fn inflate_container(data: &[u8]) -> Result<Vec<u8>, i64> {
+    if data.starts_with(&[0x1f, 0x8b]) {
+        return inflate_zlib(data, GZIP_WBITS);
+    }
+    if data.starts_with(b"BZh") {
+        return codec_decompress("_bz2", "BZ2Decompressor", data);
+    }
+    if data.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
+        return codec_decompress("_lzma", "LZMADecompressor", data);
+    }
+    Ok(data.to_vec())
+}
+
+/// Extracts one member below `extract_dir`.
+fn extract_tar_member(member: &TarMember, data: &[u8], extract_dir: &Path) -> Result<(), i64> {
+    let Some(target) = tar_member_path(extract_dir, &member.name) else {
+        return Ok(());
+    };
+    match member.typeflag {
+        b'0' | b'\0' | b'7' => {
+            write_member_file(&target, data)?;
+            apply_file_mode(&target, member.mode);
+            apply_mtime(&target, member.mtime);
+            Ok(())
+        }
+        b'5' => write_directory(&target),
+        b'2' => {
+            let Some(link) = tar_link_target(extract_dir, &target, &member.linkname) else {
+                return Ok(());
+            };
+            if let Some(parent) = target.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|error| io_error(error, parent))?;
+                }
+            }
+            let _ = fs::remove_file(&target);
+            create_symlink(&link, &target)
+        }
+        b'1' => {
+            let Some(link) = tar_member_path(extract_dir, &member.linkname) else {
+                return Ok(());
+            };
+            if let Some(parent) = target.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|error| io_error(error, parent))?;
+                }
+            }
+            let _ = fs::remove_file(&target);
+            fs::hard_link(&link, &target).map_err(|error| io_error(error, &target))
+        }
+        // Device nodes, fifos and any other special member are what the `data`
+        // filter rejects; the runtime has no equivalent of
+        // `tarfile.SpecialFileError`, so the member is skipped.
+        _ => Ok(()),
+    }
+}
+
+/// The destination of a tar member under the `data` filter, or `None` when the
+/// member must be skipped.
+///
+/// A leading separator is stripped (tar itself writes absolute names for an
+/// absolute source), and a name with a `..` component is skipped rather than
+/// normalised: `tarfile` compares the resolved path against the destination,
+/// and skipping is the policy that cannot escape it.
+fn tar_member_path(extract_dir: &Path, name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim_start_matches(['/', std::path::MAIN_SEPARATOR]);
+    let mut target = extract_dir.to_path_buf();
+    for part in trimmed.split(['/', std::path::MAIN_SEPARATOR]) {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            other => target.push(other),
+        }
+    }
+    Some(target)
+}
+
+/// The validated target of a symbolic link member, or `None` when the link must
+/// be skipped: an absolute target, or one whose resolution leaves
+/// `extract_dir`.
+fn tar_link_target(extract_dir: &Path, target: &Path, linkname: &str) -> Option<String> {
+    if Path::new(linkname).is_absolute() || linkname.starts_with('/') {
+        return None;
+    }
+    let directory = target.parent()?;
+    let inside = directory.strip_prefix(extract_dir).ok()?;
+    // The link is resolved from its own directory, so climbing `..` counts
+    // down from that depth and must never leave the destination.
+    let mut depth = inside.components().count();
+    for part in linkname.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    Some(linkname.to_string())
+}
+
+/// Creates the symbolic link `path` pointing at `linkname`.
+#[cfg(unix)]
+fn create_symlink(linkname: &str, path: &Path) -> Result<(), i64> {
+    std::os::unix::fs::symlink(linkname, path).map_err(|error| io_error(error, path))
+}
+
+/// Windows fallback: the member's type is not known here, so the link is
+/// created as a file link. Linux x86_64 is the verified target; a directory
+/// link member on Windows needs the directory variant.
+#[cfg(windows)]
+fn create_symlink(linkname: &str, path: &Path) -> Result<(), i64> {
+    std::os::windows::fs::symlink_file(linkname, path).map_err(|error| io_error(error, path))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_symlink(_linkname: &str, path: &Path) -> Result<(), i64> {
+    Err(exc::raise_with_message(
+        exc::RUNTIME_ERROR,
+        &format!(
+            "shutil.unpack_archive: symlinks are not supported on this platform '{}'",
+            path.to_string_lossy()
+        ),
+    ))
+}
+
+/// Applies the `data` filter's permission bits to an extracted file.
+///
+/// The filter limits a mode to `0o755`, clears the execute bits of a file the
+/// owner may not execute and guarantees owner read/write access.
+#[cfg(unix)]
+fn apply_file_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut mode = mode & 0o755;
+    if mode & 0o100 == 0 {
+        mode &= !0o111;
+    }
+    mode |= 0o600;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn apply_file_mode(_path: &Path, _mode: u32) {}
+
+/// Restores a member's modification time, the `utime` `tarfile.extract`
+/// performs.
+///
+/// Best effort: an unreadable destination still keeps its extracted contents,
+/// which is also what the `data` filter's "ignore metadata" policy implies.
+fn apply_mtime(path: &Path, mtime: u64) {
+    let Some(when) = UNIX_EPOCH.checked_add(Duration::from_secs(mtime)) else {
+        return;
+    };
+    if let Ok(file) = fs::File::open(path) {
+        let _ = file.set_times(fs::FileTimes::new().set_modified(when));
+    }
+}
+
+/// Reads a tar header attribute: the bytes up to the first NUL.
+fn tar_text(field: &[u8]) -> String {
+    let end = field
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+/// Reads a tar numeric field: zero-padded octal, or GNU's base-256 form when
+/// the high bit of the first byte is set.
+fn tar_number(field: &[u8]) -> u64 {
+    if field.first().is_some_and(|byte| byte & 0x80 != 0) {
+        let mut number: u64 = 0;
+        for byte in &field[1..] {
+            number = (number << 8) | u64::from(*byte);
+        }
+        return number;
+    }
+    let end = field
+        .iter()
+        .position(|byte| *byte == 0 || *byte == b' ')
+        .unwrap_or(field.len());
+    let text = String::from_utf8_lossy(&field[..end]);
+    u64::from_str_radix(text.trim(), 8).unwrap_or(0)
+}
+
+/// Verifies a header's `chksum` field: the sum of the header's bytes with the
+/// checksum field itself read as spaces.
+fn tar_checksum_matches(header: &[u8]) -> bool {
+    let stored = tar_number(&header[148..156]);
+    let mut sum: u64 = 0;
+    for (index, byte) in header.iter().enumerate() {
+        sum += if (148..156).contains(&index) {
+            u64::from(b' ')
+        } else {
+            u64::from(*byte)
+        };
+    }
+    stored == sum
+}
+
+/// Reads one member header, applying the overrides of the extended header that
+/// preceded it.
+fn tar_member(header: &[u8], overrides: &TarOverrides) -> TarMember {
+    let name = tar_text(&header[..TAR_NAME_LEN]);
+    let prefix = tar_text(&header[345..500]);
+    let name = match (prefix.is_empty(), overrides.path.as_deref()) {
+        (_, Some(path)) => path.to_string(),
+        (false, None) => format!("{prefix}/{name}"),
+        (true, None) => name,
+    };
+    let linkname = overrides
+        .linkpath
+        .clone()
+        .unwrap_or_else(|| tar_text(&header[157..257]));
+    TarMember {
+        name,
+        linkname,
+        mode: tar_number(&header[100..108]) as u32,
+        size: overrides.size.unwrap_or_else(|| tar_number(&header[124..136])),
+        mtime: tar_number(&header[136..148]),
+        typeflag: header[156],
+    }
+}
+
+/// Parses the records of a PAX extended header into member overrides.
+///
+/// A record is `<length> <key>=<value>\n`, where `<length>` counts the whole
+/// record including its own digits.
+fn pax_overrides(data: &[u8]) -> TarOverrides {
+    let mut overrides = TarOverrides::default();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let rest = &data[offset..];
+        let Some(space) = rest.iter().position(|byte| *byte == b' ') else {
+            break;
+        };
+        let length = std::str::from_utf8(&rest[..space])
+            .ok()
+            .and_then(|text| text.parse::<usize>().ok());
+        let Some(length) = length.filter(|length| *length > space) else {
+            break;
+        };
+        let Some(end) = offset.checked_add(length).filter(|end| *end <= data.len()) else {
+            break;
+        };
+        let record = &data[offset + space + 1..end];
+        let record = if record.last() == Some(&b'\n') {
+            &record[..record.len() - 1]
+        } else {
+            record
+        };
+        if let Some((key, value)) = std::str::from_utf8(record)
+            .ok()
+            .and_then(|text| text.split_once('='))
+        {
+            match key {
+                "path" => overrides.path = Some(value.to_string()),
+                "linkpath" => overrides.linkpath = Some(value.to_string()),
+                "size" => overrides.size = value.parse::<u64>().ok(),
+                // `mtime`, `uid`, `gid` and the rest only refine metadata the
+                // extraction does not apply.
+                _ => {}
+            }
+        }
+        offset = end;
+    }
+    overrides
 }
 
 #[cfg(test)]

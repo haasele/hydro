@@ -321,7 +321,18 @@ pub(crate) enum FunctionBody {
     },
     /// Native bound method (`obj.method` without a call). The receiver is a
     /// traced GC edge; keyword arguments are not supported by this value form.
-    BoundMethod { receiver: i64, method: String },
+    ///
+    /// `function` snapshots the class function the attribute read resolved, so
+    /// a later instance attribute of the same name does not change what an
+    /// already-bound method calls (`m = obj.f; obj.f = other; m()` still calls
+    /// the class `f`). [`NONE`] means the method is resolved by name when
+    /// called, which is how native spellings and `classmethod`/`staticmethod`
+    /// entries keep their dispatch.
+    BoundMethod {
+        receiver: i64,
+        method: String,
+        function: i64,
+    },
     /// `_GeneratorContextManager.__call__(func)`: a decorator wrapper that
     /// enters the context manager, calls `function`, and exits it. Both the
     /// manager and the decorated function are traced GC edges.
@@ -11336,7 +11347,10 @@ pub(crate) fn function_qualname(function: i64) -> String {
     let Some(func) = as_function(function) else {
         return String::new();
     };
-    if let FunctionBody::BoundMethod { receiver, method } = &func.body {
+    if let FunctionBody::BoundMethod {
+        receiver, method, ..
+    } = &func.body
+    {
         if let Some(inner) = crate::core::methods::bound_method_function(*receiver, method) {
             // Native dictionary methods resolve to another bound-method
             // record (the private method-receiver class) instead of a plain
@@ -11720,7 +11734,10 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
     let func = as_function(function)?;
     // A bound method forwards attributes to its underlying function, like
     // CPython's method objects (`m.attr` is `m.__func__.attr`).
-    if let FunctionBody::BoundMethod { receiver, method } = &func.body {
+    if let FunctionBody::BoundMethod {
+        receiver, method, ..
+    } = &func.body
+    {
         if let Some(attribute) = crate::core::methods::bound_method_function(*receiver, method)
             .and_then(|inner| function_attribute(inner, name))
         {
@@ -11823,7 +11840,10 @@ pub(crate) fn function_attribute_names(function: i64) -> Vec<String> {
     let Some(func) = as_function(function) else {
         return Vec::new();
     };
-    if let FunctionBody::BoundMethod { receiver, method } = &func.body {
+    if let FunctionBody::BoundMethod {
+        receiver, method, ..
+    } = &func.body
+    {
         if let Some(inner) = crate::core::methods::bound_method_function(*receiver, method) {
             return function_attribute_names(inner);
         }
@@ -12176,7 +12196,16 @@ fn code_body_values(body: &FunctionBody) -> Vec<i64> {
             values.extend(keywords.iter().map(|(_, value)| *value));
             values
         }
-        FunctionBody::BoundMethod { receiver, .. } => vec![*receiver],
+        FunctionBody::BoundMethod {
+            receiver, function, ..
+        } => {
+            let mut values = Vec::with_capacity(2);
+            values.push(*receiver);
+            if *function != NONE {
+                values.push(*function);
+            }
+            values
+        }
         FunctionBody::ContextFunction { manager, function } => vec![*manager, *function],
         FunctionBody::Exec {
             globals, locals, ..
@@ -12458,6 +12487,34 @@ pub(crate) fn bound_method_new(receiver: i64, method: String) -> i64 {
             body: FunctionBody::BoundMethod {
                 receiver,
                 method: method.clone(),
+                function: NONE,
+            },
+            arity: usize::MAX,
+            name: method,
+            flags: 0,
+            full_entry: 0,
+            signature: Vec::new(),
+            def_line: 0,
+            metadata: FunctionMetadata::default(),
+            params: Vec::new(),
+        }),
+    )
+}
+
+/// Allocates a bound method that snapshots the class function it resolved.
+///
+/// CPython's bound method stores its `__func__`; reassigning the class or
+/// instance attribute afterwards does not retarget it. Native spellings keep
+/// [`bound_method_new`] so their name dispatch (and `classmethod`/`staticmethod`
+/// binding) is unchanged.
+pub(crate) fn bound_method_snapshot(receiver: i64, method: String, function: i64) -> i64 {
+    alloc(
+        KIND_FUNCTION,
+        ObjData::Function(FunctionObj {
+            body: FunctionBody::BoundMethod {
+                receiver,
+                method: method.clone(),
+                function,
             },
             arity: usize::MAX,
             name: method,

@@ -31,22 +31,21 @@ pub static GZIP: ModuleSpec = ModuleSpec {
             &["data", "compresslevel", "mtime"],
         ),
         f("decompress", 1, 1, Type::Bytes),
-        // `GzipFile(filename=None, mode=None, compresslevel=9, fileobj=None,
-        // mtime=None)` is a callable constructor (its instances are plain
-        // native objects carrying the file methods), not a class constant.
-        kw(
-            "GzipFile",
-            0,
-            5,
-            Type::Any,
-            &["filename", "mode", "compresslevel", "fileobj", "mtime"],
-        ),
         // `_read_gzip_header(fp)`: `(magic, method, flags, mtime)`.
         f("_read_gzip_header", 1, 1, Type::Tuple),
         f("_read_exact", 2, 2, Type::Bytes),
-        // Native method bodies of the `GzipFile` instance class. The leading
-        // `self` is part of the arity, and the dotted spelling keeps them out
-        // of the module namespace (`vars(gzip)`).
+        // Native method bodies of the `GzipFile` class. The leading `self` is
+        // part of the arity, and the dotted spelling keeps them out of the
+        // module namespace (`vars(gzip)`). `__init__` is the initializer the
+        // class call runs, so it declares the class's parameter names: a
+        // keyword call (`gzip.GzipFile(fileobj=...)`) binds through it.
+        kw(
+            "GzipFile.__init__",
+            1,
+            6,
+            Type::None,
+            &["self", "filename", "mode", "compresslevel", "fileobj", "mtime"],
+        ),
         f("GzipFile.read", 1, 2, Type::Bytes),
         f("GzipFile.read1", 1, 2, Type::Bytes),
         f("GzipFile.readline", 1, 2, Type::Bytes),
@@ -70,6 +69,13 @@ pub static GZIP: ModuleSpec = ModuleSpec {
     ],
     constants: &[
         c("BadGzipFile", Type::Any),
+        // `GzipFile` is a class value, not a constructor function: CPython's
+        // `xmlrpc.client` uses it as a base class
+        // (`class GzipDecodedResponse(gzip.GzipFile if gzip else object)`), and
+        // only a class object satisfies `__build_class__`. A dynamically typed
+        // constant keeps calls working (they lower through the runtime class
+        // path, which runs the `__init__` method above).
+        c("GzipFile", Type::Any),
         // Header flag bits and the binary/text mode strings.
         c("FTEXT", Type::Int),
         c("FHCRC", Type::Int),

@@ -317,11 +317,14 @@ pub(crate) static IO_FUNCTIONS: [FunctionSpec; 18] = [
     f("open_code", 1, 1, Type::Any),
 ];
 
-pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 22] = [
+pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 23] = [
     // The runtime binds these keyword names itself, so the spec keeps the
     // parameter list empty (the frontend still validates the arity).
     kw_dynamic("socket", 0, 3, Type::Any, &[]),
     f("getdefaulttimeout", 0, 0, Type::Any),
+    // `has_dualstack_ipv6()`: whether `AF_INET6` sockets accept IPv4
+    // mappings by default.
+    f("has_dualstack_ipv6", 0, 0, Type::Bool),
     f("setdefaulttimeout", 1, 1, Type::Any),
     kw_dynamic(
         "create_connection",

@@ -23,7 +23,7 @@ pub(crate) static SSL_FUNCTIONS: [FunctionSpec; 9] = [
         kw_dynamic("_create_default_https_context", 0, 4, Type::Any, &[]),
 ];
 
-pub(crate) static SSL_CONSTANTS: [ConstantSpec; 61] = [
+pub(crate) static SSL_CONSTANTS: [ConstantSpec; 62] = [
         // `ssl.Purpose` (the `SERVER_AUTH`/`CLIENT_AUTH` namespace) and the
         // `SSLSocket` class value.
         c("Purpose", Type::Any),
@@ -95,6 +95,9 @@ pub(crate) static SSL_CONSTANTS: [ConstantSpec; 61] = [
         c("_TLSContentType", Type::Any),
         c("_TLSMessageType", Type::Any),
         c("_TLSAlertType", Type::Any),
+        // `ssl._PROTOCOL_NAMES`: the `_SSLMethod` member mapping the runtime
+        // publishes for the pure-Python `ssl` wrapper.
+        c("_PROTOCOL_NAMES", Type::Any),
         // `_SSLContext`/`_SSLSocket`: the C-level classes `ssl` subclasses.
         c("_SSLContext", Type::Any),
         c("_SSLSocket", Type::Any),

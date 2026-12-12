@@ -2131,10 +2131,18 @@ fn stored_method_function(receiver: i64, method: &str) -> Option<i64> {
 pub(crate) fn bound_method_parts(v: i64) -> Option<(i64, BoundTarget<'static>)> {
     let function = value::as_function(v)?;
     match &function.body {
-        value::FunctionBody::BoundMethod { receiver, method } => {
-            let target = stored_method_function(*receiver, method)
-                .map(BoundTarget::Function)
-                .unwrap_or(BoundTarget::Name(method.as_str()));
+        value::FunctionBody::BoundMethod {
+            receiver,
+            method,
+            function,
+        } => {
+            let target = if *function != value::NONE {
+                BoundTarget::Function(*function)
+            } else {
+                stored_method_function(*receiver, method)
+                    .map(BoundTarget::Function)
+                    .unwrap_or(BoundTarget::Name(method.as_str()))
+            };
             Some((*receiver, target))
         }
         value::FunctionBody::Partial {

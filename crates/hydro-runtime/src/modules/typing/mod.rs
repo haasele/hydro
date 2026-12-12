@@ -3845,7 +3845,10 @@ fn function_metadata_target(obj: i64) -> i64 {
     let Some(function) = value::as_function(obj) else {
         return obj;
     };
-    let value::FunctionBody::BoundMethod { receiver, method } = &function.body else {
+    let value::FunctionBody::BoundMethod {
+        receiver, method, ..
+    } = &function.body
+    else {
         return obj;
     };
     let class = value::instance_class_value(*receiver)

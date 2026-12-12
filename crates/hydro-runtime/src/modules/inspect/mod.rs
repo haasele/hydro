@@ -1953,7 +1953,10 @@ fn namedtuple_instance(class: i64, values: &[(&str, i64)]) -> i64 {
 
 fn resolved_method(obj: i64) -> Option<(MethodKind, i64)> {
     let function = value::as_function(obj)?;
-    let FunctionBody::BoundMethod { receiver, method } = &function.body else {
+    let FunctionBody::BoundMethod {
+        receiver, method, ..
+    } = &function.body
+    else {
         return None;
     };
     let class = value::instance_class_value(*receiver).or_else(|| {

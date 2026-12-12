@@ -1306,12 +1306,67 @@ fn bind_builtin_descriptor(
     }
 }
 
+/// Calls a bound method that snapshotted its class function at attribute read.
+///
+/// Reassignment of the instance (or class) attribute after the method value was
+/// created must not retarget it, so the stored function is invoked with the
+/// receiver bound as for a normal method instead of resolving the name again.
+pub(crate) fn call_bound_snapshot(
+    receiver: i64,
+    function: i64,
+    method: &str,
+    argc: usize,
+    argv: *const i64,
+) -> i64 {
+    let Some(_recursion) = crate::fiber::enter_python_call() else {
+        return crate::fiber::recursion_error();
+    };
+    let args: &[i64] = if argc == 0 || argv.is_null() {
+        &[]
+    } else {
+        // SAFETY: the caller guarantees `argc` initialized values at `argv`.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    let owner = if value::as_class(receiver).is_some() {
+        receiver
+    } else {
+        value::instance_class_value(receiver).unwrap_or(receiver)
+    };
+    call_bound_entry(
+        receiver,
+        owner,
+        value::ClassEntry::Method(MethodKind::Normal, function),
+        method,
+        args,
+        &[],
+    )
+}
+
+/// Resolves the underlying function of a bound-method value, preferring the
+/// function snapshot captured when the attribute was read.
+pub(crate) fn bound_method_function_of(obj: i64) -> Option<i64> {
+    let function = value::as_function(obj)?;
+    if let value::FunctionBody::BoundMethod {
+        receiver,
+        method,
+        function,
+    } = &function.body
+    {
+        if *function != NONE {
+            return Some(*function);
+        }
+        return bound_method_function(*receiver, method);
+    }
+    None
+}
+
 /// The function object bound by `f = receiver.method`: `f.__func__`.
 ///
-/// A bound value stores `(receiver, method name)`, so the function is
-/// re-resolved through the receiver's class (or its metaclass), honoring
-/// descriptors stored in dynamic class namespaces (`staticmethod(...)`,
-/// `classmethod(...)`); a bound classmethod descriptor unwraps to its target.
+/// A bound value that did not snapshot its function stores `(receiver, method
+/// name)`, so the function is re-resolved through the receiver's class (or its
+/// metaclass), honoring descriptors stored in dynamic class namespaces
+/// (`staticmethod(...)`, `classmethod(...)`); a bound classmethod descriptor
+/// unwraps to its target.
 pub(crate) fn bound_method_function(receiver: i64, method: &str) -> Option<i64> {
     let class = if value::as_class(receiver).is_some() {
         receiver
@@ -1739,6 +1794,9 @@ fn metaclass_attribute(class: i64, attr: &str) -> Option<i64> {
             let args = [class];
             Some(builtins::call(function, 1, args.as_ptr()))
         }
+        value::ClassEntry::Method(MethodKind::Normal, function) => Some(
+            value::bound_method_snapshot(class, attr.to_string(), function),
+        ),
         value::ClassEntry::Method(_, _) => Some(value::bound_method_new(class, attr.to_string())),
     }
 }
@@ -3580,6 +3638,7 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "__len__",
             "__mul__",
             "__rmul__",
+            "__hash__",
         ],
         "bytes" => &[
             "capitalize",
@@ -3832,7 +3891,14 @@ fn builtin_type_method(obj: i64, type_name: &str, method: &str) -> i64 {
     if let Some(value) = cached {
         return value;
     }
-    let unbound = value::bound_method_new(obj, method.to_string());
+    let unbound = if method == "__hash__" {
+        // `str.__hash__` (and the other scalar types') is the unbound slot
+        // wrapper: calling it with an instance hashes that instance, exactly
+        // like `hash(x)`.
+        value::builtin_function_new(hydro_ir::Builtin::Hash)
+    } else {
+        value::bound_method_new(obj, method.to_string())
+    };
     crate::heap::add_thread_root(unbound);
     BUILTIN_TYPE_METHODS.with(|cache| {
         cache.borrow_mut().insert(
@@ -4557,7 +4623,9 @@ pub(crate) fn function_globals(function: i64) -> Option<i64> {
             Some(modules::module_dict(&module))
         }
         // A bound method proxies the underlying function in CPython.
-        value::FunctionBody::BoundMethod { receiver, method } => {
+        value::FunctionBody::BoundMethod {
+            receiver, method, ..
+        } => {
             let inner = bound_method_function(*receiver, method)?;
             function_globals(inner)
         }
@@ -4653,7 +4721,10 @@ fn function_builtins_value(function: i64) -> i64 {
 /// runtime-compiled `exec` body), the kinds CPython gives a `__globals__`.
 fn is_python_function(function: i64) -> bool {
     value::as_function(function).is_some_and(|function| {
-        if let value::FunctionBody::BoundMethod { receiver, method } = &function.body {
+        if let value::FunctionBody::BoundMethod {
+            receiver, method, ..
+        } = &function.body
+        {
             return bound_method_function(*receiver, method).is_some_and(is_python_function);
         }
         matches!(
@@ -4792,7 +4863,10 @@ fn function_doc_attribute(obj: i64) -> i64 {
         return doc;
     }
     if let Some(function) = value::as_function(obj) {
-        if let value::FunctionBody::BoundMethod { receiver, method } = &function.body {
+        if let value::FunctionBody::BoundMethod {
+            receiver, method, ..
+        } = &function.body
+        {
             if let Some(inner) = bound_method_function(*receiver, method) {
                 let inner_doc = value::function_doc(inner);
                 if inner_doc != NONE {
@@ -5284,11 +5358,16 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         // (the class for a classmethod, the instance for a method) and
         // `f.__func__` the underlying function. pydantic compares
         // `Cls.method.__func__` with the class attribute it wraps.
-        if let value::FunctionBody::BoundMethod { receiver, method } = &function.body {
+        if let value::FunctionBody::BoundMethod {
+            receiver,
+            method: _,
+            ..
+        } = &function.body
+        {
             match attr {
                 "__self__" => return *receiver,
                 "__func__" => {
-                    return match bound_method_function(*receiver, method) {
+                    return match bound_method_function_of(obj) {
                         Some(inner) => inner,
                         None => attribute_error(obj, attr),
                     }
@@ -5300,7 +5379,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 // itself hold this same bound method; never re-enter the
                 // identical lookup.
                 _ => {
-                    if let Some(inner) = bound_method_function(*receiver, method) {
+                    if let Some(inner) = bound_method_function_of(obj) {
                         if inner != obj {
                             return getattr_named(inner, attr);
                         }
@@ -5864,8 +5943,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             value::ClassEntry::Attr(item) => {
                 if is_descriptor_function(item) {
                     // A Python function assigned to the class binds the
-                    // receiver, exactly like a class-body method.
-                    return value::bound_method_new(obj, attr.to_string());
+                    // receiver, exactly like a class-body method, and keeps
+                    // that function even if the attribute is reassigned later.
+                    return value::bound_method_snapshot(obj, attr.to_string(), item);
                 }
                 if let Some(result) = descriptor_get(item, obj, class) {
                     return result;
@@ -5875,6 +5955,12 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             value::ClassEntry::Method(MethodKind::Property, function) => {
                 let args = [obj];
                 builtins::call(function, 1, args.as_ptr())
+            }
+            // An ordinary method snapshots its function; `classmethod` and
+            // `staticmethod` keep name dispatch so they bind the owner (or
+            // nothing) rather than the instance.
+            value::ClassEntry::Method(MethodKind::Normal, function) => {
+                value::bound_method_snapshot(obj, attr.to_string(), function)
             }
             value::ClassEntry::Method(_, _) => value::bound_method_new(obj, attr.to_string()),
         };
@@ -12616,7 +12702,13 @@ fn list_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(mut items) = value::list_items_mut(obj) {
                 match list_find(&items, target) {
                     Some(position) => {
-                        items.remove(position);
+                        // A user `__eq__` may mutate the list during the
+                        // comparison (CPython's `list.remove` re-reads the
+                        // size each step); the found index can therefore be
+                        // stale. Clamping keeps that from panicking.
+                        if position < items.len() {
+                            items.remove(position);
+                        }
                         NONE
                     }
                     None => {
