@@ -3274,8 +3274,9 @@ fn os_path_lexists(arg: i64) -> i64 {
 
 /// The path operands of a `commonpath`/`commonprefix` argument.
 ///
-/// CPython accepts any sequence; Hydro accepts the sequence types the runtime
-/// materialises without consuming user iterators (`list` and `tuple`).
+/// CPython accepts any iterable (`tuple(paths)` in its wrapper), so a one-shot
+/// iterator is materialised here exactly like `list(iterable)`; `list`/`tuple`
+/// keep their direct fast path.
 fn os_path_sequence(function: &str, arg: i64) -> Option<Vec<i64>> {
     if let Some(items) = value::as_list(arg) {
         return Some(items.to_vec());
@@ -3283,14 +3284,31 @@ fn os_path_sequence(function: &str, arg: i64) -> Option<Vec<i64>> {
     if let Some(items) = value::as_tuple(arg) {
         return Some(items.to_vec());
     }
-    exc::raise_with_message(
-        TYPE_ERROR,
-        &format!(
-            "{function}() argument must be a sequence, not {}",
-            value::type_name(arg)
-        ),
-    );
-    None
+    let iterator = crate::iter::iter_new(arg);
+    if crate::exc::pending() {
+        crate::exc::clear();
+        exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "{function}() argument must be a sequence, not {}",
+                value::type_name(arg)
+            ),
+        );
+        return None;
+    }
+    let mut items = Vec::new();
+    loop {
+        let mut item = NONE;
+        let status = crate::iter::iter_next(iterator, &mut item);
+        if crate::exc::pending() {
+            return None;
+        }
+        if status == 0 {
+            break;
+        }
+        items.push(item);
+    }
+    Some(items)
 }
 
 /// Converts every element of a path sequence to its raw bytes plus whether the

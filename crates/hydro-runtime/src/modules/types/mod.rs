@@ -2484,9 +2484,9 @@ fn bound_method_category(receiver: i64, method: &str) -> Option<BoundCategory> {
 fn value_bound_category(value_arg: i64) -> Option<BoundCategory> {
     let function = value::as_function(value_arg)?;
     match &function.body {
-        value::FunctionBody::BoundMethod { receiver, method } => {
-            bound_method_category(*receiver, method)
-        }
+        value::FunctionBody::BoundMethod {
+            receiver, method, ..
+        } => bound_method_category(*receiver, method),
         _ => None,
     }
 }
@@ -2515,7 +2515,11 @@ fn descriptor_type_matches(value_arg: i64, name: &str) -> bool {
         "ClassMethodDescriptorType" => match value_bound_category(value_arg) {
             Some(BoundCategory::BuiltinMethod) => value::as_function(value_arg)
                 .and_then(|function| match &function.body {
-                    value::FunctionBody::BoundMethod { receiver, method } => Some(
+                    value::FunctionBody::BoundMethod {
+                        receiver,
+                        method,
+                        ..
+                    } => Some(
                         is_type_level_classmethod(method)
                             && (value::as_class(*receiver).is_some()
                                 || value::builtin_type_class(*receiver).is_some()),

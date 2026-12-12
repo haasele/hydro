@@ -44,7 +44,7 @@ pub static HASHLIB: ModuleSpec = ModuleSpec {
             3,
             3,
             Type::Bytes,
-            &["key", "msg", "digestmod"],
+            &["key", "msg", "digest"],
         ),
         kw("file_digest", 2, 2, Type::Any, &["fileobj", "digest"]),
         f("get_fips_mode", 0, 0, Type::Int),
