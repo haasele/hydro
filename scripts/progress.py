@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Render the README progress chart from the generated compatibility reports.
 
-The chart is intentionally small: it shows the two release-facing measures
-(CPython's own test suite and the stdlib import matrix) plus the stdlib layers
+The chart is intentionally small: it shows the release-facing measures
+(CPython's own test suite, the stdlib import matrix, the stdlib behaviour programs
+and the top-PyPI application programs) plus the stdlib import layers
 so it is obvious what is implemented and what is still missing.
 
     python3 scripts/progress.py            # write docs/progress.svg
@@ -22,6 +23,10 @@ ROOT = Path(__file__).resolve().parent.parent
 # unsupported by design or fail under CPython itself).
 CPYTHON_REPORT = ROOT / "tests/orch/triage-round3.json"
 STDLIB_REPORT = ROOT / "benchmarks/compat/latest.json"
+# Behaviour suites (differential vs CPython, byte-identical stdout): importing is
+# not running, so these rows show what actually executes correctly.
+MODULES_REPORT = ROOT / "tests/modules/report.json"
+PACKAGES_REPORT = ROOT / "tests/packages/report.json"
 OUTPUT = ROOT / "docs/progress.svg"
 
 GREEN = "#2da44e"
@@ -53,13 +58,27 @@ def row(label: str, done: int, total: int, y: int, strong: bool = False) -> str:
     return (
         f'<text x="24" y="{y + 15}" fill="{label_colour}" font-size="14"{font_weight}>'
         f"{escape(label)}</text>"
-        f"{bar(done, total, 250, y, 460, 14)}"
+        f"{bar(done, total, 340, y, 370, 14)}"
         f'<text x="790" y="{y + 15}" fill="{TEXT}" font-size="12">'
         f"{done} done · {total - done} left · {percentage(done, total)}</text>"
     )
 
 
-def render(cpython: dict, stdlib: dict) -> str:
+def behaviour_counts(report: dict | None) -> tuple[int, int]:
+    """Return (passing, testable) for a tests/modules or tests/packages report.
+
+    Programs that cannot be exercised offline or fail under CPython itself are
+    not part of the denominator.
+    """
+    if not report:
+        return 0, 0
+    skipped = {"not_testable_offline", "cpython_fail"}
+    results = report.get("results", [])
+    testable = [r for r in results if r.get("status") not in skipped]
+    return sum(1 for r in testable if r.get("status") == "pass"), len(testable)
+
+
+def render(cpython: dict, stdlib: dict, modules: dict | None = None, packages: dict | None = None) -> str:
     suite = cpython["summary"]
     counts = stdlib["meta"]["counts"]
     layers = counts["by_layer"]
@@ -68,7 +87,7 @@ def render(cpython: dict, stdlib: dict) -> str:
     for index, name in enumerate(order):
         layer = layers.get(name, {"ok": 0, "total": 0})
         layer_rows.append(
-            row(f"    {name}", layer["ok"], layer["total"], 108 + index * 30)
+            row(f"    {name}", layer["ok"], layer["total"], 168 + index * 30)
         )
     svg_rows = [
         row(
@@ -79,10 +98,12 @@ def render(cpython: dict, stdlib: dict) -> str:
             True,
         ),
         row("Stdlib modules importable", counts["ok"], counts["total"], 72, True),
+        row("Stdlib modules run (tests/modules)", *behaviour_counts(modules), 102, True),
+        row("PyPI top-100 apps run (tests/packages)", *behaviour_counts(packages), 132, True),
         *layer_rows,
     ]
     date = str(cpython.get("meta", {}).get("date") or stdlib["meta"]["date"])[:10]
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="960" height="234" viewBox="0 0 960 234" font-family="Arial, Helvetica, sans-serif" role="img" aria-label="Hydro compatibility progress">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="960" height="294" viewBox="0 0 960 294" font-family="Arial, Helvetica, sans-serif" role="img" aria-label="Hydro compatibility progress">
 <title>Hydro compatibility progress</title>
 <text x="24" y="22" fill="{STRONG}" font-size="16" font-weight="600">Hydro compatibility progress</text>
 <text x="936" y="22" text-anchor="end" fill="{TEXT}" font-size="12">{date}</text>
@@ -95,7 +116,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="fail if stale")
     args = parser.parse_args()
-    rendered = render(load(CPYTHON_REPORT), load(STDLIB_REPORT))
+    rendered = render(
+        load(CPYTHON_REPORT),
+        load(STDLIB_REPORT),
+        load(MODULES_REPORT) if MODULES_REPORT.exists() else None,
+        load(PACKAGES_REPORT) if PACKAGES_REPORT.exists() else None,
+    )
     if args.check:
         current = OUTPUT.read_text(encoding="utf-8") if OUTPUT.exists() else ""
         if current != rendered:

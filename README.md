@@ -31,8 +31,12 @@ profiling flavors) and `tea brew`/`tea build` (AOT).
 
 The chart is generated from the differential reports by
 `python3 scripts/progress.py`. The CPython row counts relevant official test files that pass under
-both CPython 3.14.9 and Hydro; the stdlib rows count modules that import, split
-by implementation layer. Exact case lists live in
+both CPython 3.14.9 and Hydro; "importable" rows only show that a module loads.
+The two behaviour rows show what actually *runs*: `tests/modules` executes one
+program per stdlib module and `tests/packages` one application per top-100 PyPI
+package, each differentially against CPython (byte-identical output required;
+programs that fail under CPython or cannot run offline are excluded). The layer
+rows split the import matrix by implementation layer. Exact case lists live in
 [`docs/CPYTHON_TESTS.md`](docs/CPYTHON_TESTS.md) and
 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 
