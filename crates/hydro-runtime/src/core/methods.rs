@@ -5365,12 +5365,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         // (the class for a classmethod, the instance for a method) and
         // `f.__func__` the underlying function. pydantic compares
         // `Cls.method.__func__` with the class attribute it wraps.
-        if let value::FunctionBody::BoundMethod {
-            receiver,
-            method: _,
-            ..
-        } = &function.body
-        {
+        if let value::FunctionBody::BoundMethod { receiver, .. } = &function.body {
             match attr {
                 "__self__" => return *receiver,
                 "__func__" => {
