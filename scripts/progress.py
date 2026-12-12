@@ -76,14 +76,22 @@ def bar(done: int, total: int, x: int, y: int, width: int, height: int, na: int 
 def row(label: str, done: int, total: int, y: int, strong: bool = False, na: int = 0) -> str:
     label_colour = STRONG if strong else TEXT
     font_weight = ' font-weight="600"' if strong else ""
-    left = total - done - na
-    na_text = f" · {na} n/a" if na else ""
+    if na:
+        # Percentage of what can be tested at all, plus the share that is n/a,
+        # so neither number hides the other.
+        tested = total - na
+        summary = (
+            f"{done}/{tested} testable = {percentage(done, tested)}"
+            f" · {na} n/a ({percentage(na, total)} of {total})"
+        )
+    else:
+        summary = f"{done} done · {total - done} left · {percentage(done, total)} of {total}"
     return (
         f'<text x="24" y="{y + 15}" fill="{label_colour}" font-size="14"{font_weight}>'
         f"{escape(label)}</text>"
         f"{bar(done, total, 330, y, 330, 14, na)}"
         f'<text x="676" y="{y + 15}" fill="{TEXT}" font-size="12">'
-        f"{done} done · {left} left{na_text} · {percentage(done, total)} of {total}</text>"
+        f"{summary}</text>"
     )
 
 
