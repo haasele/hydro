@@ -444,10 +444,26 @@ fn os_path_dirname(arg: i64) -> i64 {
 }
 
 fn os_path_predicate(function: &str, value: i64, accept: fn(&std::fs::Metadata) -> bool) -> i64 {
-    let Some(path) = os_path_arg(function, value) else {
+    let Some(operand) = os_path_operand(function, value) else {
         return NONE;
     };
-    match std::fs::metadata(path.as_ref()) {
+    // CPython's predicates accept `bytes` paths as well as `str`; keep the raw
+    // bytes on Unix instead of rejecting them (test_glob passes bytes names).
+    let path = match operand {
+        OsPathOperand::Text(path) => std::ffi::OsString::from(path.as_ref()),
+        OsPathOperand::Bytes(path) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                std::ffi::OsString::from_vec(path)
+            }
+            #[cfg(not(unix))]
+            {
+                std::ffi::OsString::from(String::from_utf8_lossy(&path).into_owned())
+            }
+        }
+    };
+    match std::fs::metadata(&path) {
         Ok(metadata) if accept(&metadata) => TRUE,
         Ok(_) => FALSE,
         Err(_) => FALSE,

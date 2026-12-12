@@ -905,7 +905,7 @@ pub(crate) fn abs(v: i64) -> i64 {
         return value::float_new(f.abs());
     }
     if let Some((real, imag)) = complex_components(v) {
-        return value::float_new(real.hypot(imag));
+        return complex_modulus(real, imag);
     }
     // CPython's `PyNumber_Absolute` gives `__abs__` first refusal for every
     // non-numeric value. `NotImplemented` falls through to the operand error.
@@ -11351,7 +11351,19 @@ extern "C" fn complex_abs_method(argv: *const i64) -> i64 {
     // SAFETY: bound method call passes `self` first.
     let this = unsafe { *argv };
     let (real, imag) = complex_components(this).unwrap_or((0.0, 0.0));
-    value::float_new(real.hypot(imag))
+    complex_modulus(real, imag)
+}
+
+/// `abs(complex(real, imag))`: the Euclidean modulus.
+///
+/// CPython raises `OverflowError` when a finite pair overflows the `double`
+/// range instead of returning `inf`, exactly as `PyHypot` does.
+fn complex_modulus(real: f64, imag: f64) -> i64 {
+    let modulus = real.hypot(imag);
+    if modulus.is_infinite() && real.is_finite() && imag.is_finite() {
+        return exc::raise_with_message(OVERFLOW_ERROR, "absolute value too large");
+    }
+    value::float_new(modulus)
 }
 
 extern "C" fn complex_eq_method(argv: *const i64) -> i64 {

@@ -317,8 +317,10 @@ fn lock_semantics() {
     clear_error();
 
     // Arity and unknown-method errors go through the shared helper.
+    // `acquire` accepts CPython's `(blocking, timeout)` pair, so the error
+    // case now needs a third positional argument.
     assert_eq!(
-        method(lock, "acquire", &[hydro_true(), hydro_true()]),
+        method(lock, "acquire", &[hydro_true(), hydro_true(), hydro_true()]),
         hydro_none()
     );
     clear_error();

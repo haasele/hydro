@@ -1265,6 +1265,22 @@ fn rect_impl(r: f64, phi: f64) -> (C, ErrNo) {
 // Argument conversion and results
 // -------------------------------------------------------------------------
 
+/// Calls an optional conversion slot, or `None` when the object lacks it.
+///
+/// `AttributeError` means "try the next protocol"; every other pending
+/// exception propagates as `Err(NONE)`.
+fn optional_call(v: i64, name: &str) -> Option<Result<i64, i64>> {
+    let result = crate::methods::call(v, name.as_ptr(), name.len(), 0, std::ptr::null());
+    if exc::pending() {
+        if exc::pending_tag() == i64::from(exc::ATTRIBUTE_ERROR) {
+            exc::clear();
+            return None;
+        }
+        return Some(Err(value::NONE));
+    }
+    Some(Ok(result))
+}
+
 fn number(v: i64) -> Result<f64, i64> {
     if let Some(f) = value::as_float(v) {
         return Ok(f);
@@ -1277,6 +1293,29 @@ fn number(v: i64) -> Result<f64, i64> {
             exc::raise_with_message(OVERFLOW_ERROR, "int too large to convert to float")
         });
     }
+    for name in ["__float__", "__index__"] {
+        if let Some(result) = optional_call(v, name) {
+            let converted = result?;
+            if let Some(f) = value::as_float(converted) {
+                return Ok(f);
+            }
+            if let Some(i) = value::as_integer(converted) {
+                return Ok(i as f64);
+            }
+            if let Some(n) = value::as_bigint(converted) {
+                return value::bigint_to_f64(n).ok_or_else(|| {
+                    exc::raise_with_message(OVERFLOW_ERROR, "int too large to convert to float")
+                });
+            }
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "{name} returned non-float (type {})",
+                    value::type_name_of(converted)
+                ),
+            ));
+        }
+    }
     Err(exc::raise_with_message(
         TYPE_ERROR,
         &format!("must be real number, not {}", value::type_name_of(v)),
@@ -1287,6 +1326,21 @@ fn complex_arg(v: i64) -> Result<C, i64> {
     if let Some((re, im)) = builtins::complex_components(v) {
         return Ok(c(re, im));
     }
+    // CPython's `PyComplex_AsCComplex` tries `__complex__` first and requires
+    // a complex result; then it falls back to the real conversion protocols.
+    if let Some(result) = optional_call(v, "__complex__") {
+        let converted = result?;
+        return match builtins::complex_components(converted) {
+            Some((re, im)) => Ok(c(re, im)),
+            None => Err(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "__complex__ returned non-complex (type {})",
+                    value::type_name_of(converted)
+                ),
+            )),
+        };
+    }
     if let Some(n) = value::as_bigint(v) {
         return match value::bigint_to_f64(n) {
             Some(f) => Ok(c(f, 0.0)),
@@ -1296,10 +1350,7 @@ fn complex_arg(v: i64) -> Result<C, i64> {
             )),
         };
     }
-    Err(exc::raise_with_message(
-        TYPE_ERROR,
-        &format!("must be real number, not {}", value::type_name_of(v)),
-    ))
+    number(v).map(|f| c(f, 0.0))
 }
 
 fn complex_result(result: (C, ErrNo)) -> i64 {

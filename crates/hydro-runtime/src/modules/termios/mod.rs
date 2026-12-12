@@ -283,28 +283,31 @@ fn strerror(code: i32) -> String {
     detail.to_string()
 }
 
-/// Raises `class(message)` and returns the `None` dummy value.
-fn raise_class_error(class: i64, message: &str) -> i64 {
-    let message = value::str_alloc(message.to_string());
-    let roots = heap::root_values(&[message, class]);
-    let instance = crate::builtins::call(class, 1, &message as *const i64);
-    if exc::pending() {
-        heap::release_roots(roots);
-        return NONE;
-    }
-    let instance_roots = heap::root_values(&[instance]);
-    let result = exc::raise_value(instance);
-    heap::release_roots(instance_roots);
-    heap::release_roots(roots);
-    result
-}
-
 /// Reports the current `errno` as `termios.error`, using CPython's
 /// `(errno, 'message')` rendering.
 fn termios_failure() -> i64 {
     let error = io::Error::last_os_error();
     let code = error.raw_os_error().unwrap_or(libc::EINVAL);
-    raise_class_error(error_class(), &format!("({code}, '{}')", strerror(code)))
+    // CPython raises `termios.error(errno, strerror)`, so `exc.args[0]` is the
+    // integer errno (test_termios compares it directly).
+    let code_value = value::encode_int(i64::from(code)).unwrap_or(NONE);
+    let message = value::str_alloc(strerror(code));
+    let message_roots = heap::root_values(&[message]);
+    let class = error_class();
+    let class_roots = heap::root_values(&[class]);
+    let args = [code_value, message];
+    let instance = crate::builtins::call(class, 2, args.as_ptr());
+    if exc::pending() {
+        heap::release_roots(class_roots);
+        heap::release_roots(message_roots);
+        return NONE;
+    }
+    let instance_roots = heap::root_values(&[instance]);
+    let result = exc::raise_value(instance);
+    heap::release_roots(instance_roots);
+    heap::release_roots(class_roots);
+    heap::release_roots(message_roots);
+    result
 }
 
 /// The C `int` conversion used for `when`, `queue`, `action` and `duration`.

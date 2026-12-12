@@ -3600,55 +3600,79 @@ fn socketio_class() -> i64 {
     )> = vec![
         (
             "read",
-            vec![sio_optional("size", encode_int(-1))],
+            vec![
+                sio_required("self"),
+                sio_optional("size", encode_int(-1)),
+            ],
             sio_read_entry,
         ),
         (
             "read1",
-            vec![sio_optional("size", encode_int(-1))],
+            vec![
+                sio_required("self"),
+                sio_optional("size", encode_int(-1)),
+            ],
             sio_read1_entry,
         ),
         (
             "readline",
-            vec![sio_optional("size", encode_int(-1))],
+            vec![
+                sio_required("self"),
+                sio_optional("size", encode_int(-1)),
+            ],
             sio_readline_entry,
         ),
         (
             "readlines",
-            vec![sio_optional("hint", encode_int(-1))],
+            vec![
+                sio_required("self"),
+                sio_optional("hint", encode_int(-1)),
+            ],
             sio_readlines_entry,
         ),
-        ("readinto", vec![sio_required("buffer")], sio_readinto_entry),
+        (
+            "readinto",
+            vec![sio_required("self"), sio_required("buffer")],
+            sio_readinto_entry,
+        ),
         (
             "peek",
-            vec![sio_optional("size", encode_int(-1))],
+            vec![
+                sio_required("self"),
+                sio_optional("size", encode_int(-1)),
+            ],
             sio_peek_entry,
         ),
-        ("write", vec![sio_required("data")], sio_write_entry),
+        (
+            "write",
+            vec![sio_required("self"), sio_required("data")],
+            sio_write_entry,
+        ),
         (
             "writelines",
-            vec![sio_required("lines")],
+            vec![sio_required("self"), sio_required("lines")],
             sio_writelines_entry,
         ),
-        ("flush", vec![], sio_flush_entry),
-        ("close", vec![], sio_close_entry),
-        ("fileno", vec![], sio_fileno_entry),
-        ("readable", vec![], sio_readable_entry),
-        ("writable", vec![], sio_writable_entry),
-        ("seekable", vec![], sio_seekable_entry),
-        ("isatty", vec![], sio_isatty_entry),
-        ("__enter__", vec![], sio_enter_entry),
+        ("flush", vec![sio_required("self")], sio_flush_entry),
+        ("close", vec![sio_required("self")], sio_close_entry),
+        ("fileno", vec![sio_required("self")], sio_fileno_entry),
+        ("readable", vec![sio_required("self")], sio_readable_entry),
+        ("writable", vec![sio_required("self")], sio_writable_entry),
+        ("seekable", vec![sio_required("self")], sio_seekable_entry),
+        ("isatty", vec![sio_required("self")], sio_isatty_entry),
+        ("__enter__", vec![sio_required("self")], sio_enter_entry),
         (
             "__exit__",
             vec![
+                sio_required("self"),
                 sio_optional("exc_type", NONE),
                 sio_optional("exc_value", NONE),
                 sio_optional("traceback", NONE),
             ],
             sio_exit_entry,
         ),
-        ("__iter__", vec![], sio_enter_entry),
-        ("__next__", vec![], sio_next_entry),
+        ("__iter__", vec![sio_required("self")], sio_enter_entry),
+        ("__next__", vec![sio_required("self")], sio_next_entry),
     ];
     let mut functions = Vec::with_capacity(definitions.len());
     let mut methods = Vec::with_capacity(definitions.len());
