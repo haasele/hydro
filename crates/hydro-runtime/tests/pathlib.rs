@@ -346,9 +346,33 @@ fn read_write_text_and_bytes() {
     assert_str(method(target, "read_text", &[hydro_none()]), "héllo");
     assert_str(method(target, "read_text", &[text("utf-8")]), "héllo");
 
-    // Only UTF-8 is implemented.
-    method(target, "read_text", &[text("latin-1")]);
-    assert_eq!(error_tag(), 0);
+    // Named encodings are honoured, as in CPython.
+    assert_int(
+        method_kw(
+            target,
+            "write_text",
+            &[text("héllo")],
+            &[("encoding", text("latin-1"))],
+        ),
+        5,
+    );
+    assert_bytes(method(target, "read_bytes", &[]), b"h\xe9llo");
+    assert_str(method(target, "read_text", &[text("latin-1")]), "héllo");
+    assert_str(
+        method(target, "read_text", &[text("latin-1"), text("strict")]),
+        "héllo",
+    );
+
+    // Unknown encodings and error handlers are LookupErrors.
+    method(target, "read_text", &[text("no-such-codec")]);
+    assert_eq!(error_tag(), 29);
+    clear_error();
+    method(
+        target,
+        "write_text",
+        &[text("x"), text("utf-8"), text("no-such-handler")],
+    );
+    assert_eq!(error_tag(), 29);
     clear_error();
 
     // Wrong text argument type.
@@ -626,11 +650,22 @@ fn missing_paths_and_bad_encodings_raise() {
 
     let existing = path(dir.path.join("file.txt").to_str().expect("UTF-8"));
     assert_int(method(existing, "write_text", &[text("x")]), 1);
-    method(existing, "read_text", &[text("latin-1")]);
-    assert_eq!(error_tag(), 0);
+    // Named encodings are honoured; only unknown names raise LookupError.
+    assert_str(method(existing, "read_text", &[text("latin-1")]), "x");
+    assert_int(
+        method(existing, "write_text", &[text("x"), text("latin-1")]),
+        1,
+    );
+    method(existing, "read_text", &[text("no-such-codec")]);
+    assert_eq!(error_tag(), 29);
+    assert_error_text(error_message(), "unknown encoding: no-such-codec");
     clear_error();
-    method(existing, "write_text", &[text("x"), text("latin-1")]);
-    assert_eq!(error_tag(), 0);
+    method(
+        existing,
+        "write_text",
+        &[text("x"), text("latin-1"), text("no-such-handler")],
+    );
+    assert_eq!(error_tag(), 29);
     clear_error();
 
     // `iterdir` on a missing directory is a FileNotFoundError as well.

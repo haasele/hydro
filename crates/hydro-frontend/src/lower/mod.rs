@@ -2687,6 +2687,13 @@ pub struct Lowerer<'a> {
     /// only holds the module body's own last store and misses function writes
     /// that ran in between.
     mutated_globals: HashSet<String>,
+    /// Module names bound by a function's `global` declaration but never at
+    /// module level. They are legal module attributes once that function runs,
+    /// but the module body has no binding for them: a star import must not
+    /// copy them (CPython copies the current `__dict__`, and an absent name is
+    /// simply not there), and an explicit from-import has to read the global
+    /// table when it executes instead of resolving a static export.
+    declared_only_globals: HashSet<String>,
     /// Mirror every module-level assignment and class definition into the
     /// global table. Enabled for imported units, whose globals are read by
     /// other compilation units, and for an entry unit that publishes
@@ -3345,6 +3352,7 @@ impl<'a> Lowerer<'a> {
             unit_bound_names: HashSet::new(),
             used_globals: HashSet::new(),
             mutated_globals: HashSet::new(),
+            declared_only_globals: HashSet::new(),
             mirror_all_globals: false,
             dynamic_module_bindings: false,
             future_annotations: false,
@@ -3747,6 +3755,14 @@ impl<'a> Lowerer<'a> {
             exports.insert(name.clone(), UserExport::Function(*id));
         }
         for name in &self.global_names {
+            // A name only a function's `global` statement creates is absent
+            // from the module namespace until that function runs, so it is
+            // not an export a star import may copy. Importers that name it
+            // explicitly read the runtime global table (the unit is marked
+            // dynamic).
+            if self.declared_only_globals.contains(name) {
+                continue;
+            }
             exports.entry(name.clone()).or_insert(UserExport::Global);
         }
         // Module-level imports are module attributes too: imported units
@@ -3865,6 +3881,7 @@ impl<'a> Lowerer<'a> {
         // bindings of this unit (see `session_shadows_builtin`). Cleared here
         // so a lowerer that compiles another unit never leaks its names.
         self.unit_bound_names.clear();
+        self.declared_only_globals.clear();
         // An augmented assignment alone does not bind a fresh module name: it
         // reads the existing (session) value first, so it must not make the
         // name shadow a builtin by itself.
@@ -3890,6 +3907,13 @@ impl<'a> Lowerer<'a> {
         let mut declared_globals = HashSet::new();
         collect_declared_globals(&module.body, &mut declared_globals);
         for name in declared_globals {
+            // A name the module body never binds only comes into existence
+            // when a function that assigns it runs. It must not be treated as
+            // a name the module always has (see
+            // [`Self::declared_only_globals`]).
+            if !self.unit_bound_names.contains(&name) {
+                self.declared_only_globals.insert(name.clone());
+            }
             self.global_names.insert(name.clone());
             self.used_globals.insert(name);
         }
@@ -3910,8 +3934,9 @@ impl<'a> Lowerer<'a> {
         let mut module_bound = self.global_names.clone();
         module_bound.extend(self.module_def_names.iter().cloned());
         collect_import_bindings(&module.body, &mut module_bound);
-        self.dynamic_module_globals =
-            self.module_getattr || module_uses_dynamic_globals(&module.body, &module_bound);
+        self.dynamic_module_globals = self.module_getattr
+            || !self.declared_only_globals.is_empty()
+            || module_uses_dynamic_globals(&module.body, &module_bound);
         // A unit that mentions the namespace helpers anywhere (module, class
         // or function body) can rebind a builtin at runtime, either through
         // `globals()`/`vars()` or by assigning `builtins.name`. CPython
@@ -4145,7 +4170,9 @@ impl<'a> Lowerer<'a> {
                 // (`from .version import __version__`), and importers read
                 // them through the module value at runtime.
                 ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_)
-                    if !self.session_mode && !self.mirrors_module_globals() =>
+                    if !self.session_mode
+                        && !self.mirrors_module_globals()
+                        && !self.import_statement_runs_at_runtime(stmt) =>
                 {
                     // A linked import normally runs at compile time and emits
                     // no IR. An extension star import is the exception: the
@@ -4361,6 +4388,31 @@ impl<'a> Lowerer<'a> {
     /// the statement still marks the boundary where the package body stops and
     /// the submodule initializes (see
     /// [`crate::reversed_cycle_imports`]).
+    /// Whether a module-level import statement must execute at runtime.
+    ///
+    /// A statically linked import is resolved while lowering and emits no IR.
+    /// A deferred binding (a module the loader could not link, or a
+    /// from-import whose member only exists at runtime, like `six.moves`)
+    /// binds only when the statement runs, so the entry module must not drop
+    /// it. An optional import inside a `try` is handled by the enclosing
+    /// statement and never reaches this guard.
+    fn import_statement_runs_at_runtime(&self, stmt: &ast::Stmt) -> bool {
+        let names: &[ast::Alias] = match stmt {
+            ast::Stmt::Import(s) => &s.names,
+            ast::Stmt::ImportFrom(s) => &s.names,
+            _ => return false,
+        };
+        names.iter().any(|alias| {
+            if alias.name.as_str() == "*" {
+                return false;
+            }
+            let binding = import_binding(alias);
+            self.deferred_imports
+                .get(&binding)
+                .is_some_and(|deferred| deferred.eager)
+        })
+    }
+
     fn deferred_import_module(&self, import: &ast::StmtImportFrom) -> Option<String> {
         if self.initializer_deferred_modules.is_empty() {
             return None;
@@ -4686,6 +4738,30 @@ impl<'a> Lowerer<'a> {
             ));
         }
         self.apply_decorator_temps(&temps, target, fs, &mut then_body, line, col);
+        // When the module body also has an ordinary local slot for this name
+        // (it was assigned somewhere else, for example in the `try` body of a
+        // feature probe), later reads resolve to that slot, not to the runtime
+        // global table. Publish the function there too, exactly like a plain
+        // module-level `def` whose binding CPython keeps in the one namespace
+        // that is both the module's locals and its globals.
+        if let Some(local) = fs.lookup(&name) {
+            let value = self.local_read_expr(target, Type::Any, line, col);
+            then_body.push(HStmt {
+                kind: if fs.is_cell(local) {
+                    HStmtKind::CellAssign {
+                        target: local,
+                        value,
+                    }
+                } else {
+                    HStmtKind::Assign {
+                        target: local,
+                        value,
+                    }
+                },
+                line,
+                col,
+            });
+        }
         then_body.push(HStmt {
             kind: HStmtKind::GlobalSet {
                 module: self.dunder_name.clone(),
@@ -7801,6 +7877,12 @@ impl<'a> Lowerer<'a> {
             "__doc__" | "__name__" | "__spec__" | "__loader__" | "__package__" | "__file__"
         ) {
             return Some(UserExport::Global);
+        }
+        if self.declared_only_globals.contains(name) {
+            // Only a function's `global` declaration creates this name, so
+            // the module body has no binding yet: a star import skips it and
+            // an explicit import reads the runtime global table.
+            return None;
         }
         self.global_names
             .contains(name)
@@ -22085,6 +22167,47 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         };
+        if fs.is_module && is_builtins_member(name) {
+            // A module body is CPython's *one* namespace. `LOAD_NAME` falls
+            // back to the builtins namespace when the module dictionary has no
+            // binding yet, so a name that shadows a builtin (`next = next` in
+            // `six`) reads the builtin before its first store instead of
+            // raising `NameError`. Fill the unbound slot with the builtin, the
+            // same value the module-wide lookup would produce.
+            let value = HExpr {
+                kind: HExprKind::ModuleAttr {
+                    module: "builtins".to_string(),
+                    name: name.to_string(),
+                },
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            };
+            let assign = HStmt {
+                kind: if fs.is_cell(local) {
+                    HStmtKind::CellAssign {
+                        target: local,
+                        value,
+                    }
+                } else {
+                    HStmtKind::Assign {
+                        target: local,
+                        value,
+                    }
+                },
+                line,
+                col,
+            };
+            return HStmt {
+                kind: HStmtKind::If {
+                    cond: test,
+                    then_body: vec![assign],
+                    else_body: Vec::new(),
+                },
+                line,
+                col,
+            };
+        }
         let (exc, message) = if fs.is_module {
             // A module body is CPython's module namespace: an unbound name
             // raises `NameError`, not `UnboundLocalError`.
@@ -29086,6 +29209,16 @@ fn static_format_spec(spec: &ast::Expr) -> Result<String, ()> {
 
 fn builtin_by_name(name: &str) -> Option<Builtin> {
     Builtin::from_name(name)
+}
+
+/// Whether `name` resolves in the implicit builtins namespace.
+///
+/// Used by the module-scope unbound-read fallback: CPython's `LOAD_NAME`
+/// consults the module dictionary and then the builtins namespace, so a
+/// builtin-shadowing module local that has not been stored yet reads the
+/// builtin instead of raising `NameError`.
+fn is_builtins_member(name: &str) -> bool {
+    stdlib::function("builtins", name).is_some() || stdlib::constant("builtins", name).is_some()
 }
 
 /// Builtins that have no `hydro_ir::Builtin` variant of their own and are

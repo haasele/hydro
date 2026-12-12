@@ -3302,6 +3302,11 @@ pub(crate) fn call_kw(
         if crate::modules::typing::is_typeddict_class(class) {
             return typed_dict_construct(&args, &keywords);
         }
+        // Functional `typing.NamedTuple(...)`; the keyword map is the
+        // deprecated `name=type` field form.
+        if crate::modules::typing::is_namedtuple_placeholder_class(class) {
+            return crate::modules::typing::named_tuple_construct(&args, &keywords);
+        }
         // CPython's call protocol dispatches `Class(...)` through
         // `type(Class).__call__` before any construction machinery, so a
         // metaclass that defines `__call__` (enum's `EnumType`, whose
@@ -4825,6 +4830,24 @@ pub(crate) fn deferred_import(module: &str, member: Option<&str>, path: Option<&
                 // `AttributeError`; a failed from-import is an `ImportError`.
                 if exc::pending_tag() == i64::from(ATTRIBUTE_ERROR) {
                     exc::clear();
+                    // A runtime-created module object (six's `_MovedItems`)
+                    // keeps its members on the value itself, not in the
+                    // compiled-globals store `module_get_by_name` reads. Fall
+                    // back to a real attribute read, which runs the object's
+                    // descriptors exactly like `pkg.member`.
+                    if let Some(module_value) = modules::registry_lookup(&current) {
+                        let resolved = methods::getattr(module_value, head.as_ptr(), head.len());
+                        if !exc::pending() {
+                            return match tail {
+                                Some(tail) => attribute_chain(resolved, tail),
+                                None => resolved,
+                            };
+                        }
+                        if exc::pending_tag() != i64::from(ATTRIBUTE_ERROR) {
+                            return NONE;
+                        }
+                        exc::clear();
+                    }
                     // A module that never published `__name__` is not fully
                     // initialized: the name was really a submodule import
                     // (NumPy probes `numpy._core` before its package is
@@ -5774,6 +5797,12 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     // metaclass hook.
     if crate::modules::typing::is_typeddict_class(class) {
         return typed_dict_construct(args, &[]);
+    }
+    // `typing.NamedTuple("Url", [...])` is the functional form of the
+    // placeholder class used by `class Url(NamedTuple):`; calling it builds a
+    // `collections.namedtuple` class as CPython does.
+    if crate::modules::typing::is_namedtuple_placeholder_class(class) {
+        return crate::modules::typing::named_tuple_construct(args, &[]);
     }
     // CPython's call protocol dispatches `Class(...)` through
     // `type(Class).__call__` before any construction machinery, so a metaclass

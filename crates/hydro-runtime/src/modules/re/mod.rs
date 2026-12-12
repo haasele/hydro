@@ -1816,6 +1816,8 @@ fn strip_lookarounds(source: &str) -> String {
             if assertion {
                 let mut depth = 1usize;
                 let mut escaped = false;
+                let mut in_class = false;
+                let mut class_started = false;
                 index += 3;
                 while index < chars.len() && depth > 0 {
                     let ch = chars[index];
@@ -1823,6 +1825,17 @@ fn strip_lookarounds(source: &str) -> String {
                         escaped = false;
                     } else if ch == '\\' {
                         escaped = true;
+                    } else if in_class {
+                        // A `)` inside `[...]` is a literal, not the end of the
+                        // assertion: `(?=[;)]|\Z)` must consume its whole body.
+                        if ch == ']' && class_started {
+                            in_class = false;
+                        } else if !class_started && ch != '^' {
+                            class_started = true;
+                        }
+                    } else if ch == '[' {
+                        in_class = true;
+                        class_started = false;
                     } else if ch == '(' {
                         depth += 1;
                     } else if ch == ')' {

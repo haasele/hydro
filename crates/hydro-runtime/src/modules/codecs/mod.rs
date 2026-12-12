@@ -99,6 +99,8 @@ enum Codec {
     RawUnicodeEscape,
     Charmap,
     Rot13,
+    /// RFC 3492 bootstring used by IDNA label conversion (`encodings.punycode`).
+    Punycode,
     Undefined,
     /// A single-byte (or otherwise `iconv`-convertible) codec: the
     /// `_codecs` programmatic name, the canonical `CodecInfo.name` and the
@@ -133,6 +135,7 @@ impl Codec {
             Codec::RawUnicodeEscape => "raw-unicode-escape",
             Codec::Charmap => "charmap",
             Codec::Rot13 => "rot-13",
+            Codec::Punycode => "punycode",
             Codec::Undefined => "undefined",
             Codec::Charset { name, .. } => name,
             Codec::Multibyte { prog } => prog,
@@ -158,6 +161,7 @@ impl Codec {
             Codec::RawUnicodeEscape => "raw_unicode_escape",
             Codec::Charmap => "charmap",
             Codec::Rot13 => "rot_13",
+            Codec::Punycode => "punycode",
             Codec::Undefined => "undefined",
             Codec::Charset { prog, .. } => prog,
             Codec::Multibyte { prog } => prog,
@@ -190,7 +194,7 @@ impl Codec {
             // `charmap` with no map accepts every code point below 0x100 on
             // encode and rejects the rest; the generic engine reports that.
             Codec::Charmap => 0xff,
-            Codec::Rot13 | Codec::Undefined | Codec::Charset { .. } => 0x10_FFFF,
+            Codec::Rot13 | Codec::Punycode | Codec::Undefined | Codec::Charset { .. } => 0x10_FFFF,
         }
     }
 }
@@ -375,12 +379,25 @@ fn fixed_codec(normalized: &str) -> Option<Codec> {
         "raw_unicode_escape" | "rawunicodeescape" => Some(Codec::RawUnicodeEscape),
         "charmap" => Some(Codec::Charmap),
         "rot_13" | "rot13" => Some(Codec::Rot13),
+        "punycode" => Some(Codec::Punycode),
         "undefined" => Some(Codec::Undefined),
         _ => None,
     }
 }
 
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
+    if let Some(method) = function.strip_prefix("BufferedIncrementalEncoder.") {
+        return buffered_incremental_method(method, args, true);
+    }
+    if let Some(method) = function.strip_prefix("BufferedIncrementalDecoder.") {
+        return buffered_incremental_method(method, args, false);
+    }
+    if let Some(method) = function.strip_prefix("IncrementalEncoder.") {
+        return incremental_base_method(method, args, true);
+    }
+    if let Some(method) = function.strip_prefix("IncrementalDecoder.") {
+        return incremental_base_method(method, args, false);
+    }
     match function {
         "encode" => encode(args),
         "decode" => decode(args),
@@ -759,6 +776,32 @@ pub(crate) fn fsencode(text: &str) -> Vec<u8> {
     }
 }
 
+/// Decodes bytes with a named built-in codec, as `open(path, encoding=...)`
+/// and `bytes.decode(encoding)` do. Any other encoding name raises
+/// `LookupError`, exactly like `_codecs.lookup`.
+pub(crate) fn decode_with(
+    data: &[u8],
+    encoding: &str,
+    errors: Option<&str>,
+) -> Result<String, i64> {
+    let codec = codec_for_name(encoding)
+        .ok_or_else(|| lookup_error_message(&format!("unknown encoding: {encoding}")))?;
+    let mode = error_mode(errors.unwrap_or("strict"))?;
+    decode_bytes(data, codec, &mode)
+}
+
+/// Encodes text with a named built-in codec. The mirror of [`decode_with`].
+pub(crate) fn encode_with(
+    text: &str,
+    encoding: &str,
+    errors: Option<&str>,
+) -> Result<Vec<u8>, i64> {
+    let codec = codec_for_name(encoding)
+        .ok_or_else(|| lookup_error_message(&format!("unknown encoding: {encoding}")))?;
+    let mode = error_mode(errors.unwrap_or("strict"))?;
+    encode_text(text, codec, &mode)
+}
+
 /// `ascii_encode(text, errors='strict')` -> `(bytes, length)`.
 fn ascii_encode(args: &[i64]) -> i64 {
     single_byte_encode(args, Codec::Ascii, "ascii_encode")
@@ -861,9 +904,20 @@ fn encode_entry(args: &[i64], codec: Codec, function: &str) -> i64 {
 /// Shared stateless decoder entry: `(data, errors='strict'[, final])` ->
 /// `(text, consumed)`.
 fn decode_entry(args: &[i64], codec: Codec, function: &str) -> i64 {
-    let data = match bytes_argument(function, args[0]) {
-        Ok(data) => data,
-        Err(error) => return error,
+    // CPython's `unicode_escape`/`raw_unicode_escape` decoders accept a `str`
+    // as well as bytes-like input: the code points are processed exactly like
+    // the UTF-8 bytes of that string (`codecs.decode("é\\n",
+    // "unicode-escape") == "Ã©\\n"`). Every other stateless decoder rejects a
+    // str with the usual bytes-like TypeError.
+    let data: &'static [u8] = if let Some(data) = value::as_bytes(args[0]) {
+        data
+    } else if matches!(codec, Codec::UnicodeEscape | Codec::RawUnicodeEscape) {
+        match value::as_str(args[0]) {
+            Some(text) => text.as_bytes(),
+            None => return bytes_argument(function, args[0]).unwrap_err(),
+        }
+    } else {
+        return bytes_argument(function, args[0]).unwrap_err();
     };
     let errors = match optional_errors_argument(args, 1, function) {
         Ok(errors) => errors,
@@ -1669,6 +1723,7 @@ fn encode_codes(codec: Codec, text: &str, mode: &ErrorMode) -> Result<Vec<u8>, i
         Codec::UnicodeEscape => Ok(encode_unicode_escape(text, false)),
         Codec::RawUnicodeEscape => Ok(encode_unicode_escape(text, true)),
         Codec::Rot13 => Ok(rot13_bytes(text)),
+        Codec::Punycode => Ok(punycode_encode(text)),
         Codec::Undefined => Err(exc::raise_with_message(UNICODE_ERROR, "undefined encoding")),
         Codec::Charset { charset, .. } => iconv_encode(charset, codec, text, mode),
         Codec::Multibyte { prog } => multibyte_encode(prog, text, mode),
@@ -1705,6 +1760,7 @@ fn decode_codes(
         Codec::UnicodeEscape => decode_unicode_escape(data, codec, false, mode, final_),
         Codec::RawUnicodeEscape => decode_unicode_escape(data, codec, true, mode, final_),
         Codec::Rot13 => Ok((rot13_codes(data), data.len())),
+        Codec::Punycode => Ok((punycode_decode(data, mode)?, data.len())),
         Codec::Undefined => Err(exc::raise_with_message(UNICODE_ERROR, "undefined encoding")),
         Codec::Charset { charset, .. } => iconv_decode(charset, codec, data, mode, final_),
         Codec::Multibyte { prog } => multibyte_decode(prog, data, mode, final_),
@@ -2401,6 +2457,197 @@ fn rot13_codes(data: &[u8]) -> Vec<u32> {
         Ok(text) => value::str_codes(text).collect(),
         Err(_) => rotated.iter().map(|byte| u32::from(*byte)).collect(),
     }
+}
+
+// RFC 3492 bootstring, the `encodings.punycode` codec.
+
+const PUNYCODE_BASE: u32 = 36;
+const PUNYCODE_TMIN: u32 = 1;
+const PUNYCODE_TMAX: u32 = 26;
+const PUNYCODE_SKEW: u32 = 38;
+const PUNYCODE_DAMP: u32 = 700;
+const PUNYCODE_INITIAL_BIAS: u32 = 72;
+const PUNYCODE_INITIAL_N: u32 = 128;
+
+fn punycode_threshold(k: u32, bias: u32) -> u32 {
+    if k <= bias + PUNYCODE_TMIN {
+        PUNYCODE_TMIN
+    } else if k >= bias + PUNYCODE_TMAX {
+        PUNYCODE_TMAX
+    } else {
+        k - bias
+    }
+}
+
+fn punycode_adapt(mut delta: u64, first: bool, numchars: u64) -> u32 {
+    delta = if first {
+        delta / u64::from(PUNYCODE_DAMP)
+    } else {
+        delta / 2
+    };
+    delta += delta / numchars;
+    let mut k = 0u32;
+    while delta > 455 {
+        delta /= 35;
+        k += 36;
+    }
+    k + (36 * delta / (delta + u64::from(PUNYCODE_SKEW))) as u32
+}
+
+fn punycode_encode_digit(digit: u32) -> u8 {
+    if digit < 26 {
+        b'a' + digit as u8
+    } else {
+        b'0' + (digit - 26) as u8
+    }
+}
+
+fn punycode_decode_digit(byte: u8) -> Option<u32> {
+    match byte {
+        b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+        b'a'..=b'z' => Some(u32::from(byte - b'a')),
+        b'0'..=b'9' => Some(u32::from(byte - b'0') + 26),
+        _ => None,
+    }
+}
+
+/// `encodings.punycode.punycode_encode`: transfer the non-ASCII code points of
+/// `text` into a bootstring appended after the ASCII prefix and `-`.
+fn punycode_encode(text: &str) -> Vec<u8> {
+    let codes: Vec<u32> = value::str_codes(text).collect();
+    let mut output = Vec::with_capacity(codes.len());
+    let basic: Vec<u8> = codes.iter().copied().filter(|&c| c < 0x80).map(|c| c as u8).collect();
+    let b = basic.len();
+    output.extend_from_slice(&basic);
+    if b > 0 {
+        output.push(b'-');
+    }
+    let mut handled = b;
+    let mut n = PUNYCODE_INITIAL_N;
+    let mut delta: u64 = 0;
+    let mut bias = PUNYCODE_INITIAL_BIAS;
+    while handled < codes.len() {
+        let Some(m) = codes.iter().copied().filter(|&c| c >= n).min() else {
+            break;
+        };
+        delta += u64::from(m - n) * (handled as u64 + 1);
+        n = m;
+        for &code in &codes {
+            if code < n {
+                delta += 1;
+            } else if code == n {
+                let mut q = delta;
+                let mut k = PUNYCODE_BASE;
+                loop {
+                    let t = u64::from(punycode_threshold(k, bias));
+                    if q < t {
+                        break;
+                    }
+                    let width = u64::from(PUNYCODE_BASE - punycode_threshold(k, bias));
+                    output.push(punycode_encode_digit((t + (q - t) % width) as u32));
+                    q = (q - t) / width;
+                    k += PUNYCODE_BASE;
+                }
+                output.push(punycode_encode_digit(q as u32));
+                bias = punycode_adapt(delta, handled == b, handled as u64 + 1);
+                delta = 0;
+                handled += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    output
+}
+
+/// `encodings.punycode.punycode_decode`: the inverse bootstring transform.
+///
+/// `ignore`/`replace` stop at the first malformed extension and keep the ASCII
+/// prefix, exactly like the pure-Python implementation; `strict` reports a
+/// `UnicodeDecodeError`.
+fn punycode_decode(data: &[u8], mode: &ErrorMode) -> Result<Vec<u32>, i64> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut ext_start = 0usize;
+    if let Some(position) = data.iter().rposition(|&byte| byte == b'-') {
+        for (offset, &byte) in data[..position].iter().enumerate() {
+            if byte >= 0x80 {
+                return Err(unicode_decode_error(
+                    Codec::Punycode,
+                    data,
+                    offset,
+                    offset + 1,
+                    "ordinal not in range(128)",
+                ));
+            }
+            out.push(u32::from(byte));
+        }
+        ext_start = position + 1;
+    }
+    let extended = &data[ext_start..];
+    let strict = matches!(mode, ErrorMode::Strict | ErrorMode::SurrogatePass);
+    let mut n = PUNYCODE_INITIAL_N;
+    let mut i: u64 = 0;
+    let mut bias = PUNYCODE_INITIAL_BIAS;
+    let mut pos = 0usize;
+    while pos < extended.len() {
+        let old = i;
+        let mut weight: u64 = 1;
+        let mut k = PUNYCODE_BASE;
+        loop {
+            if pos >= extended.len() {
+                if strict {
+                    return Err(unicode_decode_error(
+                        Codec::Punycode,
+                        data,
+                        ext_start + pos,
+                        ext_start + pos + 1,
+                        "incomplete punycode string",
+                    ));
+                }
+                return Ok(out);
+            }
+            let byte = extended[pos];
+            pos += 1;
+            let Some(digit) = punycode_decode_digit(byte) else {
+                if strict {
+                    return Err(unicode_decode_error(
+                        Codec::Punycode,
+                        data,
+                        ext_start + pos - 1,
+                        ext_start + pos,
+                        "Invalid extended code point",
+                    ));
+                }
+                return Ok(out);
+            };
+            let t = punycode_threshold(k, bias);
+            i = i.wrapping_add(u64::from(digit) * weight);
+            if digit < t {
+                break;
+            }
+            weight = weight.wrapping_mul(u64::from(PUNYCODE_BASE - t));
+            k += PUNYCODE_BASE;
+        }
+        let length = out.len() as u64 + 1;
+        bias = punycode_adapt(i - old, old == 0, length);
+        n = n.saturating_add((i / length) as u32);
+        i %= length;
+        if n > 0x10_FFFF {
+            if strict {
+                return Err(unicode_decode_error(
+                    Codec::Punycode,
+                    data,
+                    ext_start + pos.saturating_sub(1),
+                    ext_start + pos,
+                    "Invalid character",
+                ));
+            }
+            n = u32::from(b'?');
+        }
+        out.insert(i as usize, n);
+        i = i.saturating_add(1);
+    }
+    Ok(out)
 }
 
 /// The error-handler spelling `codecs_native`'s codec objects expect.
@@ -3243,17 +3490,276 @@ fn escape_decode(args: &[i64]) -> i64 {
 
 // registries
 
-/// The marker stream/ incremental codec base classes. `codecs` exposes these
-/// for `isinstance` checks; Hydro's streams are native objects, so an empty
-/// cached class is the faithful identity.
+/// The stream/incremental codec base classes exposed by `codecs`.
+///
+/// `Codec`, the stream classes and `EncodedFile` are marker classes: Hydro's
+/// streams are native objects, so an empty cached class is the faithful
+/// identity used by `isinstance` checks and by `encodings.*` subclasses.
+/// `IncrementalEncoder`/`IncrementalDecoder` and their buffered subclasses are
+/// real: `encodings/idna.py` and `encodings/punycode.py` subclass them and
+/// inherit `__init__`/`encode`/`decode`/`reset`/`getstate`/`setstate`.
 pub(crate) fn stream_class(name: &str) -> i64 {
     let key = format!("codecs.class.{name}");
     if let Some(class) = crate::core::globals::registry_get(&key) {
         return class;
     }
-    let class = value::class_new(name.to_string(), NONE, Vec::new());
+    let methods: Vec<(String, i64, hydro_ir::MethodKind)> = match name {
+        "IncrementalEncoder" => codec_base_methods(
+            "IncrementalEncoder",
+            &[
+                ("__init__", usize::MAX),
+                ("encode", usize::MAX),
+                ("reset", 1),
+                ("getstate", 1),
+                ("setstate", 2),
+            ],
+        ),
+        "IncrementalDecoder" => codec_base_methods(
+            "IncrementalDecoder",
+            &[
+                ("__init__", usize::MAX),
+                ("decode", usize::MAX),
+                ("reset", 1),
+                ("getstate", 1),
+                ("setstate", 2),
+            ],
+        ),
+        "BufferedIncrementalEncoder" => codec_base_methods(
+            "BufferedIncrementalEncoder",
+            &[
+                ("__init__", usize::MAX),
+                ("encode", usize::MAX),
+                ("reset", 1),
+                ("getstate", 1),
+                ("setstate", 2),
+            ],
+        ),
+        "BufferedIncrementalDecoder" => codec_base_methods(
+            "BufferedIncrementalDecoder",
+            &[
+                ("__init__", usize::MAX),
+                ("decode", usize::MAX),
+                ("reset", 1),
+                ("getstate", 1),
+                ("setstate", 2),
+            ],
+        ),
+        _ => Vec::new(),
+    };
+    let values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
+    let roots = heap::root_values(&values);
+    let class = value::class_new_full(name.to_string(), NONE, methods, Vec::new());
+    heap::release_roots(roots);
     crate::core::globals::registry_set(&key, class);
     class
+}
+
+/// The method table of one `codecs` base class. `native_function_new` needs a
+/// `'static` name, so each entry spells its full dispatch name.
+fn codec_base_methods(
+    class: &'static str,
+    methods: &[(&'static str, usize)],
+) -> Vec<(String, i64, hydro_ir::MethodKind)> {
+    methods
+        .iter()
+        .map(|(method, arity)| {
+            let full: &'static str = match (class, *method) {
+                ("IncrementalEncoder", "__init__") => "IncrementalEncoder.__init__",
+                ("IncrementalEncoder", "encode") => "IncrementalEncoder.encode",
+                ("IncrementalEncoder", "reset") => "IncrementalEncoder.reset",
+                ("IncrementalEncoder", "getstate") => "IncrementalEncoder.getstate",
+                ("IncrementalEncoder", "setstate") => "IncrementalEncoder.setstate",
+                ("IncrementalDecoder", "__init__") => "IncrementalDecoder.__init__",
+                ("IncrementalDecoder", "decode") => "IncrementalDecoder.decode",
+                ("IncrementalDecoder", "reset") => "IncrementalDecoder.reset",
+                ("IncrementalDecoder", "getstate") => "IncrementalDecoder.getstate",
+                ("IncrementalDecoder", "setstate") => "IncrementalDecoder.setstate",
+                ("BufferedIncrementalEncoder", "__init__") => {
+                    "BufferedIncrementalEncoder.__init__"
+                }
+                ("BufferedIncrementalEncoder", "encode") => "BufferedIncrementalEncoder.encode",
+                ("BufferedIncrementalEncoder", "reset") => "BufferedIncrementalEncoder.reset",
+                ("BufferedIncrementalEncoder", "getstate") => {
+                    "BufferedIncrementalEncoder.getstate"
+                }
+                ("BufferedIncrementalEncoder", "setstate") => {
+                    "BufferedIncrementalEncoder.setstate"
+                }
+                ("BufferedIncrementalDecoder", "__init__") => {
+                    "BufferedIncrementalDecoder.__init__"
+                }
+                ("BufferedIncrementalDecoder", "decode") => "BufferedIncrementalDecoder.decode",
+                ("BufferedIncrementalDecoder", "reset") => "BufferedIncrementalDecoder.reset",
+                ("BufferedIncrementalDecoder", "getstate") => {
+                    "BufferedIncrementalDecoder.getstate"
+                }
+                ("BufferedIncrementalDecoder", "setstate") => {
+                    "BufferedIncrementalDecoder.setstate"
+                }
+                _ => unreachable!("codec base method table is complete"),
+            };
+            (
+                method.to_string(),
+                value::native_function_new("codecs", full, *arity),
+                hydro_ir::MethodKind::Normal,
+            )
+        })
+        .collect()
+}
+
+/// `IncrementalEncoder`/`IncrementalDecoder` method dispatch.
+///
+/// The base class only holds the error handler; a concrete codec overrides
+/// `encode`/`decode`. Calling the base implementation raises
+/// `NotImplementedError`, like CPython's `codecs.IncrementalEncoder`.
+fn incremental_base_method(method: &str, args: &[i64], encoder: bool) -> i64 {
+    let Some(&instance) = args.first() else {
+        return type_error("incremental codec method missing self");
+    };
+    match method {
+        "__init__" => {
+            let errors = args
+                .get(1)
+                .copied()
+                .filter(|value| *value != NONE)
+                .unwrap_or_else(|| value::str_alloc("strict".to_string()));
+            codec_store(instance, "errors", errors);
+            NONE
+        }
+        "reset" | "setstate" => NONE,
+        "getstate" => ops::int_result(0),
+        "encode" | "decode" => exc::raise_with_message(
+            exc::NOT_IMPLEMENTED_ERROR,
+            if encoder {
+                "encode() must be implemented by a concrete codec"
+            } else {
+                "decode() must be implemented by a concrete codec"
+            },
+        ),
+        _ => type_error(&format!("unknown incremental codec method '{method}'")),
+    }
+}
+
+/// `BufferedIncrementalEncoder`/`BufferedIncrementalDecoder` method dispatch.
+///
+/// The subclass supplies `_buffer_encode`/`_buffer_decode(input, errors,
+/// final)` returning `(result, consumed)`; the base keeps the unconsumed tail
+/// so a split multibyte sequence is carried to the next call.
+fn buffered_incremental_method(method: &str, args: &[i64], encoder: bool) -> i64 {
+    let Some(&instance) = args.first() else {
+        return type_error("buffered incremental codec method missing self");
+    };
+    match method {
+        "__init__" => {
+            let errors = args
+                .get(1)
+                .copied()
+                .filter(|value| *value != NONE)
+                .unwrap_or_else(|| value::str_alloc("strict".to_string()));
+            codec_store(instance, "errors", errors);
+            let empty = if encoder {
+                value::str_alloc(String::new())
+            } else {
+                value::bytes_new(Vec::new())
+            };
+            codec_store(instance, "buffer", empty);
+            NONE
+        }
+        "encode" | "decode" => {
+            let Some(&input) = args.get(1) else {
+                return type_error(&format!("{method}() missing required argument 'input'"));
+            };
+            let final_ = args.get(2).copied().map(value::truthy).unwrap_or(false);
+            let buffer = value::instance_attr(instance, "buffer").unwrap_or(NONE);
+            let buffer_empty = buffer == NONE
+                || value::as_str(buffer).is_some_and(str::is_empty)
+                || value::as_bytes(buffer).is_some_and(<[u8]>::is_empty);
+            let combined = if buffer_empty {
+                input
+            } else {
+                let combined = ops::add(buffer, input);
+                if exc::pending() {
+                    return NONE;
+                }
+                combined
+            };
+            let target = if encoder {
+                "_buffer_encode"
+            } else {
+                "_buffer_decode"
+            };
+            let callback = crate::core::methods::getattr(instance, target.as_ptr(), target.len());
+            if exc::pending() {
+                return NONE;
+            }
+            let errors = value::instance_attr(instance, "errors").unwrap_or(NONE);
+            let call_args = [combined, errors, value::bool_value(final_)];
+            let roots = heap::root_values(&[instance, combined, errors, callback]);
+            let result = crate::core::builtins::call(callback, 3, call_args.as_ptr());
+            heap::release_roots(roots);
+            if exc::pending() {
+                return NONE;
+            }
+            let Some(items) = value::as_tuple(result) else {
+                return type_error(&format!(
+                    "{target}() must return a (result, consumed) tuple, not {}",
+                    value::type_name(result)
+                ));
+            };
+            if items.len() != 2 {
+                return type_error(&format!(
+                    "{target}() must return a (result, consumed) tuple"
+                ));
+            }
+            let consumed = value::as_integer(items[1]).unwrap_or(0);
+            let rest = drop_codec_prefix(combined, consumed);
+            if exc::pending() {
+                return NONE;
+            }
+            codec_store(instance, "buffer", rest);
+            items[0]
+        }
+        "reset" => {
+            let empty = if encoder {
+                value::str_alloc(String::new())
+            } else {
+                value::bytes_new(Vec::new())
+            };
+            codec_store(instance, "buffer", empty);
+            NONE
+        }
+        "getstate" => value::instance_attr(instance, "buffer").unwrap_or(NONE),
+        "setstate" => {
+            let state = args.get(1).copied().unwrap_or(NONE);
+            codec_store(instance, "buffer", state);
+            NONE
+        }
+        _ => type_error(&format!("unknown buffered codec method '{method}'")),
+    }
+}
+
+/// Stores an instance attribute, rooting `value` across the allocation.
+fn codec_store(instance: i64, name: &str, value: i64) {
+    let roots = heap::root_values(&[value]);
+    value::instance_setattr(instance, name.to_string(), value);
+    heap::release_roots(roots);
+}
+
+/// `input[consumed:]` for the str/bytes buffer of a buffered codec.
+///
+/// A `str` input is indexed by code point and a bytes input by byte, like
+/// CPython's subclass protocol.
+fn drop_codec_prefix(input: i64, consumed: i64) -> i64 {
+    let start = usize::try_from(consumed.max(0)).unwrap_or(usize::MAX);
+    if let Some(text) = value::as_str(input) {
+        let rest: Vec<u32> = value::str_codes(text).skip(start).collect();
+        return value::str_alloc(value::str_from_codes(rest));
+    }
+    if let Some(bytes) = value::as_bytes(input) {
+        let start = start.min(bytes.len());
+        return value::bytes_new(bytes[start..].to_vec());
+    }
+    NONE
 }
 
 /// `getdecoder(encoding)` / `getencoder(encoding)`: the `decode`/`encode`
@@ -4073,7 +4579,8 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
                 })
             }
             "Codec" | "StreamReader" | "StreamWriter" | "StreamReaderWriter" | "StreamRecoder"
-            | "IncrementalEncoder" | "IncrementalDecoder" => return Some(stream_class(name)),
+            | "IncrementalEncoder" | "IncrementalDecoder" | "BufferedIncrementalEncoder"
+            | "BufferedIncrementalDecoder" => return Some(stream_class(name)),
             _ => {}
         }
     }
