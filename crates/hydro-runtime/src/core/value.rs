@@ -6275,6 +6275,17 @@ pub(crate) fn instance_attributes(v: i64) -> Option<&'static Attributes> {
     as_exc_instance(v).map(|state| &state.attrs)
 }
 
+/// Visible attribute pairs (`obj.__dict__` view) of an instance-like value.
+///
+/// Reserved keys are omitted, exactly like the mapping the `__dict__`
+/// descriptor exposes; callers use this to copy an instance's attributes
+/// without re-entering the Python-level descriptor machinery.
+pub(crate) fn instance_visible_pairs(v: i64) -> Option<Vec<(String, i64)>> {
+    let attrs = instance_attributes(v)?;
+    let entries = attrs.lock();
+    Some(Attributes::visible_pairs(&entries))
+}
+
 /// Borrows the payload of a PEP 750 `Template` value.
 pub(crate) fn as_template(v: i64) -> Option<&'static crate::core::template::TemplateState> {
     if !is_heap(v) {

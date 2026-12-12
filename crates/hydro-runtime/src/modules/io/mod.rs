@@ -50,6 +50,9 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
     if let Some(method) = function.strip_prefix("IncrementalNewlineDecoder.") {
         return incremental_newline_decoder_method(method, args);
     }
+    if let Some(method) = function.strip_prefix("IOBase.") {
+        return io_base_method(method, args);
+    }
     match function {
         "open" => io_open(args),
         "StringIO" => string_io_new(args),
@@ -224,6 +227,9 @@ fn in_memory_class_kinds(
 /// the stream through the subclass's own `close` method exactly like
 /// `Lib/_pyio.py`.
 fn io_base_class(name: &str) -> i64 {
+    if name == "IOBase" {
+        return io_base_root_class();
+    }
     let base = match name {
         "IOBase" => NONE,
         "RawIOBase" | "TextIOBase" | "BufferedIOBase" => io_base_class("IOBase"),
@@ -259,6 +265,75 @@ fn io_base_class(name: &str) -> i64 {
         Vec::new()
     };
     in_memory_class_kinds(name, base, methods)
+}
+
+/// The `IOBase` root class.
+///
+/// Concrete streams define their own `close`/`flush`/`closed`, but a plain
+/// subclass such as `socketserver._SocketWriter(BufferedIOBase)` relies on the
+/// base implementation: `closed` is a property backed by the instance
+/// dictionary (defaulting to `False`), and `close`/`flush`/the context-manager
+/// protocol come from here.
+fn io_base_root_class() -> i64 {
+    let key = "io.IOBase";
+    if let Some(cached) = globals::registry_get(key) {
+        return cached;
+    }
+    let module = value::str_alloc("io".to_string());
+    let method = |name: &'static str, arity: usize| value::native_function_new("io", name, arity);
+    let closed = method("IOBase.closed", 1);
+    let close = method("IOBase.close", 1);
+    let flush = method("IOBase.flush", 1);
+    let enter = method("IOBase.__enter__", 1);
+    let exit = method("IOBase.__exit__", 4);
+    let method_roots = heap::root_values(&[closed, close, flush, enter, exit, module]);
+    let methods = vec![
+        (
+            "closed".to_string(),
+            closed,
+            hydro_ir::MethodKind::Property,
+        ),
+        ("close".to_string(), close, hydro_ir::MethodKind::Normal),
+        ("flush".to_string(), flush, hydro_ir::MethodKind::Normal),
+        (
+            "__enter__".to_string(),
+            enter,
+            hydro_ir::MethodKind::Normal,
+        ),
+        ("__exit__".to_string(), exit, hydro_ir::MethodKind::Normal),
+    ];
+    let class = value::class_new_full(
+        "IOBase".to_string(),
+        NONE,
+        methods,
+        vec![("__module__".to_string(), module)],
+    );
+    let class_roots = heap::root_values(&[class]);
+    globals::registry_set(key, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(method_roots);
+    class
+}
+
+/// `IOBase` method bodies. `closed` reads the instance dictionary directly so
+/// concrete streams that store their own `closed` value keep it, while a bare
+/// subclass defaults to `False`.
+fn io_base_method(method: &str, args: &[i64]) -> i64 {
+    let instance = args[0];
+    match method {
+        "closed" => value::instance_attr(instance, "closed").unwrap_or(value::FALSE),
+        "close" => {
+            value::instance_setattr(instance, "closed".to_string(), value::TRUE);
+            NONE
+        }
+        "flush" => NONE,
+        "__enter__" => instance,
+        "__exit__" => {
+            value::instance_setattr(instance, "closed".to_string(), value::TRUE);
+            NONE
+        }
+        _ => missing_attribute("io", method),
+    }
 }
 
 /// `io.Reader` / `io.Writer`: `abc.ABC` subclasses with the CPython protocol

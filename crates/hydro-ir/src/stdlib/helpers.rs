@@ -927,11 +927,21 @@ pub(crate) static DECIMAL_FUNCTIONS: [FunctionSpec; 40] = [
     f("getcontext", 0, 0, Type::Any),
     f("setcontext", 1, 1, Type::None),
     f("localcontext", 0, 1, Type::Any),
-    f("_context_init", 1, 9, Type::None),
+    // `Context(prec=..., rounding=..., ...)`: the constructor binds every
+    // attribute by name as well as by position.
+    kw_dynamic(
+        "_context_init",
+        1,
+        9,
+        Type::None,
+        &[
+            "self", "prec", "rounding", "Emin", "Emax", "capitals", "clamp", "flags", "traps",
+        ],
+    ),
     f("_context_enter", 1, 1, Type::Any),
     f("_context_exit", 1, 4, Type::None),
     f("_context_copy", 1, 1, Type::Any),
-    f("_localcontext_init", 1, 2, Type::None),
+    kw_dynamic("_localcontext_init", 1, 2, Type::None, &["self", "context"]),
 ];
 
 pub(crate) static DECIMAL_CONSTANTS: [ConstantSpec; 27] = [

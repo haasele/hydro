@@ -118,10 +118,31 @@ fn setlocale(args: &[i64]) -> i64 {
         Some(raw) => match value::as_str(raw) {
             Some(text) => Some(text.to_string()),
             None => {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!("locale must be str or None, not {}", value::type_name(raw)),
-                )
+                // CPython also accepts a two-item `(language, encoding)`
+                // sequence, joined as `language.encoding` (an empty encoding
+                // keeps just the language).
+                let pair = value::as_tuple(raw).or_else(|| value::as_list(raw));
+                let joined = pair.and_then(|items| {
+                    if items.len() != 2 {
+                        return None;
+                    }
+                    let language = value::as_str(items[0])?;
+                    let encoding = value::as_str(items[1])?;
+                    Some(if encoding.is_empty() {
+                        language.to_string()
+                    } else {
+                        format!("{language}.{encoding}")
+                    })
+                });
+                match joined {
+                    Some(text) => Some(text),
+                    None => {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!("locale must be str or None, not {}", value::type_name(raw)),
+                        )
+                    }
+                }
             }
         },
     };
