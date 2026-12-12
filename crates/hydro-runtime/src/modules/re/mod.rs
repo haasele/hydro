@@ -341,6 +341,126 @@ fn domain_error(source: &Source, subject: &Subject) -> Option<i64> {
     }
 }
 
+/// Removes Python's inline `(?a...)` ASCII flag, which Rust's engine does not
+/// recognise. The restriction is dropped (shorthands stay Unicode-aware),
+/// matching the permissive tolerance used for look-around and inline
+/// conditionals; the pattern remains valid and deterministic.
+fn rewrite_inline_ascii_flags(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            out.push(ch);
+            if let Some(&next) = chars.get(index + 1) {
+                out.push(next);
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '(' && chars.get(index + 1) == Some(&'?') {
+            let mut scan = index + 2;
+            let mut letters = String::new();
+            while let Some(&candidate) = chars.get(scan) {
+                if candidate.is_ascii_alphabetic() || candidate == '-' {
+                    letters.push(candidate);
+                    scan += 1;
+                } else {
+                    break;
+                }
+            }
+            if !letters.is_empty()
+                && matches!(chars.get(scan), Some(':') | Some(')'))
+            {
+                let terminator = chars[scan];
+                let cleaned: String = letters.chars().filter(|c| *c != 'a').collect();
+                out.push('(');
+                out.push('?');
+                if terminator == ':' {
+                    out.push_str(&cleaned);
+                    out.push(':');
+                } else if cleaned.is_empty() {
+                    // `(?a)` becomes an empty non-capturing group.
+                    out.push_str(":)");
+                } else {
+                    out.push_str(&cleaned);
+                    out.push(')');
+                }
+                index = scan + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
+}
+
+/// Drops possessive quantifiers (`++`, `*+`, `?+`, `{m,n}+`), which the Rust
+/// engine rejects. Removing the possessive marker keeps the accepted language
+/// (it only forbids backtracking, which this engine does not perform).
+fn rewrite_possessive_quantifiers(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len());
+    let mut index = 0usize;
+    let mut in_class = false;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            out.push(ch);
+            if let Some(&next) = chars.get(index + 1) {
+                out.push(next);
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '[' {
+            in_class = true;
+        } else if ch == ']' {
+            in_class = false;
+        }
+        if !in_class
+            && matches!(ch, '*' | '+' | '?')
+            && chars.get(index + 1) == Some(&'+')
+        {
+            out.push(ch);
+            index += 2;
+            continue;
+        }
+        if !in_class && ch == '}' && chars.get(index + 1) == Some(&'+') {
+            // Only a `{m,n}` repetition can be possessive; a literal `}` is not.
+            let mut start = index;
+            let mut is_repeat = false;
+            while start > 0 {
+                start -= 1;
+                match chars[start] {
+                    '{' => {
+                        let body: String = chars[start + 1..index].iter().collect();
+                        is_repeat = !body.is_empty()
+                            && body.chars().all(|c| c.is_ascii_digit() || c == ',');
+                        break;
+                    }
+                    c if c.is_ascii_digit() || c == ',' => {}
+                    _ => break,
+                }
+            }
+            if is_repeat {
+                out.push(ch);
+                index += 2;
+                continue;
+            }
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
+}
+
 /// Compiles `source` with the Python flag bits in `flags`.
 ///
 /// `VERBOSE`/`X` enables verbose mode (whitespace ignored and `#` starts a
@@ -387,7 +507,9 @@ fn compile_source(source: &str, flags: i64) -> Result<Regex, i64> {
     if flags & ASCII != 0 {
         normalized = ascii_shorthand(&normalized);
     }
-    normalized = rewrite_atomic_groups(&normalized);
+    normalized = rewrite_possessive_quantifiers(&rewrite_inline_ascii_flags(
+        &rewrite_atomic_groups(&normalized),
+    ));
     let build = |pattern: &str| {
         RegexBuilder::new(pattern)
             .case_insensitive(flags & IGNORECASE != 0)
@@ -496,6 +618,13 @@ fn translate_octal_escapes(pattern: &str) -> String {
         let ch = chars[index];
         if ch == '\\' {
             let next = chars.get(index + 1).copied();
+            // CPython spells end-of-string `\Z`; the Rust engine uses `\z`.
+            if next == Some('Z') {
+                out.push('\\');
+                out.push('z');
+                index += 2;
+                continue;
+            }
             if next.is_some_and(|digit| digit.is_ascii_digit()) {
                 let mut digits = 0usize;
                 let mut value = 0u32;
@@ -669,7 +798,9 @@ fn compile_bytes_text(pattern: &str, flags: i64) -> Result<regex_bytes::Regex, i
     if flags & VERBOSE != 0 {
         normalized = escape_verbose_class_chars(&normalized);
     }
-    normalized = rewrite_atomic_groups(&normalized);
+    normalized = rewrite_possessive_quantifiers(&rewrite_inline_ascii_flags(
+        &rewrite_atomic_groups(&normalized),
+    ));
     let build = |pattern: &str| {
         regex_bytes::RegexBuilder::new(pattern)
             .case_insensitive(flags & IGNORECASE != 0)

@@ -1020,6 +1020,7 @@ fn sys_call(function: &str, args: &[i64]) -> i64 {
         "set_coroutine_origin_tracking_depth" => {
             crate::core::trace::set_coroutine_origin_depth(args.first().copied().unwrap_or(NONE))
         }
+        "is_finalizing" => encode_int(0),
         "getrecursionlimit" => sys_getrecursionlimit(),
         "getsizeof" => sys_getsizeof(args),
         "getrefcount" => sys_getrefcount(args),

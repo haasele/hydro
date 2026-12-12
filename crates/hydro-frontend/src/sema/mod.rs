@@ -794,6 +794,13 @@ const LIST_METHODS: &[(&str, MethodSig)] = &[
 ];
 
 const DICT_METHODS: &[(&str, MethodSig)] = &[
+    // `fromkeys` is a classmethod in CPython but is callable on an instance
+    // too (`{}.fromkeys(...)`); the compiler folds the equivalent class-level
+    // call, so the result is a fresh dict.
+    (
+        "fromkeys",
+        MethodSig::new(1, 2, &[ArgKind::Iterable, ArgKind::Any], Type::Dict),
+    ),
     (
         "get",
         MethodSig::new(1, 2, &[ArgKind::Any, ArgKind::Any], Type::Any),

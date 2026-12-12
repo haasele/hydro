@@ -62,6 +62,10 @@ pub static SYS: ModuleSpec = ModuleSpec {
         // no attach/debugger-injection protocol, so no `-X remote_debug`
         // configuration can be active and the predicate reports `False`.
         f("is_remote_debug_enabled", 0, 0, Type::Bool),
+        // `sys.is_finalizing()`: true only while interpreter shutdown is
+        // running finalizers. A Hydro program observes its own body, so the
+        // predicate is false for every call it can make.
+        f("is_finalizing", 0, 0, Type::Bool),
         // `sys.unraisablehook(unraisable)`: the default unraisable-exception
         // reporter. The attribute is writable (programs save and restore it);
         // this value writes CPython's "Exception ignored in:" report to

@@ -7073,6 +7073,17 @@ pub extern "C" fn PyUnicode_FromString(value: *const c_char) -> *mut ShimObject 
     new_str(read_c_string(value))
 }
 
+/// `PyUnicode_FromObject`: a `str` is returned unchanged with a new reference;
+/// a bytes-like object is decoded as UTF-8; anything else is a `TypeError`.
+#[no_mangle]
+pub extern "C" fn PyUnicode_FromObject(object: *mut ShimObject) -> *mut ShimObject {
+    if matches!(kind_ref(object), Some(ShimKind::Str { .. })) {
+        inc_ref(object);
+        return object;
+    }
+    PyUnicode_FromEncodedObject(object, ptr::null(), ptr::null())
+}
+
 /// `PyUnicode_AsUTF8`.
 #[no_mangle]
 pub extern "C" fn PyUnicode_AsUTF8(object: *mut ShimObject) -> *const c_char {
@@ -13994,6 +14005,20 @@ pub extern "C" fn PyLong_FromVoidPtr(pointer: *mut c_void) -> *mut ShimObject {
 #[no_mangle]
 pub extern "C" fn PyLong_FromUnsignedLong(value: c_ulong) -> *mut ShimObject {
     PyLong_FromUnsignedLongLong(value)
+}
+
+/// `PyLong_FromUInt32`: a 32-bit unsigned value always fits the host's signed
+/// 64-bit integer model.
+#[no_mangle]
+pub extern "C" fn PyLong_FromUInt32(value: u32) -> *mut ShimObject {
+    new_int(value as i64)
+}
+
+/// `PyLong_FromInt32`: a 32-bit signed value always fits the host's signed
+/// 64-bit integer model.
+#[no_mangle]
+pub extern "C" fn PyLong_FromInt32(value: i32) -> *mut ShimObject {
+    new_int(value as i64)
 }
 
 /// `PyLong_FromDouble`: truncates toward zero like CPython's float-to-int
@@ -21952,6 +21977,12 @@ long hydro_fixture_last_op(void) { return last_op; }
         let ssize = PyLong_FromSsize_t(-9);
         assert_eq!(as_int(ssize).unwrap(), -9);
 
+        let uint32_value = PyLong_FromUInt32(u32::MAX);
+        assert_eq!(as_int(uint32_value).unwrap(), u32::MAX as i64);
+        dec_ref(uint32_value);
+        let int32_value = PyLong_FromInt32(i32::MIN);
+        assert_eq!(as_int(int32_value).unwrap(), i32::MIN as i64);
+        dec_ref(int32_value);
         let not_int = new_str("x".to_string());
         assert_eq!(PyLong_Export(not_int, &mut exported), -1);
         assert!(take_error().unwrap_or_default().starts_with("TypeError"));
@@ -22619,6 +22650,26 @@ long hydro_fixture_last_op(void) { return last_op; }
                 .unwrap(),
             "abc"
         );
+
+        // `PyUnicode_FromObject`: a str is returned unchanged (with a new
+        // reference), and a bytes-like object is decoded as UTF-8.
+        let same = PyUnicode_FromObject(text);
+        assert_eq!(same, text, "a str is returned unchanged");
+        dec_ref(same);
+        let from_bytes_source = new_bytes(b"object".to_vec());
+        let from_bytes = PyUnicode_FromObject(from_bytes_source);
+        dec_ref(from_bytes_source);
+        assert_eq!(
+            unsafe { CStr::from_ptr(PyUnicode_AsUTF8(from_bytes)) }
+                .to_str()
+                .unwrap(),
+            "object"
+        );
+        dec_ref(from_bytes);
+        let not_text = PyLong_FromLong(1);
+        assert!(PyUnicode_FromObject(not_text).is_null());
+        assert!(take_error().unwrap_or_default().starts_with("TypeError"));
+        dec_ref(not_text);
 
         for object in [
             text,

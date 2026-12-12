@@ -582,6 +582,17 @@ enum OsPathOperand {
     Bytes(Vec<u8>),
 }
 
+/// `os.PathLike.__class_getitem__`: the annotation-only parameterization is
+/// erased, so the owner class is returned like Hydro's `collections.abc` ABCs.
+extern "C" fn pathlike_class_getitem_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return NONE;
+    }
+    // SAFETY: the class hook is invoked with its checked arity (owner, index).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    args[0]
+}
+
 /// Shared implementation of the two operand helpers. `full_message` selects
 /// CPython's `os.PathLike` wording; the compatibility spelling is used by the
 /// functions that historically reported `"<name>() argument must be a path
@@ -7610,8 +7621,20 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         "environb" => environb_dict(),
         // `os.PathLike` is the abstract base of path objects; Hydro path values
         // are plain strings (`pathlib.Path` included), so the class carries no
-        // members and exists for attribute/import compatibility.
-        "PathLike" => value::class_new("PathLike".to_string(), NONE, Vec::new()),
+        // members beyond the generic-subscription hook: `os.PathLike[str]` is
+        // legal in type annotations even though it is erased at runtime.
+        "PathLike" => {
+            let methods = vec![(
+                "__class_getitem__".to_string(),
+                value::function_new(
+                    pathlike_class_getitem_entry as *const () as usize,
+                    2,
+                    "__class_getitem__".to_string(),
+                ),
+                hydro_ir::MethodKind::Classmethod,
+            )];
+            value::class_new_full("PathLike".to_string(), NONE, methods, Vec::new())
+        }
         // The `scandir()` result types (`os.DirEntry` is handled above).
         "ScandirIterator" => os_scandir_class(),
         "devnull" => {

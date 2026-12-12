@@ -36,13 +36,18 @@ const TRAVERSABLE_IS_DIR: &str = "_traversable_is_dir";
 const TRAVERSABLE_NAME: &str = "_traversable_name";
 const TRAVERSABLE_FSPATH: &str = "_traversable_fspath";
 const TRAVERSABLE_OPEN: &str = "_traversable_open";
+const TRAVERSABLE_ENTER: &str = "_traversable_enter";
+const TRAVERSABLE_EXIT: &str = "_traversable_exit";
 
 /// Dispatches a native `importlib.resources` function. Arity is enforced by
 /// the central spec before this point.
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
         "files" => files(args),
+        "as_file" => as_file(args),
         TRAVERSABLE_INIT => traversable_init(args),
+        TRAVERSABLE_ENTER => traversable_enter(args),
+        TRAVERSABLE_EXIT => NONE,
         TRAVERSABLE_JOINPATH => joinpath(args),
         TRAVERSABLE_READ_TEXT => read_text(args),
         TRAVERSABLE_READ_BYTES => read_bytes(args),
@@ -127,6 +132,18 @@ fn traversable_class() -> i64 {
             native(TRAVERSABLE_OPEN, 5),
             MethodKind::Normal,
         ),
+        // `as_file` yields the Traversable itself as a context manager; entering
+        // it yields the filesystem path (the shared, no-tempfile case).
+        (
+            "__enter__".to_string(),
+            native(TRAVERSABLE_ENTER, 1),
+            MethodKind::Normal,
+        ),
+        (
+            "__exit__".to_string(),
+            native(TRAVERSABLE_EXIT, 4),
+            MethodKind::Normal,
+        ),
     ];
     let method_values: Vec<i64> = methods.iter().map(|(_, value, _)| *value).collect();
     let method_roots = crate::heap::root_values(&method_values);
@@ -200,6 +217,35 @@ fn files(args: &[i64]) -> i64 {
         );
     };
     traversable(location)
+}
+
+/// `as_file(path)`: return a context manager for the resource path.
+///
+/// Hydro's loader only serves filesystem resources, so no temporary copy is
+/// needed: a Traversable is already its own context manager and a path-like
+/// value is wrapped in one.
+fn as_file(args: &[i64]) -> i64 {
+    let value = args[0];
+    if crate::value::instance_attr(value, "_path").is_some() {
+        return value;
+    }
+    let Some(path) = crate::value::as_path_like(value) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "as_file() argument must be a Traversable or path-like, not '{}'",
+                crate::value::type_name(value)
+            ),
+        );
+    };
+    traversable(PathBuf::from(path.to_string()))
+}
+
+fn traversable_enter(args: &[i64]) -> i64 {
+    match path_of(args[0]) {
+        Ok(path) => value::str_alloc(path.to_string_lossy().into_owned()),
+        Err(raised) => raised,
+    }
 }
 
 fn traversable_init(args: &[i64]) -> i64 {

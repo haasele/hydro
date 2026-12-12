@@ -78,12 +78,12 @@ def resolve(cand: Optional[Anchor]) -> types.ModuleType:
 
 
 @resolve.register
-def _(cand: str) -> types.ModuleType:
+def _resolve_str(cand: str) -> types.ModuleType:
     return importlib.import_module(cand)
 
 
 @resolve.register
-def _(cand: None) -> types.ModuleType:
+def _resolve_none(cand: None) -> types.ModuleType:
     return resolve(_infer_caller().f_globals['__name__'])
 
 
@@ -173,7 +173,7 @@ def as_file(path):
 
 @as_file.register(pathlib.Path)
 @contextlib.contextmanager
-def _(path):
+def _as_file_path(path):
     """
     Degenerate behavior for pathlib.Path objects.
     """

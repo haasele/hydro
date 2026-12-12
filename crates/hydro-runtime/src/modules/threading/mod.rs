@@ -1767,6 +1767,8 @@ fn threading_constant(name: &str) -> Option<i64> {
         "local" => Some(value::class_new("local".to_string(), NONE, Vec::new())),
         "BrokenBarrierError" => Some(broken_barrier_class()),
         "_dangling" => Some(threading_dangling()),
+        // `threading.TIMEOUT_MAX`, matching CPython's `PY_TIMEOUT_MAX` seconds.
+        "TIMEOUT_MAX" => Some(value::float_new(9_223_372_036.854_775)),
         _ => None,
     }
 }
