@@ -2697,6 +2697,10 @@ fn os_read(args: &[i64]) -> i64 {
     #[cfg(unix)]
     {
         loop {
+            // Park the thread for the collector: a blocking `read` can wait
+            // indefinitely, and a collection that starts meanwhile must treat
+            // this thread as stopped instead of waiting on it.
+            crate::heap::blocking_enter();
             // SAFETY: the buffer is allocated for `length` bytes and `fd` is
             // validated by the kernel.
             let read = unsafe {
@@ -2706,6 +2710,7 @@ fn os_read(args: &[i64]) -> i64 {
                     length as libc::size_t,
                 )
             };
+            crate::heap::blocking_leave();
             if read < 0 {
                 let error = std::io::Error::last_os_error();
                 // PEP 475: run any Python signal handler, then retry a signal
@@ -2769,6 +2774,9 @@ fn os_write(args: &[i64]) -> i64 {
     #[cfg(unix)]
     {
         loop {
+            // Park the thread for the collector while the descriptor may
+            // block (a full pipe or a suspended pty can stall a write).
+            crate::heap::blocking_enter();
             // SAFETY: the slice is valid for `data.len()` bytes and `fd` is
             // validated by the kernel.
             let written = unsafe {
@@ -2778,6 +2786,7 @@ fn os_write(args: &[i64]) -> i64 {
                     data.len() as libc::size_t,
                 )
             };
+            crate::heap::blocking_leave();
             if written < 0 {
                 let error = std::io::Error::last_os_error();
                 if error.raw_os_error() == Some(libc::EINTR) {
@@ -7241,8 +7250,11 @@ fn os_readinto(args: &[i64]) -> i64 {
         },
     };
     loop {
+        // Park the thread for the collector while the descriptor may block.
+        crate::heap::blocking_enter();
         // SAFETY: the destination is valid for `length` bytes.
         let read = unsafe { libc::read(fd, pointer.cast(), length) };
+        crate::heap::blocking_leave();
         if read < 0 {
             let error = std::io::Error::last_os_error();
             // PEP 475: dispatch handlers on `EINTR` and retry unless one raised.
