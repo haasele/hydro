@@ -3878,6 +3878,38 @@ impl<'a> Lowerer<'a> {
         //    so its metadata is readable through the module value.
         let dunder_inits = self.lower_dunder_bindings(module, &mut module_locals);
 
+        // Module-body locals mirror CPython's module namespace: a name read
+        // before its first definite store is unbound, and the read raises
+        // `NameError` (an unbound local raises `UnboundLocalError`, a
+        // `NameError` subclass). Seed those slots with the unbound sentinel and
+        // check on read, exactly like function locals. Without this a
+        // `try: name / except NameError:` feature probe (`socket_map` in
+        // `test.support.asyncore`, `WindowsError` in `_compat_pickle`) would
+        // read `None` instead of raising, so the handler would never run and
+        // the name would stay undefined.
+        let mut module_prebound: HashSet<String> = HashSet::new();
+        for stmt in &dunder_inits {
+            if let HStmtKind::Assign { target, .. } = &stmt.kind {
+                if let Some(local) = self.functions[0].locals.get(*target as usize) {
+                    module_prebound.insert(local.name.clone());
+                }
+            }
+        }
+        let module_candidates: HashSet<String> = module_locals
+            .keys()
+            .filter(|name| !name.starts_with('$'))
+            .cloned()
+            .collect();
+        let module_maybe_unbound =
+            unbound_local_reads(&module.body, &module_prebound, &module_candidates);
+        let mut module_unbound: Vec<LocalId> = module_locals
+            .iter()
+            .filter(|(name, _)| module_maybe_unbound.contains(*name))
+            .map(|(_, local)| *local)
+            .collect();
+        module_unbound.sort_unstable();
+        let module_unbound_set: HashSet<LocalId> = module_unbound.iter().copied().collect();
+
         // 5. Function bodies (all signatures are already registered). Class
         //    method bodies are lowered here as well: their signatures live in
         //    the same function table, only the lookup name differs. The walk
@@ -3906,7 +3938,7 @@ impl<'a> Lowerer<'a> {
             is_generator: false,
             genexp_frame: false,
             class_ns: None,
-            unbound: HashSet::new(),
+            unbound: module_unbound_set,
             deleted: HashSet::new(),
             pending_guards: Vec::new(),
             first_arg: None,
@@ -4101,10 +4133,9 @@ impl<'a> Lowerer<'a> {
                 .get(target as usize)
                 .map(|local| local.name.clone())
                 .unwrap_or_default();
-            let value = self
-                .unbound_capture_names
-                .contains(&name)
-                .then(|| self.unbound_sentinel_expr(0, 0));
+            let value = (self.unbound_capture_names.contains(&name)
+                || module_maybe_unbound.contains(&name))
+            .then(|| self.unbound_sentinel_expr(0, 0));
             if value.is_some() {
                 self.needs_unbound_sentinel = true;
             }
@@ -4113,6 +4144,23 @@ impl<'a> Lowerer<'a> {
                 line: 0,
                 col: 0,
             });
+        }
+        // Plain module locals that a read can observe before their first
+        // definite store start out holding the unbound sentinel, so the read
+        // check raises instead of returning `None`. Cells are seeded above.
+        for target in &module_unbound {
+            if fs.cells.contains(target) {
+                continue;
+            }
+            module_cell_inits.push(HStmt {
+                kind: HStmtKind::Assign {
+                    target: *target,
+                    value: self.unbound_sentinel_expr(0, 0),
+                },
+                line: 0,
+                col: 0,
+            });
+            self.needs_unbound_sentinel = true;
         }
         body.splice(0..0, module_cell_inits);
         // Publish the unbound-local sentinel before any other module
@@ -21872,13 +21920,23 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         };
+        let (exc, message) = if fs.is_module {
+            // A module body is CPython's module namespace: an unbound name
+            // raises `NameError`, not `UnboundLocalError`.
+            (ExcKind::NameError, format!("name '{name}' is not defined"))
+        } else {
+            (
+                ExcKind::UnboundLocalError,
+                format!(
+                    "cannot access local variable '{name}' where it is not associated with a value"
+                ),
+            )
+        };
         let raise = HStmt {
             kind: HStmtKind::Raise {
-                exc: Some(ExcKind::UnboundLocalError),
+                exc: Some(exc),
                 msg: Some(HExpr {
-                    kind: HExprKind::Const(Const::Str(format!(
-                        "cannot access local variable '{name}' where it is not associated with a value"
-                    ))),
+                    kind: HExprKind::Const(Const::Str(message)),
                     ty: Ty::Concrete(Type::Str),
                     line,
                     col,

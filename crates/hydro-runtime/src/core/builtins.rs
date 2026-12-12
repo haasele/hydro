@@ -2832,14 +2832,14 @@ fn native_spec_signature(function: i64) -> Option<Vec<value::ParamMeta>> {
 }
 
 /// The name CPython reports when argument binding fails: the function's
-/// `__name__`, never its `Class.method` qualname. Hydro stores the qualified
-/// name on a method value, so the last component is the plain name; a
-/// reassigned `__name__` wins over the definition name.
+/// `__qualname__` (`C.meth`, `outer.<locals>.inner`). A reassigned
+/// `__qualname__` wins over the definition name.
 fn call_binder_name(function: i64) -> String {
-    let name = value::function_name(function);
-    match name.rsplit_once('.') {
-        Some((_, plain)) if !plain.is_empty() => plain.to_string(),
-        _ => name,
+    let qualified = value::function_qualname(function);
+    if qualified.is_empty() {
+        value::function_name(function)
+    } else {
+        qualified
     }
 }
 
@@ -3183,7 +3183,7 @@ fn missing_arguments_message(function: &str, kind: &str, names: &[&str]) -> Opti
 /// `defaults` the number of trailing positional defaults, `given` the number
 /// of positional arguments supplied, and `kwonly_given` the keyword-only
 /// parameters already bound by keyword.
-fn too_many_positional_message(
+pub(crate) fn too_many_positional_message(
     function: &str,
     positional: usize,
     defaults: usize,
@@ -3379,8 +3379,11 @@ pub(crate) fn call_kw(
         }
         // `socket.SocketType`/`socket.socket` is the cached class `type()`
         // reports for sockets; its constructor is the socket factory, with
-        // `family`/`type`/`proto` bound by name.
-        if value::class_display_name(class) == Some("socket") && value::socket_class() == class {
+        // `family`/`type`/`proto` bound by name. The native class cache is
+        // per-thread, so a value stored in the module namespace can name an
+        // equivalent sibling class from the importing thread; accept any
+        // native class spelled `socket` rather than one cached instance.
+        if value::class_display_name(class) == Some("socket") {
             return crate::modules::socket::call_kw("socket", "socket", &args, keywords);
         }
         // The cached `builtins.frozendict` class builds an immutable mapping
@@ -5869,8 +5872,9 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     }
     // `socket.SocketType`/`socket.socket` is the cached class `type()` reports
     // for sockets; calling it runs the socket factory instead of allocating a
-    // blank instance.
-    if native_name == Some("socket") && value::socket_class() == class {
+    // blank instance. The native class cache is per-thread, so accept any
+    // class spelled `socket`, not only this thread's cached instance.
+    if native_name == Some("socket") {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -11681,10 +11685,10 @@ mod tests {
     }
 
     #[test]
-    fn keyword_binder_uses_the_plain_function_name() {
-        // CPython names the function, not its `Class.method` qualname, and
-        // reports positional-only conflicts in signature order whatever the
-        // call-site order.
+    fn keyword_binder_uses_the_qualified_function_name() {
+        // CPython names the function by its `__qualname__` (`C.meth`,
+        // `outer.<locals>.inner`), and reports positional-only conflicts in
+        // signature order whatever the call-site order.
         exc::init();
         let function = signature_function(
             "Example.f",
@@ -11695,7 +11699,7 @@ mod tests {
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
         assert_eq!(
             pending_message(),
-            "f() got some positional-only arguments passed as keyword arguments: 'a, b'"
+            "Example.f() got some positional-only arguments passed as keyword arguments: 'a, b'"
         );
     }
 
@@ -11792,7 +11796,7 @@ mod tests {
         let _ = call_kw(function, 0, std::ptr::null(), 1, pairs.as_ptr());
         assert_eq!(
             pending_message(),
-            "f() got an unexpected keyword argument 'x'"
+            "Example.f() got an unexpected keyword argument 'x'"
         );
     }
 

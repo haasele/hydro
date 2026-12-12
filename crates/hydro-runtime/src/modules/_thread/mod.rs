@@ -40,10 +40,20 @@ impl Drop for ThreadExit {
     }
 }
 
-/// Drops the join handles inherited by a forked child. The threads they
+/// Discards the join handles inherited by a forked child. The threads they
 /// referred to exist only in the parent, so the child must not join them.
+///
+/// After `fork` only the calling thread survives. Both resetting the registry
+/// and dropping its handles are unsafe there: a registry mutex or allocator
+/// state a vanished thread held at the fork stays held in the child, so
+/// `try_lock` avoids the mutex and the old map is leaked instead of freed
+/// (dropping `JoinHandle`s frees memory those threads allocated). Leaking the
+/// inherited map is bounded and harmless — a child never joins parent threads
+/// and can still run user code and exit, the common fork-test pattern.
 pub(crate) fn after_fork_child() {
-    lock_registry().clear();
+    if let Ok(mut registry) = THREADS.try_lock() {
+        std::mem::forget(std::mem::take(&mut *registry));
+    }
 }
 
 fn thread_call(function: &str, args: &[i64]) -> i64 {

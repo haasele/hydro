@@ -388,22 +388,25 @@ mod imp {
         exc::raise_value(instance)
     }
 
-    /// `[Errno N] detail` (plus `: 'filename'` when the failure names a file).
-    fn raise_errno_error(module: &str, filename: Option<&[u8]>) -> i64 {
+    /// Raises the module `error` from `errno`, with CPython's
+    /// `(errno, strerror[, filename])` payload so the exception carries
+    /// `.errno`, `.strerror` and `.filename`.
+    fn raise_errno_error(module: &str, filename: Option<i64>) -> i64 {
         let code = current_errno();
         let detail = errno_detail(code);
-        let message = match filename {
-            Some(path) => format!("[Errno {code}] {detail}: {}", display_path(path)),
-            None => format!("[Errno {code}] {detail}"),
-        };
-        raise_error(module, &message)
-    }
-
-    fn display_path(bytes: &[u8]) -> String {
-        match std::str::from_utf8(bytes) {
-            Ok(text) => format!("'{text}'"),
-            Err(_) => value::repr(value::bytes_new(bytes.to_vec())),
+        let class = error_class(module);
+        let errno_value = value::encode_int(i64::from(code))
+            .unwrap_or_else(|| value::bigint_new(num_bigint::BigInt::from(i64::from(code))));
+        let detail_value = value::str_alloc(detail);
+        let mut args = vec![errno_value, detail_value];
+        if let Some(file) = filename.filter(|file| *file != NONE) {
+            args.push(file);
         }
+        let instance = crate::builtins::call(class, args.len(), args.as_ptr());
+        if exc::pending() {
+            return instance;
+        }
+        exc::raise_value(instance)
     }
 
     fn gdbm_error_text(code: c_int) -> Option<String> {
@@ -877,7 +880,7 @@ mod imp {
         let pointer = unsafe { gdbm_open(path.as_ptr(), 0, iflags, mode, None) };
         if pointer.is_null() {
             if current_errno() != 0 {
-                return raise_errno_error(GDBM_MODULE, Some(path.as_bytes()));
+                return raise_errno_error(GDBM_MODULE, Some(args[0]));
             }
             return match gdbm_error_text(gdbm_errno()) {
                 Some(text) => raise_error(GDBM_MODULE, &text),
@@ -1292,7 +1295,7 @@ mod imp {
         // string but does not modify the name.
         let pointer = unsafe { dbm_open(path.as_ptr() as *mut c_char, iflags, mode) };
         if pointer.is_null() {
-            return raise_errno_error(DBM_MODULE, Some(path.as_bytes()));
+            return raise_errno_error(DBM_MODULE, Some(args[0]));
         }
         let writable = iflags & libc::O_RDWR != 0;
         instance_for(ndbm_class(), Backend::Ndbm(pointer), writable)

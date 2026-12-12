@@ -444,24 +444,33 @@ fn os_path_dirname(arg: i64) -> i64 {
 }
 
 fn os_path_predicate(function: &str, value: i64, accept: fn(&std::fs::Metadata) -> bool) -> i64 {
-    let Some(path) = os_path_arg(function, value) else {
+    let Some(path) = os_path_pathbuf(function, value) else {
         return NONE;
     };
-    match std::fs::metadata(path.as_ref()) {
+    match std::fs::metadata(path) {
         Ok(metadata) if accept(&metadata) => TRUE,
         Ok(_) => FALSE,
         Err(_) => FALSE,
     }
 }
 
+/// A path operand as an OS `PathBuf`, preserving raw `bytes` (never decoded).
+fn os_path_pathbuf(function: &str, arg: i64) -> Option<PathBuf> {
+    let operand = os_path_operand_compat(function, arg)?;
+    Some(match operand {
+        OsPathOperand::Text(path) => PathBuf::from(path.as_ref()),
+        OsPathOperand::Bytes(path) => PathBuf::from(os_string_from_bytes(&path)),
+    })
+}
+
 /// `os.path.getsize(filename)`: `os.stat(filename).st_size` as an integer.
 fn os_path_getsize(value: i64) -> i64 {
-    let Some(path) = os_path_arg("getsize", value) else {
+    let Some(path) = os_path_pathbuf("getsize", value) else {
         return NONE;
     };
-    match std::fs::metadata(path.as_ref()) {
+    match std::fs::metadata(&path) {
         Ok(metadata) => stat_int(i128::from(metadata.len())),
-        Err(error) => os_stat_error(error, path.as_ref()),
+        Err(error) => os_stat_error(error, &path.to_string_lossy()),
     }
 }
 
@@ -473,16 +482,16 @@ fn os_path_gettime(
     value: i64,
     field: fn(&std::fs::Metadata) -> std::io::Result<SystemTime>,
 ) -> i64 {
-    let Some(path) = os_path_arg(function, value) else {
+    let Some(path) = os_path_pathbuf(function, value) else {
         return NONE;
     };
-    let metadata = match std::fs::metadata(path.as_ref()) {
+    let metadata = match std::fs::metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) => return os_stat_error(error, path.as_ref()),
+        Err(error) => return os_stat_error(error, &path.to_string_lossy()),
     };
     let time = match field(&metadata) {
         Ok(time) => time,
-        Err(error) => return os_stat_error(error, path.as_ref()),
+        Err(error) => return os_stat_error(error, &path.to_string_lossy()),
     };
     let seconds = match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_secs_f64(),
@@ -514,20 +523,61 @@ fn os_path_isabs(value: i64) -> i64 {
 /// current directory. Also reached by `site.makepath`, which normalizes site
 /// paths through the `os.path` helpers.
 pub(crate) fn os_path_abspath(value: i64) -> i64 {
-    let Some(path) = os_path_arg("abspath", value) else {
+    let Some(operand) = os_path_operand_compat("abspath", value) else {
         return NONE;
     };
-    let path = std::path::Path::new(path.as_ref());
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) if path.as_os_str().is_empty() => cwd,
-            Ok(cwd) => cwd.join(path),
-            Err(error) => return os_syscall_error("abspath", error, None),
+    match operand {
+        OsPathOperand::Text(path) => {
+            let path = std::path::Path::new(path.as_ref());
+            let absolute = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                match std::env::current_dir() {
+                    Ok(cwd) if path.as_os_str().is_empty() => cwd,
+                    Ok(cwd) => cwd.join(path),
+                    Err(error) => return os_syscall_error("abspath", error, None),
+                }
+            };
+            value::str_alloc(normalize_path(&absolute).to_string_lossy().into_owned())
         }
-    };
-    value::str_alloc(normalize_path(&absolute).to_string_lossy().into_owned())
+        OsPathOperand::Bytes(path) => value::bytes_new(posix_abspath_bytes(&path)),
+    }
+}
+
+/// `posixpath.abspath` for a raw-path-bytes operand: join with the current
+/// directory when relative, then normalize lexically. The result keeps the
+/// operand's `bytes` flavour.
+fn posix_abspath_bytes(path: &[u8]) -> Vec<u8> {
+    let mut absolute = path.to_vec();
+    if path.first() != Some(&b'/') {
+        let Ok(cwd) = std::env::current_dir() else {
+            return posix_normpath_bytes(path);
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut joined = cwd.as_os_str().as_bytes().to_vec();
+            if !absolute.is_empty() {
+                if joined.last() != Some(&b'/') {
+                    joined.push(b'/');
+                }
+                joined.extend_from_slice(&absolute);
+            }
+            absolute = joined;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut joined = cwd.to_string_lossy().into_owned().into_bytes();
+            if !absolute.is_empty() {
+                if joined.last() != Some(&b'/') {
+                    joined.push(b'/');
+                }
+                joined.extend_from_slice(&absolute);
+            }
+            absolute = joined;
+        }
+    }
+    posix_normpath_bytes(&absolute)
 }
 
 fn os_path_split_pair(value: i64) -> i64 {
@@ -3196,30 +3246,61 @@ fn env_bytes_value(name: &[u8]) -> Option<Vec<u8>> {
 /// path that does not start with `~` is returned unchanged, like
 /// `posixpath.expanduser`.
 fn os_path_expanduser(arg: i64) -> i64 {
-    let Some(path) = os_path_arg("expanduser", arg) else {
+    let Some(operand) = os_path_operand_compat("expanduser", arg) else {
         return NONE;
     };
-    if !path.starts_with('~') {
-        return value::str_alloc(path.to_string());
+    match operand {
+        OsPathOperand::Text(path) => {
+            let separator = std::path::MAIN_SEPARATOR;
+            let (prefix, rest) = match path.find(separator) {
+                Some(index) => (&path[..index], &path[index..]),
+                None => (path.as_ref(), ""),
+            };
+            if !prefix.starts_with('~') {
+                return value::str_alloc(path.to_string());
+            }
+            let home = if prefix == "~" {
+                home_directory()
+            } else {
+                user_home_directory(&prefix[1..])
+            };
+            match home {
+                Some(home) => {
+                    let mut expanded = home;
+                    expanded.push_str(rest);
+                    value::str_alloc(expanded)
+                }
+                None => value::str_alloc(path.to_string()),
+            }
+        }
+        OsPathOperand::Bytes(path) => value::bytes_new(posix_expanduser_bytes(&path)),
     }
-    let path = path.as_ref();
-    let separator = std::path::MAIN_SEPARATOR;
-    let (prefix, rest) = match path.find(separator) {
+}
+
+/// `posixpath.expanduser` for a raw-path-bytes operand: expand a leading `~`
+/// or `~user` and return the result in the operand's `bytes` flavour.
+fn posix_expanduser_bytes(path: &[u8]) -> Vec<u8> {
+    if path.first() != Some(&b'~') {
+        return path.to_vec();
+    }
+    let (prefix, rest) = match path.iter().position(|byte| *byte == b'/') {
         Some(index) => (&path[..index], &path[index..]),
-        None => (path, ""),
+        None => (path, &path[path.len()..]),
     };
-    let home = if prefix == "~" {
+    let home = if prefix == b"~" {
         home_directory()
     } else {
-        user_home_directory(&prefix[1..])
+        std::str::from_utf8(&prefix[1..])
+            .ok()
+            .and_then(user_home_directory)
     };
     match home {
         Some(home) => {
-            let mut expanded = home;
-            expanded.push_str(rest);
-            value::str_alloc(expanded)
+            let mut expanded = home.into_bytes();
+            expanded.extend_from_slice(rest);
+            expanded
         }
-        None => value::str_alloc(path.to_string()),
+        None => path.to_vec(),
     }
 }
 
@@ -3293,10 +3374,10 @@ fn user_home_directory(user: &str) -> Option<String> {
 /// `os.path.islink(path)`: whether the final component is a symbolic link.
 /// Missing paths and inaccessible parents report `False`, never an exception.
 fn os_path_islink(arg: i64) -> i64 {
-    let Some(path) = os_path_arg("islink", arg) else {
+    let Some(path) = os_path_pathbuf("islink", arg) else {
         return NONE;
     };
-    match std::fs::symlink_metadata(path.as_ref()) {
+    match std::fs::symlink_metadata(&path) {
         Ok(metadata) => value::bool_value(metadata.file_type().is_symlink()),
         Err(_) => FALSE,
     }
@@ -5335,9 +5416,17 @@ fn popen_close(instance: i64) -> i64 {
 ///
 /// CPython's C implementation names the failing operand (`src`/`dst`) in the
 /// `TypeError` it raises for a non-path argument.
-fn os_rename_operand(function: &str, role: &str, argument: i64) -> Result<&'static str, i64> {
+fn os_rename_operand(
+    function: &str,
+    role: &str,
+    argument: i64,
+) -> Result<(std::ffi::OsString, String), i64> {
+    if let Some(bytes) = os_bytes_operand(argument) {
+        let display = String::from_utf8_lossy(&bytes).into_owned();
+        return Ok((os_string_from_bytes(&bytes), display));
+    }
     match value::as_path_like(argument) {
-        Some(path) => Ok(path),
+        Some(path) => Ok((std::ffi::OsString::from(path), path.to_string())),
         None => Err(exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -5356,17 +5445,17 @@ fn os_rename_operand(function: &str, role: &str, argument: i64) -> Result<&'stat
 /// `errno` is preserved on the raised `OSError` subclass, with `src` as the
 /// exception's `filename`, and the message keeps the name the caller used.
 fn os_rename_path(function: &str, args: &[i64]) -> i64 {
-    let from = match os_rename_operand(function, "src", args[0]) {
+    let (from, from_display) = match os_rename_operand(function, "src", args[0]) {
         Ok(path) => path,
         Err(raised) => return raised,
     };
-    let to = match os_rename_operand(function, "dst", args[1]) {
+    let (to, _) = match os_rename_operand(function, "dst", args[1]) {
         Ok(path) => path,
         Err(raised) => return raised,
     };
-    match std::fs::rename(from, to) {
+    match std::fs::rename(&from, &to) {
         Ok(()) => NONE,
-        Err(error) => os_error_from_io(function, error, Some(from)),
+        Err(error) => os_error_from_io(function, error, Some(&from_display)),
     }
 }
 

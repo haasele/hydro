@@ -633,6 +633,17 @@ fn resolve(host: &str, port: u16, family: i64) -> Result<Vec<SocketAddr>, io::Er
             format!("Name or service not known: {host}"),
         ));
     }
+    // A colon can only appear inside a numeric IPv6 address; anything else
+    // naming one is a malformed literal, not a DNS name. Fail without a
+    // resolver round trip, which is what CPython's `gethostbyname`/
+    // `gethostbyaddr` do (a nameless DNS query would otherwise block for
+    // seconds per call, as `test_socket`'s malformed-address cases show).
+    if host.contains(':') {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Name or service not known: {host}"),
+        ));
+    }
     heap::blocking_enter();
     let resolved = (host, port).to_socket_addrs();
     heap::blocking_leave();
@@ -1146,24 +1157,33 @@ fn setdefaulttimeout(args: &[i64]) -> i64 {
     let Some(&value_arg) = args.first() else {
         return exc::raise_with_message(TYPE_ERROR, "setdefaulttimeout() missing argument");
     };
-    if value_arg == NONE {
-        *DEFAULT_TIMEOUT
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
-        return previous;
-    }
-    let Some(seconds) = value::as_float(value_arg) else {
+    // CPython accepts any real number (an `int` is as valid as a `float`);
+    // only `None` clears the default.
+    let seconds = if value_arg == NONE {
+        None
+    } else if let Some(integer) = value::as_integer(value_arg) {
+        Some(integer as f64)
+    } else if let Some(float) = value::as_float(value_arg) {
+        Some(float)
+    } else {
         return exc::raise_with_message(
             TYPE_ERROR,
             "setdefaulttimeout() argument must be a float or None",
         );
     };
-    if seconds < 0.0 {
-        return exc::raise_with_message(VALUE_ERROR, "Timeout value out of range");
-    }
-    *DEFAULT_TIMEOUT
+    let mut default = DEFAULT_TIMEOUT
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(seconds);
+        .unwrap_or_else(|error| error.into_inner());
+    match seconds {
+        Some(seconds) => {
+            if seconds.is_nan() || seconds < 0.0 || !seconds.is_finite() || seconds >= u64::MAX as f64
+            {
+                return exc::raise_with_message(VALUE_ERROR, "Timeout value out of range");
+            }
+            *default = Some(seconds);
+        }
+        None => *default = None,
+    }
     previous
 }
 
