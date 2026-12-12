@@ -30,7 +30,7 @@ module math
   fn frexp min=1 max=1 ret=Tuple params=[] dynamic_keywords=false
   fn factorial min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn comb min=2 max=2 ret=Int params=[] dynamic_keywords=false
-  fn perm min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn perm min=1 max=2 ret=Int params=[] dynamic_keywords=false
   fn lcm min=0 max=18446744073709551615 ret=Int params=[] dynamic_keywords=false
   fn dist min=2 max=2 ret=Float params=[] dynamic_keywords=false
   fn sumprod min=2 max=2 ret=Float params=[] dynamic_keywords=false
@@ -189,7 +189,7 @@ module operator
   fn delitem min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn attrgetter min=1 max=18446744073709551615 ret=Function params=[] dynamic_keywords=false
   fn itemgetter min=1 max=18446744073709551615 ret=Function params=[] dynamic_keywords=false
-  fn methodcaller min=1 max=1 ret=Function params=[] dynamic_keywords=false
+  fn methodcaller min=1 max=18446744073709551615 ret=Function params=[] dynamic_keywords=false
   fn _compare_digest min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn length_hint min=1 max=2 ret=Int params=[] dynamic_keywords=false
   fn call min=1 max=18446744073709551615 ret=Any params=["obj"] dynamic_keywords=true
@@ -296,7 +296,7 @@ module _operator
   fn delitem min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn attrgetter min=1 max=18446744073709551615 ret=Function params=[] dynamic_keywords=false
   fn itemgetter min=1 max=18446744073709551615 ret=Function params=[] dynamic_keywords=false
-  fn methodcaller min=1 max=1 ret=Function params=[] dynamic_keywords=false
+  fn methodcaller min=1 max=18446744073709551615 ret=Function params=[] dynamic_keywords=false
   fn _compare_digest min=2 max=2 ret=Bool params=[] dynamic_keywords=false
   fn length_hint min=1 max=2 ret=Int params=[] dynamic_keywords=false
   fn call min=1 max=18446744073709551615 ret=Any params=["obj"] dynamic_keywords=true
@@ -1133,6 +1133,22 @@ module os
   const X_OK ty=Int
   const W_OK ty=Int
   const R_OK ty=Int
+  const EX_OK ty=Int
+  const EX_USAGE ty=Int
+  const EX_DATAERR ty=Int
+  const EX_NOINPUT ty=Int
+  const EX_NOUSER ty=Int
+  const EX_NOHOST ty=Int
+  const EX_UNAVAILABLE ty=Int
+  const EX_SOFTWARE ty=Int
+  const EX_OSERR ty=Int
+  const EX_OSFILE ty=Int
+  const EX_CANTCREAT ty=Int
+  const EX_IOERR ty=Int
+  const EX_TEMPFAIL ty=Int
+  const EX_PROTOCOL ty=Int
+  const EX_NOPERM ty=Int
+  const EX_CONFIG ty=Int
   const O_RDONLY ty=Int
   const O_WRONLY ty=Int
   const O_RDWR ty=Int
@@ -2103,6 +2119,10 @@ module socket
   fn inet_ntop min=2 max=2 ret=Str params=[] dynamic_keywords=false
   fn inet_aton min=1 max=1 ret=Bytes params=[] dynamic_keywords=false
   fn inet_ntoa min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn htons min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn htonl min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn ntohs min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn ntohl min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn getservbyname min=1 max=2 ret=Int params=["servicename", "protocolname"] dynamic_keywords=false
   fn getservbyport min=1 max=2 ret=Str params=["port", "protocolname"] dynamic_keywords=false
   fn gethostbyname_ex min=1 max=1 ret=Tuple params=[] dynamic_keywords=false
@@ -2228,6 +2248,10 @@ module _socket
   fn inet_ntop min=2 max=2 ret=Str params=[] dynamic_keywords=false
   fn inet_aton min=1 max=1 ret=Bytes params=[] dynamic_keywords=false
   fn inet_ntoa min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn htons min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn htonl min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn ntohs min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn ntohl min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn getservbyname min=1 max=2 ret=Int params=["servicename", "protocolname"] dynamic_keywords=false
   fn getservbyport min=1 max=2 ret=Str params=["port", "protocolname"] dynamic_keywords=false
   fn gethostbyname_ex min=1 max=1 ret=Tuple params=[] dynamic_keywords=false
@@ -2971,6 +2995,7 @@ module dataclasses
   fn field min=0 max=0 ret=Any params=[] dynamic_keywords=true
   fn replace min=1 max=1 ret=Any params=["obj"] dynamic_keywords=true
   fn asdict min=1 max=1 ret=Dict params=["obj"] dynamic_keywords=true
+  fn astuple min=1 max=1 ret=Tuple params=["obj"] dynamic_keywords=true
   fn is_dataclass min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn fields min=1 max=1 ret=Tuple params=[] dynamic_keywords=false
   fn make_dataclass min=2 max=17 ret=Any params=["cls_name", "fields", "bases", "namespace", "init", "repr", "eq", "order", "unsafe_hash", "frozen", "match_args", "kw_only", "slots", "weakref_slot", "module", "decorator"] dynamic_keywords=false
@@ -2998,6 +3023,7 @@ module datetime
   fn _datetime_isoformat min=1 max=2 ret=Str params=[] dynamic_keywords=false
   fn _datetime_date min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _datetime_time min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_timetz min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _datetime_timestamp min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn _datetime_astimezone min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_weekday min=1 max=1 ret=Int params=[] dynamic_keywords=false
@@ -4553,6 +4579,9 @@ module decimal
   const DecimalException ty=Any
   const InvalidOperation ty=Any
   const DivisionByZero ty=Any
+  const DivisionUndefined ty=Any
+  const DivisionImpossible ty=Any
+  const InvalidContext ty=Any
   const Overflow ty=Any
   const Underflow ty=Any
   const Inexact ty=Any
@@ -4621,6 +4650,9 @@ module _decimal
   const DecimalException ty=Any
   const InvalidOperation ty=Any
   const DivisionByZero ty=Any
+  const DivisionUndefined ty=Any
+  const DivisionImpossible ty=Any
+  const InvalidContext ty=Any
   const Overflow ty=Any
   const Underflow ty=Any
   const Inexact ty=Any
@@ -4951,6 +4983,7 @@ module _datetime
   fn _datetime_isoformat min=1 max=2 ret=Str params=[] dynamic_keywords=false
   fn _datetime_date min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _datetime_time min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_timetz min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _datetime_timestamp min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn _datetime_astimezone min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_weekday min=1 max=1 ret=Int params=[] dynamic_keywords=false
@@ -5467,6 +5500,22 @@ module posix
   const X_OK ty=Int
   const W_OK ty=Int
   const R_OK ty=Int
+  const EX_OK ty=Int
+  const EX_USAGE ty=Int
+  const EX_DATAERR ty=Int
+  const EX_NOINPUT ty=Int
+  const EX_NOUSER ty=Int
+  const EX_NOHOST ty=Int
+  const EX_UNAVAILABLE ty=Int
+  const EX_SOFTWARE ty=Int
+  const EX_OSERR ty=Int
+  const EX_OSFILE ty=Int
+  const EX_CANTCREAT ty=Int
+  const EX_IOERR ty=Int
+  const EX_TEMPFAIL ty=Int
+  const EX_PROTOCOL ty=Int
+  const EX_NOPERM ty=Int
+  const EX_CONFIG ty=Int
   const O_RDONLY ty=Int
   const O_WRONLY ty=Int
   const O_RDWR ty=Int

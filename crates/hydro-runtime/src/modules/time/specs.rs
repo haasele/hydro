@@ -30,6 +30,22 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         "_struct_time_eq",
         native_member("_struct_time_eq", 2, 2),
     ),
+    (
+        "_struct_time_lt",
+        native_member("_struct_time_lt", 2, 2),
+    ),
+    (
+        "_struct_time_le",
+        native_member("_struct_time_le", 2, 2),
+    ),
+    (
+        "_struct_time_gt",
+        native_member("_struct_time_gt", 2, 2),
+    ),
+    (
+        "_struct_time_ge",
+        native_member("_struct_time_ge", 2, 2),
+    ),
 ];
 
 pub(crate) fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {

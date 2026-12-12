@@ -66,6 +66,10 @@ fn time_struct_time_class() -> i64 {
         ("__iter__", "_struct_time_iter"),
         ("__repr__", "_struct_time_repr"),
         ("__eq__", "_struct_time_eq"),
+        ("__lt__", "_struct_time_lt"),
+        ("__le__", "_struct_time_le"),
+        ("__gt__", "_struct_time_gt"),
+        ("__ge__", "_struct_time_ge"),
     ];
     let mut methods = Vec::with_capacity(functions.len());
     let mut values = Vec::with_capacity(functions.len());
@@ -236,6 +240,21 @@ fn struct_time_eq(args: &[i64]) -> i64 {
         return value::NOT_IMPLEMENTED;
     }
     ops::binop(ops::OP_EQ, items, other)
+}
+
+fn struct_time_compare(args: &[i64], op: u32) -> i64 {
+    let Some(left) = args.first().copied().and_then(struct_time_fields) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let Some(right) = args.get(1).copied().and_then(struct_time_fields) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let left = value::tuple_new(left.to_vec());
+    let roots = heap::root_values(std::slice::from_ref(&left));
+    let right = value::tuple_new(right.to_vec());
+    let result = ops::binop(op, left, right);
+    heap::release_roots(roots);
+    result
 }
 
 /// Converts epoch `seconds` into a `libc::time_t`, mirroring CPython's
@@ -1719,6 +1738,10 @@ pub(crate) fn time_call(function: &str, args: &[i64]) -> i64 {
         "_struct_time_iter" => struct_time_iter(args),
         "_struct_time_repr" => struct_time_repr(args),
         "_struct_time_eq" => struct_time_eq(args),
+        "_struct_time_lt" => struct_time_compare(args, ops::OP_LT),
+        "_struct_time_le" => struct_time_compare(args, ops::OP_LE),
+        "_struct_time_gt" => struct_time_compare(args, ops::OP_GT),
+        "_struct_time_ge" => struct_time_compare(args, ops::OP_GE),
         "sleep" => match number(args[0]) {
             Ok(seconds) => {
                 if seconds.is_nan() || seconds < 0.0 {

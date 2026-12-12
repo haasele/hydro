@@ -1,0 +1,530 @@
+{
+  "entries": {
+    "3.14.9|abc|f87738bbc43ee0e8ace65e1610a8b988457ecd2db9ee17759b7c1c08c0cca475": {
+      "duration_ms": 14.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "9 area=9\nTrue True\nTypeError\n['area']\nTypeError\nTrue True\n7\nTypeError\nMeta False\nTrue\nABC\nabstractmethod\nTypeError\na b\n",
+      "timed_out": false
+    },
+    "3.14.9|argparse|dc9851c7dfd8adc04e570441d76b0a91d39f235a6df0e675d1c292c4789cda71": {
+      "duration_ms": 32.8,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "bob 3 True b ['x', 'y'] ['z']\nNamespace(name='bob', number=3, flag=True, choice='b', many=['x', 'y'], append=['z'])\nx ['--unknown', 'v']\nusage: prog [-n NUMBER] [--flag] [--choice {a,b}] [--many [MANY ...]]\n            [--append APPEND]\n            name\n\nusage: prog [-n NUMBER] [--flag] [--choice {a,b}] [--many [MANY ...]]\n            [--append APPEND]\n            name\n\npositional arguments:\n  name\n\noptions:\n  -n, --number NUMBER\n  --flag\n  --choice {a,b}\n  --many [MANY ...]\n  --append APPEND\n\n5\n2 'usage: prog [-n NUMBER] [--flag] [--choice {a,b}] [--many [MANY ...]]\\n            [--append APPEND]\\n            name\\nprog: error: the following arguments are required: name\\n'\n2 True\n2 True\nd\nset\ntwo\n2\n0\n42 False False\nNamespace(items=['a', 'b'], opt='c')\n['a']\nArgumentParser Namespace\nArgumentTypeError ArgumentError\n==SUPPRESS==\nNamespace(a=1, b=2) {'a': 1, 'b': 2} 1\n+ *\nparser ok\n",
+      "timed_out": false
+    },
+    "3.14.9|array|21fbec2df00215afe958e6d200bf3e85b606f7b43a6c24c4acc391f718c9e8c2": {
+      "duration_ms": 13.9,
+      "exit": 0,
+      "stderr": "/tmp/hydro-modules-vlj88ki0/program.py:33: DeprecationWarning: The 'u' type code is deprecated and will be removed in Python 3.16\n  u = array.array(\"u\", \"h\u00e9\")\n",
+      "stdout": "array('i', [1, 2, 3])\ni 4 3\n1 3 array('i', [2, 3])\n[1, 2, 3, 4, 5, 6]\n[0, 1, 2, 3, 4, 5, 6]\n6 [0, 1, 2, 3, 4, 5]\n[0, 1, 2, 4, 5]\n1 3\n[5, 4, 2, 1, 0]\n0500000004000000020000000100000000000000\nTrue\nTrue\n2 [1, 2, 3] 010002000300\n[256, 512, 768]\n[1.5, -2.0] 8\n[1.5]\n[-1, 0, 127] b\n['h', '\u00e9'] 2\n[]\n[0, 1, 2]\n[5, 4]\n[9, 7, 8, 1, 0]\n[7, 8, 1, 0]\nValueError\nOverflowError\nIndexError\nIndexError\n255\n[-1]\narray\n",
+      "timed_out": false
+    },
+    "3.14.9|base64|205b257d256d3c2b06671defe906438bf36b30de6d552483c464a2d16831a30e": {
+      "duration_ms": 26.9,
+      "exit": 1,
+      "stderr": "Traceback (most recent call last):\n  File \"/tmp/hydro-modules-9ys3mbbt/program.py\", line 52, in <module>\n    with base64.encode(io.BytesIO(b\"chunk\"), buf) as writer:\n         ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: 'NoneType' object does not support the context manager protocol (missed __exit__ method)\n",
+      "stdout": "b'aGVsbG8gd29ybGQ='\nb'hello world'\nb'AP8='\nb'-_8='\nb'\\xfb\\xff'\nb'MFRGG==='\nb'abc'\nb'616263'\nb'abc'\nb'VPaz'\nb'abc'\nb'@:E^'\nb'abc'\nb'YWJjCnh5eg==\\n'\nb'abc\\nxyz'\nb'aGVsbG8gd29ybGQ='\nb'hello world'\nb'hello'\nb'hello'\nError Incorrect padding\nError\nError\nroundtrip ok\n",
+      "timed_out": false
+    },
+    "3.14.9|base64|6a8c473376f5a2fe962a35b4407bc06f7c196dbe1ab71710a271c27f6de971bb": {
+      "duration_ms": 57.4,
+      "exit": 1,
+      "stderr": "Traceback (most recent call last):\n  File \"/tmp/hydro-modules-up7lg06i/program.py\", line 53, in <module>\n    writer.write(b\"!\")\n    ^^^^^^^^^^^^\nAttributeError: 'NoneType' object has no attribute 'write'\n",
+      "stdout": "b'aGVsbG8gd29ybGQ='\nb'hello world'\nb'AP8='\nb'-_8='\nb'\\xfb\\xff'\nb'MFRGG==='\nb'abc'\nb'616263'\nb'abc'\nb'VPaz'\nb'abc'\nb'@:E^'\nb'abc'\nb'YWJjCnh5eg==\\n'\nb'abc\\nxyz'\nb'aGVsbG8gd29ybGQ='\nb'hello world'\nb'hello'\nb'hello'\nError Incorrect padding\nError\nError\nroundtrip ok\n",
+      "timed_out": false
+    },
+    "3.14.9|bisect|276ed4eeebbf04eb5503f94417d9107fd128310510389c784f442a2976dfb715": {
+      "duration_ms": 10.1,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "1\n3\n3\n0 5\n2 2\n[1, 4, 5, 7]\n[1, 4, 4, 5, 7]\n[1, 4, 4, 4, 5, 7]\n[1, 2, 3]\n0\n1\n1\nTypeError\nTypeError\n1\n",
+      "timed_out": false
+    },
+    "3.14.9|calendar|8e5448734180b15f107e5595f3a3f2d06cc90e6175b72e123d877e96d8d6c1a3": {
+      "duration_ms": 42.5,
+      "exit": 1,
+      "stderr": "Traceback (most recent call last):\n  File \"/tmp/hydro-modules-3u7y_w3r/program.py\", line 29, in <module>\n    print(calendar.TextCalendar().formatmonthname(2020, 1) if hasattr(calendar.TextCalendar(), \"formatmonthname\") else \"no fmt\")\n          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^\nTypeError: TextCalendar.formatmonthname() missing 1 required positional argument: 'width'\n",
+      "stdout": "True False False\n1 1\n(calendar.SATURDAY, 29)\n(calendar.MONDAY, 28)\n2\nJanuary Monday Sunday\nJan Mon\n[[0, 0, 0, 0, 0, 1, 2], [3, 4, 5, 6, 7, 8, 9], [10, 11, 12, 13, 14, 15, 16], [17, 18, 19, 20, 21, 22, 23], [24, 25, 26, 27, 28, 29, 0]]\n1577934245\n0 6\n0\n6\n0\n   February 2020\nMo Tu We Th Fr Sa Su\n                1  2\n 3  4  5  6  7  8  9\n10 11 12 13 14 15 16\n17 18 19 20 21 22 23\n24 25 26 27 28 29\n\nMon Tue Wed Thu Fri Sat Sun\nTrue False\n1\n4\nFriday\nDecember\nno monthlen\n1 12\nJanuary December\nmon\n",
+      "timed_out": false
+    },
+    "3.14.9|calendar|9014f07e531d32ba6790deb02f918afba80250214c418f43b7adb0d2e1a566f2": {
+      "duration_ms": 26.6,
+      "exit": 1,
+      "stderr": "/tmp/hydro-modules-h_9g9gcr/program.py:27: DeprecationWarning: The 'January' attribute is deprecated, use 'JANUARY' instead\n  print(calendar.January, calendar.December)\nTraceback (most recent call last):\n  File \"/tmp/hydro-modules-h_9g9gcr/program.py\", line 27, in <module>\n    print(calendar.January, calendar.December)\n                            ^^^^^^^^^^^^^^^^^\n  File \"/home/lh/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/lib/python3.14/calendar.py\", line 56, in __getattr__\n    raise AttributeError(f\"module '{__name__}' has no attribute '{name}'\")\nAttributeError: module 'calendar' has no attribute 'December'\n",
+      "stdout": "True False False\n1 1\n(calendar.SATURDAY, 29)\n(calendar.MONDAY, 28)\n2\nJanuary Monday Sunday\nJan Mon\n[[0, 0, 0, 0, 0, 1, 2], [3, 4, 5, 6, 7, 8, 9], [10, 11, 12, 13, 14, 15, 16], [17, 18, 19, 20, 21, 22, 23], [24, 25, 26, 27, 28, 29, 0]]\n1577934245\n0 6\n0\n6\n0\n   February 2020\nMo Tu We Th Fr Sa Su\n                1  2\n 3  4  5  6  7  8  9\n10 11 12 13 14 15 16\n17 18 19 20 21 22 23\n24 25 26 27 28 29\n\nMon Tue Wed Thu Fri Sat Sun\nTrue False\n1\n4\nFriday\nDecember\nno monthlen\n1 12\n",
+      "timed_out": false
+    },
+    "3.14.9|codecs|547efbdc8e605952d1e70f43f952aed4f28ed0da54d59c9ee5324b2dd888db74": {
+      "duration_ms": 14.1,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "b'h\\xc3\\xa9'\nh\u00e9\nutf-8\nascii\nefbbbf\nfffe feff\n(b'a', 1)\n('a', 1)\nb'abc'\nb'YWJj\\n'\nb'616263'\nb'abc'\nnop\nabc\nb'abc'\nabc\nstrict_errors\nignore_errors\n(b'\\\\xe9', 1)\nb'a'\na\nb'a'\na\nb'a-'\na\nab\ngenerator\nb'ab'\n['a', 'b']\nUnicodeDecodeError\nLookupError\nError\nbytes\n",
+      "timed_out": false
+    },
+    "3.14.9|collections|27edfcfe57337d7a17b11b20fca7b88b2085baae78ad899343f608d42aa2cfaf": {
+      "duration_ms": 14.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Counter({'a': 5, 'b': 2, 'r': 2, 'c': 1, 'd': 1})\n[('a', 2), ('b', 1)]\n[('a', 3)]\nCounter({'a': 3, 'b': 2, 'c': 1})\nCounter({'a': 2, 'b': 2, 'c': 1})\n5\n0 2\n['a', 'a', 'b', 'b', 'c']\nCounter({'a': 3, 'b': 3})\nCounter({'a': 1})\nCounter({'b': 1})\nCounter({'a': 1, 'b': 1, 'c': 1})\nTrue\n[('a', 2), ('b', 1)]\n{'x': [1, 2]} <class 'list'>\n0 {'missing': 0}\nOrderedDict({'b': 2, 'a': 1, 'c': 3})\n['b', 'a', 'c'] [('b', 2), ('a', 1), ('c', 3)] ['c', 'a', 'b']\n['a', 'c', 'b']\n['b', 'a', 'c']\n('c', 3)\n('b', 2)\nOrderedDict({'a': 1, 'z': 9})\ndeque([2, 3, 4, 5], maxlen=4)\ndeque([0, 2, 3, 4], maxlen=4)\n0 4 [2, 3]\ndeque([6, 2, 3, 7], maxlen=4)\ndeque([7, 6, 2, 3], maxlen=4)\ndeque([6, 2, 3, 7], maxlen=4)\n1 -1\ndeque([2, 3, 7], maxlen=4)\ndeque([], maxlen=4) 4\ndeque([3, 2, 1])\ndeque([], maxlen=2)\nPoint(x=1, y=2) 1 2 1 ('x', 'y')\nPoint(x=9, y=2)\n{'x': 1, 'y': 2}\nPoint(x=3, y=4)\nPoint(x=5, y=6)\n(1, 2) [1, 2]\nD(a=1, b=0) D(a=1, b=2)\n1 2 2 ['b', 'a']\n{'b': 2, 'a': 1}\n{'b': 2, 'a': 1, 'c': 3}\n[{'a': 1}, {'b': 2, 'a': 9}]\n{'b': 2, 'a': 1, 'd': 4}\n{'b': 2, 'a': 9}\nTrue\nTypeError\nValueError\nTypeError\n",
+      "timed_out": false
+    },
+    "3.14.9|configparser|cf033650785a5257a629aaee15e354562bb04a31c3fac8f95abb50432bee6ddd": {
+      "duration_ms": 17.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "['sec', 'other']\n{'x': '1'}\n2 1\n2 2 2.0\nTrue\nTrue False\nTrue False\n['y', 'z', 'flag', 'x']\n['y', 'z', 'flag', 'x']\n[('x', '1'), ('y', '2'), ('z', '1'), ('flag', 'yes')]\n{'value': 'hello', 'x': '1'}\n'[DEFAULT]\\nx = 1\\n\\n[sec]\\ny = 2\\nz = %(x)s\\nflag = yes\\n\\n[other]\\nvalue = hello\\n\\n'\n['sec', 'other', 'new']\nb\nFalse\n['sec', 'other']\nv ['d']\nTrue\nDEFAULT\n%(x)s\n%(x)s\n1 1.0\n1\nfb\nNoOptionError\nNoSectionError\nKeyError\nValueError\n2\nConfigParser RawConfigParser\nDEFAULT\n10\n",
+      "timed_out": false
+    },
+    "3.14.9|contextlib|33973d643b82dd30f936a0f4eee9716092002fc80dde1b12db37c4c5f760f49c": {
+      "duration_ms": 12.8,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "enter a\nbody A\nexit a\nno error\n'captured\\n'\n'err\\n'\nTrue False\nTrue\n['pushed', 'second', 'first']\nx\nNone\nsuppress\nenter f\nexit f\nRuntimeError boom\nNone\nyes\nAbstractContextManager\nTrue\nraised not suppressed\n",
+      "timed_out": false
+    },
+    "3.14.9|copy|453a16f85bb9d63f70f7095b9edb1da8d3c34b63e35ba5d73acade9f1874ed73": {
+      "duration_ms": 13.3,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "False True\n[1, [2, [3]]]\nTrue False True False\nTrue False\n4 6\nFalse\nTrue False\n1 x (1, 2) None\nTrue\nTrue\n1 2\nTrue\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|csv|4825ed4a1f088423e5a17220863906208643eb36e676267ac77622f945d88a82": {
+      "duration_ms": 18.1,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "'a,\"b,c\",1,,2.5\\r\\nx,y\\r\\n1,2\\r\\n'\n['a,\"b,c\",1,,2.5', 'x,y', '1,2']\n[['a', 'b,c', '1'], ['x', 'y']]\n[['a', 'b', 'c']]\n[['a b']]\n[[' a ', ' b ']]\n'\"a\",\"1\"\\r\\n'\n'\"a\",1,2.5\\r\\n'\n'a\\\\,b,c\\r\\n'\n'a,b|'\n'\\r\\n'\n[{'a': '1', 'b': '2'}, {'a': '3', 'b': '4'}]\n[{'x': 'a', 'y': 'b'}, {'x': '1', 'y': '2'}, {'x': '3', 'y': '4'}]\n[{'a': '1', 'b': '?'}]\n[{'a': '1', 'extra': ['2']}]\n'x,y\\r\\n1,2\\r\\n3,4\\r\\n'\n'1\\r\\n'\n'1,\\r\\n'\nValueError\n0 1 2 3\n, \" \n\n\t\n,\nTrue\nFalse\nTrue\n[['a', 'b']]\n[['a', 'b']]\n['excel', 'excel-tab', 'unix', 'pipe']\n",
+      "timed_out": false
+    },
+    "3.14.9|dataclasses|ddaff3957f37f627235b48d340de5e971eea7f6d3a1fc2abd259b7123dd9be16": {
+      "duration_ms": 22.9,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Point(x=1, y=2) 1 2 True False\nPoint(x=1, y=0)\nTrue [Ranked(score=1, name=''), Ranked(score=2, name='')]\nBag(items=[1], name='bag') Bag(items=[], name='bag') True\nFrozen(a=3) True\nFrozenInstanceError\nWithInit(x=1, total=3)\nChild(x=1, y=2, z=3) True\n{'x': 1, 'y': 2}\n(1, 2)\nPoint(x=1, y=9)\n['x', 'y']\n<class 'int'>\nDynamic(a=1, b='x') Dynamic(a=1, b='y')\nKw(a=1, b=2)\nTrue True\n0\nFalse\nTypeError\nSlotted(a=5) False\nTrue\nFrozenInstanceError\n",
+      "timed_out": false
+    },
+    "3.14.9|datetime|13cdeec13fa5a9b9a149ba0e33f6f81bdc2acce261f4de4e6c2a4ab343f803b8": {
+      "duration_ms": 21.2,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "2020-01-02 03:04:05.000006\ndatetime.datetime(2020, 1, 2, 3, 4, 5, 6)\n2020-01-02T03:04:05.000006\n2020 1 2 3 4 5 6\n3 4 datetime.IsoCalendarDate(year=2020, week=1, weekday=4)\nnaive timestamp skipped\n2020-01-02 03:04:05.000006 03:04:05.000006\n2020-01-03 03:04:35.000006\n2020-01-01 03:04:05.000006\n1 day, 3:04:05.000006\n2021-01-02T03:04:05.000006+00:00\n2 days, 0:00:03.000004\n2 3 4\n172803.000004\n2 days, 1:00:03.000004\n-3 days, 23:59:56.999996 2 days, 0:00:03.000004\n4 days, 0:00:06.000008 1 day, 0:00:01.500002\n0:00:00\nTrue\n2020-01-02 03:04:05 Thu Jan\n2020-01-02 03:04:05\n2020-01-02\n2020-01-02 03:04:05\n2020-01-02 00:00:00\n2020-01-02 03:04:05+02:00\n002 00 00 4\n2020/01/02\n2020-02-29\n2020-02-29\n737484\n2019-12-31\n01:02:03.000004\n01:02:03.000004\ndatetime.time(1, 2)\nTrue\nUTC+02:00 datetime.timezone(datetime.timedelta(seconds=7200)) 2:00:00 UTC+02:00\n2020-01-02T03:04:05.000006+02:00\n2020-01-02T04:04:05.000006+01:00\n2020-01-02T03:04:05.000006+00:00\n0.0\n1970-01-01T00:00:00+00:00\n0001-01-01T00:00:00 9999-12-31T23:59:59.999999\n0001-01-01 9999-12-31\n999999999 days, 23:59:59.999999 -999999999 days, 0:00:00\nskip ctime\ndatetime date\n2020-01-02 03:04:05\nNone None None\n0:00:00\n0:00:00 UTC\n0:01:30\n-1 day, 0:00:01\n1 day, 0:00:00\n2020-01-02\nValueError month must be in 1..12, not 13\nValueError day 32 must be in range 1..31 for month 1 in year 2020\nValueError day 30 must be in range 1..29 for month 2 in year 2020\nValueError\nValueError\nTypeError\nTypeError\n2020-01-02 03:04:05.000006 2020-01-02 03:04:05\n2020-01-02 datetime.date(2020, 1, 2)\n03:04:00 datetime.time(3, 4)\n",
+      "timed_out": false
+    },
+    "3.14.9|decimal|aea656b048cb8bbabf6cc3071d799a76687e9acbc6c281a33fe768d917787957": {
+      "duration_ms": 16.7,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "1.5\nDecimal('1.50')\n3\n1.23\nInfinity -Infinity NaN\n3.75\n-0.75\n3.0\n0.75\n3\n1\n1024\n1.5 1.5\n4\n3\n3.14\n3.14\n2E+2\n1E+2\n1.23\n0\n1E+3\nDecimalTuple(sign=0, digits=(1, 2, 5), exponent=-2)\n(5, 4)\n2\n0.6931471805599453094172321215\n0.3010299956639811952137388947\nTrue\nTrue\nFalse\nTrue True\nTrue\n0 -1\n1.5\n1.0E+3\n-1\n2.5 1.5\n6.0\n1.5 2\n1E+3\n0.000001\n0.3333\n3\n0.3333333333333333333333333333\n28\nDivisionByZero\nInvalidOperation\nInvalidOperation\nTypeError\n1\nFalse\n1.500000000000000000000000001 1.499999999999999999999999999\n",
+      "timed_out": false
+    },
+    "3.14.9|difflib|833b5b33cf7fc7c8ab5ec4cb5329afeab4a7eb99c2aa1f288c680263a37273f2": {
+      "duration_ms": 13.1,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "0.75\n[('delete', 0, 1, 0, 0), ('equal', 1, 4, 0, 3), ('insert', 4, 4, 3, 4)]\n[Match(a=1, b=0, size=3), Match(a=4, b=4, size=0)]\n0.75\n1.0\n['--- old', '+++ new', '@@ -1,3 +1,3 @@', ' a', '-b', '+x', ' c']\n['--- ', '+++ ', '@@ -1 +1 @@', '-a', '+b']\n['  a', '- b', '+ c']\n['  a']\n<generator object Differ.compare at 0x7f36e057ccc0>\n['apply', 'apple']\n[]\n[]\n1.0\n1.0\n0.0\n[Match(a=0, b=0, size=10), Match(a=10, b=10, size=0)]\n0.6666666666666666\n0.6666666666666666\n['- a\\n', '+ b\\n']\n['+ x']\nMatch(a=0, b=0, size=2)\n<generator object SequenceMatcher.get_grouped_opcodes at 0x7f36e0cad380>\n['--- ', '+++ ', '@@ -1,3 +1,3 @@', ' 1', '-2', '+x', ' 3']\n['*** ', '--- ', '***************', '*** 1,2 ****', '  a', '! b', '--- 1,2 ----', '  a', '! c']\nSequenceMatcher\nTrue\nTrue\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|difflib|c85f92b03722eb0a008edd8a7cb223ad6199cf63238c37834567e1ac0a20685a": {
+      "duration_ms": 25.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "0.75\n[('delete', 0, 1, 0, 0), ('equal', 1, 4, 0, 3), ('insert', 4, 4, 3, 4)]\n[Match(a=1, b=0, size=3), Match(a=4, b=4, size=0)]\n0.75\n1.0\n['--- old', '+++ new', '@@ -1,3 +1,3 @@', ' a', '-b', '+x', ' c']\n['--- ', '+++ ', '@@ -1 +1 @@', '-a', '+b']\n['  a', '- b', '+ c']\n['  a']\n['- a', '+ c', '  b']\n['apply', 'apple']\n[]\n[]\n1.0\n1.0\n0.0\n[Match(a=0, b=0, size=10), Match(a=10, b=10, size=0)]\n0.6666666666666666\n0.6666666666666666\n['- a\\n', '+ b\\n']\n['+ x']\nMatch(a=0, b=0, size=2)\n<generator object SequenceMatcher.get_grouped_opcodes at 0x7f01cdcb1380>\n['--- ', '+++ ', '@@ -1,3 +1,3 @@', ' 1', '-2', '+x', ' 3']\n['*** ', '--- ', '***************', '*** 1,2 ****', '  a', '! b', '--- 1,2 ----', '  a', '! c']\nSequenceMatcher\nTrue\nTrue\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|email|ec805eb2811340ec8dd598d9b4220aaca7a1c56d7c9dec8156b08f7251387e90": {
+      "duration_ms": 24.9,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "Hi a@example.com b@example.com\nhello\ntext/plain\nFalse\nutf-8\n6\n['Subject', 'From', 'To', 'Content-Type', 'Content-Transfer-Encoding', 'MIME-Version']\nSubject: Hi\nFrom: a@example.com\nTo: b@example.com\nContent-Type: text/plain; charset=\"utf-8\"\nContent-Transfer-Encoding: 7bit\nMIME-Version: 1.0\n\nhello\n\n[('Subject', 'Hi'), ('From', 'a@example.com'), ('To', 'b@example.com'), ('Content-Type', 'text/plain; charset=\"utf-8\"'), ('Content-Transfer-Encoding', '7bit'), ('MIME-Version', '1.0')]\nHi hello\ntext/plain False\nhello\n\nTrue\nTrue\nhello\nhello world\n('A', 'a@b.com')\n('', 'a@b.com')\n('', 'not')\nA <a@b.com>\na@b.com\n1 d\n['1']\nNone body\nMessage\ntext/plain dGV4dA==\n\nHi hello\nEmailMessage Header\n",
+      "timed_out": false
+    },
+    "3.14.9|enum|576b01e4fd662688195582b0fce1c5bbae52b841eb56d71ff44178f7bcc32223": {
+      "duration_ms": 11.9,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "[<Color.RED: 1>, <Color.GREEN: 2>, <Color.BLUE: 3>]\n3\nColor.RED <Color.RED: 1> RED 1\nColor.RED Color.GREEN\nTrue\nFalse True\nTrue\nTrue\n{'RED': <Color.RED: 1>, 'GREEN': <Color.GREEN: 2>, 'BLUE': <Color.BLUE: 3>}\nColor\n[<Alias.A: 1>, <Alias.C: 2>] True Alias.A\nA A\n['A', 'B', 'C']\n[1, 2, 3]\n2 True 2\nTrue\nPerm.R|W 3\nTrue\nPerm.R|W [<Perm.R: 1>, <Perm.W: 2>, <Perm.X: 4>]\nTrue\n3 3 3\na a a A\nValueError\nKeyError\nAttributeError\n1 X\nTrue\nColor.RED\n{}\nunique\n[<Unique.A: 1>, <Unique.B: 2>]\ndup ValueError\n",
+      "timed_out": false
+    },
+    "3.14.9|fnmatch|922f78e5b5fbb2a1fb7f876ecd5d1d34cdb1ba0a93bbf0de966708cb5fc1c6e4": {
+      "duration_ms": 16.5,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "True\nFalse\nFalse\nFalse\n['a.py', 'c.py']\n['b.txt']\n(?s:.*\\.txt)\\z\n(?s:a.c)\\z\n(?s:[abc])\\z\n(?s:[^abc])\\z\n(?s:[a-z])\\z\nTrue\nFalse\nTrue\nFalse\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\n(?s:.*)\\z\n(?s:.)\\z\n(?s:\\[!\\])\\z\nTrue\n[]\n",
+      "timed_out": false
+    },
+    "3.14.9|fractions|6f7f73af13d2c867ef5ff990ae2bee9179a62fd036a2efe87561b8855dc02f08": {
+      "duration_ms": 16.4,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "1/2\n1/2\n3/4\n3/2\n3/2\n2\n5/6\n1/6\n1/3\n2/3\n1/4\n3\n0\n-1/2\n1/2\nTrue\nTrue\n1 2\n1/2\n1/10\n0.25\n2\n2 4\n2 3\n2\nTrue\n(1, 2)\n(<class 'fractions.Fraction'>, (1, 2))\n1/2 Fraction(1, 2)\n3/2\n3/2\nTrue\n1/2\n1/10\nZeroDivisionError Fraction(1, 0)\nValueError\nTypeError\nTrue\n[Fraction(1, 2), Fraction(2, 3), Fraction(3, 4)]\n3/4\n-1/3\n",
+      "timed_out": false
+    },
+    "3.14.9|functools|04123747b87075b31471e9066a695dba2fc4d5895e093aa61b6a7fd58c8f0919": {
+      "duration_ms": 15.3,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "10\n16\n5\nTypeError reduce() of empty iterable with no initial value\n8 9\n3 (5,) {}\n32\n12\n7\n9 9 16 [3, 4]\nCacheInfo(hits=1, misses=2, maxsize=None, currsize=2)\nCacheInfo(hits=0, misses=0, maxsize=None, currsize=0)\nCacheInfo(hits=0, misses=4, maxsize=2, currsize=2)\n8 8 CacheInfo(hits=1, misses=1, maxsize=None, currsize=1)\nnamed documentation 5\n10 10 1\nTrue\n[3, 2, 1]\nint str object\nTrue True\ntotal_ordering\nTrue True False False\nabc\n5\nTypeError\n",
+      "timed_out": false
+    },
+    "3.14.9|glob|24333d5a018387e4ad3e3ad3cc85c79382b5091ac4b78733372836b9c3396aa4": {
+      "duration_ms": 17.5,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "True True True False\na[*]b[?]c[[]d]\nplain\n['a.txt', 'c.txt']\n['a.txt', 'b.py', 'c.txt', 'd.dat', 'sub']\n['a.txt', 'c.txt']\n['a.txt', 'b.py']\n['b.py', 'c.txt', 'd.dat']\n['e.txt']\n[]\n['a.txt', 'c.txt', 'e.txt']\n['', 'a.txt', 'b.py', 'c.txt', 'd.dat', 'e.txt', 'sub']\n['a.txt', 'c.txt']\nTrue\n['a.txt']\n[]\n[]\n['/']\nTrue\n[]\nglob iglob\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|gzip|3339ee3afca581d9a6f2fa6c85905260660086a24a2f422480224949898ff87e": {
+      "duration_ms": 16.6,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "True\n0\nTrue\nb'\\x1f\\x8b'\nb''\nb'x'\nFalse\nTrue 0\nb'abcdef'\nb'abcdef'\nb''\nb'hello world'\n229\nb''\nTrue\nBadGzipFile\nBadGzipFile\nEOFError\nTrue\nTrue\nTrue\nb'hello'\n",
+      "timed_out": false
+    },
+    "3.14.9|hashlib|a67ec77cfffeb46c9a5f81cdd3857c683e31f6cc3d2dde9b0f567d4368a8f285": {
+      "duration_ms": 14.8,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "md5 900150983cd24fb0d6963f7d28e17f72 16 16 64\nsha1 a9993e364706816aba3e25717850c26c9cd0d89d 20 20 64\nsha224 23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7 28 28 64\nsha256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad 32 32 64\nsha384 cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7 48 48 128\nsha512 ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f 64 64 128\nblake2b ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923 64 64 128\nblake2s 508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982 32 32 64\n['blake2b', 'blake2s', 'md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha3_224', 'sha3_256', 'sha3_384', 'sha3_512', 'sha512', 'shake_128', 'shake_256']\nextra\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nTrue\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nsha256\n32\n64\n120fb6cffcf8b32c43e7225256c4f837\n4b36bab1a133af2c\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nValueError unsupported hash type definitely-not-a-hash\nTypeError\nUnsupportedDigestmodError\nd41d8cd98f00b204e9800998ecf8427e\nBA7816BF\n5881092dd818bf5c\n48336660\ncf4ab791c62b8d2b2109c90275287816\n5c6a9a4ae911c02fb7e71a991eb9aea371ae993d4842d206e6020d46f5e41358c6d5c277c110ef86c959ed63e6ecaaaceaaff38019a43264ae06acf73b9550b1\n",
+      "timed_out": false
+    },
+    "3.14.9|hashlib|cc23c40dc615f41b60fc474edce3486dc0bf0e29eef85a50a1ac65e6d9656573": {
+      "duration_ms": 19.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "md5 900150983cd24fb0d6963f7d28e17f72 16 16 64\nsha1 a9993e364706816aba3e25717850c26c9cd0d89d 20 20 64\nsha224 23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7 28 28 64\nsha256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad 32 32 64\nsha384 cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7 48 48 128\nsha512 ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f 64 64 128\nblake2b ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923 64 64 128\nblake2s 508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982 32 32 64\nTrue\nTrue\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nTrue\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nsha256\n32\n64\n120fb6cffcf8b32c43e7225256c4f837\n4b36bab1a133af2c\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nValueError unsupported hash type definitely-not-a-hash\nTypeError\nUnsupportedDigestmodError\nd41d8cd98f00b204e9800998ecf8427e\nBA7816BF\n5881092dd818bf5c\n48336660\ncf4ab791c62b8d2b2109c90275287816\n5c6a9a4ae911c02fb7e71a991eb9aea371ae993d4842d206e6020d46f5e41358c6d5c277c110ef86c959ed63e6ecaaaceaaff38019a43264ae06acf73b9550b1\n",
+      "timed_out": false
+    },
+    "3.14.9|heapq|19743eedd30dedb72c70ab1eb06a6d510a04dfa692eb20ce69d702e4c608e557": {
+      "duration_ms": 10.6,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "[1, 2, 3, 5]\n1\n[0, 2, 3, 5]\n0\n2\n[3, 5, 4, 9]\n[9, 5]\n[1, 3]\n['bbb', 'cc']\n[3, 2]\n[1, 2, 3, 4]\n[2, 4, 1, 3]\n[(1, 'a'), (1, 'b')]\n[1, 2]\nTrue\n[1, 2, 3]\n[] []\n[]\n[]\nIndexError\nIndexError\n[(0, 'c'), (1, 'a')]\n",
+      "timed_out": false
+    },
+    "3.14.9|html|06b550b61345c06bce6137c0ab1fcd27cc75a550de346e73c5e557d482ffb1c9": {
+      "duration_ms": 12.8,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt;\n&lt;a href=&quot;x&quot;&gt;&amp;&#x27;\n&lt;a&gt;\n<>&\"'\nABC\n\u00a0\n\u00acarealentity;\n&amp;\nplain\n\n\n\u00e9\n38\n60\n34\n\u00a9\nTrue\n&\n&\n\u00ac\namp\n&\n&lt;&gt;&amp;&quot;&#x27;\n'\n\ufffd\n\u0000\na\tb\nc\n",
+      "timed_out": false
+    },
+    "3.14.9|http|427a69e8661a70a3e624a65b30bacf2ce050781deb81c8b45e0a3c2c13d7f07e": {
+      "duration_ms": 22.7,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "200 200 OK\n404 Not Found\nNOT_FOUND Not Found\nTrue\nHTTPStatus\n201\nOK\nOK Not Found\n200 404\nHTTPConnection HTTPSConnection\nHTTPException BadStatusLine\nHTTPResponse\n100 101\nno server\nSet-Cookie: a=1\nSet-Cookie: b=two\nX:  a=1\nX:  b=two\n1 two\n2\n1 ['a', 'b']\nMorsel\nCookieError\nCookieError\nIntEnum\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|inspect|1af9bfdc5594264455efa593905732c8d7b58f3382b5e197cfbb5a69f06f848a": {
+      "duration_ms": 21.2,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "(a, b=1, *args, c, **kwargs)\n(x, y=2)\nskip builtin\n['a', 'b']\na <class 'int'> POSITIONAL_OR_KEYWORD\nx <class 'bool'>\n<BoundArguments (a=1)> {'a': 1}\n{}\n{'a': 1, 'b': 'y'}\n(5, 3) {} 2\n['a', 'b']\nargs\nkwargs\n['c']\nTrue True True\nFalse True\nFalse False\nTrue True\n['method']\nTrue\nNone\nFalse False\nTrue True\nTrue\nTrue\nThing\n1\nskip\nTypeError\nTypeError\nTypeError\nPOSITIONAL_OR_KEYWORD\nKEYWORD_ONLY\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|io|7fa27875c43c12bba99ac33410963bc706ca929e01e2045ad7d40b14810fd4ef": {
+      "duration_ms": 14.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "5 5 hello\n6 hello world\nhello 5\n world\n['hello world']\n['hello world']\na\n 'b\\n' \nTrue\n 'line'\n2 ne\n'line'\n3 3 b'abc'\nb'ab' b'c'\nb'abc'\nTrue True True\nb'abc'\n[b'abc']\n616263\nabc\ndef\nabc\n\nutf-8\nb'h\\xc3\\xa9'\n(0, 1, 2)\nTrue\nUnsupportedOperation\nFalse\nValueError\nNone\nTrue\n['a\\r\\n', 'b\\n'] None\na\n 'b\\n'\nFalse\nTextIOBase BufferedIOBase RawIOBase\nTrue\nTrue\nTrue\nb'a'\n3\n",
+      "timed_out": false
+    },
+    "3.14.9|itertools|c99f1c2e654f0ea8fe9695a623eb82ae3e967f4d0111a370ce1eac5a64969e24": {
+      "duration_ms": 12.8,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "[1, 2, 3, 'a', 'b']\n[1, 2, 3]\n[('a', 'b'), ('a', 'c'), ('b', 'c')]\n[('a', 'a'), ('a', 'b'), ('b', 'b')]\n[('a', 'b'), ('a', 'c'), ('b', 'a'), ('b', 'c'), ('c', 'a'), ('c', 'b')]\n[('a', 'b', 'c'), ('a', 'c', 'b'), ('b', 'a', 'c'), ('b', 'c', 'a'), ('c', 'a', 'b'), ('c', 'b', 'a')]\n[('a', 'a'), ('a', 'b'), ('b', 'a'), ('b', 'b')]\n[(1, 'x'), (1, 'y'), (2, 'x'), (2, 'y')]\n[('a', ['a', 'a']), ('b', ['b', 'b', 'b']), ('c', ['c'])]\n[(1, [1]), (0, [2]), (1, [3]), (0, [4])]\n[1, 3, 6, 10]\n[10, 11, 13, 16, 20]\n[1, 2, 6, 24]\n[5, 6, 7]\n[7, 9, 11]\n['a', 'b', 'a', 'b', 'a']\n[1, 2]\n[3, 1]\n[('a', '1'), ('b', '2')]\n[8, 9]\n[1, 2, 3] [1, 2, 3]\n['x', 'x', 'x']\n['a', 'c', 'e']\n[0, '']\n[('a', 'b'), ('b', 'c')]\n[('a', 'b'), ('c', 'd'), ('e',)]\n[('a', 'b'), ('c', 'd'), ('e',)]\nValueError batched(): incomplete batch\n1\n1\n[]\nStopIteration\n20\n[]\n[()]\n[()]\n[()]\n[]\n[]\n",
+      "timed_out": false
+    },
+    "3.14.9|json|94e0d65a38fb7dd75fb1bc0694b4642fb5be4a544e99708f6bf57db88f7acc6d": {
+      "duration_ms": 32.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "null\ntrue\nfalse\n0\n-17\n3.5\n\"text\"\n[1, 2, 3]\n{\"a\": 1, \"b\": [true, null], \"c\": {\"d\": \"e\"}}\n{\"a\": 2, \"b\": 1}\n[1,2]\n{\n  \"a\": 1\n}\n\"\\u00e9\"\n\"\u00e9\"\nInfinity\n{\"x\": 1}\nValueError Out of range float values are not JSON compliant: inf\n{\"x\": 1, \"y\": 2}\n{'x': ('f', '1.5')}\n{'n': ('i', '10')}\n{'n': 10}\n[('a', 1), ('b', 2)]\n['1', '2', '3']\ndecode Expecting value 0 1 1\ndecode Expecting property name enclosed in double quotes 1 1 2\ndecode Illegal trailing comma before end of array 2 1 3\ndecode Expecting value 0 1 1\ndecode Extra data 8 1 9\nNone True 0\n{'k': [1, 2]}\n{\"a\": 1}\nstr\n[[[]]]\n{\"nested\": {\"list\": [1, {\"deep\": null}]}}\n[]\n{}\nTypeError Object of type object is not JSON serializable\nTypeError the JSON object must be str, bytes or bytearray, not int\n",
+      "timed_out": false
+    },
+    "3.14.9|keyword|dbe277fb4ddce0f7d57a14fdcb2d65a2c8ea418614c0b89b818db745defdf1db": {
+      "duration_ms": 9.6,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "['False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue', 'def', 'del', 'elif', 'else', 'except', 'finally', 'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with', 'yield']\n['_', 'case', 'match', 'type']\nTrue False False\nTrue True False\nTrue\nTrue True True\nTrue True\nTrue True\n",
+      "timed_out": false
+    },
+    "3.14.9|logging|6850cacf24dda701e2c7dc0ed117071a0621d056f41ed94e4912f2233ff82134": {
+      "duration_ms": 31.3,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "'DEBUG:module-test:d\\nINFO:module-test:i\\nWARNING:module-test:w\\nERROR:module-test:e\\nCRITICAL:module-test:c\\n'\n10 module-test False\nDEBUG 20 Level 99\n20 10 30 40 50 0\nTrue\nmsg x INFO n 20\n('x',)\n'WARNING:module-test:shown\\n'\nmsg x\nFalse\nTrue\nTrue\nNone NOTICE\nroot 30\nTrue\nskip asctime\n'WARNING:module-test:both\\nERROR:module-test:both\\n'\n'both\\n'\n2\n1\nValueError\n     msg x\nINFO    |\nraw\n",
+      "timed_out": false
+    },
+    "3.14.9|math|8a7d79181e96a87d2439096a75aedd5847a283a801836a80d92c4a3757cabdb4": {
+      "duration_ms": 13.6,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "3.141592653589793\n2.718281828459045\n6.283185307179586\ninf -inf\nTrue True True\n3 -4 4 -3\n3 -3\n4.5 -3.0\n6 5 6\n12 0\n1 120 2432902008176640000\n0 3 4\n10 1 1 0\n20 120 0\n24 1 30\n5.0\n5.0 3.0\n1024.0 2.0\n4.0 1.4142135623730951\n1.0 0.0\n0.0 1.0 3.0\n3.0 3.0 0.0\n0.0 1.0 0.0\n0.0 0.0 0.0 0.0\n0.0 1.0 0.0\n0.0 0.0 0.0\n180.0 3.141592653589793\n1.0 -1.0\n(0.5, 3.0) (-0.5, -3.0)\n(0.5, 4) (0.5, 0)\n8.0\nFalse False\nTrue\n1.0000000000000002\n2.220446049250313e-16 5e-324\n1.0\n32\n2 2 3\nValueError expected a nonnegative input, got -1.0\nValueError expected a positive input\nValueError expected a positive input\nValueError expected a number in range from -1 up to 1, got 2.0\nValueError factorial() not defined for negative values\nTypeError 'float' object cannot be interpreted as an integer\nValueError n must be a non-negative integer\nValueError k must be a non-negative integer\nValueError isqrt() argument must be nonnegative\nTrue True\n0 1\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|math|ea5232e606439a3f854c8cb59143465a75a1818f322999bafcd2707deeac41c7": {
+      "duration_ms": 21.3,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "3.141592653589793\n2.718281828459045\n6.283185307179586\ninf -inf\nTrue True True\n3 -4 4 -3\n3 -3\n4.5 -3.0\n6 5 6\n12 0\n1 120 2432902008176640000\n0 3 4\n10 1 1\n20 120\n24 1 30\n5.0\n5.0 3.0\n1024.0 2.0\n4.0 1.4142135623730951\n1.0 0.0\n0.0 1.0 3.0\n3.0 3.0 0.0\n0.0 1.0 0.0\n0.0 0.0 0.0 0.0\n0.0 1.0 0.0\n0.0 0.0 0.0\n180.0 3.141592653589793\n1.0 -1.0\n(0.5, 3.0) (-0.5, -3.0)\n(0.5, 4) (0.5, 0)\n8.0\nFalse False\nTrue\n1.0000000000000002\n2.220446049250313e-16 5e-324\n1.0\n32\n2 2 3\nValueError expected a nonnegative input, got -1.0\nValueError expected a positive input\nValueError expected a positive input\nValueError expected a number in range from -1 up to 1, got 2.0\nValueError factorial() not defined for negative values\nTypeError 'float' object cannot be interpreted as an integer\nValueError isqrt() argument must be nonnegative\nTrue True\n0 1\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|operator|90104158e668f5d8f24833528ebead5e000250ffbf53293c8d5dc8dfbb26faa2": {
+      "duration_ms": 10.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "3 2 24\n3.5 3 1\n32 -4 -4 9\nTrue True True True\nTrue False\n2 7 5\n-6 16 4\nTrue False False True\n20\n(10, 30)\n5\n3\nint\nABC\nbbnbnb\n0\nTrue\nTrue\n5 3\nTrue True\nabcd [1, 2]\n2\n1\n[1, 2] [1, 2]\n8 5\n{'k': 9}\n9\nNone {}\nTypeError\nZeroDivisionError\nIndexError\nAttributeError\nab\nTrue\n2\n2\n",
+      "timed_out": false
+    },
+    "3.14.9|os.path|510f6a41dd30e76dd288575c185d97af90353243b37172c41fb6d18bffea2520": {
+      "duration_ms": 11.2,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "a/b/c\n/b\na\na/\n/a/b\n('/a/b', 'c')\n('/', '')\n('', 'abc')\n('file.tar', '.gz')\n('.bashrc', '')\n('a/b.c/d', '')\nc.txt /a/b\na \nTrue False False\na/c\n//a/b\n.\n.\n../b\nab\n/a\nb/c\nskip env\nAbC\n('', '/a/b')\nFalse\nTrue\nFalse True\nskip size\nTrue\nFalse\nNone / . ..\nFalse\n/b\n~nonexistentuser\na/b \na/b\n('a/b', '')\n/\nb\na/b/../c\na/b\nValueError\n",
+      "timed_out": false
+    },
+    "3.14.9|os|c3285b286f7e6898e02ca7c11bd1f58dc5a76d0a27f3ea98a70f16dc86cbde3d": {
+      "duration_ms": 13.3,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "/ None . .. True\nposix True\nTrue\nTrue True\n4\nTrue\nTrue\nTrue\n['PATH']\ndefault\n/dev/null\na/b\nfallback\nx\nx b'x'\nTrue\nTrue\nTrue False\n('/a', 'b')\na/b\n0 1 2\n4 2 1\n0\n0\n_Environ\nPathLike\npathlike pathlike\nFileNotFoundError\nKeyError\nTrue\nTrue\nTrue\nTrue\nclose\n",
+      "timed_out": false
+    },
+    "3.14.9|pathlib|4a5a3714859f446f0db618c5e924e2b792ad253015f904e50f28dd65f4ad7be2": {
+      "duration_ms": 33.5,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "/a/b/c.txt\nc.txt c .txt ['.txt']\n('/', 'a', 'b', 'c.txt')\n/a/b /a /\n/a/b/c.md\n/a/b/x.py\n/a/b/c.txt/d/e\n/a/b/c.txt/x/y\n/a/b/c.txt\nTrue\nb/c.txt\nTrue False\nFalse\nTrue\n /\n() \n('a', 'b')\na/b\nTrue\n/a/z\n['.tar', '.gz']\n.\n.hidden \na\nTrue\na\nTrue\na/b\nFalse\n('a', 'b')\nPurePosixPath('a')\nTrue\na/b/c\nc\nTrue\nTrue\nFalse\nValueError\nValueError\nis_relative_to false\nfile:///a/b\n",
+      "timed_out": false
+    },
+    "3.14.9|pickle|d0c60c6707463a5459b33ca1df75c861f2fb9f9e1bc0a0a8028b4a59086f2ad1": {
+      "duration_ms": 12.6,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "roundtrip ok\n5\nb'I1\\n.'\nb'Va\\np0\\n.'\nb'N.'\nb'(lp0\\nI1\\naI2\\na.'\nb'(I1\\ntp0\\n.'\n{1: 'a'}\nTrue\nPoint True\n2\n{'k': [1, 2]}\n[1]\nTrue\n[1]\n5\nTrue\nUnpicklingError\nPicklingError\nEOFError\nTrue\nTrue\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|pprint|e8608b79751237aeb0edb620aa14e948b5c07bf6712f964ae8e3f5947917296f": {
+      "duration_ms": 22.4,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "{'a': (1, 2), 'b': [1, 2, {'c': 3}]}\n{'a': (1, 2),\n 'b': [1,\n       2,\n       {'c': 3}]}\n{'b': [1,\n       2,\n       {'c': 3}],\n 'a': (1, 2)}\n{   'a': (   1,\n             2),\n    'b': [   1,\n             2,\n             {   'c': 3}]}\n[1, 2, 3]\n'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'\n{'long': 'valuevaluevaluevaluevalue'}\n[0,\n 1,\n 2,\n 3,\n 4,\n 5,\n 6,\n 7,\n 8,\n 9,\n 10,\n 11,\n 12,\n 13,\n 14,\n 15,\n 16,\n 17,\n 18,\n 19]\n{'a': {'b': {'c': [1,\n                   2,\n                   3]}}}\n1\nNone\n{}\n[]\n{'x': 1}\n[1, 2, 3]\n{'a': (1, 2), 'b': [1, 2, {'c': 3}]}\n{'a': (1,\n       2),\n 'b': [1,\n       2,\n       {'c': 3}]}\n{'b': [1, 2, {'c': 3}], 'a': (1, 2)}\n{ 'z': 1,\n  'a': [ 1,\n         2,\n         3,\n         4]}\nTrue\nFalse\nTrue\nFalse\n[1, 2]\n[inf, nan]\nTrue\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|queue|b6f340b9e630aa6ee018a494c3b365d4f7f48a194df0b3217718cea50c82dc9c": {
+      "duration_ms": 12.4,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "True 0 False\n2 1 2\nEmpty\nTrue\nTrue\nFull\na b\njoined\n[3, 2, 1]\n[1, 2, 3]\nTrue\nx True\nEmpty\nTrue 0\n1\nskip\nEmpty\nQueue LifoQueue PriorityQueue\nFull Empty\nTrue 1\n0\nqsize\n",
+      "timed_out": false
+    },
+    "3.14.9|random|fdd76eb3bd929207dd97ced4921df720ba3db8e2d999369768163fa2822c8bb4": {
+      "duration_ms": 11.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "0.6394267984578837\n6 0 48598\n3\n3 4 2\nf\n['a', 'c', 'b', 'b', 'a']\n[1, 2, 3, 3, 3]\n[5, 4, 1]\n[]\n[1, 5, 0, 2, 4, 3]\n1.6981393949882269\n0.412462432542645\n0.6394267984578837\n6 0 48598\nTrue\nTrue\n[49, 97, 53, 5, 33]\nf5b16522\n0\n[0.23796462709189137, 0.5442292252959519, 0.36995516654807925]\nValueError empty range in randint(5, 1)\nIndexError\nValueError\nTypeError\nTrue\nskip\n5\n",
+      "timed_out": false
+    },
+    "3.14.9|re|1fe79e7586c39b5a27c36f1a59e6d54ed276882225b94536c70af101cb5c2f3f": {
+      "duration_ms": 59.2,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "abc\n123\n['123', '456']\n['abc', 'def']\n['abc', '123', 'def', '456']\n['a', ' ', 'b']\nabc # def #\nelloh orldw\n('abc # def #', 2)\na\\.b\\*c\nTrue\nTrue\nabc-42 abc abc 42\n('abc', '42') {'word': 'abc', 'num': '42'} (0, 6) 0 6\nabc-42 abc 42\n(?P<word>\\w+)-(?P<num>\\d+)\nTrue\n('a', None) ('a', 'x') 1\n[('a', ''), ('a', 'b')]\nbAnAnA\nno count\n['one', 'two', 'three']\n['B']\n['a\\nc']\n['ab', 'ab']\nhello\n['1', '22', '333']\n32\na!\n\\\nerror PatternError\nerror PatternError\nIndexError\nIndexError\nIndexError\n{'n': '42'}\nabab\nb\n\n<re.Match object; span=(0, 1), match='a'>\n['a', 'b', '', 'c']\n['a', 'b,,c']\n['a_1', 'b', '2']\n-a-b-\n>ab\n>cd\nTrue\n3\naaa\nbbbccc\n",
+      "timed_out": false
+    },
+    "3.14.9|re|461f985144c2c5751fc7f1bd3ed5d0dbbbdf9e578c1e747cf9c3d710a68bd059": {
+      "duration_ms": 15.1,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "abc\n123\n['123', '456']\ncallable_iterator\n['abc', 'def']\n['abc', '123', 'def', '456']\n['a', ' ', 'b']\nabc # def #\nelloh orldw\n('abc # def #', 2)\na\\.b\\*c\nTrue\nTrue\nabc-42 abc abc 42\n('abc', '42') {'word': 'abc', 'num': '42'} (0, 6) 0 6\nabc-42 abc 42\n(?P<word>\\w+)-(?P<num>\\d+)\nTrue\n('a', None) ('a', 'x') 1\n[('a', ''), ('a', 'b')]\nbAnAnA\nno count\n['one', 'two', 'three']\n['B']\n['a\\nc']\n['ab', 'ab']\nhello\n['1', '22', '333']\n32\na!\n\\\nerror PatternError\nerror PatternError\nIndexError\nIndexError\nIndexError\n{'n': '42'}\nabab\nb\n\n<re.Match object; span=(0, 1), match='a'>\n['a', 'b', '', 'c']\n['a', 'b,,c']\n['a_1', 'b', '2']\n-a-b-\n>ab\n>cd\nTrue\n3\naaa\nbbbccc\n",
+      "timed_out": false
+    },
+    "3.14.9|shlex|a440a78f04835bed4d3cebcc6ac9c869080fe7a69ef632133e937eacc8e5fe80": {
+      "duration_ms": 14.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "['a', 'b c', 'd e']\n['a', 'b']\n['a b']\n[]\n'a b'\"'\"'c'\nsimple\n''\na 'b c' 'd'\"'\"'e'\n['a', \"'b c'\"]\n['a', 'b c']\nno escape\n['a=b']\n['a', 'b c', 'd']\n['a', 'b', 'c']\n'a\nb'\n['--flag=value']\n['a', ';', 'b']\nValueError No closing quotation\nValueError\nshlex quote\n['/a/b']\n",
+      "timed_out": false
+    },
+    "3.14.9|shutil|4e1e16190a1212195e1c9dcaf7c1f98ee66b22fdb8c33fe89dce3d89acd34bb6": {
+      "duration_ms": 19.9,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "True hello\nTrue hello\nTrue hello\nNone\nTrue True\nFalse\nFalse hello\nTrue True True\n/bin/echo\nNone\nTrue\nTrue\nrmtree\nTrue\nFileNotFoundError\nFileNotFoundError\nFileNotFoundError\nError SameFileError\n{'a.tmp'}\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|socket|92db84be065b596c7a4f8da0a53e1956416448d22f12f4a6badf73141d1b541f": {
+      "duration_ms": 15.4,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "7f000001\n127.0.0.1\n256 258\n16777216 1\n2 1 6\n2 1\nTrue\nTrue\n1 2\nTrue\nb'ping'\nb'pong'\nTrue\n-1\n2 1\nNone\n1.5\nNone\nNone\n2.0\nNone\nOSError\nOSError\ngaierror\nBlockingIOError\nTimeoutError\ngaierror herror\n10 2\n0 1 2\n",
+      "timed_out": false
+    },
+    "3.14.9|sqlite3|47d2d44fddad0f6d52395661ff091de11db09fa1f98f04f6d781ffe14f26885b": {
+      "duration_ms": 13.2,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "skip rowcount\n(1, 'alice', 1.5)\n[(2, 'bob', 2.0), (3, 'carol', 3.5)]\n[(4, 'dave', 4.0)]\nNone\n(4, 11.0)\n['carol', 'dave']\n['alice', 'carol', 'dave']\n['alice', 'bob']\n(42,)\n1 alice (1, 'alice') ['id', 'name']\n(1,)\nOperationalError no such table: missing\nIntegrityError\nOperationalError\nProgrammingError\nconn execute ok\nTrue\n1 2\nTrue\nskip desc\n[(1,)]\nConnection Cursor\nRow\nError Warning\n",
+      "timed_out": false
+    },
+    "3.14.9|ssl|53dd6377174c468e67a67a7838e210e9fdd6d610a20c28fc07e85e4b5c40d5ec": {
+      "duration_ms": 18.5,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "0 1 2\n16 17\n2 True\n771 -1\n771 772\n-2 -1\nTrue\nTrue\nSSLObject\nTrue\nTrue\nTrue\n0\n67108864\n['cafile', 'capath', 'openssl_cafile', 'openssl_cafile_env', 'openssl_capath', 'openssl_capath_env']\nTrue\nTrue\nTrue\nSSLError SSLZeroReturnError\nSSLWantReadError SSLWantWriteError\n40\nTrue\n0 False\nset verify ok\nSSLError\n4\n",
+      "timed_out": false
+    },
+    "3.14.9|statistics|0117ef6a3f6ac7c74b7eb311f3fd7564cdded995a15a96ffe0bbee10b0f85bf4": {
+      "duration_ms": 16.5,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "2.5\n2\n3.0\n2.5\n4.0\n1.7142857142857142\n2\n2.5\n2\n3\n2\n[1, 2]\n1.118033988749895\n1.25\n2.138089935299395\n4.571428571428571\n[1.5, 3.0, 4.5]\n[3.0]\n[2.5]\nLinearRegression(slope=2.0, intercept=0.0)\n1.0\n2.0\n3.7\n2.0\nStatisticsError mean requires at least one data point\nStatisticsError no median for empty data\nStatisticsError no mode for empty data\nStatisticsError stdev requires at least two data points\nStatisticsError pstdev requires at least one data point\nStatisticsError\nValueError\n4.5\n2.0\nskip\n",
+      "timed_out": false
+    },
+    "3.14.9|string|1bec870381d4d7095d16c86b383960fb31c45ceb83aa8fced7f3a8c8de85618e": {
+      "duration_ms": 14.8,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "abcdefghijklmnopqrstuvwxyz\nABCDEFGHIJKLMNOPQRSTUVWXYZ\nabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n0123456789\n0123456789abcdefABCDEF\n01234567\n!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~\nTrue\n0123456789\nHello World\nHello-World\nAlice likes python\nAlice likes $what\nx\n1 1\nTrue\nFalse\nKeyError 'missing'\nValueError Invalid placeholder in string: line 1, col 1\nValueError Invalid placeholder in string: line 1, col 1\n   x\nABC\n1-2\nb\n7\n[('a', '0', '', None), ('b', 'name', '', None), ('c', None, None, None)]\n(99, 0)\n1-2\nTrue\n3.14\n12\n$x\n",
+      "timed_out": false
+    },
+    "3.14.9|struct|8f2a3f9d5e91b36e9f7182211c9bcee7888abc5baa17c9b88aedbe11911cc0ba": {
+      "duration_ms": 25.5,
+      "exit": 1,
+      "stderr": "Traceback (most recent call last):\n  File \"/tmp/hydro-modules-zh2xp_ns/program.py\", line 34, in <module>\n    print(fmt.size, fmt.format, fmt.pack(1, 2), fmt.unpack(b\"\\x00\\x01\\x00\\x02\"))\n                                                ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^\nstruct.error: unpack requires a buffer of 6 bytes\n",
+      "stdout": "b'\\x00\\x00\\x00\\x01'\nb'\\x01\\x00\\x00\\x00'\nb'\\xff\\xfe'\nb'\\xff\\xff\\xff\\xff'\nb'\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfd'\nb'?\\xf8\\x00\\x00\\x00\\x00\\x00\\x00'\nb'?\\xc0\\x00\\x00'\nb'\\x01'\nb'x'\nb'abc\\x00'\nb'ab'\nb'\\x00\\x00\\x00\\x00'\nb'\\x01\\x02\\x00\\x03\\x00\\x04\\x00\\x00\\x00\\x05\\x00\\x00\\x00\\x06'\nb'\\x00\\x00\\x00\\x07\\x00\\x00\\x00\\x08'\nb'\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x02'\nerror\n(1,)\n(-1, 2)\n(b'abcd',)\n(True,)\n(7,)\nNone b'\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\t'\n(9,)\n4 8 4 4\n",
+      "timed_out": false
+    },
+    "3.14.9|struct|da424e6aad4cec668e723d2b432b46f82dae6424408786ef68bbb33a35e45d69": {
+      "duration_ms": 27.4,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "b'\\x00\\x00\\x00\\x01'\nb'\\x01\\x00\\x00\\x00'\nb'\\xff\\xfe'\nb'\\xff\\xff\\xff\\xff'\nb'\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfd'\nb'?\\xf8\\x00\\x00\\x00\\x00\\x00\\x00'\nb'?\\xc0\\x00\\x00'\nb'\\x01'\nb'x'\nb'abc\\x00'\nb'ab'\nb'\\x00\\x00\\x00\\x00'\nb'\\x01\\x02\\x00\\x03\\x00\\x04\\x00\\x00\\x00\\x05\\x00\\x00\\x00\\x06'\nb'\\x00\\x00\\x00\\x07\\x00\\x00\\x00\\x08'\nb'\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x02'\nerror\n(1,)\n(-1, 2)\n(b'abcd',)\n(True,)\n(7,)\nNone b'\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\t'\n(9,)\n4 8 4 4\n6 >hi b'\\x00\\x01\\x00\\x00\\x00\\x02' (1, 2)\nNone\nb'\\x01\\x00\\x00\\x00'\nb'\\x01\\x00\\x00\\x00'\nerror required argument is not an integer\nerror\nerror unpack requires a buffer of 4 bytes\nerror\nerror\nroundtrip ok\n<_struct.unpack_iterator object at 0x7fa01a72f940>\n[(1,), (2,)]\n",
+      "timed_out": false
+    },
+    "3.14.9|subprocess|2023c1f11342070986e0c73d72437009cf01b41904a090aa24761d36900f55c7": {
+      "duration_ms": 38.1,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "0 'hello\\n' ''\n['/bin/echo', 'hello']\n0 'out' 'err'\n3\n0 b'abc'\ndata\n\n0\n1\nCalledProcessError 2\nCalledProcessError 1\nFileNotFoundError\n0 'abc' None\n0 b'hi'\n-1 -3 -2\n0\no\nSubprocessError TimeoutExpired\nPopen\nTimeoutExpired\n",
+      "timed_out": false
+    },
+    "3.14.9|tarfile|32689e0948d143de13e1bb232a83c80f5156b7afc08a8a5da8f8e26e3fb25186": {
+      "duration_ms": 19.4,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "b'ustar'\nTrue\n['a.txt', 'dir/b.txt']\n2\na.txt 9 0 420 True\nb'hello tar'\nb'second'\n['a.txt', 'dir/b.txt']\n['a.txt', 'dir/b.txt']\n0 1 2\nTrue\nb'0'\n0\nTrue\nFalse\nTarError\nReadError\nTrue\n0 \n",
+      "timed_out": false
+    },
+    "3.14.9|tempfile|8753477fd78b57c22c9fb41a69f693689c003254eace759a7b6c31f34d4f5c54": {
+      "duration_ms": 19.9,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "True\nTrue\nFalse\n3\nb'abc'\n3\ntext\nFalse\nTrue\nb'abc0123456789'\nTrue\nTrue\nb'named'\nb'mkstemp'\nTrue\nTrue\nTrue\n/tmp\n/tmp\nTrue\nTrue True\nTrue\ndata\nNamedTemporaryFile\nTemporaryDirectory\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|textwrap|572efa1d7d67b95e26378aa46991b74b4fe55fe45cb6b643020fd0859f4844a7": {
+      "duration_ms": 17.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "['The quick brown', 'fox jumps over', 'the lazy dog.']\nThe quick brown\nfox jumps over\nthe lazy dog.\n> The quick\n.. brown fox\n.. jumps over\n.. the lazy\n.. dog.\nThe quick [...]\nThe quick brown...\na\nb\n\na\n  b\n\n'> a\\n> b\\n'\n'> a\\n\\n> b\\n'\n['abcdefghij', 'klmno']\nhello\nworld this\nis long\n['abcdefghijklmno']\n['a  b    c']\n['one..']\n[]\n['a']\na b c\none two three\n['aaa', 'bbb', 'ccc']\n['aaa', 'bbb']\n['a-', 'b-', 'c-d']\n['a-b', '-c-', 'd']\n['xxxx', 'xxxx', 'xx']\n'\\n\\na\\nb\\n'\na\n['word word', 'word word', 'word']\n['a b']\n['a', 'b']\n['ab cd', 'ef']\n",
+      "timed_out": false
+    },
+    "3.14.9|threading|62ed7052ec44d9b64c9410be97eee4e58206e8a78ae3d0e7b7d69fdb5894620a": {
+      "duration_ms": 12.5,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "True\nMainThread\nTrue True\nFalse\nFalse\nTrue\nFalse\nTrue True\nFalse False\n[0, 1, 2]\n[False, False, False]\n['unset', 'worker'] main\n['main', 'worker']\nTrue True\nFalse\nTrue False\nTrue\nTrue\nTrue\nThread lock\nTrue\nTrue\nTrue\n['ran'] True\n1\n",
+      "timed_out": false
+    },
+    "3.14.9|time|83245c4b40ecbeacf881ba34ccf63cab4a2a69d3ee11680b9888df9f6fdf3802": {
+      "duration_ms": 20.5,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "time.struct_time(tm_year=1970, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=3, tm_yday=1, tm_isdst=0)\n(1970, 1, 1, 0, 0, 0)\ntime.struct_time(tm_year=2009, tm_mon=2, tm_mday=13, tm_hour=23, tm_min=31, tm_sec=30, tm_wday=4, tm_yday=44, tm_isdst=0)\ntime.struct_time(tm_year=1970, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=3, tm_yday=1, tm_isdst=0)\ntime.struct_time(tm_year=2009, tm_mon=2, tm_mday=13, tm_hour=23, tm_min=31, tm_sec=30, tm_wday=4, tm_yday=44, tm_isdst=0)\n1970-01-01 00:00:00\nThu Thursday Jan January 001\n2020-01-02\nThu Jan  1 00:00:00 1970\nThu Jan  1 00:00:00 1970\ntime.struct_time(tm_year=2020, tm_mon=1, tm_mday=2, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=3, tm_yday=2, tm_isdst=-1)\ntime.struct_time(tm_year=2020, tm_mon=1, tm_mday=2, tm_hour=3, tm_min=4, tm_sec=5, tm_wday=3, tm_yday=2, tm_isdst=-1)\n1577923200.0\n1970 1 1 0 3 1 0\n1970 0\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\n0\n('UTC', 'UTC')\n+0000\ntime.struct_time(tm_year=1970, tm_mon=1, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=1, tm_wday=3, tm_yday=1, tm_isdst=0)\nTrue\n1 0\n100\nstruct_time\ntime.struct_time(tm_year=2003, tm_mon=1, tm_mday=2, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=3, tm_yday=2, tm_isdst=-1)\nTrue\nTrue\nValueError\nTypeError\nGMT\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|traceback|c7a7031a2554cfaf55c28539dcf28d7fb6a261e1dd070636aedfe391a9137e3b": {
+      "duration_ms": 23.4,
+      "exit": 0,
+      "stderr": "/tmp/hydro-modules-0cyjhlcu/program.py:14: DeprecationWarning: Deprecated in 3.13. Use exc_type_str instead.\n  print(te.exc_type.__name__, te.__class__.__name__)\n",
+      "stdout": "['ValueError: boom\\n']\n['TypeError: bad type\\n']\n[\"KeyError: 'k'\\n\"]\n['IndexError: 3\\n']\n[]\n['ValueError: boom\\n']\nskip format_exc\n['ValueError: boom\\n']\nValueError TracebackException\nskip format\n'ValueError: printed\\n'\n'ValueError: only\\n'\n[]\n[]\nskip extract_stack\n['ValueError: outer\\n']\nKeyError\nFalse\n['ValueError: a\\nb\\n']\nskip group\n[]\nname\n1\nf.py\nskip syntax\n",
+      "timed_out": false
+    },
+    "3.14.9|types|35e482ef367d7482d2868a522431672b7055ef832df271a3158e476d72d136dd": {
+      "duration_ms": 12.1,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "function method\nnamespace(a=1)\n1\n1\n2\nDynamicClassAttribute\nm\ngenerator\ncoroutine\nbuiltin_function_or_method\nbuiltin_function_or_method\ntraceback\nframe\ncode\n<class 'NoneType'> <class 'ellipsis'> <class 'NotImplementedType'>\nUnion\nGenericAlias\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\n{'x': 1} namespace(x=1)\n2\nTypeError\nTrue\nTrue\nTrue\nmappingproxy\n",
+      "timed_out": false
+    },
+    "3.14.9|typing|274c4a23cb632038ec59803b2fa8b25ebe7b211d794e1e869194055ae2ba5797": {
+      "duration_ms": 16.4,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "T\ntyping.List[int]\nTrue\nint | None\nint | str\n<class 'list'> (<class 'int'>,)\n<class 'dict'> (<class 'str'>, <class 'int'>)\n<class 'tuple'> (<class 'int'>, <class 'str'>)\n(<class 'int'>,)\nTrue\ntyping.Literal['a', 'b']\ntyping.Final[int]\nTrue\nFalse\ntyping.NoReturn typing.Never\nTrue\nPoint(x=1, y=0) 1 0 ('x', 'y')\nPoint(x=3, y=4)\nPoint(x=1, y=9)\n{'a': <class 'int'>, 'b': <class 'str'>}\nTrue\nTrue\n{'a': <class 'int'>, 'b': <class 'str'>, 'return': <class 'bool'>}\n1 __main__.Box[int]\ntyping.ClassVar[int]\n<class 'typing.Union'>\n(<class 'int'>, <class 'str'>)\nTrue\nTrue\n1\nTrue\ntyping.Iterable[int]\ntyping.Mapping[str, int]\ntyping.Sequence[int]\ntyping.Type[int]\ntyping.Callable[[int], str]\n~AnyStr\nTypeVar\nfinal\nruntime_checkable\n",
+      "timed_out": false
+    },
+    "3.14.9|unicodedata|864968e042ce09b2e21e3e3124662281cf3c7915b0dbf97f2397bc224e1e3c2a": {
+      "duration_ms": 13.8,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "16.0.0\nLATIN CAPITAL LETTER A\nLATIN SMALL LETTER E WITH ACUTE\nLu Ll Nd Zs\nLl Mn\n0 230\nL EN WS\nNa W\n7 7\n7 2\n7.0 0.5\na\n7\n\u00e9\ne\u0301\nfi\nfi\n\u00c5\nTrue False\n1 0\n0065 0301\n\nCJK UNIFIED IDEOGRAPH-4E00\nLo\nF\n230\nR\n0\n0.0\n0\nValueError\ndefault ok\nKeyError\nValueError\nValueError\nTypeError\n",
+      "timed_out": false
+    },
+    "3.14.9|urllib.parse|b6839b6cd809367ceaa4c2b4096b8866bc190f8b05f268c8f83e4352f54d71f4": {
+      "duration_ms": 19.0,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "ParseResult(scheme='https', netloc='user:pass@example.com:8080', path='/a/b', params='', query='x=1&y=2', fragment='frag')\nhttps user:pass@example.com:8080 /a/b  x=1&y=2 frag\nuser pass example.com 8080\nhttps://user:pass@example.com:8080/a/b?x=1&y=2#frag\nSplitResult(scheme='https', netloc='example.com', path='/a', query='b=1', fragment='c')\nhttps://example.com/a?b=1#c\nParseResult(scheme='', netloc='example.com', path='/path', params='', query='', fragment='')\nParseResult(scheme='mailto', netloc='', path='a@b.com', params='', query='', fragment='')\nParseResult(scheme='', netloc='', path='example.com/path', params='', query='', fragment='')\nParseResult(scheme='http', netloc='example.com', path='/a%20b', params='', query='', fragment='')\na%20b/c%3Fd%3De%26f\na%20b\n%C3%A9\na+b%2Bc\na b\na b\n\u00e9\n%FF\na%2\na+b\nb=2&a=1\na=1&a=2\na=x+y\na=1&a=2\na=%C3%A9\n{'a': ['1', '3'], 'b': ['2']}\n{'a': ['1'], 'b': ['2']}\n{}\n{'a': ['']}\n{'a': ['1'], 'b': ['2']}\n[('a', '1'), ('b', '2')]\n[('a', '1'), ('a', '2')]\nValueError\n{'x': ['1#y']}\nhttps://example.com/c\nhttps://example.com/c\nhttps://other/c\nhttps://example.com/a/b?x=1\nhttps://example.com/a/b#f\nhttp://other/x\nhttps://example.com/c\n/a/c\nValueError\nValueError\nLookupError\n",
+      "timed_out": false
+    },
+    "3.14.9|uuid|d641d4bcbe5dfa20be2676fc041ed7c9761858b96663ab8b15b4cbe5c674f141": {
+      "duration_ms": 11.1,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "886313e1-3b8a-5372-9b90-0c9aee199e5d\n6fa459ea-ee8a-3ca4-894e-db77e160355e\nTrue\n886313e13b8a53729b900c9aee199e5d\nurn:uuid:886313e1-3b8a-5372-9b90-0c9aee199e5d\n886313e13b8a53729b900c9aee199e5d\n181289448026289383154478846676280385117\n(2288194529, 15242, 21362, 155, 144, 13859559153245)\n5 specified in RFC 4122\n6ba7b810-9dad-11d1-80b4-00c04fd430c8\n6ba7b811-9dad-11d1-80b4-00c04fd430c8\n6ba7b812-9dad-11d1-80b4-00c04fd430c8\n6ba7b814-9dad-11d1-80b4-00c04fd430c8\n4\n1\n00000000-0000-0000-0000-000000000000\n00010203-0405-0607-0809-0a0b0c0d0e0f\n01234567-89ab-cdef-0123-456789abcdef\n00000001-0002-0003-0405-000000000006\n886313e1-3b8a-5372-9b90-0c9aee199e5d UUID('886313e1-3b8a-5372-9b90-0c9aee199e5d')\nTrue\nTrue\nskip time\nSafeUUID.unknown\nffffffff-ffff-ffff-ffff-ffffffffffff ffffffffffffffffffffffffffffffff\nValueError\nValueError\nValueError\nValueError\n4fd35a71-71ef-5a55-a9d9-aa75c889a6d0\n9073926b-929f-31c2-abc9-fad77ae3e8eb\n1447fa61-5277-5fef-a9b3-fbc6e44f4af3\n3\nTrue\nTrue\nUUID\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|warnings|e0ffdbe59f143d56a228b92d98cfee58dbad5320f2e37674f342a15d450f32cc": {
+      "duration_ms": 20.8,
+      "exit": 0,
+      "stderr": "/tmp/hydro-modules-l055vzfr/program.py:39: UserWarning: context\n  warnings.warn(\"context\", stacklevel=1)\n/tmp/hydro-modules-l055vzfr/program.py:53: UserWarning: returns none\n  print(warnings.warn(\"returns none\") is None)\n",
+      "stdout": "True\nTrue\nTrue\nTrue\nTrue\n3\n['UserWarning', 'DeprecationWarning', 'UserWarning']\n['hello', 'deprecated', 'custom']\nTrue\nTrue\n0\nUserWarning raised\n1 file.py 10\n2 match this\nhook hooked UserWarning\n0\nTrue\nWarningMessage\nTrue\nTrue\n",
+      "timed_out": false
+    },
+    "3.14.9|xml.etree|562e17fe624f65ac7c0135069ccc545752db1e0977d356de844cd96bd23103e4": {
+      "duration_ms": 29.1,
+      "exit": 1,
+      "stderr": "Traceback (most recent call last):\n  File \"/tmp/hydro-modules-455u3l0y/program.py\", line 56, in <module>\n    ET.Element(\"x\").find(\"bad[\")\n    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^\n  File \"/home/lh/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/lib/python3.14/xml/etree/ElementPath.py\", line 412, in find\n    return next(iterfind(elem, path, namespaces), None)\n                ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/lh/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/lib/python3.14/xml/etree/ElementPath.py\", line 405, in iterfind\n    result = select(context, result)\nTypeError: 'NoneType' object is not callable\n",
+      "stdout": "<root id=\"1\"><child name=\"a\">hello</child>tail<other>world</other></root>\n<root id=\"1\"><child name=\"a\">hello</child>tail<other>world</other></root>\n<root id=\"1\"><child name=\"a\">hello</child>tail<other>world</other></root>\nroot {'id': '1'} None None\n['child', 'other']\nchild hello tail {'name': 'a'}\nhello\nNone\n[<Element 'child' at 0x7f210cb83a10>]\n['world']\na\n1\n{'id': '2'}\ndefault\na 2 t 1\n['t', 'u']\n['t', 'u']\nb'<?xml version=\\'1.0\\' encoding=\\'utf-8\\'?>\\n<root id=\"2\"><child name=\"a\">hello</child>tail<other>world</other></root>'\nroot\n<empty />\n<e a=\"1 &amp; &lt; &gt;\" />\nTrue\n1.3.0\nElement SubElement tostring\nParseError\nParseError\nParseError\n",
+      "timed_out": false
+    },
+    "3.14.9|xml.etree|d9e2cc5809363f50ea66919f8f000c078f1e54f9b74be938c7ae29d7649b7513": {
+      "duration_ms": 38.3,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "<root id=\"1\"><child name=\"a\">hello</child>tail<other>world</other></root>\n<root id=\"1\"><child name=\"a\">hello</child>tail<other>world</other></root>\n<root id=\"1\"><child name=\"a\">hello</child>tail<other>world</other></root>\nroot {'id': '1'} None None\n['child', 'other']\nchild hello tail {'name': 'a'}\nhello\nNone\n[<Element 'child' at 0x7fdb86183a10>]\n['world']\na\n1\n{'id': '2'}\ndefault\na 2 t 1\n['t', 'u']\n['t', 'u']\nb'<?xml version=\\'1.0\\' encoding=\\'utf-8\\'?>\\n<root id=\"2\"><child name=\"a\">hello</child>tail<other>world</other></root>'\nroot\n<empty />\n<e a=\"1 &amp; &lt; &gt;\" />\nTrue\n1.3.0\nElement SubElement tostring\nParseError\nParseError\nParseError\nTypeError\n0 [] ['k'] [('k', 'v')]\np {} 0\ntu\n",
+      "timed_out": false
+    },
+    "3.14.9|zipfile|a692f4ce62e315bbdc21a61055ba2b74b47f92c176a5706ee0e5b7122ec51e20": {
+      "duration_ms": 24.6,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "b'PK\\x03\\x04'\nTrue\n['a.txt', 'dir/b.txt']\nb'hello'\nb'world'\nb'archive'\n2\na.txt 5 5 (2020, 1, 2, 3, 4, 6)\nNone\nFalse\nb'hello'\nb'wo' b'rld'\nhello\nTrue\n8\n0 8 12 14\nx\n(1980, 1, 1, 0, 0, 0)\nBadZipFile\nBadZipFile\nKeyError\n",
+      "timed_out": false
+    },
+    "3.14.9|zlib|c0732e218b827021fb62f277566c86f00a0617480042f391a1e21bc6d6a953ef": {
+      "duration_ms": 12.1,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "0 b'x\\x01\\x01\\x17\\x00\\xe8\\xffhello world hello worldi\\xe7\\x08\\xd9' True\n1 b'x\\x01\\xcbH\\xcd\\xc9\\xc9W(\\xcf/\\xcaIQ\\xc8@\\xb0\\x01i\\xe7\\x08\\xd9' True\n6 b'x\\x9c\\xcbH\\xcd\\xc9\\xc9W(\\xcf/\\xcaIQ\\xc8@\\xb0\\x01i\\xe7\\x08\\xd9' True\n9 b'x\\xda\\xcbH\\xcd\\xc9\\xc9W(\\xcf/\\xcaIQ\\xc8@\\xb0\\x01i\\xe7\\x08\\xd9' True\nb'x\\x9c'\nb''\n891568578\n0 1837155955\n38600999\n38600999\nb'x\\xdaKLJNIM\\x03\\x00\\x08\\x1e\\x02V' b'abcdef'\nTrue\nb'abcdef' True b''\nb''\n0 1 9\n-1 2 4\n0 2 4\n0 1 2\nerror\nerror\nerror\nroundtrip ok\nb'x'\n",
+      "timed_out": false
+    }
+  },
+  "version": 1
+}

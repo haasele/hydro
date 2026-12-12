@@ -27,6 +27,8 @@ pub static DATACLASSES: ModuleSpec = ModuleSpec {
         // instance to a mapping; `dict_factory` is keyword-only, so keywords
         // are forwarded to the runtime.
         kw_dynamic("asdict", 1, 1, Type::Dict, &["obj"]),
+        // `astuple(obj)`: the same recursive walk, producing tuples.
+        kw_dynamic("astuple", 1, 1, Type::Tuple, &["obj"]),
         // `is_dataclass(obj)`: true for a dataclass or one of its instances.
         f("is_dataclass", 1, 1, Type::Bool),
         // `fields(class_or_instance)`: tuple of the declared `Field` objects.

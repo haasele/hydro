@@ -2415,7 +2415,7 @@ fn pbkdf2_call(args: &[i64], keywords: &mut Vec<(String, i64)>) -> i64 {
         ));
     };
     let Some(algo) = Algo::from_name(name) else {
-        return value_error(&format!("unsupported hash type {name}"));
+        return exc::raise_value(unsupported_digestmod_class());
     };
     if iterations < 1 {
         return value_error("iteration value must be greater than 0.");
@@ -2978,6 +2978,18 @@ fn algorithm_set() -> i64 {
     value::set_new(items)
 }
 
+/// CPython's `hashlib.UnsupportedDigestmodError`, a `ValueError` subclass.
+fn unsupported_digestmod_class() -> i64 {
+    const KEY: &str = "hashlib.UnsupportedDigestmodError";
+    if let Some(class) = crate::core::globals::registry_get(KEY) {
+        return class;
+    }
+    let base = exc::exception_class(VALUE_ERROR);
+    let class = value::class_new("UnsupportedDigestmodError".to_string(), base, Vec::new());
+    crate::core::globals::registry_set(KEY, class);
+    class
+}
+
 /// Alias-aware constant lookup. `module` distinguishes `_hmac`'s
 /// `UnknownHashError` and the `_uuid` capability flags.
 pub(crate) fn constant_named(module: &str, name: &str) -> Option<i64> {
@@ -2988,7 +3000,7 @@ pub(crate) fn constant_named(module: &str, name: &str) -> Option<i64> {
         "HASH" if matches!(module, "hashlib" | "_hashlib") => hash_class(),
         "HMAC" if matches!(module, "hashlib" | "_hashlib" | "_hmac") => hmac_class(),
         "UnsupportedDigestmodError" if matches!(module, "hashlib" | "_hashlib") => {
-            exc::exception_class(VALUE_ERROR)
+            unsupported_digestmod_class()
         }
         "UnknownHashError" if module == "_hmac" => exc::exception_class(VALUE_ERROR),
         // CPython's `HASHLIB_GIL_MINSIZE` (`Modules/hashlib.h`): the input

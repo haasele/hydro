@@ -1950,6 +1950,9 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
             None => type_error("bytearray deletion on a non-bytearray".to_string()),
         };
     }
+    if crate::modules::array_mod::is_array(obj) {
+        return crate::modules::array_mod::delete_item(obj, index);
+    }
     if value::as_memoryview(obj).is_some() {
         return type_error("'memoryview' object does not support item deletion".to_string());
     }

@@ -39,7 +39,8 @@ pub static MATH: ModuleSpec = ModuleSpec {
         f("frexp", 1, 1, Type::Tuple),
         f("factorial", 1, 1, Type::Int),
         f("comb", 2, 2, Type::Int),
-        f("perm", 2, 2, Type::Int),
+        // `perm(n, k=None)`: `k` is optional and defaults to `n`.
+        f("perm", 1, 2, Type::Int),
         f("lcm", 0, usize::MAX, Type::Int),
         f("dist", 2, 2, Type::Float),
         f("sumprod", 2, 2, Type::Float),

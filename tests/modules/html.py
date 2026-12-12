@@ -1,0 +1,32 @@
+import html
+
+print(html.escape("<script>alert('x')</script>"))
+print(html.escape("<a href=\"x\">&'"))
+print(html.escape("<a>", quote=False))
+print(html.unescape("&lt;&gt;&amp;&quot;&#39;"))
+print(html.unescape("&#65;&#x42;&#X43;"))
+print(html.unescape("&nbsp;"))
+print(html.unescape("&notarealentity;"))
+print(html.unescape("&amp;amp;"))
+print(html.unescape("plain"))
+print(html.escape(""))
+print(html.unescape(""))
+print(html.escape("é"))
+
+import html.entities
+
+print(html.entities.name2codepoint["amp"])
+print(html.entities.name2codepoint["lt"])
+print(html.entities.name2codepoint["quot"])
+print(chr(html.entities.name2codepoint["copy"]))
+print(len(html.entities.name2codepoint) > 0)
+print(html.entities.html5["amp;"])
+print(html.entities.html5["AMP"])
+print(html.entities.html5["not"])
+print(html.entities.codepoint2name[38])
+print(html.entities.entitydefs["amp"])
+print(html.escape('<>&"\'', quote=True))
+print(html.unescape("&apos;"))
+print(html.unescape("&#0;"))
+print(html.escape("\x00"))
+print(html.escape("a\tb\nc"))

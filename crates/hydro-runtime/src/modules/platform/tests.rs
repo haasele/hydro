@@ -93,7 +93,8 @@ fn platform_uname_reports_the_platform_identity() {
 
 #[test]
 fn platform_constants_and_sequence_helpers() {
-    assert_eq!(get("os.path", "supports_unicode_filenames"), TRUE);
+    // CPython 3.14.9 on POSIX reports False for this historical flag.
+    assert_eq!(get("os.path", "supports_unicode_filenames"), FALSE);
     assert_eq!(as_int(get("sys", "maxunicode")), 0x10FFFF);
     assert!(value::as_list(get("locale", "ALT_DIGITS")).is_some_and(|digits| digits.is_empty()));
 

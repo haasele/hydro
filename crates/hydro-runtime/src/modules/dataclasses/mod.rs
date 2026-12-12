@@ -20,6 +20,7 @@ fn dataclasses_call(function: &str, args: &[i64]) -> i64 {
         "is_dataclass" => dataclasses_is_dataclass(args[0]),
         "fields" => dataclasses_fields(args[0]),
         "asdict" => dataclasses_asdict(args, &[]),
+        "astuple" => dataclasses_astuple(args, &[]),
         "dataclass" => dataclasses_dataclass(args, Vec::new()),
         "make_dataclass" => dataclasses_make_dataclass(args, &[]),
         // `Field[int]`/`InitVar[int]`: CPython installs
@@ -42,6 +43,7 @@ fn dataclasses_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)
         "field" => dataclasses_field(args, keywords),
         "replace" => dataclasses_replace(args[0], keywords),
         "asdict" => dataclasses_asdict(args, &keywords),
+        "astuple" => dataclasses_astuple(args, &keywords),
         "dataclass" => dataclasses_dataclass(args, keywords),
         "make_dataclass" => dataclasses_make_dataclass(args, &keywords),
         _ => exc::raise_with_message(
@@ -392,6 +394,141 @@ fn dataclasses_asdict(args: &[i64], keywords: &[(String, i64)]) -> i64 {
     }
     let roots = heap::root_values(&[object]);
     let result = asdict_inner(object, dict_factory, 0);
+    heap::release_roots(roots);
+    result
+}
+
+/// `dataclasses.astuple(obj)`: recursively converts a dataclass instance to a
+/// tuple of its field values.
+fn dataclasses_astuple(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    let mut object = args.first().copied();
+    for (keyword, item) in keywords {
+        match keyword.as_str() {
+            "obj" => {
+                if object.is_some() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "astuple() got multiple values for argument 'obj'",
+                    );
+                }
+                object = Some(*item);
+            }
+            other => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("astuple() got an unexpected keyword argument '{other}'"),
+                )
+            }
+        }
+    }
+    let Some(object) = object else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "astuple() missing required argument 'obj' (pos 1)",
+        );
+    };
+    if !dataclasses_is_instance(object) {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "astuple() should be called on dataclass instances",
+        );
+    }
+    let roots = heap::root_values(&[object]);
+    let result = astuple_inner(object, 0);
+    heap::release_roots(roots);
+    result
+}
+
+fn astuple_inner(item: i64, depth: usize) -> i64 {
+    if depth > MAX_ASDICT_DEPTH {
+        return exc::raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
+    }
+    if dataclasses_is_instance(item) {
+        return astuple_dataclass(item, depth);
+    }
+    if let Some(items) = value::as_tuple(item) {
+        let items = items.to_vec();
+        return astuple_sequence(&items, true, depth);
+    }
+    if let Some(items) = value::as_list(item) {
+        let items = items.to_vec();
+        return astuple_sequence(&items, false, depth);
+    }
+    if let Some(pairs) = value::as_dict(item) {
+        let pairs = pairs.to_vec();
+        let accumulator = value::dict_new(Vec::new());
+        let roots = heap::root_values(&[accumulator]);
+        for (key, value) in pairs {
+            let converted = astuple_inner(value, depth + 1);
+            if exc::pending() {
+                heap::release_roots(roots);
+                return NONE;
+            }
+            container::dict_set(accumulator, key, converted);
+        }
+        heap::release_roots(roots);
+        return accumulator;
+    }
+    item
+}
+
+fn astuple_sequence(items: &[i64], as_tuple: bool, depth: usize) -> i64 {
+    let accumulator = value::list_new(Vec::with_capacity(items.len()));
+    let roots = heap::root_values(&[accumulator]);
+    for item in items {
+        let converted = astuple_inner(*item, depth + 1);
+        if exc::pending() {
+            heap::release_roots(roots);
+            return NONE;
+        }
+        container::list_append(accumulator, converted);
+    }
+    let result = if as_tuple {
+        crate::core::builtins::tuple_from(accumulator)
+    } else {
+        accumulator
+    };
+    heap::release_roots(roots);
+    result
+}
+
+fn astuple_dataclass(instance: i64, depth: usize) -> i64 {
+    let fields = dataclasses_fields(instance);
+    if exc::pending() {
+        return NONE;
+    }
+    let Some(fields) = value::as_tuple(fields) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "astuple() should be called on dataclass instances",
+        );
+    };
+    let fields = fields.to_vec();
+    let accumulator = value::list_new(Vec::with_capacity(fields.len()));
+    let roots = heap::root_values(&[accumulator]);
+    for field in fields {
+        let Some(name) = value::instance_attr(field, "name")
+            .and_then(value::as_str)
+            .map(str::to_string)
+        else {
+            heap::release_roots(roots);
+            return exc::raise_with_message(TYPE_ERROR, "astuple() field is missing its name");
+        };
+        let raw = crate::core::methods::getattr(instance, name.as_ptr(), name.len());
+        if exc::pending() {
+            heap::release_roots(roots);
+            return NONE;
+        }
+        let raw_roots = heap::root_values(&[raw]);
+        let converted = astuple_inner(raw, depth + 1);
+        heap::release_roots(raw_roots);
+        if exc::pending() {
+            heap::release_roots(roots);
+            return NONE;
+        }
+        container::list_append(accumulator, converted);
+    }
+    let result = crate::core::builtins::tuple_from(accumulator);
     heap::release_roots(roots);
     result
 }
