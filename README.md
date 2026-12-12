@@ -35,11 +35,10 @@ both CPython 3.14.9 and Hydro; "importable" rows only show that a module loads.
 The two behaviour rows show what actually *runs*: `tests/modules` executes one
 program per stdlib module and `tests/packages` one application per top-100 PyPI
 package, each differentially against CPython (byte-identical output required).
-The stdlib bar uses the same denominator as the import row (every module), so
-modules that do not have a behaviour program yet count as not yet verified; the
-label states how many have one. The package bar counts the top-100 packages
-that can be tested: apps that fail under CPython itself (10) or cannot run
-offline (4) are excluded. The layer
+The bars use the same denominator as the import row / the top-100 list; the
+**orange** part is *not applicable* and not a Hydro failure: stdlib modules that
+have no behaviour program yet, apps that cannot run offline (4) and apps that
+already fail under CPython itself (10). The layer
 rows split the import matrix by implementation layer. Exact case lists live in
 [`docs/CPYTHON_TESTS.md`](docs/CPYTHON_TESTS.md) and
 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).

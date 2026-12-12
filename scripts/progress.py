@@ -27,12 +27,24 @@ STDLIB_REPORT = ROOT / "benchmarks/compat/latest.json"
 # not running, so these rows show what actually executes correctly.
 MODULES_REPORT = ROOT / "tests/modules/report.json"
 PACKAGES_REPORT = ROOT / "tests/packages/report.json"
+PINS = ROOT / "benchmarks/ecosystem/pins.json"
 OUTPUT = ROOT / "docs/progress.svg"
 
 GREEN = "#2da44e"
+ORANGE = "#f0883e"
 TRACK = "#d0d7de"
 TEXT = "#6e7781"
 STRONG = "#57606a"
+
+
+def _excluded_apps() -> int:
+    try:
+        return len(json.loads(PINS.read_text(encoding="utf-8"))["apps"]["excluded_cpython_fail"])
+    except (OSError, KeyError, ValueError):
+        return 0
+
+
+PACKAGES_EXCLUDED = _excluded_apps()
 
 
 def load(path: Path) -> dict:
@@ -44,38 +56,50 @@ def percentage(done: int, total: int) -> str:
     return f"{100 * done / total:.0f}%" if total else "n/a"
 
 
-def bar(done: int, total: int, x: int, y: int, width: int, height: int) -> str:
+def bar(done: int, total: int, x: int, y: int, width: int, height: int, na: int = 0) -> str:
+    """Green = passing, orange (right end) = not testable / no test yet.
+
+    The orange part is not a Hydro failure; it is kept in the bar so the
+    denominator stays honest.
+    """
     filled = 0 if not total else round(width * done / total)
-    return (
-        f'<rect x="{x}" y="{y}" width="{width}" height="{height}" rx="4" fill="{TRACK}"/>'
-        f'<rect x="{x}" y="{y}" width="{filled}" height="{height}" rx="4" fill="{GREEN}"/>'
-    )
+    orange = 0 if not total else round(width * na / total)
+    parts = [f'<rect x="{x}" y="{y}" width="{width}" height="{height}" rx="4" fill="{TRACK}"/>']
+    if orange:
+        parts.append(
+            f'<rect x="{x + width - orange}" y="{y}" width="{orange}" height="{height}" rx="4" fill="{ORANGE}"/>'
+        )
+    parts.append(f'<rect x="{x}" y="{y}" width="{filled}" height="{height}" rx="4" fill="{GREEN}"/>')
+    return "".join(parts)
 
 
-def row(label: str, done: int, total: int, y: int, strong: bool = False) -> str:
+def row(label: str, done: int, total: int, y: int, strong: bool = False, na: int = 0) -> str:
     label_colour = STRONG if strong else TEXT
     font_weight = ' font-weight="600"' if strong else ""
+    left = total - done - na
+    na_text = f" · {na} n/a" if na else ""
     return (
         f'<text x="24" y="{y + 15}" fill="{label_colour}" font-size="14"{font_weight}>'
         f"{escape(label)}</text>"
-        f"{bar(done, total, 340, y, 370, 14)}"
+        f"{bar(done, total, 340, y, 370, 14, na)}"
         f'<text x="790" y="{y + 15}" fill="{TEXT}" font-size="12">'
-        f"{done} done · {total - done} left · {percentage(done, total)}</text>"
+        f"{done} done · {left} left{na_text} · {percentage(done, total)}</text>"
     )
 
 
-def behaviour_counts(report: dict | None) -> tuple[int, int]:
-    """Return (passing, testable) for a tests/modules or tests/packages report.
+def behaviour_counts(report: dict | None, excluded: int = 0) -> tuple[int, int, int]:
+    """Return (passing, testable, not_applicable) for a behaviour report.
 
-    Programs that cannot be exercised offline or fail under CPython itself are
-    not part of the denominator.
+    not_applicable = programs that cannot run offline plus the apps removed
+    because they already fail under CPython itself (`excluded`).
     """
     if not report:
-        return 0, 0
-    skipped = {"not_testable_offline", "cpython_fail"}
+        return 0, 0, excluded
     results = report.get("results", [])
-    testable = [r for r in results if r.get("status") not in skipped]
-    return sum(1 for r in testable if r.get("status") == "pass"), len(testable)
+    not_testable = sum(1 for r in results if r.get("status") in {"not_testable_offline", "cpython_fail"})
+    testable = [r for r in results if r.get("status") not in {"not_testable_offline", "cpython_fail"}]
+    passing = sum(1 for r in testable if r.get("status") == "pass")
+    return passing, len(testable), not_testable + excluded
 
 
 def render(cpython: dict, stdlib: dict, modules: dict | None = None, packages: dict | None = None) -> str:
@@ -89,8 +113,10 @@ def render(cpython: dict, stdlib: dict, modules: dict | None = None, packages: d
         layer_rows.append(
             row(f"    {name}", layer["ok"], layer["total"], 168 + index * 30)
         )
-    module_pass, module_total = behaviour_counts(modules)
-    package_pass, package_total = behaviour_counts(packages)
+    module_pass, module_tested, module_na = behaviour_counts(modules)
+    package_pass, package_tested, package_na = behaviour_counts(packages, PACKAGES_EXCLUDED)
+    # Modules without a behaviour program yet are "no test", not failures.
+    module_untested = counts["total"] - module_tested - module_na
     svg_rows = [
         row(
             "CPython 3.14.9 Lib/test (relevant)",
@@ -101,17 +127,28 @@ def render(cpython: dict, stdlib: dict, modules: dict | None = None, packages: d
         ),
         row("Stdlib modules importable", counts["ok"], counts["total"], 72, True),
         row(
-            f"Stdlib modules run ({module_total} have tests)",
+            "Stdlib modules run (tests/modules)",
             module_pass,
             counts["total"],
             102,
             True,
+            module_untested + module_na,
         ),
-        row(f"PyPI top-100 apps run ({package_total} testable)", package_pass, package_total, 132, True),
+        row(
+            "PyPI top-100 apps run (tests/packages)",
+            package_pass,
+            package_tested + package_na,
+            132,
+            True,
+            package_na,
+        ),
         *layer_rows,
+        f'<rect x="24" y="294" width="10" height="10" rx="2" fill="{ORANGE}"/>'
+        f'<text x="40" y="303" fill="{TEXT}" font-size="12">orange = n/a: no test written yet, '
+        f"not testable offline, or already failing under CPython itself (not a Hydro failure)</text>",
     ]
     date = str(cpython.get("meta", {}).get("date") or stdlib["meta"]["date"])[:10]
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="960" height="294" viewBox="0 0 960 294" font-family="Arial, Helvetica, sans-serif" role="img" aria-label="Hydro compatibility progress">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="960" height="316" viewBox="0 0 960 316" font-family="Arial, Helvetica, sans-serif" role="img" aria-label="Hydro compatibility progress">
 <title>Hydro compatibility progress</title>
 <text x="24" y="22" fill="{STRONG}" font-size="16" font-weight="600">Hydro compatibility progress</text>
 <text x="936" y="22" text-anchor="end" fill="{TEXT}" font-size="12">{date}</text>
