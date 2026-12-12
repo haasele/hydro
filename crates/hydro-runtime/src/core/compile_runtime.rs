@@ -919,7 +919,8 @@ fn class_mangle_prefix(name: &str) -> Option<String> {
 /// Applies Python's private-name mangling inside a class body.
 fn mangle_private<'a>(name: &'a str, prefix: Option<&str>) -> std::borrow::Cow<'a, str> {
     if let Some(prefix) = prefix {
-        if name.starts_with("__") && !name.ends_with("__") {
+        // `_Py_Mangle` never mangles dotted import names.
+        if name.starts_with("__") && !name.ends_with("__") && !name.contains('.') {
             return std::borrow::Cow::Owned(format!("_{prefix}{name}"));
         }
     }
