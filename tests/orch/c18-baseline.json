@@ -1,0 +1,4206 @@
+{
+  "backlog": {
+    "by_error": [
+      {
+        "by_status": {
+          "timeout": 4
+        },
+        "count": 4,
+        "key": "Hydro timed out after 120s — idle: no CPU and no output for 15 s",
+        "tests": [
+          "test_ftplib.py",
+          "test_poplib.py",
+          "test_socket.py",
+          "test_thread.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 4
+        },
+        "count": 4,
+        "key": "OSError: Bad file descriptor",
+        "tests": [
+          "test_fileinput.py",
+          "test_netrc.py",
+          "test_select.py",
+          "test_shutil.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 3
+        },
+        "count": 3,
+        "key": "NameError: name 'reduction' is not defined",
+        "tests": [
+          "test_context.py",
+          "test_external_inspection.py",
+          "test_logging.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "AttributeError: module 'http.server' has no attribute 'HTTPSServer'",
+        "tests": [
+          "test_httpservers.py",
+          "test_wsgiref.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "TypeError: BufferedReader() raw must be a binary file object, not DecompressReader",
+        "tests": [
+          "test_bz2.py",
+          "test_lzma.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "TypeError: expanduser() argument must be a path string, not bytes",
+        "tests": [
+          "test_ntpath.py",
+          "test_posixpath.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "TypeError: list indices must be integers or slices, not instance",
+        "tests": [
+          "test_xml_etree.py",
+          "test_xml_etree_c.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "TypeError: posix_spawn: argv items must be str or bytes, not Path",
+        "tests": [
+          "test_getopt.py",
+          "test_optparse.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "TypeError: rename: src should be string, bytes or os.PathLike, not bytes",
+        "tests": [
+          "test_dbm.py",
+          "test_dbm_dumb.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "ValueError: Can't close the ZIP file while there is an open writing handle on it. Close the writing handle before closing the zip.",
+        "tests": [
+          "test_zipapp.py",
+          "test_zipimport_support.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path",
+        "tests": [
+          "test__interpchannels.py",
+          "test__interpreters.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "error[HYD0002]: module '_lsprof' not found: not supported on the import search path",
+        "tests": [
+          "test_cprofile.py",
+          "test_pstats.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "error[HYD0002]: module '_tkinter' not found: not supported on the import search path",
+        "tests": [
+          "test_tcl.py",
+          "test_ttk_textonly.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AssertionError: '&#65' != 'A' : unescape('&#65') should have returned 'A'",
+        "tests": [
+          "test_html.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AssertionError: 'f() takes from 1 to 2 positional argument[14 chars]iven' != 'KeywordOnlyArgTestCase.testTooManyPositio[80 chars]iven'",
+        "tests": [
+          "test_keywordonlyarg.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AssertionError: 'first line' != 'second line'",
+        "tests": [
+          "test_readline.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AssertionError: ('Bad return', ('profile', 0, 'max([0])'))",
+        "tests": [
+          "test_profile.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AssertionError: <http.client.HTTPMessage object> is not an instance of <class 'email.message.Message'> : object returned by 'info' is not an instance of email.message.Message",
+        "tests": [
+          "test_urllibnet.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AssertionError: Lists differ: ['Sta[36 chars]le \"<tea -c>\", line 14 in funcB', '  File \"<te[63 chars]le>'] != ['Sta[36 chars]le \"<string>\", line 14 in funcB', '  File \"<st[63 chars]le>']",
+        "tests": [
+          "test_faulthandler.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AssertionError: None != 'nonexisting-file'",
+        "tests": [
+          "test_dbm_ndbm.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: 'NoneType' object has no attribute 'has_stable_extractable_node'",
+        "tests": [
+          "test_uuid.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: 'Thread' object has no attribute '_children'",
+        "tests": [
+          "test_genericalias.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: 'code' object has no attribute '_varname_from_oparg'",
+        "tests": [
+          "test_peepholer.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: 'code' object has no attribute 'co_lnotab'",
+        "tests": [
+          "test_code.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: 'datetime' object has no attribute 'timetuple'",
+        "tests": [
+          "test_urllib2.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: 'object' object has no attribute 'name'",
+        "tests": [
+          "test_hmac.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: module 'http.server' has no attribute '__init__'",
+        "tests": [
+          "test_urllib2_localnet.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: module 'mimetypes' has no attribute 'MimeTypes.__init__'",
+        "tests": [
+          "test_mimetypes.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: module 'platform' has no attribute '_platform_cache'",
+        "tests": [
+          "test_platform.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: module 'site' has no attribute 'enablerlcompleter'",
+        "tests": [
+          "test_site.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: module 'socket' has no attribute '__enter__'",
+        "tests": [
+          "test_httplib.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: module 'socket' has no attribute 'close'",
+        "tests": [
+          "test_urllib_response.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: module 'ssl' has no attribute 'CHANNEL_BINDING_TYPES'",
+        "tests": [
+          "test_ssl.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: module 'statistics' has no attribute '_normal_dist_inv_cdf'",
+        "tests": [
+          "test_statistics.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "AttributeError: module 'threading' has no attribute 'settrace'",
+        "tests": [
+          "test_trace.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "ConnectionRefusedError: [Errno 111] Connection refused",
+        "tests": [
+          "test_smtplib.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "IndexError: tuple index out of range",
+        "tests": [
+          "test_dis.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "KeyError: 64",
+        "tests": [
+          "test_urllib.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "KeyError: b'key'",
+        "tests": [
+          "test_dbm_sqlite3.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "LookupError: unknown encoding: 'iso-8859-15'",
+        "tests": [
+          "test_minidom.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "ModuleNotFoundError: No module named '_TestFrozen__phello__'",
+        "tests": [
+          "test_frozen.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "NameError: name '_' is not defined",
+        "tests": [
+          "test_gettext.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "NameError: name 'x' is not defined",
+        "tests": [
+          "test_grammar.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "NotImplementedError: Hydro runs a single interpreter: modules are linked statically and no subinterpreter can be created or executed",
+        "tests": [
+          "test_syslog.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "NotImplementedError: ast.parse() does not support the 'async' statement in Hydro's runtime AST surface",
+        "tests": [
+          "test_type_comments.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "NotImplementedError: types.FunctionType() requires a Hydro function value as 'code': code objects are not reified by the runtime",
+        "tests": [
+          "test_generators.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "OSError: [Errno 97] Address family not supported by protocol",
+        "tests": [
+          "test_stat.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "OverflowError: randbytes() result exceeds the maximum size",
+        "tests": [
+          "test_zlib.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "RuntimeError: timeit statement source strings are not supported (no runtime compiler); pass a callable",
+        "tests": [
+          "test_timeit.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: %x format: an integer is required, not int",
+        "tests": [
+          "test_ipaddress.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: 'NoneType' object is not subscriptable",
+        "tests": [
+          "test_tracemalloc.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: 'generator' object can't be awaited",
+        "tests": [
+          "test_coroutines.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: 'tuple' object cannot be interpreted as an integer",
+        "tests": [
+          "test_sys_setprofile.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: BufferedReader() raw must be a binary file object, not GzipFile",
+        "tests": [
+          "test_gzip.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: Can't mix strings and bytes in path components",
+        "tests": [
+          "test_modulefinder.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: SocketIO.readline() takes at most 0 positional argument(s) (1 given)",
+        "tests": [
+          "test_smtpnet.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: abspath() argument must be a path string, not bytes",
+        "tests": [
+          "test_tempfile.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: class base of 'EventCollector' must be a class object or None, got 'function'",
+        "tests": [
+          "test_htmlparser.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: class constructor does not support keyword arguments",
+        "tests": [
+          "test_http_cookiejar.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: csv.reader() argument 1 must be a file object, not list",
+        "tests": [
+          "test_csv.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: datetime.isoformat() got an unexpected keyword argument 'timespec'",
+        "tests": [
+          "test_xmlrpc.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: descriptor '__getattribute__' for 'object' objects doesn't apply to a 'function' object",
+        "tests": [
+          "test_docxmlrpc.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: dircmp.__init__() takes at most 5 positional argument(s) (5 given)",
+        "tests": [
+          "test_filecmp.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: function takes 2 arguments (0 given)",
+        "tests": [
+          "test_positional_only_arg.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: int() argument must be a string, a bytes-like object or a real number, not 'memoryview'",
+        "tests": [
+          "test_int.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: keywords must be strings",
+        "tests": [
+          "test_configparser.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: source must be a string or bytes-like object, not 'instance'",
+        "tests": [
+          "test_fstring.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "TypeError: type instance doesn't define __round__ method",
+        "tests": [
+          "test_builtin.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "UnboundLocalError: cannot access local variable 'zstd' where it is not associated with a value",
+        "tests": [
+          "test_tarfile.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "UnicodeEncodeError: 'latin-1' codec can't encode character '\\u{20ac}' in position 60: character is not representable in the codec",
+        "tests": [
+          "test_sax.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "ValueError: Can't write to ZIP archive while an open writing handle exists.",
+        "tests": [
+          "test_zipimport.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "ValueError: unmarshallable object",
+        "tests": [
+          "test_marshal.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "error[HYD0001]: invalid syntax: source code cannot contain null bytes",
+        "tests": [
+          "test_argparse.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "error[HYD0002]: module '_A__mangled_mod' is not supported yet",
+        "tests": [
+          "test_compile.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "error[HYD0103]: 'module' object is not callable",
+        "tests": [
+          "test_typing.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "error[HYD0103]: InitTakesArg() missing 1 required positional argument: 'arg'",
+        "tests": [
+          "test_opcache.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "error[HYD0103]: byteskeydict() takes at most 0 positional argument(s)",
+        "tests": [
+          "test_shelve.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "error[HYD0201]: module '_ctypes' has no attribute 'CopyComPointer'",
+        "tests": [
+          "test_codecs.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "fatal runtime error: stack overflow, aborting",
+        "tests": [
+          "test_pyexpat.py"
+        ]
+      }
+    ],
+    "by_module": [
+      {
+        "by_status": {
+          "hydro_fail": 73,
+          "timeout": 4
+        },
+        "count": 77,
+        "key": "(unclassified)",
+        "tests": [
+          "test_argparse.py",
+          "test_builtin.py",
+          "test_bz2.py",
+          "test_code.py",
+          "test_configparser.py",
+          "test_context.py",
+          "test_coroutines.py",
+          "test_csv.py",
+          "test_dbm.py",
+          "test_dbm_dumb.py",
+          "test_dbm_ndbm.py",
+          "test_dbm_sqlite3.py",
+          "test_dis.py",
+          "test_docxmlrpc.py",
+          "test_external_inspection.py",
+          "test_faulthandler.py",
+          "test_filecmp.py",
+          "test_fileinput.py",
+          "test_fstring.py",
+          "test_ftplib.py",
+          "test_generators.py",
+          "test_genericalias.py",
+          "test_getopt.py",
+          "test_gettext.py",
+          "test_grammar.py",
+          "test_gzip.py",
+          "test_hmac.py",
+          "test_html.py",
+          "test_htmlparser.py",
+          "test_http_cookiejar.py",
+          "test_int.py",
+          "test_ipaddress.py",
+          "test_keywordonlyarg.py",
+          "test_logging.py",
+          "test_lzma.py",
+          "test_marshal.py",
+          "test_minidom.py",
+          "test_modulefinder.py",
+          "test_netrc.py",
+          "test_ntpath.py",
+          "test_opcache.py",
+          "test_optparse.py",
+          "test_peepholer.py",
+          "test_poplib.py",
+          "test_positional_only_arg.py",
+          "test_posixpath.py",
+          "test_profile.py",
+          "test_pyexpat.py",
+          "test_readline.py",
+          "test_sax.py",
+          "test_select.py",
+          "test_shelve.py",
+          "test_shutil.py",
+          "test_smtplib.py",
+          "test_smtpnet.py",
+          "test_socket.py",
+          "test_stat.py",
+          "test_sys_setprofile.py",
+          "test_syslog.py",
+          "test_tarfile.py",
+          "test_tempfile.py",
+          "test_thread.py",
+          "test_timeit.py",
+          "test_tracemalloc.py",
+          "test_type_comments.py",
+          "test_typing.py",
+          "test_urllib.py",
+          "test_urllib2.py",
+          "test_urllibnet.py",
+          "test_uuid.py",
+          "test_xml_etree.py",
+          "test_xml_etree_c.py",
+          "test_xmlrpc.py",
+          "test_zipapp.py",
+          "test_zipimport.py",
+          "test_zipimport_support.py",
+          "test_zlib.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 3
+        },
+        "count": 3,
+        "key": "http.server",
+        "tests": [
+          "test_httpservers.py",
+          "test_urllib2_localnet.py",
+          "test_wsgiref.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "_interpreters",
+        "tests": [
+          "test__interpchannels.py",
+          "test__interpreters.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "_lsprof",
+        "tests": [
+          "test_cprofile.py",
+          "test_pstats.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "_tkinter",
+        "tests": [
+          "test_tcl.py",
+          "test_ttk_textonly.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 2
+        },
+        "count": 2,
+        "key": "socket",
+        "tests": [
+          "test_httplib.py",
+          "test_urllib_response.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "_A__mangled_mod",
+        "tests": [
+          "test_compile.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "_TestFrozen__phello__",
+        "tests": [
+          "test_frozen.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "_ctypes",
+        "tests": [
+          "test_codecs.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "mimetypes",
+        "tests": [
+          "test_mimetypes.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "platform",
+        "tests": [
+          "test_platform.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "site",
+        "tests": [
+          "test_site.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "ssl",
+        "tests": [
+          "test_ssl.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "statistics",
+        "tests": [
+          "test_statistics.py"
+        ]
+      },
+      {
+        "by_status": {
+          "hydro_fail": 1
+        },
+        "count": 1,
+        "key": "threading",
+        "tests": [
+          "test_trace.py"
+        ]
+      }
+    ]
+  },
+  "meta": {
+    "checkpoint": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/results.jsonl",
+    "complete": true,
+    "cpython": {
+      "path": "/home/lh/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/bin/python3.14",
+      "version": "3.14.9"
+    },
+    "cwd": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro",
+    "date": "2026-12-12T11:58:35Z",
+    "elapsed_seconds": 1372.1,
+    "hydro": {
+      "path": "/home/lh/Documents/GitHub/private/haasele/lanes/1/tea/target/release/tea",
+      "version": "tea 0.1.0"
+    },
+    "interrupted": false,
+    "json_path": "tests/orch/c18-baseline.json",
+    "log_dir": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official",
+    "md_path": "tests/orch/c18-baseline.md",
+    "options": {
+      "idle_seconds": 15.0,
+      "limit": null,
+      "min_avail_mb": 1500,
+      "only": [
+        "test__interpchannels",
+        "test__interpreters",
+        "test_abc",
+        "test_argparse",
+        "test_builtin",
+        "test_bz2",
+        "test_code",
+        "test_codecmaps_cn",
+        "test_codecmaps_hk",
+        "test_codecmaps_jp",
+        "test_codecmaps_kr",
+        "test_codecmaps_tw",
+        "test_codecs",
+        "test_compile",
+        "test_configparser",
+        "test_context",
+        "test_coroutines",
+        "test_cprofile",
+        "test_csv",
+        "test_dbm",
+        "test_dbm_dumb",
+        "test_dbm_ndbm",
+        "test_dbm_sqlite3",
+        "test_dis",
+        "test_docxmlrpc",
+        "test_external_inspection",
+        "test_faulthandler",
+        "test_filecmp",
+        "test_fileinput",
+        "test_finalization",
+        "test_frozen",
+        "test_fstring",
+        "test_ftplib",
+        "test_generators",
+        "test_genericalias",
+        "test_getopt",
+        "test_gettext",
+        "test_global",
+        "test_grammar",
+        "test_gzip",
+        "test_hmac",
+        "test_html",
+        "test_htmlparser",
+        "test_http_cookiejar",
+        "test_httplib",
+        "test_httpservers",
+        "test_int",
+        "test_ipaddress",
+        "test_keywordonlyarg",
+        "test_logging",
+        "test_lzma",
+        "test_marshal",
+        "test_mimetypes",
+        "test_minidom",
+        "test_modulefinder",
+        "test_netrc",
+        "test_ntpath",
+        "test_opcache",
+        "test_optparse",
+        "test_peepholer",
+        "test_platform",
+        "test_poplib",
+        "test_positional_only_arg",
+        "test_posixpath",
+        "test_profile",
+        "test_pstats",
+        "test_pulldom",
+        "test_pyexpat",
+        "test_readline",
+        "test_sax",
+        "test_select",
+        "test_shelve",
+        "test_shutil",
+        "test_site",
+        "test_smtplib",
+        "test_smtpnet",
+        "test_socket",
+        "test_ssl",
+        "test_stat",
+        "test_statistics",
+        "test_sys_setprofile",
+        "test_syslog",
+        "test_tarfile",
+        "test_tcl",
+        "test_tempfile",
+        "test_thread",
+        "test_timeit",
+        "test_trace",
+        "test_tracemalloc",
+        "test_ttk_textonly",
+        "test_type_comments",
+        "test_typing",
+        "test_urllib",
+        "test_urllib2",
+        "test_urllib2_localnet",
+        "test_urllib_response",
+        "test_urllibnet",
+        "test_uuid",
+        "test_wsgiref",
+        "test_xml_dom_minicompat",
+        "test_xml_etree",
+        "test_xml_etree_c",
+        "test_xmlrpc",
+        "test_zipapp",
+        "test_zipimport",
+        "test_zipimport_support",
+        "test_zlib"
+      ],
+      "oracle_cache": true,
+      "relevant": true,
+      "resume": false,
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "workers": 2
+    },
+    "python_target": "3.14.9",
+    "skipped_irrelevant": [],
+    "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9"
+  },
+  "summary": {
+    "backlog": 97,
+    "by_status": {
+      "cpython_fail": 0,
+      "error": 0,
+      "expected_fail": 0,
+      "hydro_fail": 93,
+      "hydro_pass": 10,
+      "memkill": 0,
+      "timeout": 4,
+      "zero_tests": 0
+    },
+    "completed": 107,
+    "failed": 97,
+    "passed": 10,
+    "selected": 107
+  },
+  "tests": [
+    {
+      "cpython": {
+        "duration_ms": 1252.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path",
+      "generated": "2026-12-12T11:35:45Z",
+      "hydro": {
+        "duration_ms": 516.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test__interpchannels.log",
+      "min_avail_mb": 1500,
+      "module": "_interpreters",
+      "name": "test__interpchannels.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1753.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path",
+      "generated": "2026-12-12T11:35:45Z",
+      "hydro": {
+        "duration_ms": 528.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test__interpreters.log",
+      "min_avail_mb": 1500,
+      "module": "_interpreters",
+      "name": "test__interpreters.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 74 test(s)",
+      "generated": "2026-12-12T11:35:45Z",
+      "hydro": {
+        "duration_ms": 527.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_abc.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_abc.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 3253.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0001]: invalid syntax: source code cannot contain null bytes",
+      "generated": "2026-12-12T11:36:14Z",
+      "hydro": {
+        "duration_ms": 29176.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_script_compiled",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_argparse.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_argparse.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: type instance doesn't define __round__ method",
+      "generated": "2026-12-12T11:36:19Z",
+      "hydro": {
+        "duration_ms": 33729.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_type_typeparams",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_builtin.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_builtin.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: BufferedReader() raw must be a binary file object, not DecompressReader",
+      "generated": "2026-12-12T11:36:32Z",
+      "hydro": {
+        "duration_ms": 17544.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "testPickle",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_bz2.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_bz2.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: 'code' object has no attribute 'co_lnotab'",
+      "generated": "2026-12-12T11:36:50Z",
+      "hydro": {
+        "duration_ms": 30979.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "__main__",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_code.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_code.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 9 test(s)",
+      "generated": "2026-12-12T11:36:55Z",
+      "hydro": {
+        "duration_ms": 22600.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_codecmaps_cn.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_codecmaps_cn.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 3 test(s)",
+      "generated": "2026-12-12T11:37:09Z",
+      "hydro": {
+        "duration_ms": 19029.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_codecmaps_hk.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_codecmaps_hk.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 15 test(s)",
+      "generated": "2026-12-12T11:37:18Z",
+      "hydro": {
+        "duration_ms": 23346.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_codecmaps_jp.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_codecmaps_jp.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 500.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 9 test(s)",
+      "generated": "2026-12-12T11:37:29Z",
+      "hydro": {
+        "duration_ms": 20056.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_codecmaps_kr.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_codecmaps_kr.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 6 test(s)",
+      "generated": "2026-12-12T11:37:38Z",
+      "hydro": {
+        "duration_ms": 20319.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_codecmaps_tw.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_codecmaps_tw.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0201]: module '_ctypes' has no attribute 'CopyComPointer'",
+      "generated": "2026-12-12T11:37:35Z",
+      "hydro": {
+        "duration_ms": 5081.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_codecs.log",
+      "min_avail_mb": 1500,
+      "module": "_ctypes",
+      "name": "test_codecs.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 4254.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0002]: module '_A__mangled_mod' is not supported yet",
+      "generated": "2026-12-12T11:37:39Z",
+      "hydro": {
+        "duration_ms": 4056.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_compile.log",
+      "min_avail_mb": 1500,
+      "module": "_A__mangled_mod",
+      "name": "test_compile.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1001.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: keywords must be strings",
+      "generated": "2026-12-12T11:39:02Z",
+      "hydro": {
+        "duration_ms": 84064.7,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_section_bracket_in_key",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_configparser.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_configparser.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1001.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "NameError: name 'reduction' is not defined",
+      "generated": "2026-12-12T11:38:05Z",
+      "hydro": {
+        "duration_ms": 25378.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_context.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_context.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: 'generator' object can't be awaited",
+      "generated": "2026-12-12T11:38:23Z",
+      "hydro": {
+        "duration_ms": 18022.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_origin_tracking_warning",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_coroutines.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_coroutines.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1001.7,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0002]: module '_lsprof' not found: not supported on the import search path",
+      "generated": "2026-12-12T11:38:25Z",
+      "hydro": {
+        "duration_ms": 266.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_cprofile.log",
+      "min_avail_mb": 1500,
+      "module": "_lsprof",
+      "name": "test_cprofile.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: csv.reader() argument 1 must be a file object, not list",
+      "generated": "2026-12-12T11:38:44Z",
+      "hydro": {
+        "duration_ms": 18297.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_sniff_space_delimiter",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_csv.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_csv.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 2253.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: rename: src should be string, bytes or os.PathLike, not bytes",
+      "generated": "2026-12-12T11:39:05Z",
+      "hydro": {
+        "duration_ms": 21323.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_keys",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_dbm.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_dbm.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: rename: src should be string, bytes or os.PathLike, not bytes",
+      "generated": "2026-12-12T11:39:22Z",
+      "hydro": {
+        "duration_ms": 19308.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_write_write_read",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_dbm_dumb.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_dbm_dumb.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AssertionError: None != 'nonexisting-file'",
+      "generated": "2026-12-12T11:39:21Z",
+      "hydro": {
+        "duration_ms": 15754.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_nonexisting_file",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_dbm_ndbm.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_dbm_ndbm.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 3504.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "KeyError: b'key'",
+      "generated": "2026-12-12T11:39:43Z",
+      "hydro": {
+        "duration_ms": 21853.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_readwrite_unique_key",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_dbm_sqlite3.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_dbm_sqlite3.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "IndexError: tuple index out of range",
+      "generated": "2026-12-12T11:39:39Z",
+      "hydro": {
+        "duration_ms": 17020.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_dis.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_dis.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 2753.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: descriptor '__getattribute__' for 'object' objects doesn't apply to a 'function' object",
+      "generated": "2026-12-12T11:40:12Z",
+      "hydro": {
+        "duration_ms": 33278.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_valid_get_response",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_docxmlrpc.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_docxmlrpc.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 2503.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "NameError: name 'reduction' is not defined",
+      "generated": "2026-12-12T11:40:13Z",
+      "hydro": {
+        "duration_ms": 27424.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_external_inspection.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_external_inspection.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 18516.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AssertionError: Lists differ: ['Sta[36 chars]le \"<tea -c>\", line 14 in funcB', '  File \"<te[63 chars]le>'] != ['Sta[36 chars]le \"<string>\", line 14 in funcB', '  File \"<st[63 chars]le>']",
+      "generated": "2026-12-12T11:41:10Z",
+      "hydro": {
+        "duration_ms": 39343.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_truncate",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_faulthandler.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_faulthandler.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 252.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: dircmp.__init__() takes at most 5 positional argument(s) (5 given)",
+      "generated": "2026-12-12T11:40:27Z",
+      "hydro": {
+        "duration_ms": 14445.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_dircmp_shallow_is_keyword_only",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_filecmp.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_filecmp.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "OSError: Bad file descriptor",
+      "generated": "2026-12-12T11:40:43Z",
+      "hydro": {
+        "duration_ms": 15736.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_readline_os_fstat_raises_OSError",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_fileinput.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_fileinput.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 18 test(s)",
+      "generated": "2026-12-12T11:41:00Z",
+      "hydro": {
+        "duration_ms": 17517.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_finalization.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_finalization.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "ModuleNotFoundError: No module named '_TestFrozen__phello__'",
+      "generated": "2026-12-12T11:41:15Z",
+      "hydro": {
+        "duration_ms": 14210.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_unfrozen_submodule_in_frozen_package",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_frozen.log",
+      "min_avail_mb": 1500,
+      "module": "_TestFrozen__phello__",
+      "name": "test_frozen.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1002.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: source must be a string or bytes-like object, not 'instance'",
+      "generated": "2026-12-12T11:41:28Z",
+      "hydro": {
+        "duration_ms": 18278.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_syntax_warning_infinite_recursion_in_file",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_fstring.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_fstring.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 7256.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Hydro timed out after 120s — idle: no CPU and no output for 15 s",
+      "generated": "2026-12-12T11:41:55Z",
+      "hydro": {
+        "duration_ms": 32524.0,
+        "exit": -15,
+        "mem_killed": false,
+        "timed_out": true
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_ftplib.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_ftplib.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "timeout",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": "idle: no CPU and no output for 15 s"
+    },
+    {
+      "cpython": {
+        "duration_ms": 752.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "NotImplementedError: types.FunctionType() requires a Hydro function value as 'code': code objects are not reified by the runtime",
+      "generated": "2026-12-12T11:42:08Z",
+      "hydro": {
+        "duration_ms": 39601.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "refleaks",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_generators.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_generators.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: 'Thread' object has no attribute '_children'",
+      "generated": "2026-12-12T11:42:17Z",
+      "hydro": {
+        "duration_ms": 22092.0,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_genericalias.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_genericalias.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: posix_spawn: argv items must be str or bytes, not Path",
+      "generated": "2026-12-12T11:42:35Z",
+      "hydro": {
+        "duration_ms": 26921.7,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_gnu_getopt",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_getopt.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_getopt.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "NameError: name '_' is not defined",
+      "generated": "2026-12-12T11:42:37Z",
+      "hydro": {
+        "duration_ms": 19035.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_plural_wrong_context_forms",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_gettext.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_gettext.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 20 test(s)",
+      "generated": "2026-12-12T11:42:50Z",
+      "hydro": {
+        "duration_ms": 15221.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_global.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_global.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 502.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "NameError: name 'x' is not defined",
+      "generated": "2026-12-12T11:42:59Z",
+      "hydro": {
+        "duration_ms": 22335.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_warn_missed_comma",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_grammar.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_grammar.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1752.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: BufferedReader() raw must be a binary file object, not GzipFile",
+      "generated": "2026-12-12T11:43:14Z",
+      "hydro": {
+        "duration_ms": 23631.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_decompress_stdin_stdout",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_gzip.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_gzip.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: 'object' object has no attribute 'name'",
+      "generated": "2026-12-12T11:43:19Z",
+      "hydro": {
+        "duration_ms": 19280.7,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_hmac_digest_reject_memoryview_for_key",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_hmac.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_hmac.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AssertionError: '&#65' != 'A' : unescape('&#65') should have returned 'A'",
+      "generated": "2026-12-12T11:43:14Z",
+      "hydro": {
+        "duration_ms": 267.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_unescape",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_html.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_html.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1001.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: class base of 'EventCollector' must be a class object or None, got 'function'",
+      "generated": "2026-12-12T11:43:36Z",
+      "hydro": {
+        "duration_ms": 22088.7,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_htmlparser.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_htmlparser.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: class constructor does not support keyword arguments",
+      "generated": "2026-12-12T11:43:37Z",
+      "hydro": {
+        "duration_ms": 18536.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_magic_is_not_unicode",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_http_cookiejar.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_http_cookiejar.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 2502.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: module 'socket' has no attribute '__enter__'",
+      "generated": "2026-12-12T11:43:58Z",
+      "hydro": {
+        "duration_ms": 21841.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_tunnel_debuglog",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_httplib.log",
+      "min_avail_mb": 1500,
+      "module": "socket",
+      "name": "test_httplib.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 4004.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: module 'http.server' has no attribute 'HTTPSServer'",
+      "generated": "2026-12-12T11:43:57Z",
+      "hydro": {
+        "duration_ms": 19807.0,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_httpservers.log",
+      "min_avail_mb": 1500,
+      "module": "http.server",
+      "name": "test_httpservers.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 41036.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: int() argument must be a string, a bytes-like object or a real number, not 'memoryview'",
+      "generated": "2026-12-12T11:45:00Z",
+      "hydro": {
+        "duration_ms": 21317.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_pylong_str_to_int",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_int.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_int.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: %x format: an integer is required, not int",
+      "generated": "2026-12-12T11:44:16Z",
+      "hydro": {
+        "duration_ms": 17786.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "testV6HashIsNotConstant",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_ipaddress.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_ipaddress.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AssertionError: 'f() takes from 1 to 2 positional argument[14 chars]iven' != 'KeywordOnlyArgTestCase.testTooManyPositio[80 chars]iven'",
+      "generated": "2026-12-12T11:44:16Z",
+      "hydro": {
+        "duration_ms": 266.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "testTooManyPositionalErrorMessage",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_keywordonlyarg.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_keywordonlyarg.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 22269.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "NameError: name 'reduction' is not defined",
+      "generated": "2026-12-12T11:45:06Z",
+      "hydro": {
+        "duration_ms": 28166.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_logging.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_logging.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: BufferedReader() raw must be a binary file object, not DecompressReader",
+      "generated": "2026-12-12T11:45:17Z",
+      "hydro": {
+        "duration_ms": 16996.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_write_to_fileobj_with_int_name",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_lzma.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_lzma.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "ValueError: unmarshallable object",
+      "generated": "2026-12-12T11:45:21Z",
+      "hydro": {
+        "duration_ms": 14199.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_slice",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_marshal.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_marshal.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1001.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: module 'mimetypes' has no attribute 'MimeTypes.__init__'",
+      "generated": "2026-12-12T11:45:30Z",
+      "hydro": {
+        "duration_ms": 13444.8,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_unknown_flag",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_mimetypes.log",
+      "min_avail_mb": 1500,
+      "module": "mimetypes",
+      "name": "test_mimetypes.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "LookupError: unknown encoding: 'iso-8859-15'",
+      "generated": "2026-12-12T11:45:39Z",
+      "hydro": {
+        "duration_ms": 18249.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "testAppendChildNoQuadraticComplexity",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_minidom.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_minidom.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: Can't mix strings and bytes in path components",
+      "generated": "2026-12-12T11:45:44Z",
+      "hydro": {
+        "duration_ms": 13440.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_syntax_error",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_modulefinder.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_modulefinder.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "OSError: Bad file descriptor",
+      "generated": "2026-12-12T11:45:54Z",
+      "hydro": {
+        "duration_ms": 14968.7,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_security",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_netrc.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_netrc.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: expanduser() argument must be a path string, not bytes",
+      "generated": "2026-12-12T11:46:09Z",
+      "hydro": {
+        "duration_ms": 24383.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_path_expandvars",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_ntpath.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_ntpath.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0103]: InitTakesArg() missing 1 required positional argument: 'arg'",
+      "generated": "2026-12-12T11:45:59Z",
+      "hydro": {
+        "duration_ms": 4065.0,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_opcache.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_opcache.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: posix_spawn: argv items must be str or bytes, not Path",
+      "generated": "2026-12-12T11:46:17Z",
+      "hydro": {
+        "duration_ms": 17803.0,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_wrap_columns",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_optparse.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_optparse.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1503.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: 'code' object has no attribute '_varname_from_oparg'",
+      "generated": "2026-12-12T11:46:33Z",
+      "hydro": {
+        "duration_ms": 24353.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_unoptimized_if_unconsumed",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_peepholer.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_peepholer.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: module 'platform' has no attribute '_platform_cache'",
+      "generated": "2026-12-12T11:46:36Z",
+      "hydro": {
+        "duration_ms": 18538.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_uname_copy",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_platform.log",
+      "min_avail_mb": 1500,
+      "module": "platform",
+      "name": "test_platform.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 6506.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Hydro timed out after 120s — idle: no CPU and no output for 15 s",
+      "generated": "2026-12-12T11:47:14Z",
+      "hydro": {
+        "duration_ms": 34530.0,
+        "exit": -15,
+        "mem_killed": false,
+        "timed_out": true
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_poplib.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_poplib.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "timeout",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": "idle: no CPU and no output for 15 s"
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: function takes 2 arguments (0 given)",
+      "generated": "2026-12-12T11:46:51Z",
+      "hydro": {
+        "duration_ms": 15492.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_serialization",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_positional_only_arg.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_positional_only_arg.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: expanduser() argument must be a path string, not bytes",
+      "generated": "2026-12-12T11:47:10Z",
+      "hydro": {
+        "duration_ms": 18533.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_path_expandvars",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_posixpath.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_posixpath.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AssertionError: ('Bad return', ('profile', 0, 'max([0])'))",
+      "generated": "2026-12-12T11:47:32Z",
+      "hydro": {
+        "duration_ms": 21586.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_runctx",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_profile.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_profile.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0002]: module '_lsprof' not found: not supported on the import search path",
+      "generated": "2026-12-12T11:47:15Z",
+      "hydro": {
+        "duration_ms": 258.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_pstats.log",
+      "min_avail_mb": 1500,
+      "module": "_lsprof",
+      "name": "test_pstats.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 11 test(s)",
+      "generated": "2026-12-12T11:47:33Z",
+      "hydro": {
+        "duration_ms": 18293.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_pulldom.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_pulldom.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "fatal runtime error: stack overflow, aborting",
+      "generated": "2026-12-12T11:47:48Z",
+      "hydro": {
+        "duration_ms": 16520.8,
+        "exit": -6,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_pyexpat.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_pyexpat.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AssertionError: 'first line' != 'second line'",
+      "generated": "2026-12-12T11:48:29Z",
+      "hydro": {
+        "duration_ms": 55614.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_set_complete_delims",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_readline.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_readline.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "UnicodeEncodeError: 'latin-1' codec can't encode character '\\u{20ac}' in position 60: character is not representable in the codec",
+      "generated": "2026-12-12T11:48:08Z",
+      "hydro": {
+        "duration_ms": 19567.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_flush_reparse_deferral_enabled",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_sax.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_sax.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1752.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "OSError: Bad file descriptor",
+      "generated": "2026-12-12T11:48:25Z",
+      "hydro": {
+        "duration_ms": 17523.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_disallow_instantiation",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_select.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_select.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 16264.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0103]: byteskeydict() takes at most 0 positional argument(s)",
+      "generated": "2026-12-12T11:48:45Z",
+      "hydro": {
+        "duration_ms": 3809.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_shelve.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_shelve.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "OSError: Bad file descriptor",
+      "generated": "2026-12-12T11:48:48Z",
+      "hydro": {
+        "duration_ms": 17516.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_shutil.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_shutil.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1251.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: module 'site' has no attribute 'enablerlcompleter'",
+      "generated": "2026-12-12T11:49:04Z",
+      "hydro": {
+        "duration_ms": 17012.7,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_underpth_nosite_file",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_site.log",
+      "min_avail_mb": 1500,
+      "module": "site",
+      "name": "test_site.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1752.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "ConnectionRefusedError: [Errno 111] Connection refused",
+      "generated": "2026-12-12T11:49:17Z",
+      "hydro": {
+        "duration_ms": 29418.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "testAUTH_PLAIN_initial_response_login",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_smtplib.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_smtplib.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 3003.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: SocketIO.readline() takes at most 0 positional argument(s) (1 given)",
+      "generated": "2026-12-12T11:49:20Z",
+      "hydro": {
+        "duration_ms": 16762.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_connect_using_sslcontext_verified",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_smtpnet.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_smtpnet.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 43788.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Hydro timed out after 120s — idle: no CPU and no output for 15 s",
+      "generated": "2026-12-12T11:51:39Z",
+      "hydro": {
+        "duration_ms": 39904.1,
+        "exit": -15,
+        "mem_killed": false,
+        "timed_out": true
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_socket.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_socket.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "timeout",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": "idle: no CPU and no output for 15 s"
+    },
+    {
+      "cpython": {
+        "duration_ms": 25522.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: module 'ssl' has no attribute 'CHANNEL_BINDING_TYPES'",
+      "generated": "2026-12-12T11:50:07Z",
+      "hydro": {
+        "duration_ms": 21072.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_ssl.log",
+      "min_avail_mb": 1500,
+      "module": "ssl",
+      "name": "test_ssl.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "OSError: [Errno 97] Address family not supported by protocol",
+      "generated": "2026-12-12T11:50:22Z",
+      "hydro": {
+        "duration_ms": 14969.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_stat.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_stat.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 14013.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: module 'statistics' has no attribute '_normal_dist_inv_cdf'",
+      "generated": "2026-12-12T11:51:07Z",
+      "hydro": {
+        "duration_ms": 44551.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "assertApproxEqual",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_statistics.log",
+      "min_avail_mb": 1500,
+      "module": "statistics",
+      "name": "test_statistics.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: 'tuple' object cannot be interpreted as an integer",
+      "generated": "2026-12-12T11:51:07Z",
+      "hydro": {
+        "duration_ms": 767.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_method_with_c_function",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_sys_setprofile.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_sys_setprofile.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "NotImplementedError: Hydro runs a single interpreter: modules are linked statically and no subinterpreter can be created or executed",
+      "generated": "2026-12-12T11:51:31Z",
+      "hydro": {
+        "duration_ms": 23674.0,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_openlog",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_syslog.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_syslog.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 10259.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "UnboundLocalError: cannot access local variable 'zstd' where it is not associated with a value",
+      "generated": "2026-12-12T11:52:16Z",
+      "hydro": {
+        "duration_ms": 44678.7,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_tarfile.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_tarfile.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 502.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0002]: module '_tkinter' not found: not supported on the import search path",
+      "generated": "2026-12-12T11:51:40Z",
+      "hydro": {
+        "duration_ms": 515.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_tcl.log",
+      "min_avail_mb": 1500,
+      "module": "_tkinter",
+      "name": "test_tcl.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: abspath() argument must be a path string, not bytes",
+      "generated": "2026-12-12T11:52:16Z",
+      "hydro": {
+        "duration_ms": 36353.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_warnings_on_cleanup",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_tempfile.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_tempfile.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1502.5,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Hydro timed out after 120s — idle: no CPU and no output for 15 s",
+      "generated": "2026-12-12T11:52:57Z",
+      "hydro": {
+        "duration_ms": 39829.6,
+        "exit": -15,
+        "mem_killed": false,
+        "timed_out": true
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_thread.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_thread.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "timeout",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": "idle: no CPU and no output for 15 s"
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "RuntimeError: timeit statement source strings are not supported (no runtime compiler); pass a callable",
+      "generated": "2026-12-12T11:52:34Z",
+      "hydro": {
+        "duration_ms": 17559.8,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_timer_invalid_stmt",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_timeit.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_timeit.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 2002.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: module 'threading' has no attribute 'settrace'",
+      "generated": "2026-12-12T11:52:50Z",
+      "hydro": {
+        "duration_ms": 16659.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_sys_argv_list",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_trace.log",
+      "min_avail_mb": 1500,
+      "module": "threading",
+      "name": "test_trace.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1251.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: 'NoneType' object is not subscriptable",
+      "generated": "2026-12-12T11:53:17Z",
+      "hydro": {
+        "duration_ms": 25117.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_late_untrack",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_tracemalloc.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_tracemalloc.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.1,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0002]: module '_tkinter' not found: not supported on the import search path",
+      "generated": "2026-12-12T11:52:58Z",
+      "hydro": {
+        "duration_ms": 515.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_ttk_textonly.log",
+      "min_avail_mb": 1500,
+      "module": "_tkinter",
+      "name": "test_ttk_textonly.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "NotImplementedError: ast.parse() does not support the 'async' statement in Hydro's runtime AST surface",
+      "generated": "2026-12-12T11:53:15Z",
+      "hydro": {
+        "duration_ms": 17256.7,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_underscorednumber",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_type_comments.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_type_comments.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 751.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "error[HYD0103]: 'module' object is not callable",
+      "generated": "2026-12-12T11:53:28Z",
+      "hydro": {
+        "duration_ms": 12435.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_typing.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_typing.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "KeyError: 64",
+      "generated": "2026-12-12T11:53:33Z",
+      "hydro": {
+        "duration_ms": 15971.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_url_path_with_newline_header_injection_rejected",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_urllib.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_urllib.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 17263.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: 'datetime' object has no attribute 'timetuple'",
+      "generated": "2026-12-12T11:53:52Z",
+      "hydro": {
+        "duration_ms": 23343.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_proxy_no_proxy",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_urllib2.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_urllib2.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1752.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: module 'http.server' has no attribute '__init__'",
+      "generated": "2026-12-12T11:53:50Z",
+      "hydro": {
+        "duration_ms": 17012.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_sending_headers_camel",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_urllib2_localnet.log",
+      "min_avail_mb": 1500,
+      "module": "http.server",
+      "name": "test_urllib2_localnet.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: module 'socket' has no attribute 'close'",
+      "generated": "2026-12-12T11:54:07Z",
+      "hydro": {
+        "duration_ms": 17769.3,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_with",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_urllib_response.log",
+      "min_avail_mb": 1500,
+      "module": "socket",
+      "name": "test_urllib_response.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 3504.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AssertionError: <http.client.HTTPMessage object> is not an instance of <class 'email.message.Message'> : object returned by 'info' is not an instance of email.message.Message",
+      "generated": "2026-12-12T11:54:12Z",
+      "hydro": {
+        "duration_ms": 20050.1,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_header",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_urllibnet.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_urllibnet.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: 'NoneType' object has no attribute 'has_stable_extractable_node'",
+      "generated": "2026-12-12T11:54:23Z",
+      "hydro": {
+        "duration_ms": 15992.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_uuid.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_uuid.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 503.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "AttributeError: module 'http.server' has no attribute 'HTTPSServer'",
+      "generated": "2026-12-12T11:54:30Z",
+      "hydro": {
+        "duration_ms": 18289.5,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_wsgiref.log",
+      "min_avail_mb": 1500,
+      "module": "http.server",
+      "name": "test_wsgiref.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 251.8,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "Ran 11 test(s)",
+      "generated": "2026-12-12T11:54:24Z",
+      "hydro": {
+        "duration_ms": 767.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_xml_dom_minicompat.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_xml_dom_minicompat.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_pass",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1502.2,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: list indices must be integers or slices, not instance",
+      "generated": "2026-12-12T11:55:59Z",
+      "hydro": {
+        "duration_ms": 93119.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_write_to_binary_file_with_bom",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_xml_etree.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_xml_etree.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1252.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: list indices must be integers or slices, not instance",
+      "generated": "2026-12-12T11:56:15Z",
+      "hydro": {
+        "duration_ms": 103345.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_write_to_binary_file_with_bom",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_xml_etree_c.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_xml_etree_c.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 28026.3,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "TypeError: datetime.isoformat() got an unexpected keyword argument 'timespec'",
+      "generated": "2026-12-12T11:56:36Z",
+      "hydro": {
+        "duration_ms": 37425.4,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": null,
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_xmlrpc.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_xmlrpc.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 250.9,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "ValueError: Can't close the ZIP file while there is an open writing handle on it. Close the writing handle before closing the zip.",
+      "generated": "2026-12-12T11:56:36Z",
+      "hydro": {
+        "duration_ms": 20920.9,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_info_command",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_zipapp.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_zipapp.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 27775.6,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "ValueError: Can't write to ZIP archive while an open writing handle exists.",
+      "generated": "2026-12-12T11:58:09Z",
+      "hydro": {
+        "duration_ms": 93534.6,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "testFileUnreadable",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_zipimport.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_zipimport.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 1252.0,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "ValueError: Can't close the ZIP file while there is an open writing handle on it. Close the writing handle before closing the zip.",
+      "generated": "2026-12-12T11:58:15Z",
+      "hydro": {
+        "duration_ms": 97815.2,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "test_pdb_issue4201",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_zipimport_support.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_zipimport_support.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    },
+    {
+      "cpython": {
+        "duration_ms": 501.4,
+        "exit": 0,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "error": "OverflowError: randbytes() result exceeds the maximum size",
+      "generated": "2026-12-12T11:58:35Z",
+      "hydro": {
+        "duration_ms": 25818.8,
+        "exit": 1,
+        "mem_killed": false,
+        "timed_out": false
+      },
+      "idle_seconds": 15.0,
+      "last_test": "testPickle",
+      "log": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/official/test_zlib.log",
+      "min_avail_mb": 1500,
+      "module": "(unclassified)",
+      "name": "test_zlib.py",
+      "python_target": "3.14.9",
+      "source": "/home/lh/Documents/GitHub/private/haasele/lanes/1/hydro/.hydro/cpython/Python-3.14.9",
+      "status": "hydro_fail",
+      "stuck_seconds": 45.0,
+      "timeout": 120.0,
+      "timeout_reason": null
+    }
+  ]
+}

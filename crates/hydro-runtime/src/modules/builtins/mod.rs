@@ -1193,9 +1193,25 @@ fn import_package(globals_arg: i64) -> Result<Option<String>, i64> {
 /// truthiness follows Python's, so a list, tuple or string with any element
 /// selects the full dotted module and an empty one the top-level package.
 fn import_absolute(name: &str, name_value: i64, fromlist: i64) -> i64 {
+    // CPython refuses to import over an explicit `None` entry: a name removed
+    // through `sys.modules[name] = None` (as `import_fresh_module` does to
+    // force a fresh load) makes the import raise `ImportError` instead of
+    // binding `None`.
+    if modules::registry_lookup(name) == Some(NONE) {
+        return modules::importlib_util::raise_module_not_found(
+            &format!("import of {name} halted; None in sys.modules"),
+            name,
+        );
+    }
     let want_full = fromlist != NONE && value::truthy(fromlist);
     if !want_full {
         if let Some((top, _)) = name.split_once('.') {
+            if modules::registry_lookup(top) == Some(NONE) {
+                return modules::importlib_util::raise_module_not_found(
+                    &format!("import of {top} halted; None in sys.modules"),
+                    top,
+                );
+            }
             if let Some(module) = modules::registry_lookup(top) {
                 // `import a.b` binds `a` but still imports and registers the
                 // `a.b` submodule in `sys.modules`, exactly like CPython.

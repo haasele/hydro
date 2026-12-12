@@ -37,7 +37,9 @@ const UNBOUND_SENTINEL: &str = "_\0hydro.unbound";
 /// underscores and at most one trailing underscore inside a class body becomes
 /// `_<class><name>`, where `class` has its own leading underscores stripped.
 fn private_mangle(name: &str, class_name: &str) -> Option<String> {
-    if !name.starts_with("__") || name.ends_with("__") || name == "__" {
+    // CPython's `_Py_Mangle` leaves `__id__` and dotted import names
+    // (`__pkg.mod`) alone; only plain identifiers are mangled.
+    if !name.starts_with("__") || name.ends_with("__") || name == "__" || name.contains('.') {
         return None;
     }
     let class = class_name.rsplit('.').next().unwrap_or(class_name);
@@ -2789,7 +2791,8 @@ impl PrivateNameMangler {
             return name.clone();
         }
         let text = name.as_str();
-        if !text.starts_with("__") || text.ends_with("__") {
+        // `_Py_Mangle` also leaves dotted import names (`__pkg.mod`) alone.
+        if !text.starts_with("__") || text.ends_with("__") || text.contains('.') {
             return name.clone();
         }
         if self.type_params.iter().any(|param| param == text) {
