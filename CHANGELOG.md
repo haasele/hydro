@@ -16,7 +16,9 @@ initial state of the first runnable core.
   `v0.3.2` -> `v0.3.3`). Every other push is a no-op, so work in progress does
   not create releases. Manual runs (`workflow_dispatch`, `bump` choice) and
   manually pushed `v*` tags also work; releases are serialized and a commit is
-  never released twice. The first release is `v0.1.0`.
+  never released twice. The first release is `v0.1.0`. A line `Release: beta`
+  (or a manual run with `beta`) publishes a GitHub *prerelease*
+  `v0.N.0-beta.K` for the next minor; `tea update --beta` follows these.
 
 ### Generator finalization — abandoned stacks under threads
 
