@@ -36,10 +36,11 @@ The two behaviour rows show what actually *runs*: `tests/modules` executes one
 program per stdlib module and `tests/packages` one application per top-100 PyPI
 package, each differentially against CPython (byte-identical output required).
 The bars show the whole list; the **orange** part is *not applicable* and not
-a Hydro failure: stdlib modules that have no behaviour program yet, apps that
-cannot run offline (4) and apps that already fail under CPython itself (10). The
-text beside such a bar gives the pass rate of what can be tested at all
-("23/65 testable = 35%") and, separately, the share that is n/a. The layer
+a Hydro failure: stdlib modules that have no behaviour program yet, modules and
+apps that already fail under CPython itself, and apps that cannot run offline.
+**All percentages are the share of what can actually be tested** ("23/65
+testable = 35%"), never of the whole list, so Hydro can reach 100 %; the n/a share
+is shown separately. The layer
 rows split the import matrix by implementation layer. Exact case lists live in
 [`docs/CPYTHON_TESTS.md`](docs/CPYTHON_TESTS.md) and
 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).

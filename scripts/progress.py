@@ -85,7 +85,7 @@ def row(label: str, done: int, total: int, y: int, strong: bool = False, na: int
             f" · {na} n/a ({percentage(na, total)} of {total})"
         )
     else:
-        summary = f"{done} done · {total - done} left · {percentage(done, total)} of {total}"
+        summary = f"{done}/{total} = {percentage(done, total)}"
     return (
         f'<text x="24" y="{y + 15}" fill="{label_colour}" font-size="14"{font_weight}>'
         f"{escape(label)}</text>"
@@ -115,11 +115,25 @@ def render(cpython: dict, stdlib: dict, modules: dict | None = None, packages: d
     counts = stdlib["meta"]["counts"]
     layers = counts["by_layer"]
     order = ("builtin/frozen", "pure", "extension", "unknown")
+    # Modules that already fail to import under CPython 3.14.9 on this host
+    # cannot be compared, so they are n/a rather than Hydro failures.
+    cpython_failed_by_layer: dict[str, int] = {}
+    for item in stdlib.get("modules", []):
+        if item.get("status") == "cpython_failed":
+            layer_name = item.get("layer", "unknown")
+            cpython_failed_by_layer[layer_name] = cpython_failed_by_layer.get(layer_name, 0) + 1
+    import_na = sum(cpython_failed_by_layer.values())
     layer_rows = []
     for index, name in enumerate(order):
         layer = layers.get(name, {"ok": 0, "total": 0})
         layer_rows.append(
-            row(f"    {name}", layer["ok"], layer["total"], 168 + index * 30)
+            row(
+                f"    {name}",
+                layer["ok"],
+                layer["total"],
+                168 + index * 30,
+                na=cpython_failed_by_layer.get(name, 0),
+            )
         )
     module_pass, module_tested, module_na = behaviour_counts(modules)
     package_pass, package_tested, package_na = behaviour_counts(packages, PACKAGES_EXCLUDED)
@@ -133,7 +147,7 @@ def render(cpython: dict, stdlib: dict, modules: dict | None = None, packages: d
             42,
             True,
         ),
-        row("Stdlib modules importable", counts["ok"], counts["total"], 72, True),
+        row("Stdlib modules importable", counts["ok"], counts["total"], 72, True, import_na),
         row(
             "Stdlib modules run (tests/modules)",
             module_pass,
