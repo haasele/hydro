@@ -207,6 +207,26 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("Counter.setdefault", 2, 3),
     ),
     (
+        "UserDict.__init__",
+        native_member("UserDict.__init__", 1, 3),
+    ),
+    (
+        "UserDict.fromkeys",
+        native_member("UserDict.fromkeys", 2, 3),
+    ),
+    (
+        "UserDict.__or__",
+        native_member("UserDict.__or__", 2, 2),
+    ),
+    (
+        "UserDict.__ror__",
+        native_member("UserDict.__ror__", 2, 2),
+    ),
+    (
+        "UserDict.__ior__",
+        native_member("UserDict.__ior__", 2, 2),
+    ),
+    (
         "UserDict.__getitem__",
         native_member("UserDict.__getitem__", 2, 2),
     ),

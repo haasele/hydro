@@ -372,6 +372,8 @@ fn compile_source(source: &str, flags: i64) -> Result<Regex, i64> {
     } else {
         source
     };
+    let conditional_free = translate_guaranteed_conditionals(source, flags);
+    let source = conditional_free.as_deref().unwrap_or(source);
     // CPython accepts an unescaped `[` inside a character class (`[^[]` means
     // "not `[`"), while the Rust regex parser treats it as a nested class.
     // Escape that form before handing the pattern to the parser.
@@ -660,6 +662,8 @@ fn compile_bytes_text(pattern: &str, flags: i64) -> Result<regex_bytes::Regex, i
     } else {
         pattern
     };
+    let conditional_free = translate_guaranteed_conditionals(pattern, flags);
+    let pattern = conditional_free.as_deref().unwrap_or(pattern);
     let mut normalized =
         escape_literal_braces(&escape_class_brackets(&translate_octal_escapes(pattern)));
     if flags & VERBOSE != 0 {
@@ -840,6 +844,8 @@ impl CompiledBytes {
 /// A capturing group found while scanning a pattern.
 struct GroupSpan {
     number: usize,
+    /// Index of the opening `(`.
+    open: usize,
     body_start: usize,
     body_end: usize,
     name: Option<String>,
@@ -923,6 +929,10 @@ fn anchored_pattern(source: &str, full: bool, flags: i64) -> String {
         let stripped = strip_verbose_comments(source);
         return anchored_pattern(&stripped, full, flags & !VERBOSE);
     }
+    // Translate conditionals before wrapping: the injected `(?:...)` would
+    // otherwise hide the real top-level group from the participation check.
+    let conditional_free = translate_guaranteed_conditionals(source, flags);
+    let source = conditional_free.as_deref().unwrap_or(source);
     if full {
         format!(r"\A(?:{source})\z")
     } else {
@@ -1161,6 +1171,186 @@ fn group_always_participates(chars: &[char], after: usize, verbose: bool) -> boo
         }
         _ => true,
     }
+}
+
+/// Whether the group opening at `open` always runs: it must be at the pattern's
+/// top level (not inside another group) and not sit in one arm of a top-level
+/// alternation.
+fn group_at_top_level(chars: &[char], open: usize) -> bool {
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    let mut in_class = false;
+    while index < open {
+        let ch = chars[index];
+        if ch == '\\' {
+            index += 2;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '[' => in_class = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => return false,
+            _ => {}
+        }
+        index += 1;
+    }
+    depth == 0
+}
+
+/// Rewrites conditionals whose referenced group always participates.
+///
+/// `(?(id)yes|no)` tests whether the group matched, which the Rust engine
+/// cannot express. When the group is guaranteed to participate (top-level and
+/// unquantified), the `no` arm is unreachable, so the construct is exactly
+/// `(?:yes)`; dropping the unreachable arm keeps every later group number
+/// stable as long as that arm binds no captures. Any other conditional is left
+/// untouched so the usual `PatternError` is reported.
+fn translate_guaranteed_conditionals(source: &str, flags: i64) -> Option<String> {
+    if !source.contains("(?(") {
+        return None;
+    }
+    let chars: Vec<char> = source.chars().collect();
+    let structure = scan_structure(&chars);
+    let verbose = flags & VERBOSE != 0;
+    let mut out = String::with_capacity(source.len());
+    let mut changed = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            out.push(ch);
+            if let Some(&next) = chars.get(index + 1) {
+                out.push(next);
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '[' {
+            let end = class_end(&chars, index).unwrap_or(chars.len() - 1);
+            out.extend(&chars[index..=end]);
+            index = end + 1;
+            continue;
+        }
+        let is_conditional = ch == '('
+            && chars.get(index + 1).copied() == Some('?')
+            && chars.get(index + 2).copied() == Some('(');
+        if !is_conditional {
+            out.push(ch);
+            index += 1;
+            continue;
+        }
+        let id_close = find_char(&chars, index + 3, ')')?;
+        let id: String = chars[index + 3..id_close].iter().collect();
+        let group = if !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit()) {
+            id.parse::<usize>()
+                .ok()
+                .filter(|number| *number > 0)
+                .and_then(|number| structure.groups.iter().find(|group| group.number == number))
+        } else {
+            structure
+                .groups
+                .iter()
+                .find(|group| group.name.as_deref() == Some(id.as_str()))
+        };
+        let group = group?;
+        if chars.get(group.open).copied() != Some('(')
+            || !group_at_top_level(&chars, group.open)
+            || !group_always_participates(&chars, group.body_end + 1, verbose)
+        {
+            return None;
+        }
+        let close = conditional_close(&chars, index)?;
+        let content_start = id_close + 1;
+        let branch = top_level_pipe(&chars, content_start, close);
+        if let Some(pipe) = branch {
+            // Keeping the unreachable arm would change group numbering, so
+            // only fold a conditional whose `no` arm binds no captures.
+            if !scan_structure(&chars[pipe + 1..close]).groups.is_empty() {
+                return None;
+            }
+        }
+        let yes_end = branch.unwrap_or(close);
+        out.push_str("(?:");
+        out.extend(&chars[content_start..yes_end]);
+        out.push(')');
+        index = close + 1;
+        changed = true;
+    }
+    changed.then_some(out)
+}
+
+/// Index of the `)` that closes the conditional group opening at `open`.
+fn conditional_close(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut index = open + 1;
+    let mut in_class = false;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            index += 2;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '[' => in_class = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// First `|` at the conditional-content top level in `[start, end)`.
+fn top_level_pipe(chars: &[char], start: usize, end: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut index = start;
+    let mut in_class = false;
+    while index < end {
+        let ch = chars[index];
+        if ch == '\\' {
+            index += 2;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '[' => in_class = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => return Some(index),
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Values a referenced group can match.
@@ -1440,6 +1630,7 @@ fn scan_structure(chars: &[char]) -> PatternStructure {
             if let Some(Some((number, body_start, name))) = stack.pop() {
                 groups.push(GroupSpan {
                     number,
+                    open: body_start.saturating_sub(1),
                     body_start,
                     body_end: index,
                     name,
@@ -3317,26 +3508,25 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
                 Subject::Str(text) => text.chars().count(),
                 Subject::Bytes(text) => text.len(),
             };
+            // CPython clamps `pos`/`endpos` into `[0, length]` (negative
+            // values become 0 and values past the end become `length`),
+            // then pulls `endpos` back to `pos` when they cross.
+            let length = length as i64;
             let pos = match args.get(1).copied() {
                 None | Some(NONE) => 0,
                 Some(value) => match value::as_integer(value) {
-                    Some(position) if position >= 0 => position as usize,
-                    Some(_) => {
-                        return exc::raise_with_message(INDEX_ERROR, "position out of range")
-                    }
+                    Some(position) => position.clamp(0, length) as usize,
                     None => return type_error("position must be an integer"),
                 },
             };
             let endpos = match args.get(2).copied() {
-                None | Some(NONE) => length,
+                None | Some(NONE) => length as usize,
                 Some(value) => match value::as_integer(value) {
-                    Some(position) if position >= 0 => position as usize,
-                    Some(_) => {
-                        return exc::raise_with_message(INDEX_ERROR, "position out of range")
-                    }
+                    Some(position) => position.clamp(0, length) as usize,
                     None => return type_error("endpos must be an integer"),
                 },
             };
+            let endpos = endpos.max(pos);
             match (&source, &subject) {
                 (Source::Str(source), Subject::Str(text)) => {
                     let Some((slice, base)) = slice_bounds(text, pos, endpos) else {
