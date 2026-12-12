@@ -716,35 +716,57 @@ pub(crate) fn percent_format(template: &str, rhs: i64) -> Result<String, FormatE
             flags.push(chars[i]);
             i += 1;
         }
-        let width_start = i;
-        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
-            i += 1;
-        }
-        let width: usize = chars[width_start..i]
-            .iter()
-            .collect::<String>()
-            .parse()
-            .unwrap_or(0);
+        let width;
         if chars.get(i) == Some(&'*') {
-            return Err(FormatError::value_error(
-                "unsupported '*' width in percent format",
-            ));
+            // `%*s`-style width: the width is taken from the next positional
+            // argument; a negative width implies left alignment.
+            i += 1;
+            let star = percent_star_argument(&mut argidx, arglen, &args)?;
+            if star < 0 {
+                flags.push('-');
+                width = usize::try_from(star.unsigned_abs()).unwrap_or(usize::MAX);
+            } else {
+                width = usize::try_from(star).unwrap_or(usize::MAX);
+            }
+        } else {
+            let width_start = i;
+            while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+            }
+            width = chars[width_start..i]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0);
         }
 
         let mut precision: Option<usize> = None;
         if chars.get(i) == Some(&'.') {
             i += 1;
-            let precision_start = i;
-            while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            if chars.get(i) == Some(&'*') {
                 i += 1;
+                let star = percent_star_argument(&mut argidx, arglen, &args)?;
+                if star >= 0 {
+                    if star > i64::from(i32::MAX) {
+                        return Err(FormatError::overflow_error(
+                            "Python int too large to convert to C int",
+                        ));
+                    }
+                    precision = Some(star as usize);
+                }
+            } else {
+                let precision_start = i;
+                while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+                    i += 1;
+                }
+                precision = Some(
+                    chars[precision_start..i]
+                        .iter()
+                        .collect::<String>()
+                        .parse()
+                        .unwrap_or(0),
+                );
             }
-            precision = Some(
-                chars[precision_start..i]
-                    .iter()
-                    .collect::<String>()
-                    .parse()
-                    .unwrap_or(0),
-            );
         }
         while chars.get(i).is_some_and(|c| matches!(*c, 'h' | 'l' | 'L')) {
             i += 1;

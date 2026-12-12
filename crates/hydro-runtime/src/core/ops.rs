@@ -729,14 +729,14 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
         container::set_contains(items, left)
     } else if let Some(items) = value::as_tuple(right) {
         container::set_contains(items, left)
-    } else if let Some(pairs) = value::as_dict(right) {
+    } else if let Some(data) = value::as_dict_data(right) {
         if container::unhashable_name(left).is_some() {
             return exc::raise_with_message(
                 TYPE_ERROR,
                 &container::dict_key_unhashable_message(left),
             );
         }
-        container::dict_find(pairs, left).is_some()
+        data.find(left).is_some()
     } else if let Some((pairs, _)) = value::as_defaultdict(right) {
         if container::unhashable_name(left).is_some() {
             return exc::raise_with_message(

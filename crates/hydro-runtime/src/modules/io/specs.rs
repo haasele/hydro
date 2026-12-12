@@ -735,6 +735,50 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
             dynamic_keywords: false,
         },
     ),
+    (
+        "IOBase.__enter__",
+        stdlib::FunctionSpec {
+            name: "IOBase.__enter__",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "IOBase.__exit__",
+        stdlib::FunctionSpec {
+            name: "IOBase.__exit__",
+            min_args: 4,
+            max_args: 4,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "IOBase.close",
+        stdlib::FunctionSpec {
+            name: "IOBase.close",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::None,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "IOBase.closed",
+        stdlib::FunctionSpec {
+            name: "IOBase.closed",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Bool,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
 ];
 
 /// Resolves a supplemental entry by its module-prefixed suffix.

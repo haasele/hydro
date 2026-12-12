@@ -127,6 +127,23 @@ fn environ_cached_get(name: &str) -> Option<i64> {
         .find_map(|(key, item)| (value::as_str(*key) == Some(name)).then_some(*item))
 }
 
+/// The `os.environ` view of `name`: `Some(None)` when the mapping is
+/// materialised but the name is absent (callers must not fall back to the raw
+/// process environment), `None` when the mapping was never materialised.
+///
+/// Programs mutate the cached dict directly (`EnvironmentVarGuard` does), so
+/// native helpers that read the environment (`getenv`, `expanduser`) must
+/// consult it before the process environment.
+fn environ_mapping_get(name: &str) -> Option<Option<i64>> {
+    let dict = globals::registry_get("os.environ")?;
+    let pairs = value::as_dict(dict)?;
+    Some(
+        pairs
+            .iter()
+            .find_map(|(key, item)| (value::as_str(*key) == Some(name)).then_some(*item)),
+    )
+}
+
 /// Updates the cached `os.environ` mapping after a process-environment change.
 fn environ_cached_set(name: &str, item: Option<i64>) {
     let Some(dict) = globals::registry_get("os.environ") else {
@@ -3186,6 +3203,9 @@ fn os_path_expanduser(arg: i64) -> i64 {
 /// Home directory of the current user: `$HOME` when set (even empty), else
 /// the password database entry for `getuid()`.
 fn home_directory() -> Option<String> {
+    if let Some(found) = environ_mapping_get("HOME") {
+        return found.and_then(|item| value::as_str(item).map(str::to_string));
+    }
     if let Some(home) = std::env::var_os("HOME") {
         return Some(home.to_string_lossy().into_owned());
     }
@@ -3274,23 +3294,28 @@ fn os_path_lexists(arg: i64) -> i64 {
 
 /// The path operands of a `commonpath`/`commonprefix` argument.
 ///
-/// CPython accepts any sequence; Hydro accepts the sequence types the runtime
-/// materialises without consuming user iterators (`list` and `tuple`).
-fn os_path_sequence(function: &str, arg: i64) -> Option<Vec<i64>> {
+/// CPython materialises the operand with `tuple(map(...))`, so any iterable is
+/// accepted; lists and tuples are read without going through the iterator
+/// protocol.
+fn os_path_sequence(_function: &str, arg: i64) -> Option<Vec<i64>> {
     if let Some(items) = value::as_list(arg) {
         return Some(items.to_vec());
     }
     if let Some(items) = value::as_tuple(arg) {
         return Some(items.to_vec());
     }
-    exc::raise_with_message(
-        TYPE_ERROR,
-        &format!(
-            "{function}() argument must be a sequence, not {}",
-            value::type_name(arg)
-        ),
-    );
-    None
+    // CPython's `commonpath`/`commonprefix` materialise their operand with
+    // `tuple(map(...))`, so any iterable is accepted (and a non-iterable
+    // raises the iterator protocol's TypeError).
+    let list = crate::builtins::list_from(arg);
+    if exc::pending() {
+        return None;
+    }
+    Some(
+        value::as_list(list)
+            .map(|items| items.to_vec())
+            .unwrap_or_default(),
+    )
 }
 
 /// Converts every element of a path sequence to its raw bytes plus whether the
@@ -5336,18 +5361,19 @@ fn os_remove_path(function: &str, args: &[i64]) -> i64 {
             );
         }
     }
-    let Some(path) = value::as_path_like(args[0]) else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "{function}() argument must be a path string, not {}",
-                value::type_name(args[0])
-            ),
-        );
+    let Some(operand) = os_path_operand(function, args[0]) else {
+        return NONE;
     };
-    match std::fs::remove_file(path) {
+    let (path_os, path) = match operand {
+        OsPathOperand::Text(text) => (std::ffi::OsString::from(text.as_ref()), text.into_owned()),
+        OsPathOperand::Bytes(bytes) => {
+            let display = String::from_utf8_lossy(&bytes).into_owned();
+            (os_string_from_bytes(&bytes), display)
+        }
+    };
+    match std::fs::remove_file(&path_os) {
         Ok(()) => NONE,
-        Err(error) => os_syscall_error(function, error, Some(path)),
+        Err(error) => os_syscall_error(function, error, Some(&path)),
     }
 }
 
@@ -5358,18 +5384,19 @@ fn os_rmdir(args: &[i64]) -> i64 {
     if args.get(1).copied().is_some_and(|dir_fd| dir_fd != NONE) {
         return exc::raise_with_message(NOT_IMPLEMENTED_ERROR, "os.rmdir: dir_fd is not supported");
     }
-    let Some(path) = value::as_path_like(args[0]) else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "rmdir() argument must be a path string, not {}",
-                value::type_name(args[0])
-            ),
-        );
+    let Some(operand) = os_path_operand("rmdir", args[0]) else {
+        return NONE;
     };
-    match std::fs::remove_dir(path) {
+    let (path_os, path) = match operand {
+        OsPathOperand::Text(text) => (std::ffi::OsString::from(text.as_ref()), text.into_owned()),
+        OsPathOperand::Bytes(bytes) => {
+            let display = String::from_utf8_lossy(&bytes).into_owned();
+            (os_string_from_bytes(&bytes), display)
+        }
+    };
+    match std::fs::remove_dir(&path_os) {
         Ok(()) => NONE,
-        Err(error) => os_syscall_error("rmdir", error, Some(path)),
+        Err(error) => os_syscall_error("rmdir", error, Some(&path)),
     }
 }
 
@@ -5827,6 +5854,11 @@ fn os_putenv(args: &[i64]) -> i64 {
         return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
     }
     std::env::set_var(os_string_from_bytes(&name), os_string_from_bytes(&contents));
+    // Keep the Python-visible `os.environ` mapping (when it exists) in sync,
+    // so `os.putenv` is observable through `os.environ`/`os.getenv`.
+    let name_text = String::from_utf8_lossy(&name).into_owned();
+    let value_text = String::from_utf8_lossy(&contents).into_owned();
+    environ_cached_set(&name_text, Some(value::str_alloc(value_text)));
     NONE
 }
 
@@ -5845,6 +5877,8 @@ fn os_unsetenv(args: &[i64]) -> i64 {
         );
     }
     std::env::remove_var(os_string_from_bytes(&name));
+    let name_text = String::from_utf8_lossy(&name).into_owned();
+    environ_cached_set(&name_text, None);
     NONE
 }
 
@@ -7454,15 +7488,19 @@ fn getenv(args: &[i64]) -> i64 {
     // Copy before querying: the lookup cannot allocate Hydro objects, but the
     // owned name keeps the intent obvious and avoids borrowing across calls.
     let name = name.to_string();
+    let fallback = || {
+        if args.len() == 2 {
+            args[1]
+        } else {
+            NONE
+        }
+    };
+    if let Some(found) = environ_mapping_get(&name) {
+        return found.unwrap_or_else(fallback);
+    }
     match std::env::var(&name) {
         Ok(result) => value::str_alloc(result),
-        Err(_) => {
-            if args.len() == 2 {
-                args[1]
-            } else {
-                NONE
-            }
-        }
+        Err(_) => fallback(),
     }
 }
 
