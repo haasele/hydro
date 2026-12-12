@@ -1038,6 +1038,9 @@ fn sys_call(function: &str, args: &[i64]) -> i64 {
         // No remote-debug protocol is compiled into this runtime, so no
         // `-X remote_debug` configuration can be active.
         "is_remote_debug_enabled" => FALSE,
+        // Hydro's runtime is single-threaded with no free-threading build, so
+        // the GIL is always present.
+        "_is_gil_enabled" => TRUE,
         "unraisablehook" => sys_unraisablehook(args),
         // `sys._jit.is_enabled()`: the bytecode JIT is never running here.
         "_jit.is_enabled" => FALSE,

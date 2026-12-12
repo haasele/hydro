@@ -4,12 +4,15 @@
 //! public surface (`GzipFile`, `open`, `compress`, `decompress`,
 //! `BadGzipFile`, the header flag constants) but implements it natively.
 //!
-//! `GzipFile` is a callable constructor returning a plain native instance
-//! whose class carries the file methods. Read mode buffers the decompressed
-//! payload on first access (matching CPython's lazy header read, so a bad
-//! header only raises `BadGzipFile` when the stream is actually read); write
-//! mode accumulates the uncompressed payload and emits a complete gzip member
-//! on flush/close.
+//! `GzipFile` is the module's instance class, exposed as the `gzip.GzipFile`
+//! constant; its `__init__` populates a plain native instance. It is a real
+//! class value (not a bare constructor function) so it can be used as a base
+//! class, which is what CPython's `xmlrpc.client` does
+//! (`class GzipDecodedResponse(gzip.GzipFile if gzip else object)`). Read mode
+//! buffers the decompressed payload on first access (matching CPython's lazy
+//! header read, so a bad header only raises `BadGzipFile` when the stream is
+//! actually read); write mode accumulates the uncompressed payload and emits a
+//! complete gzip member on flush/close.
 
 use super::ModuleDef;
 
@@ -242,7 +245,12 @@ fn decompress(args: &[i64]) -> i64 {
     }
 }
 
-/// The cached `gzip.GzipFile` instance class (constructor is [`gzip_file_new`]).
+/// The cached `gzip.GzipFile` class.
+///
+/// The class is the module's public value (`gzip.GzipFile`), so its value can
+/// be a base class; constructing it goes through `type.__call__`, which
+/// allocates the instance and runs the `__init__` method below
+/// ([`gzip_file_init`]).
 fn gzip_file_class() -> i64 {
     if let Some(class) = globals::registry_get(GZIP_FILE_CLASS) {
         return class;
@@ -251,6 +259,9 @@ fn gzip_file_class() -> i64 {
         value::native_function_new("gzip", name, arity)
     };
     let methods = vec![
+        // `GzipFile(filename=None, mode=None, compresslevel=9, fileobj=None,
+        // mtime=None)`; `self` occupies the leading slot.
+        ("__init__".to_string(), method("GzipFile.__init__", 6), hydro_ir::MethodKind::Normal),
         ("read".to_string(), method("GzipFile.read", 2), hydro_ir::MethodKind::Normal),
         ("read1".to_string(), method("GzipFile.read1", 2), hydro_ir::MethodKind::Normal),
         ("readline".to_string(), method("GzipFile.readline", 2), hydro_ir::MethodKind::Normal),
@@ -324,16 +335,32 @@ fn resolve_mode(mode_arg: i64, fileobj: i64) -> String {
     "rb".to_string()
 }
 
-/// `gzip.GzipFile(filename=None, mode=None, compresslevel=9, fileobj=None,
-/// mtime=None)`.
-fn gzip_file_new(args: &[i64]) -> i64 {
+/// `GzipFile.__init__(self, filename=None, mode=None, compresslevel=9,
+/// fileobj=None, mtime=None)`: validate the arguments and populate `self`.
+///
+/// This is the one initializer body: the class call (`gzip.GzipFile(...)`,
+/// through `type.__call__`'s `__init__` slot) and the unbound form CPython's
+/// `xmlrpc.client` uses (`gzip.GzipFile.__init__(self, mode='rb',
+/// fileobj=...)`) both reach it, so the two spellings cannot drift. The
+/// attributes are (re)assigned on `self`, never on a fresh instance, because
+/// the caller owns allocation. Returns `None`, like every initializer.
+fn gzip_file_init(instance: i64, args: &[i64]) -> i64 {
     let filename = args.first().copied().unwrap_or(NONE);
     let mode_arg = args.get(1).copied().unwrap_or(NONE);
     let level_arg = args.get(2).copied().unwrap_or(NONE);
     let fileobj_arg = args.get(3).copied().unwrap_or(NONE);
     let mtime_arg = args.get(4).copied().unwrap_or(NONE);
 
-    let roots = heap::root_values(&[filename, mode_arg, level_arg, fileobj_arg, mtime_arg]);
+    // `self` is not rooted by the caller on the class-call path, so it is part
+    // of this frame's root set together with the arguments.
+    let roots = heap::root_values(&[
+        instance,
+        filename,
+        mode_arg,
+        level_arg,
+        fileobj_arg,
+        mtime_arg,
+    ]);
 
     let mut mode = resolve_mode(mode_arg, fileobj_arg);
     if mode.contains('t') || mode.contains('U') {
@@ -383,8 +410,6 @@ fn gzip_file_new(args: &[i64]) -> i64 {
         _ => 0,
     };
 
-    let instance = value::instance_new(gzip_file_class());
-    let instance_roots = heap::root_values(&[instance]);
     set_attr(instance, "_writing", if writing { TRUE } else { FALSE });
     set_attr(instance, "_closed", FALSE);
     set_attr(instance, "_loaded", if writing { TRUE } else { FALSE });
@@ -400,9 +425,33 @@ fn gzip_file_new(args: &[i64]) -> i64 {
     set_attr(instance, "_size", int_value(0));
     set_attr(instance, "_level", int_value(level));
     set_attr(instance, "_write_mtime", int_value(write_mtime));
-    heap::release_roots(instance_roots);
     heap::release_roots(file_roots);
     heap::release_roots(roots);
+    NONE
+}
+
+/// `GzipFile.__init__(self, ...)` as the class method table reaches it: `self`
+/// arrives in the leading argument slot.
+fn gzip_file_init_method(args: &[i64]) -> i64 {
+    let Some((&instance, rest)) = args.split_first() else {
+        return type_error("__init__() missing required argument 'self' (pos 1)");
+    };
+    gzip_file_init(instance, rest)
+}
+
+/// Allocates a fresh `GzipFile` and runs the shared initializer on it.
+///
+/// `gzip.GzipFile(...)` itself constructs through the class value's `__init__`;
+/// this helper serves `gzip.open`, which builds the same instance from its
+/// positional argument list.
+fn gzip_file_new(args: &[i64]) -> i64 {
+    let instance = value::instance_new(gzip_file_class());
+    let roots = heap::root_values(&[instance]);
+    gzip_file_init(instance, args);
+    heap::release_roots(roots);
+    if exc::pending() {
+        return NONE;
+    }
     instance
 }
 
@@ -908,6 +957,11 @@ fn all_list() -> i64 {
 fn constant(name: &str) -> Option<i64> {
     match name {
         "BadGzipFile" => Some(bad_gzip_class()),
+        // `gzip.GzipFile` is a class, not a constructor function: `xmlrpc.client`
+        // builds `class GzipDecodedResponse(gzip.GzipFile if gzip else object)`,
+        // which requires a class object. Calls go through the class path and
+        // run the `__init__` method below.
+        "GzipFile" => Some(gzip_file_class()),
         "FTEXT" => Some(int_value(FTEXT)),
         "FHCRC" => Some(int_value(FHCRC)),
         "FEXTRA" => Some(int_value(FEXTRA)),
@@ -924,7 +978,10 @@ fn constant(name: &str) -> Option<i64> {
 /// Dispatches `gzip.*` calls and the `GzipFile` method bodies.
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
-        "GzipFile" => gzip_file_new(args),
+        // `gzip.GzipFile` is declared as a constant (the class value), so a
+        // source-level `gzip.GzipFile(...)` runs the class call and arrives
+        // here as its initializer, with `self` in the leading slot.
+        "GzipFile.__init__" => gzip_file_init_method(args),
         "open" => gzip_open(args),
         "compress" => compress(args),
         "decompress" => decompress(args),
@@ -978,3 +1035,6 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     constant: Some(constant),
     ..ModuleDef::EMPTY
 };
+
+#[cfg(test)]
+mod tests;

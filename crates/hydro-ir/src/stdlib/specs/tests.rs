@@ -2566,7 +2566,7 @@ use crate::Type;
                 3,
                 3,
                 Type::Bytes,
-                &["key", "msg", "digestmod"][..],
+                &["key", "msg", "digest"][..],
             ),
             ("file_digest", 2, 2, Type::Any, &["fileobj", "digest"][..]),
             ("get_fips_mode", 0, 0, Type::Int, &[][..]),

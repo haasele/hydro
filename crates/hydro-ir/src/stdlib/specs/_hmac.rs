@@ -9,8 +9,8 @@ pub static _HMAC: ModuleSpec = ModuleSpec {
     name: "_hmac",
     functions: &[
         kw("new", 1, 3, Type::Any, &["key", "msg", "digestmod"]),
-        // `compute_digest(key, msg, digestmod)`: the one-shot digest.
-        f("compute_digest", 3, 3, Type::Bytes),
+        // `compute_digest(key, msg, digest)`: the one-shot digest.
+        kw("compute_digest", 3, 3, Type::Bytes, &["key", "msg", "digest"]),
     ],
     constants: &[
         c("UnknownHashError", Type::Any),

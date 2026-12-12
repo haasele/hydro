@@ -701,14 +701,35 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
     if base_arg == NONE {
         return to_int(value_arg);
     }
-    let Some(base) = value::as_integer(base_arg) else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "int() base must be an integer, not '{}'",
-                value::type_name(base_arg)
-            ),
-        );
+    let base = match value::as_integer(base_arg) {
+        Some(base) => base,
+        // An arbitrarily large integer base is still an integer: CPython
+        // reports the out-of-range `ValueError`, not the type error.
+        None if value::as_bigint(base_arg).is_some() => {
+            return exc::raise_with_message(VALUE_ERROR, "int() base must be >= 2 and <= 36, or 0");
+        }
+        // `__index__` objects (and int subclasses) are valid bases.
+        None => match int_special_method(base_arg, "__index__") {
+            Some(converted) if exc::pending() => return converted,
+            Some(converted) => match value::as_integer(converted) {
+                Some(base) => base,
+                None => {
+                    return exc::raise_with_message(
+                        VALUE_ERROR,
+                        "int() base must be >= 2 and <= 36, or 0",
+                    );
+                }
+            },
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "int() base must be an integer, not '{}'",
+                        value::type_name(base_arg)
+                    ),
+                );
+            }
+        },
     };
     if base == 10 {
         // An explicit base only accepts strings and bytes (CPython:
@@ -2559,8 +2580,19 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
         FunctionBody::Hna { module, index } => call_with_c_events(function, || {
             crate::native::call_function(*module, *index, argc, argv)
         }),
-        FunctionBody::BoundMethod { receiver, method } => {
-            crate::core::methods::call(*receiver, method.as_ptr(), method.len(), argc, argv)
+        FunctionBody::BoundMethod {
+            receiver,
+            method,
+            function: target,
+        } => {
+            if *target != value::NONE {
+                // The attribute read snapshotted the class function; call it
+                // directly instead of resolving the (possibly reassigned)
+                // attribute again by name.
+                crate::core::methods::call_bound_snapshot(*receiver, *target, method, argc, argv)
+            } else {
+                crate::core::methods::call(*receiver, method.as_ptr(), method.len(), argc, argv)
+            }
         }
         FunctionBody::ContextFunction { manager, function } => {
             crate::modules::contextmanager_run(*manager, *function, argc, argv)
@@ -2822,7 +2854,10 @@ fn call_binder_name(function: i64) -> String {
 /// dropping the keywords.
 fn call_with_keywords(target: i64, args: Vec<i64>, keywords: &[(String, i64)]) -> i64 {
     if let Some(func) = value::as_function(target) {
-        if let FunctionBody::BoundMethod { receiver, method } = &func.body {
+        if let FunctionBody::BoundMethod {
+            receiver, method, ..
+        } = &func.body
+        {
             let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
             for (name, value) in keywords {
                 pairs.push(value::str_alloc(name.clone()));
@@ -3514,7 +3549,10 @@ pub(crate) fn call_kw(
         if let FunctionBody::Hna { module, index } = &func.body {
             return crate::native::call_function_kw(*module, *index, argc, argv, kwargc, kw_argv);
         }
-        if let FunctionBody::BoundMethod { receiver, method } = &func.body {
+        if let FunctionBody::BoundMethod {
+            receiver, method, ..
+        } = &func.body
+        {
             return methods::call_kw(
                 *receiver,
                 method.as_ptr(),
@@ -7542,7 +7580,9 @@ fn dir_value(object: i64) -> i64 {
         // A bound method proxies the underlying function's metadata and
         // attribute dictionary, like CPython's method objects.
         let source = match &function.body {
-            FunctionBody::BoundMethod { receiver, method } => {
+            FunctionBody::BoundMethod {
+                receiver, method, ..
+            } => {
                 names.extend(["__func__", "__self__"].map(str::to_string));
                 methods::bound_method_function(*receiver, method).unwrap_or(object)
             }

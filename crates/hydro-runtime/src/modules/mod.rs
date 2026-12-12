@@ -635,6 +635,11 @@ fn module_get_named(module: &str, name: &str) -> i64 {
 /// Materialises a native module constant, consulting the registry hook the
 /// owning directory provides; unknown names raise `AttributeError`.
 fn constant_value(module: &str, name: &str) -> i64 {
+    // `importlib.abc` has a native spec but no registry directory of its own:
+    // its abstract classes are shared with `importlib.machinery`.
+    if module == "importlib.abc" {
+        return importlib_machinery::abc_constant(name);
+    }
     // Directory-owned modules may compute constants the central spec only
     // names; a `None` answer falls through to the generic missing attribute.
     if let Some(definition) = registry::lookup(module) {
