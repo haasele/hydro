@@ -41,7 +41,7 @@
 
 use std::alloc::{self, Layout};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::exc::{
@@ -473,6 +473,15 @@ pub(crate) struct FiberState {
     pub(crate) args: Vec<i64>,
     pub(crate) done: bool,
     pub(crate) running: bool,
+    /// Set while the fiber executes on its own stack (between the switch into
+    /// it and the switch back).
+    ///
+    /// The concurrent marker uses it to decide whether `saved_roots` may be
+    /// read from this object: while active, that set is the thread's live
+    /// root set and the running body pushes and pops frames in it, so only
+    /// the owning thread's published snapshot may read it. A suspended fiber
+    /// (active == false) has a stable set that `trace` can mark directly.
+    active: AtomicBool,
     /// Value passed to `hydro_yield` at the last suspension.
     pub(crate) yielded: i64,
     /// Active `yield from` delegate (`gi_yieldfrom`), or `NONE` when the
@@ -661,6 +670,7 @@ impl FiberState {
             args,
             done: false,
             running: false,
+            active: AtomicBool::new(false),
             yielded: NONE,
             yieldfrom: NONE,
             code: NONE,
@@ -888,9 +898,12 @@ impl FiberState {
     /// Marks the values owned by this object. The fiber stack and the two
     /// register contexts are scanned separately by the collector.
     ///
-    /// The detached root set is marked too: while a fiber is suspended it
-    /// holds the fiber's own roots; while it runs it pins the resumer's
-    /// frames.
+    /// The detached root set is marked only while the fiber is suspended: a
+    /// running fiber's set is the thread's live root set, which the owning
+    /// thread publishes at its safepoints (and which the body mutates, so
+    /// reading it from the concurrent marker would race). The resumer's root
+    /// set needs no marking here either: `running_fiber_roots` appends every
+    /// resumer set of a running chain to the owner's published roots.
     pub(crate) fn trace(&self, mark: fn(i64)) {
         for &arg in &self.args {
             mark(arg);
@@ -918,13 +931,8 @@ impl FiberState {
                 mark(task);
             }
         }
-        roots::mark_precise(self.saved_roots.frames(), self.saved_roots.ranges(), mark);
-        if !self.caller_roots_ptr.is_null() {
-            // SAFETY: non-null means this fiber currently runs on its owning
-            // thread, so the resumer's root set is alive. The collector only
-            // dereferences it while that thread is stopped.
-            let caller = unsafe { &*self.caller_roots_ptr };
-            roots::mark_precise(caller.frames(), caller.ranges(), mark);
+        if !self.active.load(Ordering::Acquire) {
+            roots::mark_precise(self.saved_roots.frames(), self.saved_roots.ranges(), mark);
         }
     }
 }
@@ -1267,6 +1275,7 @@ unsafe fn finish_switch(ptr: *mut FiberState) {
             (*ptr).await_depth = AWAIT_DEPTH.with(Cell::get);
         }
         roots::switch_back((*ptr).caller_roots_ptr);
+        (*ptr).active.store(false, Ordering::Release);
         (*ptr).caller_roots_ptr = std::ptr::null_mut();
         // The fiber's activations are dead with its stack; restore the
         // resumer's frame stack before its native context runs again.
@@ -1308,6 +1317,9 @@ unsafe fn suspend_switch(ptr: *mut FiberState) {
             (*ptr).await_depth = AWAIT_DEPTH.with(Cell::get);
         }
         roots::switch_back((*ptr).caller_roots_ptr);
+        // The fiber's own root set is inert again: the concurrent marker may
+        // read it now (it is no longer mutated until the next resume).
+        (*ptr).active.store(false, Ordering::Release);
         (*ptr).caller_roots_ptr = std::ptr::null_mut();
         // The resumer's activations go back to their owner; a suspended fiber
         // never exposes its caller's frames.
@@ -1461,6 +1473,9 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         // for the duration of a resume (`gi_exc_state`/`cr_exc_state`), and
         // parks the caller's stack behind it. Restore ours, park theirs.
         exc::enter_fiber_handlers(std::mem::take(&mut (*ptr).handled));
+        // From here the body mutates `saved_roots`; the concurrent marker must
+        // use the owner thread's published snapshot instead of reading it.
+        (*ptr).active.store(true, Ordering::Release);
         // Resume: save the caller's continuation into `caller_ctx` and switch
         // to the fiber's `ctx` (the trampoline entry on first resume, the
         // suspension point afterwards).
