@@ -188,6 +188,14 @@ const DEFAULT_TARGET_OVERHEAD_PERCENT: u32 = 5;
 /// bursts would otherwise swing the threshold on noise.
 const MIN_ADAPTIVE_INTERVAL_US: u64 = 1_000;
 
+/// Additional fiber-stack bytes allocated since the last collection that make
+/// the next allocation collect.
+///
+/// Fiber stacks are 1 MiB each; without this trigger the object-count
+/// threshold alone would let thousands of abandoned generators pin gigabytes
+/// before the collector ever runs.
+const FIBER_STACK_TRIGGER_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Fixed-point scale of the adaptive adjustment factor.
 const FACTOR_SCALE: u128 = 1_000;
 /// Lower clamp of the adjustment factor (0.75×).
@@ -408,6 +416,9 @@ struct HeapState {
     last_collection_at: Option<Instant>,
     /// Number of live objects observed at the end of the last collection.
     last_collection_objects: usize,
+    /// Fiber-stack bytes that were still live at the end of the last
+    /// collection (hysteresis base for the stack-pressure trigger).
+    last_collection_stack_bytes: u64,
     /// Collect before every allocation (`HYDRO_GC_STRESS=1`).
     stress: bool,
 }
@@ -427,6 +438,7 @@ impl HeapState {
             adaptive_samples: 0,
             last_collection_at: None,
             last_collection_objects: 0,
+            last_collection_stack_bytes: 0,
             stress: config.stress,
         }
     }
@@ -479,9 +491,21 @@ impl HeapState {
     /// Whether a collection is due. Growth since the last collection keeps
     /// the trigger meaningful when the live set itself is larger than the
     /// configured threshold; `HYDRO_GC_STRESS` still collects every time.
+    ///
+    /// Fiber stacks are 1 MiB each and are not heap objects, so the object
+    /// count alone would let thousands of abandoned generators pin gigabytes
+    /// before a collection. The trigger therefore also fires once another
+    /// [`FIBER_STACK_TRIGGER_BYTES`] of stack storage has been allocated since
+    /// the last collection. The live bytes observed at that collection are the
+    /// base, so a program that legitimately keeps many generators suspended
+    /// does not collect on every allocation.
     fn collection_due(&self) -> bool {
         self.stress
             || self.objects.len() > self.last_collection_objects.saturating_add(self.threshold)
+            || crate::core::fiber::live_stack_bytes()
+                > self
+                    .last_collection_stack_bytes
+                    .saturating_add(FIBER_STACK_TRIGGER_BYTES)
     }
 
     /// Releases every registered object and clears the registry.
@@ -502,6 +526,7 @@ impl HeapState {
         self.objects.clear();
         self.addresses.clear();
         self.last_collection_objects = 0;
+        self.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
         self.objects.shrink_to_fit();
         self.addresses.shrink_to_fit();
         self.refresh_config();
@@ -1664,7 +1689,13 @@ fn queue_finalizer(addr: usize, instance: i64, shared: bool, clear_weak: bool) -
 
 /// Queues `value` (an unreachable generator still owing `finally` blocks) for
 /// `close()`-style finalization unless its cell is already pending.
-fn queue_fiber(addr: usize, value: i64, shared: bool) -> bool {
+///
+/// `owner` is the GC token of the thread that last drove the fiber. Unlike a
+/// `__del__` receiver, a generator is finalized by resuming its stackful body,
+/// which is only valid on the thread that owns the fiber's saved root set, so
+/// the item is never shared: [`run_pending_finalizers`] hands it back only on
+/// that thread.
+fn queue_fiber(addr: usize, value: i64, owner: u64) -> bool {
     let mut state = lock_finalizers();
     // The pin keeps a queued generator off the white list, so a later cycle
     // normally never reaches this point for the same cell; the explicit check
@@ -1678,8 +1709,8 @@ fn queue_fiber(addr: usize, value: i64, shared: bool) -> bool {
     }
     state.pending.push(PendingFinalizer {
         instance: value,
-        owner: current_gc_token(),
-        shared,
+        owner,
+        shared: false,
         fiber: true,
     });
     PENDING_FINALIZERS.fetch_add(1, Ordering::AcqRel);
@@ -1729,9 +1760,12 @@ pub(crate) fn run_pending_finalizers() -> bool {
 
     let owner = current_gc_token();
     // A private-heap instance must run on its owner thread; a shared one is
-    // reachable from the process-wide heap, so any thread may run it. Taking
-    // the whole batch before the first call pins every peer for the rest of
-    // the drain (see `FinalizerState::draining`).
+    // reachable from the process-wide heap, so any thread may run it. A
+    // generator is different: finalizing it resumes its stackful body, which
+    // is only valid on the thread that last drove the fiber, so it is always
+    // owner-bound even in the shared heap. Taking the whole batch before the
+    // first call pins every peer for the rest of the drain (see
+    // `FinalizerState::draining`).
     let batch: Vec<PendingFinalizer> = {
         let mut state = lock_finalizers();
         let mut batch = Vec::new();
@@ -1739,7 +1773,11 @@ pub(crate) fn run_pending_finalizers() -> bool {
         while index < state.pending.len() {
             let runnable = {
                 let item = &state.pending[index];
-                item.shared || item.owner == owner
+                if item.fiber {
+                    item.owner == owner
+                } else {
+                    item.shared || item.owner == owner
+                }
             };
             if runnable {
                 let item = state.pending.remove(index);
@@ -1758,6 +1796,7 @@ pub(crate) fn run_pending_finalizers() -> bool {
         return false;
     }
     let _pins = DrainPins(batch.iter().map(|item| item.instance).collect::<Vec<i64>>());
+    let closes_fibers = batch.iter().any(|item| item.fiber);
     for item in &batch {
         {
             // The exactly-once record marks the cell as finalized immediately
@@ -1787,7 +1826,24 @@ pub(crate) fn run_pending_finalizers() -> bool {
             }
         }
     }
+    if closes_fibers {
+        // Closing a generator releases its 1 MiB stack. Rebase the
+        // stack-pressure trigger on the storage that is actually still live,
+        // so the next collection does not wait for another window on top of
+        // stacks this drain already freed.
+        rebase_stack_trigger();
+    }
     true
+}
+
+/// Rebases the stack-pressure trigger on the current live fiber stacks.
+fn rebase_stack_trigger() {
+    let live = crate::core::fiber::live_stack_bytes();
+    if shared() {
+        lock_global().last_collection_stack_bytes = live;
+    } else {
+        HEAP.with(|cell| cell.borrow_mut().last_collection_stack_bytes = live);
+    }
 }
 
 /// Addresses of every finalizer record of any thread or heap.
@@ -2020,7 +2076,7 @@ unsafe fn is_white_cycle(start: usize, addresses: &AddressSet) -> bool {
 fn resurrect_local_finalizers(heap: &HeapState) {
     let tracked = tracked_finalizer_addresses();
     let mut candidates: Vec<(usize, i64, bool)> = Vec::new();
-    let mut fibers: Vec<(usize, i64)> = Vec::new();
+    let mut fibers: Vec<(usize, i64, u64)> = Vec::new();
     for &obj in &heap.objects {
         // SAFETY: every registered pointer is live and the sweep has not
         // released a cell yet.
@@ -2041,7 +2097,10 @@ fn resurrect_local_finalizers(heap: &HeapState) {
             candidates.push((addr, instance, cyclic));
         } else if let Some(fiber) = unsafe { fiber_at(addr) } {
             if crate::core::fiber::needs_finalization(fiber) {
-                fibers.push((addr, fiber));
+                let owner = crate::value::as_fiber(fiber)
+                    .map(crate::core::fiber::FiberState::drive_token)
+                    .unwrap_or_else(current_gc_token);
+                fibers.push((addr, fiber, owner));
             }
         }
     }
@@ -2050,8 +2109,8 @@ fn resurrect_local_finalizers(heap: &HeapState) {
             mark_grey(addr);
         }
     }
-    for (addr, fiber) in fibers {
-        if queue_fiber(addr, fiber, false) {
+    for (addr, fiber, owner) in fibers {
+        if queue_fiber(addr, fiber, owner) {
             mark_grey(addr);
         }
     }
@@ -2065,7 +2124,10 @@ fn resurrect_local_finalizers(heap: &HeapState) {
 /// candidate addresses stay valid while the class namespaces are inspected
 /// without holding the heap lock. `addresses` is the rescan's registry index;
 /// it restricts the structural weak-reference classification to this heap.
-fn resurrect_shared_finalizers(addresses: &AddressSet) {
+/// `live_tokens` is the set of GC tokens of threads that are still registered;
+/// a generator whose driving thread has exited is abandoned instead of being
+/// queued (see [`crate::core::fiber::FiberState::abandon_without_finalizing`]).
+fn resurrect_shared_finalizers(addresses: &AddressSet, live_tokens: &HashSet<u64>) {
     // Snapshot the white cells under the heap lock; the class lookups below
     // take class-namespace locks and must not run under it.
     let candidates: Vec<usize> = {
@@ -2082,7 +2144,7 @@ fn resurrect_shared_finalizers(addresses: &AddressSet) {
     };
     let tracked = tracked_finalizer_addresses();
     let mut queued: Vec<(usize, i64, bool)> = Vec::new();
-    let mut fibers: Vec<(usize, i64)> = Vec::new();
+    let mut fibers: Vec<(usize, i64, u64)> = Vec::new();
     for addr in candidates {
         if tracked.contains(&addr) {
             continue;
@@ -2099,7 +2161,17 @@ fn resurrect_shared_finalizers(addresses: &AddressSet) {
             queued.push((addr, instance, cyclic));
         } else if let Some(fiber) = unsafe { fiber_at(addr) } {
             if crate::core::fiber::needs_finalization(fiber) {
-                fibers.push((addr, fiber));
+                let owner = crate::value::as_fiber(fiber)
+                    .map(crate::core::fiber::FiberState::drive_token)
+                    .unwrap_or_else(current_gc_token);
+                if live_tokens.contains(&owner) {
+                    fibers.push((addr, fiber, owner));
+                } else if let Some(ptr) = crate::value::fiber_raw(fiber) {
+                    // SAFETY: the white fiber is unreachable, the world is
+                    // stopped and no cell is released, so this is the only
+                    // owner of the payload.
+                    unsafe { (*ptr).abandon_without_finalizing() };
+                }
             }
         }
     }
@@ -2108,8 +2180,8 @@ fn resurrect_shared_finalizers(addresses: &AddressSet) {
             mark_grey(addr);
         }
     }
-    for (addr, fiber) in fibers {
-        if queue_fiber(addr, fiber, true) {
+    for (addr, fiber, owner) in fibers {
+        if queue_fiber(addr, fiber, owner) {
             mark_grey(addr);
         }
     }
@@ -2188,7 +2260,9 @@ fn forget_finalized_shared(whites: &[*mut HydroObj]) {
 ///
 /// The cells are now part of the process-wide registry, so their records must
 /// be forgotten by the shared sweep (a private sweep no longer runs) and their
-/// queued finalizers may run on any thread.
+/// queued `__del__` finalizers may run on any thread. Generator finalizers stay
+/// owner-bound: resuming a fiber is only valid on the thread that owns its
+/// saved context.
 fn finalizers_enable_shared() {
     if TRACKED_FINALIZERS.load(Ordering::Relaxed) == 0
         && PENDING_FINALIZERS.load(Ordering::Relaxed) == 0
@@ -2199,6 +2273,11 @@ fn finalizers_enable_shared() {
     let addresses = lock_global().addresses.clone();
     let mut state = lock_finalizers();
     for item in &mut state.pending {
+        // A generator finalizer stays bound to the thread that owns the
+        // fiber's saved context even after its heap becomes shared.
+        if item.fiber {
+            continue;
+        }
         if item.owner == token && addresses.contains(&item.addr()) {
             item.shared = true;
         }
@@ -2219,9 +2298,12 @@ fn finalizers_enable_shared() {
 fn finalizers_forget_thread(token: u64) {
     let mut state = lock_finalizers();
     let before_pending = state.pending.len();
+    // A shared instance finalizer stays runnable by another thread. A
+    // generator finalizer cannot: its fiber must be resumed by the thread
+    // whose saved context it carries, so the entry dies with that thread.
     state
         .pending
-        .retain(|item| item.owner != token || item.shared);
+        .retain(|item| item.owner != token || (item.shared && !item.fiber));
     let removed_pending = before_pending - state.pending.len();
     if removed_pending > 0 {
         PENDING_FINALIZERS.fetch_sub(removed_pending, Ordering::AcqRel);
@@ -2560,19 +2642,36 @@ thread_local! {
     static AUX_STACK: Cell<[(usize, usize); 2]> = const { Cell::new([(0, 0); 2]) };
 }
 
-/// Conservative root ranges of live fiber objects, keyed by the owning
-/// thread.
+/// One conservative root range of a live fiber object.
 ///
-/// Every fiber registers its private stack and its two register contexts
-/// once, at creation, and removes them in `Drop`. Scanning a running fiber's
-/// stack is conservative but safe, so a resume performs no registry work.
-/// Registrations live outside the `ThreadGc` record because a fiber object
-/// may be collected by another thread.
+/// A fiber registers its private stack and its two register contexts once, at
+/// creation, and removes them in `Drop`. The collector scans an entry only
+/// while [`crate::fiber::range_is_live`] reports the corresponding part as
+/// live: a stale register frame from an earlier switch must not retain values
+/// (it typically holds the fiber's own handle, which would make every
+/// abandoned generator immortal).
+#[derive(Clone, Copy)]
+struct FiberRootRange {
+    /// Address of the fiber payload that owns the range.
+    fiber: usize,
+    /// Which part of the fiber the range covers.
+    kind: crate::fiber::FiberRootKind,
+    /// First byte of the range.
+    low: usize,
+    /// One past the last byte.
+    high: usize,
+}
+
+/// Conservative root ranges of live fiber objects.
 ///
-/// In shared mode the ranges are scanned from the stop-the-world snapshot of
-/// their owner; in local mode the owner scans them itself. A fiber is assumed
-/// to stay on the thread that created it (the runtime's fiber contract).
-static SUSPENDED_STACKS: LazyLock<Mutex<Vec<(u64, usize, usize)>>> =
+/// Registrations live outside the `ThreadGc` record because a fiber object may
+/// be collected by another thread. Scanning is driven by each fiber's current
+/// state (see [`FiberRootRange`]), not by the thread that created it, so a
+/// suspended fiber's frame values stay reachable even if its creator exited,
+/// and a fiber resumed by another thread is never scanned while it runs.
+/// Payloads are unregistered in `Drop` under the registry lock, before the
+/// storage they describe is freed.
+static FIBER_ROOT_RANGES: LazyLock<Mutex<Vec<FiberRootRange>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// Source of the per-thread tokens that own suspended fiber root ranges.
@@ -2586,7 +2685,7 @@ thread_local! {
     static GC_TOKEN: Cell<u64> = const { Cell::new(0) };
 }
 
-fn current_gc_token() -> u64 {
+pub(crate) fn current_gc_token() -> u64 {
     GC_TOKEN.with(|token| {
         let mut value = token.get();
         if value == 0 {
@@ -2597,8 +2696,8 @@ fn current_gc_token() -> u64 {
     })
 }
 
-fn lock_suspended_stacks() -> MutexGuard<'static, Vec<(u64, usize, usize)>> {
-    SUSPENDED_STACKS
+fn lock_fiber_ranges() -> MutexGuard<'static, Vec<FiberRootRange>> {
+    FIBER_ROOT_RANGES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -3538,11 +3637,9 @@ pub(crate) fn reset() {
     MARKING.store(false, Ordering::SeqCst);
     clear_worklist();
     clear_local_worklist();
-    // No fiber is running or suspended across a runtime reset; this thread's
-    // conservative root ranges of the previous run are stale. Ranges of other
-    // threads (parallel unit tests) are left untouched.
-    let token = current_gc_token();
-    lock_suspended_stacks().retain(|&(owner, _, _)| owner != token);
+    // No fiber is running or suspended across a runtime reset, and freeing the
+    // heaps above dropped every fiber payload, whose `Drop` unregistered its
+    // root ranges.
     AUX_STACK.with(|slot| slot.set([(0, 0); 2]));
     ACTIVE_THREADS.store(1, Ordering::Release);
     THREAD_ID.with(|id| id.set(1));
@@ -3662,10 +3759,9 @@ fn all_threads_registered(registry: &HashMap<i64, Arc<ThreadGc>>) -> bool {
 /// freeing possibly reachable objects.
 fn snapshot_roots(registry: &HashMap<i64, Arc<ThreadGc>>) -> Option<Vec<RootSnapshot>> {
     let self_id = current_thread_id();
-    // The world is stopped for the snapshot, so the global registry is
-    // stable while it is copied. Published precise roots are keyed by the
+    // The world is stopped for the snapshot, so the global registries are
+    // stable while they are copied. Published precise roots are keyed by the
     // per-OS-thread token used by the registration.
-    let all_suspended: Vec<(u64, usize, usize)> = lock_suspended_stacks().clone();
     let mut published: HashMap<u64, PublishedRoots> = roots::snapshot_all().into_iter().collect();
     // The collector's own context never parked, so its publication may be
     // older than the frames it holds right now; read the live set instead.
@@ -3703,11 +3799,7 @@ fn snapshot_roots(registry: &HashMap<i64, Arc<ThreadGc>>) -> Option<Vec<RootSnap
             // means it never used precise roots.
             published.remove(&gc.token).unwrap_or_default()
         };
-        let mut suspended: Vec<(usize, usize)> = all_suspended
-            .iter()
-            .filter(|&&(owner, _, _)| owner == gc.token)
-            .map(|&(_, low, high)| (low, high))
-            .collect();
+        let mut suspended: Vec<(usize, usize)> = Vec::new();
         let aux = [
             (
                 gc.aux_low.load(Ordering::Acquire),
@@ -3907,7 +3999,7 @@ fn mark_roots(
 
     // Parked threads' precise roots, pending mirrors, handler stacks,
     // out-of-stack roots (spawn arguments held only by Rust closures),
-    // persistent roots, saved stacks/registers and suspended fiber ranges.
+    // persistent roots and saved stacks/registers.
     let mut precise_frames = 0u64;
     for thread in snapshots {
         precise_frames += thread.precise.frames().len() as u64;
@@ -3940,10 +4032,12 @@ fn mark_roots(
         }
         for &(low, high) in &thread.suspended {
             if high > low {
-                // A range containing this thread's live stack pointer is the
-                // stack it is running on: the part below `sp` is returned
-                // frames whose stale slots must not retain objects. The self
-                // snapshot carries no saved `sp`; its live one is `self_sp`.
+                // The auxiliary ranges published by a fiber resume (the
+                // resumer's native stack). A range containing this thread's
+                // live stack pointer is the stack it is running on: the part
+                // below `sp` is returned frames whose stale slots must not
+                // retain objects. The self snapshot carries no saved `sp`; its
+                // live one is `self_sp`.
                 let bottom = if thread.sp == 0 { self_sp } else { thread.sp };
                 let low = if low < bottom && bottom < high {
                     bottom
@@ -3953,6 +4047,13 @@ fn mark_roots(
                 scan_stack_excluding(low, high, addresses, &exclusions);
             }
         }
+    }
+    if !strict {
+        // Every live fiber root range in the process, filtered by each fiber's
+        // current phase: a suspended fiber's stack/event registers and a
+        // running fiber's saved resumer registers. The world is stopped, so
+        // the registry and the fiber state are stable.
+        scan_fiber_root_ranges(self_sp, addresses, &exclusions, None);
     }
     // Rust-side values owned by thread-independent runtime state (module
     // globals, attribute overrides, cached module views). No thread
@@ -4150,8 +4251,15 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
     // partitioned away: resurrect them and queue their finalizer now, while
     // the world is stopped and no cell is released, so it can run on an
     // intact object after the cycle. The rescan index classifies each
-    // candidate's white subgraph as cyclic or acyclic.
-    resurrect_shared_finalizers(&addresses);
+    // candidate's white subgraph as cyclic or acyclic. The registry lock is
+    // still held, so the live-thread set needed to decide whether a generator
+    // can still be resumed is read here.
+    let live_tokens: HashSet<u64> = registry
+        .values()
+        .filter(|gc| !gc.exited.load(Ordering::Acquire))
+        .map(|gc| gc.token)
+        .collect();
+    resurrect_shared_finalizers(&addresses, &live_tokens);
     drain_worklist();
     // The world is still stopped and no white cell has been released. Freeze
     // the weak table now: references whose object lost the rescan disappear,
@@ -4178,6 +4286,7 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
         let mut heap = lock_global();
         let whites = partition_whites(&mut heap);
         heap.last_collection_objects = heap.objects.len();
+        heap.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
         // Colours are no longer a liveness signal from here on.
         WEAK_PARTITIONED.store(true, Ordering::SeqCst);
         whites
@@ -4428,18 +4537,24 @@ pub(crate) fn after_fork_child() {
     WEAK_PARTITIONED.store(false, Ordering::SeqCst);
     clear_worklist();
     clear_local_worklist();
-    // The child has exactly one thread, so every inherited fiber range now
-    // belongs to it; re-tagging keeps roots of fibers created on vanished
-    // threads scannable.
+    // Fiber root ranges are state-driven and need no re-tagging. A generator
+    // whose driving thread vanished keeps that token, so the next collection
+    // abandons it (a child must not resume a fiber whose saved context belongs
+    // to a thread that does not exist).
     let token = current_gc_token();
-    for entry in lock_suspended_stacks().iter_mut() {
-        entry.0 = token;
-    }
-    // A finalizer queued by a thread that vanished in the fork would never
-    // run on its vanished owner; the child's only thread adopts the queue
-    // (shared-heap instances; a private heap of a vanished thread is gone).
+    // A `__del__` finalizer queued by a thread that vanished in the fork would
+    // never run on its vanished owner; the child's only thread adopts those
+    // (shared-heap instances; a private heap of a vanished thread is gone). A
+    // queued generator finalizer is dropped instead: its fiber can only be
+    // resumed by the vanished thread.
     {
         let mut finalizers = lock_finalizers();
+        let before = finalizers.pending.len();
+        finalizers.pending.retain(|item| !item.fiber);
+        let removed = before - finalizers.pending.len();
+        if removed > 0 {
+            PENDING_FINALIZERS.fetch_sub(removed, Ordering::AcqRel);
+        }
         for item in &mut finalizers.pending {
             item.owner = token;
         }
@@ -4612,6 +4727,7 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
     let freed = sweep(heap);
     let sweep_time = sweep_start.elapsed();
     heap.last_collection_objects = heap.objects.len();
+    heap.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
     // Local mode has no separate stop-the-world window: the whole collection
     // runs with the only thread stopped, so `pause` is the total time.
     let finished = Instant::now();
@@ -5216,25 +5332,73 @@ fn scan_aux_stack(addresses: &AddressSet, exclude: &[(usize, usize)]) {
     }
 }
 
-/// Conservatively scans every lifetime-registered fiber root range of this
-/// thread (private stack and both register contexts, including the running
-/// fiber's own stack).
+/// Conservatively scans the live fiber root ranges owned by this thread.
 ///
-/// A range that contains the collector's own stack pointer is the stack it
-/// runs on; `sp..high` is already scanned by the caller, and the bytes below
-/// `sp` are returned frames whose stale slots must not retain objects. The
-/// scan therefore starts at `sp` for that range.
+/// Local mode owns one heap but the process may run parallel unit tests, so
+/// only fibers this thread drove take part in this collection. A range that
+/// contains the collector's own stack pointer is the stack it runs on;
+/// `sp..high` is already scanned by the caller, and the bytes below `sp` are
+/// returned frames whose stale slots must not retain objects. The scan
+/// therefore starts at `sp` for that range.
 fn scan_suspended_stacks(sp: usize, addresses: &AddressSet, exclude: &[(usize, usize)]) {
-    let owner = current_gc_token();
-    let ranges: Vec<(usize, usize)> = lock_suspended_stacks()
-        .iter()
-        .filter(|&&(id, _, _)| id == owner)
-        .map(|&(_, low, high)| (low, high))
-        .collect();
-    for (low, high) in ranges {
-        if high > low {
-            let low = if low < sp && sp < high { sp } else { low };
-            scan_stack_excluding(low, high, addresses, exclude);
+    // Local mode owns one heap but the process may run parallel unit tests;
+    // only fibers this thread drives are roots of this collection.
+    scan_fiber_root_ranges(sp, addresses, exclude, Some(current_gc_token()));
+}
+
+/// Conservatively scans every live fiber root range in the process.
+///
+/// The caller must have stopped the world: a range is only stable while its
+/// fiber cannot run (their `marked`/`done`/`running` flags are read directly
+/// for the same reason), and the registry is held so a fiber cannot be dropped
+/// between the state check and the scan.
+///
+/// `sp` is the collector's live stack pointer: a range containing it is the
+/// stack the collector itself runs on (a collection triggered inside a fiber),
+/// and only the bytes above `sp` are live there.
+fn scan_fiber_root_ranges(
+    sp: usize,
+    addresses: &AddressSet,
+    exclude: &[(usize, usize)],
+    only_owner: Option<u64>,
+) {
+    let ranges = lock_fiber_ranges();
+    for range in ranges.iter() {
+        let fiber = range.fiber as *const crate::fiber::FiberState;
+        // SAFETY: the entry was registered by a live `FiberState` and is
+        // removed under this lock before the payload (and its storage) is
+        // dropped. The world is stopped, so the state flags cannot change;
+        // local mode is single-threaded.
+        let live = unsafe { crate::fiber::range_is_live(fiber, range.kind) };
+        if !live || range.high <= range.low {
+            continue;
+        }
+        if let Some(owner) = only_owner {
+            // SAFETY: a live fiber's drive token is an atomic word.
+            if unsafe { crate::fiber::FiberState::drive_token_of(fiber) } != owner {
+                continue;
+            }
+        }
+        let mut low = range.low;
+        if range.kind == crate::fiber::FiberRootKind::Stack {
+            // A suspended fiber's live frames occupy `live_sp..stack_high`;
+            // everything below is returned frames whose stale tagged slots
+            // must not retain objects (and scanning them would dominate every
+            // collection that has many suspended generators).
+            // SAFETY: as above.
+            let live_low = unsafe { crate::fiber::FiberState::live_stack_pointer(fiber) };
+            if live_low > low && live_low < range.high {
+                low = live_low;
+            }
+        }
+        if low < sp && sp < range.high {
+            // A range containing the collector's own stack pointer is the
+            // stack it runs on (a collection triggered inside a fiber); only
+            // the bytes above `sp` are live there.
+            low = sp;
+        }
+        if range.high > low {
+            scan_stack_excluding(low, range.high, addresses, exclude);
         }
     }
 }
@@ -5397,30 +5561,36 @@ pub(crate) fn set_aux_stack(low: usize, high: usize, ctx_low: usize, ctx_high: u
     });
 }
 
-/// Publishes `low..high` as a conservative GC root range for the lifetime of
-/// a fiber object (its private stack and its two register contexts).
-/// Registered once at creation and removed in `Drop`; the per-resume path
-/// does not touch this registry.
-pub(crate) fn register_suspended_stack(low: usize, high: usize) {
-    if low == 0 || high <= low {
+/// Publishes one conservative GC root range of a fiber object (its private
+/// stack, its own saved registers, or the resumer's saved registers).
+///
+/// Registered once at creation and removed in `Drop`; the per-resume path does
+/// not touch this registry. Whether the range is scanned is decided from the
+/// fiber's state at collection time (see [`FiberRootRange`]).
+pub(crate) fn register_fiber_range(
+    fiber: *const crate::fiber::FiberState,
+    kind: crate::fiber::FiberRootKind,
+    low: usize,
+    high: usize,
+) {
+    if fiber.is_null() || low == 0 || high <= low {
         return;
     }
-    let owner = current_gc_token();
-    lock_suspended_stacks().push((owner, low, high));
+    lock_fiber_ranges().push(FiberRootRange {
+        fiber: fiber as usize,
+        kind,
+        low,
+        high,
+    });
 }
 
-/// Removes a range registered by [`register_suspended_stack`].
-pub(crate) fn unregister_suspended_stack(low: usize, high: usize) {
-    if low == 0 || high <= low {
+/// Removes every root range registered for `fiber`.
+pub(crate) fn unregister_fiber_ranges(fiber: *mut crate::fiber::FiberState) {
+    if fiber.is_null() {
         return;
     }
-    let mut stacks = lock_suspended_stacks();
-    if let Some(index) = stacks
-        .iter()
-        .rposition(|&(_, lo, hi)| lo == low && hi == high)
-    {
-        stacks.remove(index);
-    }
+    let owner = fiber as usize;
+    lock_fiber_ranges().retain(|range| range.fiber != owner);
 }
 
 /// The calling thread's effective stack bounds: the innermost fiber override
@@ -5834,7 +6004,10 @@ mod tests {
         assert!(unsafe { fiber_at(addr) }.is_some());
         // SAFETY: as above.
         assert!(unsafe { instance_at(addr) }.is_none());
-        assert!(queue_fiber(addr, gen, false));
+        let drive = crate::value::as_fiber(gen)
+            .map(crate::core::fiber::FiberState::drive_token)
+            .expect("fiber payload");
+        assert!(queue_fiber(addr, gen, drive));
         {
             let state = lock_finalizers();
             let item = state

@@ -81,6 +81,28 @@ pub mod precise_roots {
 pub use self::gc::heap::{gc_stats, reset_gc_stats, GcStats};
 pub(crate) use self::support::serialize;
 
+/// Runtime observability for the integration tests.
+///
+/// Hidden because these values are implementation details (fiber stack
+/// accounting, unraisable reports), not part of the frozen C ABI.
+#[doc(hidden)]
+pub mod test_support {
+    /// Bytes currently held by live fiber stacks, process-wide.
+    pub fn fiber_stack_bytes() -> u64 {
+        crate::core::fiber::live_stack_bytes()
+    }
+
+    /// Number of fiber stacks currently allocated, process-wide.
+    pub fn fiber_stack_count() -> u64 {
+        crate::core::fiber::live_stack_count()
+    }
+
+    /// Number of unraisable reports (`Exception ignored in: ...`) emitted.
+    pub fn unraisable_reports() -> u64 {
+        crate::core::fiber::unraisable_reports()
+    }
+}
+
 /// Runs the tests registered by a compiled Hydro test module.
 ///
 /// The generated module body has already executed; this discovers functions

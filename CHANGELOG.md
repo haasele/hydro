@@ -8,6 +8,22 @@ initial state of the first runnable core.
 
 ## [Unreleased]
 
+### Generator finalization — abandoned stacks under threads
+
+- Abandoned generator expressions (`all()`/`any()`/`next()` short-circuit)
+  no longer leak their 1 MiB fiber stacks or crash while a second thread is
+  running. Fiber root ranges are scanned only while live: a suspended
+  fiber's stale `caller_ctx` holds the resumer's callee-saved registers
+  (typically the fiber's own handle) and used to pin every abandoned
+  generator. Generator finalization is bound to the thread that last drove
+  the fiber (a generator whose owner thread exited is abandoned instead of
+  being resumed elsewhere), closing a generator releases its stack
+  immediately, and the allocation policy collects after another 64 MiB of
+  fiber-stack storage so stack usage stays bounded independently of the
+  object-count threshold. The concurrent marker no longer reads a running
+  fiber's actively mutated precise roots (the owner's published snapshot
+  covers them).
+
 ### AOT compatibility — real-world preflight script
 
 - `tea build` accepts the preflight script's `subprocess.run(universal_newlines=...)`
