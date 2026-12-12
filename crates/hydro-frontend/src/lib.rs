@@ -1764,9 +1764,8 @@ impl ModuleLoader {
         // data with calls (`testcodec` builds its maps with
         // `codecs.make_identity_dict`), so the declaration-only gate that
         // protects third-party trees does not apply.
-        if is_bundled_stdlib_path(&final_module.path) || is_pythonpath_path(&final_module.path) {
-            return true;
-        }
+        let trusted =
+            is_bundled_stdlib_path(&final_module.path) || is_pythonpath_path(&final_module.path);
         let Ok(source) = fs::read_to_string(&final_module.path) else {
             return false;
         };
@@ -1775,10 +1774,37 @@ impl ModuleLoader {
         else {
             return false;
         };
-        module
-            .body
-            .iter()
-            .all(|stmt| preloadable_body_stmt(stmt, name))
+        if !trusted
+            && !module
+                .body
+                .iter()
+                .all(|stmt| preloadable_body_stmt(stmt, name))
+        {
+            return false;
+        }
+        // Preloading the target while the importer is still on the load stack
+        // is a false cycle when the target's *module body* imports the
+        // importer back: the target would record the importer as still
+        // initializing (a `late` module) and so could never statically read
+        // its exports. `pyparsing.exceptions` imports `.core` from a method
+        // while `core` does `from .exceptions import *` at module level; the
+        // nested import must not pull `core` in ahead of the module that
+        // imports it, so leave the nested binding deferred and let the
+        // ordinary module-level import load it in dependency order.
+        let mut imports = Vec::new();
+        collect_initializer_imports(&module.body, name, &final_module.package, &mut imports);
+        let ancestor = |module: &str| {
+            name.len() > module.len()
+                && name.starts_with(module)
+                && name.as_bytes().get(module.len()) == Some(&b'.')
+        };
+        // A late *ancestor* package is handled by the initializer-order pass,
+        // which runs the package body first; only a non-ancestor importer on
+        // the stack would become a `late` module with unknown exports.
+        let false_cycle = imports.iter().any(|(module, _)| {
+            !ancestor(module) && self.stack.iter().any(|(_, frame)| frame == module)
+        });
+        !false_cycle
     }
 
     /// Links a module imported by a module-level `try` body.

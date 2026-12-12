@@ -2276,15 +2276,17 @@ fn static_module_name(expr: &ast::Expr) -> Option<String> {
 }
 
 /// Whether `test` is the `typing.TYPE_CHECKING` sentinel.
+///
+/// The attribute form accepts any module spelling (`typing.TYPE_CHECKING`,
+/// `typing_extensions.TYPE_CHECKING`) and its usual aliases (`t.TYPE_CHECKING`
+/// after `import typing as t`); `TYPE_CHECKING` is a typing-protocol name, so
+/// no user class is expected to rebind it as a runtime flag.
 fn is_type_checking(test: &ast::Expr) -> bool {
     match test {
         ast::Expr::Name(name) => name.id.as_str() == "TYPE_CHECKING",
         ast::Expr::Attribute(attribute) => {
             attribute.attr.as_str() == "TYPE_CHECKING"
-                && matches!(
-                    &*attribute.value,
-                    ast::Expr::Name(name) if name.id.as_str() == "typing"
-                )
+                && matches!(&*attribute.value, ast::Expr::Name(_))
         }
         _ => false,
     }
@@ -7143,9 +7145,21 @@ impl<'a> Lowerer<'a> {
                 // A later binding of the same name replaces an earlier one,
                 // including an earlier `__getattr__` resolution.
                 self.imported_user_getattrs.remove(binding);
-                // `from pkg import sub` binds the submodule itself.
+                // `from pkg import sub` binds the submodule itself, unless the
+                // package's own body binds the same name. CPython's
+                // `_handle_fromlist` only imports the submodule when the
+                // package attribute is missing, so a later
+                // `def retry(...)` in `tenacity/__init__.py` shadows the
+                // `tenacity.retry` module and `from tenacity import retry`
+                // yields the function.
                 let submodule = format!("{imported}.{member}");
-                if self.user_modules.contains_key(&submodule) {
+                let package_defines = if self_package {
+                    self.self_export(member).is_some()
+                } else {
+                    base.as_ref()
+                        .is_some_and(|module| module.exports.contains_key(member))
+                };
+                if !package_defines && self.user_modules.contains_key(&submodule) {
                     self.user_module_aliases
                         .insert(binding.to_string(), submodule);
                     continue;
@@ -27843,84 +27857,132 @@ impl<'a> Lowerer<'a> {
             .position(|(_, _, kind)| *kind == ParamKind::KwArg);
 
         let mut slots: Vec<Option<HExpr>> = vec![None; params.len()];
-        let mut star: Option<HExpr> = None;
-        let mut saw_star = false;
-        let mut vararg_extras: Vec<HExpr> = Vec::new();
-        for (position, arg) in call.args.iter().enumerate() {
-            if let ast::Expr::Starred(starred) = arg {
-                if saw_star || position + 1 != call.args.len() {
-                    self.error_at_code(
-                        call.range,
-                        codes::CALL,
-                        "a starred class argument must be the last positional argument",
-                    );
-                    return None;
-                }
-                saw_star = true;
-                if vararg_index.is_none() {
-                    // Without a `*args` slot the number of positional slots is
-                    // fixed; only a runtime-bound call could expand it, which
-                    // this path deliberately does not attempt.
-                    return None;
-                }
-                star = Some(self.expr(&starred.value, fs));
-                continue;
-            }
-            if position >= fixed_positional {
-                if vararg_index.is_some() {
-                    vararg_extras.push(self.expr(arg, fs));
-                    continue;
-                }
-                self.error_at_code(
-                    arg.range(),
-                    codes::CALL,
-                    format!("{class}() takes at most {fixed_positional} positional argument(s)"),
-                );
-                return None;
-            }
-            slots[position] = Some(self.expr(arg, fs));
-        }
-        if let Some(index) = vararg_index {
-            let value = match (star, vararg_extras.is_empty()) {
-                (Some(star), true) => self.expr_to_tuple(star, line, col),
-                (Some(star), false) => {
-                    // Positional arguments before `*` stay in source order,
-                    // followed by the expanded iterable. Both operands are
-                    // tuples, so the sum is the CPython `*args` tuple.
-                    let leading = HExpr {
-                        kind: HExprKind::Tuple(vararg_extras),
-                        ty: Ty::Concrete(Type::Tuple),
-                        line,
-                        col,
-                    };
-                    let expanded = self.expr_to_tuple(star, line, col);
+        // A constructor whose parameters after `self` are only `*args` (no
+        // fixed positional slots) consumes positional and starred operands in
+        // source order: `f(*a, b)` and `f(*a, *b)` are valid and their
+        // expansions concatenate. The trailing-star fast path below cannot
+        // express that, so build the tuple piecewise.
+        let pure_vararg = fixed_positional == 0 && vararg_index.is_some();
+        if let (true, Some(index)) = (pure_vararg, vararg_index) {
+            let mut pieces: Vec<HExpr> = Vec::with_capacity(call.args.len());
+            for arg in &call.args {
+                let piece = if let ast::Expr::Starred(starred) = arg {
+                    let value = self.expr(&starred.value, fs);
+                    self.expr_to_tuple(value, line, col)
+                } else {
+                    let value = self.expr(arg, fs);
                     HExpr {
-                        kind: HExprKind::Bin {
-                            op: hydro_ir::BinOp::Add,
-                            lhs: Box::new(leading),
-                            rhs: Box::new(expanded),
-                        },
+                        kind: HExprKind::Tuple(vec![value]),
                         ty: Ty::Concrete(Type::Tuple),
                         line,
                         col,
                     }
-                }
-                (None, false) => HExpr {
-                    kind: HExprKind::Tuple(vararg_extras),
+                };
+                pieces.push(piece);
+            }
+            let mut folded = pieces.into_iter();
+            let mut value = folded.next().unwrap_or(HExpr {
+                kind: HExprKind::Tuple(Vec::new()),
+                ty: Ty::Concrete(Type::Tuple),
+                line,
+                col,
+            });
+            for piece in folded {
+                value = HExpr {
+                    kind: HExprKind::Bin {
+                        op: hydro_ir::BinOp::Add,
+                        lhs: Box::new(value),
+                        rhs: Box::new(piece),
+                    },
                     ty: Ty::Concrete(Type::Tuple),
                     line,
                     col,
-                },
-                (None, true) => HExpr {
-                    kind: HExprKind::Tuple(Vec::new()),
-                    ty: Ty::Concrete(Type::Tuple),
-                    line,
-                    col,
-                },
-            };
+                };
+            }
             slots[index] = Some(value);
-        } else if saw_star {
-            return None;
+        }
+        if !pure_vararg {
+            let mut star: Option<HExpr> = None;
+            let mut saw_star = false;
+            let mut vararg_extras: Vec<HExpr> = Vec::new();
+            for (position, arg) in call.args.iter().enumerate() {
+                if let ast::Expr::Starred(starred) = arg {
+                    if saw_star || position + 1 != call.args.len() {
+                        self.error_at_code(
+                            call.range,
+                            codes::CALL,
+                            "a starred class argument must be the last positional argument",
+                        );
+                        return None;
+                    }
+                    saw_star = true;
+                    if vararg_index.is_none() {
+                        // Without a `*args` slot the number of positional slots
+                        // is fixed; only a runtime-bound call could expand it,
+                        // which this path deliberately does not attempt.
+                        return None;
+                    }
+                    star = Some(self.expr(&starred.value, fs));
+                    continue;
+                }
+                if position >= fixed_positional {
+                    if vararg_index.is_some() {
+                        vararg_extras.push(self.expr(arg, fs));
+                        continue;
+                    }
+                    self.error_at_code(
+                        arg.range(),
+                        codes::CALL,
+                        format!(
+                            "{class}() takes at most {fixed_positional} positional argument(s)"
+                        ),
+                    );
+                    return None;
+                }
+                slots[position] = Some(self.expr(arg, fs));
+            }
+            if let Some(index) = vararg_index {
+                let value = match (star, vararg_extras.is_empty()) {
+                    (Some(star), true) => self.expr_to_tuple(star, line, col),
+                    (Some(star), false) => {
+                        // Positional arguments before `*` stay in source order,
+                        // followed by the expanded iterable. Both operands are
+                        // tuples, so the sum is the CPython `*args` tuple.
+                        let leading = HExpr {
+                            kind: HExprKind::Tuple(vararg_extras),
+                            ty: Ty::Concrete(Type::Tuple),
+                            line,
+                            col,
+                        };
+                        let expanded = self.expr_to_tuple(star, line, col);
+                        HExpr {
+                            kind: HExprKind::Bin {
+                                op: hydro_ir::BinOp::Add,
+                                lhs: Box::new(leading),
+                                rhs: Box::new(expanded),
+                            },
+                            ty: Ty::Concrete(Type::Tuple),
+                            line,
+                            col,
+                        }
+                    }
+                    (None, false) => HExpr {
+                        kind: HExprKind::Tuple(vararg_extras),
+                        ty: Ty::Concrete(Type::Tuple),
+                        line,
+                        col,
+                    },
+                    (None, true) => HExpr {
+                        kind: HExprKind::Tuple(Vec::new()),
+                        ty: Ty::Concrete(Type::Tuple),
+                        line,
+                        col,
+                    },
+                };
+                slots[index] = Some(value);
+            } else if saw_star {
+                return None;
+            }
         }
 
         let mut explicit_kwargs: Vec<(String, HExpr)> = Vec::new();

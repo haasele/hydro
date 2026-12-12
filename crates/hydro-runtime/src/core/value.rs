@@ -198,6 +198,11 @@ pub(crate) const FUNCTION_FLAG_VARARGS: u32 = 4;
 /// call must route through the runtime binder, which applies the defaults
 /// stored in the attached signature (the evaluated `default_expr` results).
 pub(crate) const FUNCTION_FLAG_DYNAMIC_DEFAULTS: u32 = 8;
+/// Function flag: [`FunctionObj::signature`] carries the complete parameter
+/// metadata, including an empty parameter list. A generated zero-argument
+/// wrapper has an empty signature vector that is still authoritative, so
+/// callers such as `inspect.signature` must not treat it as "no metadata".
+pub(crate) const FUNCTION_FLAG_HAS_SIGNATURE: u32 = 16;
 
 /// Largest integer representable in a tagged immediate (`2^60 - 1`).
 pub(crate) const MAX_INT: i64 = i64::MAX >> 3;
@@ -11369,7 +11374,19 @@ pub(crate) fn function_set_signature(function: i64, signature: Vec<ParamMeta>) {
                 .map(|param| param.name.clone())
                 .collect();
             func.signature = signature;
+            func.flags |= FUNCTION_FLAG_HAS_SIGNATURE;
         }
+    }
+}
+
+/// Whether [`FunctionObj::signature`] carries authoritative parameter metadata.
+///
+/// Unlike [`Self::function_signature`] this is true for a zero-argument
+/// function, whose signature vector is empty but complete.
+pub(crate) fn function_has_signature(function: i64) -> bool {
+    match as_function(function) {
+        Some(func) => func.flags & FUNCTION_FLAG_HAS_SIGNATURE != 0,
+        None => false,
     }
 }
 

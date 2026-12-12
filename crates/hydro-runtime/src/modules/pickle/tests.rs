@@ -6,19 +6,26 @@ fn big(text: &str) -> i64 {
     value::bigint_new(text.parse::<num_bigint::BigInt>().expect("big literal"))
 }
 
+/// The HYD1 hex text behind a `dumps` result (CPython returns `bytes`).
+fn hyd1_text(payload: i64) -> String {
+    String::from_utf8(value::as_bytes(payload).expect("dumps returns bytes").to_vec())
+        .expect("HYD1 is UTF-8 hex text")
+}
+
 #[test]
 fn pickle_dumps_accepts_protocol_and_rejects_out_of_range_versions() {
     exc::init();
     let payload = value::list_new(vec![int(1), string("two")]);
     let default = call("pickle", "dumps", &[payload]);
-    let text = value::as_str(default).expect("dumps returns the HYD1 text");
+    assert!(value::as_bytes(default).is_some(), "dumps returns bytes");
+    let text = hyd1_text(default);
     // "HYD1" is the format magic.
     assert!(text.starts_with("48594431"), "{text}");
     // The frontend binds `protocol=` into the second positional slot, so
     // every supported version yields the same version-independent payload.
     for protocol in [0, 5, -1] {
         let encoded = call("pickle", "dumps", &[payload, int(protocol)]);
-        assert_eq!(value::as_str(encoded), Some(text));
+        assert_eq!(hyd1_text(encoded), text);
     }
 
     exc::init();
@@ -56,9 +63,7 @@ fn pickle_dump_writes_the_hyd1_text_to_binary_and_text_files() {
     exc::init();
     let dir = temp_root("pickle");
     let payload = value::list_new(vec![int(3), string("four")]);
-    let text = value::as_str(call("pickle", "dumps", &[payload]))
-        .expect("HYD1 text")
-        .to_string();
+    let text = hyd1_text(call("pickle", "dumps", &[payload]));
     assert!(!exc::pending());
 
     // Binary files receive the payload's UTF-8 bytes; the keyword-only
@@ -115,9 +120,7 @@ fn pickle_load_restores_payloads_from_binary_text_and_wrapped_files() {
     let dir = temp_root("pickle-load");
     let payload = value::list_new(vec![int(7), string("eight")]);
     let expected = value::repr(payload);
-    let text = value::as_str(call("pickle", "dumps", &[payload]))
-        .expect("HYD1 text")
-        .to_string();
+    let text = hyd1_text(call("pickle", "dumps", &[payload]));
     assert!(!exc::pending());
 
     // Binary files hold the payload's UTF-8 bytes.
@@ -284,9 +287,7 @@ fn pickle_private_classes_are_subclassable_and_dispatch_tables_copy() {
     // The inherited `__init__`/`load` work on a subclass instance with a
     // real HYD1 stream.
     let payload = value::list_new(vec![int(5), string("six")]);
-    let text = value::as_str(call("pickle", "dumps", &[payload]))
-        .expect("HYD1 text")
-        .to_string();
+    let text = hyd1_text(call("pickle", "dumps", &[payload]));
     let stream = call(
         "io",
         "BytesIO",
@@ -495,7 +496,7 @@ fn pickle_protocols_and_unpickler_round_trip() {
         "dumps",
         &[value::list_new(vec![int(1), string("x")])],
     );
-    let text = value::as_str(payload).expect("hex payload").to_string();
+    let text = hyd1_text(payload);
     let stream = call("io", "BytesIO", &[value::bytes_new(text.into_bytes())]);
     assert!(!exc::pending(), "BytesIO construction raised");
 
@@ -558,9 +559,7 @@ fn pickle_shares_instance_and_iterator_target_identity() {
     let iterator = crate::iter::restore(instance, 1, false, false, 6, 0);
     let pair = value::tuple_new(vec![iterator, instance]);
 
-    let text = value::as_str(call("pickle", "dumps", &[pair]))
-        .expect("shared instance pair is picklable")
-        .to_string();
+    let text = hyd1_text(call("pickle", "dumps", &[pair]));
     assert!(!exc::pending(), "dumps: {}", message());
     let decoded = call("pickle", "loads", &[string(&text)]);
     assert!(!exc::pending(), "loads: {}", message());
@@ -621,9 +620,7 @@ fn pickle_class_references_round_trip_by_module_and_qualname() {
     );
 
     // A bare class round-trips to the registered class object itself.
-    let direct = value::as_str(call("pickle", "dumps", &[inner]))
-        .expect("class payload")
-        .to_string();
+    let direct = hyd1_text(call("pickle", "dumps", &[inner]));
     let restored_class = call("pickle", "loads", &[string(&direct)]);
     assert!(!exc::pending(), "class loads: {}", message());
     assert_eq!(restored_class, inner);
@@ -631,9 +628,7 @@ fn pickle_class_references_round_trip_by_module_and_qualname() {
     // A class mentioned by a container is encoded by reference: the decoded
     // value is the registered class object itself, not a copy.
     let pair = value::tuple_new(vec![inner, value::list_new(vec![inner])]);
-    let text = value::as_str(call("pickle", "dumps", &[pair]))
-        .expect("class payload")
-        .to_string();
+    let text = hyd1_text(call("pickle", "dumps", &[pair]));
     assert!(!exc::pending(), "dumps: {}", message());
     let decoded = call("pickle", "loads", &[string(&text)]);
     assert!(!exc::pending(), "loads: {}", message());
@@ -645,9 +640,7 @@ fn pickle_class_references_round_trip_by_module_and_qualname() {
     // the reconstructed proxy keeps both slots (`__thisclass__`/`__self__`).
     let proxy = value::super_new(base, outer);
     let proxy_roots = heap::root_values(std::slice::from_ref(&proxy));
-    let text = value::as_str(call("pickle", "dumps", &[proxy]))
-        .expect("super payload")
-        .to_string();
+    let text = hyd1_text(call("pickle", "dumps", &[proxy]));
     assert!(!exc::pending(), "super dumps: {}", message());
     let restored = call("pickle", "loads", &[string(&text)]);
     assert!(!exc::pending(), "super loads: {}", message());

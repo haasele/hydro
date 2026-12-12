@@ -1293,7 +1293,7 @@ fn read_into_list(
     Ok(list)
 }
 
-// Hex transport (`pickle.dumps` returns a hex string)
+// Hex transport (`pickle.dumps` returns the hex text as bytes)
 
 /// Lowercase hex encoding.
 pub(crate) fn to_hex(bytes: &[u8]) -> String {

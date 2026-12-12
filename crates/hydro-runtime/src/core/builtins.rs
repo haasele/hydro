@@ -2550,10 +2550,24 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
             // parser methods) is called directly here when the incoming
             // positional layout already matches its declared slots. The
             // trampoline ABI receives exactly `signature.len()` values.
-            if !func.signature.is_empty() && func.full_entry != 0 && argc == func.signature.len() {
-                let trampoline: extern "C" fn(*const i64) -> i64 =
-                    unsafe { std::mem::transmute(func.full_entry) };
-                return trampoline(argv);
+            if !func.signature.is_empty() && func.full_entry != 0 {
+                if argc == func.signature.len() {
+                    let trampoline: extern "C" fn(*const i64) -> i64 =
+                        unsafe { std::mem::transmute(func.full_entry) };
+                    return trampoline(argv);
+                }
+                // Omitted trailing parameters with defaults (`function.__get__`'s
+                // optional `owner`) bind through the shared signature binder,
+                // which fills the defaults and then calls the same trampoline
+                // with the complete slot vector. Otherwise a partial call like
+                // `f.__get__(obj)` would fall through to the module dispatcher.
+                if argc < func.signature.len()
+                    && func.signature[argc..]
+                        .iter()
+                        .all(|param| param.default.is_some())
+                {
+                    return call_kw(function, argc, argv, 0, std::ptr::null());
+                }
             }
             // `object.__str__` and `object.__repr__` are universal defaults
             // whose native bodies call the generic renderers. Invoked on an

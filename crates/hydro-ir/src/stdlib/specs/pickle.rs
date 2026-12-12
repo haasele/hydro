@@ -7,7 +7,7 @@ use super::super::prelude::*;
 /// is validated but never changes the output), `dump` writes the payload to a
 /// file object, and `load` reads it back from one.
 pub(crate) static PICKLE_FUNCTIONS: [FunctionSpec; 14] = [
-        kw("dumps", 1, 2, Type::Str, &["obj", "protocol"]),
+        kw("dumps", 1, 2, Type::Bytes, &["obj", "protocol"]),
         // `dump(obj, file, protocol=None, *, fix_imports=True,
         // buffer_callback=None)`: the two keyword-only parameters are accepted
         // and ignored because HYD1 has no import table or out-of-band buffers.
@@ -20,7 +20,7 @@ pub(crate) static PICKLE_FUNCTIONS: [FunctionSpec; 14] = [
         ),
         f("loads", 1, 1, Type::Any),
         f("_loads", 1, 1, Type::Any),
-        f("_dumps", 1, 2, Type::Str),
+        f("_dumps", 1, 2, Type::Bytes),
         f("_load", 1, 5, Type::Any),
         f("_dump", 2, 5, Type::None),
         // `load(file, *, fix_imports=True, encoding="ASCII",

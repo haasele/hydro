@@ -1805,11 +1805,11 @@ module multiprocessing
   const TimeoutError ty=Any
   const AuthenticationError ty=Any
 module pickle
-  fn dumps min=1 max=2 ret=Str params=["obj", "protocol"] dynamic_keywords=false
+  fn dumps min=1 max=2 ret=Bytes params=["obj", "protocol"] dynamic_keywords=false
   fn dump min=2 max=5 ret=None params=["obj", "file", "protocol", "fix_imports", "buffer_callback"] dynamic_keywords=false
   fn loads min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _loads min=1 max=1 ret=Any params=[] dynamic_keywords=false
-  fn _dumps min=1 max=2 ret=Str params=[] dynamic_keywords=false
+  fn _dumps min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
   fn _load min=1 max=5 ret=Any params=[] dynamic_keywords=false
   fn _dump min=2 max=5 ret=None params=[] dynamic_keywords=false
   fn load min=1 max=5 ret=Any params=["file", "fix_imports", "encoding", "errors", "buffers"] dynamic_keywords=false
@@ -5952,11 +5952,11 @@ module _csv
   const excel_tab ty=Any
   const unix_dialect ty=Any
 module _pickle
-  fn dumps min=1 max=2 ret=Str params=["obj", "protocol"] dynamic_keywords=false
+  fn dumps min=1 max=2 ret=Bytes params=["obj", "protocol"] dynamic_keywords=false
   fn dump min=2 max=5 ret=None params=["obj", "file", "protocol", "fix_imports", "buffer_callback"] dynamic_keywords=false
   fn loads min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _loads min=1 max=1 ret=Any params=[] dynamic_keywords=false
-  fn _dumps min=1 max=2 ret=Str params=[] dynamic_keywords=false
+  fn _dumps min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
   fn _load min=1 max=5 ret=Any params=[] dynamic_keywords=false
   fn _dump min=2 max=5 ret=None params=[] dynamic_keywords=false
   fn load min=1 max=5 ret=Any params=["file", "fix_imports", "encoding", "errors", "buffers"] dynamic_keywords=false

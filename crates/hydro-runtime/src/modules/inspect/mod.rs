@@ -2635,7 +2635,7 @@ fn partial_method_signature(instance: i64) -> Option<i64> {
 }
 
 fn signature_of_function(function: i64, skip_first: bool) -> Option<i64> {
-    if !value::function_signature(function).is_empty() {
+    if value::function_has_signature(function) {
         return Some(signature_from_param_meta(function, skip_first));
     }
     match function_body(function) {
