@@ -96,7 +96,7 @@ version = "2"
 features = ["sha3"]
 
 [features]
-default = ["location", "malachite-bigint"]
+default = ["location", "num-bigint"]
 all-nodes-with-ranges = ["rustpython-ast/all-nodes-with-ranges"]
 full-lexer = []
 location = ["rustpython-ast/location", "rustpython-parser-core/location"]

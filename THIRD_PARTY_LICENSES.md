@@ -6,7 +6,6 @@ Python parser under `crates/hydro-python-parser` (MIT, `LICENSE-MIT` in that cra
 
 | Crate | Version | License | Repository |
 |---|---|---|---|
-| ahash | 0.8.12 | MIT OR Apache-2.0 | https://github.com/tkaitchuck/ahash |
 | aho-corasick | 1.1.5 | Unlicense OR MIT | https://github.com/BurntSushi/aho-corasick |
 | allocator-api2 | 0.2.21 | MIT OR Apache-2.0 | https://github.com/zakarumych/allocator-api2 |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow |
@@ -37,8 +36,6 @@ Python parser under `crates/hydro-python-parser` (MIT, `LICENSE-MIT` in that cra
 | cranelift-srcgen | 0.120.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
 | crc32fast | 1.5.3 | MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast |
 | crunchy | 0.2.4 | MIT | https://github.com/eira-fransham/crunchy |
-| derive_more | 1.0.0 | MIT | https://github.com/JelteF/derive_more |
-| derive_more-impl | 1.0.0 | MIT | https://github.com/JelteF/derive_more |
 | dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://gitlab.com/kornelski/dunce |
 | either | 1.19.0 | MIT OR Apache-2.0 | https://github.com/rayon-rs/either |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent |
@@ -50,7 +47,6 @@ Python parser under `crates/hydro-python-parser` (MIT, `LICENSE-MIT` in that cra
 | getrandom | 0.2.17 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
 | gimli | 0.31.1 | MIT OR Apache-2.0 | https://github.com/gimli-rs/gimli |
-| hashbrown | 0.14.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
 | hashbrown | 0.15.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
 | heck | 0.5.0 | MIT OR Apache-2.0 | https://github.com/withoutboats/heck |
@@ -63,18 +59,12 @@ Python parser under `crates/hydro-python-parser` (MIT, `LICENSE-MIT` in that cra
 | libm | 0.2.16 | MIT | https://github.com/rust-lang/compiler-builtins |
 | log | 0.4.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/log |
 | mach2 | 0.4.3 | BSD-2-Clause OR MIT OR Apache-2.0 | https://github.com/JohnTitor/mach2 |
-| malachite | 0.4.22 | LGPL-3.0-only | https://github.com/mhogrefe/malachite |
-| malachite-base | 0.4.22 | LGPL-3.0-only | https://github.com/mhogrefe/malachite |
-| malachite-bigint | 0.2.3 | LGPL-3.0-only | https://github.com/RustPython/malachite-bigint |
-| malachite-nz | 0.4.22 | LGPL-3.0-only | https://github.com/mhogrefe/malachite |
-| malachite-q | 0.4.22 | LGPL-3.0-only | https://github.com/mhogrefe/malachite |
 | memchr | 2.8.3 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 | https://github.com/rust-num/num-bigint |
 | num-integer | 0.1.47 | MIT OR Apache-2.0 | https://github.com/rust-num/num-integer |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 | https://github.com/rust-num/num-traits |
 | object | 0.36.7 | Apache-2.0 OR MIT | https://github.com/gimli-rs/object |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | https://github.com/matklad/once_cell |
-| paste | 1.0.15 | MIT OR Apache-2.0 | https://github.com/dtolnay/paste |
 | phf | 0.11.3 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_codegen | 0.11.3 | MIT | https://github.com/rust-phf/rust-phf |
 | phf_generator | 0.11.3 | MIT | https://github.com/rust-phf/rust-phf |
@@ -101,7 +91,6 @@ Python parser under `crates/hydro-python-parser` (MIT, `LICENSE-MIT` in that cra
 | rustpython-ast | 0.4.0 | MIT | https://github.com/RustPython/Parser |
 | rustpython-parser-core | 0.4.0 | MIT | https://github.com/RustPython/Parser |
 | rustpython-parser-vendored | 0.4.0 | MIT | https://github.com/RustPython/Parser |
-| ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 | https://github.com/dtolnay/ryu |
 | serde | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
@@ -123,11 +112,9 @@ Python parser under `crates/hydro-python-parser` (MIT, `LICENSE-MIT` in that cra
 | unic-ucd-version | 0.9.0 | MIT/Apache-2.0 | https://github.com/open-i18n/rust-unic/ |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident |
 | unicode-width | 0.2.2 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-width |
-| unicode-xid | 0.2.6 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-xid |
 | unicode_names2 | 1.3.0 | (MIT OR Apache-2.0) AND Unicode-DFS-2016 | https://github.com/progval/unicode_names2 |
 | unicode_names2_generator | 1.3.0 | MIT OR Apache-2.0 | https://github.com/progval/unicode_names2 |
 | untrusted | 0.9.0 | ISC | https://github.com/briansmith/untrusted |
-| version_check | 0.9.5 | MIT/Apache-2.0 | https://github.com/SergioBenitez/version_check |
 | wasi | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasi |
 | wasmtime-jit-icache-coherence | 33.0.2 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/wasmtime |
 | webpki-roots | 1.0.12 | CDLA-Permissive-2.0 | https://github.com/rustls/webpki-roots |
@@ -145,5 +132,3 @@ Python parser under `crates/hydro-python-parser` (MIT, `LICENSE-MIT` in that cra
 | zerocopy | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |
 | zerocopy-derive | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |
 | zeroize | 1.8.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
-
-**Known issue:** copyleft dependencies are scheduled for removal: malachite, malachite-base, malachite-bigint, malachite-nz, malachite-q.
