@@ -725,6 +725,10 @@ fn string_io_class() -> i64 {
                 value::native_function_new("io", "StringIO.readline", 2),
             ),
             (
+                "readlines".to_string(),
+                value::native_function_new("io", "StringIO.readlines", 2),
+            ),
+            (
                 "getvalue".to_string(),
                 value::native_function_new("io", "StringIO.getvalue", 1),
             ),
@@ -804,6 +808,10 @@ fn bytes_io_class() -> i64 {
             (
                 "readline".to_string(),
                 value::native_function_new("io", "BytesIO.readline", 2),
+            ),
+            (
+                "readlines".to_string(),
+                value::native_function_new("io", "BytesIO.readlines", 2),
             ),
             (
                 "getvalue".to_string(),
@@ -1110,6 +1118,37 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
             io_set_pos(instance, end);
             value::str_alloc(text)
         }
+        "readlines" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            let hint = match args.get(1).copied() {
+                None | Some(NONE) => -1,
+                Some(value) => match io_size_arg(value) {
+                    Ok(size) => size,
+                    Err(error) => return error,
+                },
+            };
+            let result = value::list_new(Vec::new());
+            let root = crate::heap::root_values(&[result]);
+            let mut total = 0i64;
+            while hint < 0 || total < hint {
+                let line = string_io_method("readline", &[instance]);
+                if exc::pending() {
+                    break;
+                }
+                let Some(text) = value::as_str(line) else {
+                    break;
+                };
+                if text.is_empty() {
+                    break;
+                }
+                total += text.chars().count() as i64;
+                container::list_append(result, line);
+            }
+            crate::heap::release_roots(root);
+            result
+        }
         "getvalue" => {
             if let Some(error) = io_open_check(instance) {
                 return error;
@@ -1300,6 +1339,37 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
             let slice = data[pos..end].to_vec();
             io_set_pos(instance, end);
             value::bytes_new(slice)
+        }
+        "readlines" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            let hint = match args.get(1).copied() {
+                None | Some(NONE) => -1,
+                Some(value) => match io_size_arg(value) {
+                    Ok(size) => size,
+                    Err(error) => return error,
+                },
+            };
+            let result = value::list_new(Vec::new());
+            let root = crate::heap::root_values(&[result]);
+            let mut total = 0i64;
+            while hint < 0 || total < hint {
+                let line = bytes_io_method("readline", &[instance]);
+                if exc::pending() {
+                    break;
+                }
+                let Some(bytes) = value::as_bytes(line) else {
+                    break;
+                };
+                if bytes.is_empty() {
+                    break;
+                }
+                total += bytes.len() as i64;
+                container::list_append(result, line);
+            }
+            crate::heap::release_roots(root);
+            result
         }
         "getvalue" => {
             if let Some(error) = io_open_check(instance) {

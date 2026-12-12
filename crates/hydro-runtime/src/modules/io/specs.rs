@@ -109,6 +109,17 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         },
     ),
     (
+        "StringIO.readlines",
+        stdlib::FunctionSpec {
+            name: "StringIO.readlines",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::List,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
         "StringIO.getvalue",
         stdlib::FunctionSpec {
             name: "StringIO.getvalue",
@@ -269,6 +280,17 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
             min_args: 1,
             max_args: 2,
             ret: hydro_ir::Type::Bytes,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BytesIO.readlines",
+        stdlib::FunctionSpec {
+            name: "BytesIO.readlines",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::List,
             params: &[],
             dynamic_keywords: false,
         },
