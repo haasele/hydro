@@ -1,25 +1,61 @@
 {
   "meta": {
-    "date": "2026-12-12T14:54:57Z",
+    "date": "2026-12-12T15:54:30Z",
     "python": "CPython 3.14.9",
     "python_executable": "/home/lh/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/bin/python3.14",
-    "tea": "/home/lh/Documents/GitHub/private/haasele/lanes/2/tea/target/release/tea",
+    "tea": "/home/lh/Documents/GitHub/private/haasele/tea/target/release/tea",
     "site": "/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site",
     "source": "https://hugovk.dev/top-pypi-packages/",
     "source_json": "https://hugovk.github.io/top-pypi-packages/top-pypi-packages.min.json",
     "ranking_date": "2026-12-01",
-    "elapsed_seconds": 53.4,
+    "elapsed_seconds": 321.1,
     "options": {
-      "only": "certifi,packaging,platformdirs,pathspec,filelock,tomlkit,idna,pyparsing,tenacity,jinja2,pydantic,pydantic-settings,markdown-it-py,anyio,starlette,fastapi,openai",
-      "timeout": 120.0,
+      "only": null,
+      "timeout": 90.0,
       "aot": false
     }
   },
   "counts": {
-    "compile_error": 9,
-    "runtime_error": 8
+    "compile_error": 47,
+    "cpython_fail": 10,
+    "not_testable_offline": 4,
+    "output_diff": 2,
+    "pass": 5,
+    "runtime_error": 32
   },
   "results": [
+    {
+      "rank": 1,
+      "name": "boto3",
+      "kind": "pure",
+      "version": "1.43.117",
+      "app": "tests/packages/boto3/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: module 'six.moves' not found: not supported on the import search path",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 724.3,
+          "stdout_sha256": "7baaccf632a016b1289ccf141f824cc06a3b20027751ccfccda057b700e437dd",
+          "stdout_bytes": 83,
+          "stdout": "buckets ['demo', 'backup']\ntable users 3\nsession_region us-east-1\nversion 1.43.117\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1136.1,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: module 'six.moves' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/tz/tz.py:21:1\n    |\n 21 | from six.moves import _thread\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\n\nerror[HYD0002]: module 'six.moves' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/tz/_factories.py:5:1\n   |\n 5 | from six.moves import _thread\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-avue6mpy/app.py' due to 2 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
     {
       "rank": 2,
       "name": "packaging",
@@ -27,13 +63,13 @@
       "version": "26.4",
       "app": "tests/packages/packaging/app.py",
       "status": "runtime_error",
-      "detail": "jit: Exception: unopened group",
+      "detail": "jit: Exception: unrecognized flag",
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 45.4,
+          "duration_ms": 150.5,
           "stdout_sha256": "19867732fe7e2ee309908873109f61f4bff0942c83a00308b906b7fda3e2edc6",
           "stdout_bytes": 318,
           "stdout": "sorted ['1.0', '1.0.1', '1.10', '2.0rc1']\nrelease (1, 2, 3, 4) 1 3\npre True False\npost 1.0.post2\ninvalid InvalidVersion\ncontains True False False\nfilter ['1.0', '1.5']\nreq requests ['security'] >=2.0 python_version >= \"3.8\"\nmarker True\ncanonical zope-interface typing-extensions\nwheel pkg 1.0 (1, '') ['py3-none-any']\n",
@@ -42,11 +78,43 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 4654.4,
+          "duration_ms": 9509.5,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-3lu3i9yb/app.py\", line 42, in packaging._tokenizer.<module>\nException: unopened group\n"
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-4hgipav1/app.py\", line 411, in packaging.version.<module>\nException: unrecognized flag\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 3,
+      "name": "typing-extensions",
+      "kind": "pure",
+      "version": "4.16.0",
+      "app": "tests/packages/typing_extensions/app.py",
+      "status": "pass",
+      "detail": null,
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 76.9,
+          "stdout_sha256": "61114d3ad559e685d6f792960609dc4ca12d26c526c8fc50f03026420257d6de",
+          "stdout_bytes": 159,
+          "stdout": "movie {'title': 'Hydro', 'year': 2024}\nrequired ['title']\noptional ['year']\nprotocol True\nalias Alias <class 'int'>\noverride child\ndeprecated old\nliteral True\n",
+          "stderr_tail": "/tmp/hydro-apps-52m8mus6/app.py:60: DeprecationWarning: use Implementation instead\n  print(\"deprecated\", old())\n"
+        },
+        "jit": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 2964.8,
+          "stdout_sha256": "61114d3ad559e685d6f792960609dc4ca12d26c526c8fc50f03026420257d6de",
+          "stdout_bytes": 159,
+          "stdout": "movie {'title': 'Hydro', 'year': 2024}\nrequired ['title']\noptional ['year']\nprotocol True\nalias Alias <class 'int'>\noverride child\ndeprecated old\nliteral True\n",
+          "stderr_tail": ""
         },
         "aot": null
       },
@@ -58,14 +126,14 @@
       "kind": "pure",
       "version": "2026.11.20",
       "app": "tests/packages/certifi/app.py",
-      "status": "runtime_error",
-      "detail": "jit: AttributeError: module 'importlib.resources' has no attribute '_traversable_enter'",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'importlib.resources' has no attribute 'as_file'",
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 40.7,
+          "duration_ms": 75.3,
           "stdout_sha256": "d04fe433784cef0da41e9cbc37910a997800991bf94c6002dbb8dad8097077d1",
           "stdout_bytes": 83,
           "stdout": "exists True\nname cacert.pem\ncerts 113\nheader \ncontents_match True\nhas_fixture True\n",
@@ -74,11 +142,11 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 26.1,
+          "duration_ms": 9.5,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-2zrp601c/app.py\", line 41, in certifi.core.where\nAttributeError: module 'importlib.resources' has no attribute '_traversable_enter'\n"
+          "stderr_tail": "error[HYD0201]: module 'importlib.resources' has no attribute 'as_file'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:16:37\n    |\n 16 |     from importlib.resources import as_file, files\n    |                                     ^^^^^^^\n\nerror[HYD0201]: module 'importlib.resources' has no attribute 'path'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:51:37\n    |\n 51 |     from importlib.resources import path as get_path, read_text\n    |                                     ^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module 'importlib.resources' has no attribute 'read_text'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:51:55\n    |\n 51 |     from importlib.resources import path as get_path, read_text\n    |                                                       ^^^^^^^^^\n\nerror[HYD0201]: module 'importlib.resources' has no attribute 'as_file'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:16:37\n    |\n 16 |     from importlib.resources import as_file, files\n    |                                     ^^^^^^^\n\nerror[HYD0201]: module 'importlib.resources' has no attribute 'path'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:51:37\n    |\n 51 |     from importlib.resources import path as get_path, read_text\n    |                                     ^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module 'importlib.resources' has no attribute 'read_text'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:51:55\n    |\n 51 |     from importlib.resources import path as get_path, read_text\n    |                                                       ^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-wp5ef1hp/app.py' due to 6 previous error(s)\n"
         },
         "aot": null
       },
@@ -91,26 +159,346 @@
       "version": "3.22",
       "app": "tests/packages/idna/app.py",
       "status": "runtime_error",
-      "detail": "jit: LookupError: unknown encoding: punycode",
+      "detail": "jit: Exception: unrecognized escape sequence",
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 23.8,
+          "duration_ms": 40.5,
           "stdout_sha256": "33dbf533b9cff3576d2ad2094b582a3676f11f0e44548854bf0d105fbcce0645",
           "stdout_bytes": 228,
           "stdout": "encode b'xn--mnchen-3ya.example'\ndecode münchen.example\nalabel b'xn--mnchen-3ya'\nulabel münchen\ntoolong IDNAError True\nuts46 bücher.de\nuts46_off bücher.de\ncheck_label None\nlabel_length True\nidnadata idna.idnadata\nidna_max -\n",
-          "stderr_tail": "/tmp/hydro-apps-b1r19zso/app.py:16: DeprecationWarning: Transitional processing is deprecated in UTS #46 and has no effect. The transitional argument will be removed in a future version.\n  print(\"uts46\", idna.uts46_remap(\"Bücher.DE\", std3_rules=False, transitional=True))\n"
+          "stderr_tail": "/tmp/hydro-apps-309h3zvy/app.py:16: DeprecationWarning: Transitional processing is deprecated in UTS #46 and has no effect. The transitional argument will be removed in a future version.\n  print(\"uts46\", idna.uts46_remap(\"Bücher.DE\", std3_rules=False, transitional=True))\n"
         },
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 4354.2,
+          "duration_ms": 8406.7,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-b1r19zso/app.py\", line 134, in idna.core._punycode\nLookupError: unknown encoding: punycode\n"
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-309h3zvy/app.py\", line 19, in idna.core.<module>\nException: unrecognized escape sequence\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 6,
+      "name": "urllib3",
+      "kind": "pure",
+      "version": "2.8.0",
+      "app": "tests/packages/urllib3/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: module 'urllib3.connectionpool' is not supported yet",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 644.5,
+          "stdout_sha256": "d8d08b49452b3ef3c4bf60f8137f6a5ade53d262474458ca31801e86b7fa057e",
+          "stdout_bytes": 90,
+          "stdout": "status 200\npath /hello?x=1\njson python-urllib3/2.8.0\nparsed /hello x=1\nhelpers True 2.8.0\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1616.3,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: module 'urllib3.connectionpool' is not supported yet\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/urllib3/http2/__init__.py:28:34\n    |\n 28 |     from ..connectionpool import HTTPSConnectionPool\n    |                                  ^^^^^^^^^^^^^^^^^^^\n    |\n    = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\n\nerror[HYD0002]: module 'urllib3.connectionpool' is not supported yet\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/urllib3/http2/__init__.py:46:34\n    |\n 46 |     from ..connectionpool import HTTPSConnectionPool\n    |                                  ^^^^^^^^^^^^^^^^^^^\n    |\n    = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\nerror: could not compile '/tmp/hydro-apps-ncqiojp8/app.py' due to 2 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 7,
+      "name": "charset-normalizer",
+      "kind": "native",
+      "version": "3.5.3",
+      "app": "tests/packages/charset_normalizer/app.py",
+      "status": "runtime_error",
+      "detail": "jit: ImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/charset_normalizer/cd.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyUnicode_DecodeUTF32",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 120.1,
+          "stdout_sha256": "e88b698daa4cb4fe6d228282d3eb5a82728c9f709b73800905e2e7379e09c9e5",
+          "stdout_bytes": 135,
+          "stdout": "encoding utf_8\ntext héllo wörld – ünïcode\nlanguage Unknown\nchaos True\ndetected utf-8\nconfidence True\nlatin utf_16_be\nempty False\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 3269.3,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-0hkjkyl2/app.py\", line 7, in charset_normalizer.api.<module>\nImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/charset_normalizer/cd.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyUnicode_DecodeUTF32\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 8,
+      "name": "requests",
+      "kind": "pure",
+      "version": "2.34.2",
+      "app": "tests/packages/requests/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: module 'urllib3.connectionpool' is not supported yet",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 699.2,
+          "stdout_sha256": "5ec8d12c534d997b5477fb88ecb92c3782f762edbce8b8c90840f3b40c07fb57",
+          "stdout_bytes": 177,
+          "stdout": "get 200 {'method': 'GET', 'path': '/items?q=a+b'}\npost 200 {'method': 'POST', 'echo': {'n': 3}}\nencoding utf-8 application/json\nprepared GET <base>/prepared?z=1\nexceptions True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 2322.1,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: module 'urllib3.connectionpool' is not supported yet\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/urllib3/http2/__init__.py:28:34\n    |\n 28 |     from ..connectionpool import HTTPSConnectionPool\n    |                                  ^^^^^^^^^^^^^^^^^^^\n    |\n    = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\n\nerror[HYD0002]: module 'urllib3.connectionpool' is not supported yet\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/urllib3/http2/__init__.py:46:34\n    |\n 46 |     from ..connectionpool import HTTPSConnectionPool\n    |                                  ^^^^^^^^^^^^^^^^^^^\n    |\n    = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\nerror: could not compile '/tmp/hydro-apps-5v3nvohs/app.py' due to 2 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 9,
+      "name": "cryptography",
+      "kind": "native",
+      "version": "51.0.1",
+      "app": "tests/packages/cryptography/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'cryptography.hazmat.bindings._rust' does not export a function named 'exceptions'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 59.6,
+          "stdout_sha256": "d91d7bafe63a83bd0c14026d9e7c8bcdc4933d9a1fa43f516aff5684579e3f12",
+          "stdout_bytes": 240,
+          "stdout": "aes b'secret message'\nchacha b'data'\nsha256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\nhmac 0dcfbab1a7be8b1492f020651c7f4925edda69583e35a5ccf60d8263888c745d\nfernet b'token data'\npbkdf2 653cc888d937efe22810a5cbdb25a5bd\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 266.8,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'cryptography.hazmat.bindings._rust' does not export a function named 'exceptions'\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/cryptography/exceptions.py:9:48\n   |\n 9 | from cryptography.hazmat.bindings._rust import exceptions as rust_exceptions\n   |                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-hhtmayb3/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 10,
+      "name": "pyyaml",
+      "kind": "native",
+      "version": "6.0.4",
+      "app": "tests/packages/pyyaml/app.py",
+      "status": "runtime_error",
+      "detail": "jit: TypeError: object.__init__() takes exactly one argument (the instance to initialize)",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 61.4,
+          "stdout_sha256": "fb8e126299bdda24a1317da5c099e6efbe51208a9415d3e4c54d20c935d6ab9c",
+          "stdout_bytes": 332,
+          "stdout": "project hydro 1 True\nmatrix [3.13, 3.14] ['linux', 'macos']\nnested {'empty': {}, 'none': None}\ndumped\nenabled: true\nmatrix:\n  platforms:\n  - linux\n  - macos\n  python:\n  - 3.13\n  - 3.14\nnested:\n  empty: {}\n  none: null\nproject: hydro\nversion: 1\n\nroundtrip True\ndocuments [{'a': 1}, {'b': 2}]\ntypes [1, 'two', True]\nerror ParserError\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1881.1,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/yaml/cyaml.py\", line 352, in yaml.YAMLObjectMetaclass.__init__\nTypeError: object.__init__() takes exactly one argument (the instance to initialize)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 11,
+      "name": "pluggy",
+      "kind": "pure",
+      "version": "1.7.0",
+      "app": "tests/packages/pluggy/app.py",
+      "status": "runtime_error",
+      "detail": "jit: AttributeError: 'function' object has no attribute '__get__'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 82.2,
+          "stdout_sha256": "c4693cfc7f8e4f98be6a4b0328bd438f7b1b90c19fb66eb5c936f74b5757310f",
+          "stdout_bytes": 184,
+          "stdout": "compute [31, 42]\nchoose doubler:x\nplugins [('adder', <__main__.Adder object at 0x7f89f0a592b0>), ('doubler', <__main__.Doubler object at 0x7f89f0a59160>)]\nhas True False\nversion 1.7.0\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1393.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-wnmaxg2v/app.py\", line 111, in pluggy._manager._static_hook_attr\nAttributeError: 'function' object has no attribute '__get__'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 12,
+      "name": "cffi",
+      "kind": "native",
+      "version": "2.1.1",
+      "app": "tests/packages/cffi/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module '_ctypes' has no attribute 'CopyComPointer'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 76.3,
+          "stdout_sha256": "790e880a18d9f07f2f42e8035887fbbb7a04ee01bcb1d1d64bfe05dcae59e030",
+          "stdout_bytes": 99,
+          "stdout": "abs 7\nstrlen 5\nstring b'hello'\nlength 6 4\nnumbers [1, 2, 3]\ncast <cdata 'unsigned int' 4294967295>\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1044.4,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Pointer, FormatError\n    |                                                   ^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'LoadLibrary'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:113:25\n     |\n 113 |     from _ctypes import LoadLibrary as _LoadLibrary\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'FUNCFLAG_STDCALL'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:114:25\n     |\n 114 |     from _ctypes import FUNCFLAG_STDCALL as _FUNCFLAG_STDCALL\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_check_HRESULT'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:513:25\n     |\n 513 |     from _ctypes import _check_HRESULT, _SimpleCData\n     |                         ^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_memmove_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:21\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                     ^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_memset_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:36\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                                    ^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_string_at_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:50\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                                                  ^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_cast_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:67\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                                                                   ^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_memoryview_at_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:600:21\n     |\n 600 | from _ctypes import _memoryview_at_addr\n     |                     ^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'CopyComPointer'\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:25:35\n    |\n 25 |     from _ctypes import COMError, CopyComPointer, FormatError\n    |                                   ^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'FormatError'\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:25:51\n    |\n 25 |     from _ctypes import COMError, CopyComPointer, FormatError\n    |                                                   ^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'LoadLibrary'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:113:25\n     |\n 113 |     from _ctypes import LoadLibrary as _LoadLibrary\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'FUNCFLAG_STDCALL'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:114:25\n     |\n 114 |     from _ctypes import FUNCFLAG_STDCALL as _FUNCFLAG_STDCALL\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_check_HRESULT'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:513:25\n     |\n 513 |     from _ctypes import _check_HRESULT, _SimpleCData\n     |                         ^^^^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-tjr67t6d/app.py' due to 15 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 13,
+      "name": "python-dateutil",
+      "kind": "pure",
+      "version": "2.9.0.post0",
+      "app": "tests/packages/python_dateutil/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: module 'six.moves' not found: not supported on the import search path",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 40.3,
+          "stdout_sha256": "b2b9eb129767f207faa0a6e8380f53258b8304d22783cb05997ab0eeff34a08b",
+          "stdout_bytes": 179,
+          "stdout": "iso 2024-03-05T12:30:00+00:00\ntext 2024-03-05\nrelative 2024-02-29T00:00:00\ndelta 2 0 0\ndelta_add 2024-03-04\nrrule ['2024-01-01', '2024-02-01', '2024-03-01']\ntz True\noffset 7200.0\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 58.6,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: module 'six.moves' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/tz/tz.py:21:1\n    |\n 21 | from six.moves import _thread\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\n\nerror[HYD0002]: module 'six.moves' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/tz/_factories.py:5:1\n   |\n 5 | from six.moves import _thread\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module 'six.moves' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/rrule.py:20:1\n    |\n 20 | from six.moves import _thread, range\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-8nhkvdxj/app.py' due to 3 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 14,
+      "name": "pycparser",
+      "kind": "pure",
+      "version": "3.12",
+      "app": "tests/packages/pycparser/app.py",
+      "status": "cpython_fail",
+      "detail": "AttributeError: 'TypeDecl' object has no attribute 'names'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 45.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-umtiwzj7/app.py\", line 16, in <module>\n    print(\"function\", function.decl.name, function.decl.type.type.names)\n                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'TypeDecl' object has no attribute 'names'\n"
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 2665.5,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-umtiwzj7/app.py\", line 16, in <module>\nAttributeError: 'TypeDecl' object has no attribute 'names'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 15,
+      "name": "pygments",
+      "kind": "pure",
+      "version": "2.21.0",
+      "app": "tests/packages/pygments/app.py",
+      "status": "runtime_error",
+      "detail": "jit: Exception: backreferences are not supported",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 66.4,
+          "stdout_sha256": "9fb9488aab334931f5fb4411f3a45b0118f906eba2ab66a1266a20a930fa1d4c",
+          "stdout_bytes": 667,
+          "stdout": "token_count 22\nToken.Keyword 'def'\nToken.Text.Whitespace ' '\nToken.Name.Function 'add'\nToken.Punctuation '('\nToken.Name 'a'\nToken.Punctuation ','\nToken.Text ' '\nToken.Name 'b'\nhtml <span class=\"k\">def</span><span class=\"w\"> </span><span class=\"nf\">add</span><span class=\"p\">(</span><span class=\"n\">a</span><span class=\"p\">,</span> <span class=\"n\">b</span><span class=\"p\">):</span>\n    <span class=\"k\">return</span> <span class=\"n\">a</span> <span class=\"o\">+</span> <span class=\"n\">b</span>  <span class=\"c1\"># sum</span>\nraw_has_name True\nlexer JSON\nstyle default\nis_keyword False\nstring <span class=\"n\">x</span> <span class=\"o\">=</span> <span class=\"s1\">'hi'</span>\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1499.3,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-05_3c6cp/app.py\", line 26, in pygments.util.<module>\nException: backreferences are not supported\n"
         },
         "aot": null
       },
@@ -129,7 +517,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 92.9,
+          "duration_ms": 192.6,
           "stdout_sha256": "4abf9330540bb09f61462683b1cb46b92dd1b4a57a3f9d1d00b21ff3da255989",
           "stdout_bytes": 501,
           "stdout": "model name='Ada Lovelace' age=36 role='user' tags=['math'] score=2.5\ndump {'name': 'Ada Lovelace', 'age': 36, 'role': 'user', 'tags': ['math'], 'score': 2.5}\njson {\"name\":\"Ada Lovelace\",\"age\":36,\"role\":\"user\",\"tags\":[\"math\"],\"score\":2.5}\npartial {'name': 'Ada Lovelace', 'age': 36, 'role': 'user', 'score': 2.5}\ncopy 37\nerrors 3\nerror ['name'] string_too_short\nerror ['age'] greater_than_equal\nerror ['score'] greater_than\nschema ['age', 'name', 'role', 'score', 'tags'] ['name', 'age']\nrebuild Grace\n",
@@ -138,12 +526,124 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 3945.5,
+          "duration_ms": 8974.8,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "error[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:106:5\n     |\n 106 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\n\nerror[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:123:5\n     |\n 123 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\nerror: could not compile '/tmp/hydro-apps-dd_6tm4i/app.py' due to 2 previous error(s)\n"
+          "stderr_tail": "error[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:106:5\n     |\n 106 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\n\nerror[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:123:5\n     |\n 123 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\n\nerror[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:143:5\n     |\n 143 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\n\nerror[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:159:5\n     |\n 159 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\nerror: could not compile '/tmp/hydro-apps-4yl1g8q0/app.py' due to 4 previous error(s)\n"
         },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 17,
+      "name": "pydantic-core",
+      "kind": "native",
+      "version": "2.50.5",
+      "app": "tests/packages/pydantic_core/app.py",
+      "status": "runtime_error",
+      "detail": "jit: NameError: name 'SchemaValidator' is not defined",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 143.4,
+          "stdout_sha256": "de6eeee8cc118b7afeb230f88de91fbd505aeda05931af2514eec841484998ad",
+          "stdout_bytes": 128,
+          "stdout": "valid {'x': 3, 'y': 'ok'}\njson {'x': 4}\nerrors 1\nfirst int_parsing ['x']\nfrom_json {'a': [1, 2]}\nto_json {\"b\":2}\nversion 2.50.5\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 5607.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-lhiopss9/app.py\", line 10, in <module>\nNameError: name 'SchemaValidator' is not defined\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 18,
+      "name": "numpy",
+      "kind": "native",
+      "version": "2.5.5",
+      "app": "tests/packages/numpy/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: 'from numpy.f2py.auxfuncs import *' is not supported while 'numpy.f2py.auxfuncs' is still initializing",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 215.4,
+          "stdout_sha256": "c10226b48018d07a4735428191498f98532eaa8e8af80737dbaabcc9cdaf4cc0",
+          "stdout_bytes": 217,
+          "stdout": "a [[0, 1, 2], [3, 4, 5]]\nsum [[1, 2, 3], [4, 5, 6]]\nmatmul [[3, 3], [12, 12]]\nmean 2.5 sum 15\nbroadcast [[10, 11, 12], [20, 21, 22]]\nlinalg [0.2, 0.6]\ndtype float64\nslice [[1, 2], [4, 5]]\nwhere [[0, 0, 0], [3, 4, 5]]\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 9601.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: 'from numpy.f2py.auxfuncs import *' is not supported while 'numpy.f2py.auxfuncs' is still initializing\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/numpy/f2py/crackfortran.py:162:23\n     |\n 162 | from .auxfuncs import *\n     |                       ^\nerror: could not compile '/tmp/hydro-apps-a576n9ql/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 19,
+      "name": "click",
+      "kind": "pure",
+      "version": "8.5.1",
+      "app": "tests/packages/click/app.py",
+      "status": "runtime_error",
+      "detail": "jit: TypeError: class base of 'TextWrapper' must be a class object or None, got 'function'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 185.2,
+          "stdout_sha256": "9e124c21f163df398cd2ee4234b5f9d3a163b45fa3c392977acc7f2118565666",
+          "stdout_bytes": 244,
+          "stdout": "['greet', 'world'] 0 hello world (blue) verbose=False\n['--verbose', 'greet', 'hydro', '--count', '2', '--color', 'red'] 0 hello hydro (red) verbose=True\nhello hydro (red) verbose=True\n['scale', '--value', '7'] 0 scaled 14\nbad 2 True\nsecho True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 25756.0,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-vu_ok_wu/app.py\", line 38, in click._textwrap.<module>\nTypeError: class base of 'TextWrapper' must be a class object or None, got 'function'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 20,
+      "name": "setuptools",
+      "kind": "pure",
+      "version": "84.2.1",
+      "app": "tests/packages/setuptools/app.py",
+      "status": "not_testable_offline",
+      "detail": "build-backend internals; exercised by Tea packaging, not a runtime application",
+      "differences": {},
+      "runs": {
+        "cpython": null,
+        "jit": null,
         "aot": null
       },
       "aot_build": null
@@ -161,7 +661,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 80.4,
+          "duration_ms": 127.7,
           "stdout_sha256": "997024c407e94d2e64fb2f964bccb4599df684b118cb2caad57a63e9fc122286",
           "stdout_bytes": 68,
           "stdout": "tasks [1, 2, 3]\nthread 42\nbackends ('asyncio', 'trio')\ntimeout done\n",
@@ -170,11 +670,557 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 187.4,
+          "duration_ms": 215.9,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/__init__.py:5:8\n   |\n 5 | import _interpreters\n   |        ^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/__init__.py:8:1\n   |\n 8 | from _interpreters import (\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/_queues.py:7:8\n   |\n 7 | import _interpqueues as _queues\n   |        ^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/_queues.py:11:1\n    |\n 11 | from _interpqueues import (\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-r3mxj311/app.py' due to 4 previous error(s)\n"
+          "stderr_tail": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:5:8\n   |\n 5 | import _interpreters\n   |        ^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:8:1\n   |\n 8 | from _interpreters import (\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:7:8\n   |\n 7 | import _interpqueues as _queues\n   |        ^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:11:1\n    |\n 11 | from _interpqueues import (\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-wqt6n0z0/app.py' due to 4 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 22,
+      "name": "typing-inspection",
+      "kind": "pure",
+      "version": "0.4.5",
+      "app": "tests/packages/typing_inspection/app.py",
+      "status": "output_diff",
+      "detail": "stdout differs: jit",
+      "differences": {
+        "jit": "--- cpython\n+++ jit\n@@ -1,6 +1,6 @@\n-literal <generator object get_literal_values at 0x7ff7bbea5470>\n+literal <generator object get_literal_values at 0x0>\n union False\n annotated False\n typealiastype False\n literals False\n-names <function is_typevar at 0x7ff7bbdfdf30>\n+names <function is_typevar>"
+      },
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 43.2,
+          "stdout_sha256": "53032ef5264023521d3d325b41888275a3c76bc04a86a8f6f94160a979f18210",
+          "stdout_bytes": 173,
+          "stdout": "literal <generator object get_literal_values at 0x7ff7bbea5470>\nunion False\nannotated False\ntypealiastype False\nliterals False\nnames <function is_typevar at 0x7ff7bbdfdf30>\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 2410.8,
+          "stdout_sha256": "b23e23051de367be39de3a7a48d0102ced1cdf5c7882ef94523122340fc170ce",
+          "stdout_bytes": 144,
+          "stdout": "literal <generator object get_literal_values at 0x0>\nunion False\nannotated False\ntypealiastype False\nliterals False\nnames <function is_typevar>\n",
+          "stderr_tail": ""
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 23,
+      "name": "annotated-types",
+      "kind": "pure",
+      "version": "0.8.0",
+      "app": "tests/packages/annotated_types/app.py",
+      "status": "cpython_fail",
+      "detail": "AttributeError: 'Predicate' object has no attribute 'fn'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 86.7,
+          "stdout_sha256": "8a087c57282584937ff29d7b131c1d196b7167c5435c1c172e664618fa5ad21a",
+          "stdout_bytes": 99,
+          "stdout": "gt 5\ninterval Interval(gt=0, ge=None, lt=10, le=None)\nlengths 2 5 3 None\nbounds 10 10 0\nmultiple 3\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-p3xlxkz8/app.py\", line 13, in <module>\n    print(\"predicate\", predicate.fn(4), predicate.fn(3))\n                       ^^^^^^^^^^^^\nAttributeError: 'Predicate' object has no attribute 'fn'\n"
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 3290.4,
+          "stdout_sha256": "d4e1244085ea414225dcc849e094519b8d2c9b754760989176bf0cfa8a96319a",
+          "stdout_bytes": 77,
+          "stdout": "gt 5\ninterval <Interval object>\nlengths 2 5 3 None\nbounds 10 10 0\nmultiple 3\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-p3xlxkz8/app.py\", line 13, in <module>\nAttributeError: 'Predicate' object has no attribute 'fn'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 24,
+      "name": "pytest",
+      "kind": "pure",
+      "version": "9.2.0",
+      "app": "tests/packages/pytest/app.py",
+      "status": "runtime_error",
+      "detail": "jit: NotImplementedError: pytest.main() is not implemented in Hydro (called with 1 argument(s)): the runtime does not start a pytest session, because test collection, plugins and reporting are owned by the external Hydro test runner. Run the test file with the Hydro runner instead of calling pytest.",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 3217.7,
+          "stdout_sha256": "11ea498e0845bf11fd6cf80c5d9eba796d380eb978371e494c4dfef366b7426e",
+          "stdout_bytes": 55,
+          "stdout": "exit 1\nsummary 1 failed, 5 passed in <t>\nversion 9.2.0\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 34.6,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-rzu681ox/app.py\", line 24, in <module>\nNotImplementedError: pytest.main() is not implemented in Hydro (called with 1 argument(s)): the runtime does not start a pytest session, because test collection, plugins and reporting are owned by the external Hydro test runner. Run the test file with the Hydro runner instead of calling pytest.main().\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 25,
+      "name": "h11",
+      "kind": "pure",
+      "version": "0.16.0",
+      "app": "tests/packages/h11/app.py",
+      "status": "runtime_error",
+      "detail": "jit: TypeError: __class__ assignment only supported for mutable types or ModuleType subclasses",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 54.6,
+          "stdout_sha256": "5db795c2c00fde34f1bfd131aae71acc1736df004edaf713cc3fa48ab5536c86",
+          "stdout_bytes": 85,
+          "stdout": "request Request b'GET' b'/hello?x=1'\nevents ['EndOfMessage']\nraw_ok True\nclient True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 2246.8,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-6dtyj85m/app.py\", line 117, in h11._util.Sentinel.__new__\nTypeError: __class__ assignment only supported for mutable types or ModuleType subclasses\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 26,
+      "name": "iniconfig",
+      "kind": "pure",
+      "version": "2.3.1",
+      "app": "tests/packages/iniconfig/app.py",
+      "status": "cpython_fail",
+      "detail": "TypeError: 'SectionWrapper' object does not support item assignment",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 46.7,
+          "stdout_sha256": "7b615f08c8d730073376b8971192f28c2d9b46e5dd7487f9b4a736e234cc0d91",
+          "stdout_bytes": 87,
+          "stdout": "sections ['flags', 'server']\nhost localhost\nport 8080\ndebug True\nkeys ['host', 'port']\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-vtajglx3/app.py\", line 12, in <module>\n    config[\"server\"][\"host\"] = \"example.org\"\n    ~~~~~~~~~~~~~~~~^^^^^^^^\nTypeError: 'SectionWrapper' object does not support item assignment\n"
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 195.2,
+          "stdout_sha256": "7b615f08c8d730073376b8971192f28c2d9b46e5dd7487f9b4a736e234cc0d91",
+          "stdout_bytes": 87,
+          "stdout": "sections ['flags', 'server']\nhost localhost\nport 8080\ndebug True\nkeys ['host', 'port']\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-vtajglx3/app.py\", line 30, in <module>\nTypeError: 'SectionWrapper' object does not support item assignment\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 27,
+      "name": "botocore",
+      "kind": "pure",
+      "version": "1.43.117",
+      "app": "tests/packages/botocore/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: module 'six.moves' not found: not supported on the import search path",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 245.5,
+          "stdout_sha256": "079e3485ab2e55f22b20bbe48c0824dfc2323a55144ec776f80b35ba11c5b2ce",
+          "stdout_bytes": 81,
+          "stdout": "buckets ['alpha', 'beta']\nservice s3\nregion us-east-1\nerror 404\nversion 1.43.117\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 494.5,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: module 'six.moves' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/tz/tz.py:21:1\n    |\n 21 | from six.moves import _thread\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\n\nerror[HYD0002]: module 'six.moves' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/tz/_factories.py:5:1\n   |\n 5 | from six.moves import _thread\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-ba9tvoiq/app.py' due to 2 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 28,
+      "name": "six",
+      "kind": "pure",
+      "version": "1.17.0",
+      "app": "tests/packages/six/app.py",
+      "status": "pass",
+      "detail": null,
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 23.5,
+          "stdout_sha256": "4ce56765f88ee3842ece0e99f00ae0f4577ad33ccda86bbb90222eb32b6aee39",
+          "stdout_bytes": 192,
+          "stdout": "py3 True py2 False\ntext b'abc' b'abc' ok\nitems [('a', 1), ('b', 2)]\nkeys [1, 2]\nvalues [1, 3]\nmoves [0, 1, 2] ['1', '2']\nstr demo\nmetaclass True\nwith_metaclass temporary_class\nreraise reraise\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 275.3,
+          "stdout_sha256": "4ce56765f88ee3842ece0e99f00ae0f4577ad33ccda86bbb90222eb32b6aee39",
+          "stdout_bytes": 192,
+          "stdout": "py3 True py2 False\ntext b'abc' b'abc' ok\nitems [('a', 1), ('b', 2)]\nkeys [1, 2]\nvalues [1, 3]\nmoves [0, 1, 2] ['1', '2']\nstr demo\nmetaclass True\nwith_metaclass temporary_class\nreraise reraise\n",
+          "stderr_tail": ""
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 29,
+      "name": "attrs",
+      "kind": "pure",
+      "version": "26.1.0",
+      "app": "tests/packages/attrs/app.py",
+      "status": "runtime_error",
+      "detail": "jit: AttributeError: 'function' object has no attribute '__get__'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 68.0,
+          "stdout_sha256": "73abfa51fbd58dd6e5b2d4c79e519e8d9febd6e0f39fb309d939847a9eb44046",
+          "stdout_bytes": 365,
+          "stdout": "repr Point(x=3, y=4, label='corner', tags=['a'])\nnorm 25\ndict {'x': 3, 'y': 4, 'label': 'corner', 'tags': ['a']}\ntuple (3, 4, 'corner', ['a'])\nevolve Point(x=3, y=10, label='corner', tags=['b'])\nfields ['x', 'y', 'label', 'tags']\nhas True False\ntype_error TypeError\nvalue_error ValueError\nfrozen Frozen(value=5) 3355090468401693206\nfrozen_error FrozenInstanceError\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 2912.8,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-80wxqtzo/app.py\", line 2525, in attr._make.Attribute.__init__\nAttributeError: 'function' object has no attribute '__get__'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 30,
+      "name": "markupsafe",
+      "kind": "native",
+      "version": "3.0.4",
+      "app": "tests/packages/markupsafe/app.py",
+      "status": "runtime_error",
+      "detail": "jit: RuntimeError: extension function failed",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 40.8,
+          "stdout_sha256": "13698e0a54ae9ed896e850ff9524c9c8be9fb300067cf2552090156b3c541584",
+          "stdout_bytes": 291,
+          "stdout": "escape &lt;script&gt;alert(&#34;x &amp; y&#34;)&lt;/script&gt;\ntype Markup\nmarkup <b>&lt;script&gt;alert(&#34;x &amp; y&#34;)&lt;/script&gt;</b>\nformat <i>a&lt;b</i>\nstriptags hello world\nunescape <x>\nescape_silent  ok\nsoft_str b'bytes' str\nconcat <a>&lt;b&gt;&lt;/a&gt;\ncontains True False\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 2369.8,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-8wdol6dh/app.py\", line 40, in markupsafe.escape\nRuntimeError: extension function failed\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 31,
+      "name": "httpx",
+      "kind": "pure",
+      "version": "0.29.0",
+      "app": "tests/packages/httpx/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: '@rich_repr' is not supported: Hydro cannot synthesize the generated __repr__",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 353.1,
+          "stdout_sha256": "026db20813dcfd04d58961b496d2758d9660a065da1928c504827e7b756d45b7",
+          "stdout_bytes": 186,
+          "stdout": "status 200\njson {'method': 'GET', 'q': 'hydro'}\nheader mock\nmissing 404 {'error': 'missing'}\nposted {'method': 'POST', 'q': None}\nurl http host 8080 /a/b ['1', '2']\ncopy https\nheaders 1\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 8676.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: '@rich_repr' is not supported: Hydro cannot synthesize the generated __repr__\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/rich/segment.py:60:2\n    |\n 60 | @rich_repr()\n    |  ^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-c4fi59b3/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 32,
+      "name": "httpcore",
+      "kind": "pure",
+      "version": "1.0.9",
+      "app": "tests/packages/httpcore/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'importlib.resources' has no attribute 'as_file'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 665.4,
+          "stdout_sha256": "e507499b1b86dcf40c12fae9458a2c84aa5a23bd180a684ab98149d1f748fd61",
+          "stdout_bytes": 56,
+          "stdout": "status 200\nbody hello /demo\nheader None\nmodule httpcore\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1328.5,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'importlib.resources' has no attribute 'as_file'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:16:37\n    |\n 16 |     from importlib.resources import as_file, files\n    |                                     ^^^^^^^\n\nerror[HYD0201]: module 'importlib.resources' has no attribute 'path'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:51:37\n    |\n 51 |     from importlib.resources import path as get_path, read_text\n    |                                     ^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module 'importlib.resources' has no attribute 'read_text'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:51:55\n    |\n 51 |     from importlib.resources import path as get_path, read_text\n    |                                                       ^^^^^^^^^\n\nerror[HYD0201]: module 'importlib.resources' has no attribute 'as_file'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:16:37\n    |\n 16 |     from importlib.resources import as_file, files\n    |                                     ^^^^^^^\n\nerror[HYD0201]: module 'importlib.resources' has no attribute 'path'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:51:37\n    |\n 51 |     from importlib.resources import path as get_path, read_text\n    |                                     ^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module 'importlib.resources' has no attribute 'read_text'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/certifi/core.py:51:55\n    |\n 51 |     from importlib.resources import path as get_path, read_text\n    |                                                       ^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-0a73ygv3/app.py' due to 6 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 33,
+      "name": "protobuf",
+      "kind": "native",
+      "version": "7.37.0",
+      "app": "tests/packages/protobuf/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'google.protobuf.pyext' does not export a function named '_message'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 87.4,
+          "stdout_sha256": "9cbad800486ed98f3ff0b3b8104d9bc99951f521d27c6a054b660c9932c58564",
+          "stdout_bytes": 121,
+          "stdout": "json 2023-11-14T22:13:20.000000005Z\nbytes 0880e2cfaa061005\nroundtrip 1700000000 5\nwrapper 7 0807\nstruct 1.0 x\nfield id 3\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 615.6,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'google.protobuf.pyext' does not export a function named '_message'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/google/protobuf/descriptor.py:28:39\n    |\n 28 |     from google.protobuf.pyext import _message\n    |                                       ^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-qxb_znkb/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 34,
+      "name": "python-dotenv",
+      "kind": "pure",
+      "version": "1.2.4",
+      "app": "tests/packages/python_dotenv/app.py",
+      "status": "runtime_error",
+      "detail": "jit: TypeError: a bytes-like object is required, not 'str'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 109.1,
+          "stdout_sha256": "fabe4679de53fdf39a85ceb3a24bf2da7ec20f4376d689ad2f5fd67a00b9baa3",
+          "stdout_bytes": 148,
+          "stdout": "plain one\nquoted two words\ndouble three\nexported four\nmulti line1\nline2\nloaded 42\nkeys ['DOUBLE', 'EXPORTED', 'MULTI', 'NUMBER', 'PLAIN', 'QUOTED']\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 3898.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-qrikq647/app.py\", line 109, in dotenv.parser.decode_escapes.decode_match\nTypeError: a bytes-like object is required, not 'str'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 35,
+      "name": "pyjwt",
+      "kind": "pure",
+      "version": "2.15.1",
+      "app": "tests/packages/pyjwt/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'cryptography.hazmat.bindings._rust' does not export a function named 'exceptions'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 184.4,
+          "stdout_sha256": "c832eae93ff1c3b72d7da2fe3077d7f41f75dc939f51578cd92e1085889d98e8",
+          "stdout_bytes": 212,
+          "stdout": "segments 3\nheader {'alg': 'HS256', 'typ': 'JWT'}\ndecoded {'sub': '42', 'role': 'admin', 'scopes': ['read', 'write']}\naud_ok 42\nbad_signature InvalidSignatureError\nbad_algorithm InvalidAlgorithmError\nsigned False\n",
+          "stderr_tail": "/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 12 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n  return self._jws.encode(\n/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/jwt/api_jwt.py:370: InsecureKeyLengthWarning: The HMAC key is 12 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n  decoded = self.decode_complete(\n/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/jwt/api_jwt.py:370: InsecureKeyLengthWarning: The HMAC key is 5 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n  decoded = self.decode_complete(\n<sys>:0: InsecureKeyLengthWarning: The HMAC key is 12 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n"
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1062.9,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'cryptography.hazmat.bindings._rust' does not export a function named 'exceptions'\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/cryptography/exceptions.py:9:48\n   |\n 9 | from cryptography.hazmat.bindings._rust import exceptions as rust_exceptions\n   |                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-lt0l6xhw/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 36,
+      "name": "s3transfer",
+      "kind": "pure",
+      "version": "0.19.3",
+      "app": "tests/packages/s3transfer/app.py",
+      "status": "cpython_fail",
+      "detail": "TypeError: TransferConfig.__init__() got an unexpected keyword argument 'max_concurrency'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 301.3,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-bxbrcq7x/app.py\", line 18, in <module>\n    config = TransferConfig(multipart_threshold=5 * 1024 * 1024, max_concurrency=1)\nTypeError: TransferConfig.__init__() got an unexpected keyword argument 'max_concurrency'\n"
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 606.4,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: module 'six.moves' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/tz/tz.py:21:1\n    |\n 21 | from six.moves import _thread\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\n\nerror[HYD0002]: module 'six.moves' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/tz/_factories.py:5:1\n   |\n 5 | from six.moves import _thread\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-bxbrcq7x/app.py' due to 2 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 37,
+      "name": "opentelemetry-api",
+      "kind": "pure",
+      "version": "1.46.1",
+      "app": "tests/packages/opentelemetry_api/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'importlib.metadata' has no attribute 'EntryPoints'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 70.3,
+          "stdout_sha256": "3f8ba6cfc14df75500d1ffcf378acf343ce24464fa49f626647e9f0852dca94c",
+          "stdout_bytes": 131,
+          "stdout": "child_recording False\nouter_valid False\nrecording False\ncurrent_valid False\ncontext_roundtrip True\napi_version opentelemetry.trace\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1059.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'importlib.metadata' has no attribute 'EntryPoints'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/opentelemetry/util/_importlib_metadata.py:19:5\n    |\n 19 |     EntryPoints,\n    |     ^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-iyuql7jr/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 38,
+      "name": "tzdata",
+      "kind": "pure",
+      "version": "2026.6",
+      "app": "tests/packages/tzdata/app.py",
+      "status": "runtime_error",
+      "detail": "jit: KeyError: 'No time zone found with key Europe/Paris'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 78.2,
+          "stdout_sha256": "650329b74ce6b24409facb9ed5389fd3415b57b0a69c78672311a68963a681b4",
+          "stdout_bytes": 90,
+          "stdout": "key Europe/Paris\noffset 7200.0\nwinter 3600.0\ntokyo 32400.0\nconvert 19\navailable True True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 16.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-x5tagfj3/app.py\", line 6, in <module>\nKeyError: 'No time zone found with key Europe/Paris'\n"
         },
         "aot": null
       },
@@ -193,7 +1239,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 127.7,
+          "duration_ms": 249.7,
           "stdout_sha256": "dd64bfe3d6b063b84ca5c3c13b85782ebc8b1c67554525801de5735f3af85f5f",
           "stdout_bytes": 75,
           "stdout": "status 200\njson {'hello': 'hydro', 'query': '1'}\nping 200 pong\nmissing 404\n",
@@ -202,11 +1248,75 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 273.2,
+          "duration_ms": 359.1,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/__init__.py:5:8\n   |\n 5 | import _interpreters\n   |        ^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/__init__.py:8:1\n   |\n 8 | from _interpreters import (\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/_queues.py:7:8\n   |\n 7 | import _interpqueues as _queues\n   |        ^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/_queues.py:11:1\n    |\n 11 | from _interpqueues import (\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-1xdjs5km/app.py' due to 4 previous error(s)\n"
+          "stderr_tail": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:5:8\n   |\n 5 | import _interpreters\n   |        ^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:8:1\n   |\n 8 | from _interpreters import (\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:7:8\n   |\n 7 | import _interpqueues as _queues\n   |        ^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:11:1\n    |\n 11 | from _interpqueues import (\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-ykjc5gk7/app.py' due to 4 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 40,
+      "name": "pandas",
+      "kind": "native",
+      "version": "3.1.2",
+      "app": "tests/packages/pandas/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: 'from numpy.f2py.auxfuncs import *' is not supported while 'numpy.f2py.auxfuncs' is still initializing",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 675.8,
+          "stdout_sha256": "b84f66186a2e6eccf22a6b64405afcee75b40f8d14ff6ef74d156df6d5b5aae9",
+          "stdout_bytes": 411,
+          "stdout": "sum\n       x   y\ngroup       \na      4  40\nb      6  60\nmerge\n  group  x   y  z\n0     a  1  10  5\n1     b  2  20  6\n2     a  3  30  5\n3     b  4  40  6\npivot\n         x     y\ngroup           \na      2.0  20.0\nb      3.0  30.0\ndescribe\ncount    4.000000\nmean     2.500000\nstd      1.290994\nmin      1.000000\n25%      1.750000\n50%      2.500000\n75%      3.250000\nmax      4.000000\nfilter [3, 4]\nsort [4, 3, 2, 1]\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 9909.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: 'from numpy.f2py.auxfuncs import *' is not supported while 'numpy.f2py.auxfuncs' is still initializing\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/numpy/f2py/crackfortran.py:162:23\n     |\n 162 | from .auxfuncs import *\n     |                       ^\nerror: could not compile '/tmp/hydro-apps-_ekqp83x/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 41,
+      "name": "pillow",
+      "kind": "native",
+      "version": "13.0.0",
+      "app": "tests/packages/pillow/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'PIL' does not export a function named 'Image'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 90.4,
+          "stdout_sha256": "724b998b3ee0c8337f309863886df4d2b19617a9234bed2eaec539c8a6f7eed5",
+          "stdout_bytes": 144,
+          "stdout": "size (8, 8) RGB\npixel (0, 255, 0)\ncrop (4, 4)\nresize (4, 4)\nfilter (8, 8)\nconvert 150\npng_header b'\\x89PNG'\npng_bytes True\nroundtrip (8, 8) RGB\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1291.9,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'PIL' does not export a function named 'Image'\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/PIL/ImageFilter.py:588:23\n     |\n 588 |         from . import Image\n     |                       ^^^^^\nerror: could not compile '/tmp/hydro-apps-l1trwuej/app.py' due to 1 previous error(s)\n"
         },
         "aot": null
       },
@@ -225,7 +1335,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 54.5,
+          "duration_ms": 68.6,
           "stdout_sha256": "28b3eab89259600e553e7fb0413ffb0c87d23f06a952b32953e704156217c28f",
           "stdout_bytes": 158,
           "stdout": "<ul><li>a</li><li>b</li></ul>\n<ul><li class='x'>A</li><li class='x'>B</li></ul>\n1:Ada[1];2:Grace[2];\nnone|False|3.14\n1-2-3\nn=7\nundefined UndefinedError\nHYDRO\n",
@@ -234,11 +1344,107 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 1898.1,
+          "duration_ms": 1928.6,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "error[HYD0102]: unsupported operand type(s) for +: 'bytes' and 'str'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/jinja2/bccache.py:40:5\n    |\n 40 |     b\"j2\"\n    |     ^\n    |\n    = help: check the operand types or add an explicit conversion\nerror: could not compile '/tmp/hydro-apps-uif6_amk/app.py' due to 1 previous error(s)\n"
+          "stderr_tail": "error[HYD0102]: unsupported operand type(s) for +: 'bytes' and 'str'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/jinja2/bccache.py:40:5\n    |\n 40 |     b\"j2\"\n    |     ^\n    |\n    = help: check the operand types or add an explicit conversion\nerror: could not compile '/tmp/hydro-apps-zd2besj5/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 43,
+      "name": "uvicorn",
+      "kind": "pure",
+      "version": "0.56.0",
+      "app": "tests/packages/uvicorn/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'asyncio' has no attribute 'iscoroutinefunction'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 94.1,
+          "stdout_sha256": "d329397867979ed36db3e5435f66e57d865ee6b25d9167004a86afe44f63e9ff",
+          "stdout_bytes": 88,
+          "stdout": "host 127.0.0.1 port 0\nloop auto http auto\nlifespan off\nloaded dumps\nmodule uvicorn True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1737.1,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'asyncio' has no attribute 'iscoroutinefunction'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/uvicorn/_compat.py:13:25\n    |\n 13 |     from asyncio import iscoroutinefunction\n    |                         ^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module 'asyncio' has no attribute 'iscoroutinefunction'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/uvicorn/_compat.py:13:25\n    |\n 13 |     from asyncio import iscoroutinefunction\n    |                         ^^^^^^^^^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-cp8tkp7d/app.py' due to 2 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 44,
+      "name": "rpds-py",
+      "kind": "native",
+      "version": "2026.9.1",
+      "app": "tests/packages/rpds_py/app.py",
+      "status": "cpython_fail",
+      "detail": "AttributeError: 'rpds.List' object has no attribute 'push_back'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 40.6,
+          "stdout_sha256": "8dd5c9e531d3bd587b08d00dcc32c3b05065b92b36465535036db44207bc2af5",
+          "stdout_bytes": 69,
+          "stdout": "map [('a', 1), ('b', 2), ('c', 3)] 1\nremove None\ncontains True False\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-7p7ewhfr/app.py\", line 8, in <module>\n    listing = List([1, 2, 3]).push_back(4)\n              ^^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'rpds.List' object has no attribute 'push_back'\n"
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 12.8,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-7p7ewhfr/app.py\", line 3, in rpds.<module>\nAttributeError: extension module 'rpds' has no attribute 'rpds'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 45,
+      "name": "jsonschema",
+      "kind": "pure",
+      "version": "4.26.0",
+      "app": "tests/packages/jsonschema/app.py",
+      "status": "runtime_error",
+      "detail": "jit: AttributeError: 'function' object has no attribute '__get__'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 75.9,
+          "stdout_sha256": "c8e625eb5ef8843e4ac93f37faa9ff5368a51381328d62fd4a6ca44102467bcc",
+          "stdout_bytes": 261,
+          "stdout": "validator Draft202012Validator\nvalid True\nschema_ok True\ncount 3\nerror [] required 'name' is a required property\nerror [] additionalProperties Additional properties are not allowed ('extra' was unexpected)\nerror ['age'] minimum -3 is less than the minimum of 0\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 15438.6,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-ko2u9_p3/app.py\", line 2525, in attr._make.Attribute.__init__\nAttributeError: 'function' object has no attribute '__get__'\n"
         },
         "aot": null
       },
@@ -250,14 +1456,14 @@
       "kind": "pure",
       "version": "4.14.10",
       "app": "tests/packages/platformdirs/app.py",
-      "status": "runtime_error",
-      "detail": "jit: AttributeError: 'Path' object has no attribute 'anchor'",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'platformdirs._runtime' does not export a function named 'geteuid'",
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 31.6,
+          "duration_ms": 48.8,
           "stdout_sha256": "573e606bcc1a9e79457c5794fdc6c8d29fe733cc788dd1474e9e35697fd8d39d",
           "stdout_bytes": 396,
           "stdout": "user_data ~/.local/share/Hydro\nuser_cache ~/.cache/Hydro\nuser_config ~/.config/Hydro\nuser_state ~/.local/state/Hydro\nuser_log ~/.local/state/Hydro/log\nsite_data /home/lh/.local/share/flatpak/exports/share/Hydro\nuser_documents ~/Documents\nuser_downloads ~/Downloads\nuser_runtime /run/user/1000/Hydro\nobject_data ~/.local/share/Hydro\nobject_cache ~/.cache/Hydro\nobject_log ~/.local/state/Hydro/log\n",
@@ -266,11 +1472,75 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 991.4,
-          "stdout_sha256": "ea2053bd35fa4b73311d83d04bf0dba356756df272d5cbcefb1dfcc5b6027dd4",
-          "stdout_bytes": 211,
-          "stdout": "user_data ~/.local/share/Hydro\nuser_cache ~/.cache/Hydro\nuser_config ~/.config/Hydro\nuser_state ~/.local/state/Hydro\nuser_log ~/.local/state/Hydro/log\nsite_data /home/lh/.local/share/flatpak/exports/share/Hydro\n",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-xe8end3m/app.py\", line 61, in platformdirs._paths._verify_path\nAttributeError: 'Path' object has no attribute 'anchor'\n"
+          "duration_ms": 99.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'platformdirs._runtime' does not export a function named 'geteuid'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/platformdirs/unix.py:25:5\n    |\n 25 |     geteuid,\n    |     ^^^^^^^\nerror: could not compile '/tmp/hydro-apps-z1etkgch/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 47,
+      "name": "referencing",
+      "kind": "pure",
+      "version": "0.37.0",
+      "app": "tests/packages/referencing/app.py",
+      "status": "cpython_fail",
+      "detail": "ValueError: too many values to unpack (expected 2)",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 82.6,
+          "stdout_sha256": "872f169a0ce296ac29bd297e74d50e307bf297de85a4a8a5171e773c5108ea78",
+          "stdout_bytes": 16,
+          "stdout": "contents object\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-jhu708x4/app.py\", line 10, in <module>\n    inline = Registry().with_contents({\"type\": \"integer\"})\n  File \"/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/referencing/_core.py\", line 545, in with_contents\n    return self.with_resources(\n           ~~~~~~~~~~~~~~~~~~~^\n        (uri, Resource.from_contents(each, **kwargs))\n        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n        for uri, each in pairs\n        ^^^^^^^^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/referencing/_core.py\", line 529, in with_resources\n    for uri, resource in pairs:\n                         ^^^^^\n  File \"/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/referencing/_core.py\", line 547, in <genexpr>\n    for uri, each in pairs\n        ^^^^^^^^^\nValueError: too many values to unpack (expected 2)\n"
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 4841.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-jhu708x4/app.py\", line 2525, in attr._make.Attribute.__init__\nAttributeError: 'function' object has no attribute '__get__'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 48,
+      "name": "jsonschema-specifications",
+      "kind": "pure",
+      "version": "2025.9.1",
+      "app": "tests/packages/jsonschema_specifications/app.py",
+      "status": "runtime_error",
+      "detail": "jit: AttributeError: 'function' object has no attribute '__get__'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 85.3,
+          "stdout_sha256": "eb18d47980b72ce281b0c4dcaf5125fbe4b9b3141e606d872365f4f1323084bc",
+          "stdout_bytes": 217,
+          "stdout": "uri https://json-schema.org/draft/2020-12/schema\ntype https://json-schema.org/draft/2020-12/schema\ndraft 2020-12 https://json-schema.org/draft/2020-12/schema\ndraft 2019-09 https://json-schema.org/draft/2019-09/schema\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 4902.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-jb9vvagp/app.py\", line 2525, in attr._make.Attribute.__init__\nAttributeError: 'function' object has no attribute '__get__'\n"
         },
         "aot": null
       },
@@ -289,7 +1559,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 35.4,
+          "duration_ms": 75.3,
           "stdout_sha256": "d420c9b3a80682906feade0ebee1d55963c3b5f5a08785ba70830c4e8fb68cb9",
           "stdout_bytes": 271,
           "stdout": "app.py True\npkg/module.py True\ntests/test_app.py False\ndocs/guide/intro.md True\ndocs/readme.txt False\nroot.txt True\nsub/root.txt False\ninclude CheckResult(file='app.py', include=True, index=0)\npatterns [True, False, True, True]\nignore ['build/x.o', 'a.log']\npycache True\n",
@@ -298,11 +1568,11 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 1542.8,
+          "duration_ms": 2479.4,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-yy_lnyxz/app.py\", line 18, in pathspec.pattern.<module>\nNameError: name 'deprecated' is not defined\n"
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-ugd36rsn/app.py\", line 18, in pathspec.pattern.<module>\nNameError: name 'deprecated' is not defined\n"
         },
         "aot": null
       },
@@ -314,14 +1584,14 @@
       "kind": "pure",
       "version": "4.5.1",
       "app": "tests/packages/filelock/app.py",
-      "status": "runtime_error",
-      "detail": "jit: TypeError: object.__new__() takes exactly one argument (the type to instantiate)",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'threading' has no attribute 'TIMEOUT_MAX'",
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 116.2,
+          "duration_ms": 131.5,
           "stdout_sha256": "eac035e84a1862173abfface5e17d6caaf16ff0d603b707f79c2e72d878bdc2b",
           "stdout_bytes": 87,
           "stdout": "locked True\nreleased False\ncontent data\ntimeout Timeout\nretry True\nafter_release False\n",
@@ -330,11 +1600,43 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 11311.6,
+          "duration_ms": 868.5,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-fvre3cl9/app.py\", line 290, in weakref.KeyedRef.__new__\nTypeError: object.__new__() takes exactly one argument (the type to instantiate)\n"
+          "stderr_tail": "error[HYD0201]: module 'threading' has no attribute 'TIMEOUT_MAX'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/filelock/_core/_settings.py:17:23\n    |\n 17 | from threading import TIMEOUT_MAX, RLock\n    |                       ^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-orzmp0qh/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 51,
+      "name": "jmespath",
+      "kind": "pure",
+      "version": "1.1.0",
+      "app": "tests/packages/jmespath/app.py",
+      "status": "runtime_error",
+      "detail": "jit: TypeError: object.__init__() takes exactly one argument (the instance to initialize)",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 44.5,
+          "stdout_sha256": "513009657595be6e9974e27a625249fcf28c2adc1ba8f57a6e48bd2391452c6e",
+          "stdout_bytes": 166,
+          "stdout": "nested 2\nfilter ['y']\nsort ['z', 'x', 'y']\nlength 3\nmap ['a', 'b', 'c']\nfunction y\ncompiled [2]\ntokenize ['unquoted_identifier', 'dot', 'unquoted_identifier', 'eof']\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 551.4,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-58pu9o3j/app.py\", line 48, in jmespath.functions.FunctionRegistry.__init__\nTypeError: object.__init__() takes exactly one argument (the instance to initialize)\n"
         },
         "aot": null
       },
@@ -353,7 +1655,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 60.8,
+          "duration_ms": 106.5,
           "stdout_sha256": "9a9b74f82ce6b11ede3b63864f28411cec9288c3d5af4f5967a3a31b3bced7fa",
           "stdout_bytes": 616,
           "stdout": "<h1>Title</h1>\n<p>Some <strong>bold</strong>, <em>italic</em> and <code>code</code>.</p>\n<ul>\n<li>one</li>\n<li>two\n<ul>\n<li>nested</li>\n</ul>\n</li>\n</ul>\n<blockquote>\n<p>quote</p>\n</blockquote>\n<pre><code class=\"language-python\">print(&quot;hi&quot;)\n</code></pre>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table>\n<p><a href=\"https://example.com\">link</a></p>\n\ntokens ['heading_open', 'inline', 'heading_close', 'paragraph_open', 'inline', 'paragraph_close', 'bullet_list_open', 'list_item_open']\ninline <strong>bold</strong> and <code>code</code>\n",
@@ -362,12 +1664,28 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 3566.8,
+          "duration_ms": 4761.9,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-bsblfz__/app.py\", line 5, in markdown_it.common.entities.<module>\nAttributeError: module 'html.entities' has no attribute 'html5'\n"
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-xwm82jb4/app.py\", line 5, in markdown_it.common.entities.<module>\nAttributeError: module 'html.entities' has no attribute 'html5'\n"
         },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 53,
+      "name": "pip",
+      "kind": "pure",
+      "version": "26.3.1",
+      "app": "tests/packages/pip/app.py",
+      "status": "not_testable_offline",
+      "detail": "installer CLI: exercising it offline needs an index and build toolchain; no importable application surface",
+      "differences": {},
+      "runs": {
+        "cpython": null,
+        "jit": null,
         "aot": null
       },
       "aot_build": null
@@ -385,7 +1703,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 40.1,
+          "duration_ms": 69.7,
           "stdout_sha256": "0912dbaf7f681145e22619546fc8484b7d8551bf9e3d2d64de5d8a48d96b1dd7",
           "stdout_bytes": 243,
           "stdout": "name hydro\ndeps ['six', 'attrs']\n\n[project]\nname = \"hydro\"\nversion = \"1.1.0\"\ndependencies = [\"six\", \"attrs\", \"requests\"]\n\n[tool.demo]\nratio = 0.5\nflags = [true, false, true]\n\n[tool.extra]\nratio = 0.25\ntags = [\"a\", \"b\"]\n\nroundtrip 1.1.0\nitem 1\n",
@@ -394,11 +1712,269 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 2213.1,
+          "duration_ms": 3295.4,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-htev93o6/app.py\", line 1003, in tomlkit.items.<module>\nAttributeError: type object 'float' has no attribute '__eq__'\n"
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-zcaiu6b_/app.py\", line 1003, in tomlkit.items.<module>\nAttributeError: type object 'float' has no attribute '__eq__'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 55,
+      "name": "rich",
+      "kind": "pure",
+      "version": "15.0.0",
+      "app": "tests/packages/rich/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: '@rich_repr' is not supported: Hydro cannot synthesize the generated __repr__",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 138.2,
+          "stdout_sha256": "a58f0b558037fa6d8f4af006665b829290e8f5b40722b136f754e5dc377c314d",
+          "stdout_bytes": 518,
+          "stdout": "Hello world\nstyled\n      demo       \n┏━━━━━━━┳━━━━━━━┓\n┃ name  ┃ value ┃\n┡━━━━━━━╇━━━━━━━┩\n│ alpha │     1 │\n│ beta  │    22 │\n└───────┴───────┘\n╭── panel ──╮\n│ body text │\n╰───────────╯\nNone\n───────────────────────── section ──────────────────────────\n\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 841.0,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: '@rich_repr' is not supported: Hydro cannot synthesize the generated __repr__\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/rich/segment.py:60:2\n    |\n 60 | @rich_repr()\n    |  ^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-qmj7pxs6/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 56,
+      "name": "fsspec",
+      "kind": "pure",
+      "version": "2026.9.0",
+      "app": "tests/packages/fsspec/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: module 'fsspec.asyn' is not supported yet",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 194.1,
+          "stdout_sha256": "ee7d67392b5c71a5e872119a62c6b21f0a8f3102acc1a05da74813ae722312f4",
+          "stdout_bytes": 139,
+          "stdout": "ls ['/alpha.txt', '/beta.txt']\ncat b'hello'\nisdir True\nwalk ['/alpha.txt', '/beta.txt', '/dir/nested.txt']\nread b'world'\nexists True False\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 5764.4,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "is not supported yet\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/fsspec/spec.py:134:31\n     |\n 134 |             from .asyn import mirror_sync_methods\n     |                               ^^^^^^^^^^^^^^^^^^^\n     |\n     = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\n\nerror[HYD0002]: module 'fsspec.implementations.local' is not supported yet\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/fsspec/spec.py:979:44\n     |\n 979 |         from .implementations.local import LocalFileSystem\n     |                                            ^^^^^^^^^^^^^^^\n     |\n     = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\n\nerror[HYD0002]: module 'fsspec.implementations.local' is not supported yet\n     --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/fsspec/spec.py:1034:17\n      |\n 1034 |                 LocalFileSystem,\n      |                 ^^^^^^^^^^^^^^^\n      |\n      = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\n\nerror[HYD0002]: module 'fsspec.implementations.local' is not supported yet\n     --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/fsspec/spec.py:1035:17\n      |\n 1035 |                 make_path_posix,\n      |                 ^^^^^^^^^^^^^^^\n      |\n      = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\n\nerror[HYD0002]: module 'fsspec.implementations.local' is not supported yet\n     --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/fsspec/spec.py:1036:17\n      |\n 1036 |                 trailing_sep,\n      |                 ^^^^^^^^^^^^\n      |\n      = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\n\nerror[HYD0002]: module 'fsspec.implementations.local' is not supported yet\n     --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/fsspec/spec.py:1126:17\n      |\n 1126 |                 LocalFileSystem,\n      |                 ^^^^^^^^^^^^^^^\n      |\n      = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\n\nerror[HYD0002]: module 'fsspec.implementations.local' is not supported yet\n     --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/fsspec/spec.py:1127:17\n      |\n 1127 |                 make_path_posix,\n      |                 ^^^^^^^^^^^^^^^\n      |\n      = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\n\nerror[HYD0002]: module 'fsspec.implementations.local' is not supported yet\n     --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/fsspec/spec.py:1128:17\n      |\n 1128 |                 trailing_sep,\n      |                 ^^^^^^^^^^^^\n      |\n      = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\n\nerror[HYD0002]: module 'fsspec.implementations.local' is not supported yet\n     --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/fsspec/spec.py:1206:48\n      |\n 1206 |             from .implementations.local import trailing_sep\n      |                                                ^^^^^^^^^^^^\n      |\n      = help: supported modules: math, io, functools, operator, time, sys, json, os, os.path, _thread, threading, queue, multiprocessing, pickle\nerror: could not compile '/tmp/hydro-apps-32ql3tu0/app.py' due to 9 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 57,
+      "name": "mdurl",
+      "kind": "pure",
+      "version": "0.1.2",
+      "app": "tests/packages/mdurl/app.py",
+      "status": "output_diff",
+      "detail": "stdout differs: jit",
+      "differences": {
+        "jit": "--- cpython\n+++ jit\n@@ -1,4 +1,4 @@\n encode https://user@example.com:8443/a%20b?x=1&y=2#frag\n-decode https://example.com/a b?q=ü\n+decode https://example.com/a b?q=%C3%BC\n parts https: example.com 8443 /a/b\n query ?x=1 #f"
+      },
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 51.1,
+          "stdout_sha256": "29b3121101679b59d3fb9501b51b5b9116f5d78ee86a3c04db6ce89bb449a66c",
+          "stdout_bytes": 215,
+          "stdout": "encode https://user@example.com:8443/a%20b?x=1&y=2#frag\ndecode https://example.com/a b?q=ü\nparts https: example.com 8443 /a/b\nquery ?x=1 #f\nformat https://user@example.com:8443/a/b?x=1#f\nrelative /just/a/path None\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 1367.4,
+          "stdout_sha256": "f9729084fae067649a953476b5a9e7a629903628c3f41fabec3520dc29c780d8",
+          "stdout_bytes": 219,
+          "stdout": "encode https://user@example.com:8443/a%20b?x=1&y=2#frag\ndecode https://example.com/a b?q=%C3%BC\nparts https: example.com 8443 /a/b\nquery ?x=1 #f\nformat https://user@example.com:8443/a/b?x=1#f\nrelative /just/a/path None\n",
+          "stderr_tail": ""
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 58,
+      "name": "annotated-doc",
+      "kind": "pure",
+      "version": "0.0.7",
+      "app": "tests/packages/annotated_doc/app.py",
+      "status": "runtime_error",
+      "detail": "jit: KeyError: 'name'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 18.2,
+          "stdout_sha256": "c3362006d5ef7d0e899826016e8d6ed7712be0570593191fd5e2fc23235e9130",
+          "stdout_bytes": 168,
+          "stdout": "hello hydro hello hydro\nname_doc Doc('The person to greet.')\ncount_doc Doc('How many times.')\nstr Doc('The person to greet.')\nmethod_doc Doc('Target of the greeting.')\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 38.4,
+          "stdout_sha256": "ef20b54509190d51d3ed55c7772df03a01bc8e29bb499d1fee1254f7bbdbddd1",
+          "stdout_bytes": 24,
+          "stdout": "hello hydro hello hydro\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-ci02or22/app.py\", line 10, in <module>\nKeyError: 'name'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 59,
+      "name": "multidict",
+      "kind": "native",
+      "version": "7.2.1",
+      "app": "tests/packages/multidict/app.py",
+      "status": "runtime_error",
+      "detail": "jit: TypeError: type 'MultiMapping' is not subscriptable",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 53.6,
+          "stdout_sha256": "135cf11fa242de2837a6ca75bd38fcedc90421f0749f8ec6e6db846503171d21",
+          "stdout_bytes": 138,
+          "stdout": "get text/plain\nall ['a', 'b']\nkeys ['Content-Type', 'X-Tag']\nlen 3\nmulti [1, 2] 3\nitems [('a', 1), ('a', 2), ('b', 3)]\nproxy [1, 2] False\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1836.6,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-64s49tva/app.py\", line 65, in multidict._abc.<module>\nTypeError: type 'MultiMapping' is not subscriptable\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 60,
+      "name": "aiobotocore",
+      "kind": "pure",
+      "version": "3.10.0",
+      "app": "tests/packages/aiobotocore/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: module 'six.moves' not found: not supported on the import search path",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 1147.5,
+          "stdout_sha256": "39bf1aaffec7bb4275f2ece35deedaeae96dd529c8001a8aedb0e052c3d63689",
+          "stdout_bytes": 17,
+          "stdout": "buckets ['demo']\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1799.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: module 'six.moves' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/tz/tz.py:21:1\n    |\n 21 | from six.moves import _thread\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\n\nerror[HYD0002]: module 'six.moves' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/dateutil/tz/_factories.py:5:1\n   |\n 5 | from six.moves import _thread\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:5:8\n   |\n 5 | import _interpreters\n   |        ^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:8:1\n   |\n 8 | from _interpreters import (\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:7:8\n   |\n 7 | import _interpqueues as _queues\n   |        ^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:11:1\n    |\n 11 | from _interpqueues import (\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-yl8gcnu1/app.py' due to 6 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 61,
+      "name": "yarl",
+      "kind": "native",
+      "version": "1.25.1",
+      "app": "tests/packages/yarl/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'functools' has no attribute '_CacheInfo'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 66.6,
+          "stdout_sha256": "77c151ec9e8c2073bc96903ab1b2407110ffef520eefd01782e66768c4bce290",
+          "stdout_bytes": 333,
+          "stdout": "host example.com 8443 https\npath /a/b ('/', 'a', 'b')\nquery <MultiDictProxy('x': '1', 'x': '2')> x=1&x=2\nwith https://user:pass@example.com:8443/a/b?y=3\nparent https://user:pass@example.com:8443/a\njoin https://example.com/a/b/c\nhuman https://user:pass@example.com:8443/a/b?x=1&x=2#frag\norigin https://example.com:8443\nsame_host True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 3521.1,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'functools' has no attribute '_CacheInfo'\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/yarl/_url.py:6:23\n   |\n 6 | from functools import _CacheInfo, lru_cache\n   |                       ^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-dtmm8r7c/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 62,
+      "name": "aiohttp",
+      "kind": "native",
+      "version": "3.14.5",
+      "app": "tests/packages/aiohttp/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'functools' has no attribute '_CacheInfo'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 252.3,
+          "stdout_sha256": "770ba7f4786e8e2c7427dcb70fcaa5dac96f23c942d85ceee753bb4d6ee38bd8",
+          "stdout_bytes": 46,
+          "stdout": "result (200, {'path': '/demo', 'query': 'x'})\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 6574.4,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'functools' has no attribute '_CacheInfo'\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/yarl/_url.py:6:23\n   |\n 6 | from functools import _CacheInfo, lru_cache\n   |                       ^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-zzcmvuij/app.py' due to 1 previous error(s)\n"
         },
         "aot": null
       },
@@ -417,7 +1993,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 274.6,
+          "duration_ms": 514.3,
           "stdout_sha256": "698579a254f41e6fb65d58c3ace6e0b7a70263df49f72ae16283dbfb25e2477a",
           "stdout_bytes": 152,
           "stdout": "{'id': 3, 'q': 'x'}\n{'name': 'pen', 'total': 3.0, 'tags': ['a']}\n{'ok': True}\ninvalid 422\nmissing 422\nopenapi ['/health', '/items', '/items/{item_id}']\n",
@@ -426,11 +2002,171 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 553.2,
+          "duration_ms": 1077.8,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/__init__.py:5:8\n   |\n 5 | import _interpreters\n   |        ^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/__init__.py:8:1\n   |\n 8 | from _interpreters import (\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/_queues.py:7:8\n   |\n 7 | import _interpqueues as _queues\n   |        ^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/_queues.py:11:1\n    |\n 11 | from _interpqueues import (\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-t0h0kzxt/app.py' due to 4 previous error(s)\n"
+          "stderr_tail": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:5:8\n   |\n 5 | import _interpreters\n   |        ^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:8:1\n   |\n 8 | from _interpreters import (\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:7:8\n   |\n 7 | import _interpqueues as _queues\n   |        ^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:11:1\n    |\n 11 | from _interpqueues import (\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-4xbm7x7y/app.py' due to 4 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 64,
+      "name": "websockets",
+      "kind": "native",
+      "version": "17.4",
+      "app": "tests/packages/websockets/app.py",
+      "status": "runtime_error",
+      "detail": "jit: NameError: name 'SecurityError' is not defined",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 195.7,
+          "stdout_sha256": "723801ceda0a074a7c74f99fce214e8f891d2c3b88452fd0838139216abb5b53",
+          "stdout_bytes": 24,
+          "stdout": "echo HELLO\nversion 17.4\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 11136.4,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-4an3rvc2/app.py\", line 358, in websockets.http11.<module>\nNameError: name 'SecurityError' is not defined\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 65,
+      "name": "propcache",
+      "kind": "native",
+      "version": "0.5.4",
+      "app": "tests/packages/propcache/app.py",
+      "status": "cpython_fail",
+      "detail": "AttributeError: cached property is read-only",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 39.5,
+          "stdout_sha256": "bbb659b0c1e0f2e1e4fb3b1267b71b25c78b7917de6b6ec3315142ddb151aeb0",
+          "stdout_bytes": 31,
+          "stdout": "first 42 1\nsecond 42 1\nunder 7\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-qyy4wskx/app.py\", line 32, in <module>\n    mutable.value = 9\n    ^^^^^^^^^^^^^\n  File \"src/propcache/_helpers_c.pyx\", line 60, in propcache._helpers_c.under_cached_property.__set__\nAttributeError: cached property is read-only\n"
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 44.7,
+          "stdout_sha256": "bbb659b0c1e0f2e1e4fb3b1267b71b25c78b7917de6b6ec3315142ddb151aeb0",
+          "stdout_bytes": 31,
+          "stdout": "first 42 1\nsecond 42 1\nunder 7\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-qyy4wskx/app.py\", line 64, in propcache._helpers_py.under_cached_property.__set__\nAttributeError: cached property is read-only\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 66,
+      "name": "python-multipart",
+      "kind": "pure",
+      "version": "0.0.34",
+      "app": "tests/packages/python_multipart/app.py",
+      "status": "pass",
+      "detail": null,
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 40.4,
+          "stdout_sha256": "3a0c0146d1061567aaeea1a72a7d36af220e8c889507d2c62bb8ddefd4cf4a33",
+          "stdout_bytes": 82,
+          "stdout": "fields {'title': 'report'}\nfiles {'upload': ('a.txt', '')}\nboundary b'X-BOUNDARY'\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 4180.5,
+          "stdout_sha256": "3a0c0146d1061567aaeea1a72a7d36af220e8c889507d2c62bb8ddefd4cf4a33",
+          "stdout_bytes": 82,
+          "stdout": "fields {'title': 'report'}\nfiles {'upload': ('a.txt', '')}\nboundary b'X-BOUNDARY'\n",
+          "stderr_tail": ""
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 67,
+      "name": "frozenlist",
+      "kind": "native",
+      "version": "1.8.0",
+      "app": "tests/packages/frozenlist/app.py",
+      "status": "runtime_error",
+      "detail": "jit: AttributeError: 'FrozenList' object has no attribute 'append'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 34.6,
+          "stdout_sha256": "464407e7ac77abf5b2236d2f1d62d159f8f8a4c8d27a8733b7dd8809dfa2be7a",
+          "stdout_bytes": 67,
+          "stdout": "list [1, 2, 3, 4] False\nfrozen True\nerror RuntimeError\ncopy [1, 2]\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 63.6,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-6qco6mwg/app.py\", line 4, in <module>\nAttributeError: 'FrozenList' object has no attribute 'append'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 68,
+      "name": "sniffio",
+      "kind": "pure",
+      "version": "1.3.1",
+      "app": "tests/packages/sniffio/app.py",
+      "status": "pass",
+      "detail": null,
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 125.5,
+          "stdout_sha256": "d546c1d143093973337e9dee2ce7e43f4f7845355213925801453e92b5f8cacb",
+          "stdout_bytes": 55,
+          "stdout": "thread None\ncurrent asyncio\nresult None\nmodule sniffio\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 74.3,
+          "stdout_sha256": "d546c1d143093973337e9dee2ce7e43f4f7845355213925801453e92b5f8cacb",
+          "stdout_bytes": 55,
+          "stdout": "thread None\ncurrent asyncio\nresult None\nmodule sniffio\n",
+          "stderr_tail": ""
         },
         "aot": null
       },
@@ -449,7 +2185,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 137.6,
+          "duration_ms": 396.1,
           "stdout_sha256": "1a817b9bd93e6a7bd47589432ce57da27504f1e12fefba9021a8c37d8dcaf56d",
           "stdout_bytes": 132,
           "stdout": "host example.org\nport 8080\ndebug True\ntags ['a', 'b']\ndump {'host': 'example.org', 'port': 8080, 'debug': True, 'tags': ['a', 'b']}\n",
@@ -458,11 +2194,539 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 4568.9,
+          "duration_ms": 10029.7,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "error[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:106:5\n     |\n 106 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\n\nerror[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:123:5\n     |\n 123 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\nerror: could not compile '/tmp/hydro-apps-7c3lw0mu/app.py' due to 2 previous error(s)\n"
+          "stderr_tail": "error[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:106:5\n     |\n 106 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\n\nerror[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:123:5\n     |\n 123 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\n\nerror[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:143:5\n     |\n 143 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\n\nerror[HYD0002]: function definitions are only supported directly at module level\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pydantic/v1/dataclasses.py:159:5\n     |\n 159 |     def dataclass(\n     |     ^^^^^^^^^^^^^^\n     |\n     = help: this construct is not implemented yet; see docs/TODO.md\nerror: could not compile '/tmp/hydro-apps-im7wv69d/app.py' due to 4 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 70,
+      "name": "aiosignal",
+      "kind": "pure",
+      "version": "1.4.0",
+      "app": "tests/packages/aiosignal/app.py",
+      "status": "runtime_error",
+      "detail": "jit: TypeError: _GenericAlias() takes no arguments",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 114.0,
+          "stdout_sha256": "e5b5a4a0cb45fdaafc30adf7669f9be2c75b1980adf6eb6a7f60d3b9b894df48",
+          "stdout_bytes": 102,
+          "stdout": "len 1\nfrozen True\nseen [('Sender', (1, 2)), ('Sender', (3,))]\nappend_error Cannot modify frozen list.\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1650.5,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-5xhriv2b/app.py\", line 24, in aiosignal.<module>\nTypeError: _GenericAlias() takes no arguments\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 71,
+      "name": "aiohappyeyeballs",
+      "kind": "pure",
+      "version": "2.7.1",
+      "app": "tests/packages/aiohappyeyeballs/app.py",
+      "status": "cpython_fail",
+      "detail": "TypeError: argument of type 'AddressFamily' is not a container or iterable",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 90.0,
+          "stdout_sha256": "37ce9cca8d6b0f38842348627f964e908d5945961e50fc8f916260ab6162ba06",
+          "stdout_bytes": 26,
+          "stdout": "infos True 2\ninterleave 0\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-r4ps70eg/app.py\", line 32, in <module>\n    converted = addr_to_addr_infos(addr_infos[0])\n  File \"/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/aiohappyeyeballs/utils.py\", line 17, in addr_to_addr_infos\n    is_ipv6 = \":\" in host\n              ^^^^^^^^^^^\nTypeError: argument of type 'AddressFamily' is not a container or iterable\n"
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 607.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-r4ps70eg/app.py\", line 6, in aiohappyeyeballs.types.<module>\nAttributeError: module 'socket' has no attribute 'AddressFamily'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 72,
+      "name": "googleapis-common-protos",
+      "kind": "pure",
+      "version": "1.76.0",
+      "app": "tests/packages/googleapis_common_protos/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'google.protobuf.pyext' does not export a function named '_message'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 54.4,
+          "stdout_sha256": "03a017dbc5a712b222b39ccf988bc94ab6d8a0513726c49ccf959fcb699e04a3",
+          "stdout_bytes": 162,
+          "stdout": "status 5 missing resource\nbytes 080512106d697373696e67207265736f75726365\nroundtrip 5 missing resource\nretry 5\nduration 90.000000500s\ndescriptor google.rpc.Status\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 547.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'google.protobuf.pyext' does not export a function named '_message'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/google/protobuf/descriptor.py:28:39\n    |\n 28 |     from google.protobuf.pyext import _message\n    |                                       ^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-vbp4wj8z/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 73,
+      "name": "tqdm",
+      "kind": "pure",
+      "version": "4.70.1",
+      "app": "tests/packages/tqdm/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'multiprocessing' has no attribute 'RLock'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 128.7,
+          "stdout_sha256": "fc9121aa003106f459d0c244daadfbaf8312da6fd79cad978fd5192913d2ed5f",
+          "stdout_bytes": 64,
+          "stdout": "completed True\nhas_bar True\nmessage progress message\nmanual 1 2\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1500.0,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'multiprocessing' has no attribute 'RLock'\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/tqdm/std.py:118:45\n     |\n 118 |                 from multiprocessing import RLock\n     |                                             ^^^^^\nerror: could not compile '/tmp/hydro-apps-84kjvwqu/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 74,
+      "name": "pyasn1",
+      "kind": "pure",
+      "version": "0.6.5",
+      "app": "tests/packages/pyasn1/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0102]: type mismatch: bool result used where bytes is expected",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 187.7,
+          "stdout_sha256": "2e5c8d9d42d62f8e2a283b8156135c736ccf4649a4a7d899fb6fe7856efe6b21",
+          "stdout_bytes": 83,
+          "stdout": "der 300d02012a0405687964726f0101ff\ndecoded 42 hydro True\nrest 0\nchoice text 040178\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 2150.0,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0102]: type mismatch: bool result used where bytes is expected\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyasn1/codec/ber/encoder.py:471:41\n     |\n 471 |             return b'\\x03%dE%s%d' % (m, e == 0 and b'+' or b'', e), False, True\n     |                                         ^\n     |\n     = help: check the operand types or add an explicit conversion\n\nerror[HYD0102]: type mismatch: bool result used where bytes is expected\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyasn1/codec/ber/encoder.py:517:20\n     |\n 517 |                 if e == 0 and eo and eo[0] & 0x80:\n     |                    ^\n     |\n     = help: check the operand types or add an explicit conversion\n\nerror[HYD0102]: type mismatch: int result used where bytes is expected\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyasn1/codec/ber/encoder.py:517:38\n     |\n 517 |                 if e == 0 and eo and eo[0] & 0x80:\n     |                                      ^^\n     |\n     = help: check the operand types or add an explicit conversion\n\nerror[HYD0102]: type mismatch: bool result used where bytes is expected\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyasn1/codec/ber/encoder.py:520:20\n     |\n 520 |                 if e == -1 and eo and not (eo[0] & 0x80):\n     |                    ^\n     |\n     = help: check the operand types or add an explicit conversion\n\nerror[HYD0102]: type mismatch: bool result used where bytes is expected\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyasn1/codec/ber/encoder.py:520:39\n     |\n 520 |                 if e == -1 and eo and not (eo[0] & 0x80):\n     |                                       ^\n     |\n     = help: check the operand types or add an explicit conversion\nerror: could not compile '/tmp/hydro-apps-2hb1zi_2/app.py' due to 5 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 75,
+      "name": "pytz",
+      "kind": "pure",
+      "version": "2026.6",
+      "app": "tests/packages/pytz/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'collections' has no attribute 'Mapping'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 90.1,
+          "stdout_sha256": "18ae781568c15f97d81e69537a5262aa7401586927f711ddca69b47b2ad545ed",
+          "stdout_bytes": 172,
+          "stdout": "summer 2:00:00 10\nwinter 1:00:00 11\nzone Europe/Paris\nnormalize 2024-07-01T12:00:00+02:00\nmeeting_utc 2024-06-01T13:00:00+00:00\nall_timezones True\ncountry ['Europe/Paris']\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 668.3,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'collections' has no attribute 'Mapping'\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pytz/lazy.py:8:33\n   |\n 8 |         from collections import Mapping as DictMixin\n   |                                 ^^^^^^^^^^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-xprid2qr/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 76,
+      "name": "httpx2",
+      "kind": "pure",
+      "version": "2.18.1",
+      "app": "tests/packages/httpx2/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: '@rich_repr' is not supported: Hydro cannot synthesize the generated __repr__",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 299.3,
+          "stdout_sha256": "c740c95db9735095133753bd6004aca240260f31c7771f0bcb9032200523c746",
+          "stdout_bytes": 123,
+          "stdout": "status 200\njson {'method': 'GET', 'q': 'hydro'}\nheader mock2\nmissing 404\nurl http host 8080 /a/b ['1', '2']\nversion 2.18.1\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 11728.4,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: '@rich_repr' is not supported: Hydro cannot synthesize the generated __repr__\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/rich/segment.py:60:2\n    |\n 60 | @rich_repr()\n    |  ^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-fg7o351h/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 77,
+      "name": "truststore",
+      "kind": "pure",
+      "version": "0.10.5",
+      "app": "tests/packages/truststore/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module '_ctypes' has no attribute 'CopyComPointer'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 124.3,
+          "stdout_sha256": "84e491bd7e638dba25fa0f5fd0bb1070a12d7ddd40ffeedfdab511ceda2fe435",
+          "stdout_bytes": 85,
+          "stdout": "type SSLContext\ncheck_hostname True\nverify_mode True\nciphers True\nis_sslcontext True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 579.6,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Pointer, FormatError\n    |                                                   ^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'LoadLibrary'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:113:25\n     |\n 113 |     from _ctypes import LoadLibrary as _LoadLibrary\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'FUNCFLAG_STDCALL'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:114:25\n     |\n 114 |     from _ctypes import FUNCFLAG_STDCALL as _FUNCFLAG_STDCALL\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_check_HRESULT'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:513:25\n     |\n 513 |     from _ctypes import _check_HRESULT, _SimpleCData\n     |                         ^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_memmove_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:21\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                     ^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_memset_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:36\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                                    ^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_string_at_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:50\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                                                  ^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_cast_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:67\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                                                                   ^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_memoryview_at_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:600:21\n     |\n 600 | from _ctypes import _memoryview_at_addr\n     |                     ^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'CopyComPointer'\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:25:35\n    |\n 25 |     from _ctypes import COMError, CopyComPointer, FormatError\n    |                                   ^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'FormatError'\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:25:51\n    |\n 25 |     from _ctypes import COMError, CopyComPointer, FormatError\n    |                                                   ^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'LoadLibrary'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:113:25\n     |\n 113 |     from _ctypes import LoadLibrary as _LoadLibrary\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'FUNCFLAG_STDCALL'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:114:25\n     |\n 114 |     from _ctypes import FUNCFLAG_STDCALL as _FUNCFLAG_STDCALL\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_check_HRESULT'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:513:25\n     |\n 513 |     from _ctypes import _check_HRESULT, _SimpleCData\n     |                         ^^^^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-muqniz_c/app.py' due to 15 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 78,
+      "name": "httpcore2",
+      "kind": "pure",
+      "version": "2.18.1",
+      "app": "tests/packages/httpcore2/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module '_ctypes' has no attribute 'CopyComPointer'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 889.8,
+          "stdout_sha256": "1991eab200d7e4d692a0419c15454519236766a138c12b68e5e02cf48cbf402d",
+          "stdout_bytes": 57,
+          "stdout": "status 200\nbody hello /demo\nheader None\nmodule httpcore2\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1855.9,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Pointer, FormatError\n    |                                                   ^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'LoadLibrary'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:113:25\n     |\n 113 |     from _ctypes import LoadLibrary as _LoadLibrary\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'FUNCFLAG_STDCALL'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:114:25\n     |\n 114 |     from _ctypes import FUNCFLAG_STDCALL as _FUNCFLAG_STDCALL\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_check_HRESULT'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:513:25\n     |\n 513 |     from _ctypes import _check_HRESULT, _SimpleCData\n     |                         ^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_memmove_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:21\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                     ^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_memset_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:36\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                                    ^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_string_at_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:50\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                                                  ^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_cast_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:599:67\n     |\n 599 | from _ctypes import _memmove_addr, _memset_addr, _string_at_addr, _cast_addr\n     |                                                                   ^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_memoryview_at_addr'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:600:21\n     |\n 600 | from _ctypes import _memoryview_at_addr\n     |                     ^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'CopyComPointer'\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:25:35\n    |\n 25 |     from _ctypes import COMError, CopyComPointer, FormatError\n    |                                   ^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'FormatError'\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:25:51\n    |\n 25 |     from _ctypes import COMError, CopyComPointer, FormatError\n    |                                                   ^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'LoadLibrary'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:113:25\n     |\n 113 |     from _ctypes import LoadLibrary as _LoadLibrary\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute 'FUNCFLAG_STDCALL'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:114:25\n     |\n 114 |     from _ctypes import FUNCFLAG_STDCALL as _FUNCFLAG_STDCALL\n     |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror[HYD0201]: module '_ctypes' has no attribute '_check_HRESULT'\n    --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/ctypes/__init__.py:513:25\n     |\n 513 |     from _ctypes import _check_HRESULT, _SimpleCData\n     |                         ^^^^^^^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-mpeg0crq/app.py' due to 15 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 79,
+      "name": "wrapt",
+      "kind": "native",
+      "version": "2.5.2",
+      "app": "tests/packages/wrapt/app.py",
+      "status": "cpython_fail",
+      "detail": "AttributeError: 'super' object has no attribute 'append'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 128.7,
+          "stdout_sha256": "6b8472c1a53851fb21cf1d33baa67d4a0928a00dde5122efa321246a7d57cadf",
+          "stdout_bytes": 24,
+          "stdout": "decorated ('traced', 3)\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-o6oz6pdg/app.py\", line 29, in <module>\n    proxy.append(3)\n    ~~~~~~~~~~~~^^^\n  File \"/tmp/hydro-apps-o6oz6pdg/app.py\", line 25, in append\n    return super().append(item)\n           ^^^^^^^^^^^^^^\nAttributeError: 'super' object has no attribute 'append'\n"
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1414.0,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-o6oz6pdg/app.py\", line 83, in wrapt.wrappers.<module>\nKeyError: '__dict__'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 80,
+      "name": "ruff",
+      "kind": "pure",
+      "version": "0.17.7",
+      "app": "tests/packages/ruff/app.py",
+      "status": "not_testable_offline",
+      "detail": "Rust CLI wheel with no Python import surface",
+      "differences": {},
+      "runs": {
+        "cpython": null,
+        "jit": null,
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 81,
+      "name": "google-auth",
+      "kind": "pure",
+      "version": "2.63.5",
+      "app": "tests/packages/google_auth/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: module 'requests.packages.urllib3.util.ssl_' not found: not supported on the import search path",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 290.3,
+          "stdout_sha256": "6bcad09138ad98465a2a09c5db1cbe21b3501e9b3c089b4554c6dfbb02c6170a",
+          "stdout_bytes": 71,
+          "stdout": "valid True\ntoken None\nquota_project None\nrequest Request\ncallable True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 540.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: module 'requests.packages.urllib3.util.ssl_' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/google/auth/transport/requests.py:38:1\n    |\n 38 | from requests.packages.urllib3.util.ssl_ import (  # type: ignore\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-6u0jaqef/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 82,
+      "name": "lxml",
+      "kind": "native",
+      "version": "6.2.1",
+      "app": "tests/packages/lxml/app.py",
+      "status": "runtime_error",
+      "detail": "jit: ImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/lxml/etree.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyGen_Type",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 59.1,
+          "stdout_sha256": "45e8fffa8833b0dc4cc009052447472647b1ca3f435b33bd24e844de30dfe11e",
+          "stdout_bytes": 216,
+          "stdout": "tag root\ntexts ['A', 'B']\nstring B\ncount 2.0\nattr ['1', '2']\n<root>\n  <item id=\"1\">A</item>\n  <item id=\"2\">B</item>\n</root>\n\nafter 3 <root><item id=\"1\">A</item><item id=\"2\">B</item><created id=\"3\">C</created></root>\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 23.8,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-vafuota7/app.py\", line 4, in <module>\nImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/lxml/etree.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyGen_Type\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 83,
+      "name": "trove-classifiers",
+      "kind": "pure",
+      "version": "2026.9.21.13",
+      "app": "tests/packages/trove_classifiers/app.py",
+      "status": "pass",
+      "detail": null,
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 26.1,
+          "stdout_sha256": "524735b2c4b9933c202b78cdcb85f256e19adea54746069ea9bc183c250bc180",
+          "stdout_bytes": 274,
+          "stdout": "count True\npython314 ['Programming Language :: Python :: 3.14']\nhas_mit True\ndeprecated True\nsorted_head ['Development Status :: 1 - Planning', 'Development Status :: 2 - Pre-Alpha', 'Development Status :: 3 - Alpha']\nsorted_tail ['Typing :: Stubs Only', 'Typing :: Typed']\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 385.9,
+          "stdout_sha256": "524735b2c4b9933c202b78cdcb85f256e19adea54746069ea9bc183c250bc180",
+          "stdout_bytes": 274,
+          "stdout": "count True\npython314 ['Programming Language :: Python :: 3.14']\nhas_mit True\ndeprecated True\nsorted_head ['Development Status :: 1 - Planning', 'Development Status :: 2 - Pre-Alpha', 'Development Status :: 3 - Alpha']\nsorted_tail ['Typing :: Stubs Only', 'Typing :: Typed']\n",
+          "stderr_tail": ""
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 84,
+      "name": "jiter",
+      "kind": "native",
+      "version": "0.19.0",
+      "app": "tests/packages/jiter/app.py",
+      "status": "runtime_error",
+      "detail": "jit: ImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/jiter/jiter.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyLong_FromUInt32",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 30.1,
+          "stdout_sha256": "5f954883385dfcc63fd8ec2adb5849032861bd121725b91412dd1aaf49228f2e",
+          "stdout_bytes": 161,
+          "stdout": "data {'a': 1, 'b': [True, None, 'x'], 'c': 1.5}\nto_json {\"a\": 1, \"b\": [true, null, \"x\"], \"c\": 1.5}\npartial {'a': 1}\ncache False\nerror ValueError\ntyped [1, 2, 3]\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 19.5,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-wx_fjt_f/app.py\", line 1, in jiter.<module>\nImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/jiter/jiter.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyLong_FromUInt32\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 85,
+      "name": "sqlalchemy",
+      "kind": "native",
+      "version": "2.1.10",
+      "app": "tests/packages/sqlalchemy/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0103]: operator.methodcaller() takes 1 argument(s) (3 given)",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 464.5,
+          "stdout_sha256": "adeacf8757eb67901682417ef83aab6852ddbeb458111454cb9391b3cd0244c4",
+          "stdout_bytes": 71,
+          "stdout": "teams ['hydro']\nmembers [('ada', 'hydro'), ('grace', 'hydro')]\ncount 2\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 7942.9,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0103]: operator.methodcaller() takes 1 argument(s) (3 given)\n     --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/sqlalchemy/sql/compiler.py:2431:14\n      |\n 2431 |             (operator.methodcaller(\"get\", param_key_getter(col), None), col)\n      |              ^\n\nerror[HYD0103]: operator.methodcaller() takes 1 argument(s) (3 given)\n     --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/sqlalchemy/sql/compiler.py:2524:25\n      |\n 2524 |                         operator.methodcaller(\n      |                         ^\nerror: could not compile '/tmp/hydro-apps-_87uufk8/app.py' due to 2 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 86,
+      "name": "scipy",
+      "kind": "native",
+      "version": "1.18.1",
+      "app": "tests/packages/scipy/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: 'from numpy.f2py.auxfuncs import *' is not supported while 'numpy.f2py.auxfuncs' is still initializing",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 796.9,
+          "stdout_sha256": "9adc67b46dc9871168e8578cad3b6016f45590e41f5837564eaa0e8c76809197",
+          "stdout_bytes": 165,
+          "stdout": "inv [[0.5999999999999999, -0.19999999999999998], [-0.19999999999999998, 0.4]]\ndet 5.0\nsolve [0.19999999999999998, 0.6]\nminimum 3.0 True\ncdf 0.5\nmean 0.0\nbinom 0.375\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 7547.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: 'from numpy.f2py.auxfuncs import *' is not supported while 'numpy.f2py.auxfuncs' is still initializing\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/numpy/f2py/crackfortran.py:162:23\n     |\n 162 | from .auxfuncs import *\n     |                       ^\nerror: could not compile '/tmp/hydro-apps-xb_eb9ng/app.py' due to 1 previous error(s)\n"
         },
         "aot": null
       },
@@ -481,7 +2745,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 46.3,
+          "duration_ms": 43.3,
           "stdout_sha256": "dbece8df5fec24d8f57dc57aa4ea556706478877efae1f3c36469c3002b2c6d4",
           "stdout_bytes": 141,
           "stdout": "success ok attempts 3\nretry_error 2 KeyError\nlogged 1 [1, 1]\nstats ['attempt_number', 'delay_since_first_attempt', 'idle_for', 'start_time']\n",
@@ -490,11 +2754,123 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 116.8,
+          "duration_ms": 104.6,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "error[HYD0002]: module 'tornado' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/tenacity/tornadoweb.py:18:1\n    |\n 18 | from tornado import gen\n    | ^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-2hykldrv/app.py' due to 1 previous error(s)\n"
+          "stderr_tail": "error[HYD0002]: module 'tornado' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/tenacity/tornadoweb.py:18:1\n    |\n 18 | from tornado import gen\n    | ^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-kzbc7_t4/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 88,
+      "name": "hatchling",
+      "kind": "pure",
+      "version": "1.33.0",
+      "app": "tests/packages/hatchling/app.py",
+      "status": "not_testable_offline",
+      "detail": "build-backend internals; no runtime application surface",
+      "differences": {},
+      "runs": {
+        "cpython": null,
+        "jit": null,
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 89,
+      "name": "pyarrow",
+      "kind": "native",
+      "version": "26.0.1",
+      "app": "tests/packages/pyarrow/app.py",
+      "status": "runtime_error",
+      "detail": "jit: ImportError: The pyarrow installation is not built with support for 'flight' (/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyarrow/libarrow_python.so.2600: undefined symbol: PyDictValues_Type)",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 293.0,
+          "stdout_sha256": "8d33ff7d327c5b6b234d04d6eed0e323a8f08bbd0eb31cc55eb0db3196e413f5",
+          "stdout_bytes": 111,
+          "stdout": "rows 3 columns ['a', 'b']\ncolumn [1, 2, 3]\nsum 6\nfiltered {'a': [2, 3], 'b': ['y', 'z']}\nschema string\nbatch 3\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 11692.3,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-djoaev1a/app.py\", line 67, in pyarrow.flight.<module>\nImportError: The pyarrow installation is not built with support for 'flight' (/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyarrow/libarrow_python.so.2600: undefined symbol: PyDictValues_Type)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 90,
+      "name": "greenlet",
+      "kind": "native",
+      "version": "3.5.6",
+      "app": "tests/packages/greenlet/app.py",
+      "status": "runtime_error",
+      "detail": "jit: ImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/greenlet/_greenlet.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyContext_Type",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 13.2,
+          "stdout_sha256": "5453054697b825c072e6f4f55b9af89d1a7d2b3db70a2b420c63b68dd70a8487",
+          "stdout_bytes": 120,
+          "stdout": "a pause\nb pause\na_again done\nb_again done\nlog ['first-1', 'second-1', 'first-2', 'second-2']\ndead True True\nparent True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 23.5,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-ohynw7iw/app.py\", line 26, in greenlet.<module>\nImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/greenlet/_greenlet.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyContext_Type\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 91,
+      "name": "regex",
+      "kind": "native",
+      "version": "2026.12.10",
+      "app": "tests/packages/regex/app.py",
+      "status": "runtime_error",
+      "detail": "jit: ImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/regex/_regex.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyMapping_Keys",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 22.9,
+          "stdout_sha256": "5c2039954f8f1f1c3e8c53b2f56da4c1cff10e0da50054585bd5c78b8caa91fc",
+          "stdout_bytes": 132,
+          "stdout": "backref hello hello hello\nreplace a[1] b[22]\nunicode ['ABC', 'GHI']\nlookbehind False\nfuzzy cot\nsplit ['a', 'b', 'c']\nfullmatch True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 2177.9,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-jt04m3of/app.py\", line 186, in regex._regex_core.<module>\nImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/regex/_regex.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyMapping_Keys\n"
         },
         "aot": null
       },
@@ -507,13 +2883,13 @@
       "version": "3.3.3",
       "app": "tests/packages/pyparsing/app.py",
       "status": "compile_error",
-      "detail": "jit: error[HYD0002]: 'from pyparsing.exceptions import *' is not supported while 'pyparsing.exceptions' is still initializing",
+      "detail": "jit: error[HYD0201]: type 'dict' has no method 'fromkeys'",
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 66.7,
+          "duration_ms": 77.8,
           "stdout_sha256": "e63d9477c1067e2a611c151345ddeef5008f28db8e0d9937862931352f4fdc09",
           "stdout_bytes": 266,
           "stdout": "1 + 2 * 3 -> [[1, '+', [2, '*', 3]]]\n(1 + 2) * 3 -> [[[[1, '+', 2]], '*', 3]]\nx - 4 -> [['x', '-', 4]]\nrequest ['/index.html']\ndict {'a': 1, 'b': 2, 'c': 3}\nparse_error 3 Expected {W:(0-9) | W:(A-Z_a-z, 0-9A-Z_a-z) | Group:({{Suppress:('(') : ...} Suppress:(')')})}\n",
@@ -522,11 +2898,107 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 1799.1,
+          "duration_ms": 174.5,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "error[HYD0002]: 'from pyparsing.exceptions import *' is not supported while 'pyparsing.exceptions' is still initializing\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyparsing/core.py:49:25\n    |\n 49 | from .exceptions import *\n    |                         ^\nerror: could not compile '/tmp/hydro-apps-u1w6avz7/app.py' due to 1 previous error(s)\n"
+          "stderr_tail": "error[HYD0201]: type 'dict' has no method 'fromkeys'\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyparsing/util.py:389:22\n     |\n 389 |     word_list = list({}.fromkeys(word_list))\n     |                      ^\nerror: could not compile '/tmp/hydro-apps-3bh8bgno/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 93,
+      "name": "psutil",
+      "kind": "native",
+      "version": "7.2.2",
+      "app": "tests/packages/psutil/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: module 'psutil._psutil_windows' not found: not supported on the import search path",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 35.8,
+          "stdout_sha256": "1f9308888c79a2fe6ae28d1594e6adff9d88a2d8d93552c3534375543a877483",
+          "stdout_bytes": 110,
+          "stdout": "pid True\nrunning True\ncpu_user True\nrss True\nthreads True\ncpu_count True\nvirtual True\ndisk True\nchildren True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 85.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: module 'psutil._psutil_windows' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/psutil/_pswindows.py:30:1\n    |\n 30 | from ._psutil_windows import ABOVE_NORMAL_PRIORITY_CLASS\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\n\nerror[HYD0002]: module 'psutil._psutil_windows' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/psutil/_pswindows.py:31:1\n    |\n 31 | from ._psutil_windows import BELOW_NORMAL_PRIORITY_CLASS\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\n\nerror[HYD0002]: module 'psutil._psutil_windows' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/psutil/_pswindows.py:32:1\n    |\n 32 | from ._psutil_windows import HIGH_PRIORITY_CLASS\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\n\nerror[HYD0002]: module 'psutil._psutil_windows' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/psutil/_pswindows.py:33:1\n    |\n 33 | from ._psutil_windows import IDLE_PRIORITY_CLASS\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\n\nerror[HYD0002]: module 'psutil._psutil_windows' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/psutil/_pswindows.py:34:1\n    |\n 34 | from ._psutil_windows import NORMAL_PRIORITY_CLASS\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\n\nerror[HYD0002]: module 'psutil._psutil_windows' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/psutil/_pswindows.py:35:1\n    |\n 35 | from ._psutil_windows import REALTIME_PRIORITY_CLASS\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-7_zidsbe/app.py' due to 6 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 94,
+      "name": "pyasn1-modules",
+      "kind": "pure",
+      "version": "0.4.2",
+      "app": "tests/packages/pyasn1_modules/app.py",
+      "status": "cpython_fail",
+      "detail": "AttributeError: module 'pyasn1_modules.rfc5280' has no attribute 'id_sha256'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 73.0,
+          "stdout_sha256": "066cf500c488f42447004016a491e5e190c9a71a72d5f57a1592b6900795364a",
+          "stdout_bytes": 46,
+          "stdout": "name Name\nversion Version\ncommon_name 2.5.4.3\n",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-18il81p_/app.py\", line 10, in <module>\n    algorithm[\"algorithm\"] = rfc5280.id_sha256\n                             ^^^^^^^^^^^^^^^^^\nAttributeError: module 'pyasn1_modules.rfc5280' has no attribute 'id_sha256'\n"
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 628.8,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0102]: type mismatch: bool result used where bytes is expected\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyasn1/codec/ber/encoder.py:471:41\n     |\n 471 |             return b'\\x03%dE%s%d' % (m, e == 0 and b'+' or b'', e), False, True\n     |                                         ^\n     |\n     = help: check the operand types or add an explicit conversion\n\nerror[HYD0102]: type mismatch: bool result used where bytes is expected\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyasn1/codec/ber/encoder.py:517:20\n     |\n 517 |                 if e == 0 and eo and eo[0] & 0x80:\n     |                    ^\n     |\n     = help: check the operand types or add an explicit conversion\n\nerror[HYD0102]: type mismatch: int result used where bytes is expected\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyasn1/codec/ber/encoder.py:517:38\n     |\n 517 |                 if e == 0 and eo and eo[0] & 0x80:\n     |                                      ^^\n     |\n     = help: check the operand types or add an explicit conversion\n\nerror[HYD0102]: type mismatch: bool result used where bytes is expected\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyasn1/codec/ber/encoder.py:520:20\n     |\n 520 |                 if e == -1 and eo and not (eo[0] & 0x80):\n     |                    ^\n     |\n     = help: check the operand types or add an explicit conversion\n\nerror[HYD0102]: type mismatch: bool result used where bytes is expected\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/pyasn1/codec/ber/encoder.py:520:39\n     |\n 520 |                 if e == -1 and eo and not (eo[0] & 0x80):\n     |                                       ^\n     |\n     = help: check the operand types or add an explicit conversion\nerror: could not compile '/tmp/hydro-apps-18il81p_/app.py' due to 5 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 95,
+      "name": "zipp",
+      "kind": "pure",
+      "version": "4.1.2",
+      "app": "tests/packages/zipp/app.py",
+      "status": "runtime_error",
+      "detail": "jit: ValueError: Can't close the ZIP file while there is an open writing handle on it. Close the writing handle before closing the zip.",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 33.1,
+          "stdout_sha256": "56b01feb492f0360a4195bbe8dcea77243fa49d5f9099528b6767f6def07a286",
+          "stdout_bytes": 93,
+          "stdout": "names ['dir', 'root.txt']\nread alpha\nglob ['b.py']\nexists True False\nsuffix .py\nis_file True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 2436.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-ufcw6viv/app.py\", line 2051, in zipfile.ZipFile.writestr\nValueError: Can't write to ZIP archive while an open writing handle exists.\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/tmp/hydro-apps-ufcw6viv/app.py\", line 2112, in zipfile.ZipFile.close\nValueError: Can't close the ZIP file while there is an open writing handle on it. Close the writing handle before closing the zip.\n"
         },
         "aot": null
       },
@@ -545,7 +3017,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 592.4,
+          "duration_ms": 541.6,
           "stdout_sha256": "61a3c55ba3ae6d49810d20016cec196604608de9c72fc7b05131298530953167",
           "stdout_bytes": 67,
           "stdout": "content hello from mock\nusage 5\nmodels ['gpt-test']\nversion OpenAI\n",
@@ -554,11 +3026,139 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 9474.8,
+          "duration_ms": 8855.9,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/__init__.py:5:8\n   |\n 5 | import _interpreters\n   |        ^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/__init__.py:8:1\n   |\n 8 | from _interpreters import (\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/_queues.py:7:8\n   |\n 7 | import _interpqueues as _queues\n   |        ^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/stdlib/py/concurrent/interpreters/_queues.py:11:1\n    |\n 11 | from _interpqueues import (\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-qtzw_20t/app.py' due to 4 previous error(s)\n"
+          "stderr_tail": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:5:8\n   |\n 5 | import _interpreters\n   |        ^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:8:1\n   |\n 8 | from _interpreters import (\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:7:8\n   |\n 7 | import _interpqueues as _queues\n   |        ^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:11:1\n    |\n 11 | from _interpqueues import (\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-ovm5mbv9/app.py' due to 4 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 97,
+      "name": "watchfiles",
+      "kind": "native",
+      "version": "1.3.0",
+      "app": "tests/packages/watchfiles/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0002]: module '_interpreters' not found: not supported on the import search path",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 294.6,
+          "stdout_sha256": "b9bbbd8ee4d44878b9e72c001b32fadd8553323d5d2c93609cef6d267f5442fd",
+          "stdout_bytes": 64,
+          "stdout": "watched False\nchanges []\nkinds ['added', 'modified', 'deleted']\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 180.8,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:5:8\n   |\n 5 | import _interpreters\n   |        ^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpreters' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/__init__.py:8:1\n   |\n 8 | from _interpreters import (\n   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n  --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:7:8\n   |\n 7 | import _interpqueues as _queues\n   |        ^^^^^^^^^^^^^^^^^^^^^^^^\n   |\n   = help: expected a module file on the import search path\n\nerror[HYD0002]: module '_interpqueues' not found: not supported on the import search path\n   --> /home/lh/Documents/GitHub/private/haasele/hydro/stdlib/py/concurrent/interpreters/_queues.py:11:1\n    |\n 11 | from _interpqueues import (\n    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    |\n    = help: expected a module file on the import search path\nerror: could not compile '/tmp/hydro-apps-88hq934b/app.py' due to 4 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 98,
+      "name": "grpcio-status",
+      "kind": "pure",
+      "version": "1.86.0",
+      "app": "tests/packages/grpcio_status/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0201]: module 'google.protobuf.pyext' does not export a function named '_message'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 88.6,
+          "stdout_sha256": "4430ddf69b0d391c7df3eaa845fcb288c60cae247e44826fb83f12fc3c2d78bb",
+          "stdout_bytes": 58,
+          "stdout": "code True\ndetails bad input\nfrom_call True\nversion 1.86.0\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1655.8,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0201]: module 'google.protobuf.pyext' does not export a function named '_message'\n   --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/google/protobuf/descriptor.py:28:39\n    |\n 28 |     from google.protobuf.pyext import _message\n    |                                       ^^^^^^^^\nerror: could not compile '/tmp/hydro-apps-21kct386/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 99,
+      "name": "importlib-metadata",
+      "kind": "pure",
+      "version": "10.2.0",
+      "app": "tests/packages/importlib_metadata/app.py",
+      "status": "compile_error",
+      "detail": "jit: error[HYD0103]: pathlib.Path() takes 0 to 1 argument(s) (2 given)",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 171.7,
+          "stdout_sha256": "ca517ceffff279f08b2069099c847fbd017d1f579ecc9f11ca10ae61616ddd83",
+          "stdout_bytes": 117,
+          "stdout": "name six\nversion 1.17.0\nfiles True\nversion_api 26.4\ndistributions True\npackages True\nentry_points True\nrequires True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 1361.4,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "error[HYD0103]: pathlib.Path() takes 0 to 1 argument(s) (2 given)\n    --> /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/importlib_metadata/__init__.py:924:16\n     |\n 924 |         return pathlib.Path(self.root, child)\n     |                ^\nerror: could not compile '/tmp/hydro-apps-v6ixchqo/app.py' due to 1 previous error(s)\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 100,
+      "name": "grpcio",
+      "kind": "native",
+      "version": "1.86.0",
+      "app": "tests/packages/grpcio/app.py",
+      "status": "runtime_error",
+      "detail": "jit: ImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/grpc/_cython/cygrpc.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyCoro_Type",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 90.7,
+          "stdout_sha256": "3fd949df5d6a61188991e9cf46a41d37e0738a1982edda1b20c7cf84f4d90c6f",
+          "stdout_bytes": 35,
+          "stdout": "reply b'echo:hello'\nversion 1.86.0\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 11731.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-z1jrytz4/app.py\", line 45, in grpc._typing.<module>\nImportError: /home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/grpc/_cython/cygrpc.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyCoro_Type\n"
         },
         "aot": null
       },
