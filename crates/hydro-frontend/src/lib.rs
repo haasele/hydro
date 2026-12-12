@@ -528,23 +528,12 @@ pub(crate) struct LoadedModule {
     /// library and replaces their records with dependency edges; a record that
     /// survives binds a runtime import stub instead.
     deferred: Vec<(String, Option<String>)>,
-<<<<<<< HEAD
-    /// `from <module> import <member>` statements inside module-level control
-    /// flow whose member is not a loadable submodule. The branch may never run
-    /// on this host (NumPy's `if __NUMPY_SETUP__: ... else:`, protobuf's
-    /// `if api_implementation.Type() != 'python':`), so an unexported member
-    /// stays a runtime import stub instead of a compile error. Kept separate
-    /// from `deferred` because the base module is linked: the deferred-preload
-    /// pass consumes those records to bind the member statically.
-    conditional_from: Vec<(String, Option<String>)>,
-=======
     /// Module-level `from <module> import <member>` bindings inside a
     /// control-flow branch that may not run (`if`/loop/`with`/`try` handler).
     /// The member is bound only if that branch executes, so a member the
     /// linked module does not export stays a runtime `ImportError` instead of
     /// a compile-time rejection.
     conditional_members: Vec<(String, String)>,
->>>>>>> origin/main
     /// Module-level `from X import *` targets of this unit (see
     /// [`ImportScan::star_imports`]).
     star_imports: Vec<String>,
@@ -571,16 +560,9 @@ struct ImportScan {
     /// They are never loaded; the lowerer binds the names to a runtime error
     /// stub (`dynamic import ... is not supported`).
     deferred: Vec<(String, Option<String>)>,
-<<<<<<< HEAD
-    /// `from <module> import <member>` statements in module-level control flow
-    /// whose member is not a loadable submodule: the branch may not run, so an
-    /// unexported member binds a runtime stub instead of failing compilation.
-    conditional_from: Vec<(String, Option<String>)>,
-=======
     /// Module-level `from <module> import <member>` bindings inside a branch
     /// that may not execute (see [`LoadedModule::conditional_members`]).
     conditional_members: Vec<(String, String)>,
->>>>>>> origin/main
     /// User modules this unit star-imports at module level (`from X import *`).
     /// Their literal `__all__` feeds the unit's effective `__all__`, mirroring
     /// the runtime `extend_all(module)` pattern NumPy uses to re-export whole
@@ -614,23 +596,11 @@ impl ImportScan {
         }
     }
 
-<<<<<<< HEAD
-    /// Records a `from <module> import <member>` of module-level control flow
-    /// that must stay a runtime stub when the member is not an exported name.
-    fn record_conditional_from(&mut self, module: &str, member: Option<&str>) {
-        let edge = (module.to_string(), member.map(str::to_string));
-        if !self.conditional_from.contains(&edge) {
-            self.conditional_from.push(edge);
-=======
     /// Records a module-level member binding inside a branch that may not run.
     fn record_conditional_member(&mut self, module: &str, member: &str) {
-        if std::env::var_os("HYDRO_DEBUG_DEFER").is_some() {
-            eprintln!("DBG conditional member {module}.{member}");
-        }
         let edge = (module.to_string(), member.to_string());
         if !self.conditional_members.contains(&edge) {
             self.conditional_members.push(edge);
->>>>>>> origin/main
         }
     }
 
@@ -770,11 +740,7 @@ impl ModuleLoader {
             deferred_deps: scan.deferred_deps,
             late: scan.late,
             deferred: scan.deferred,
-<<<<<<< HEAD
-            conditional_from: scan.conditional_from,
-=======
             conditional_members: scan.conditional_members,
->>>>>>> origin/main
             star_imports: scan.star_imports,
             extensions: scan.extensions,
         });
@@ -878,11 +844,7 @@ impl ModuleLoader {
             deferred_deps: scan.deferred_deps,
             late: scan.late,
             deferred: scan.deferred,
-<<<<<<< HEAD
-            conditional_from: scan.conditional_from,
-=======
             conditional_members: scan.conditional_members,
->>>>>>> origin/main
             star_imports: scan.star_imports,
             extensions: scan.extensions,
         });
@@ -2521,17 +2483,6 @@ impl ModuleLoader {
                             scan.record_deferred(&module_name, Some(alias.name.as_str()));
                             continue;
                         }
-<<<<<<< HEAD
-                        // Inside module-level control flow the branch may not
-                        // run here, so a member that is not a loadable
-                        // submodule must not reject the program even when the
-                        // base package itself is linked: the runtime imports
-                        // the base (executing it in its own namespace) and then
-                        // reads the attribute only if the branch runs. Record
-                        // the real base module and member (not a synthetic
-                        // `base.member` path, which would make the runtime look
-                        // for an unrelated submodule).
-=======
                         // The branch may not run: a member the linked module
                         // does not export must stay a runtime `ImportError`
                         // instead of rejecting the whole program.
@@ -2548,21 +2499,19 @@ impl ModuleLoader {
                         // synthetic `base.member` module path instead would
                         // make the runtime look for an unrelated submodule
                         // and fail with "`base` is not a package".
->>>>>>> origin/main
                         //
                         // The package's own `from . import name` is the
                         // exception: the lowerer gates that binding on the
                         // dotted submodule record, so keep it to preserve the
                         // late-bound (runtime) behavior for a name this
                         // `__init__.py` may only define conditionally.
-                        if conditional {
+                        if conditional
+                            && (module_name == current || !self.by_name.contains_key(&module_name))
+                        {
                             if module_name == current {
                                 scan.record_deferred(&full, None);
                             } else {
-                                scan.record_conditional_from(
-                                    &module_name,
-                                    Some(alias.name.as_str()),
-                                );
+                                scan.record_deferred(&module_name, Some(alias.name.as_str()));
                             }
                         }
                     }
@@ -5071,18 +5020,7 @@ fn lower_modules(
                 .map(|(module, _)| module.clone())
                 .collect(),
         );
-<<<<<<< HEAD
-        lowerer.set_conditional_from_imports(
-            unit.conditional_from
-                .iter()
-                .filter_map(|(module, member)| {
-                    member.as_ref().map(|member| format!("{module}.{member}"))
-                })
-                .collect(),
-        );
-=======
         lowerer.set_conditional_members(unit.conditional_members.iter().cloned().collect());
->>>>>>> origin/main
         // Modules whose body the loader ordered after this unit (a reversed
         // package/submodule cycle): their module-level import bindings move to
         // extra initializer segments.
