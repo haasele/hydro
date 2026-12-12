@@ -37,6 +37,15 @@ fn platform_call(function: &str, args: &[i64]) -> i64 {
             }
         }
         "python_version" => value::str_from_bytes(PYTHON_VERSION_STRING.as_bytes()),
+        // `tuple(platform.python_version().split('.'))`: the marker evaluator
+        // compares `python_version` against `"3.8"` and friends.
+        "python_version_tuple" => {
+            let parts: Vec<i64> = PYTHON_VERSION_STRING
+                .split('.')
+                .map(|part| value::str_alloc(part.to_string()))
+                .collect();
+            value::tuple_new(parts)
+        }
         "python_implementation" => value::str_from_bytes(b"Hydro"),
         "python_build" => {
             let (buildno, builddate) = platform_python_build();

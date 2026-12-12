@@ -1830,6 +1830,129 @@ fn typed_dict_factory() -> i64 {
     })
 }
 
+/// Whether `class` is the native `typing.NamedTuple` placeholder.
+///
+/// The class syntax (`class Point(NamedTuple):`) uses the placeholder as its
+/// base, while the functional syntax (`NamedTuple("Url", [...])`) calls the
+/// same value. [`crate::core::builtins::instantiate`] routes that call to
+/// [`named_tuple_construct`]; the identity check keeps an unrelated user class
+/// that happens to be named `NamedTuple` out of the rewrite.
+pub(crate) fn is_namedtuple_placeholder_class(class: i64) -> bool {
+    value::class_display_name(class) == Some("NamedTuple")
+        && placeholder_class("NamedTuple") == class
+}
+
+/// Functional `typing.NamedTuple(typename, fields, /, **kwargs)`.
+///
+/// CPython builds the result with `collections.namedtuple` and adds the
+/// annotation mapping and `typing` provenance. `fields` is an iterable of
+/// `(name, type)` pairs (a bare name is accepted with an `Any` annotation) and
+/// `kwargs` is the deprecated `name=type` alternative.
+pub(crate) fn named_tuple_construct(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    let Some(typename) = args.first().copied() else {
+        return type_error("NamedTuple() missing required argument 'typename' (pos 1)");
+    };
+    let Some(_typename_text) = value::as_str(typename) else {
+        return type_error(&format!(
+            "NamedTuple() argument 1 must be str, not {}",
+            value::type_name(typename)
+        ));
+    };
+    let fields = args.get(1).copied().unwrap_or(NONE);
+    let any = constant("Any");
+    let mut names: Vec<i64> = Vec::new();
+    let mut annotations: Vec<(i64, i64)> = Vec::new();
+    if fields != NONE {
+        let items: Vec<i64> = if let Some(items) = value::as_list(fields) {
+            items.to_vec()
+        } else if let Some(items) = value::as_tuple(fields) {
+            items.to_vec()
+        } else {
+            return type_error(&format!(
+                "NamedTuple() argument 2 must be an iterable, not {}",
+                value::type_name(fields)
+            ));
+        };
+        for item in items {
+            if value::as_str(item).is_some() {
+                // A bare name carries no annotation; CPython's functional
+                // syntax normally uses pairs, but the tolerant form is
+                // harmless and keeps `NamedTuple('T', ['a', 'b'])` working.
+                names.push(item);
+                annotations.push((item, any));
+                continue;
+            }
+            let pair: Option<(i64, i64)> = if let Some(pair) = value::as_list(item) {
+                (pair.len() == 2).then(|| (pair[0], pair[1]))
+            } else if let Some(pair) = value::as_tuple(item) {
+                (pair.len() == 2).then(|| (pair[0], pair[1]))
+            } else {
+                None
+            };
+            let Some((field, annotation)) = pair else {
+                return type_error(&format!(
+                    "NamedTuple() field must be a (name, type) pair, not {}",
+                    value::type_name(item)
+                ));
+            };
+            if value::as_str(field).is_none() {
+                return type_error(&format!(
+                    "NamedTuple() field name must be str, not {}",
+                    value::type_name(field)
+                ));
+            }
+            names.push(field);
+            annotations.push((field, annotation));
+        }
+    } else if !keywords.is_empty() {
+        for (field, annotation) in keywords {
+            let field = value::str_alloc(field.clone());
+            names.push(field);
+            annotations.push((field, *annotation));
+        }
+    }
+    // The name and annotation values are owned by the caller's argument list
+    // or freshly allocated above; root them and the class while the namedtuple
+    // machinery allocates.
+    let mark = heap::root_values(&names);
+    let annotation_values: Vec<i64> = annotations
+        .iter()
+        .flat_map(|(field, annotation)| [*field, *annotation])
+        .collect();
+    let annotation_roots = heap::root_values(&annotation_values);
+    let names_list = value::list_new(names);
+    if exc::pending() {
+        heap::release_roots(annotation_roots);
+        heap::release_roots(mark);
+        return NONE;
+    }
+    let list_roots = heap::root_values(&[names_list]);
+    let class = crate::modules::collections::call("namedtuple", &[typename, names_list]);
+    if exc::pending() {
+        heap::release_roots(list_roots);
+        heap::release_roots(annotation_roots);
+        heap::release_roots(mark);
+        return class;
+    }
+    let class_roots = heap::root_values(&[class]);
+    let annotations = value::dict_new(annotations);
+    let module = crate::exc::frame_module_at(0)
+        .map(value::str_alloc)
+        .unwrap_or_else(|| value::str_alloc("typing".to_string()));
+    let factory = constant("NamedTuple");
+    let orig_bases = value::tuple_new(vec![factory]);
+    let extra_roots = heap::root_values(&[annotations, module, factory, orig_bases]);
+    value::class_set_attr(class, "__annotations__".to_string(), annotations);
+    value::class_set_attr(class, "__module__".to_string(), module);
+    value::class_set_attr(class, "__orig_bases__".to_string(), orig_bases);
+    heap::release_roots(extra_roots);
+    heap::release_roots(class_roots);
+    heap::release_roots(list_roots);
+    heap::release_roots(annotation_roots);
+    heap::release_roots(mark);
+    class
+}
+
 /// `TypedDict.__mro_entries__(bases)`: always expands to the internal
 /// `_TypedDict` class, existing or new.
 extern "C" fn typed_dict_mro_entries_entry(_argv: *const i64) -> i64 {

@@ -899,7 +899,7 @@ fn super_getattr(proxy: i64, attr: &str) -> Option<i64> {
         _ => {}
     }
     let owner = super_owner(state.object, state.class)?;
-    let entry = value::class_lookup_after(owner, state.class, attr);
+    let entry = value::class_lookup_after_owner(owner, state.class, attr);
     if entry.is_none() {
         if let Some(callable) = super_native_method(state, attr) {
             return Some(callable);
@@ -917,7 +917,23 @@ fn super_getattr(proxy: i64, attr: &str) -> Option<i64> {
             value::class_display_name(owner).unwrap_or("<non-class>"),
         );
     }
-    let entry = entry?;
+    let (entry_owner, entry) = entry?;
+    // `type.__init__(name, bases, ns)` is the no-op tail of a metaclass
+    // `__init__` chain. Hydro's native `type` class carries no entry, so the
+    // MRO search reaches `object.__init__`; reading it through `super()` must
+    // produce the `type` slot, whose three class arguments it ignores, not the
+    // object initializer that rejects them. `Super(...).__init__` is called
+    // separately from `Super(...).__init__(...)`, so return the bound native
+    // `type.__init__` value (see `type_class_method`).
+    if attr == "__init__"
+        && value::as_class(state.object).is_some()
+        && value::is_object_class(entry_owner)
+    {
+        return Some(value::bound_method_new(
+            value::builtin_function_new(hydro_ir::Builtin::Type),
+            "__init__".to_string(),
+        ));
+    }
     match entry {
         value::ClassEntry::Method(MethodKind::Property, function) => {
             let args = [state.object];
@@ -2267,6 +2283,9 @@ fn native_instance_params(obj: i64, method: &str) -> Option<(&'static [&'static 
         ("select", "_poll_unregister") => Some((&["fd"], 1)),
         ("select", "_poll_modify") => Some((&["fd", "eventmask"], 2)),
         ("select", "_poll_poll") => Some((&["timeout"], 0)),
+        // `Traversable.read_text(encoding=None, errors=None)`: certifi reads
+        // `files('certifi').joinpath('cacert.pem').read_text(encoding='ascii')`.
+        ("importlib.resources", "_traversable_read_text") => Some((&["encoding", "errors"], 0)),
         _ => None,
     }
 }
@@ -3500,8 +3519,8 @@ fn path_method_kw(obj: i64, method: &str, args: &mut Vec<i64>, keywords: &Keywor
         "mkdir" => (&["parents", "exist_ok"], 0),
         "touch" => (&["mode", "exist_ok"], 0),
         "open" => (&["mode", "buffering", "encoding", "errors", "newline"], 0),
-        "write_text" => (&["text", "encoding"], 1),
-        "read_text" => (&["encoding"], 0),
+        "write_text" => (&["text", "encoding", "errors"], 1),
+        "read_text" => (&["encoding", "errors"], 0),
         "write_bytes" => (&["data"], 1),
         "glob" => (&["pattern"], 1),
         "resolve" => (&["strict"], 0),
@@ -8285,6 +8304,11 @@ fn is_builtin_dict_type(obj: i64) -> bool {
 /// `issubclass`/`isinstance`, hashing and the MRO.
 fn type_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     match method {
+        // `type.__init__(cls, name, bases, ns)` is CPython's no-op metaclass
+        // tail: it accepts the three class-creation arguments and ignores
+        // them. A metaclass written in Python reaches it through
+        // `super(Meta, cls).__init__(name, bases, attrs)`.
+        "__init__" => NONE,
         "__new__" => {
             // `type.__new__` is a static method: its first argument is the
             // metatype, followed by exactly `name`, `bases` and `namespace`.
@@ -15866,29 +15890,39 @@ fn path_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
         }
         "read_text" => {
-            if let Some(err) = check_arity("Path", method, args.len(), 0, 1) {
+            if let Some(err) = check_arity("Path", method, args.len(), 0, 2) {
                 return err;
             }
-            if let Err(err) = path_encoding(method, args.first().copied()) {
-                return err;
-            }
-            match std::fs::read_to_string(fs_path(&path)) {
+            let (encoding, errors) = match path_text_codec(method, args, 0, 1) {
+                Ok(codec) => codec,
+                Err(err) => return err,
+            };
+            let data = match std::fs::read(fs_path(&path)) {
+                Ok(data) => data,
+                Err(error) => return path_os_error(&path, &error),
+            };
+            match modules::codecs::decode_with(&data, &encoding, errors.as_deref()) {
                 Ok(text) => value::str_alloc(text),
-                Err(error) => path_os_error(&path, &error),
+                Err(err) => err,
             }
         }
         "write_text" => {
-            if let Some(err) = check_arity("Path", method, args.len(), 1, 2) {
+            if let Some(err) = check_arity("Path", method, args.len(), 1, 3) {
                 return err;
             }
             let text = match str_arg("write_text", 1, args[0]) {
                 Ok(text) => text,
                 Err(err) => return err,
             };
-            if let Err(err) = path_encoding(method, args.get(1).copied()) {
-                return err;
-            }
-            match std::fs::write(fs_path(&path), text.as_bytes()) {
+            let (encoding, errors) = match path_text_codec(method, args, 1, 2) {
+                Ok(codec) => codec,
+                Err(err) => return err,
+            };
+            let data = match modules::codecs::encode_with(&text, &encoding, errors.as_deref()) {
+                Ok(data) => data,
+                Err(err) => return err,
+            };
+            match std::fs::write(fs_path(&path), &data) {
                 // `write_text` reports the number of characters written.
                 Ok(()) => path_count(text.chars().count()),
                 Err(error) => path_os_error(&path, &error),
@@ -16038,29 +16072,40 @@ fn path_os_error(path: &str, error: &std::io::Error) -> i64 {
     exc::raise_with_message(crate::exc::OS_ERROR, &format!("{error}: '{path}'"))
 }
 
-/// Validates the optional `encoding` argument of the text helpers. Only UTF-8
-/// is implemented; `None` selects it.
-fn path_encoding(method: &str, arg: Option<i64>) -> Result<(), i64> {
-    let Some(argument) = arg else {
-        return Ok(());
+/// Resolves the optional `encoding` and `errors` arguments of the path text
+/// helpers. `None` (or an omitted slot) selects the locale default `utf-8` and
+/// the codec's strict handler, exactly like `open`/`Path.read_text`.
+fn path_text_codec(
+    method: &str,
+    args: &[i64],
+    encoding_index: usize,
+    errors_index: usize,
+) -> Result<(String, Option<String>), i64> {
+    let encoding = match args.get(encoding_index).copied() {
+        None | Some(NONE) => "utf-8".to_string(),
+        Some(argument) => match value::as_str(argument) {
+            Some(text) => text.to_string(),
+            None => {
+                return Err(type_error(format!(
+                    "{method}() argument 'encoding' must be str or None, not {}",
+                    value::type_name(argument)
+                )))
+            }
+        },
     };
-    if argument == NONE {
-        return Ok(());
-    }
-    let Some(text) = value::as_str(argument) else {
-        return Err(type_error(format!(
-            "{method}() argument 'encoding' must be str or None, not {}",
-            value::type_name(argument)
-        )));
+    let errors = match args.get(errors_index).copied() {
+        None | Some(NONE) => None,
+        Some(argument) => match value::as_str(argument) {
+            Some(text) => Some(text.to_string()),
+            None => {
+                return Err(type_error(format!(
+                    "{method}() argument 'errors' must be str or None, not {}",
+                    value::type_name(argument)
+                )))
+            }
+        },
     };
-    let normalized = text.to_ascii_lowercase();
-    if normalized != "utf-8" && normalized != "utf8" {
-        return Err(exc::raise_with_message(
-            VALUE_ERROR,
-            &format!("unsupported encoding: '{text}'"),
-        ));
-    }
-    Ok(())
+    Ok((encoding, errors))
 }
 
 /// Decodes an optional boolean argument (`mkdir`'s `parents`/`exist_ok`).

@@ -924,6 +924,7 @@ module platform
   fn node min=0 max=0 ret=Str params=[] dynamic_keywords=false
   fn platform min=0 max=2 ret=Str params=["aliased", "terse"] dynamic_keywords=false
   fn python_version min=0 max=0 ret=Str params=[] dynamic_keywords=false
+  fn python_version_tuple min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
   fn python_implementation min=0 max=0 ret=Str params=[] dynamic_keywords=false
   fn python_build min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
   fn python_compiler min=0 max=0 ret=Str params=[] dynamic_keywords=false

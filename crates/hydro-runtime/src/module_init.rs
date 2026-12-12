@@ -100,6 +100,25 @@ pub(crate) fn initialize(name: &str) -> i64 {
     1
 }
 
+/// Whether `name` has a registered module body that has not run yet.
+///
+/// The loader orders a package body after the submodules it imports, so while
+/// a submodule initializes its ancestor package is still scheduled. A runtime
+/// import reached from inside that submodule must treat the ancestor as the
+/// partially initialized package CPython would have in `sys.modules`, not run
+/// its body out of order.
+pub(crate) fn is_scheduled(name: &str) -> bool {
+    let registry = registry();
+    registry.entries.contains_key(name)
+        && !registry.initialized.contains(name)
+        && !registry.running.contains(name)
+}
+
+/// Whether any module body is executing right now.
+pub(crate) fn is_initializing() -> bool {
+    !registry().running.is_empty()
+}
+
 /// Clears every registration and initialisation mark.
 ///
 /// `hydro_runtime_init` calls this before `hydro_main` re-registers the

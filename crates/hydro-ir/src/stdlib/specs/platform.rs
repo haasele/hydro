@@ -16,6 +16,7 @@ pub static PLATFORM: ModuleSpec = ModuleSpec {
         f("node", 0, 0, Type::Str),
         kw("platform", 0, 2, Type::Str, &["aliased", "terse"]),
         f("python_version", 0, 0, Type::Str),
+        f("python_version_tuple", 0, 0, Type::Tuple),
         f("python_implementation", 0, 0, Type::Str),
         // `python_build()` -> `(buildno, builddate)` and
         // `python_compiler()` -> the compiler identification.

@@ -356,22 +356,33 @@ fn ensure_parent(name: &str) {
     if parent.is_empty() {
         return;
     }
+    // A package the loader scheduled after its submodules has not run yet.
+    // The submodule's body is executing while the package is still pending,
+    // exactly the partially initialized parent CPython already has in
+    // `sys.modules`; materialise that namespace instead of running the body
+    // out of order (which would re-enter the still-running submodule).
+    let mut scheduled = false;
     if crate::modules::registry_lookup(parent).is_none() {
-        let parent_value = value::str_alloc(parent.to_string());
-        let roots = crate::heap::root_values(&[parent_value]);
-        let imported = import_module(parent_value, NONE);
-        crate::heap::release_roots(roots);
-        if exc::pending() {
-            return;
-        }
-        if imported == NONE {
-            return;
+        if crate::module_init::is_initializing() && crate::module_init::is_scheduled(parent) {
+            crate::modules::module_value_by_name(parent);
+            scheduled = true;
+        } else {
+            let parent_value = value::str_alloc(parent.to_string());
+            let roots = crate::heap::root_values(&[parent_value]);
+            let imported = import_module(parent_value, NONE);
+            crate::heap::release_roots(roots);
+            if exc::pending() {
+                return;
+            }
+            if imported == NONE {
+                return;
+            }
         }
     }
     let Some(module) = crate::modules::registry_lookup(parent) else {
         return;
     };
-    if module == NONE || !importlib_util::module_is_package(module) {
+    if module == NONE || (!scheduled && !importlib_util::module_is_package(module)) {
         importlib_util::raise_module_not_found(
             &format!("No module named '{name}'; '{parent}' is not a package"),
             name,
