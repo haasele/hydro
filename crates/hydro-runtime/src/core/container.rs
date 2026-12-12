@@ -132,7 +132,10 @@ pub(crate) fn set_from(iterable: i64) -> i64 {
 /// `index` must describe only elements this builder appended to `set`, so the
 /// recorded positions match the set's first-occurrence order.
 fn set_insert_indexed(set: i64, index: &mut HashMap<u64, Vec<u32>>, item: i64) -> bool {
-    let hash = key_hash(item);
+    // Bucket by the value `hash()` exposes, not the internal `key_hash`: a user
+    // `__hash__` can return `hash(other)` and must collide with `other`
+    // (`test_numeric_tower.test_hash_normalization`).
+    let hash = set_element_hash(item);
     if exc::pending() {
         return false;
     }
