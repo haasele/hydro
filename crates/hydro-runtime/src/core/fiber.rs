@@ -41,7 +41,7 @@
 
 use std::alloc::{self, Layout};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::exc::{
@@ -316,12 +316,89 @@ pub(crate) enum WaitRequest {
     Join(Vec<i64>),
 }
 
-/// Private fiber stack. Freed when the fiber object is collected; a running
-/// fiber is always reachable from its caller's registered stack, so it is
-/// never freed underneath itself.
+/// Which conservative root range of a fiber one registry entry covers.
+///
+/// The three ranges are not live at the same time:
+///
+/// * while the fiber is **suspended** (started, unfinished, not running), its
+///   private stack and its own saved `ctx` hold live values; `caller_ctx`
+///   holds the resumer's registers from the switch *into* the fiber, which the
+///   resumer has since restored into its own registers, so those words are
+///   stale;
+/// * while the fiber is **running**, the resumer is the one suspended: its
+///   registers live in `caller_ctx`, the fiber's stack is the thread's current
+///   stack (covered by the thread's own stack scan) and `ctx` is stale.
+///
+/// Scanning a stale range would retain whatever tagged value the previous
+/// switch left behind — typically the fiber's own handle, which would make
+/// every abandoned generator immortal. The collector therefore asks
+/// [`range_is_live`] before scanning an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FiberRootKind {
+    /// The private 1 MiB fiber stack.
+    Stack,
+    /// The fiber's own callee-saved registers (`ctx`).
+    Registers,
+    /// The resumer's callee-saved registers (`caller_ctx`).
+    CallerRegisters,
+}
+
+/// Whether the root range `kind` of `fiber` currently holds live values.
+///
+/// # Safety
+///
+/// `fiber` must point at a live fiber whose owning thread is parked (or at a
+/// fiber owned by the calling thread), so its state flags cannot change while
+/// they are read.
+pub(crate) unsafe fn range_is_live(fiber: *const FiberState, kind: FiberRootKind) -> bool {
+    // SAFETY: caller contract.
+    unsafe {
+        match kind {
+            FiberRootKind::Stack | FiberRootKind::Registers => {
+                (*fiber).started && !(*fiber).done && !(*fiber).running
+            }
+            FiberRootKind::CallerRegisters => (*fiber).running,
+        }
+    }
+}
+
+/// Private fiber stack. Freed as soon as the body finishes (or the object is
+/// collected when the body never ran to completion).
 struct AlignedStack {
     ptr: *mut u8,
     len: usize,
+}
+
+/// Bytes currently held by live fiber stacks, process-wide.
+///
+/// Fiber stacks are 1 MiB each and are not heap objects, so the collector's
+/// object-count threshold alone would let thousands of abandoned generators
+/// pin gigabytes before a collection. The allocation policy adds this counter
+/// to its trigger (see `HeapState::collection_due`).
+static LIVE_STACK_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Number of live fiber stacks, process-wide.
+static LIVE_STACKS: AtomicU64 = AtomicU64::new(0);
+/// Unraisable reports emitted by finalizers ("Exception ignored in: ...").
+static UNRAISABLE_REPORTS: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes held by all live fiber stacks.
+pub(crate) fn live_stack_bytes() -> u64 {
+    LIVE_STACK_BYTES.load(Ordering::Relaxed)
+}
+
+/// Number of fiber stacks currently allocated.
+pub(crate) fn live_stack_count() -> u64 {
+    LIVE_STACKS.load(Ordering::Relaxed)
+}
+
+/// Records one report written through `sys.unraisablehook`.
+pub(crate) fn note_unraisable_report() {
+    UNRAISABLE_REPORTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Number of unraisable reports emitted so far.
+pub(crate) fn unraisable_reports() -> u64 {
+    UNRAISABLE_REPORTS.load(Ordering::Relaxed)
 }
 
 impl AlignedStack {
@@ -332,6 +409,8 @@ impl AlignedStack {
         if ptr.is_null() {
             return None;
         }
+        LIVE_STACK_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+        LIVE_STACKS.fetch_add(1, Ordering::Relaxed);
         Some(AlignedStack { ptr, len: size })
     }
 
@@ -342,18 +421,38 @@ impl AlignedStack {
     fn high(&self) -> usize {
         self.ptr as usize + self.len
     }
+
+    /// Whether the stack storage has been released already.
+    fn is_released(&self) -> bool {
+        self.ptr.is_null() || self.len == 0
+    }
+
+    /// Returns the stack storage to the allocator now.
+    ///
+    /// A finished or closed generator has no use for its private stack, and
+    /// waiting for the collector to reclaim the (much smaller) fiber cell
+    /// would hold 1 MiB per abandoned generator until the *next* collection.
+    /// Idempotent; [`Drop`] releases whatever is left.
+    fn release(&mut self) {
+        if self.ptr.is_null() || self.len == 0 {
+            return;
+        }
+        let Ok(layout) = Layout::from_size_align(self.len, 16) else {
+            return;
+        };
+        // SAFETY: the pointer/layout pair is exactly what `new` allocated;
+        // `release` runs at most once per allocation.
+        unsafe { alloc::dealloc(self.ptr, layout) };
+        LIVE_STACK_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
+        LIVE_STACKS.fetch_sub(1, Ordering::Relaxed);
+        self.ptr = std::ptr::null_mut();
+        self.len = 0;
+    }
 }
 
 impl Drop for AlignedStack {
     fn drop(&mut self) {
-        if !self.ptr.is_null() && self.len > 0 {
-            let Ok(layout) = Layout::from_size_align(self.len, 16) else {
-                return;
-            };
-            // SAFETY: the pointer/layout pair is exactly what `new` allocated
-            // and `Drop` runs once.
-            unsafe { alloc::dealloc(self.ptr, layout) };
-        }
+        self.release();
     }
 }
 
@@ -374,6 +473,15 @@ pub(crate) struct FiberState {
     pub(crate) args: Vec<i64>,
     pub(crate) done: bool,
     pub(crate) running: bool,
+    /// Set while the fiber executes on its own stack (between the switch into
+    /// it and the switch back).
+    ///
+    /// The concurrent marker uses it to decide whether `saved_roots` may be
+    /// read from this object: while active, that set is the thread's live
+    /// root set and the running body pushes and pops frames in it, so only
+    /// the owning thread's published snapshot may read it. A suspended fiber
+    /// (active == false) has a stable set that `trace` can mark directly.
+    active: AtomicBool,
     /// Value passed to `hydro_yield` at the last suspension.
     pub(crate) yielded: i64,
     /// Active `yield from` delegate (`gi_yieldfrom`), or `NONE` when the
@@ -474,14 +582,21 @@ pub(crate) struct FiberState {
     pub(crate) handled: Vec<i64>,
     /// Outstanding suspension request, if any.
     pub(crate) request: Option<WaitRequest>,
-    /// Lifetime conservative root range: the private stack.
-    stack_root_lo: usize,
-    stack_root_hi: usize,
-    /// Lifetime conservative root ranges: the two register contexts.
-    ctx_root_lo: usize,
-    ctx_root_hi: usize,
-    caller_ctx_root_lo: usize,
-    caller_ctx_root_hi: usize,
+    /// Stack pointer of the suspended fiber, captured at its last yield.
+    ///
+    /// Fiber stacks grow down, so `live_sp..stack_high` is the part the
+    /// suspended body actually uses; the bytes below it are returned frames
+    /// whose stale tagged values must not retain objects (and scanning a whole
+    /// 1 MiB stack per suspended generator dominated debug-mode collections).
+    live_sp: usize,
+    /// GC token of the thread that last drove this fiber (or created it).
+    ///
+    /// Generator finalization resumes the fiber to run its `finally` blocks,
+    /// and a stackful fiber may only be resumed by the thread that owns its
+    /// saved root set. The finalizer queue therefore hands a generator only to
+    /// this thread (see `run_pending_finalizers`); a fiber whose owner has
+    /// exited is abandoned instead of being resumed from a foreign thread.
+    drive_token: AtomicU64,
     /// Monotonic completion order, used to report the first failing gather
     /// task.
     pub(crate) finish_seq: u64,
@@ -545,7 +660,7 @@ impl FiberState {
         let (ctx, caller_ctx) = make_arch_contexts(&stack)?;
         let stack_lo = stack.low();
         let stack_hi = stack.high();
-        let mut state = Box::new(FiberState {
+        let state = Box::new(FiberState {
             kind,
             name,
             stack,
@@ -555,6 +670,7 @@ impl FiberState {
             args,
             done: false,
             running: false,
+            active: AtomicBool::new(false),
             yielded: NONE,
             yieldfrom: NONE,
             code: NONE,
@@ -582,12 +698,8 @@ impl FiberState {
             ag_closed: false,
             handled: Vec::new(),
             request: None,
-            stack_root_lo: stack_lo,
-            stack_root_hi: stack_hi,
-            ctx_root_lo: 0,
-            ctx_root_hi: 0,
-            caller_ctx_root_lo: 0,
-            caller_ctx_root_hi: 0,
+            live_sp: 0,
+            drive_token: AtomicU64::new(crate::heap::current_gc_token()),
             finish_seq: 0,
             saved_roots: SavedRoots::default(),
             caller_roots_ptr: std::ptr::null_mut(),
@@ -596,20 +708,66 @@ impl FiberState {
             frame_base: 0,
             frame_owner: std::ptr::null_mut(),
         });
-        // The three ranges stay valid until `Drop`; registering them once
-        // keeps the per-resume path free of registry work. The native caller
-        // stack is published per resume instead: between resumes the resumer
-        // runs on that stack, so the collector's normal scan already covers
-        // it and the dead frames below its stack pointer must not be roots.
+        // The three ranges are registered for the object's whole lifetime; the
+        // collector consults the fiber's state before scanning one, so a stale
+        // register frame left behind by an earlier switch can never retain
+        // values. The native caller stack is published per resume instead.
         let [(ctx_lo, ctx_hi), (caller_lo, caller_hi)] = context_root_ranges(&state);
-        state.ctx_root_lo = ctx_lo;
-        state.ctx_root_hi = ctx_hi;
-        state.caller_ctx_root_lo = caller_lo;
-        state.caller_ctx_root_hi = caller_hi;
-        crate::heap::register_suspended_stack(stack_lo, stack_hi);
-        crate::heap::register_suspended_stack(ctx_lo, ctx_hi);
-        crate::heap::register_suspended_stack(caller_lo, caller_hi);
+        let fiber = Box::as_ref(&state) as *const FiberState;
+        crate::heap::register_fiber_range(fiber, FiberRootKind::Stack, stack_lo, stack_hi);
+        crate::heap::register_fiber_range(fiber, FiberRootKind::Registers, ctx_lo, ctx_hi);
+        crate::heap::register_fiber_range(
+            fiber,
+            FiberRootKind::CallerRegisters,
+            caller_lo,
+            caller_hi,
+        );
         Some(state)
+    }
+
+    /// GC token of the thread that last drove (or created) this fiber.
+    pub(crate) fn drive_token(&self) -> u64 {
+        self.drive_token.load(Ordering::Relaxed)
+    }
+
+    /// Records the calling thread as the fiber's driver.
+    pub(crate) fn note_drive_token(&self) {
+        self.drive_token
+            .store(crate::heap::current_gc_token(), Ordering::Relaxed);
+    }
+
+    /// GC token of the thread that last drove `fiber`.
+    ///
+    /// # Safety
+    ///
+    /// `fiber` must point at a live fiber (the token is an atomic read).
+    pub(crate) unsafe fn drive_token_of(fiber: *const FiberState) -> u64 {
+        // SAFETY: caller contract.
+        unsafe { (*fiber).drive_token.load(Ordering::Relaxed) }
+    }
+
+    /// Bottom of the live stack of a suspended fiber (0 before the first
+    /// yield).
+    ///
+    /// # Safety
+    ///
+    /// `fiber` must point at a live fiber whose owning thread is parked (or at
+    /// a fiber owned by the calling thread).
+    pub(crate) unsafe fn live_stack_pointer(fiber: *const FiberState) -> usize {
+        // SAFETY: caller contract.
+        unsafe { (*fiber).live_sp }
+    }
+
+    /// Abandons a generator whose owner thread has exited.
+    ///
+    /// The collector cannot run the body from another thread (the fiber's
+    /// saved context and root set belong to the dead owner), so the `finally`
+    /// blocks are skipped and the object is marked finished to let the sweep
+    /// reclaim it.
+    pub(crate) fn abandon_without_finalizing(&mut self) {
+        self.done = true;
+        self.finish_seq = next_finish_seq();
+        self.release_finished_storage();
     }
 
     /// Detaches every `gi_frame` record exposed for this suspended fiber.
@@ -730,14 +888,22 @@ impl FiberState {
             clear_arch_context(&mut self.ctx);
             clear_arch_context(&mut self.caller_ctx);
         }
+        // The stack storage is dead with the body: release the 1 MiB now
+        // instead of waiting for the collector to reclaim the (much smaller)
+        // fiber cell in a later cycle. The registered range is skipped by the
+        // collector because `done` is set, and `Drop` unregisters it.
+        self.stack.release();
     }
 
     /// Marks the values owned by this object. The fiber stack and the two
     /// register contexts are scanned separately by the collector.
     ///
-    /// The detached root set is marked too: while a fiber is suspended it
-    /// holds the fiber's own roots; while it runs it pins the resumer's
-    /// frames.
+    /// The detached root set is marked only while the fiber is suspended: a
+    /// running fiber's set is the thread's live root set, which the owning
+    /// thread publishes at its safepoints (and which the body mutates, so
+    /// reading it from the concurrent marker would race). The resumer's root
+    /// set needs no marking here either: `running_fiber_roots` appends every
+    /// resumer set of a running chain to the owner's published roots.
     pub(crate) fn trace(&self, mark: fn(i64)) {
         for &arg in &self.args {
             mark(arg);
@@ -765,13 +931,8 @@ impl FiberState {
                 mark(task);
             }
         }
-        roots::mark_precise(self.saved_roots.frames(), self.saved_roots.ranges(), mark);
-        if !self.caller_roots_ptr.is_null() {
-            // SAFETY: non-null means this fiber currently runs on its owning
-            // thread, so the resumer's root set is alive. The collector only
-            // dereferences it while that thread is stopped.
-            let caller = unsafe { &*self.caller_roots_ptr };
-            roots::mark_precise(caller.frames(), caller.ranges(), mark);
+        if !self.active.load(Ordering::Acquire) {
+            roots::mark_precise(self.saved_roots.frames(), self.saved_roots.ranges(), mark);
         }
     }
 }
@@ -791,16 +952,10 @@ impl Drop for FiberState {
         self.frame_base = 0;
         self.frame_owner = std::ptr::null_mut();
         // The lifetime root ranges must be gone before the stack and the
-        // contexts are freed.
-        crate::heap::unregister_suspended_stack(self.stack_root_lo, self.stack_root_hi);
-        crate::heap::unregister_suspended_stack(self.ctx_root_lo, self.ctx_root_hi);
-        crate::heap::unregister_suspended_stack(self.caller_ctx_root_lo, self.caller_ctx_root_hi);
-        self.stack_root_lo = 0;
-        self.stack_root_hi = 0;
-        self.ctx_root_lo = 0;
-        self.ctx_root_hi = 0;
-        self.caller_ctx_root_lo = 0;
-        self.caller_ctx_root_hi = 0;
+        // contexts are freed. Entries are matched by the fiber payload, so a
+        // recycled stack or context address can never unregister a live
+        // fiber's range.
+        crate::heap::unregister_fiber_ranges(self as *mut FiberState);
     }
 }
 
@@ -1120,6 +1275,7 @@ unsafe fn finish_switch(ptr: *mut FiberState) {
             (*ptr).await_depth = AWAIT_DEPTH.with(Cell::get);
         }
         roots::switch_back((*ptr).caller_roots_ptr);
+        (*ptr).active.store(false, Ordering::Release);
         (*ptr).caller_roots_ptr = std::ptr::null_mut();
         // The fiber's activations are dead with its stack; restore the
         // resumer's frame stack before its native context runs again.
@@ -1153,12 +1309,17 @@ unsafe fn suspend_switch(ptr: *mut FiberState) {
     // SAFETY: caller contract; this fiber owns its stack and is running on it.
     unsafe {
         (*ptr).running = false;
+        // Only the bytes above this point belong to the suspended body.
+        (*ptr).live_sp = stack_pointer();
         // Park this fiber's precise roots in the fiber object, where the
         // collector can still find them, and restore the resumer's set.
         if (*ptr).kind != FiberKind::Generator {
             (*ptr).await_depth = AWAIT_DEPTH.with(Cell::get);
         }
         roots::switch_back((*ptr).caller_roots_ptr);
+        // The fiber's own root set is inert again: the concurrent marker may
+        // read it now (it is no longer mutated until the next resume).
+        (*ptr).active.store(false, Ordering::Release);
         (*ptr).caller_roots_ptr = std::ptr::null_mut();
         // The resumer's activations go back to their owner; a suspended fiber
         // never exposes its caller's frames.
@@ -1231,13 +1392,17 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
             crate::core::trace::call_event_for(data);
         }
         // The fiber's stack and register contexts are lifetime roots
-        // registered at creation; the resumer's native frames are published
-        // around each outermost switch (below).
+        // registered at creation; the collector scans the one that is live for
+        // the current phase. The resumer's native frames are published around
+        // each outermost switch (below).
         let first_start = !(*ptr).started;
         (*ptr).started = true;
         (*ptr).sent = value;
         (*ptr).await_yield = false;
         (*ptr).running = true;
+        // Generator finalization must resume the fiber on the thread that owns
+        // its saved context; record this thread as the driver.
+        (*ptr).note_drive_token();
         // Save the resumer's await-chain depth and install the callee's. A
         // fresh fiber starts at the resumer's depth (it is being awaited),
         // while a scheduler-resumed task uses its own saved depth. Plain
@@ -1308,6 +1473,9 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         // for the duration of a resume (`gi_exc_state`/`cr_exc_state`), and
         // parks the caller's stack behind it. Restore ours, park theirs.
         exc::enter_fiber_handlers(std::mem::take(&mut (*ptr).handled));
+        // From here the body mutates `saved_roots`; the concurrent marker must
+        // use the owner thread's published snapshot instead of reading it.
+        (*ptr).active.store(true, Ordering::Release);
         // Resume: save the caller's continuation into `caller_ctx` and switch
         // to the fiber's `ctx` (the trampoline entry on first resume, the
         // suspension point afterwards).
@@ -2705,6 +2873,7 @@ fn throw_delegate(delegate: i64, is_generator: bool, exception: i64) -> Delegate
 /// attribute lookup raised: CPython's `gen_close_iter` reports that error as
 /// unraisable and lets the close finish normally instead of propagating it.
 fn report_unraisable(exception: i64, object: i64) {
+    note_unraisable_report();
     let _ = exc::clear();
     let hook = crate::modules::module_get_by_name("sys", "unraisablehook");
     if hook == NONE {
@@ -3505,6 +3674,67 @@ mod tests {
         assert!(!is_started(generator));
         assert_eq!(send_value(generator, NONE), NONE);
         assert_eq!(exc::pending_tag(), STOP_ITERATION as i64);
+    }
+
+    /// Entry that reports which of its own root ranges are live while it runs.
+    extern "C" fn reports_running_range(_argv: *const i64) -> i64 {
+        let ptr = current_ptr().expect("running fiber");
+        // SAFETY: `ptr` is the running fiber of this thread.
+        let caller_live = unsafe { range_is_live(ptr, FiberRootKind::CallerRegisters) };
+        let stack_live = unsafe { range_is_live(ptr, FiberRootKind::Stack) };
+        let ok = caller_live && !stack_live;
+        yield_value(value::encode_int(if ok { 1 } else { 0 }).expect("representable"));
+        NONE
+    }
+
+    /// The collector must scan exactly the root ranges that are live for the
+    /// current phase: a suspended fiber keeps its stack and its own saved
+    /// registers, but the resumer's saved registers are stale (they typically
+    /// hold the fiber's own handle and would make every abandoned generator
+    /// immortal). A running fiber is the opposite: its resumer is the one
+    /// suspended, so only `caller_ctx` holds live words.
+    #[test]
+    fn only_the_live_fiber_ranges_are_scanned() {
+        let generator = generator(reports_running_range);
+        // Running: `caller_ctx` is live, the fiber's own stack is the thread's
+        // current stack and `ctx` is stale.
+        assert_eq!(send_value(generator, NONE), int(1));
+        assert!(!exc::pending());
+        let raw = value::fiber_raw(generator).expect("fiber");
+        // SAFETY: `raw` is a live, suspended fiber of this thread.
+        unsafe {
+            assert!(range_is_live(raw, FiberRootKind::Stack));
+            assert!(range_is_live(raw, FiberRootKind::Registers));
+            assert!(!range_is_live(raw, FiberRootKind::CallerRegisters));
+            let live_low = FiberState::live_stack_pointer(raw);
+            let stack_low = (*raw).stack.low();
+            let stack_high = (*raw).stack.high();
+            assert!(
+                live_low >= stack_low && live_low < stack_high,
+                "suspended stack pointer {live_low:#x} outside {stack_low:#x}..{stack_high:#x}"
+            );
+        }
+        assert_eq!(close_value(generator), NONE);
+        // SAFETY: closing finished the body in place; the fiber is alive.
+        unsafe {
+            assert!(!range_is_live(raw, FiberRootKind::Stack));
+            assert!(!range_is_live(raw, FiberRootKind::Registers));
+            assert!(!range_is_live(raw, FiberRootKind::CallerRegisters));
+        }
+    }
+
+    /// A closed generator releases its 1 MiB stack immediately instead of
+    /// holding it until the collector reclaims the much smaller fiber cell.
+    #[test]
+    fn closing_a_generator_releases_its_stack() {
+        let generator = generator(yields_once);
+        assert_eq!(send_value(generator, NONE), int(1));
+        let raw = value::fiber_raw(generator).expect("fiber");
+        // SAFETY: the fiber is live and suspended.
+        assert!(!unsafe { (*raw).stack.is_released() });
+        assert_eq!(close_value(generator), NONE);
+        // SAFETY: the close finished the body; nothing runs on the stack.
+        assert!(unsafe { (*raw).stack.is_released() });
     }
 
     #[test]

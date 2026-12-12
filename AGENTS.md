@@ -82,12 +82,12 @@ was not regenerated after this slice.
 
 ### Test counts (canonical — update only here)
 
-`cargo nextest run --workspace` on 2026-12-11: **4007 tests run
-(4007 passed, 1 skipped)**; the per-crate breakdown below sums to 4007:
+`cargo nextest run --workspace` on 2026-12-12: **4011 tests run
+(4011 passed, 1 skipped)**; the per-crate breakdown below sums to 4011:
 
 | Crate | Tests |
 |---|---:|
-| runtime (unit + integration) | 2705 |
+| runtime (unit + integration) | 2709 |
 | frontend | 1011 |
 | codegen | 82 |
 | IR | 77 |
