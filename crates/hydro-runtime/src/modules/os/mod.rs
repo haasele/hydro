@@ -1182,6 +1182,12 @@ fn os_stat(args: &[i64]) -> i64 {
             ),
         );
     };
+    // CPython rejects an embedded NUL before the syscall with `ValueError`
+    // ("embedded null byte"), not the OS-level OSError that `std::fs` would
+    // surface for the same path.
+    if path.contains('\0') {
+        return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
+    }
     let result = if followed {
         std::fs::metadata(&path_os)
     } else {
