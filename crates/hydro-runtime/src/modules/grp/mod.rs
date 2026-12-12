@@ -23,7 +23,8 @@ use std::sync::{Mutex, MutexGuard};
 use super::ModuleDef;
 
 use crate::exc::{
-    self, ATTRIBUTE_ERROR, KEY_ERROR, OS_ERROR, OVERFLOW_ERROR, TYPE_ERROR, VALUE_ERROR,
+    self, ATTRIBUTE_ERROR, KEY_ERROR, OS_ERROR, OVERFLOW_ERROR, TYPE_ERROR, UNICODE_ENCODE_ERROR,
+    VALUE_ERROR,
 };
 use crate::heap;
 use crate::value;
@@ -218,6 +219,23 @@ fn getgrnam(args: &[i64]) -> i64 {
             value::type_name(name_value)
         ));
     };
+    // The name is encoded as UTF-8 for libc, so a lone surrogate cannot be
+    // represented. CPython reports the codec failure, not a lookup miss
+    // (`test_grp.test_errors`).
+    if let Some(codes) = value::as_str_codes(name_value) {
+        if let Some(position) = codes
+            .iter()
+            .position(|code| (0xD800..=0xDFFF).contains(code))
+        {
+            return exc::raise_with_message(
+                UNICODE_ENCODE_ERROR,
+                &format!(
+                    "'utf-8' codec can't encode character '\\u{:04x}' in position {position}: surrogates not allowed",
+                    codes[position]
+                ),
+            );
+        }
+    }
     let name = match std::ffi::CString::new(name) {
         Ok(name) => name,
         Err(_) => return exc::raise_with_message(VALUE_ERROR, "embedded null character"),

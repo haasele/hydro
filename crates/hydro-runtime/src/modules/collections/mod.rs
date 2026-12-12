@@ -4488,6 +4488,9 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
     );
     value::function_set_full_entry(replace, namedtuple_replace as *const () as usize);
     methods.push(("_replace".to_string(), replace, MethodKind::Normal));
+    // CPython 3.13+ exposes the same callable as `__replace__` so
+    // `copy.replace()` and `dataclasses.replace()` can rebuild the record.
+    methods.push(("__replace__".to_string(), replace, MethodKind::Normal));
 
     let tuple_class = value::type_class(value::tuple_new(Vec::new()));
     value::class_new_full(typename, tuple_class, methods, attrs)
