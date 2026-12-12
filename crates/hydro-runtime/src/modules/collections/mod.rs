@@ -3223,6 +3223,8 @@ pub(crate) fn counter_class() -> i64 {
         ("__ne__", "Counter.__ne__", 2),
         ("__add__", "Counter.__add__", 2),
         ("__sub__", "Counter.__sub__", 2),
+        ("__and__", "Counter.__and__", 2),
+        ("__or__", "Counter.__or__", 2),
         ("__repr__", "Counter.__repr__", 1),
         ("__str__", "Counter.__str__", 1),
         ("get", "Counter.get", 3),
@@ -3605,10 +3607,11 @@ fn counter_items(args: &[i64], name: &str) -> i64 {
 }
 
 /// `c + other` / `c - other`: the combined positive counts of two counters.
-fn counter_arith(obj: i64, other: i64, subtract: bool) -> i64 {
+fn counter_arith(obj: i64, other: i64, op: char) -> i64 {
     if counter_data(other).is_none() {
         return value::NOT_IMPLEMENTED;
     }
+    let subtract = op == '-';
     let mark = heap::root_values(&[]);
     let left = counter_pairs(obj);
     let right = counter_pairs(other);
@@ -3622,11 +3625,42 @@ fn counter_arith(obj: i64, other: i64, subtract: bool) -> i64 {
     heap::root_values(std::slice::from_ref(&result));
     let zero = counter_zero();
     for &(key, count) in &left {
-        let existing = counter_find(&right, key).unwrap_or(zero);
-        let combined = if subtract {
-            ops::sub(count, existing)
-        } else {
-            ops::add(count, existing)
+        let existing = counter_find(&right, key);
+        let combined = match (op, existing) {
+            ('&', None) => continue,
+            ('|', None) => count,
+            ('&', Some(existing)) => {
+                let less = ops::binop(ops::OP_LT, count, existing);
+                if exc::pending() {
+                    heap::release_roots(mark);
+                    return NONE;
+                }
+                if value::truthy(less) {
+                    count
+                } else {
+                    existing
+                }
+            }
+            ('|', Some(existing)) => {
+                let greater = ops::binop(ops::OP_GT, count, existing);
+                if exc::pending() {
+                    heap::release_roots(mark);
+                    return NONE;
+                }
+                if value::truthy(greater) {
+                    count
+                } else {
+                    existing
+                }
+            }
+            (_, existing) => {
+                let existing = existing.unwrap_or(zero);
+                if subtract {
+                    ops::sub(count, existing)
+                } else {
+                    ops::add(count, existing)
+                }
+            }
         };
         if exc::pending() {
             heap::release_roots(mark);
@@ -3641,6 +3675,9 @@ fn counter_arith(obj: i64, other: i64, subtract: bool) -> i64 {
         }
     }
     for &(key, count) in &right {
+        if op == '&' || op == '|' {
+            continue;
+        }
         if container::dict_find(&left, key).is_some() {
             continue;
         }
@@ -3937,11 +3974,17 @@ fn counter_method(name: &str, args: &[i64]) -> i64 {
             }
             value::bool_value(!value::truthy(equal))
         }
-        "__add__" | "__sub__" => {
+        "__add__" | "__sub__" | "__and__" | "__or__" => {
             let (Some(&obj), Some(&other)) = (args.first(), args.get(1)) else {
                 return value::NOT_IMPLEMENTED;
             };
-            counter_arith(obj, other, name == "__sub__")
+            let op = match name {
+                "__sub__" => '-',
+                "__and__" => '&',
+                "__or__" => '|',
+                _ => '+',
+            };
+            counter_arith(obj, other, op)
         }
         "__repr__" | "__str__" => {
             let Ok((obj, _)) = counter_receiver(name, args) else {

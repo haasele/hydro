@@ -59,7 +59,9 @@ fn os_path_constant(name: &str) -> Option<i64> {
         "pardir" => value::str_from_bytes(b".."),
         // POSIX filenames are byte strings decoded as UTF-8 with
         // `surrogateescape`, so arbitrary Unicode names are supported.
-        "supports_unicode_filenames" => value::TRUE,
+        // CPython on POSIX reports False: PEP 529 removed the locale-codec
+        // dependency, but the flag kept its historical value.
+        "supports_unicode_filenames" => value::FALSE,
         // CPython 3.14's `os.path.ALLOW_MISSING`: a unique sentinel that
         // `pathlib` passes to distinguish "argument omitted" from an explicit
         // `None`. It is a cached instance so identity comparisons hold across
@@ -7645,6 +7647,23 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         "X_OK" => encode_int(libc::X_OK as i64),
         "W_OK" => encode_int(libc::W_OK as i64),
         "R_OK" => encode_int(libc::R_OK as i64),
+        // `<sysexits.h>` exit codes (Linux values).
+        "EX_OK" => encode_int(0),
+        "EX_USAGE" => encode_int(64),
+        "EX_DATAERR" => encode_int(65),
+        "EX_NOINPUT" => encode_int(66),
+        "EX_NOUSER" => encode_int(67),
+        "EX_NOHOST" => encode_int(68),
+        "EX_UNAVAILABLE" => encode_int(69),
+        "EX_SOFTWARE" => encode_int(70),
+        "EX_OSERR" => encode_int(71),
+        "EX_OSFILE" => encode_int(72),
+        "EX_CANTCREAT" => encode_int(73),
+        "EX_IOERR" => encode_int(74),
+        "EX_TEMPFAIL" => encode_int(75),
+        "EX_PROTOCOL" => encode_int(76),
+        "EX_NOPERM" => encode_int(77),
+        "EX_CONFIG" => encode_int(78),
         // `file_control` flags for `os.open`: the libc bit values (identical
         // on every supported Unix; Windows has no `os.open` here).
         "O_RDONLY" => encode_int(libc::O_RDONLY as i64),

@@ -124,7 +124,9 @@ pub(crate) static OPERATOR_FUNCTIONS: [FunctionSpec; 106] = [
     // `methodcaller(name, /, *args, **kwargs)`: a callable that invokes the
     // named method. The runtime currently binds the name only (the `six`
     // dictionary-view helpers); extra arguments are rejected at call time.
-    f("methodcaller", 1, 1, Type::Function),
+    // `methodcaller(name, /, *args, **kwargs)`: a callable that invokes the
+    // named method, forwarding the stored and call-site arguments.
+    f("methodcaller", 1, usize::MAX, Type::Function),
     // `_compare_digest(a, b)`: the timing-safe comparison `hmac`/`secrets`
     // import from `_operator`.
     f("_compare_digest", 2, 2, Type::Bool),
@@ -317,7 +319,7 @@ pub(crate) static IO_FUNCTIONS: [FunctionSpec; 18] = [
     f("open_code", 1, 1, Type::Any),
 ];
 
-pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 23] = [
+pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 27] = [
     // The runtime binds these keyword names itself, so the spec keeps the
     // parameter list empty (the frontend still validates the arity).
     kw_dynamic("socket", 0, 3, Type::Any, &[]),
@@ -369,6 +371,11 @@ pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 23] = [
     // `inet_ntoa` the dotted string.
     f("inet_aton", 1, 1, Type::Bytes),
     f("inet_ntoa", 1, 1, Type::Str),
+    // Host/network byte-order conversions.
+    f("htons", 1, 1, Type::Int),
+    f("htonl", 1, 1, Type::Int),
+    f("ntohs", 1, 1, Type::Int),
+    f("ntohl", 1, 1, Type::Int),
     // `getservbyname(servicename, protocolname=None)` /
     // `getservbyport(port, protocolname=None)`.
     kw(
@@ -944,13 +951,16 @@ pub(crate) static DECIMAL_FUNCTIONS: [FunctionSpec; 40] = [
     kw_dynamic("_localcontext_init", 1, 2, Type::None, &["self", "context"]),
 ];
 
-pub(crate) static DECIMAL_CONSTANTS: [ConstantSpec; 27] = [
+pub(crate) static DECIMAL_CONSTANTS: [ConstantSpec; 30] = [
     c("Decimal", Type::Any),
     c("Context", Type::Any),
     c("DefaultContext", Type::Any),
     c("DecimalException", Type::Any),
     c("InvalidOperation", Type::Any),
     c("DivisionByZero", Type::Any),
+    c("DivisionUndefined", Type::Any),
+    c("DivisionImpossible", Type::Any),
+    c("InvalidContext", Type::Any),
     c("Overflow", Type::Any),
     c("Underflow", Type::Any),
     c("Inexact", Type::Any),

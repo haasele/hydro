@@ -21072,7 +21072,9 @@ static V16: Tables = Tables {
     names: NAMES,
     cjk_unified: CJK_UNIFIED,
     cjk_compat: CJK_COMPAT,
-    mirrored: &[],
+    // The Bidi_Mirrored set is stable for the characters that carry it; the
+    // frozen 3.2 table covers the brackets and symbols added after 3.2.
+    mirrored: UCD32_MIRRORED,
 };
 
 /// The Unicode 3.2.0 tables used by the `ucd_3_2_0` object.

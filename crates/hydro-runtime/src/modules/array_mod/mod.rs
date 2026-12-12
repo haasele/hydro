@@ -1268,6 +1268,26 @@ fn pop_method(args: &[i64]) -> i64 {
     item
 }
 
+/// `del array[i]`: removes one item; the value is discarded.
+pub(crate) fn delete_item(obj: i64, index: i64) -> i64 {
+    if crate::core::builtins::is_slice_instance(index) {
+        return type_error("array slice deletion is not supported");
+    }
+    if value::as_integer(index).is_none() {
+        return type_error(&format!(
+            "array indices must be integers or slices, not {}",
+            value::type_name(index)
+        ));
+    }
+    let result = pop_method(&[obj, index]);
+    if exc::pending() {
+        NONE
+    } else {
+        let _ = result;
+        NONE
+    }
+}
+
 fn remove_method(args: &[i64]) -> i64 {
     let Ok((obj, descr)) = receiver(args, "array.remove") else {
         return NONE;

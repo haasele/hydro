@@ -337,7 +337,7 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 115] = [
         ),
 ];
 
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 60] = [
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 76] = [
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
@@ -377,6 +377,23 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 60] = [
         c("X_OK", Type::Int),
         c("W_OK", Type::Int),
         c("R_OK", Type::Int),
+        // `<sysexits.h>` exit codes.
+        c("EX_OK", Type::Int),
+        c("EX_USAGE", Type::Int),
+        c("EX_DATAERR", Type::Int),
+        c("EX_NOINPUT", Type::Int),
+        c("EX_NOUSER", Type::Int),
+        c("EX_NOHOST", Type::Int),
+        c("EX_UNAVAILABLE", Type::Int),
+        c("EX_SOFTWARE", Type::Int),
+        c("EX_OSERR", Type::Int),
+        c("EX_OSFILE", Type::Int),
+        c("EX_CANTCREAT", Type::Int),
+        c("EX_IOERR", Type::Int),
+        c("EX_TEMPFAIL", Type::Int),
+        c("EX_PROTOCOL", Type::Int),
+        c("EX_NOPERM", Type::Int),
+        c("EX_CONFIG", Type::Int),
         // `os.open` flags.
         c("O_RDONLY", Type::Int),
         c("O_WRONLY", Type::Int),

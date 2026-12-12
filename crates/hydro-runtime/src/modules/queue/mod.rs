@@ -24,10 +24,29 @@ fn queue_call(function: &str, args: &[i64]) -> i64 {
     }
 }
 
+pub(crate) fn error_class(name: &str) -> i64 {
+    let key = format!("queue.{name}");
+    if let Some(class) = crate::core::globals::registry_get(&key) {
+        return class;
+    }
+    let base = crate::exc::exception_class(crate::exc::EXCEPTION);
+    let class = value::class_new(name.to_string(), base, Vec::new());
+    crate::core::globals::registry_set(&key, class);
+    class
+}
+
+fn constant(name: &str) -> Option<i64> {
+    match name {
+        "Empty" | "Full" => Some(error_class(name)),
+        _ => None,
+    }
+}
+
 /// Entry point consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(queue_call),
+    constant: Some(constant),
     ..ModuleDef::EMPTY
 };
 

@@ -1,6 +1,11 @@
 use super::*;
 use crate::modules::helpers::test_support::*;
 
+fn pending_class_name() -> Option<String> {
+    let class = value::instance_class_value(exc::pending_value())?;
+    value::class_display_name(class).map(str::to_string)
+}
+
 #[test]
 fn simple_queue_is_an_unbounded_fifo() {
     exc::init();
@@ -27,20 +32,17 @@ fn simple_queue_is_an_unbounded_fifo() {
     );
     assert_eq!(method(queue, "empty", &[]), TRUE);
 
-    // A non-blocking get on the empty queue reports `queue.Empty` as
-    // `RuntimeError`, and a timed wait expires with the same error.
+    // A non-blocking get on the empty queue raises `queue.Empty`, and a timed
+    // wait expires with the same error.
     // The default `get()` blocks until an item arrives, as in CPython.
     assert_eq!(method(queue, "get_nowait", &[]), NONE);
-    assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
-    assert_eq!(message(), "queue.Empty");
+    assert_eq!(pending_class_name().as_deref(), Some("Empty"));
     exc::clear();
     assert_eq!(method(queue, "get", &[FALSE]), NONE);
-    assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
-    assert_eq!(message(), "queue.Empty");
+    assert_eq!(pending_class_name().as_deref(), Some("Empty"));
     exc::clear();
     assert_eq!(method(queue, "get", &[TRUE, value::float_new(0.01)]), NONE);
-    assert_eq!(exc::pending_tag(), RUNTIME_ERROR as i64);
-    assert_eq!(message(), "queue.Empty");
+    assert_eq!(pending_class_name().as_deref(), Some("Empty"));
     exc::clear();
 
     // The zero-argument spec rejects a stray argument.

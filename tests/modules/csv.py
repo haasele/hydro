@@ -1,0 +1,78 @@
+import csv
+import io
+
+buf = io.StringIO()
+writer = csv.writer(buf)
+writer.writerow(["a", "b,c", 1, None, 2.5])
+writer.writerows([["x", "y"], ["1", "2"]])
+print(repr(buf.getvalue()))
+print(buf.getvalue().splitlines())
+
+rows = list(csv.reader(io.StringIO('a,"b,c",1\nx,y\n')))
+print(rows)
+print(list(csv.reader(io.StringIO("a;b;c\n"), delimiter=";")))
+print(list(csv.reader(io.StringIO("a b\n"), skipinitialspace=True)))
+print(list(csv.reader(io.StringIO(" a , b \n"))))
+
+out = io.StringIO()
+w = csv.writer(out, quoting=csv.QUOTE_ALL)
+w.writerow(["a", 1])
+print(repr(out.getvalue()))
+out = io.StringIO()
+w = csv.writer(out, quoting=csv.QUOTE_NONNUMERIC)
+w.writerow(["a", 1, 2.5])
+print(repr(out.getvalue()))
+out = io.StringIO()
+w = csv.writer(out, quoting=csv.QUOTE_NONE, escapechar="\\")
+w.writerow(["a,b", "c"])
+print(repr(out.getvalue()))
+out = io.StringIO()
+w = csv.writer(out, lineterminator="|")
+w.writerow(["a", "b"])
+print(repr(out.getvalue()))
+
+out = io.StringIO()
+w = csv.writer(out)
+w.writerow([])
+print(repr(out.getvalue()))
+try:
+    csv.writer(io.StringIO()).writerow([[1]])
+except csv.Error as exc:
+    print(type(exc).__name__)
+
+data = "a,b\n1,2\n3,4\n"
+print(list(csv.DictReader(io.StringIO(data))))
+print(list(csv.DictReader(io.StringIO(data), fieldnames=["x", "y"])))
+print(list(csv.DictReader(io.StringIO("a,b\n1\n"), restval="?")))
+print(list(csv.DictReader(io.StringIO("a\n1,2\n"), restkey="extra")))
+
+out = io.StringIO()
+dw = csv.DictWriter(out, fieldnames=["x", "y"])
+dw.writeheader()
+dw.writerow({"x": 1, "y": 2})
+dw.writerow({"x": 3, "y": 4})
+print(repr(out.getvalue()))
+out = io.StringIO()
+dw = csv.DictWriter(out, fieldnames=["x"], extrasaction="ignore")
+dw.writerow({"x": 1, "z": 9})
+print(repr(out.getvalue()))
+out = io.StringIO()
+dw = csv.DictWriter(out, fieldnames=["x", "y"])
+dw.writerow({"x": 1})
+print(repr(out.getvalue()))
+try:
+    csv.DictWriter(io.StringIO(), fieldnames=["x"]).writerow({"y": 1})
+except ValueError as exc:
+    print(type(exc).__name__)
+
+print(csv.QUOTE_MINIMAL, csv.QUOTE_ALL, csv.QUOTE_NONNUMERIC, csv.QUOTE_NONE)
+print(csv.excel.delimiter, csv.excel.quotechar, csv.excel.lineterminator)
+print(csv.excel_tab.delimiter)
+print(csv.Sniffer().sniff("a,b\n1,2\n").delimiter)
+print(csv.Sniffer().has_header("a,b\n1,2\n"))
+print(csv.Sniffer().has_header("1,2\n3,4\n"))
+print(csv.field_size_limit() > 0)
+csv.register_dialect("pipe", delimiter="|")
+print(list(csv.reader(io.StringIO("a|b"), dialect="pipe")))
+print(list(csv.reader(io.StringIO("a,b"), dialect=csv.excel)))
+print(csv.list_dialects())

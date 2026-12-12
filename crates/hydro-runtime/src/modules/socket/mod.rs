@@ -2007,6 +2007,38 @@ fn parse_ipv4_aton(text: &str) -> Option<Vec<u8>> {
     Some((packed as u32).to_be_bytes().to_vec())
 }
 
+fn byte_order_conversion(args: &[i64], name: &str) -> i64 {
+    let Some(raw) = args.first().copied().and_then(value::as_integer) else {
+        return type_error(&format!(
+            "{name}() argument must be an integer, not {}",
+            value::type_name(args.first().copied().unwrap_or(NONE))
+        ));
+    };
+    if raw < 0 {
+        return exc::raise_with_message(VALUE_ERROR, "Cannot convert negative int");
+    }
+    match name {
+        "htons" | "ntohs" => {
+            let Ok(value) = u16::try_from(raw) else {
+                return exc::raise_with_message(
+                    crate::exc::OVERFLOW_ERROR,
+                    "Python int too large for C uint16_t",
+                );
+            };
+            encode_int(value.to_be() as i64)
+        }
+        _ => {
+            let Ok(value) = u32::try_from(raw) else {
+                return exc::raise_with_message(
+                    crate::exc::OVERFLOW_ERROR,
+                    "Python int too large for C uint32_t",
+                );
+            };
+            encode_int(value.to_be() as i64)
+        }
+    }
+}
+
 /// `socket.inet_aton(ip_string)`: the 4-byte packed IPv4 address.
 ///
 /// The conversion follows `inet_aton(3)`, so the short forms CPython accepts
@@ -2274,6 +2306,7 @@ pub(crate) fn call(module: &str, function: &str, args: &[i64]) -> i64 {
             Some(&packed) => inet_ntoa(packed),
             None => type_error("inet_ntoa() missing required argument 'packed_ip'"),
         },
+        "htons" | "htonl" | "ntohs" | "ntohl" => byte_order_conversion(args, function),
         "gethostbyname_ex" => {
             match address_text(args.first().copied().unwrap_or(NONE), "gethostbyname_ex") {
                 Ok(host) => gethostbyname_ex(&host),

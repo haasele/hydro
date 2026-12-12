@@ -88,6 +88,7 @@ const STRFTIME_METHOD: &str = "_datetime_strftime";
 const ISOFORMAT_METHOD: &str = "_datetime_isoformat";
 const DATE_METHOD: &str = "_datetime_date";
 const TIME_METHOD: &str = "_datetime_time";
+const TIMETZ_METHOD: &str = "_datetime_timetz";
 const TIMESTAMP_METHOD: &str = "_datetime_timestamp";
 const ASTIMEZONE_METHOD: &str = "_datetime_astimezone";
 const WEEKDAY_METHOD: &str = "_datetime_weekday";
@@ -623,6 +624,7 @@ fn datetime_class() -> i64 {
         entry("isoformat", ISOFORMAT_METHOD, 2, MethodKind::Normal),
         entry("date", DATE_METHOD, 1, MethodKind::Normal),
         entry("time", TIME_METHOD, 1, MethodKind::Normal),
+        entry("timetz", TIMETZ_METHOD, 1, MethodKind::Normal),
         entry("timestamp", TIMESTAMP_METHOD, 1, MethodKind::Normal),
         entry("astimezone", ASTIMEZONE_METHOD, 2, MethodKind::Normal),
         entry("weekday", WEEKDAY_METHOD, 1, MethodKind::Normal),
@@ -3354,6 +3356,22 @@ fn time_method(args: &[i64]) -> i64 {
     }
 }
 
+fn timetz_method(args: &[i64]) -> i64 {
+    let Some(receiver) = args.first().copied() else {
+        return arity_error("timetz", "exactly 1", args.len());
+    };
+    if args.len() > 1 {
+        return arity_error("timetz", "exactly 1", args.len());
+    }
+    if kind_of(receiver) != Some(Kind::DateTime) {
+        return type_error("timetz() requires a datetime object");
+    }
+    match time_from_instance(receiver) {
+        Some(time) => new_time(time, tzinfo_of(receiver), fold_of(receiver)),
+        None => invalid_instance("invalid datetime object"),
+    }
+}
+
 fn timestamp_method(args: &[i64]) -> i64 {
     let Some(receiver) = args.first().copied() else {
         return arity_error("timestamp", "exactly 1", args.len());
@@ -3823,6 +3841,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         ISOFORMAT_METHOD => isoformat_method(args),
         DATE_METHOD => date_method(args),
         TIME_METHOD => time_method(args),
+        TIMETZ_METHOD => timetz_method(args),
         TIMESTAMP_METHOD => timestamp_method(args),
         ASTIMEZONE_METHOD => astimezone_method(args),
         WEEKDAY_METHOD => weekday_method(args),

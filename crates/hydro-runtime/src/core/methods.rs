@@ -2752,6 +2752,19 @@ pub(crate) fn call_kw(
             _ => return keywords.reject("dict", &method),
         }
     }
+    if value::as_lock(obj).is_some() {
+        match method.as_str() {
+            "acquire" => {
+                if let Err(err) =
+                    keywords.bind("lock", &method, &["blocking", "timeout"], 0, &mut args)
+                {
+                    return err;
+                }
+                return lock_method(obj, &method, args.as_slice());
+            }
+            _ => return keywords.reject("lock", &method),
+        }
+    }
     if let Some(s) = value::as_str(obj) {
         if !user_class_overrides(obj, &method) {
             return str_method_kw(obj, s.to_string(), &method, &mut args, &keywords);
@@ -7420,6 +7433,17 @@ fn path_attr(obj: i64, attr: &str) -> i64 {
                 _ => path_suffix(&name),
             };
             value::str_alloc(text)
+        }
+        "suffixes" => {
+            let names = path_suffixes(&path_name(&path));
+            let list = value::list_new(Vec::new());
+            let roots = crate::heap::root_values(std::slice::from_ref(&list));
+            for name in names {
+                let item = value::str_alloc(name);
+                container::list_append(list, item);
+            }
+            crate::heap::release_roots(roots);
+            list
         }
         "parent" => value::path_new(path_parent(&path)),
         "path" => value::str_alloc(path),
@@ -14227,13 +14251,13 @@ fn event_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     }
 }
 
-/// Maps a `queue.Queue` error to the CPython-visible `RuntimeError` message.
+/// Raises the `queue.Empty` / `queue.Full` class for a failed queue operation.
 fn queue_error(error: value::QueueError) -> i64 {
-    let message = match error {
-        value::QueueError::Full => "queue.Full",
-        value::QueueError::Empty => "queue.Empty",
+    let name = match error {
+        value::QueueError::Full => "Full",
+        value::QueueError::Empty => "Empty",
     };
-    exc::raise_with_message(RUNTIME_ERROR, message)
+    exc::raise_value(crate::modules::queue::error_class(name))
 }
 
 fn queue_method(obj: i64, method: &str, args: &[i64]) -> i64 {
@@ -15150,6 +15174,20 @@ fn path_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             };
             value::str_alloc(text)
         }
+        "suffixes" => {
+            if let Some(err) = check_arity("Path", method, args.len(), 0, 0) {
+                return err;
+            }
+            let names = path_suffixes(&path_name(&path));
+            let list = value::list_new(Vec::new());
+            let roots = crate::heap::root_values(std::slice::from_ref(&list));
+            for name in names {
+                let item = value::str_alloc(name);
+                container::list_append(list, item);
+            }
+            crate::heap::release_roots(roots);
+            list
+        }
         "parent" => {
             if let Some(err) = check_arity("Path", method, args.len(), 0, 0) {
                 return err;
@@ -15551,6 +15589,21 @@ fn path_suffix(name: &str) -> String {
         Some(index) if index > 0 && index < name.len() - 1 => name[index..].to_string(),
         _ => String::new(),
     }
+}
+
+/// `PurePath.suffixes`: every extension of the final component, including
+/// interior empty suffixes (`"a..b"` -> `[".", ".b"]`), while leading dots are
+/// ignored (`".hidden"` has no suffix).
+fn path_suffixes(name: &str) -> Vec<String> {
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = name.trim_start_matches('.');
+    trimmed
+        .split('.')
+        .skip(1)
+        .map(|suffix| format!(".{suffix}"))
+        .collect()
 }
 
 /// `PurePath.stem`: the name without its suffix.

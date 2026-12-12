@@ -37,6 +37,20 @@ const BOOL: &str = "Fraction.__bool__";
 const NEG: &str = "Fraction.__neg__";
 const POS: &str = "Fraction.__pos__";
 const ABS: &str = "Fraction.__abs__";
+const ADD: &str = "Fraction.__add__";
+const RADD: &str = "Fraction.__radd__";
+const SUB: &str = "Fraction.__sub__";
+const RSUB: &str = "Fraction.__rsub__";
+const MUL: &str = "Fraction.__mul__";
+const RMUL: &str = "Fraction.__rmul__";
+const TRUEDIV: &str = "Fraction.__truediv__";
+const RTRUEDIV: &str = "Fraction.__rtruediv__";
+const FLOORDIV: &str = "Fraction.__floordiv__";
+const RFLOORDIV: &str = "Fraction.__rfloordiv__";
+const MOD: &str = "Fraction.__mod__";
+const RMOD: &str = "Fraction.__rmod__";
+const POW: &str = "Fraction.__pow__";
+const RPOW: &str = "Fraction.__rpow__";
 const NUMERATOR: &str = "Fraction.numerator";
 const DENOMINATOR: &str = "Fraction.denominator";
 const FROM_FLOAT: &str = "Fraction.from_float";
@@ -147,6 +161,20 @@ fn fraction_class() -> i64 {
         ("__neg__".to_string(), native(NEG, 1), hydro_ir::MethodKind::Normal),
         ("__pos__".to_string(), native(POS, 1), hydro_ir::MethodKind::Normal),
         ("__abs__".to_string(), native(ABS, 1), hydro_ir::MethodKind::Normal),
+        ("__add__".to_string(), native(ADD, 2), hydro_ir::MethodKind::Normal),
+        ("__radd__".to_string(), native(RADD, 2), hydro_ir::MethodKind::Normal),
+        ("__sub__".to_string(), native(SUB, 2), hydro_ir::MethodKind::Normal),
+        ("__rsub__".to_string(), native(RSUB, 2), hydro_ir::MethodKind::Normal),
+        ("__mul__".to_string(), native(MUL, 2), hydro_ir::MethodKind::Normal),
+        ("__rmul__".to_string(), native(RMUL, 2), hydro_ir::MethodKind::Normal),
+        ("__truediv__".to_string(), native(TRUEDIV, 2), hydro_ir::MethodKind::Normal),
+        ("__rtruediv__".to_string(), native(RTRUEDIV, 2), hydro_ir::MethodKind::Normal),
+        ("__floordiv__".to_string(), native(FLOORDIV, 2), hydro_ir::MethodKind::Normal),
+        ("__rfloordiv__".to_string(), native(RFLOORDIV, 2), hydro_ir::MethodKind::Normal),
+        ("__mod__".to_string(), native(MOD, 2), hydro_ir::MethodKind::Normal),
+        ("__rmod__".to_string(), native(RMOD, 2), hydro_ir::MethodKind::Normal),
+        ("__pow__".to_string(), native(POW, 2), hydro_ir::MethodKind::Normal),
+        ("__rpow__".to_string(), native(RPOW, 2), hydro_ir::MethodKind::Normal),
         (
             "from_float".to_string(),
             native(FROM_FLOAT, 2),
@@ -735,6 +763,122 @@ fn fraction_construct(args: &[i64]) -> i64 {
     instance
 }
 
+fn ratio_operand(value: i64) -> Option<Ratio> {
+    other_operand(value).ratio()
+}
+
+fn ratio_add(a: &Ratio, b: &Ratio) -> Result<Ratio, i64> {
+    Ratio::new(
+        &a.num * &b.den + &b.num * &a.den,
+        &a.den * &b.den,
+    )
+}
+
+fn ratio_sub(a: &Ratio, b: &Ratio) -> Result<Ratio, i64> {
+    Ratio::new(
+        &a.num * &b.den - &b.num * &a.den,
+        &a.den * &b.den,
+    )
+}
+
+fn ratio_mul(a: &Ratio, b: &Ratio) -> Result<Ratio, i64> {
+    Ratio::new(&a.num * &b.num, &a.den * &b.den)
+}
+
+fn ratio_div(a: &Ratio, b: &Ratio) -> Result<Ratio, i64> {
+    Ratio::new(&a.num * &b.den, &a.den * &b.num)
+}
+
+fn ratio_floor_div(a: &Ratio, b: &Ratio) -> Result<BigInt, i64> {
+    let num = &a.num * &b.den;
+    let den = &a.den * &b.num;
+    if den.sign() == Sign::NoSign {
+        return Err(exc::raise_with_message(
+            ZERO_DIVISION_ERROR,
+            "Fraction division by zero",
+        ));
+    }
+    let mut quotient = &num / &den;
+    let remainder = &num % &den;
+    if remainder.sign() != Sign::NoSign
+        && (num.sign() == Sign::Minus) != (den.sign() == Sign::Minus)
+    {
+        quotient -= 1;
+    }
+    Ok(quotient)
+}
+
+fn ratio_binary(args: &[i64], op: char, reversed: bool) -> i64 {
+    let Some(left) = args.first().copied().and_then(read_ratio) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let Some(right) = args.get(1).copied().and_then(ratio_operand) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let (a, b) = if reversed {
+        (&right, &left)
+    } else {
+        (&left, &right)
+    };
+    let result = match op {
+        '+' => ratio_add(a, b).map(build),
+        '-' => ratio_sub(a, b).map(build),
+        '*' => ratio_mul(a, b).map(build),
+        '/' => ratio_div(a, b).map(build),
+        'f' => ratio_floor_div(a, b).map(value::bigint_new),
+        '%' => {
+            let quotient = match ratio_floor_div(a, b) {
+                Ok(quotient) => quotient,
+                Err(err) => return err,
+            };
+            let product = match ratio_mul(b, &Ratio::from_integer(quotient)) {
+                Ok(product) => product,
+                Err(err) => return err,
+            };
+            ratio_sub(a, &product).map(build)
+        }
+        _ => return value::NOT_IMPLEMENTED,
+    };
+    match result {
+        Ok(value) => value,
+        Err(err) => err,
+    }
+}
+
+fn ratio_pow(args: &[i64], reversed: bool) -> i64 {
+    let Some(base) = args.first().copied().and_then(read_ratio) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let Some(exponent) = args.get(1).copied().and_then(to_bigint) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let (base, exponent) = if reversed {
+        let Some(other) = args.get(1).copied().and_then(ratio_operand) else {
+            return value::NOT_IMPLEMENTED;
+        };
+        (other, to_bigint(args[0]))
+    } else {
+        (base, Some(exponent))
+    };
+    let Some(exponent) = exponent else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let negative = exponent.sign() == Sign::Minus;
+    let exponent = if negative { -exponent } else { exponent };
+    let Ok(exp) = u32::try_from(exponent) else {
+        return exc::raise_with_message(OVERFLOW_ERROR, "exponent too large");
+    };
+    let ratio = if negative {
+        Ratio::new(base.den.pow(exp), base.num.pow(exp))
+    } else {
+        Ratio::new(base.num.pow(exp), base.den.pow(exp))
+    };
+    match ratio {
+        Ok(ratio) => build(ratio),
+        Err(err) => err,
+    }
+}
+
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
         // `fractions.Fraction(...)` lowered as a module call constructs the
@@ -756,6 +900,20 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         NEG => negate(args),
         POS => positive(args),
         ABS => absolute(args),
+        ADD => ratio_binary(args, '+', false),
+        RADD => ratio_binary(args, '+', true),
+        SUB => ratio_binary(args, '-', false),
+        RSUB => ratio_binary(args, '-', true),
+        MUL => ratio_binary(args, '*', false),
+        RMUL => ratio_binary(args, '*', true),
+        TRUEDIV => ratio_binary(args, '/', false),
+        RTRUEDIV => ratio_binary(args, '/', true),
+        FLOORDIV => ratio_binary(args, 'f', false),
+        RFLOORDIV => ratio_binary(args, 'f', true),
+        MOD => ratio_binary(args, '%', false),
+        RMOD => ratio_binary(args, '%', true),
+        POW => ratio_pow(args, false),
+        RPOW => ratio_pow(args, true),
         NUMERATOR => numerator(args),
         DENOMINATOR => denominator(args),
         FROM_FLOAT => from_float(args),
@@ -792,6 +950,20 @@ static SPECS: &[(&str, hydro_ir::stdlib::FunctionSpec)] = &[
     (NEG, spec(NEG, 1, 1)),
     (POS, spec(POS, 1, 1)),
     (ABS, spec(ABS, 1, 1)),
+    (ADD, spec(ADD, 2, 2)),
+    (RADD, spec(RADD, 2, 2)),
+    (SUB, spec(SUB, 2, 2)),
+    (RSUB, spec(RSUB, 2, 2)),
+    (MUL, spec(MUL, 2, 2)),
+    (RMUL, spec(RMUL, 2, 2)),
+    (TRUEDIV, spec(TRUEDIV, 2, 2)),
+    (RTRUEDIV, spec(RTRUEDIV, 2, 2)),
+    (FLOORDIV, spec(FLOORDIV, 2, 2)),
+    (RFLOORDIV, spec(RFLOORDIV, 2, 2)),
+    (MOD, spec(MOD, 2, 2)),
+    (RMOD, spec(RMOD, 2, 2)),
+    (POW, spec(POW, 2, 2)),
+    (RPOW, spec(RPOW, 2, 2)),
     (NUMERATOR, spec(NUMERATOR, 1, 1)),
     (DENOMINATOR, spec(DENOMINATOR, 1, 1)),
     (FROM_FLOAT, spec(FROM_FLOAT, 2, 2)),

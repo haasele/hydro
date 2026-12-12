@@ -219,15 +219,26 @@ fn math_call(function: &str, args: &[i64]) -> i64 {
             Err(err) => err,
         },
         "comb" | "perm" => {
-            let (n, k) = match (math_bigint_arg(args[0]), math_bigint_arg(args[1])) {
-                (Ok(n), Ok(k)) => (n, k),
-                (Err(err), _) | (_, Err(err)) => return err,
+            let n = match math_bigint_arg(args[0]) {
+                Ok(n) => n,
+                Err(err) => return err,
             };
-            if n < BigInt::zero() || k < BigInt::zero() || k > n {
-                return exc::raise_with_message(
-                    VALUE_ERROR,
-                    "comb/perm arguments must satisfy 0 <= k <= n",
-                );
+            let k = if function == "perm" && args.len() == 1 {
+                n.clone()
+            } else {
+                match math_bigint_arg(args[1]) {
+                    Ok(k) => k,
+                    Err(err) => return err,
+                }
+            };
+            if n < BigInt::zero() {
+                return exc::raise_with_message(VALUE_ERROR, "n must be a non-negative integer");
+            }
+            if k < BigInt::zero() {
+                return exc::raise_with_message(VALUE_ERROR, "k must be a non-negative integer");
+            }
+            if k > n {
+                return math_bigint_result(BigInt::zero());
             }
             let mut result = BigInt::one();
             let mut index = BigInt::zero();

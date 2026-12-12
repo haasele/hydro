@@ -143,6 +143,14 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("Counter.__sub__", 2, 2),
     ),
     (
+        "Counter.__and__",
+        native_member("Counter.__and__", 2, 2),
+    ),
+    (
+        "Counter.__or__",
+        native_member("Counter.__or__", 2, 2),
+    ),
+    (
         "Counter.__repr__",
         native_member("Counter.__repr__", 1, 1),
     ),
