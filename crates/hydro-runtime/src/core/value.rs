@@ -9547,6 +9547,17 @@ fn create_class(
                 return NONE;
             }
         }
+        // CPython's `ABCMeta.__new__` computes `__abstractmethods__` as soon as
+        // `type.__new__` (which ran `__set_name__` above) returns, so a
+        // descriptor whose `__isabstractmethod__` truth test raises aborts the
+        // class statement. Materializing here keeps that observable ordering
+        // for native ABCs; the call is a no-op for non-ABC classes.
+        crate::modules::abc::materialize_abstract_methods(created);
+        if crate::exc::pending() {
+            crate::heap::release_roots(created_root);
+            crate::heap::release_roots(namespace_root);
+            return NONE;
+        }
         // `__init_subclass__` is called with the new class as `cls` and the
         // class-header keywords, after `__set_name__`. CPython evaluates
         // `super(new_class, new_class).__init_subclass__(**kwds)`, so the
