@@ -22200,10 +22200,12 @@ mod tests {
             value::as_str(getattr(stdout, b"encoding".as_ptr(), 8)),
             Some("utf-8")
         );
-        assert_eq!(
+        // CPython picks `surrogateescape` for the C/POSIX locale (typical on CI
+        // runners without `LANG`) and `strict` otherwise, so accept both.
+        assert!(matches!(
             value::as_str(getattr(stdout, b"errors".as_ptr(), 6)),
-            Some("strict")
-        );
+            Some("strict" | "surrogateescape")
+        ));
         assert!(!crate::exc::pending());
 
         // `sys.stdout.buffer` is the binary view over the same descriptor;
