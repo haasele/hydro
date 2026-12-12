@@ -2294,10 +2294,50 @@ fn call_user_method_kw(
         }
     }
     if next_positional < args.len() {
-        return type_error(format!(
-            "{receiver_name}.{method}() takes at most {} positional argument(s) ({} given)",
-            signature.len().saturating_sub(receiver_count),
-            args.len()
+        // A generated Python method reports CPython's `takes from N to M
+        // positional arguments but K were given` wording, counting the
+        // receiver and excluding the keyword-only parameters. A native
+        // full-entry method keeps the C-level `at most N positional
+        // argument(s)` wording its callers expect.
+        let native = value::as_function(function)
+            .is_some_and(|func| matches!(func.body, value::FunctionBody::Native { .. }));
+        if native {
+            return type_error(format!(
+                "{receiver_name}.{method}() takes at most {} positional argument(s) ({} given)",
+                signature.len().saturating_sub(receiver_count),
+                args.len()
+            ));
+        }
+        let positional = signature
+            .iter()
+            .skip(hidden)
+            .filter(|param| matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly))
+            .count();
+        let defaults = signature
+            .iter()
+            .skip(hidden)
+            .filter(|param| {
+                matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly)
+                    && param.default.is_some()
+            })
+            .count();
+        let receiver_given = usize::from(kind != MethodKind::Staticmethod);
+        let kwonly_given = keywords
+            .items
+            .iter()
+            .filter(|(name, _)| {
+                signature
+                    .iter()
+                    .skip(hidden)
+                    .any(|param| param.kind == ParamKind::KwOnly && param.name == *name)
+            })
+            .count();
+        return type_error(crate::builtins::too_many_positional_message(
+            &format!("{receiver_name}.{method}"),
+            positional,
+            defaults,
+            args.len() + receiver_given,
+            kwonly_given,
         ));
     }
 

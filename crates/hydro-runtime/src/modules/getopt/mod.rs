@@ -405,6 +405,23 @@ fn build_result(options: &[ParsedOption], rest: &[String]) -> i64 {
     value::tuple_new(vec![option_list, remaining])
 }
 
+/// Whether `POSIXLY_CORRECT` is set in the Python-visible `os.environ`
+/// mapping (the tests and `EnvironmentVarGuard` mutate that mapping, not the
+/// process environment), falling back to the process environment when the
+/// mapping was never materialised.
+fn posixly_correct() -> bool {
+    if let Some(dict) = globals::registry_get("os.environ") {
+        if let Some(pairs) = value::as_dict(dict) {
+            let found = pairs.iter().find_map(|(key, item)| {
+                (value::as_str(*key) == Some("POSIXLY_CORRECT")).then_some(*item)
+            });
+            return found.is_some_and(value::truthy);
+        }
+        return false;
+    }
+    std::env::var_os("POSIXLY_CORRECT").is_some_and(|value| !value.is_empty())
+}
+
 /// Shared entry point for `getopt` and `gnu_getopt`.
 fn run(function: &str, args: &[i64], gnu: bool) -> i64 {
     let (Some(&args_value), Some(&shortopts_value)) = (args.first(), args.get(1)) else {
@@ -435,7 +452,7 @@ fn run(function: &str, args: &[i64], gnu: bool) -> i64 {
                 (rest, false, true)
             } else if let Some(rest) = shortopts_text.strip_prefix('+') {
                 (rest, true, false)
-            } else if std::env::var_os("POSIXLY_CORRECT").is_some_and(|value| !value.is_empty()) {
+            } else if posixly_correct() {
                 (shortopts_text, true, false)
             } else {
                 (shortopts_text, false, false)
