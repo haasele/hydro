@@ -383,6 +383,9 @@ fn multiprocessing_call(function: &str, args: &[i64]) -> i64 {
             }
         }
         "cpu_count" => encode_int(cpu_count()),
+        // The package re-exports the reentrant lock factory, so a call builds
+        // the same native lock `threading.RLock()` does.
+        "RLock" => value::lock_new_reentrant(),
         "get_start_method" => value::str_alloc(process::get_start_method()),
         "get_context" => module_value_by_name("multiprocessing"),
         "send" => multiprocessing_send(args),

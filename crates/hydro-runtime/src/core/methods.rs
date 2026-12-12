@@ -866,6 +866,17 @@ fn super_method(proxy: i64, method: &str, args: &[i64]) -> i64 {
         }
         return attribute_error(proxy, method);
     };
+    // `type.__init__(name, bases, ns)` is the no-op tail of a metaclass
+    // `__init__` chain. Hydro's native `type` class carries no entry, so the
+    // MRO search reaches `object.__init__`, which would reject the three class
+    // arguments. A class receiver (`super(Meta, cls).__init__(...)`) therefore
+    // stops here instead.
+    if method == "__init__"
+        && value::as_class(state.object).is_some()
+        && value::is_object_class(entry_owner)
+    {
+        return NONE;
+    }
     // The method that runs belongs to `entry_owner`; a `super()` inside its
     // body must continue after that class, not after the receiver's.
     let _defining_guard = DefiningClassGuard::enter(entry_owner);
@@ -3730,13 +3741,81 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
         "__ge__",
         "__eq__",
         "__ne__",
+        "__abs__",
+        "__add__",
+        "__and__",
+        "__ceil__",
+        "__floor__",
+        "__floordiv__",
+        "__invert__",
+        "__lshift__",
+        "__mod__",
+        "__mul__",
+        "__neg__",
+        "__or__",
+        "__pos__",
+        "__pow__",
+        "__radd__",
+        "__rand__",
+        "__rfloordiv__",
+        "__rlshift__",
+        "__rmod__",
+        "__rmul__",
+        "__ror__",
+        "__rpow__",
+        "__rrshift__",
+        "__rshift__",
+        "__rsub__",
+        "__rtruediv__",
+        "__rxor__",
+        "__sub__",
+        "__truediv__",
+        "__trunc__",
+        "__xor__",
         "bit_length",
         "from_bytes",
         "is_integer",
         "to_bytes",
     ];
+    const FLOAT_METHODS: &[&str] = &[
+        "__abs__",
+        "__add__",
+        "__ceil__",
+        "__eq__",
+        "__float__",
+        "__floor__",
+        "__floordiv__",
+        "__ge__",
+        "__gt__",
+        "__hash__",
+        "__le__",
+        "__lt__",
+        "__mod__",
+        "__mul__",
+        "__ne__",
+        "__neg__",
+        "__pos__",
+        "__pow__",
+        "__radd__",
+        "__rfloordiv__",
+        "__rmod__",
+        "__rmul__",
+        "__round__",
+        "__rpow__",
+        "__rsub__",
+        "__rtruediv__",
+        "__sub__",
+        "__truediv__",
+        "__trunc__",
+        "as_integer_ratio",
+        "conjugate",
+        "fromhex",
+        "hex",
+        "is_integer",
+    ];
     Some(match name {
         "int" | "bool" => INT_METHODS,
+        "float" => FLOAT_METHODS,
         "str" => &[
             "capitalize",
             "casefold",
@@ -8782,7 +8861,19 @@ fn int_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i
         "__lt__" | "__le__" | "__gt__" | "__ge__" | "__eq__" | "__ne__" => {
             crate::core::sort::int_comparison_descriptor(method, args, keywords)
         }
-        _ => attribute_error(obj, method),
+        // Every other slot is the unbound descriptor: `int.__abs__(n)`,
+        // `int.__add__(a, b)`. The first positional argument is the receiver.
+        _ => {
+            if builtin_type_method_names("int").is_some_and(|names| names.contains(&method)) {
+                let Some((&receiver, rest)) = args.split_first() else {
+                    return type_error(format!(
+                        "descriptor '{method}' of 'int' object needs an argument"
+                    ));
+                };
+                return int_method(receiver, method, rest, keywords);
+            }
+            attribute_error(obj, method)
+        }
     }
 }
 
@@ -8842,6 +8933,44 @@ fn int_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) 
                 return type_error("is_integer() takes no keyword arguments".to_string());
             }
             value::TRUE
+        }
+        "__abs__" => {
+            if let Some(err) = check_arity("int", method, args.len(), 0, 0) {
+                return err;
+            }
+            builtins::call_builtin(hydro_ir::Builtin::Abs, 1, &obj as *const i64)
+        }
+        "__neg__" | "__pos__" | "__invert__" => {
+            if let Some(err) = check_arity("int", method, args.len(), 0, 0) {
+                return err;
+            }
+            let op = match method {
+                "__neg__" => ops::OP_NEG,
+                "__pos__" => ops::OP_POS,
+                _ => ops::OP_INVERT,
+            };
+            ops::unop(op, obj)
+        }
+        "__trunc__" | "__floor__" | "__ceil__" => {
+            if let Some(err) = check_arity("int", method, args.len(), 0, 0) {
+                return err;
+            }
+            obj
+        }
+        "__add__" | "__sub__" | "__mul__" | "__truediv__" | "__floordiv__" | "__mod__"
+        | "__pow__" | "__and__" | "__or__" | "__xor__" | "__lshift__" | "__rshift__" => {
+            if let Some(err) = check_arity("int", method, args.len(), 1, 2) {
+                return err;
+            }
+            ops::binop(int_binop_code(method), obj, args[0])
+        }
+        "__radd__" | "__rsub__" | "__rmul__" | "__rtruediv__" | "__rfloordiv__" | "__rmod__"
+        | "__rpow__" | "__rand__" | "__ror__" | "__rxor__" | "__rlshift__" | "__rrshift__" => {
+            if let Some(err) = check_arity("int", method, args.len(), 1, 1) {
+                return err;
+            }
+            let name = format!("__{}", &method[3..]);
+            ops::binop(int_binop_code(&name), args[0], obj)
         }
         _ => attribute_error(obj, method),
     }
@@ -9494,8 +9623,167 @@ fn float_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             let finite = value::as_float(obj).is_some_and(|f| f.is_finite() && f.fract() == 0.0);
             value::bool_value(finite)
         }
+        "as_integer_ratio" => {
+            if let Some(err) = check_arity("float", method, args.len(), 0, 0) {
+                return err;
+            }
+            match value::as_float(obj) {
+                Some(number) if number.is_finite() => {
+                    let (numerator, denominator) = float_integer_ratio(number);
+                    value::tuple_new(vec![
+                        value::bigint_new(numerator),
+                        value::bigint_new(denominator),
+                    ])
+                }
+                Some(_) => crate::exc::raise_with_message(
+                    crate::exc::VALUE_ERROR,
+                    "cannot convert NaN or Infinity to integer ratio",
+                ),
+                None => type_error("descriptor is_integer requires a 'float' object".to_string()),
+            }
+        }
+        "__hash__" => builtins::call_builtin(hydro_ir::Builtin::Hash, 1, &obj as *const i64),
+        // Rich comparison slot wrappers: `(1.0).__lt__(2)` and the type-level
+        // `float.__lt__(1.0, 2)` both compare numerically.
+        "__lt__" | "__le__" | "__gt__" | "__ge__" | "__eq__" | "__ne__" => {
+            if let Some(err) = check_arity("float", method, args.len(), 1, 1) {
+                return err;
+            }
+            float_comparison(method, obj, args[0])
+        }
+        "__add__" | "__sub__" | "__mul__" | "__truediv__" | "__floordiv__" | "__mod__"
+        | "__pow__" => {
+            if let Some(err) = check_arity("float", method, args.len(), 1, 2) {
+                return err;
+            }
+            let op = float_binop_code(method);
+            ops::binop(op, obj, args[0])
+        }
+        "__radd__" | "__rsub__" | "__rmul__" | "__rtruediv__" | "__rfloordiv__" | "__rmod__"
+        | "__rpow__" => {
+            if let Some(err) = check_arity("float", method, args.len(), 1, 1) {
+                return err;
+            }
+            let name = format!("__{}", &method[3..]);
+            let op = float_binop_code(&name);
+            ops::binop(op, args[0], obj)
+        }
+        "__neg__" | "__pos__" => {
+            if let Some(err) = check_arity("float", method, args.len(), 0, 0) {
+                return err;
+            }
+            let op = if method == "__neg__" {
+                ops::OP_NEG
+            } else {
+                ops::OP_POS
+            };
+            ops::unop(op, obj)
+        }
+        "__abs__" => {
+            if let Some(err) = check_arity("float", method, args.len(), 0, 0) {
+                return err;
+            }
+            builtins::call_builtin(hydro_ir::Builtin::Abs, 1, &obj as *const i64)
+        }
+        "__trunc__" | "__floor__" | "__ceil__" => {
+            if let Some(err) = check_arity("float", method, args.len(), 0, 0) {
+                return err;
+            }
+            let Some(number) = value::as_float(obj) else {
+                return type_error(format!("descriptor '{method}' requires a 'float' object"));
+            };
+            if !number.is_finite() {
+                return crate::exc::raise_with_message(
+                    crate::exc::VALUE_ERROR,
+                    "cannot convert float NaN or infinity to integer",
+                );
+            }
+            let rounded = match method {
+                "__trunc__" => number.trunc(),
+                "__floor__" => number.floor(),
+                _ => number.ceil(),
+            };
+            match value::bigint_from_f64_trunc(rounded) {
+                Some(integer) => value::bigint_new(integer),
+                None => type_error(format!("cannot convert {rounded} to integer")),
+            }
+        }
         _ => attribute_error(obj, method),
     }
+}
+
+/// Numeric result of one unbound float comparison slot.
+fn float_comparison(method: &str, left: i64, right: i64) -> i64 {
+    let (Some(left), Some(right)) = (value::num_of(left), value::num_of(right)) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let ordering = ops::cmp_num(left, right);
+    use std::cmp::Ordering as CmpOrdering;
+    let result = match method {
+        "__eq__" => matches!(ordering, Some(CmpOrdering::Equal)),
+        "__ne__" => !matches!(ordering, Some(CmpOrdering::Equal)),
+        "__lt__" => matches!(ordering, Some(CmpOrdering::Less)),
+        "__le__" => matches!(ordering, Some(CmpOrdering::Less | CmpOrdering::Equal)),
+        "__gt__" => matches!(ordering, Some(CmpOrdering::Greater)),
+        "__ge__" => matches!(ordering, Some(CmpOrdering::Greater | CmpOrdering::Equal)),
+        _ => false,
+    };
+    value::bool_value(result)
+}
+
+/// Operator code of one binary integer dunder name.
+fn int_binop_code(method: &str) -> u32 {
+    match method {
+        "__add__" => ops::OP_ADD,
+        "__sub__" => ops::OP_SUB,
+        "__mul__" => ops::OP_MUL,
+        "__truediv__" => ops::OP_DIV,
+        "__floordiv__" => ops::OP_FLOOR_DIV,
+        "__mod__" => ops::OP_MOD,
+        "__pow__" => ops::OP_POW,
+        "__and__" => ops::OP_BIT_AND,
+        "__or__" => ops::OP_BIT_OR,
+        "__xor__" => ops::OP_BIT_XOR,
+        "__lshift__" => ops::OP_SHL,
+        _ => ops::OP_SHR,
+    }
+}
+
+/// Operator code of one binary float dunder name.
+fn float_binop_code(method: &str) -> u32 {
+    match method {
+        "__add__" => ops::OP_ADD,
+        "__sub__" => ops::OP_SUB,
+        "__mul__" => ops::OP_MUL,
+        "__truediv__" => ops::OP_DIV,
+        "__floordiv__" => ops::OP_FLOOR_DIV,
+        "__mod__" => ops::OP_MOD,
+        _ => ops::OP_POW,
+    }
+}
+
+/// Exact numerator/denominator of a finite float.
+fn float_integer_ratio(number: f64) -> (BigInt, BigInt) {
+    if number == 0.0 {
+        return (BigInt::from(0), BigInt::from(1));
+    }
+    let bits = number.to_bits();
+    let sign = if bits >> 63 == 0 { 1i64 } else { -1i64 };
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (mantissa, exponent) = if exponent_bits == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1u64 << 52), exponent_bits - 1075)
+    };
+    let mut numerator = BigInt::from(mantissa) * sign;
+    let mut denominator = BigInt::from(1);
+    if exponent >= 0 {
+        numerator <<= exponent as u32;
+    } else {
+        denominator <<= (-exponent) as u32;
+    }
+    (numerator, denominator)
 }
 
 /// Methods of builtin iterator objects: `__next__`, `__iter__`,
@@ -11164,7 +11452,19 @@ fn float_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String,
                 _ => crate::exc::raise_with_message(crate::exc::VALUE_ERROR, "unknown format code"),
             }
         }
-        _ => attribute_error(obj, method),
+        // Every other slot is the unbound descriptor: the first positional
+        // argument is the receiver, exactly like `float.__eq__(a, b)`.
+        _ => {
+            if builtin_type_method_names("float").is_some_and(|names| names.contains(&method)) {
+                let Some((&receiver, rest)) = args.split_first() else {
+                    return type_error(format!(
+                        "descriptor '{method}' of 'float' object needs an argument"
+                    ));
+                };
+                return float_method(receiver, method, rest);
+            }
+            attribute_error(obj, method)
+        }
     }
 }
 

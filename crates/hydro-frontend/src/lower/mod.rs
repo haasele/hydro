@@ -6237,11 +6237,17 @@ impl<'a> Lowerer<'a> {
                         self.collecting_optional_try = true;
                     }
                     self.collect_nested_imports(&s.body, false, scope);
-                    self.collecting_optional_try = saved;
                     for handler in &s.handlers {
                         let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                        // A handler is itself a fallback path: a name it binds
+                        // may be unavailable and the `ImportError` propagates,
+                        // so its imports are runtime imports too.
+                        if optional {
+                            self.collecting_optional_try = true;
+                        }
                         self.collect_nested_imports(&handler.body, false, scope);
                     }
+                    self.collecting_optional_try = saved;
                     self.collect_nested_imports(&s.orelse, false, scope);
                     self.collect_nested_imports(&s.finalbody, false, scope);
                 }
@@ -12472,6 +12478,12 @@ impl<'a> Lowerer<'a> {
                 if fs.is_module {
                     let start = u32::from(s.range.start()) as usize;
                     let Some(&fid) = self.conditional_defs.get(&start) else {
+                        // `@overload` stubs inside a module-level control-flow
+                        // block bind nothing by design (the real definition
+                        // follows); they must not be lowered or rejected.
+                        if s.decorator_list.iter().any(is_overload_decorator) {
+                            return None;
+                        }
                         self.error_at(
                             s.range,
                             "function definitions are only supported directly at module level",
@@ -12503,6 +12515,9 @@ impl<'a> Lowerer<'a> {
                 if fs.is_module {
                     let start = u32::from(s.range.start()) as usize;
                     let Some(&fid) = self.conditional_defs.get(&start) else {
+                        if s.decorator_list.iter().any(is_overload_decorator) {
+                            return None;
+                        }
                         self.error_at(
                             s.range,
                             "function definitions are only supported directly at module level",

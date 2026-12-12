@@ -115,6 +115,7 @@ fn build_classes(generation: u64) -> ClassCache {
         "ReferenceType".to_string(),
         NONE,
         vec![
+            rooted_method("__new__", "_weakref_ref_new", 3),
             rooted_method("__init__", "_weakref_ref_init", 3),
             rooted_method("__call__", "_weakref_ref_call", 1),
             rooted_method("__eq__", "_weakref_ref_eq", 2),
@@ -226,6 +227,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "getweakrefs" => getweakrefs(args),
         "_remove_dead_weakref" => remove_dead_weakref(args),
         // Native methods of ReferenceType.
+        "_weakref_ref_new" => reference_new(args),
         "_weakref_ref_init" => reference_init(args),
         "_weakref_ref_call" => reference_call(args),
         "_weakref_ref_eq" => reference_eq(args, false),
@@ -277,6 +279,37 @@ fn validate_target(target: i64) -> bool {
         ),
     );
     false
+}
+
+/// `ReferenceType.__new__(cls, target, callback=None)`: the allocator records
+/// the weak reference while the subclass's `__init__` runs later.
+///
+/// `weakref.KeyedRef.__new__` calls `ref.__new__(type, ob, callback)` and then
+/// attaches its key, so the allocator itself must arm the reference; without
+/// this slot the inherited `object.__new__` rejected the extra arguments.
+fn reference_new(args: &[i64]) -> i64 {
+    let Some(&class) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "ref.__new__() requires a type");
+    };
+    if value::as_class(class).is_none() {
+        return exc::raise_with_message(TYPE_ERROR, "ref.__new__() argument must be a type");
+    }
+    let Some(&target) = args.get(1) else {
+        return exc::raise_with_message(TYPE_ERROR, "ref() requires a target object");
+    };
+    let callback = match callback_argument(args, 2) {
+        Ok(callback) => callback,
+        Err(()) => return NONE,
+    };
+    if !validate_target(target) {
+        return NONE;
+    }
+    let reference = value::instance_new(class);
+    if !heap::weakref_register_with_callback(reference, target, callback) {
+        return exc::raise_with_message(TYPE_ERROR, "cannot create weak reference");
+    }
+    value::instance_setattr(reference, CALLBACK_ATTR.to_string(), callback);
+    reference
 }
 
 /// `ReferenceType.__init__(self, target, callback=None)`.

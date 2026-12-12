@@ -12,6 +12,7 @@ pub static _WEAKREF: ModuleSpec = ModuleSpec {
         f("getweakrefs", 1, 1, Type::List),
         f("_remove_dead_weakref", 2, 2, Type::None),
         // Native method bodies installed on ReferenceType.
+        f("_weakref_ref_new", 2, 3, Type::Any),
         f("_weakref_ref_init", 2, 3, Type::None),
         f("_weakref_ref_call", 1, 1, Type::Any),
         f("_weakref_ref_eq", 2, 2, Type::Bool),
