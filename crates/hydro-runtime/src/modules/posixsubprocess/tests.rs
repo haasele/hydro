@@ -1347,12 +1347,27 @@ fn launcher_translation_accepts_cpython_interpreter_invocations() {
         vec![b"/exe".to_vec(), b"-c".to_vec(), b"x".to_vec()]
     );
 
+    // `-m module` becomes `tea -c` running the module with `runpy`, keeping
+    // the program arguments after the module name.
+    let argv = cstrings(&["/exe", "-X", "faulthandler", "-I", "-m", "base64", "-d", "f"]);
+    let translated = translate_python_launcher_argv(&argv).expect("-m form");
+    let words: Vec<Vec<u8>> = translated
+        .iter()
+        .map(|item| item.as_bytes().to_vec())
+        .collect();
+    assert_eq!(words[0], b"/exe".to_vec());
+    assert_eq!(words[1], b"-c".to_vec());
+    let code = String::from_utf8(words[2].clone()).expect("utf-8 bootstrap");
+    assert!(code.contains("runpy.run_module(\"base64\""));
+    assert!(code.contains("alter_sys=True"));
+    assert_eq!(words[3..], [b"-d".to_vec(), b"f".to_vec()]);
+
     // Native `tea` subcommands, unsupported CPython modes and a bare launcher
     // stay untouched so the CLI reports its own usage error.
     let native = cstrings(&["/exe", "infuse", "missing.py"]);
     assert!(translate_python_launcher_argv(&native).is_none());
-    let module = cstrings(&["/exe", "-m", "json.tool"]);
-    assert!(translate_python_launcher_argv(&module).is_none());
+    let stdin = cstrings(&["/exe", "-"]);
+    assert!(translate_python_launcher_argv(&stdin).is_none());
     assert!(translate_python_launcher_argv(&cstrings(&["/exe"])).is_none());
     let unknown = cstrings(&["/exe", "--unknown", &script_text]);
     assert!(translate_python_launcher_argv(&unknown).is_none());

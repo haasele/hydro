@@ -317,9 +317,34 @@ fn translate_python_launcher_argv(argv: &[CString]) -> Option<Vec<CString>> {
             translated.extend(argv[index + 2..].iter().cloned());
             return Some(translated);
         }
-        // Tea has no module or stdin execution mode; let it report the native
-        // usage error rather than pretending to support them.
-        if option == b"-m" || option == b"-" {
+        // `python -m module`: Tea has no module execution mode, but the
+        // module protocol is exactly `runpy.run_module(..., alter_sys=True)`.
+        // Rebuild the invocation as `tea -c` with that bootstrap and keep the
+        // program arguments, so `sys.argv[1:]` matches the CPython form.
+        if option == b"-m" {
+            let module = argv.get(index + 1)?;
+            let name = std::str::from_utf8(module.as_bytes()).ok()?;
+            if name.is_empty()
+                || !name.is_ascii()
+                || name
+                    .bytes()
+                    .any(|byte| matches!(byte, b'\'' | b'"' | b'\\' | b'\n' | b'\r'))
+            {
+                return None;
+            }
+            let code = format!(
+                "import runpy\nrunpy.run_module({name:?}, run_name='__main__', alter_sys=True)\n"
+            );
+            let mut translated = Vec::with_capacity(argv.len());
+            translated.push(argv[0].clone());
+            translated.push(CString::new(b"-c".to_vec()).ok()?);
+            translated.push(CString::new(code.into_bytes()).ok()?);
+            translated.extend(argv[index + 2..].iter().cloned());
+            return Some(translated);
+        }
+        // Tea has no stdin execution mode; let it report the native usage
+        // error rather than pretending to support it.
+        if option == b"-" {
             return None;
         }
         if matches!(

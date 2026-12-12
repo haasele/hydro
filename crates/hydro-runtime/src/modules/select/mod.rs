@@ -341,6 +341,14 @@ fn poll_entries(
         if result < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
+                // PEP 475: a signal interrupted the wait. Run the pending
+                // Python handlers; if one raised, surface that exception
+                // instead of blocking again. Otherwise retry with the
+                // recomputed remaining timeout.
+                crate::modules::signal_mod::dispatch_pending();
+                if exc::pending() {
+                    return Err(error);
+                }
                 continue;
             }
             return Err(error);
@@ -457,6 +465,7 @@ fn select_call(args: &[i64]) -> i64 {
     }
     let ready = match poll_entries(&events, timeout) {
         Ok(ready) => ready,
+        Err(_) if exc::pending() => return NONE,
         Err(error) => return os_error(&error.to_string()),
     };
     // `select(2)` reports a closed descriptor as `EBADF`; the `poll(2)`
@@ -662,6 +671,7 @@ fn poll_poll(args: &[i64]) -> i64 {
     set_instance_attr(object, "_polling", value::FALSE);
     let ready = match ready {
         Ok(ready) => ready,
+        Err(_) if exc::pending() => return NONE,
         Err(error) => return os_error(&error.to_string()),
     };
     let items: Vec<i64> = ready
@@ -948,23 +958,51 @@ fn epoll_poll(args: &[i64]) -> i64 {
         _ => 128,
     };
     let mut events = vec![unsafe { std::mem::zeroed::<libc::epoll_event>() }; maxevents];
-    let blocking = timeout != 0;
-    if blocking {
-        heap::blocking_enter();
-    }
-    // SAFETY: `events` has room for `maxevents` entries.
-    let count =
-        unsafe { libc::epoll_wait(epfd, events.as_mut_ptr(), maxevents as libc::c_int, timeout) };
-    if blocking {
-        heap::blocking_leave();
-    }
-    if count < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
-            return value::list_new(Vec::new());
+    let deadline = if timeout >= 0 {
+        Instant::now().checked_add(Duration::from_millis(timeout as u64))
+    } else {
+        None
+    };
+    let count = loop {
+        let wait = if timeout < 0 {
+            -1
+        } else {
+            match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break 0;
+                    }
+                    remaining.as_millis().min(i32::MAX as u128) as i32
+                }
+                None => timeout,
+            }
+        };
+        let blocking = wait != 0;
+        if blocking {
+            heap::blocking_enter();
         }
-        return epoll_io_error(error);
-    }
+        // SAFETY: `events` has room for `maxevents` entries.
+        let result =
+            unsafe { libc::epoll_wait(epfd, events.as_mut_ptr(), maxevents as libc::c_int, wait) };
+        if blocking {
+            heap::blocking_leave();
+        }
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                // PEP 475: run pending signal handlers and retry unless one
+                // raised.
+                crate::modules::signal_mod::dispatch_pending();
+                if exc::pending() {
+                    return NONE;
+                }
+                continue;
+            }
+            return epoll_io_error(error);
+        }
+        break result;
+    };
     let items: Vec<i64> = events[..count as usize]
         .iter()
         .map(|event| {
@@ -1283,6 +1321,7 @@ fn selector_select(args: &[i64]) -> i64 {
     }
     let ready = match poll_entries(&poll_set, timeout) {
         Ok(ready) => ready,
+        Err(_) if exc::pending() => return NONE,
         Err(error) => return os_error(&error.to_string()),
     };
     let mut results = Vec::new();

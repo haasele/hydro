@@ -3784,7 +3784,14 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "__iter__",
             "__len__",
         ],
-        "memoryview" => &["cast", "release", "tobytes", "tolist"],
+        "memoryview" => &[
+            "cast",
+            "release",
+            "tobytes",
+            "tolist",
+            "__enter__",
+            "__exit__",
+        ],
         _ => return None,
     })
 }
@@ -6291,7 +6298,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             "contiguous" => value::TRUE,
             "obj" => view.buffer,
             "tobytes" | "tolist" | "release" | "cast" | "__len__" | "__getitem__"
-            | "__setitem__" | "__contains__" => value::bound_method_new(obj, attr.to_string()),
+            | "__setitem__" | "__contains__" | "__enter__" | "__exit__" => {
+                value::bound_method_new(obj, attr.to_string())
+            }
             _ => attribute_error(obj, attr),
         };
     }
@@ -6357,9 +6366,8 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             "real" | "numerator" => return normalized(),
             "denominator" => return ops::int_result(1),
             "imag" => return ops::int_result(0),
-            "to_bytes" | "bit_length" | "__index__" | "__round__" | "conjugate" | "is_integer" => {
-                return value::bound_method_new(obj, attr.to_string())
-            }
+            "to_bytes" | "bit_length" | "__index__" | "__round__" | "__float__" | "conjugate"
+            | "is_integer" => return value::bound_method_new(obj, attr.to_string()),
             _ => {}
         }
     }
@@ -12142,6 +12150,26 @@ fn memoryview_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             NONE
         }
         "cast" => memoryview_cast(view, args),
+        // `memoryview` is its own context manager: `with mv as view` yields
+        // the view and `__exit__` releases it. `__exit__` returns `None`, so
+        // it never suppresses an exception.
+        "__enter__" => {
+            if let Some(err) = check_arity("memoryview", method, args.len(), 0, 0) {
+                return err;
+            }
+            obj
+        }
+        "__exit__" => {
+            if let Some(err) = check_arity("memoryview", method, args.len(), 3, 3) {
+                return err;
+            }
+            if let Some(state) = value::memoryview_mut(obj) {
+                state.released = true;
+                state.buffer = NONE;
+                state.length = 0;
+            }
+            NONE
+        }
         "__len__" => {
             if let Some(err) = check_arity("memoryview", method, args.len(), 0, 0) {
                 return err;

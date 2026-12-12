@@ -1404,7 +1404,24 @@ fn userlist_method(name: &str, args: &[i64]) -> i64 {
             }
             userlist_from_items_of(obj, repeated)
         }
-        "__copy__" | "copy" => userlist_from_items_of(obj, userlist_items(obj)),
+        // `copy.copy()` takes the `__copy__` path: CPython's `UserList`
+        // updates the new instance's `__dict__` from the source and then
+        // replaces `data` with a shallow copy, so extra instance attributes
+        // survive. The plain `copy()` method only rebuilds `data`.
+        "__copy__" => {
+            let copy = userlist_from_items_of(obj, userlist_items(obj));
+            if let Some(pairs) = value::instance_visible_pairs(obj) {
+                let roots = heap::root_values(&[copy]);
+                for (name, item) in pairs {
+                    if name != USERLIST_DATA_ATTR {
+                        value::instance_setattr(copy, name, item);
+                    }
+                }
+                heap::release_roots(roots);
+            }
+            copy
+        }
+        "copy" => userlist_from_items_of(obj, userlist_items(obj)),
         "append" => {
             let Some(&item) = args.get(1) else {
                 return type_error("UserList.append() missing required argument 'item'");
@@ -5512,21 +5529,33 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let length = items.len();
             let mut found = None;
             for (position, item) in items.iter().enumerate() {
-                if container::equals(*item, needle) {
-                    found = Some(position);
-                    break;
-                }
+                let equal = container::equals(*item, needle);
                 if exc::pending() {
                     return NONE;
                 }
+                // A comparison may mutate the deque; `remove` reports that as
+                // an `IndexError` (the snapshot index is no longer valid).
                 if deque_len(obj) != length {
-                    return deque_mutated();
+                    return exc::raise_with_message(
+                        INDEX_ERROR,
+                        "deque mutated during iteration",
+                    );
+                }
+                if equal {
+                    found = Some(position);
+                    break;
                 }
             }
             match found {
                 Some(position) => {
                     deque_bump(obj);
                     if let Some(mut items) = value::list_items_mut(data) {
+                        if position >= items.len() {
+                            return exc::raise_with_message(
+                                INDEX_ERROR,
+                                "deque mutated during iteration",
+                            );
+                        }
                         items.remove(position);
                     }
                     NONE

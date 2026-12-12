@@ -461,6 +461,7 @@ const FLOAT_METHODS: &[(&str, MethodSig)] = &[
 /// and imaginary parts as a `(real, imag)` tuple.
 const COMPLEX_METHODS: &[(&str, MethodSig)] = &[
     ("__getnewargs__", MethodSig::new(0, 0, &[], Type::Tuple)),
+    ("__complex__", MethodSig::new(0, 0, &[], Type::Complex)),
     ("conjugate", MethodSig::new(0, 0, &[], Type::Complex)),
     ("__abs__", MethodSig::new(0, 0, &[], Type::Float)),
 ];

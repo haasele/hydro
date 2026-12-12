@@ -3304,7 +3304,7 @@ pub(crate) fn call_kw(
         // lookups off the hot path for ordinary user classes.
         if matches!(
             value::class_display_name(class),
-            Some("date" | "time" | "datetime" | "timedelta")
+            Some("date" | "time" | "datetime" | "timedelta" | "timezone" | "tzinfo")
         ) {
             if let Some(result) = crate::modules::datetime::instantiate_kw(class, &args, &keywords)
             {
@@ -5801,7 +5801,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     // off the hot path for ordinary user classes.
     if matches!(
         native_name,
-        Some("date" | "time" | "datetime" | "timedelta")
+        Some("date" | "time" | "datetime" | "timedelta" | "timezone" | "tzinfo")
     ) {
         let args: &[i64] = if argc == 0 {
             &[]
@@ -10947,6 +10947,12 @@ pub(crate) fn complex_class() -> i64 {
                 "conjugate".to_string(),
                 native_method(complex_conjugate, 1, "conjugate"),
             ),
+            // `complex.__complex__()` is the identity conversion used by
+            // `complex(c)` and `operator.index`-free numeric protocols.
+            (
+                "__complex__".to_string(),
+                native_method(complex_complex_method, 1, "__complex__"),
+            ),
             // `abs(c)` / `c.__abs__()`: the magnitude, a float.
             (
                 "__abs__".to_string(),
@@ -11247,6 +11253,11 @@ extern "C" fn complex_conjugate(argv: *const i64) -> i64 {
     let this = unsafe { *argv };
     let (real, imag) = complex_components(this).unwrap_or((0.0, 0.0));
     build_complex(real, -imag)
+}
+
+extern "C" fn complex_complex_method(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes `self` first.
+    unsafe { *argv }
 }
 
 extern "C" fn complex_abs_method(argv: *const i64) -> i64 {

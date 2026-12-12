@@ -1908,8 +1908,15 @@ fn function_spec(name: &str) -> Option<&'static hydro_ir::stdlib::FunctionSpec> 
     }
 }
 
+/// Keyword dispatch: the generic binder has already moved the declared names
+/// (`prec`, `rounding`, ...) into their positional slots.
+fn call_kw(function: &str, args: &[i64], _keywords: &[(String, i64)]) -> i64 {
+    call(function, args)
+}
+
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
+    call_kw: Some(call_kw),
     constant: Some(|name| Some(constant(name))),
     function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
