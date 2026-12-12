@@ -81,9 +81,9 @@ def row(label: str, done: int, total: int, y: int, strong: bool = False, na: int
     return (
         f'<text x="24" y="{y + 15}" fill="{label_colour}" font-size="14"{font_weight}>'
         f"{escape(label)}</text>"
-        f"{bar(done, total, 340, y, 370, 14, na)}"
-        f'<text x="790" y="{y + 15}" fill="{TEXT}" font-size="12">'
-        f"{done} done · {left} left{na_text} · {percentage(done, total)}</text>"
+        f"{bar(done, total, 330, y, 330, 14, na)}"
+        f'<text x="676" y="{y + 15}" fill="{TEXT}" font-size="12">'
+        f"{done} done · {left} left{na_text} · {percentage(done, total)} of {total}</text>"
     )
 
 
