@@ -2959,11 +2959,11 @@ module dataclasses
   const KW_ONLY ty=Any
   const _HAS_DEFAULT_FACTORY ty=Any
 module datetime
-  fn _datetime_now min=0 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_now min=0 max=1 ret=Any params=["tz"] dynamic_keywords=false
   fn _datetime_utcnow min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn _date_today min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn _datetime_today min=0 max=0 ret=Any params=[] dynamic_keywords=false
-  fn _datetime_fromtimestamp min=1 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_fromtimestamp min=1 max=2 ret=Any params=["timestamp", "tz"] dynamic_keywords=false
   fn _datetime_combine min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _date_fromordinal min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _datetime_fromordinal min=1 max=1 ret=Any params=[] dynamic_keywords=false
@@ -4910,11 +4910,11 @@ module _abc
   const ABC ty=Any
   const ABCMeta ty=Any
 module _datetime
-  fn _datetime_now min=0 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_now min=0 max=1 ret=Any params=["tz"] dynamic_keywords=false
   fn _datetime_utcnow min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn _date_today min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn _datetime_today min=0 max=0 ret=Any params=[] dynamic_keywords=false
-  fn _datetime_fromtimestamp min=1 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_fromtimestamp min=1 max=2 ret=Any params=["timestamp", "tz"] dynamic_keywords=false
   fn _datetime_combine min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _date_fromordinal min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _datetime_fromordinal min=1 max=1 ret=Any params=[] dynamic_keywords=false

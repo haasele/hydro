@@ -62,6 +62,10 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
         "BufferedRandom" => buffered_random_new(args),
         "text_encoding" => io_text_encoding(args),
         "open_code" => io_open_code(args),
+        "IOBase.__enter__" => io_base_enter(args),
+        "IOBase.__exit__" => io_base_exit(args),
+        "IOBase.close" => io_base_close(args),
+        "IOBase.closed" => io_base_closed(args),
         _ => missing_attribute("io", function),
     }
 }
@@ -170,20 +174,33 @@ fn io_open_code(args: &[i64]) -> i64 {
 /// Cached native `io` class. Stream instances compare by class identity, so
 /// every access must return the same class value.
 fn in_memory_class(name: &str, base: i64, methods: Vec<(String, i64)>) -> i64 {
+    in_memory_class_kinds(
+        name,
+        base,
+        methods
+            .into_iter()
+            .map(|(name, function)| (name, function, hydro_ir::MethodKind::Normal))
+            .collect(),
+    )
+}
+
+/// [`in_memory_class`] with an explicit method kind, for classes that expose a
+/// property (`IOBase.closed`).
+fn in_memory_class_kinds(
+    name: &str,
+    base: i64,
+    methods: Vec<(String, i64, hydro_ir::MethodKind)>,
+) -> i64 {
     let key = format!("io.{name}");
     if let Some(cached) = globals::registry_get(&key) {
         return cached;
     }
     // The method table holds freshly allocated native functions; root them
     // while the class object itself is being allocated and registered.
-    let mut method_values: Vec<i64> = methods.iter().map(|(_, value)| *value).collect();
+    let mut method_values: Vec<i64> = methods.iter().map(|(_, value, _)| *value).collect();
     let module = value::str_alloc("io".to_string());
     method_values.push(module);
     let method_roots = heap::root_values(&method_values);
-    let methods = methods
-        .into_iter()
-        .map(|(name, function)| (name, function, hydro_ir::MethodKind::Normal))
-        .collect();
     let class = value::class_new_full(
         name.to_string(),
         base,
@@ -200,13 +217,48 @@ fn in_memory_class(name: &str, base: i64, methods: Vec<(String, i64)>) -> i64 {
 /// Cached `io` base class. The hierarchy matches CPython where the runtime
 /// can express it: `RawIOBase`, `TextIOBase` and `BufferedIOBase` derive from
 /// `IOBase`, and the concrete stream classes derive from those.
+///
+/// `IOBase` carries the context-manager and close protocol
+/// (`__enter__`/`__exit__`/`close`/`closed`); Python subclasses such as
+/// `bz2.BZ2File` and `zipfile._ZipWriteFile` inherit it, and `__exit__` closes
+/// the stream through the subclass's own `close` method exactly like
+/// `Lib/_pyio.py`.
 fn io_base_class(name: &str) -> i64 {
     let base = match name {
         "IOBase" => NONE,
         "RawIOBase" | "TextIOBase" | "BufferedIOBase" => io_base_class("IOBase"),
         _ => NONE,
     };
-    in_memory_class(name, base, Vec::new())
+    let methods = if name == "IOBase" {
+        let native = |name: &'static str, arity: usize| {
+            value::native_function_new("io", name, arity)
+        };
+        vec![
+            (
+                "__enter__".to_string(),
+                native("IOBase.__enter__", 1),
+                hydro_ir::MethodKind::Normal,
+            ),
+            (
+                "__exit__".to_string(),
+                native("IOBase.__exit__", 4),
+                hydro_ir::MethodKind::Normal,
+            ),
+            (
+                "close".to_string(),
+                native("IOBase.close", 1),
+                hydro_ir::MethodKind::Normal,
+            ),
+            (
+                "closed".to_string(),
+                native("IOBase.closed", 1),
+                hydro_ir::MethodKind::Property,
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
+    in_memory_class_kinds(name, base, methods)
 }
 
 /// `io.Reader` / `io.Writer`: `abc.ABC` subclasses with the CPython protocol
@@ -989,6 +1041,50 @@ fn io_enter(instance: i64) -> i64 {
 fn io_exit(instance: i64) -> i64 {
     io_close(instance);
     FALSE
+}
+
+/// `io.IOBase.__enter__`: the context manager is the stream itself.
+fn io_base_enter(args: &[i64]) -> i64 {
+    args.first().copied().unwrap_or(NONE)
+}
+
+/// `io.IOBase.__exit__`: close the stream through its own `close` method, like
+/// CPython's `IOBase.__exit__` (`self.close()`), and let exceptions propagate
+/// by returning `None`.
+fn io_base_exit(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return NONE;
+    };
+    let close = crate::core::methods::getattr(instance, b"close".as_ptr(), 5);
+    if exc::pending() {
+        return NONE;
+    }
+    if close != NONE {
+        let _ = crate::core::builtins::call(close, 0, std::ptr::null());
+    }
+    NONE
+}
+
+/// `io.IOBase.close`: mark the stream closed. Subclasses that own resources
+/// override this and call `super().close()` after finalizing.
+fn io_base_close(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return NONE;
+    };
+    io_store(instance, IO_CLOSED, TRUE);
+    NONE
+}
+
+/// `io.IOBase.closed` property: the closed flag a subclass sets through
+/// `close()`; open streams report `False`.
+fn io_base_closed(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return FALSE;
+    };
+    match value::instance_attr(instance, IO_CLOSED) {
+        Some(closed) if value::truthy(closed) => TRUE,
+        _ => FALSE,
+    }
 }
 
 fn io_probe(instance: i64) -> i64 {
