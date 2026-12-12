@@ -2048,11 +2048,25 @@ fn os_posix_spawn(args: &[i64]) -> i64 {
             text.as_bytes().to_vec()
         } else if let Some(bytes) = value::as_bytes(*item) {
             bytes.to_vec()
+        } else if let Some(path) = value::as_path(*item) {
+            // `pathlib.Path` is a native path value; encode it like the path
+            // argument itself.
+            path.path().as_bytes().to_vec()
+        } else if let Some(payload) = os_instance_fspath(*item) {
+            // CPython accepts any `os.PathLike` argv item and encodes it with
+            // `os.fsencode`, so a `pathlib.Path` is valid here.
+            match payload {
+                FspathPayload::Text(text) => text.into_bytes(),
+                FspathPayload::Bytes(bytes) => bytes,
+            }
         } else {
+            if exc::pending() {
+                return NONE;
+            }
             return exc::raise_with_message(
                 TYPE_ERROR,
                 &format!(
-                    "posix_spawn: argv items must be str or bytes, not {}",
+                    "posix_spawn: argv items must be str, bytes or os.PathLike, not {}",
                     value::type_name(*item)
                 ),
             );
