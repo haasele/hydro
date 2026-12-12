@@ -4,6 +4,8 @@ name: Release
 #   * commit message line `Release: minor`  -> next minor:  v0.3.2 -> v0.4.0
 #   * commit message line `Release: patch`, or subject starting `hotfix` /
 #     `[hotfix]`                             -> next patch:  v0.3.2 -> v0.3.3
+#   * line `Release: beta`                         -> prerelease: v0.4.0-beta.1, -beta.2 ...
+#     (for `tea update --beta`; the next stable minor/patch drops the suffix)
 #   * any other push (work in progress)      -> no release
 # A manual run (Actions -> Release -> Run workflow) picks the bump explicitly.
 # A manually pushed `v*` tag is published as-is. The first release is v0.1.0.
@@ -18,7 +20,7 @@ on:
       bump:
         description: "Version bump for this manual run"
         type: choice
-        options: [minor, patch]
+        options: [minor, patch, beta]
         default: minor
 
 permissions:
@@ -71,6 +73,9 @@ jobs:
              || grep -qiE '^Release:[[:space:]]*patch[[:space:]]*$' <<<"$message"; then
             bump=patch
           fi
+          if grep -qiE '^Release:[[:space:]]*beta[[:space:]]*$' <<<"$message"; then
+            bump=beta
+          fi
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
             bump="${MANUAL_BUMP:-minor}"
           fi
@@ -88,7 +93,9 @@ jobs:
             exit 0
           fi
 
-          latest="$(git tag --list 'v0.*' | sed 's/^v//' | sort -t. -k2,2n -k3,3n | tail -n1)"
+          # Stable releases are v0.MINOR.PATCH; betas are v0.MINOR.0-beta.N.
+          latest="$(git tag --list 'v0.*' | grep -E '^v0\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -t. -k2,2n -k3,3n | tail -n1 || true)"
+          prerelease=false
           if [[ -z "$latest" ]]; then
             next="0.1.0"
           else
@@ -99,10 +106,16 @@ jobs:
               next="0.$((minor + 1)).0"
             fi
           fi
+          if [[ "$bump" == "beta" ]]; then
+            n="$(git tag --list "v${next}-beta.*" | wc -l)"
+            next="${next}-beta.$((n + 1))"
+            prerelease=true
+          fi
           echo "Latest: ${latest:-none}; bump: $bump; next: v$next"
           echo "tag=v$next" >> "$GITHUB_OUTPUT"
           echo "publish=true" >> "$GITHUB_OUTPUT"
           echo "new_tag=true" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
       - name: Install native development libraries
         if: steps.version.outputs.publish == 'true'
@@ -165,9 +178,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
           NEW_TAG: ${{ steps.version.outputs.new_tag }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
         run: |
           set -euo pipefail
           args=(--title "$TAG" --generate-notes)
+          if [[ "$PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
           if [[ "$NEW_TAG" == "true" ]]; then
             # `gh release create` creates the tag at this commit.
             args+=(--target "$GITHUB_SHA")
