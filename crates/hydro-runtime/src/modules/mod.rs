@@ -1426,6 +1426,15 @@ pub(crate) fn module_value_by_name(name: &str) -> i64 {
         return module;
     }
     if let Some(existing) = registry_lookup(name) {
+        if existing == NONE {
+            // A `sys.modules[name] = None` entry blocks the import, exactly as
+            // `importlib` and `__import__` report it. Static `import name`
+            // bindings materialise through this path, so it must refuse too.
+            return importlib_util::raise_module_not_found(
+                &format!("import of {name} halted; None in sys.modules"),
+                name,
+            );
+        }
         return existing;
     }
     let module = value::module_value(name.to_string());

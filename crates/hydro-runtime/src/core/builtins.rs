@@ -4723,6 +4723,16 @@ pub(crate) fn deferred_import(module: &str, member: Option<&str>, path: Option<&
             }
         };
     }
+    // CPython refuses to import over an explicit `None` entry: a module removed
+    // through `sys.modules[name] = None` (as `import_fresh_module` does to force
+    // a fresh load) makes `import` *and* `from ... import` raise `ImportError`
+    // rather than bind `None`.
+    if modules::registry_lookup(module) == Some(NONE) {
+        return modules::importlib_util::raise_module_not_found(
+            &format!("import of {module} halted; None in sys.modules"),
+            module,
+        );
+    }
     let Some(member) = member else {
         if let Some(value) = modules::registry_lookup(module) {
             return value;
